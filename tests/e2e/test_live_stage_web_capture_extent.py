@@ -32,6 +32,10 @@ def test_live_web_ordinary_capture_is_viewport_and_plain_turns_stay_fast(capture
         response, turn, elapsed = _submit(live_web,f'Send me a screenshot of {source}',timeout=180)
     assert sum(samples)/len(samples) < 45000 and max(samples) < 60000,samples
     results=turn.get('tool_results',[])
+    outcomes = [row['output']['request_outcomes'] for row in results
+        if row['tool_name'] == 'request_tool_scope' and row.get('output', {}).get('request_outcomes')]
+    if not capture_web.replay:
+        assert outcomes and outcomes[-1]['satisfied'] is True, outcomes
     screenshots=[r['output'] for r in results if r['tool_name']=='browser_screenshot' and r['status']=='completed']
     assert len(screenshots)==1,results
     capture=screenshots[0]
@@ -57,6 +61,7 @@ def test_live_web_ordinary_capture_is_viewport_and_plain_turns_stay_fast(capture
     page.screenshot(path=str(evidence/'web.png'),full_page=False)
     (evidence/'result.json').write_text(json.dumps({'conversation_id':conversation,'turn_id':turn['turn_id'],
         'capture':capture,'simple_latency_ms':samples,'timing_evidence':timing_evidence,
+        'request_outcomes': outcomes[-1] if outcomes else None,
         'capture_latency_ms':elapsed,'artifacts':artifacts,'save_receipt':save_receipt,
         'evidence_kind':'saved_boundary_reuse' if capture_web.replay else 'fresh_generation',
         'replay':capture_web.replay},indent=2))

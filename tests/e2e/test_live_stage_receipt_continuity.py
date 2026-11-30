@@ -52,6 +52,7 @@ def test_live_receipt_facts_survive_management_only_amendment(live_web, tmp_path
             'Just notify management. Prepare a draft from that receipt and open the feedback form at '
             + source + '/management/ . Do not submit anything; show the draft for approval first.', timeout=240)
     assert '05B33' in second['text'] and '11' in second['text'], second
+    assert second_turn.get('response_fulfilled') is True, second_turn
     # A model can treat drafting as a new request using this conversation's
     # receipt. Verify the original facts and untouched form, rather than
     # requiring one internal branch classification for the same visible work.
@@ -59,12 +60,14 @@ def test_live_receipt_facts_survive_management_only_amendment(live_web, tmp_path
     tools = second_turn.get('tool_results', [])
     # Navigation to a verified destination and clicking its observed link
     # are equivalent. Assert the form state, not a particular browser primitive.
-    assert any(t['tool_name']=='browser_snapshot' and t['status']=='completed'
-        and t.get('output',{}).get('snapshot',{}).get('url')==source+'/management/feedback' for t in tools),tools
-    fields=[element for t in tools if t['tool_name']=='browser_snapshot' and t['status']=='completed'
-        for element in t.get('output',{}).get('snapshot',{}).get('elements',[])
-        if t.get('output',{}).get('snapshot',{}).get('url')==source+'/management/feedback'
-        and element.get('name') in {'order','message'}]
+    snapshots = [t['output']['snapshot'] for t in tools
+                 if t['status'] == 'completed'
+                 and t['tool_name'] in {'browser_snapshot', 'browser_run_task'}
+                 and isinstance(t['output'].get('snapshot'), dict)
+                 and t['output']['snapshot'].get('url') == source + '/management/feedback']
+    assert snapshots, tools
+    fields = [element for snapshot in snapshots for element in snapshot.get('elements', [])
+              if element.get('name') in {'order', 'message'}]
     assert {field['name'] for field in fields}=={'order','message'} and all(field.get('value')=='' for field in fields),fields
     assert not any(t.get('output', {}).get('reason') == 'request_plan_conflict' for t in tools), tools
     if replay and len(turns)==3:

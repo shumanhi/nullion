@@ -16,7 +16,8 @@ PROGRESS_KIND = 'request_progress'
 OPERATION_KIND = 'operation_progress'
 _PROGRESS_PHASE_IDS = frozenset({'prepare', 'source', 'operation', 'phase-check-task-state',
     'phase-load-memory', 'phase-check-attachments', 'phase-select-tools', 'phase-build-context',
-    'phase-start-model', 'phase-process-results', 'phase-prepare-artifacts', 'phase-save-conversation',
+    'phase-start-model', 'phase-process-results', 'phase-research-followup', 'phase-final-answer',
+    'phase-prepare-artifacts', 'phase-save-conversation', 'phase-waiting-model',
     'phase-resume-approval'})
 SOURCE_ACTIVITY_PHASES = {
     'opening_browser': 'Opening the browser.',
@@ -204,7 +205,10 @@ class RequestProgress:
             'phase-select-tools': 'Preparing the tools for your request.',
             'phase-build-context': 'Preparing request context.',
             'phase-start-model': 'Planning the next step.',
+            'phase-waiting-model': 'Waiting for the model to respond.',
             'phase-process-results': 'Reviewing results and planning the next step.',
+            'phase-research-followup': 'Checking one more source before answering.',
+            'phase-final-answer': 'Preparing your answer.',
             'phase-prepare-artifacts': 'Preparing your response.',
             'phase-save-conversation': 'Finishing your response.',
         }

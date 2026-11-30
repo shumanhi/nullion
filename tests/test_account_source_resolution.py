@@ -1,5 +1,6 @@
 """Source naming does not require the user to identify an adapter/vendor."""
 import json
+from types import SimpleNamespace
 import pytest
 
 from nullion import turn_context_policy
@@ -58,6 +59,64 @@ def test_unselected_or_unverified_source_still_requires_numbered_choice(provider
     assert result.output["source_selection_required"] is True
     assert result.output["source_resolution_required"] is False
     assert not result.output["available_tools"]
+
+
+@pytest.mark.parametrize("prompt", ["Elijo la fuente primero.", "先に情報源を選びます。"])
+def test_explicit_choice_requires_input_even_without_connected_sources(monkeypatch, prompt):
+    monkeypatch.setattr(turn_context_policy, "_active_connector_provider_context", lambda: [])
+    scoped = ScopedTurnToolRegistry(registry(), evidence=build_turn_tool_evidence(
+        user_message=prompt, conversation_result=None))
+    result, widened = scoped.apply_scope_request(ToolInvocation("scope", "request_tool_scope", "web:1", {
+        "capabilities": ["connector"], "source_choice_requested": True, "source_choice_evidence": prompt,
+    }))
+    assert result.output["source_selection_required"] is True
+    assert result.output["source_choice_requested"] is True
+    assert not {"calendar_list", "email_search", "email_send"}.intersection(
+        spec.name for spec in widened.list_specs())
+
+
+@pytest.mark.parametrize("quote", ["", "先に情報源を選びます。"])
+def test_unverified_explicit_choice_keeps_the_existing_scope(provider, quote):
+    scoped = ScopedTurnToolRegistry(registry(), evidence=build_turn_tool_evidence(
+        user_message="私のメールを確認してください", conversation_result=None))
+    result, unchanged = scoped.apply_scope_request(ToolInvocation("scope", "request_tool_scope", "web:1", {
+        "capabilities": ["connector"], "source_choice_requested": True, "source_choice_evidence": quote,
+    }))
+    assert unchanged is scoped
+    assert result.status == "failed" and result.output["executed"] is False
+    assert result.output["reason"] == "source_choice_evidence_required"
+    assert result.output["recovery"]["retry_tool_name"] == "request_tool_scope"
+
+
+@pytest.mark.parametrize("arguments", [
+    {"tool_names": ["email_search"]},
+    {"source_user_requested": True},
+    {"scheduler_action": "mutate"},
+    {"tracking_mode": "clarify"},
+    {"connector_app_ids": ["google-mail"]},
+])
+def test_conflicting_scope_cannot_turn_a_question_into_an_action(provider, arguments):
+    prompt = "先に情報源を選びます。"
+    scoped = ScopedTurnToolRegistry(registry(), evidence=build_turn_tool_evidence(
+        user_message=prompt, conversation_result=None))
+    result, unchanged = scoped.apply_scope_request(ToolInvocation("scope", "request_tool_scope", "web:1", {
+        "capabilities": ["connector"], "source_choice_requested": True,
+        "source_choice_evidence": prompt, **arguments,
+    }))
+    assert unchanged is scoped
+    assert result.status == "failed" and result.output["executed"] is False
+    assert result.output["reason"] == "source_choice_scope_invalid"
+
+
+def test_explicit_choice_does_not_accept_composed_followup_context(provider):
+    context = "先に情報源を選びます。"
+    scoped = ScopedTurnToolRegistry(registry(), evidence=build_turn_tool_evidence(
+        user_message=context, conversation_result=SimpleNamespace(turn=SimpleNamespace(user_message="1"))))
+    result, unchanged = scoped.apply_scope_request(ToolInvocation("scope", "request_tool_scope", "web:1", {
+        "capabilities": ["connector"], "source_choice_requested": True, "source_choice_evidence": context,
+    }))
+    assert unchanged is scoped
+    assert result.status == "failed" and result.output["reason"] == "source_choice_evidence_required"
 
 
 def test_metadata_resolution_only_exposes_the_subsequently_selected_read(provider):

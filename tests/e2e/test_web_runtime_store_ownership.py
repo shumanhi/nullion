@@ -86,6 +86,57 @@ def test_web_chat_pins_runtime_store_while_status_sync_observes_external_write(t
     assert any(row.get('event_type')=='conversation.chat_turn' and row.get('artifact_paths') for row in events)
 
 
+@pytest.mark.parametrize("checkpoint_in_progress", [False, True])
+def test_dashboard_partial_reload_preserves_other_surface_audit_on_full_checkpoint(
+    tmp_path, monkeypatch, checkpoint_in_progress,
+):
+    from fastapi.testclient import TestClient
+    from nullion import chat_store, web_app
+    from nullion.approvals import create_permission_grant
+    from nullion.audit import make_audit_record
+    from nullion.cron_delivery import checkpoint_cron_delivery_records
+    from nullion.events import make_event
+    from nullion.policy import OPERATOR_PERMISSION_PRINCIPAL
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NULLION_ENV_FILE", str(tmp_path / "none.env"))
+    monkeypatch.setenv("NULLION_WEB_STATUS_CACHE_TTL_S", "0")
+    monkeypatch.setattr(chat_store, "_store", None)
+    path = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(path)
+    app = web_app.create_app(runtime, orchestrator=None, registry=ToolRegistry())
+
+    with TestClient(app) as client:
+        assert client.get("/api/status?full=1").status_code == 200
+        dashboard_store = runtime.store
+        writer = bootstrap_persistent_runtime(path)
+        payload = {"cron_id": "fixture", "delivery_channel": "telegram"}
+        event = make_event("cron.delivery.sent", "cron_scheduler", payload)
+        audit = make_audit_record("cron.delivery.sent", "cron_scheduler", payload)
+        writer.store.add_event(event)
+        writer.store.add_audit_record(audit)
+        checkpoint_cron_delivery_records(writer, events=(event,), audit_records=(audit,))
+
+        grant = create_permission_grant(approval_id="fixture-external", principal_id=OPERATOR_PERMISSION_PRINCIPAL,
+            permission="tool:fixture_only", granted_by="fixture", granted_at=datetime.now(UTC))
+        writer.store.add_permission_grant(grant)
+        writer.checkpoint(force=True)
+        if checkpoint_in_progress:
+            with runtime._checkpoint_lock:
+                assert client.get("/api/status?full=1").status_code == 200
+                assert runtime.store is dashboard_store
+        assert client.get("/api/status?full=1").status_code == 200
+        assert runtime.store is not dashboard_store
+        assert runtime.store.get_permission_grant(grant.grant_id) is not None
+
+        runtime.checkpoint(force=True)
+        restored = bootstrap_persistent_runtime(path).store
+        assert [row for row in restored.list_events() if row.event_id == event.event_id] == [event]
+        assert [row for row in restored.list_audit_records() if row.record_id == audit.record_id] == [audit]
+
+
 @pytest.mark.parametrize('slow_phase',['reload','maintenance'])
 def test_dashboard_checkpoint_read_keeps_health_requests_responsive(tmp_path,monkeypatch,slow_phase):
     """A delayed real SQLite reload must not occupy the ASGI event loop."""

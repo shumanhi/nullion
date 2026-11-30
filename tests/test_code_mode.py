@@ -582,6 +582,18 @@ def test_session_journal_claims_and_owner_are_durable(tmp_path):
     with pytest.raises(ValueError):SessionJournal({**state,'principal_id':'another'}).read(record['id'])
 
 
+def test_terminal_session_cleanup_ignores_only_an_absent_record():
+    from nullion.code_mode_sessions import SessionJournal
+
+    state = {'principal_id': 'owner', 'conversation_id': 'web:owned', 'user_message': '確認'}
+    code_mode.finish_request({**state, 'code_mode_session_id': 'missing'})
+
+    record = SessionJournal(state).create()
+    with pytest.raises(ValueError, match='code_mode_session_owner_mismatch'):
+        code_mode.finish_request({**state, 'principal_id': 'foreign', 'code_mode_session_id': record['id']})
+    assert SessionJournal(state).read(record['id']) == record
+
+
 @pytest.mark.parametrize("status, principal, context, kept", [
     ("pending", "owner", {"conversation_id": "web:owned"}, True),
     ("approved", "owner", {"trigger_flow": {"conversation_id": "web:owned"}}, True),
@@ -684,6 +696,80 @@ def test_failed_write_cannot_be_repeated_by_a_repair_program(monkeypatch):
     repaired=code_mode.execute_if_selected(state,[block('retry')],execute=uncertain)
     assert repaired['tool_results'][-1].output['reason']=='code_mode_unknown_write_outcome'
     assert calls==['write']
+
+
+@pytest.mark.parametrize('unrelated_receipt', [False, True])
+def test_missing_read_receipt_keeps_saved_observations(monkeypatch, unrelated_receipt):
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    reg = registry()
+    state = {'tool_registry': reg, 'messages': []}
+    code_mode.offer_code_mode(reg.list_tool_definitions(), reg, state=state)
+    calls = []
+
+    def dispatch(state, blocks):
+        args = blocks[0]['input']
+        calls.append(args)
+        if not args.get('missing'):
+            return execute(state, blocks)
+        if unrelated_receipt:
+            state.setdefault('invocation_metadata', {})['unrelated'] = {'tool_use_id': 'another-call'}
+            return {'tool_results': [*state.get('tool_results', ()),
+                                     ToolResult('unrelated', 'read', 'completed', {'number': 99})]}
+        return {}
+
+    first = code_mode.execute_if_selected(state, [{'type': 'tool_use', 'name': 'code_mode', 'id': 'initial',
+        'input': {'tool_names': ['read'], 'code': "saved = call_tool('read', {})\ncall_tool('read', {'missing': True})"}}],
+        execute=dispatch)
+    lost, summary = first['tool_results'][-2:]
+    assert lost.tool_name == 'read' and lost.status == 'failed'
+    assert lost.output['reason'] == 'code_mode_native_receipt_missing'
+    assert lost.output['execution_state'] == 'unknown'
+    assert summary.output['reason'] == 'code_mode_operation_stopped'
+    repaired = code_mode.execute_if_selected(first, [{'type': 'tool_use', 'name': 'code_mode', 'id': 'continue',
+        'input': {'tool_names': [], 'code': "saved['output']['number']"}}], execute=dispatch)
+    assert repaired['tool_results'][-1].output['value'] == 7
+    assert calls == [{}, {'missing': True}]
+
+
+def test_exact_child_receipt_precedes_uncorrelated_same_tool_recovery(monkeypatch):
+    def dispatch(state, blocks):
+        update = execute(state, blocks)
+        update['tool_results'].append(ToolResult('uncorrelated', 'read', 'completed', {'number': 99}))
+        return update
+
+    summary = run("call_tool('read', {})['output']['number']", monkeypatch, executor=dispatch)['tool_results'][-1]
+    assert summary.status == 'completed' and summary.output['value'] == 7
+
+
+def test_missing_write_receipt_cannot_be_replayed_and_preserves_prior_reads(monkeypatch):
+    from nullion.tools import ToolInvocation
+
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    reg = registry()
+    state = {'tool_registry': reg, 'messages': []}
+    code_mode.offer_code_mode(reg.list_tool_definitions(), reg, state=state)
+    calls = []
+
+    def dispatch(state, blocks):
+        name = blocks[0]['name']
+        calls.append(name)
+        return {} if name == 'write' else execute(state, blocks)
+
+    first = code_mode.execute_if_selected(state, [{'type': 'tool_use', 'name': 'code_mode', 'id': 'initial',
+        'input': {'tool_names': ['read', 'write'],
+                  'code': "saved = call_tool('read', {})\ncall_tool('write', {}, on_error='return')\ncall_tool('read', {})"}}],
+        execute=dispatch)
+    lost = first['tool_results'][-2]
+    assert lost.tool_name == 'write' and lost.output['execution_state'] == 'unknown'
+    denied = code_mode.unconfirmed_write_retry(ToolInvocation('retry', 'write', 'test', {}), {}, first['tool_results'])
+    assert denied.output['reason'] == 'code_mode_unknown_write_outcome'
+    retried = code_mode.execute_if_selected(first, [{'type': 'tool_use', 'name': 'code_mode', 'id': 'repeat',
+        'input': {'tool_names': ['write'], 'code': "call_tool('write', {})"}}], execute=dispatch)
+    assert retried['tool_results'][-1].output['reason'] == 'code_mode_unknown_write_outcome'
+    repaired = code_mode.execute_if_selected(retried, [{'type': 'tool_use', 'name': 'code_mode', 'id': 'continue',
+        'input': {'tool_names': [], 'code': "saved['output']['number']"}}], execute=dispatch)
+    assert repaired['tool_results'][-1].output['value'] == 7
+    assert calls == ['read', 'write']
 
 
 def test_scope_recovery_receipt_cannot_mask_failed_native_operation(monkeypatch):
@@ -1122,6 +1208,56 @@ def test_native_snapshot_observation_paths_resolve_against_original_receipt():
     assert 'https://example.test/form' in str(inspect_retained(request, [native]))
 
 
+def test_compact_handoff_keeps_late_native_controls_and_original_pointers():
+    from nullion.code_mode import _project_browser_snapshot
+
+    def button(index):
+        return {"element_id": f"n-{index}", "visible": True, "role": "button", "text": "項目" * 40}
+
+    controls = [button(index) for index in range(100)]
+    controls[1] = {**controls[1], "disabled": True, "role": "combobox"}
+    controls += [
+        {**button(100), "text": "日付を設定", "aria_haspopup": "dialog"},
+        {"element_id": "n-101", "role": "combobox", "visible": True, "label": "受付窓口"},
+    ]
+    capture = {
+        "session_id": "tab-1",
+        "native_interaction": {"session_id": "tab-1", "action_tools": {"select": "browser_select_combobox", "click": "browser_click_id"}},
+        "snapshot": {"url": "https://example.test/options", "elements": controls},
+    }
+    view = _project_browser_snapshot(capture, budget=1200)
+    rows = view["snapshot"]["elements"]
+    assert [(row["element_id"], row["source_pointer"]) for row in rows[:2]] == [
+        ("n-101", "/snapshot/elements/101"), ("n-100", "/snapshot/elements/100"),
+    ]
+    assert view["snapshot"]["shown_element_count"] < len(controls)
+    assert capture["snapshot"]["elements"][101]["label"] == rows[0]["label"]
+    repeated_view = _project_browser_snapshot(view, budget=1100)
+    assert repeated_view["snapshot"]["elements"][0]["source_pointer"] == "/snapshot/elements/101"
+
+
+def test_open_interaction_controls_survive_the_snapshot_budget():
+    from nullion.code_mode import _project_browser_snapshot
+
+    crowded = [{"element_id": f"n-{i}", "role": "button", "text": "別の操作" * 40, "visible": True}
+               for i in range(100)]
+    opened = [
+        {"element_id": "next", "role": "button", "label": "次へ", "visible": True,
+         "interaction_group": "2026年12月", "in_interaction_group": True},
+        {"element_id": "date", "role": "gridcell", "label": "2026年12月5日", "visible": True,
+         "interaction_group": "2026年12月", "in_interaction_group": True},
+    ]
+    capture = {
+        "session_id": "tab-1",
+        "native_interaction": {"session_id": "tab-1", "action_tools": {"click": "browser_click_id"}},
+        "snapshot": {"url": "https://example.test/calendar", "elements": crowded + opened},
+    }
+    rows = _project_browser_snapshot(capture, budget=1000)["snapshot"]["elements"]
+    assert [row["element_id"] for row in rows[:2]] == ["date", "next"]
+    assert rows[0]["source_pointer"] == "/snapshot/elements/101"
+    assert rows[0]["interaction_group"] == "2026年12月"
+
+
 def test_pre_execution_policy_denial_does_not_mark_a_write_uncertain():
     from nullion.tools import ToolInvocation
 
@@ -1130,3 +1266,24 @@ def test_pre_execution_policy_denial_does_not_mark_a_write_uncertain():
     denied = ToolResult('first-attempt', 'write', 'denied', {'reason': 'boundary_denied'})
     assert not code_mode.remember_unconfirmed_write(denied, spec, invocation.arguments)
     assert code_mode.unconfirmed_write_retry(invocation, invocation.arguments, [denied]) is None
+
+
+def test_native_producer_path_is_citable_before_delivery_descriptors_exist():
+    from nullion.code_mode import _native_artifact_receipts
+
+    path = "/workspace/成果.pdf"
+    output = {
+        "artifact_path": path,
+        "action_receipt": {"type": "action_receipt", "action": "pdf_create", "object_id": path},
+    }
+    trusted = ToolResult("producer", "pdf_create", "completed", output, response_requirements={
+        "_native_artifact_media": {"version": 1, "extension": ".pdf", "required": False},
+    })
+    scripted = ToolResult("scripted", "code_mode", "completed", output)
+    rows, omitted = _native_artifact_receipts([trusted, scripted])
+    assert omitted == 0
+    assert rows == [{
+        "invocation_id": "producer",
+        "artifact": {"path": path, "name": "成果.pdf", "role": "deliverable"},
+        "inspection_reference": {"invocation_id": "producer", "json_pointer": "/artifact_path"},
+    }]

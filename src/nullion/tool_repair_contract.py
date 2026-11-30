@@ -5,6 +5,22 @@ from collections.abc import Mapping
 MAX_UNEXECUTED_PLAN_REVISIONS = 3
 
 
+def terminally_unavailable_tool_names(tool_results):
+    """Native terminal failures persist across scope discovery within one request."""
+    from nullion.tools import normalize_tool_status
+
+    unavailable = set()
+    for result in tool_results or ():
+        output = result.output if isinstance(result.output, Mapping) else {}
+        status = normalize_tool_status(result.status)
+        if status == 'completed':
+            unavailable.discard(result.tool_name)
+        elif (status == 'failed' and output.get('failure_scope') == 'tool'
+              and output.get('terminal_user_action_required') is True):
+            unavailable.add(result.tool_name)
+    return unavailable
+
+
 def unresolved_plan_revision_count(results, tool_name):
     """Changed arguments are proposals, not execution progress."""
     count = 0
@@ -56,6 +72,21 @@ def resolve_plan_revisions(results, completed, *, preflight_proceeded: bool) -> 
             previous.recovered_by = (completed.invocation_id,)
 
 
+def prerequisite_recovery_tools(result: object) -> tuple[str, ...]:
+    """Recognize a structured discovery prerequisite before a call ran."""
+    output = getattr(result, 'output', None)
+    if (getattr(result, 'status', None) != 'failed' or not isinstance(output, Mapping)
+            or output.get('executed') is not False or output.get('terminal_user_action_required') is True):
+        return ()
+    recovery = output.get('recovery')
+    if not isinstance(recovery, Mapping) or recovery.get('kind') != 'discover_source':
+        return ()
+    names = recovery.get('tool_names')
+    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) and name.strip() for name in names):
+        return ()
+    return tuple(names)
+
+
 def tool_repair_kind(result: object) -> str | None:
     if getattr(result, "status", None) not in {"failed", "denied"}:
         return None
@@ -89,10 +120,20 @@ def tool_repair_kind(result: object) -> str | None:
             and getattr(result, "tool_name", None) == "terminal_exec" and output.get("command_executed") is False
             and recovery.get("approval_bypass") is False):
         return kind
-    if kind == "inspect_page" and output.get("reason") == "browser_condition_unmet":
+    if kind == "inspect_page" and (output.get("reason") == "browser_condition_unmet"
+            or output.get("reason") == "browser_script_error"
+            and getattr(result, "tool_name", None) == "browser_run_js"
+            and output.get("execution_state") == "unknown"):
         tools = recovery.get("required_tool_names")
         if isinstance(tools, list) and tools and all(isinstance(name, str) and name.strip() for name in tools):
             return kind
+    if (kind == "repair_existing_artifact" and output.get("reason") == "artifact_page_count_mismatch"
+            and getattr(result, "tool_name", None) in {"pdf_create", "pdf_edit"}
+            and recovery.get("approval_bypass") is False
+            and isinstance(output.get("path"), str) and output["path"] == recovery.get("path")
+            and type(output.get("expected_page_count")) is int
+            and output["expected_page_count"] == recovery.get("expected_page_count")):
+        return kind
     if kind == "repair_precondition" and output.get("reason") == "tool_precondition_unmet":
         tools = recovery.get("required_tool_names")
         if isinstance(tools, list) and tools and all(isinstance(name, str) and name.strip() for name in tools):

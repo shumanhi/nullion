@@ -6,6 +6,7 @@ import threading
 import time
 import zipfile
 from io import BytesIO
+from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -1300,7 +1301,10 @@ def test_exact_cron_approval_uses_workflow_deadline(monkeypatch):
         def expect_response(self, predicate, *, timeout):
             assert timeout == 75_000
             response = SimpleNamespace(url=f"{base}/api/approve/{approval_id}",
-                request=SimpleNamespace(method="POST"), ok=True, json=lambda: response_body)
+                request=SimpleNamespace(method="POST"), status=503, ok=False)
+            assert not predicate(response)
+            response = SimpleNamespace(url=f"{base}/api/approve/{approval_id}",
+                request=SimpleNamespace(method="POST"), status=200, ok=True, json=lambda: response_body)
             assert predicate(response)
             yield SimpleNamespace(value=response)
 
@@ -1308,5 +1312,125 @@ def test_exact_cron_approval_uses_workflow_deadline(monkeypatch):
     page.request = SimpleNamespace(get=lambda url, **kwargs: SimpleNamespace(
         ok=True, json=lambda: {"approvals": [pending]}))
     monkeypatch.setattr(matrix, "time", SimpleNamespace(monotonic=lambda: 25))
-    assert matrix.approve_owned_cron_delete(page, pending, base, "cron-fixture", deadline=100) == response_body["resume"]
+    assert matrix.approve_owned_cron_delete(page, pending, base, "cron-fixture",
+        conversation="web:live-ui-audit:fixture", deadline=100) == response_body["resume"]
     assert page.clicked
+
+
+def test_stage_mini_agent_evidence_uses_native_bridge(monkeypatch, tmp_path):
+    from scripts import live_stage_http
+
+    probe = live_stage_chat_contract_probe
+    conversation_id = "web:live-stage-contract:fixture:1:0"
+    database = tmp_path / "runtime.db"
+    connection = tmp_path / "connection.json"
+    connection.write_text('{"port": 12345, "token": "test-token"}')
+    monkeypatch.setenv("NULLION_LIVE_RUNTIME_DB", str(database))
+    monkeypatch.setenv("NULLION_LIVE_NATIVE_EVIDENCE_CONNECTION", str(connection))
+
+    def native_read(request, **_kwargs):
+        assert request.full_url.endswith(
+            "/mini-agent-runs?conversation_id=web%3Alive-stage-contract%3Afixture%3A1%3A0"
+        )
+        assert request.get_header("Authorization") == "Bearer test-token"
+        return {
+            "conversation_id": conversation_id,
+            "runs": [{"capsule_id": "group-1", "status": "completed"}],
+        }
+
+    monkeypatch.setattr(live_stage_http, "read_json", native_read)
+    assert probe._mini_agent_runs_for_conversation(database, conversation_id) == [
+        {"capsule_id": "group-1", "status": "completed"}
+    ]
+
+
+def test_native_mini_agent_lookup_limits_records_to_exact_conversation(tmp_path):
+    import json
+    import sqlite3
+
+    probe = live_stage_chat_contract_probe
+    database = tmp_path / "runtime.db"
+    conversation_id = "web:live-stage-contract:fixture:1:0"
+    runs = [
+        {"capsule_id": "self", "status": "completed", "metadata": {"conversation_id": conversation_id}},
+        {"capsule_id": "linked", "status": "completed", "metadata": {}},
+        {"capsule_id": "unrelated", "status": "completed", "metadata": {"conversation_id": "different"}},
+    ]
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE mini_agent_runs (payload TEXT, updated_at INTEGER)")
+        db.executemany("INSERT INTO mini_agent_runs VALUES (?, ?)",
+                       [(json.dumps(run), index) for index, run in enumerate(runs)])
+
+    assert probe._local_mini_agent_runs_for_conversation(database, conversation_id, {"linked", "unrelated"}) == runs[:2]
+
+
+def test_stage_mini_agent_bridge_queries_native_sqlite_and_checks_ownership(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    import subprocess
+    import sys
+    import time
+    import urllib.parse
+    import urllib.request
+
+    probe = live_stage_chat_contract_probe
+    database = tmp_path / ".nullion-stage" / "runtime.db"
+    database.parent.mkdir()
+    conversation_id = "web:live-stage-contract:fixture:1:0"
+    owned = {"capsule_id": "owned", "status": "completed", "metadata": {"conversation_id": conversation_id}}
+    legacy = {"capsule_id": "legacy", "status": "completed", "metadata": {}}
+    foreign = {"capsule_id": "foreign", "status": "pending", "metadata": {"conversation_id": "web:other"}}
+    arbitrary = {"capsule_id": "arbitrary", "status": "failed", "metadata": {}}
+    turn = {"conversation_id": conversation_id, "event_type": "conversation.chat_turn", "tool_results": [
+        {"tool_name": tool, "status": "completed", "output": {"task_group_id": group}}
+        for tool, group in (("Mini-Agents", "legacy"), ("Mini-Agents", "foreign"), ("code_mode", "arbitrary"))
+    ]}
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE conversation_events (payload TEXT, updated_at INTEGER)")
+        db.execute("INSERT INTO conversation_events VALUES (?, 1)", (json.dumps(turn),))
+        db.execute("CREATE TABLE mini_agent_runs (payload TEXT, updated_at INTEGER)")
+        db.executemany("INSERT INTO mini_agent_runs VALUES (?, ?)", [
+            (json.dumps(run), index) for index, run in enumerate((owned, legacy, foreign, arbitrary))
+        ])
+    connection = tmp_path / "connection.json"
+    monkeypatch.setenv("NULLION_LIVE_RUNTIME_DB", str(database))
+    monkeypatch.setenv("NULLION_LIVE_NATIVE_EVIDENCE_CONNECTION", str(connection))
+    script = (
+        "from pathlib import Path; import sys; "
+        "home = Path(sys.argv.pop(1)); Path.home = staticmethod(lambda: home); "
+        "from live_stage_evidence_server import main; main()"
+    )
+    scripts = Path(probe.__file__).resolve().parent
+    with subprocess.Popen([sys.executable, "-c", script, str(tmp_path), "--connection-file", str(connection)],
+                          cwd=scripts) as process:
+        try:
+            deadline = time.monotonic() + 5
+            while (not connection.is_file() or not connection.stat().st_size) and time.monotonic() < deadline:
+                assert process.poll() is None
+                time.sleep(0.02)
+            settings = json.loads(connection.read_text())
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{settings['port']}/mini-agent-runs?"
+                + urllib.parse.urlencode({"conversation_id": conversation_id}),
+                headers={"Authorization": "Bearer " + settings["token"]},
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                result = json.load(response)
+            assert result == {"conversation_id": conversation_id, "runs": [
+                {"capsule_id": "owned", "status": "completed"},
+                {"capsule_id": "legacy", "status": "completed"},
+            ]}
+        finally:
+            process.terminate()
+
+
+def test_available_mini_agent_tools_do_not_count_as_executed(monkeypatch):
+    probe = live_stage_chat_contract_probe
+    monkeypatch.setattr(probe, "_conversation_event_payloads", lambda *_a, **_k: [])
+    monkeypatch.setattr(probe, "_runtime_event_payloads", lambda *_a, **_k: [])
+
+    def availability_is_not_an_invocation(*_args, **_kwargs):
+        raise AssertionError("An availability record was requested for invocation proof")
+
+    monkeypatch.setattr(probe, "_mini_agent_runs_for_conversation", availability_is_not_an_invocation)
+    assert probe._event_tool_names(None, "web:fixture", since_created_at="2026-01-01T00:00:00+00:00") == set()

@@ -55,7 +55,7 @@ def test_absolute_alert_recovers_large_link_index_and_delivers_only_confirmation
         if state.phase in (4, 6):
             return use('create_live_tracker', {'name': 'Recuperación', 'duration_seconds': 86400,
                 'interval_seconds': 1800, 'stop_after_match': True, 'probe': [probe],
-                'matcher': {'kind': 'semantic', 'history_mode': 'records',
+                'matcher': {'kind': 'semantic', 'history_mode': 'current',
                             'instruction': 'Avisar solo cuando la página confirme que el servicio se ha restablecido.'}})
         return text('Seguimiento activo.')
     # Select the lossless text projection only after the first admission fails.

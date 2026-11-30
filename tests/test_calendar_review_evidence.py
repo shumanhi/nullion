@@ -74,3 +74,21 @@ def test_selected_match_preview_does_not_hide_that_more_events_matched(monkeypat
     assert result.output['selected_result_count']==4 and result.output['selected_results_truncated'] is True
     assert len(result.output['selected_results'])==3 and len(result.output['results'])==4
     assert _completion_review_evidence_result_is_positive(result)
+
+
+
+def test_artifact_calendar_context_keeps_timed_and_all_day_records():
+    from nullion.source_link_state import calendar_context
+    from nullion.tools import ToolResult
+
+    receipt = ToolResult('cal', 'calendar_list', 'completed', {'results': [
+        {'summary': '予約', 'start': {'dateTime': '2026-11-22T10:00:00-05:00'},
+         'end': {'dateTime': '2026-11-22T12:30:00-05:00'}},
+        {'summary': '祝日', 'start': {'date': '2026-11-23'}, 'end': {'date': '2026-11-24'}},
+        {'summary': '不明', 'start': 'not a timestamp'},
+    ]})
+    rows = calendar_context([receipt], include_times=True)
+    assert [(row['summary'], row['start'], row['end']) for row in rows] == [
+        ('予約', '2026-11-22T10:00:00-05:00', '2026-11-22T12:30:00-05:00'),
+        ('祝日', '2026-11-23', '2026-11-24'),
+    ]

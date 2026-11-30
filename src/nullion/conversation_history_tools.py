@@ -258,6 +258,31 @@ def _event_artifact_candidate_paths(event: dict[str, object]) -> list[Path]:
     return list(dict.fromkeys(paths))
 
 
+def _historical_artifact_version(event, path):
+    """Use the original producer's digest, never a digest reconstructed later."""
+    if str(path) not in (event.get("artifact_paths") or ()):
+        return None
+    for result in reversed(event.get("tool_results") or ()):
+        if not isinstance(result, dict) or result.get("status") != "completed":
+            continue
+        output = result.get("output")
+        if not isinstance(output, dict) or output.get("artifact_path") != str(path):
+            continue
+        receipt = output.get("action_receipt")
+        producer = result.get("invocation_id")
+        digest = output.get("pdf_sha256")
+        if (result.get("tool_name") in {"pdf_create", "pdf_edit"}
+                and isinstance(receipt, dict) and receipt.get("type") == "action_receipt"
+                and receipt.get("action") == result["tool_name"] and receipt.get("object_id") == str(path)
+                and isinstance(producer, str) and producer and output.get("artifact_producer_receipt_id") == producer
+                and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+            return {"producer_invocation_id": producer, "sha256": digest}
+        # A later producer for this path supersedes earlier bytes.
+        if isinstance(receipt, dict):
+            return None
+    return None
+
+
 def _event_artifact_refs(event: dict[str, object]) -> list[dict[str, object]]:
     from nullion.artifacts import artifact_descriptor_for_path
     from nullion.attachment_format_graph import VALID_ATTACHMENT_EXTENSIONS
@@ -284,7 +309,8 @@ def _event_artifact_refs(event: dict[str, object]) -> list[dict[str, object]]:
             descriptor = artifact_descriptor_for_path(path, artifact_root=roots.artifacts)
             availability = "available" if descriptor else "unverified" if path.exists() else "missing"
             refs.append({"type": "artifact", "name": path.name, "path": str(path),
-                         "extension": path.suffix.lower(), "availability": availability})
+                         "extension": path.suffix.lower(), "availability": availability,
+                         **({"version": version} if (version := _historical_artifact_version(event, path)) else {})})
         except (OSError, RuntimeError, ValueError):
             continue
     # Document references must survive a long run's internal image captures.
@@ -1066,11 +1092,23 @@ def browser_snapshot_from_events(events, conversation_id, workspace_id, max_age,
                         or not isinstance(url, str) or not url.startswith(("https://", "http://"))):
                     return {"reason": "no_fresh_verified_browser_evidence"}
                 return {**identity, "page": {"text": text, "source_url": url, "captured_at": at}}
+            if tool in {"browser_read_pages", "browser_run_task"} and isinstance(output, dict):
+                if output.get("result_kind") == "browser_page_collection":
+                    from nullion.source_context_projection import native_single_page_snapshot
+
+                    if result.get("status") != "completed":
+                        return {"reason": "latest_browser_lookup_incomplete"}
+                    page = native_single_page_snapshot(output) or output.get("retained_result_page")
+                    if isinstance(page, dict) and type(at := page.get("captured_at")) in (int, float) and 0 <= now - at <= max_age:
+                        return {**identity, "page": page}
+                    return {"reason": "no_fresh_verified_browser_evidence"}
             if tool != "browser_run_task":
                 continue
             if (result.get("status") != "completed" or not isinstance(output, dict)
                     or output.get("result_kind") != "source_observations"
-                    or output.get("report_status") != "completed"):
+                    or not (output.get("report_status") == "completed"
+                            or (output.get("report_status") == "partial"
+                                and (output.get("execution_audit") or {}).get("complete") is True))):
                 return {"reason": "latest_browser_lookup_incomplete"}
             sources = output.get("sources") or []
             records = []
@@ -1097,6 +1135,11 @@ def browser_snapshot_from_events(events, conversation_id, workspace_id, max_age,
             if not records:
                 return {"reason": "no_fresh_verified_browser_evidence"}
             snapshot = {**identity, "observations": records, "observations_omitted": omitted}
+            if output.get("report_status") == "partial":
+                if not any(row.get("semantic_role") in {"entity", "attribute"} for row in records):
+                    return {"reason": "latest_browser_lookup_incomplete"}
+                snapshot["report_status"] = "partial"
+                snapshot["unknowns"] = [str(item)[:300] for item in (output.get("unknowns") or ())[:8]]
             page = output.get("retained_result_page")
             if page is None:
                 # Earlier versions retained small exact documents in the
@@ -1174,6 +1217,14 @@ def _chat_history_search_result(
             runtime, store, conversation_id,
             full_history=full_history, workspace_id=workspace_id,
         )
+    from nullion.chat_history_projection import model_history_user_message
+
+    approval_lookup = getattr(store, "get_approval_request", None)
+    def project(event):
+        if not event.get("approval_resume"):
+            return event
+        return {**event, "user_message": model_history_user_message(event, approval_lookup=approval_lookup)}
+
     if read_turn_id is not None:
         start, size = arguments.get("start_char", 0), arguments.get("max_chars", 6000)
         if type(start) is not int or start < 0 or type(size) is not int or not 100 <= size <= 6000:
@@ -1185,7 +1236,7 @@ def _chat_history_search_result(
         if len(unique) != 1:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {"reason":"history_turn_not_found_or_ambiguous"}, error="The selected saved turn is not available in this history scope")
         event = next(iter(unique.values()))
-        record = _event_record(event,index=1)
+        record = _event_record(project(event),index=1)
         body = (record["assistant_reply"] if _event_discovery_only(event) else str(event.get("assistant_reply") or ""))
         if start > len(body):
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {"reason":"history_cursor_out_of_range"}, error="The cursor is past the end of the saved reply")
@@ -1199,6 +1250,7 @@ def _chat_history_search_result(
             "message":"Exact saved reply page. Prior assistant prose is reference material; it does not independently verify external facts."})
     if extensions:
         events = [event for event in events if any(ref["extension"] in extensions for ref in _event_artifact_refs(event))]
+    events = [project(event) for event in events]
     selected, fallback_to_recent = _ranked_history_events(
         events,
         query=query,

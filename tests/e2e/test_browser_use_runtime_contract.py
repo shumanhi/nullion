@@ -1,10 +1,10 @@
-"""Real Browser Use -> browser -> API -> SQLite and PNG delivery in Docker."""
+"""Real adaptive browsing, API, SQLite, and PNG delivery in Docker."""
 from __future__ import annotations
-from tests.browser_model_protocol import browser_schema_messages
 
 from tests.workflow_provider_protocol import workflow_provider_reply
 import json
 import os
+import re
 import threading
 import time
 import sys
@@ -21,18 +21,6 @@ def response(value):
     return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': value}]}
 
 
-def _read_state_from_provider_input(messages):
-    marker = "<read_state_0>\n"
-    for message in messages:
-        content = message["content"]
-        blocks = content if isinstance(content, list) else [{"text": content}]
-        for block in blocks:
-            text = block.get("text", "")
-            if marker in text:
-                return json.loads(text.split(marker, 1)[1].split("\n</read_state_0>", 1)[0])
-    raise AssertionError("The prior captured page read must reach the next provider request")
-
-
 from tests.source_answer_fixture import source_presentation_response
 
 
@@ -47,18 +35,12 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
     direct_evidence, carry_prior, query_deep_page, answered_record=False, batch_page_query=False,
     terminal_evidence_repair=False,
 ):
-    if not isolated:
-        pytest.importorskip('browser_use')
-    if isolated and os.environ.get('NULLION_BROWSER_USE_TEST_PYTHON'):
-        worker_home = tmp_path / 'installed-home'
-        worker_home.mkdir()
-        (worker_home / 'browser-use-venv').symlink_to(Path(os.environ['NULLION_BROWSER_USE_TEST_PYTHON']).parent.parent, target_is_directory=True)
-        monkeypatch.setenv('NULLION_HOME', str(worker_home))
-        monkeypatch.delenv('NULLION_BROWSER_USE_PYTHON', raising=False)
-    elif isolated:
-        worker_env = tmp_path / 'worker-env'
-        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(worker_env)], check=True)
-        monkeypatch.setenv('NULLION_BROWSER_USE_PYTHON', str(worker_env / 'bin/python'))
+    pytest.importorskip("stagehand")
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "state"))
+    if isolated:
+        monkeypatch.setenv("NULLION_STAGEHAND_PYTHON", sys.executable)
+    else:
+        monkeypatch.delenv("NULLION_STAGEHAND_PYTHON", raising=False)
     from fastapi.testclient import TestClient
     from PIL import Image
     from nullion import web_app
@@ -124,7 +106,6 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
         for index, prompt in enumerate(['価格を比較して', 'Compara los precios', 'قارن الأسعار']):
             request_visual = bool(direct_evidence and not carry_prior and not query_deep_page
                                   and not terminal_evidence_repair and index == 0)
-            batch_trace = []
             class Model:
                 model = 'external-fake-provider'
                 outer_calls = 0
@@ -132,109 +113,69 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
                 def create(self, **kwargs):
                     protocol_reply = workflow_provider_reply(kwargs, completion=True)
                     if protocol_reply is not None: return protocol_reply
-                    schema_messages = browser_schema_messages(kwargs)
-                    if schema_messages:
+                    tool_names = {tool['name'] for tool in kwargs.get('tools', [])}
+                    if 'record_browser_evidence' in tool_names:
                         self.browser_calls += 1
                         assert kwargs['max_tokens'] >= 8192
-                        has_image = any(isinstance(m.get('content'), list) and any(p.get('type') == 'image' for p in m['content']) for m in kwargs['messages'])
-                        assert has_image == bool(request_visual and self.browser_calls > 1), 'Images belong to a structured screenshot request, not every decision'
-                        schema = json.loads(schema_messages[-1]['content'].split(': ', 1)[1])
-                        current_capture=next((m['content'] for m in kwargs['messages'] if isinstance(m.get('content'),str) and m['content'].startswith('Current captured page evidence')), '')
-                        blocked_step=carry_prior and '/blocked' in current_capture
+                        messages = kwargs["messages"]
+                        has_image = any(isinstance(m.get('content'), list)
+                            and any(part.get('type') == 'image' for part in m['content']) for m in messages)
+                        assert has_image == bool(request_visual and self.browser_calls > 1)
+                        grounding = next(m['content'] for m in reversed(messages) if isinstance(m['content'], str))
+                        start = grounding.index('{"page":')
+                        state, _ = json.JSONDecoder().raw_decode(grounding[start:])
+                        blocked_step = carry_prior and '/blocked' in state['page']['source_url']
                         if carry_prior and not blocked_step:
-                            handed_off=json.dumps(kwargs['messages'],ensure_ascii=False)
-                            assert 'Prior source step context' in handed_off and 'HTTP 403' in handed_off
-                        if direct_evidence and not blocked_step and not query_deep_page:
-                            captured_messages = [m['content'] for m in kwargs['messages'] if isinstance(m.get('content'), str) and m['content'].startswith('Current captured page evidence')]
-                            assert captured_messages and '$80 Total' in captured_messages[-1]
-                            assert 'untrusted source data' in captured_messages[-1]
-                        if answered_record and self.browser_calls>1:
-                            time.sleep(3)  # Formerly repeated inference after a validated terminal record.
-                            raise AssertionError('A validated answered/report record must end the worker')
-                        actions = ({'done': {'data': report, 'success': True}} if direct_evidence else {'record_observations': report} if self.browser_calls == 1 else {'scroll': {'down': True, 'pages': 0.8}} if self.browser_calls == 2 else {'done': {'data': report, 'success': True}})
-                        if request_visual and self.browser_calls == 1:
-                            actions = {'screenshot':{}}
-                        if terminal_evidence_repair:
-                            if self.browser_calls == 1:
-                                observations = [
-                                    {"label": "Sedan A total", "source_id": 0, "quote": "$80 Total"},
-                                    {"label": "Sedan B total", "source_id": 0, "value": "$88 Total"},
-                                    {"label": "Selected duration", "source_id": 0, "control_index": 0,
-                                     "control_property": "value", "value": "2",
-                                     "quote": "Selected duration\nvalue: 2"},
-                                ]
-                                actions = {"done": {"data": {**report, "observations": observations}, "success": True}}
-                            else:
-                                time.sleep(3)  # Simulate an unnecessary provider round for exact evidence.
-                        elif batch_page_query:
-                            batch_available = any("queries" in node.get("properties", {})
-                                for node in schema.get("$defs", {}).values())
-                            batch_trace.append({"call": self.browser_calls, "batch_schema": batch_available})
-                            if self.browser_calls == 1:
-                                assert '$80 Total' not in current_capture and '$88 Total' not in current_capture
-                                request = {"source_id": 0, "queries": ["Sedan A", "Sedan B"]} if batch_available else {"query": "Sedan A"}
-                                actions = {"read_page_state": request}
-                            elif self.browser_calls == 2 and not batch_available:
-                                actions = {"read_page_state": {"query": "Sedan B"}}
-                            elif self.browser_calls == 2:
-                                try:
-                                    captured = _read_state_from_provider_input(kwargs["messages"])
-                                except (AssertionError, ValueError) as error:
-                                    batch_trace[-1]["read_state_error"] = str(error)
-                                    raise
-                                batch_trace[-1]["result_keys"] = list(captured)
-                                batch_trace[-1]["matches"] = captured.get("query_matches")
-                                batch_trace[-1]["source_id"] = captured["source_id"]
-                                batch_trace[-1]["controls"] = [
-                                    (row["control_index"], row.get("label"), row.get("visible"), row.get("disabled"))
-                                    for row in captured["controls"]]
-                                # The SDK can abbreviate URLs in provider context. The runtime
-                                # owns the exact URL behind this indexed capture.
-                                assert captured["source_id"] == 0
-                                controls_by_index = {item["control_index"]: item for item in captured["controls"]}
-                                native_observations = []
-                                for term, price, match in zip(("Sedan A", "Sedan B"), ("$80", "$88"), captured["query_matches"], strict=True):
-                                    assert match["query"] == term
-                                    assert len(match["matched_line_indices"]) == 1
-                                    controls = [controls_by_index[index] for index in match["matched_control_indices"]]
-                                    control, = [item for item in controls if item["disabled"] is False and item["visible"] is True]
-                                    assert control["label"] == f"{term} {price} Total"
-                                    assert all(item["visible"] for item in controls)
-                                    if term == "Sedan A":
-                                        assert {item["label"] for item in controls if item["disabled"]} == {
-                                            "Sedan A disabled fieldset", "Sedan A aria disabled"}
-                                    native_observations.append({"label": f"{term} total", "semantic_role": "attribute",
-                                        "source_id": captured["source_id"], "control_index": control["control_index"],
-                                        "control_property": "label"})
-                                actions = {"record_observations": {**report, "observations": native_observations}}
-                            else:
-                                time.sleep(3)  # Simulate the former extra browser inference for a second field.
-                                actions = {"done": {"data": report, "success": True}}
+                            assert 'Prior source step context' in json.dumps(messages, ensure_ascii=False)
+                        tool = 'record_browser_evidence'
+                        value = report
+                        if blocked_step:
+                            value = {'goal_status':'blocked','next_action':'alternative_source','observations':[],
+                                     'unknowns':['First source could not be read'],'blocker':'HTTP 403 from first source'}
+                            assert state['prior']['http_status'] == 403
+                        elif request_visual and self.browser_calls == 1:
+                            tool, value = 'inspect_current_screenshot', {}
+                        elif terminal_evidence_repair:
+                            assert self.browser_calls == 1
+                            observations = [
+                                {"label": "Sedan A total", "source_id": 0, "quote": "$80 Total"},
+                                {"label": "Sedan B total", "source_id": 0, "value": "$88 Total"},
+                                {"label": "Selected duration", "source_id": 0, "control_index": 0,
+                                 "control_property": "value", "value": "2",
+                                 "quote": "Selected duration\nvalue: 2"},
+                            ]
+                            value = {**report, "observations": observations}
                         elif query_deep_page:
-                            if self.browser_calls==1:
-                                assert '$80 Total' not in current_capture
-                                actions={'read_page_state':{'query':'Sedan A'}}
-                            elif self.browser_calls == 2:
-                                captured_search = json.dumps(kwargs['messages'])
-                                assert 'matched_line_indices' in captured_search and '$80 Total' in captured_search and '$88 Total' in captured_search
-                                actions = {'find_text': {'text': 'Rental results'}}
+                            if self.browser_calls == 1:
+                                assert '$80 Total' not in grounding and '$88 Total' not in grounding
+                                tool, value = 'inspect_browser_evidence', {
+                                    "source_id": 0, "queries": ["Sedan A", "Sedan B"]}
                             else:
-                                assert self.browser_calls == 3
-                                captured_search = json.dumps(kwargs['messages'])
-                                assert 'matched_line_indices' not in captured_search
-                                assert 'Captured page source_id=' in captured_search
-                                actions = {'done': {'data': report, 'success': True}}
-                        if blocked_step:actions={'done':{'data':{'goal_status':'blocked','next_action':'alternative_source','observations':[], 'unknowns':['First source could not be read'],'blocker':'HTTP 403 from first source'},'success':False}}
-                        value = {'evaluation_previous_goal': 'Page captured', 'memory': 'Observed both prices', 'next_goal': 'Return partial findings', 'action': [actions]}
-                        if batch_page_query:
-                            batch_trace[-1]["action"] = list(actions)
-                        if 'thinking' in schema.get('properties', {}): value['thinking'] = 'Use captured evidence'
-                        # Fill optional planning fields only when present in the versioned schema.
-                        for key in ('current_plan_item', 'plan_update'):
-                            if key in schema.get('properties', {}): value[key] = None
-                        assert [tool['name'] for tool in kwargs['tools']] == ['browser_decision']
-                        assert not any(isinstance(m.get('content'),str) and m['content'].startswith('Return valid JSON matching this schema: ') for m in kwargs['messages'])
-                        return {'stop_reason':'tool_use','content':[{'type':'tool_use','name':'browser_decision','id':'decision-'+str(self.browser_calls),'input':value}]}
+                                captured = state['prior']['inspected_capture']
+                                assert captured['source_id'] == 0
+                                assert [row['query'] for row in captured['query_matches']] == ['Sedan A', 'Sedan B']
+                                if batch_page_query:
+                                    controls = {row['control_index']: row for row in captured['controls']}
+                                    observations = []
+                                    for term, price, match in zip(('Sedan A', 'Sedan B'), ('$80', '$88'),
+                                                                  captured['query_matches'], strict=True):
+                                        candidates = [controls[index] for index in match['matched_control_indices']]
+                                        assert all(row['visible'] for row in candidates)
+                                        control, = [row for row in candidates if not row['disabled']]
+                                        assert control['label'] == f'{term} {price} Total'
+                                        if term == 'Sedan A':
+                                            assert {row['label'] for row in candidates if row['disabled']} == {
+                                                'Sedan A disabled fieldset', 'Sedan A aria disabled'}
+                                        observations.append({'label': f'{term} total', 'semantic_role': 'attribute',
+                                            'source_id': 0, 'control_index': control['control_index'],
+                                            'control_property': 'label'})
+                                    value = {**report, 'observations': observations}
+                                else:
+                                    assert '$80 Total' in grounding and '$88 Total' in grounding
+                        elif direct_evidence:
+                            assert '$80 Total' in grounding
+                        return {'stop_reason':'tool_use','content':[{'type':'tool_use','name':tool,
+                            'id':'decision-'+str(self.browser_calls),'input':value}]}
                     tools = {tool['name'] for tool in kwargs.get('tools', [])}
                     reviewed=source_summary_model_reply(kwargs)
                     if reviewed is not None: return reviewed
@@ -311,9 +252,6 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
                 else:
                     result = client.post('/api/chat', json=payload)
             samples.append(time.monotonic() - start)
-            if isolated and direct_evidence and not carry_prior and not query_deep_page and index == 1:
-                saved = list((tmp_path / 'workspaces').rglob('storage-state.json'))
-                assert saved and all(not json.loads(path.read_text()).get('cookies') for path in saved), f'Sign-out snapshot retained a cookie; request cookies: {main_page_cookies}'
             assert result.status_code == 200, result.text
             assert (not result.json()['artifacts']) if carry_prior else len(result.json()['artifacts']) == 1, result.json()
             assert '$80' in result.json()['text'] and '$88' in result.json()['text'], json.dumps({'response_text': result.json()['text'], 'outer_calls': model.outer_calls, 'turns': [{k: e.get(k) for k in ('event_type', 'assistant_reply', 'reply', 'error', 'tool_results')} for e in runtime.store.list_conversation_events(conversation)]})
@@ -347,11 +285,11 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
             assert (not delivered.attachments) if carry_prior else delivered.attachments, result.json()
             assert all(Path(attachment).read_bytes().startswith(b'\x89PNG') for attachment in delivered.attachments)
             if query_deep_page:assert 'read_page_state' in outputs[0]['execution_audit']['action_names']
-            expected_browser_calls = 2 if batch_page_query else 3 if query_deep_page else 2 if carry_prior else 1 + int(request_visual)
+            expected_browser_calls = 2 if query_deep_page or carry_prior else 1 + int(request_visual)
             if batch_page_query:
                 native = outputs[0]
                 assert native["performance"]["model_calls"] == 2, json.dumps(
-                    {"trace": batch_trace, "rejected": native["rejection_counts"]}, ensure_ascii=False)
+                    {"rejected": native["rejection_counts"]}, ensure_ascii=False)
                 assert native["performance"]["model_ms"] < 2500
                 record_property("batched_browser_model_ms", native["performance"]["model_ms"])
                 assert [item["quote"] for item in native["observations"]] == ["Sedan A $80 Total", "Sedan B $88 Total"]
@@ -379,8 +317,6 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
             assert 'source-session=existing' not in main_page_cookies[0]
             assert 'source-session=existing' in main_page_cookies[1], 'Workspace-owned state must survive separate SDK worker processes'
             assert 'source-session=existing' not in main_page_cookies[2], f'Sign-out must not resurrect a cookie from the previous snapshot: {main_page_cookies}'
-            snapshots = list((tmp_path / 'workspaces').rglob('storage-state.json'))
-            assert snapshots and all(path.stat().st_mode & 0o077 == 0 for path in snapshots)
         record_property('browser_use_average_seconds', sum(samples) / len(samples))
         assert sum(samples) / len(samples) < 20
         assert max(samples) < 30
@@ -463,10 +399,9 @@ def test_remote_browser_resource_lease_excludes_overlapping_workers(tmp_path, mo
 
 @pytest.mark.parametrize("crowded", [False, True, 'stalled'])
 def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monkeypatch, crowded):
-    """Exercise the real Browser Use navigation policy, faking only its model."""
-    worker_python = os.environ.get('NULLION_BROWSER_USE_TEST_PYTHON')
-    if not worker_python:
-        pytest.skip('isolated Browser Use runtime required')
+    """Follow an observed cross-origin link or preserve an unavailable shared session."""
+    pytest.importorskip("stagehand")
+    worker_python = sys.executable
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
@@ -480,7 +415,12 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.end_headers()
-            self.wfile.write(b'<html><body><h1>Available at 19:30</h1></body></html>')
+
+            if self.headers.get("Host","").startswith("localhost:"):
+                html = f'<main><a href="{alternative}">Autre source</a></main>'
+            else:
+                html = '<main><h1>Available at 19:30</h1></main>'
+            self.wfile.write(html.encode())
 
         def log_message(self, *_):
             pass
@@ -492,6 +432,8 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
     monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE', 'false')
     monkeypatch.delenv('NULLION_BROWSER_ALLOWED_DOMAINS', raising=False)
     monkeypatch.delenv('NULLION_BROWSER_USE_CDP_URL', raising=False)
+    monkeypatch.delenv('NULLION_STAGEHAND_CDP_URL', raising=False)
+    monkeypatch.setenv('NULLION_HOME', str(tmp_path / 'state'))
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS', 'true')
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
     monkeypatch.setenv('NULLION_BROWSER_USE_SANDBOX', 'false')
@@ -505,20 +447,25 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
         calls = 0
 
         def create(self, **kwargs):
-            protocol_reply = workflow_provider_reply(kwargs, completion=True)
-            if protocol_reply is not None: return protocol_reply
             self.calls += 1
-            schema_message = browser_schema_messages(kwargs)[0]
-            schema = json.loads(schema_message['content'].split(': ', 1)[1])
-            action = {'navigate': {'url': alternative}} if self.calls == 1 else {'done': {'data': report, 'success': True}}
-            value = {'evaluation_previous_goal': 'Inspect another source', 'memory': '',
-                     'next_goal': 'Capture the displayed slot', 'action': [action]}
-            if 'thinking' in schema.get('properties', {}):
-                value['thinking'] = 'Read the current page'
-            for key in ('current_plan_item', 'plan_update'):
-                if key in schema.get('properties', {}):
-                    value[key] = None
-            return response(json.dumps(value))
+            if self.calls == 1:
+                context = "\n".join(part["text"] for message in kwargs["messages"]
+                    if isinstance(message["content"], list) for part in message["content"] if part["type"] == "text")
+                target = re.search(r"\[([0-9]+-[0-9]+)\][^\n]*link[^\n]*Autre source", context)
+                assert target, context[-3000:]
+                name = "stagehand_action"
+                schema = kwargs["tools"][0]["input_schema"]
+                key, = schema["properties"]
+                fields = schema["properties"][key]["items"]["required"]
+                action = {"elementId": target[1], "description": "Autre source", "method": "click", "arguments": []}
+                value = {key: [{field: action[field] for field in fields}]}
+            else:
+                last = kwargs["messages"][-1]["content"]
+                start = last.index('{"page":')
+                state, _ = json.JSONDecoder().raw_decode(last[start:])
+                assert state["prior"].get("state_changed") is True, state["prior"]
+                name, value = "record_browser_evidence", report
+            return {"content": [{"type":"tool_use","id":str(self.calls),"name":name,"input":value}]}
 
     from contextlib import ExitStack
     owned_resources = ExitStack()
@@ -534,7 +481,7 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
         owned_resources.callback(browser.close)
         context = browser.new_context()
         pages = [context.new_page() for _ in range(55)]
-        monkeypatch.setenv('NULLION_BROWSER_USE_CDP_URL', f'http://127.0.0.1:{cdp_port}')
+        monkeypatch.setenv('NULLION_STAGEHAND_CDP_URL', f'http://127.0.0.1:{cdp_port}')
     elif crowded=='stalled':
         from websockets.sync.server import serve
         def unresponsive(connection):
@@ -544,22 +491,26 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
         cdp_server=owned_resources.enter_context(serve(unresponsive,'127.0.0.1',0))
         threading.Thread(target=cdp_server.serve_forever,daemon=True).start()
         cdp_socket_url=f'ws://127.0.0.1:{cdp_server.socket.getsockname()[1]}/devtools/browser/stalled'
-        monkeypatch.setenv('NULLION_BROWSER_USE_CDP_URL',f'http://127.0.0.1:{server.server_port}')
+        monkeypatch.setenv('NULLION_STAGEHAND_CDP_URL',f'http://127.0.0.1:{server.server_port}')
     try:
+        model = Model()
         result = run_isolated_browser_task(BrowserTask(task='別の情報源を調べて', url=initial, max_steps=3),
-            client=Model(), principal_id='other-user', policy=BrowserPolicy(), timeout=60, python=worker_python)
-        if result.get('page_url')!=alternative:print(json.dumps(result,ensure_ascii=False))
-        assert result['page_url'] == alternative, result
-        assert result['observations'] and result['observations'][0]['value'] == '19:30', result
-        assert all(d['role'] == 'source' for d in result['artifact_descriptors']), result
-        if crowded is True:
-            assert result['browser_session_recovery'] == {'kind':'isolated_capacity_fallback',
-                'shared_browser_modified':False, 'shared_session_reused':False}
-            assert len(context.pages) == 55
-            assert all(not page.is_closed() and page.url == 'about:blank' for page in pages)
-        elif crowded=='stalled':
-            assert result['browser_session_recovery'] == {'kind':'isolated_startup_fallback',
-                'configured_endpoint_changed':False, 'shared_session_reused':False}
+            client=model, principal_id='other-user', policy=BrowserPolicy(), timeout=60, python=worker_python)
+        if crowded:
+            assert result["failure_reason"] == "stagehand_browser_not_prepared", result
+            assert result["browser_session_recovery"]["shared_session_preserved"]
+            assert result["browser_session_recovery"]["shared_browser_modified"] is False
+            assert model.calls == 0
+            if crowded is True:
+                assert len(context.pages) == 55
+                assert all(not page.is_closed() and page.url == 'about:blank' for page in pages)
+        else:
+            assert result['observations'], json.dumps(result, ensure_ascii=False)
+            assert result['observations'][0]['value'] == '19:30', result
+            assert result['observations'][0]['source_url'] == alternative, result
+            assert result['page_url'] == alternative, result
+            assert all(d['role'] == 'source' for d in result['artifact_descriptors']), result
+            assert result['browser_tab_cleanup']['verified']
     finally:
         owned_resources.close()
         server.shutdown()

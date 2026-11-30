@@ -78,6 +78,41 @@ def test_web_agent_turn_limit_extension_approval_shows_source() -> None:
     assert "Current turn budget: 24" in display.detail
 
 
+def test_research_pause_describes_total_allowance_and_keeps_saved_evidence() -> None:
+    from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_ACTION, AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+
+    approval = create_approval_request(
+        requested_by="web:probe",
+        action=AGENT_TURN_LIMIT_EXTENSION_ACTION,
+        resource="web:probe",
+        request_kind=AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND,
+        context={
+            "conversation_id": "web:probe",
+            "research_budget": {
+                "limits": {"model_calls": 32, "native_calls": 96, "seconds": 150},
+                "remaining": ["金曜日の情報を追加確認する"],
+                "findings": ["12:50 の上映を確認しました。 [出典](https://example.test/)"],
+                "partial_reply": "1. This legacy draft is not a verified result.",
+            },
+        },
+    )
+    display = approval_display_from_request(approval)
+
+    assert "from saved progress" in display.copy
+    assert "Calls already used count" in display.copy
+    assert "32 model calls and 96 research tool calls" in display.detail
+    assert "sec" not in display.detail and "research time" not in display.copy
+    assert "• 12:50 の上映を確認しました。" in display.detail and "https://example.test/" in display.detail
+    assert "legacy draft" not in display.detail
+    assert display.choices == ("Continue at 2×", "Continue at 5×", "Continue at 10×", "Stop with current results")
+    assert display.is_web_request is False
+
+    del approval.context["research_budget"]["findings"]
+    legacy_display = approval_display_from_request(approval)
+    assert "There are no verified findings to share yet." in legacy_display.detail
+    assert "legacy draft" not in legacy_display.detail
+
+
 def test_web_boundary_approval_display_uses_web_copy_and_target() -> None:
     approval = create_approval_request(
         requested_by="telegram:123",

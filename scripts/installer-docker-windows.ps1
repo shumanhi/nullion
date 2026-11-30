@@ -255,9 +255,9 @@ function Invoke-UpdateRollbackSmoke {
     $outputFile = "C:\tmp\nullion-work\nullion-update-rollback.out"
     $installDir = Join-Path $env:USERPROFILE ".nullion"
     $venvScripts = Join-Path $installDir "venv\Scripts"
-    $browserPython = Join-Path $installDir "browser-use-venv\Scripts\python.exe"
+    $browserPython = Join-Path $installDir "stagehand-venv\Scripts\python.exe"
     if (-not (Test-Path $browserPython)) { throw "Visual browser worker was not installed." }
-    & $browserPython -c "import browser_use; import playwright"
+    & $browserPython -c "import stagehand; import playwright"
     if ($LASTEXITCODE -ne 0) { throw "Visual browser worker dependencies are unavailable." }
 
     Remove-Item -Recurse -Force (Join-Path $src ".git") -ErrorAction SilentlyContinue

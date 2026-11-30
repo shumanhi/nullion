@@ -25,6 +25,7 @@ def test_multiple_large_sources_finish_without_inspection_or_research_restart(tm
     def external(inv):
         reads.append(inv.arguments['selection'])
         output=source_bundle(inv.arguments['selection'],capture_chars=700000,count=8)
+        output['observations'].insert(0, {'label': 'oversized context', 'quote': 'X' * 65000})
         originals.append(output)
         return ToolResult(inv.invocation_id,inv.tool_name,'completed',output)
     registry.register(ToolSpec('source_lookup','Read the selected source',ToolRiskLevel.LOW,
@@ -41,12 +42,15 @@ def test_multiple_large_sources_finish_without_inspection_or_research_restart(tm
         def respond(self,kw):
             self.phase+=1
             if self.phase==1:return call('request_tool_scope',{'capabilities':['web'],
-                'tool_names':['source_lookup'],'required_tool_names':['source_lookup']})
+                'tool_names':['source_lookup'],'required_tool_names':['source_lookup'],
+                'required_outcomes':[{'id':'observation','description':'観測値'}]})
             if self.phase==2:return call('code_mode',{'tool_names':['source_lookup'],'code':
                 "a=call_tool('source_lookup', {'selection':'vol'})\n"
                 "b=call_tool('source_lookup', {'selection':'宿泊'})\n"
                 "{'first':a['output'],'second':b['output']}"})
-            if self.phase>3:
+            if self.phase == 4:
+                return text('vol-verified-0 and 宿泊-verified-7: 2031-04-08, 18:00, €73. https://source.test/')
+            if self.phase > 4:
                 time.sleep(6)
                 raise AssertionError('Completed source work was restarted or inspected again')
             packets=[json.loads(b['content'][0]['text']) for m in kw['messages']
@@ -55,10 +59,19 @@ def test_multiple_large_sources_finish_without_inspection_or_research_restart(tm
             output=packets[-1]['output'];encoded=json.dumps(output,ensure_ascii=False)
             assert output['reason']=='code_mode_completed'
             assert output['value_limit']['projected'] is True and output['value_limit']['omitted'] is False
+            for key, native in zip(('first', 'second'), originals[-2:], strict=True):
+                observation = output['value'][key]['observations'][0]
+                index = observation['native_observation_index']
+                assert index == 1 and observation['value'] == native['observations'][index]['value']
             assert all(f'{name}-verified-{i}' in encoded for name in ('vol','宿泊') for i in range(8)),encoded
             assert '2031-04-08' in encoded and '18:00' in encoded and '€73' in encoded
             assert len(encoded)<=32000
-            return text('vol-verified-0 and 宿泊-verified-7: 2031-04-08, 18:00, €73. https://source.test/')
+            citation = output['value']['second']['observations'][-1]['evidence_ref']
+            scope = call('request_tool_scope', {'capabilities': [], 'outcome_updates': [{
+                'id': 'observation', 'status': 'verified', 'evidence': [{'evidence_ref': citation}],
+            }]})
+            scope['content'][0]['id'] = 'bind-source-observation'
+            return scope
     model=Model()
     if surface=='telegram':
         from nullion.config import load_settings
@@ -89,8 +102,12 @@ def test_multiple_large_sources_finish_without_inspection_or_research_restart(tm
             samples.append(time.monotonic()-started)
             assert not model.errors,model.errors
             assert '宿泊-verified-7' in visible and '€73' in visible and '2031-04-08' in visible
-            assert reads[before:]==['vol','宿泊'] and model.phase==3
+            assert reads[before:]==['vol','宿泊'] and model.phase==4
             turn=runtime.store.list_recent_conversation_events(cid,event_type='conversation.chat_turn')[-1]
+            binding = next(r['output']['request_outcomes'] for r in reversed(turn['tool_results'])
+                if r['tool_name'] == 'request_tool_scope' and r['output'].get('request_outcomes'))
+            assert binding['satisfied'] and turn['response_fulfilled']
+            assert binding['outcomes'][0]['evidence'][0]['json_pointer'] == '/observations/8/value'
             assert len([r for r in turn['tool_results'] if r['tool_name']=='code_mode'])==1
             assert not any(r['tool_name']=='inspect_retained_evidence' for r in turn['tool_results'])
             assert len([r for r in turn['tool_results'] if r['tool_name']=='source_lookup'])==2

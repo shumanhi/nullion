@@ -78,6 +78,8 @@ class MessagingIngress:
     request_id: str | None = None
     message_id: str | None = None
     delivery_target_id: str | None = None
+    delivery_topic_id: str | None = None
+    reply_context: dict[str, object] | None = None
 
     @property
     def operator_chat_id(self) -> str:
@@ -527,6 +529,7 @@ def _capture_messaging_decision_snapshot(service) -> _MessagingDecisionSnapshot:
 
 
 def _new_approval_text_fallbacks(runtime, before_ids: frozenset[str]) -> tuple[str, ...]:
+    from nullion.admin_settings import SETTINGS_REQUEST_KIND
     store = getattr(runtime, "store", None)
     list_approvals = getattr(store, "list_approval_requests", None)
     if list_approvals is None:
@@ -537,6 +540,7 @@ def _new_approval_text_fallbacks(runtime, before_ids: frozenset[str]) -> tuple[s
             for approval in list_approvals()
             if str(getattr(getattr(approval, "status", None), "value", getattr(approval, "status", ""))).lower() == "pending"
             and str(getattr(approval, "approval_id", "") or "") not in before_ids
+            and getattr(approval, "request_kind", None) != SETTINGS_REQUEST_KIND
         ]
     except Exception:
         return ()
@@ -571,6 +575,7 @@ def _approval_status_value(approval) -> str:
 
 
 def _approval_text_fallback_for_marker(runtime, approval_id: str | None) -> tuple[str, ...]:
+    from nullion.admin_settings import SETTINGS_REQUEST_KIND, settings_review_detail
     store = getattr(runtime, "store", None)
     if store is None:
         return ()
@@ -599,6 +604,10 @@ def _approval_text_fallback_for_marker(runtime, approval_id: str | None) -> tupl
             continue
         current_id = str(getattr(approval, "approval_id", "") or "")
         if not current_id:
+            continue
+        if getattr(approval, "request_kind", None) == SETTINGS_REQUEST_KIND:
+            fallbacks.append("\n".join(("Review settings change", settings_review_detail(approval),
+                                       "", "1. Apply once", "2. Cancel")))
             continue
         requested_by = str(getattr(approval, "requested_by", "") or "unknown")
         action = str(getattr(approval, "action", "") or "action")
@@ -2231,6 +2240,8 @@ async def execute_platform_reply_delivery(
     exact_artifact_paths: tuple[str, ...] | None = None,
     request_id: str | None = None,
     message_id: str | None = None,
+    delivered_message_id: Callable[[], str | None] | None = None,
+    delivered_reply_text: Callable[[], str | None] | None = None,
     reply_already_sent: bool = False,
     send_text: PlatformTextSender,
     send_attachments: PlatformAttachmentSender | None = None,
@@ -2243,7 +2254,8 @@ async def execute_platform_reply_delivery(
     Platform wrappers own the actual API calls. This helper owns the shared
     Nullion delivery contract: normalize/split the reply, choose attachment or
     text delivery, persist receipts, and use one failure message for upload
-    failures.
+    failures. A text sender can report the observed display text when it used
+    a native representation instead of the prepared fallback.
     """
     if publication_gate is not None:
         from nullion.turn_dispatch_graph import TurnPublicationRevoked
@@ -2256,6 +2268,8 @@ async def execute_platform_reply_delivery(
                 delivery_contract=delivery_contract, artifact_paths=artifact_paths,
                 exact_artifact_paths=exact_artifact_paths,
                 request_id=request_id, message_id=message_id, reply_already_sent=reply_already_sent,
+                delivered_message_id=delivered_message_id,
+                delivered_reply_text=delivered_reply_text,
                 send_text=publication_gate.guard(send_text),
                 send_attachments=publication_gate.guard(send_attachments) if send_attachments else None,
                 finalize_stream=publication_gate.guard(finalize_stream) if finalize_stream else None,
@@ -2275,6 +2289,9 @@ async def execute_platform_reply_delivery(
         tool_results=tool_results,
     )
     target = None if target_id is None else str(target_id)
+
+    def confirmed_message_id():
+        return delivered_message_id() if delivered_message_id is not None else message_id
     if exact_artifact_paths and not delivery.attachments:
         receipt = build_platform_delivery_receipt(channel=channel, target_id=target,
             delivery=delivery, transport_ok=False, request_id=request_id, message_id=message_id)
@@ -2301,7 +2318,7 @@ async def execute_platform_reply_delivery(
             delivery=delivery,
             transport_ok=True,
             request_id=request_id,
-            message_id=message_id,
+            message_id=confirmed_message_id(),
         )
         record_platform_delivery_receipt(receipt)
         return PlatformDeliveryResult(delivery=delivery, receipt=receipt)
@@ -2330,7 +2347,7 @@ async def execute_platform_reply_delivery(
                 delivery=delivery,
                 transport_ok=True,
                 request_id=request_id,
-                message_id=message_id,
+                message_id=confirmed_message_id(),
             )
             record_platform_delivery_receipt(receipt)
             return PlatformDeliveryResult(delivery=delivery, receipt=receipt, attachments_sent=True)
@@ -2368,13 +2385,18 @@ async def execute_platform_reply_delivery(
         return PlatformDeliveryResult(delivery=delivery, receipt=receipt, unconfirmed=exc)
     except Exception:
         text_ok = False
+    receipt_delivery = delivery
+    if text_ok and delivered_reply_text is not None:
+        observed_reply = delivered_reply_text()
+        if observed_reply is not None:
+            receipt_delivery = replace(delivery, text=observed_reply)
     receipt = build_platform_delivery_receipt(
         channel=channel,
         target_id=target,
-        delivery=delivery,
+        delivery=receipt_delivery,
         transport_ok=text_ok,
         request_id=request_id,
-        message_id=message_id,
+        message_id=confirmed_message_id() if text_ok else message_id,
         error=None if text_ok else "text_delivery_failed",
     )
     record_platform_delivery_receipt(receipt)

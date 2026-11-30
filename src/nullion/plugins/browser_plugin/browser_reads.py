@@ -12,12 +12,58 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 
-def text_links_script(selector=None):
-    import json
+def rendered_control_rows_script(selector, row_selector):
+    """Capture row labels and their associated controls in one native read."""
+    args = json.dumps({"selector": selector or "body", "rowSelector": row_selector})
     return """() => {
-        const selector = SELECTOR;
+        const {selector, rowSelector} = OPTIONS;
+        const visible = element => !element.closest('[aria-hidden="true"],[hidden],[inert]')
+            && Array.from(element.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)
+            && (element.checkVisibility
+                ? element.checkVisibility({opacityProperty: true, visibilityProperty: true})
+                : getComputedStyle(element).visibility === 'visible');
+        const root = document.querySelector(selector);
+        if (!root || !visible(root)) return null;
+        const text = node => (node.innerText || '').replace(/\\s+/g, ' ').trim();
+        const controlSelector = 'button,input:not([type="hidden"]),select,a[href],[role="button"],[role="radio"],[role="checkbox"]';
+        const matchingRows = Array.from(root.querySelectorAll(rowSelector)).filter(visible);
+        let complete = matchingRows.length <= 25;
+        const rows = matchingRows.slice(0, 25).map(row => {
+            const controls = Array.from(row.querySelectorAll(controlSelector))
+                .filter(control => visible(control) || Array.from(control.labels || []).some(visible));
+            const rowText = text(row);
+            if (rowText.length > 800 || controls.length > 8) complete = false;
+            return {text: rowText.slice(0, 800), controls: controls.slice(0, 8).map(control => {
+                const label = (control.getAttribute('aria-label') || Array.from(control.labels || [])
+                    .filter(visible).map(text).join(' ') || text(control) || control.getAttribute('title') || '').trim();
+                if (label.length > 150) complete = false;
+                return {
+                    kind: control.getAttribute('role') || control.type || control.localName,
+                    label: label.slice(0, 150),
+                    enabled: !control.matches(':disabled') && !control.closest('[aria-disabled="true"],[inert]'),
+                    selected: control.checked === true || control.getAttribute('aria-checked') === 'true'
+                };
+            })};
+        });
+        return {text: root.innerText, url: location.href, rows, row_coverage: {complete, visible_rows: matchingRows.length}};
+    }""".replace('OPTIONS', args)
+
+
+def text_links_script(selector=None, *, capture_text=False, include_links=True, capture_sections=False,
+                      ready_selector=None, ready_text=None):
+    return """() => {
+        const {selector, captureText, includeLinks, captureSections, readySelector, readyText} = OPTIONS;
         const root = selector ? document.querySelector(selector) : document.body;
         if (!root) return {document_title:document.title, links:[], headings:[], link_coverage:{scope_found:false}};
+        const captured = {url:location.href};
+        if (readySelector || readyText) {
+            captured.readiness_matched = readySelector
+                ? [...document.querySelectorAll(readySelector)].some(node => node.getClientRects().length &&
+                    getComputedStyle(node).visibility !== 'hidden')
+                : (document.body?.innerText || '').toLowerCase().includes(readyText.toLowerCase());
+        }
+        if (captureText) captured.text = root.innerText;
+        if (!includeLinks) return captured;
         const anchors = [...(root.matches('a[href]') ? [root] : []), ...root.querySelectorAll('a[href]')]
             .filter(node => node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden'
                 && ['http:', 'https:'].includes(node.protocol));
@@ -28,13 +74,45 @@ def text_links_script(selector=None):
         const title = normalize(document.title);
         const matchingHeadings = headings.filter(node => node.matches('h1')).map(node => node.innerText.trim())
             .filter(label => label.length <= 500 && normalize(label).trim().length >= 24 && title.includes(normalize(label)));
-        return {url:location.href, document_title:document.title,
+        const sectionGroups = new Map();
+        for (const heading of captureSections ? headings : []) {
+            const article = heading.closest('article,[role="article"]');
+            if (!heading.matches('h2,h3') || !article || !root.contains(article)) continue;
+            const parent = heading.parentElement;
+            if (!sectionGroups.has(parent)) sectionGroups.set(parent, []);
+            sectionGroups.get(parent).push(heading);
+        }
+        const ranked = [...sectionGroups.values()].sort((left, right) => right.length - left.length);
+        let section_records = [];
+        if (ranked.length && ranked[0].length >= 3 && ranked[0].length > (ranked[1]?.length || 0)) {
+            section_records = ranked[0].slice(0, 40).map(heading => {
+                let detail = '';
+                for (let sibling = heading.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+                    if (sibling.matches('h1,h2,h3,h4,h5,h6')) break;
+                    if (!sibling.matches('p') || !sibling.getClientRects().length
+                        || getComputedStyle(sibling).visibility === 'hidden') continue;
+                    const firstLine = sibling.innerText.trim().split(String.fromCharCode(10))[0];
+                    if (firstLine && firstLine.length <= 4096) detail = firstLine;
+                    break;
+                }
+                const title = heading.innerText.trim();
+                return {title:title.length <= 4096 ? title : '', detail};
+            }).filter(row => row.title);
+        }
+        return {...captured, document_title:document.title,
+            ...(section_records.length ? {section_records, section_coverage:{
+                observed_count:ranked[0].length, returned_count:section_records.length,
+                truncated:ranked[0].length !== section_records.length || (ranked[1]?.length || 0) >= 3
+            }} : {}),
             primary_heading:matchingHeadings.length === 1 ? matchingHeadings[0] : null,
             headings:headings.slice(0,24).map(node => ({level:Number(node.tagName.slice(1)),text:(node.innerText || '').trim().slice(0,1000)})),
             heading_coverage:{scope_found:true,observed_count:headings.length,returned_count:Math.min(24,headings.length),truncated:headings.length>24},
-            links:anchors.slice(0,200).map(node => ({text:(node.innerText || node.getAttribute('aria-label') || '').trim().slice(0,500), url:node.href})),
+            links:anchors.slice(0,200).map(node => ({text:(node.innerText || node.getAttribute('aria-label') || '').trim().slice(0,500), url:node.href,
+                ...(node.closest('h1,h2,h3,[role="heading"]') || node.querySelector('h1,h2,h3,[role="heading"]')
+                    ? {heading_link:true} : {})})),
             link_coverage:{scope_found:true, observed_count:anchors.length, returned_count:Math.min(200,anchors.length), truncated:anchors.length>200}};
-    }""".replace('SELECTOR', json.dumps(selector))
+    }""".replace('OPTIONS', json.dumps(dict(selector=selector, captureText=capture_text, includeLinks=include_links, captureSections=capture_sections,
+                                           readySelector=ready_selector, readyText=ready_text)))
 
 
 def observed_link_script(text: str) -> str:
@@ -239,6 +317,7 @@ class BrowserReadFirstPolicy:
         self._lock = threading.Lock()
         self._observations = {}
         self._read_results = {}
+        self._worker_stalls = {}
 
     @staticmethod
     def key(invocation):
@@ -265,38 +344,98 @@ class BrowserReadFirstPolicy:
             remembered_at, urls = self._observations.get(self.key(invocation), (0, ()))
             return time.monotonic() - remembered_at < 600 and url in urls
 
-    def remember_result(self, invocation, result):
+    def _remember_read_result(self, invocation, urls, result, *, source_kind):
         from copy import deepcopy
+
         with self._lock:
             now = time.monotonic()
-            self._read_results = {key:value for key,value in self._read_results.items() if now-value[0]<600}
-            for page in result.output.get('pages', ()):
-                for url in (page.get('requested_url'), page.get('page_url')):
-                    if url:
-                        self._read_results[(self.key(invocation), url)] = (now, deepcopy(result))
-            while len(self._read_results)>512:
+            self._read_results = {key: value for key, value in self._read_results.items() if now - value[0] < 600}
+            for url in urls:
+                if url:
+                    key = (self.key(invocation), url, source_kind)
+                    self._read_results[key] = (now, deepcopy(result))
+            while len(self._read_results) > 512:
                 self._read_results.pop(next(iter(self._read_results)))
 
-    def read_result(self, invocation, url):
+    def remember_result(self, invocation, result):
+        urls = dict.fromkeys(url for page in result.output.get("pages", ())
+                             for url in (page.get("requested_url"), page.get("page_url")))
+        self._remember_read_result(invocation, urls, result, source_kind="read")
+
+    def remember_input_excerpt(self, invocation, url, excerpt):
+        from nullion.tools import ToolResult
+
+        result = ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+            "documents": [{"url": url, "text": excerpt}],
+        })
+        self._remember_read_result(invocation, (url,), result, source_kind="excerpt")
+
+    def read_result(self, invocation, url, *, include_excerpt=False):
         from copy import deepcopy
+
         with self._lock:
-            item = self._read_results.get((self.key(invocation), url))
-            return deepcopy(item[1]) if item and time.monotonic()-item[0]<600 else None
+            now = time.monotonic()
+            key = self.key(invocation)
+            for kind in (("read", "excerpt") if include_excerpt else ("read",)):
+                item = self._read_results.get((key, url, kind))
+                if item and now - item[0] < 600:
+                    return deepcopy(item[1])
+        return None
 
     def invalidate_reads(self, invocation):
         with self._lock:
             scope = self.key(invocation)
             self._read_results = {key:value for key,value in self._read_results.items() if key[0]!=scope}
 
+    def remember_worker_stall(self, invocation, url):
+        with self._lock:
+            now = time.monotonic()
+            self._worker_stalls = {key: stamp for key, stamp in self._worker_stalls.items() if now - stamp < 600}
+            key = (self.key(invocation), url)
+            self._worker_stalls.pop(key, None)
+            self._worker_stalls[key] = now
+            if len(self._worker_stalls) > 512:
+                self._worker_stalls.pop(next(iter(self._worker_stalls)))
+
+    def worker_stalled(self, invocation, url):
+        with self._lock:
+            stamp = self._worker_stalls.get((self.key(invocation), url))
+        return stamp is not None and time.monotonic() - stamp < 600
+
     def clear(self, scope=None):
         with self._lock:
             if scope is None:
                 self._observations.clear()
                 self._read_results.clear()
+                self._worker_stalls.clear()
             else:
                 self._observations = {key: value for key, value in self._observations.items()
                                       if key[1] != str(scope)}
                 self._read_results = {key:value for key,value in self._read_results.items() if key[0][1]!=str(scope)}
+
+                self._worker_stalls = {key: value for key, value in self._worker_stalls.items()
+                                       if key[0][1] != str(scope)}
+
+
+def native_browser_input_choice(read_policy, invocation, task):
+    """Ask only from a completed, current-request capture of this exact page."""
+    from nullion.tools import ToolResult
+
+    question = task.user_input
+    read = read_policy.read_result(invocation, task.url, include_excerpt=True) if read_policy is not None else None
+    normalize = lambda value: " ".join(value.split()) if isinstance(value, str) else ""
+    quote = normalize(question.evidence_quote) if question is not None else ""
+    document = next((doc for doc in read.output.get("documents", [])
+                     if doc.get("url") == task.url and quote and quote in normalize(doc.get("text"))), None
+                    ) if read is not None and read.status == "completed" else None
+    if document is None:
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+            "reason": "browser_input_evidence_unverified", "executed": False,
+        }, "Read the exact source and quote the visible prerequisite before asking.")
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+        **question.choice_output(), "page_url": task.url, "adaptive_browser_started": False,
+        "source_invocation_id": read.invocation_id,
+    })
 
 
 def browser_task_read_preflight(owner, invocation):
@@ -321,13 +460,23 @@ def browser_task_read_preflight(owner, invocation):
     if len(urls) > 1 and (adaptive or invocation.arguments.get("independent_pages") is not True):
         return _fail(invocation, "Multiple source reads require an explicit independent read plan.",
             {"reason":"invalid_tool_arguments","executed":False})
-    if adaptive and owner._read_first_policy.contains(invocation, url):
+    readiness = {name: invocation.arguments[name] for name in ("ready_text", "ready_selector")
+                 if invocation.arguments.get(name)}
+    if adaptive and not readiness and owner._read_first_policy.contains(invocation, url):
         return None
     read = replace(invocation, tool_name="browser_read_pages", arguments={
-        "pages": [{"url": source, "read_kind": "text"} for source in urls],
-        "independent_pages": len(urls) > 1})
-    # One cached page does not satisfy a newly declared multi-source objective.
+        "pages": [{"url": source, "read_kind": "text", **(readiness if source == url else {})} for source in urls],
+        "independent_pages": len(urls) > 1},
+        flow_context={**context, "_native_preflight_readiness": bool(readiness)})
+    # A prior read can only satisfy readiness if it checked the same condition.
     result = owner._read_first_policy.read_result(invocation, url) if len(urls) == 1 else None
+    if result is not None and readiness and not any(
+            page.get("status") == "completed" and url in (page.get("requested_url"), page.get("page_url"))
+            and (not page.get("followed_link") or page.get("page_url") == url)
+            and (checked := page.get("readiness") or {}).get("verified_in_capture") is True
+            and all(checked.get(name.removeprefix("ready_")) == value for name, value in readiness.items())
+            for page in result.output.get("pages", ())):
+        result = None
     reused = result is not None
     if result is None:
         result = owner.browser_read_pages(read)
@@ -345,23 +494,84 @@ def browser_task_read_preflight(owner, invocation):
         # A native read may have run, but the requested delegated interaction
         # has not. Do not classify a preflight failure as an uncertain write.
         result.output.update(executed=False, execution_scope='delegated_interaction')
+    continuation = {
+        "tool_name": invocation.tool_name,
+        "url": url,
+        "execution_kind": "adaptive_interaction",
+        "condition": "requested_evidence_requires_interaction",
+    }
+    if (len(pages) == 1 and pages[0].get("status") == "completed"
+            and not result.output.get("requires_user_choice") and not pages[0].get("requires_user_choice")):
+        observed_url = pages[0].get("page_url")
+        if isinstance(observed_url, str):
+            continuation["native_step"] = {"tool_name": "browser_snapshot", "arguments": {"url": observed_url}}
+    continuation["guidance"] = (
+        "Only a text read ran. If the plan needs page controls, use native_step with known ready_text or "
+        "ready_selector, then click the matching element_id. Resolve an invalid URL first. Choose relevant "
+        "observed links and read their exact URLs with browser_read_pages before delegating a worker. "
+        "Use clarify for quoted missing input, or adaptive_interaction without a readiness argument when "
+        "you have observed a remaining interaction that native controls cannot resolve."
+    )
     result.output.update(completion_scope="tool_step", strategy={
         "kind": "native_read_preflight", "adaptive_browser_started": False,
         "read_reused":reused, "source_invocation_id":source_invocation_id,
-        "continuation": {
-            "tool_name": invocation.tool_name,
-            "url": url,
-            "execution_kind": "adaptive_interaction",
-            "condition": "requested_evidence_requires_interaction",
-            "guidance": "Only a native page read ran. Use these findings or lightweight readers for research. "
-                "For a visible link to the requested results, use browser_read_pages with the captured URL, "
-                "or follow_link_text when only its label was retained. "
-                "If required evidence needs interactive controls or a visual state, call this tool with "
-                "execution_kind=adaptive_interaction and an interaction_reason grounded in this observation, "
-                "or use native controls. Changing the controller is distinct from repeating an empty read. "
-                "Respect existing permissions and the user's action restrictions.",
-        }})
+        "continuation": continuation,
+    })
     return result
+
+
+def _interaction_urls(rows, *fields):
+    return {value for row in rows if isinstance(row, dict) for field in fields
+            if isinstance(value := row.get(field), str) and value}
+
+
+def browser_interaction_discovery_required(invocation):
+    from nullion.tools import ToolResult
+
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+        "reason": "browser_interaction_source_not_observed", "executed": False,
+        "recovery": {"kind": "discover_source", "tool_names": ["web_search", "browser_read_pages"],
+            "instruction": "Read the candidate public page first. Then use the exact URL returned by that observation."},
+    }, "This interactive target needs a completed discovery or an open-page observation.")
+
+
+def observed_interaction_url(url, *, request, results):
+    """Match the exact entry URL to a user URL or a native discovery receipt."""
+    from nullion.task_frames import extract_url_target
+
+    observed = {target.value for token in (request or "").split()
+                if "://" in token and (target := extract_url_target(token))}
+    if url in observed:
+        return True
+    for result in results:
+        output = result.output
+        if result.status != "completed" or not isinstance(output, dict):
+            continue
+        kind = output.get("result_kind")
+        if result.tool_name == "web_search" and kind == "public_search_results":
+            observed.update(_interaction_urls(output.get("results", ()), "url"))
+        elif result.tool_name.startswith("browser_"):
+            if kind == "browser_page_collection" and result.tool_name in {"browser_read_pages", "browser_run_task"}:
+                # Independent reads can finish in any order. Only a source
+                # grounded before this batch can establish its final URL.
+                destinations = [page for page in output.get("pages", ())
+                    if isinstance(page, dict) and page.get("status") == "completed"
+                    and isinstance(original := page.get("requested_url"), str)
+                    and (original in observed or original == page.get("page_url"))]
+                observed.update(_interaction_urls(destinations, "page_url"))
+                for document in output.get("documents", ()):
+                    if isinstance(document, dict):
+                        observed.update(_interaction_urls(document.get("links", ()), "url"))
+                observed.update(_interaction_urls(output.get("items", ()), "url", "canonical_url"))
+            observed.update(_interaction_urls(output.get("links", ()), "url"))
+            snapshot = output.get("snapshot")
+            if isinstance(snapshot, dict):
+                observed.update(_interaction_urls(snapshot.get("elements", ()), "href"))
+                observed.update(_interaction_urls(snapshot.get("heading_links", ()), "url"))
+                observed.update(_interaction_urls(snapshot.get("embedded_documents", ()), "url"))
+        if url in observed:
+            return True
+    return False
 
 
 def read_pages(owner, invocation):
@@ -396,7 +606,7 @@ def read_pages(owner, invocation):
     except Exception as error:
         return _fail(invocation, str(error), {"reason": "invalid_tool_arguments"})
     parent_session = owner._session_id(invocation)
-    owner._remember_session(invocation, parent_session)
+    owner._remember_session(invocation, parent_session, active=any(page.url is None for page in batch.pages))
     started = time.monotonic()
     completed_reads = set()
     verified_link_sources = []
@@ -463,6 +673,7 @@ def read_pages(owner, invocation):
                         owner._policy.check_url(destination, allow_private_host=allow_private)
                         followed_link = {"source_url": source_url, "destination_url": destination}
                         await owner._backend.navigate(session, destination)
+                    readiness_verified_in_capture = False
                     if request.ready_selector:
                         await owner._backend.wait_for(session, request.ready_selector, None, None, 5)
                         completed_reads.add("browser_wait_for")
@@ -516,14 +727,31 @@ def read_pages(owner, invocation):
                                 data.update(links)
                             request = request.model_copy(update={"read_kind": "text"})
                     else:
-                        links = await owner._backend.run_js(session, text_links_script(request.selector))
-                        text = ("" if isinstance(links, dict) and (links.get("link_coverage") or {}).get("scope_found") is False
-                            else await owner._backend.extract_text(session, request.selector))
+                        guarded = bool((invocation.flow_context or {}).get("_native_preflight_readiness")
+                                       and (request.ready_selector or request.ready_text))
+                        links = await owner._backend.run_js(session, text_links_script(request.selector, capture_text=True,
+                            capture_sections=True,
+                            ready_selector=request.ready_selector if guarded else None,
+                            ready_text=request.ready_text if guarded else None))
+                        atomic_text = isinstance(links, dict) and isinstance(links.get("text"), str)
+                        if guarded and (not atomic_text or links.get("readiness_matched") is not True
+                                        or links.get("url") != current_url):
+                            return {"status": "failed", "requested_url": request.url, "page_url": current_url,
+                                "read_kind": "text", "failure_reason": "source_context_unverified"}
+                        if atomic_text:
+                            text = links.pop("text")
+                            links.pop("readiness_matched", None)
+                            readiness_verified_in_capture = guarded
+                        else:
+                            text = ("" if isinstance(links, dict) and (links.get("link_coverage") or {}).get("scope_found") is False
+                                else await owner._backend.extract_text(session, request.selector))
                         data = {"selector": request.selector, "text": text[:request.max_text_chars], "text_length": len(text),
-                            "truncated": len(text) > request.max_text_chars}
+                            "truncated": len(text) > request.max_text_chars,
+                            **({"atomic_text_capture": True, "captured_at": time.time()}
+                               if atomic_text and links.get("url") else {})}
                         if isinstance(links, dict):
                             data.update(links)
-                            if heading := links.get("primary_heading"):
+                            if not guarded and (heading := links.get("primary_heading")):
                                 detail = None
                                 try:
                                     detail = await owner._backend.run_js(session, _browser_extract_detail_script(
@@ -536,6 +764,14 @@ def read_pages(owner, invocation):
                                     data["observed_text"] = detail.get("observed_text")
                                     if record.get("price"):
                                         data["observed_price"] = record["price"]
+                    if sections := data.get("section_records"):
+                        from nullion.redaction import redact_text
+
+                        data["section_records"] = [
+                            {"title": redact_text(row["title"])[:240],
+                             "detail": redact_text(row["detail"])[:120]}
+                            for row in sections
+                        ]
                     if request.read_kind == "text" and (
                             (data.get("detail_extraction") and not str(data.get("text") or "").strip())
                             or (data.get("link_coverage") or {}).get("scope_found") is False):
@@ -548,10 +784,12 @@ def read_pages(owner, invocation):
                     completed_reads.add({"items": "browser_extract_items", "detail": "browser_extract_detail",
                                          "text": "browser_extract_text"}[request.read_kind])
                     result = {"status": "completed", "requested_url": request.url, "page_url": observed_url,
-                        "read_kind": request.read_kind, "readiness": {"selector": request.ready_selector,
+                        "read_kind": request.read_kind, "captured_at": data.get("captured_at", time.time()),
+                        "readiness": {"selector": request.ready_selector,
                             "text": request.ready_text,
                             "condition_verified": bool(request.ready_selector or request.ready_text
                                                        or (request.read_kind == "detail" and request.expected_heading)),
+                            **({"verified_in_capture": True} if readiness_verified_in_capture else {}),
                             **({"heading": request.expected_heading} if request.read_kind == "detail"
                                and request.expected_heading else {})},
                         "data": data}
@@ -630,6 +868,8 @@ def read_pages(owner, invocation):
         if result["read_kind"] == "items":
             result["coverage"] = data.get("coverage")
             result["item_count"] = len(data["items"])
+            if data.get("url") == page_url:
+                result["atomic_item_capture"] = True
             items.extend({**row, "source_page_url": page_url} for row in data["items"] if isinstance(row, dict))
         elif result["read_kind"] == "detail":
             record = data.get("record") or {}
@@ -637,7 +877,7 @@ def read_pages(owner, invocation):
                 key: record[key] for key in ("title", "price", "availability", "description", "details") if key in record
             }})
         else:
-            documents.append({**data, "url": page_url})
+            documents.append({**data, "url": page_url, "captured_at": result["captured_at"]})
     declarations = []
     for key, records, identities in (("items", items, ["source_page_url", "source_index"]),
                                      ("details", details, ["source_page_url"]), ("documents", documents, ["url"])):

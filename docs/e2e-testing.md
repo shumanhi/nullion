@@ -6,12 +6,10 @@ without fetching the source again. `test_context_compaction_integrity.py` covers
 repeated projections, exact handles, source ownership, failed/successful producer
 attempts, image inputs, source samples and delegated fallback omission metadata.
 
-`test_browser_required_input_handoff.py` drives real Web chat, SQLite, the native
-page read and the isolated Browser Use SDK against a controlled HTTP form. Only
-the external model is scripted. Current page-grounded prerequisites must reach
-the common numbered reply without extra browser decisions or invented results;
-English and Japanese cases share the same path. Unit coverage rejects stale
-controls, foreign sources, unsupported quotations and stale final captures.
+Browser form tests drive Web chat, SQLite, and the browser boundary against
+controlled HTTP pages. Stagehand and native browser observation cases verify
+on-page evidence, navigation ownership, readiness landmarks, and action
+results. The external model is scripted for Docker runs.
 
 `test_personal_task_target_clarification.py` also covers a single unrelated pending
 record: the intended target title and persisted identity must agree before a
@@ -165,11 +163,9 @@ final formatting. A completed answer must use one send. The same file drives
 the Web UI repeatedly with a slow external-model fixture and requires an early
 wait state followed by the full readable result within average/max limits.
 `test_latest_text_updates.py` covers the corresponding Telegram/Slack/Discord
-queue ordering and in-flight-send ownership. The existing Browser Use runtime
-contract exercises the real isolated SDK, browser, WebSocket activity and SQLite
-with scripted provider replies; it checks fresh evidence, no duplicate decision
-captures, progress before the final result and measured latency. These controlled
-checks do not establish production provider or Telegram app latency.
+queue ordering and in-flight-send ownership. Browser runtime tests exercise
+controlled browser pages, shared activity delivery, and SQLite. Live stage
+probes separately record provider-backed results and end-to-end timings.
 
 `test_weather_period_answer.py` sends real sequential chat requests and uses the
 native forecast adapter with an external provider fixture. English, Japanese and
@@ -251,6 +247,12 @@ Unit tests require at least 70% overall coverage. Both Docker commands mount the
 checkout read-only, copy it into the container, and use temporary homes and
 databases. E2E tests refuse to run on the host. Screenshots and workflow receipts
 are exported to the ignored `.e2e-artifacts/` directory.
+
+Set `NULLION_E2E_WARM_CONTAINER` to reuse a running test container for a clean
+checkout. The container needs the test dependencies installed from a matching
+`/tmp/warm-install/pyproject.toml` and this checkout's artifact directory mounted
+at `/outputs`. The runners use the committed tree and create a fresh test home
+for each invocation.
 
 Pass pytest arguments to either runner for focused work:
 
@@ -813,14 +815,9 @@ Reloaded replies retain their native runtime turn identity and completed-turn
 registration, so terminal replay can reuse the visible reply. Archived history
 uses the same restore renderer as the active conversation.
 
-`test_browser_worker_terminal_handoff.py` drives real chat, native browser-tool
-invocation, a child process, HTTP source capture and SQLite. Its external SDK fake
-refuses asynchronous shutdown after the actual worker publishes validated source
-evidence. Japanese and Spanish requests must receive that evidence once, retain
-partial/audit flags and leave no worker or scratch directory. Separate SDK tests
-run the installed Browser Use version against Chromium for normal step exhaustion
-and interrupted reads; deadline units cover cancellation-resistant operations and
-owner cancellation without paid model calls.
+Stagehand adapter tests exercise browser ownership, source results, and
+interactive action handoff. Browser worker recovery tests cover partial
+evidence, deadline handling, and process cleanup with controlled fixtures.
 
 The SDK origin-following E2E covers a normal browser, an existing browser with 55
 untouched pages, and an unresponsive CDP network endpoint. It verifies native

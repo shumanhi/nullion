@@ -25,6 +25,7 @@ UNTRUSTED_OUTPUT_KEYS = frozenset(
         "content",
         "html",
         "markdown",
+        "native_evidence_refs",
         "stderr",
         "stdout",
         "text",

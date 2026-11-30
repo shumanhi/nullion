@@ -1,9 +1,9 @@
 """Real SDK/Chromium/validator/chat/store; only the external model is scripted."""
-from tests.browser_model_protocol import browser_schema_messages
 from tests.workflow_provider_protocol import workflow_provider_reply, fixture_source_plan, fixture_source_assessment
 import asyncio
 import json
 import os
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,10 +46,9 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
     from nullion.telegram_app import _deliver_reply
     from nullion.tools import ToolRegistry
 
-    if not isolated: pytest.importorskip('browser_use')
-    elif os.environ.get('NULLION_BROWSER_USE_TEST_PYTHON'):
-        monkeypatch.setenv('NULLION_BROWSER_USE_PYTHON', os.environ['NULLION_BROWSER_USE_TEST_PYTHON'])
-    else: pytest.skip('The isolated SDK dependency is not installed in this container')
+    pytest.importorskip('stagehand')
+    if isolated:
+        monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', sys.executable)
     for key, value in {'NULLION_HOME': str(tmp_path / 'home'), 'NULLION_BROWSER_BLOCK_PRIVATE': 'false',
             'NULLION_BROWSER_HEADLESS': 'true', 'NULLION_BROWSER_USE_SANDBOX': 'false',
             'NULLION_BROWSER_BACKEND': 'playwright', 'NULLION_WORKSPACE_STORAGE_ROOT': str(tmp_path / 'workspaces'),
@@ -109,12 +108,17 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
                         'all_material_requirements_enumerated': True, 'material_requirements': [
                             {'requirement_id': req['requirement_id'], 'satisfied': True, 'draft_covered': True,
                                 'evidence_invocation_ids': [records[i]['invocation_id']]} for i,req in enumerate(review['material_requirement_contract'])]}))
-            schema_messages = browser_schema_messages(kwargs)
-            if schema_messages:
+            names = {tool['name'] for tool in kwargs.get('tools', ())}
+            if 'record_browser_evidence' in names:
                 self.browser_calls += 1
                 if failure == 'native_properties':
                     time.sleep(8)  # A repeated done/repair model call must be measurable.
-                if self.browser_calls == 1:
+                if failure == 'indexed_controls' and self.browser_calls == 1:
+                    page = page_feedback(kwargs['messages'])
+                    return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'inspect-control',
+                        'name': 'inspect_browser_evidence', 'input': {
+                            'source_id': page['source_id'], 'query': '選択 17'}}]}
+                if self.browser_calls == (2 if failure == 'indexed_controls' else 1):
                     invalid = {'label': '比較', 'value': '€73' if failure != 'value' else '€9',
                         'quote': '候補 A 10:45 €73 2h 17m' if failure != 'value' else '候補 A\n10:45\n€\n73\n2h 17m'}
                     observations = ([{'label': '時間', 'value': '10:45', 'quote': '10:45'}] if failure == 'mixed' else []) + [invalid]
@@ -146,26 +150,18 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
                              'value':page['source_url'], 'quote':page['source_url']},
                             *[{'label':control['label'], 'semantic_role':'interface_control', 'source_id':page['source_id'],
                                'control_index':control['control_index'], 'control_property':'checked'} for control in controls]]
-                    action = {'done': {'data': {'goal_status': 'answered', 'next_action': 'report', 'observations': observations}, 'success': True}}
-                elif self.browser_calls == 2:
-                    assert 'needs_evidence_repair' in json.dumps(kwargs['messages'])
-                    action = {'read_page_state': {}}
                 else:
-                    assert self.browser_calls == 3, 'Evidence repair must not restart navigation or loop'
+                    assert self.browser_calls == 2, 'Evidence repair must not restart navigation or loop'
+                    assert 'report_rejections' in json.dumps(kwargs['messages'])
                     page = page_feedback(kwargs['messages'])
-                    lines = page['text_lines']; start = next(row['index'] for row in lines if row['text'] == '候補 A')
+                    lines = page['text_lines']
+                    start = next(row['index'] for row in lines if row['text'] == '候補 A')
                     end = next(row['index'] for row in lines if row['text'] == '2h 17m')
-                    action = {'done': {'data': {'goal_status': 'answered', 'next_action': 'report', 'observations': [
-                        {'label': '比較', 'text_selection': {'source_id': page['source_id'], 'start_line': start, 'end_line': end}}]}, 'success': True}}
-                schema = json.loads(schema_messages[-1]['content'].split(': ', 1)[1])
-                payload = {'evaluation_previous_goal': 'Read current evidence', 'memory': 'Keep verified values', 'next_goal': 'Finish the same lookup', 'action': [action]}
-                if failure=='indexed_controls':
-                    assert 'thinking' not in schema.get('properties',{})
-                    assert {'memory','evaluation_previous_goal','next_goal','action'} <= set(schema['properties'])
-                if 'thinking' in schema.get('properties', {}): payload['thinking'] = 'Select exact captured lines'
-                for key in ('current_plan_item', 'plan_update'):
-                    if key in schema.get('properties', {}): payload[key] = None
-                return response(json.dumps(payload, ensure_ascii=False))
+                    observations = [{'label': '比較', 'text_selection': {
+                        'source_id': page['source_id'], 'start_line': start, 'end_line': end}}]
+                return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'source-report',
+                    'name': 'record_browser_evidence', 'input': {
+                        'goal_status': 'answered', 'next_action': 'report', 'observations': observations}}]}
             reviewed = source_summary_model_reply(kwargs)
             if reviewed is not None: return reviewed
             names = {tool['name'] for tool in kwargs.get('tools', [])}
@@ -229,7 +225,7 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
             assert len(reports) == 1 and reports[0].get('report_status') == 'completed', reports
             assert reports[0]['rejection_counts'] == ({} if failure in {'fields', 'absence', 'comparison', 'comparison_document', 'indexed_controls', 'native_properties'} else {('value_not_in_quote' if failure == 'value' else 'quote_not_captured'): 1})
             if failure not in {'fields', 'absence', 'comparison', 'comparison_document', 'indexed_controls', 'native_properties'}: assert reports[0]['observations'][-1]['quote'] == '候補 A\n10:45\n€\n73\n2h 17m'
-            assert model.browser_calls == (1 if failure in {'value', 'fields', 'absence', 'comparison', 'comparison_document', 'indexed_controls', 'native_properties'} else 3)
+            assert model.browser_calls == (1 if failure in {'value', 'fields', 'absence', 'comparison', 'comparison_document', 'native_properties'} else 2)
             if failure == 'native_properties':
                 assert any(r.get('evidence_kind') == 'captured_source_url' and r['value'] == url for r in reports[0]['observations'])
                 assert any(r.get('control_state', {}).get('observed_property') == 'checked'
@@ -259,8 +255,9 @@ def test_rejection_at_the_real_sdk_step_limit_stays_bounded_without_parsing_feed
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    python = os.environ.get('NULLION_BROWSER_USE_TEST_PYTHON')
-    if not python: pytest.skip('Isolated SDK dependency required')
+    pytest.importorskip('stagehand')
+    python = sys.executable
+    monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
     for key, value in {'NULLION_HOME': str(tmp_path / 'home'), 'NULLION_BROWSER_BLOCK_PRIVATE': 'false',
             'NULLION_BROWSER_HEADLESS': 'true', 'NULLION_BROWSER_USE_SANDBOX': 'false',
             'NULLION_WORKSPACE_STORAGE_ROOT': str(tmp_path / 'workspaces')}.items(): monkeypatch.setenv(key, value)
@@ -278,24 +275,22 @@ def test_rejection_at_the_real_sdk_step_limit_stays_bounded_without_parsing_feed
             protocol_reply = workflow_provider_reply(kwargs, completion=True)
             if protocol_reply is not None: return protocol_reply
             self.calls += 1
-            assert self.calls == 1, 'Step exhaustion must remain bounded'
-            schema = json.loads(browser_schema_messages(kwargs)[0]['content'].split(': ', 1)[1])
-            payload = {'evaluation_previous_goal': 'Read the page', 'memory': '', 'next_goal': 'Report', 'action': [
-                {'done': {'data': {'goal_status': 'answered', 'next_action': 'report', 'observations': [
-                    {'label': '価格', 'value': '$9', 'quote': 'invented quote'}]}, 'success': True}}]}
-            if 'thinking' in schema.get('properties', {}): payload['thinking'] = 'Read only'
-            for key in ('current_plan_item', 'plan_update'):
-                if key in schema.get('properties', {}): payload[key] = None
-            return response(json.dumps(payload))
+            names = {tool['name'] for tool in kwargs.get('tools', ())}
+            assert 'record_browser_evidence' in names and self.calls <= 2
+            if self.calls == 2:
+                assert names == {'record_browser_evidence'}
+            return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'invalid-source-report',
+                'name': 'record_browser_evidence', 'input': {'goal_status': 'answered', 'next_action': 'report',
+                    'observations': [{'label': '価格', 'value': '$9', 'quote': 'invented quote'}]}}]}
     model = Model()
     try:
         output = run_isolated_browser_task(BrowserTask(task='価格を調べて',
             url=f'http://localhost:{server.server_port}/', max_steps=1), client=model,
             principal_id='different-workspace', policy=BrowserPolicy(), timeout=30, python=python)
-        assert model.calls == 1
+        assert model.calls == 2
         assert output['report_status'] == 'blocked' and not output['observations']
         assert output['validation_errors'][0]['reason'] == 'quote_not_captured'
-        assert 'step limit' in output['blocker'] and 'ValidationError' not in output['blocker']
+        assert output['blocker'] == 'No source-backed observations were captured'
         assert output['continuation']['kind'] == 'alternative_source'
     finally:
         server.shutdown(); server.server_close()

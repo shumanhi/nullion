@@ -200,7 +200,7 @@ def test_scheduler_history_sample_does_not_skip_unseen_page_rows():
         'offset':40, 'limit':40,'matched_count':120,'inventory_version':'snapshot', 'has_more':True,'next_offset':80}
     context = compact_list_crons_output_for_context(output, max_rows=12)
     assert len(context['crons']) == 12
-    assert context['context_sample_only'] is True and context['next_offset'] == 40
+    assert context['context_sample_only'] is True and context['next_offset'] == 80
     assert context['source_page_next_offset'] == 80 and context['inventory_version'] == 'snapshot'
 
 
@@ -341,6 +341,7 @@ def test_scheduler_detail_sample_preserves_complete_identity_timing_index():
     compact=compact_list_crons_output_for_context(output)
     assert len(compact['crons'])==12
     assert compact['inventory_index_complete'] is True and compact['source_page_has_more'] is False
+    assert compact['has_more'] is False and compact['next_offset'] is None
     assert [r['id'] for r in compact['inventory_index']]==[r['id'] for r in rows]
     assert compact['inventory_index'][-1]['name']=='記録 68'
     assert all(r['schedule_description']==rows[0]['schedule_description'] for r in compact['inventory_index'])

@@ -60,7 +60,7 @@ nullion-recovery = "nullion.recovery:cli"
 
 [project.optional-dependencies]
 codemode = ["pydantic-monty==1.6.0"]
-test = ["pydantic-monty==1.6.0", "pytest>=8,<10", "pytest-asyncio>=0.24,<2", "coverage>=7,<8"]
+test = ["pydantic-monty==1.6.0", "pytest>=8,<10", "pytest-asyncio>=0.24,<2", "coverage>=7,<8", "stagehand==4.5.0"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -69,7 +69,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-nullion = ["assets/*.svg", "assets/*.js", "plugins/browser_plugin/requirements-browser-use.txt", "plugins/browser_plugin/README.md"]
+nullion = ["assets/*.svg", "assets/*.js", "plugins/browser_plugin/README.md"]
 
 [tool.setuptools_scm]
 tag_regex = "^v(?P<version>[0-9]+(?:\\.[0-9]+)*)$"

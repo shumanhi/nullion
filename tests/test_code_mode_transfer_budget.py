@@ -170,6 +170,34 @@ def test_snapshot_link_budget_keeps_complete_destinations_with_other_observation
     assert len(result.output['snapshot']['heading_links']) == 6
 
 
+def test_nested_page_collection_keeps_followable_links_under_result_limit():
+    from copy import deepcopy
+
+    url = "https://source.test/cases?record=" + ("opaque-" * 150)
+    batch = {
+        "result_kind": "browser_page_collection",
+        "source_record_collections": [{"path": ["documents"], "identity_fields": ["url"],
+                                       "context_fields": ["text", "links"]}],
+        "documents": [
+            {"url": url + str(index), "text": ("受付時間 " + str(index) + " ") * 5000,
+             "links": [{"url": url + "/detail/" + str(index), "text": "詳細"}]}
+            for index in range(2)
+        ],
+    }
+    raw = {"selected": [{"invocation_id": "read-cases", "output": batch}], "extra": ["información"]}
+    original = deepcopy(raw)
+
+    view = code_mode._compact_source_values(raw, max_chars=12_000)
+
+    assert raw == original and view["extra"] == ["información"]
+    assert view["selected"][0]["invocation_id"] == "read-cases"
+    projected = view["selected"][0]["output"]
+    assert [row["url"] for row in projected["documents"]] == [row["url"] for row in batch["documents"]]
+    assert [row["links"] for row in projected["documents"]] == [row["links"] for row in batch["documents"]]
+    assert all(row["history_projection"]["text_truncated"] for row in projected["documents"])
+    assert len(json.dumps(view, ensure_ascii=False)) <= 12_000
+
+
 def test_large_detail_batch_keeps_visible_prices_and_variants_in_model_view():
     details = []
     for index, fact in enumerate(('Paquete de 8, $17', '8 個入り、$21')):

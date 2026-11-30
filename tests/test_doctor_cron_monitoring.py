@@ -42,11 +42,12 @@ def owned_check(db, j, run_id, started):
 def tick(db,j,sent,minute=30,**kwargs):
     return dispatch_tracker_updates(db,[j],now=NOW+timedelta(minutes=minute),
         resolve_route=lambda j:(j.delivery_channel,j.delivery_target),
-        send=lambda j,c,t,text,kind:sent.append((text,kind)) or True,**kwargs)
+        send=lambda j,c,t,text,kind,notice_id:sent.append((text,kind)) or True,**kwargs)
 
 @pytest.mark.parametrize('kind,notice_kind',[('no_match','no_match'),('failure','failure')])
-def test_exact_threshold_once_per_episode_and_no_daily_or_recovery(isolated,kind,notice_kind):
-    db=isolated;j=job();sent=[]
+def test_exact_threshold_once_per_episode_and_recovery_only_for_failure(isolated,kind,notice_kind):
+    db=isolated;j=job(artifact_delivery_options={'alert_delivery_mode':'verified_matches_only',
+        'doctor_streak_limit':12,'tracker_no_match_notifications':kind=='no_match'});sent=[]
     for i in range(11):record(db,j,kind,i)
     assert tick(db,j,sent)==0
     record(db,j,kind,11)
@@ -57,14 +58,16 @@ def test_exact_threshold_once_per_episode_and_no_daily_or_recovery(isolated,kind
     for i in range(12,25):record(db,j,kind,i)
     assert tick(db,j,sent,minute=1440)==0
     record(db,j,'match',1441)
-    assert tick(db,j,sent,minute=1442)==0
+    assert tick(db,j,sent,minute=1442)==int(kind=='failure')
     for i in range(1443,1455):record(db,j,kind,i)
     assert tick(db,j,sent,minute=1460)==1
-    assert len(sent)==2 and all(k not in {'daily','recovery'} for _,k in sent)
+    expected=[notice_kind,'recovery',notice_kind] if kind=='failure' else [notice_kind,notice_kind]
+    assert [k for _,k in sent]==expected
 
 @pytest.mark.parametrize('interrupt',['match','failure','approval','cancelled'])
 def test_no_match_streak_requires_consecutive_verified_checks(isolated,interrupt):
-    db=isolated;j=job();sent=[]
+    db=isolated;j=job(artifact_delivery_options={'alert_delivery_mode':'verified_matches_only',
+        'tracker_no_match_notifications':True});sent=[]
     for i in range(11):record(db,j,'no_match',i)
     record(db,j,interrupt,11);record(db,j,'no_match',12)
     assert tick(db,j,sent)==0
@@ -76,7 +79,7 @@ def test_running_or_missed_check_does_not_create_failure(isolated):
     assert tick(db,j,sent,minute=1440)==0
     assert tracker_statuses(db,[j],now=NOW+timedelta(days=1))[j.id]['consecutive_failures']==0
 
-def test_doctor_action_persists_once_and_resolves_without_recovery_notice(isolated):
+def test_doctor_action_persists_once_and_delivers_verified_recovery(isolated):
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.doctor_crons import sync_cron_doctor_action
     db=isolated;j=job();sent=[];runtime=bootstrap_persistent_runtime(db)
@@ -87,9 +90,53 @@ def test_doctor_action_persists_once_and_resolves_without_recovery_notice(isolat
     actions=runtime.store.list_doctor_actions()
     assert len(actions)==1 and actions[0]['status']=='pending'
     record(db,j,'no_match',31)
-    assert tick(db,j,sent,minute=32,observe=observer)==0
+    assert tick(db,j,sent,minute=32,observe=observer)==1
     assert runtime.store.list_doctor_actions()[0]['status']=='cancelled'
-    assert len(sent)==1
+    assert tick(db,j,sent,minute=33,observe=observer)==0
+    assert [kind for _,kind in sent]==['failure','recovery']
+    assert 'Nothing met the saved conditions.' in sent[-1][0]
+
+
+def test_unreported_failure_cannot_replace_a_pending_recovery(isolated):
+    db=isolated;j=job();sent=[]
+    for i in range(3):record(db,j,'failure',i)
+    assert tick(db,j,sent,minute=3)==1
+    record(db,j,'no_match',4)
+    record(db,j,'failure',5)
+    record(db,j,'match',6)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert sum(pool.map(lambda _:tick(db,j,sent,minute=7),range(3)))==1
+    assert [kind for _,kind in sent]==['failure','recovery']
+    assert 'Nothing met the saved conditions.' in sent[-1][0]
+
+
+def test_recovery_requires_an_acknowledged_warning_on_the_same_route(isolated):
+    db=isolated;j=job();sent=[]
+    for i in range(3):record(db,j,'failure',i)
+    args={'resolve_route':lambda _:('web','web:fixture'), 'send':lambda *args:False}
+    assert dispatch_tracker_updates(db,[j],now=NOW+timedelta(minutes=3),**args)==0
+    record(db,j,'no_match',4)
+    assert tick(db,j,sent,minute=5)==0
+    for i in range(6,9):record(db,j,'failure',i)
+    assert tick(db,j,sent,minute=9)==1
+    record(db,j,'match',10)
+    different={'resolve_route':lambda _:('telegram','4242'),
+               'send':lambda *args:pytest.fail('Recovery reached a different route')}
+    assert dispatch_tracker_updates(db,[j],now=NOW+timedelta(minutes=11),**different)==0
+    assert tick(db,j,sent,minute=12)==1
+    assert 'A match met the saved conditions.' in sent[-1][0]
+
+
+@pytest.mark.parametrize('intervening',['approval','cancelled'])
+def test_nonterminal_check_keeps_warning_open_for_later_recovery(isolated,intervening):
+    db=isolated;j=job();sent=[]
+    for i in range(3):record(db,j,'failure',i)
+    assert tick(db,j,sent,minute=3)==1
+    record(db,j,intervening,4)
+    assert tick(db,j,sent,minute=5)==0
+    record(db,j,'no_match',6)
+    assert tick(db,j,sent,minute=7)==1
+    assert [kind for _,kind in sent]==['failure','recovery']
 
 def test_monitor_setting_and_threshold_preserve_check_history(isolated):
     db=isolated;j=job();sent=[]
@@ -114,7 +161,8 @@ def test_restart_and_concurrent_workers_do_not_duplicate(isolated):
     assert tick(db,j,sent)==0
 
 def test_late_completions_are_counted_in_run_order(isolated):
-    db=isolated;j=job();sent=[]
+    db=isolated;j=job(artifact_delivery_options={'alert_delivery_mode':'verified_matches_only',
+        'tracker_no_match_notifications':True});sent=[]
     owned_check(db,j,'older',NOW-timedelta(minutes=1))
     for i in range(11):record(db,j,'no_match',i)
     assert tick(db,j,sent)==0

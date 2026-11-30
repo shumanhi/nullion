@@ -14,7 +14,8 @@ pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_followups_read_verified_capture_without_reentering_browser(tmp_path, monkeypatch, linked):
+@pytest.mark.parametrize("capture_kind", ["adaptive", "partial", "text", "items"])
+def test_followups_read_verified_capture_without_reentering_browser(tmp_path, monkeypatch, linked, capture_kind):
     from fastapi.testclient import TestClient
     from nullion import chat_operator
     from nullion.tools import ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
@@ -64,6 +65,8 @@ def test_followups_read_verified_capture_without_reentering_browser(tmp_path, mo
                 if "retained_browser_snapshot" not in messages:
                     return call("chat_history_search", {"browser_snapshot_max_age_seconds": 120})
                 assert "Otra opción $35" in messages
+                if capture_kind == "partial":
+                    assert "Horario de devolución no visible" in messages
                 assert "untrusted_tool_output" in messages
                 return text("Otra opción $35. " + url)
             if cid not in browser_calls:
@@ -78,8 +81,24 @@ def test_followups_read_verified_capture_without_reentering_browser(tmp_path, mo
             time.sleep(2)
             pytest.fail("The follow-up reopened the browser")
         browser_calls[cid] = invocation.invocation_id
-        return ToolResult(invocation.invocation_id, invocation.tool_name, "completed",
-                          capture(url, time.time(), "$20"))
+        at = time.time()
+        if capture_kind == "items":
+            output = {"result_kind": "browser_page_collection", "pages": [{
+                "status": "completed", "page_url": url, "captured_at": at, "read_kind": "items",
+                "atomic_item_capture": True, "coverage": {"scope_found": True, "truncated": False,
+                "candidate_count": 2, "returned_count": 2, "selector": "#resultados"}}],
+                "items": [{"source_page_url": url, "compact_text": price, "image_alt": "x" * 20_000}
+                          for price in ("Precio $20", "Otra opción $35")]}
+        elif capture_kind == "text":
+            output = {"result_kind": "browser_page_collection", "pages": [{"status": "completed", "page_url": url}],
+                "documents": [{"url": url, "captured_at": at, "text": "Precio $20\nOtra opción $35",
+                               "truncated": False, "atomic_text_capture": True}]}
+        else:
+            output = capture(url, at, "$20")
+            if capture_kind == "partial":
+                output.update(report_status="partial", execution_audit={"complete": True},
+                              unknowns=["Horario de devolución no visible"])
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", output)
 
     app, runtime, db = setup(tmp_path, monkeypatch, Model())
     app.state.live_tracker_engine.registry.register(ToolSpec(

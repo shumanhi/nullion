@@ -55,7 +55,8 @@ def test_research_stops_at_verified_requested_coverage_without_a_page_cap(tmp_pa
             self.phase += 1
             if self.phase == 1:
                 return call('request_tool_scope', {'capabilities': ['browser'], 'tool_names': ['browser_read_pages'],
-                    'required_tool_names': ['browser_read_pages']})
+                    'required_tool_names': ['browser_navigate' if count == 3 else 'browser_read_pages'],
+                    'required_outcomes': [{'id': 'coverage', 'kind': 'read_coverage', 'description': '調べた範囲'}]})
             if self.phase == 2 and mode == 'on':
                 program = "summaries=[]\n"
                 for batch in batches:
@@ -77,6 +78,16 @@ def test_research_stops_at_verified_requested_coverage_without_a_page_cap(tmp_pa
             assert set(urls) <= observed, 'Batch evidence must prevent reopening already read pages'
             assert all(f'Verified option {i}' in json.dumps(kwargs['messages']) for i in range(count))
             return text('\n'.join(f'Verified option {i} — added 2026-11-15. {url}' for i, url in enumerate(urls)))
+    standalone = []
+    from nullion.plugins.browser_plugin.browser_tools import BrowserTools
+    original_navigate = BrowserTools.browser_navigate
+
+    def slow_navigation(owner, invocation):
+        standalone.append(invocation.invocation_id)
+        time.sleep(.6)
+        return original_navigate(owner, invocation)
+
+    monkeypatch.setattr(BrowserTools, 'browser_navigate', slow_navigation)
     model = Model(); registry = ToolRegistry()
     register_browser_tools(registry, policy=BrowserPolicy(), model_client_getter=lambda: model)
     samples = []
@@ -88,10 +99,15 @@ def test_research_stops_at_verified_requested_coverage_without_a_page_cap(tmp_pa
                 response = client.post('/api/chat', json={'text': prompt, 'conversation_id': cid})
                 samples.append(time.monotonic() - start)
                 assert response.status_code == 200 and f'Verified option {count-1}' in response.json()['text'], response.text
+                assert f'Pages checked for this request: {count}.' in response.json()['text'], response.text
                 assert len([p for p in requests[before:] if p.startswith('/read/')]) == count
                 assert not any(p.startswith('/optional') for p in requests[before:])
                 turn = runtime.store.list_recent_conversation_events(cid, event_type='conversation.chat_turn')[-1]
                 reads = [r for r in turn['tool_results'] if r['tool_name'] == 'browser_read_pages']
+                scope = next(r['output'] for r in turn['tool_results'] if r['tool_name'] == 'request_tool_scope')
+                assert scope['required_tool_names'] == ['browser_read_pages']
+                assert not standalone
+                assert turn['response_fulfilled'] is True
                 # Older audit rows can be bounded DTO previews. The exact HTTP
                 # visit count and observed source URLs above prove all pages.
                 assert len(reads) == len(batches)
@@ -100,3 +116,41 @@ def test_research_stops_at_verified_requested_coverage_without_a_page_cap(tmp_pa
         record_property('research_mean_seconds', sum(samples)/len(samples))
     finally:
         site.shutdown(); site.server_close()
+
+
+@pytest.mark.parametrize('publish', [True, False])
+def test_inline_draft_is_shown_before_it_can_be_marked_complete(tmp_path, monkeypatch, publish):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.tools import ToolRegistry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
+
+    runtime = isolate(tmp_path, monkeypatch)
+    registry = ToolRegistry()
+    body = 'Pedido 05B33. Faltaron las 11 salsas.'
+
+    class Model:
+        def create(self, **kwargs):
+            names = {tool['name'] for tool in kwargs.get('tools', [])}
+            if 'present_inline_draft' in names:
+                if publish:
+                    return call('present_inline_draft', {'drafts': [{'id': 'draft', 'body': body}]})
+                return text('The draft is ready above.')
+            if 'request_tool_scope' in names:
+                return call('request_tool_scope', {'capabilities': [], 'required_outcomes': [
+                    {'id': 'draft', 'kind': 'inline_draft', 'description': '注文についての下書き'}]})
+            return text('{}')
+
+    cid = 'web:draft-verification'
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as client:
+        response = client.post('/api/chat', json={'conversation_id': cid, 'text': 'Pedido 05B33, faltan 11 salsas. '
+                                 'Escribe un borrador para mi revisión.'})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    turn = runtime.store.list_recent_conversation_events(cid, event_type='conversation.chat_turn')[-1]
+    assert not result.get('artifacts') and not result.get('suspended_for_approval')
+    if publish:
+        assert body in result['text'] and turn['response_fulfilled'] is True, result
+    else:
+        assert 'ready above' not in result['text'] and turn['response_fulfilled'] is False, result

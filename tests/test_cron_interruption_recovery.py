@@ -74,7 +74,7 @@ def test_interruption_notice_is_immediate_durable_retried_and_not_repeated(tmp_p
     def dispatch(at,success=True):
         return dispatch_tracker_updates(path,[job],now=at,
             resolve_route=lambda j:(j.delivery_channel,j.delivery_target),
-            send=lambda j,c,t,text,kind:sent.append((text,kind)) or success)
+            send=lambda j,c,t,text,kind,notice_id:sent.append((text,kind)) or success)
     assert dispatch(now,False)==0
     assert sent[-1][1]=='interrupted'
     assert dispatch(now+timedelta(minutes=1))==0

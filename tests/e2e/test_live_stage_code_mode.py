@@ -4,26 +4,10 @@ import time
 
 import pytest
 
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit as _submit_ui, _turns
+from tests.e2e.test_live_stage_web_matrix import live_web, _submit_with_durable_tool_turn as _submit, _turns
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_LIVE_STAGE_E2E') != '1',
     reason='Explicit live stage acceptance only')
-
-
-def _submit(live_web,prompt,**kwargs):
-    response,turn,elapsed=_submit_ui(live_web,prompt,**kwargs)
-    if turn.get('evidence_kind')=='deferred_runtime_checkpoint':
-        # UI delivery precedes the secondary audit flush. Wait for its exact
-        # turn receipt without resending the request or changing UI latency.
-        page,_,_,database,conversation,_=live_web
-        deadline=time.monotonic()+60
-        while time.monotonic()<deadline:
-            saved=next((row for row in _turns(database,conversation) if row.get('turn_id')==turn['turn_id']),None)
-            if saved:
-                return response,{**saved,'delivered_reply':turn.get('delivered_reply',saved.get('assistant_reply'))},elapsed
-            page.wait_for_timeout(250)
-        pytest.fail('The visible result has no durable tool receipt after 60 seconds')
-    return response,turn,elapsed
 
 
 def test_live_stage_pdf_email_shows_native_approval_without_sending(live_web):
@@ -109,7 +93,9 @@ def test_live_same_pdf_keeps_its_bytes_and_thread_identity(live_web,record_prope
     response,turn,elapsed=_submit(live_web,
         'Keep the exact trips already in that PDF. Do not repeat research or regenerate it. '
         'Confirm the dates it covers and attach that same PDF.',timeout=90)
-    assert turn.get('parent_turn_id')==created.get('turn_id'),turn
+    assert turn.get('parent_turn_id') == created.get('turn_id'), turn
+    assert turn.get('response_fulfilled') is True, turn
+    assert all(str(day) in response['text'] for day in (10, 14, 17, 21, 2030)), response
     assert len(response['artifacts'])==1 and response['artifacts'][0]['name']==name,response
     after=page.request.get(base+response['artifacts'][0]['url']).body()
     assert hashlib.sha256(after).hexdigest()==proof
@@ -454,17 +440,21 @@ def test_live_stage_calendar_trip_infographic_delivers_real_image(live_web,recor
 def test_live_stage_visual_worker_closes_its_tabs(live_web, record_property):
     """Exercise the actual optional worker, not only ordinary browser helpers."""
     import json
-    quote='Return one PNG screenshot of https://example.com/ and its visible heading.'
+    source = os.environ.get('NULLION_LIVE_CAPTURE_SOURCE') or 'https://en.wikipedia.org/wiki/Ada_Lovelace'
+    heading = os.environ.get('NULLION_LIVE_FALLBACK_EXPECTED_TEXT') or 'Ada Lovelace'
+    quote = f'Return one PNG screenshot of {source} and its visible heading.'
     scope={'capabilities':['web'],'tool_names':['browser_read_pages','browser_run_task'],
         'required_tool_names':['browser_run_task'],'artifact_extensions':['.png'],
         'source_artifact_delivery_requested':True,'source_artifact_request_evidence':quote}
-    program=("call_tool('browser_read_pages', {'pages':[{'url':'https://example.com/','read_kind':'text'}]})\n"
-        "call_tool('browser_run_task', {'url':'https://example.com/', 'task':'Capture the visible heading and requested PNG', 'max_steps':4})")
+    program = (f"call_tool('browser_read_pages', {{'pages':[{{'url':{source!r},'read_kind':'text'}}]}})\n"
+               f"call_tool('browser_run_task', {{'url':{source!r}, "
+               "'task':'Capture the visible heading and requested PNG', 'max_steps':4})")
     response, turn, elapsed = _submit(live_web, quote+'\nThis is an explicit worker validation: '
         'first call request_tool_scope with '+json.dumps(scope)+'. Then execute this program in one code_mode session:\n'
         +program+'\nKeep the selected desktop browser and return the native screenshot. Do not generate a replacement image.', timeout=180)
     workers = [r for r in turn.get('tool_results', []) if r['tool_name']=='browser_run_task']
     assert len(workers)==1 and workers[0]['status']=='completed', workers
+    assert workers[-1]['output']['backend'] == 'stagehand', workers
     cleanup = workers[-1]['output']['browser_tab_cleanup']
     assert cleanup['verified'] is True and cleanup['created_target_count'] >= 1, cleanup
     assert cleanup.get('remaining_target_count', 0) == 0
@@ -477,7 +467,7 @@ def test_live_stage_visual_worker_closes_its_tabs(live_web, record_property):
     assert download.ok and download.body().startswith(b'\x89PNG\r\n\x1a\n')
     with Image.open(io.BytesIO(download.body())) as picture:
         assert picture.width>200 and picture.height>100
-    assert turn.get('response_fulfilled') is True
+    assert heading in response['text'] and turn.get('response_fulfilled') is True, response
     assert not any(r['tool_name'] in {'image_generate','image_render'} for r in turn.get('tool_results',[]))
     record_property('worker_request_seconds', elapsed/1000)
 
@@ -495,24 +485,40 @@ def test_live_stage_recent_production_run_regressions(live_web, record_property)
         samples.append(elapsed/1000)
     assert sum(samples)/len(samples)<12 and max(samples)<20,samples
     record_property('simple_turn_mean_seconds',sum(samples)/len(samples))
+    slow_requests = {}
     for name,prompt in [('hbo','Find true crime documentary on hbo max to watch that are recently added'),
-            ('apple','What about on apple tv?'),
+            ('apple','What about on Apple TV+ with my subscription? Cite Apple’s own page for the recommendation.'),
             ('hotel','For my November 21–22 weekend trip, read my connected calendar now to verify the hotel '
                 'I am staying at. Then read its official property page for a short current overview and an exact '
                 'official link. Preserve the calendar schedule as it is.')]:
         response,turn,elapsed=_submit(live_web,prompt,timeout=180)
         results=turn.get('tool_results') or []
         assert response['text'].strip() and turn.get('response_fulfilled') is True,(name,response,turn)
-        assert _completed_native_source_urls(results),(name,results)
+        opened = _completed_native_source_urls(results)
+        assert opened,(name,results)
+        if name == 'apple':
+            from urllib.parse import urlsplit
+
+            def official_title(url):
+                parts = urlsplit(url)
+                if parts.hostname == 'tv.apple.com':
+                    return any(part in {'show', 'movie'} for part in parts.path.split('/'))
+                return parts.hostname in {'www.apple.com', 'apple.com'} and '/tv-pr/originals/' in parts.path
+
+            official_titles = [url for url in opened if official_title(url)]
+            assert official_titles, ('Apple TV+ follow-up did not read an official title page', opened)
+            assert any(urlsplit(url).path in response['text'] for url in official_titles), response
         adaptive=[r for r in results if r['tool_name']=='browser_run_task'
-            and r.get('output',{}).get('backend')=='browser-use']
+            and r.get('output',{}).get('backend')=='stagehand']
         assert not adaptive,(name,adaptive)
-        assert elapsed<120000,(name,elapsed)
+        if elapsed >= 120000:
+            slow_requests[name] = round(elapsed / 1000, 2)
         if name=='hotel':
             assert any(r['tool_name']=='calendar_list' and r['status']=='completed' for r in results)
             native=[ToolResult(r['invocation_id'],r['tool_name'],r['status'],r.get('output')) for r in results]
             assert not conflicting_links(response['text'],calendar_context(native)),response
         record_property(name+'_elapsed_seconds',elapsed/1000)
+    assert not slow_requests, ('Research requests exceeded 120 seconds', slow_requests)
 
 
 def test_live_stage_calendar_trip_pdf_efficiency(live_web, record_property):
@@ -539,7 +545,14 @@ def test_live_stage_calendar_trip_pdf_efficiency(live_web, record_property):
     assert len(document.pages) == 1
     content = '\n'.join(p.extract_text() or '' for p in document.pages)
     assert '10:53' in content and ('2:46' in content or '14:46' in content), content
-    assert 'Tamarind' in content and 'Locust Grove' in content
+    # The native calendar includes both booked stops; keeping only the
+    # train times and restaurant can still leave the itinerary overlapping.
+    assert all(name in content for name in ('Tamarind', 'Locust Grove')), content
+    from urllib.parse import urlsplit
+    opened_hosts = {(urlsplit(source).hostname or '').removeprefix('www.')
+                    for source in _completed_native_source_urls(tools)}
+    cited_hosts = {host for host in opened_hosts if host and host in content.casefold()}
+    assert len(cited_hosts) >= 2, (cited_hosts, opened_hosts)
     assert turn.get('response_fulfilled') is True, response
     evidence = Path(os.environ['NULLION_LIVE_EVIDENCE_DIR'])
     (evidence / 'trip-efficiency.pdf').write_bytes(data)
@@ -552,12 +565,18 @@ def _completed_native_source_urls(tools):
     visited = []
     for tool in tools:
         output = tool.get('output') or {}
-        if tool['status'] != 'completed':
+        if tool['status'] != 'completed' or tool.get('invocation_id', '').startswith('continuation:'):
             continue
         if tool['tool_name'] in {'browser_navigate', 'web_fetch'}:
             visited.append(output.get('page_url') or output.get('url') or '')
         if tool['tool_name'] == 'browser_read_pages':
-            visited.extend(p.get('page_url', '') for p in output.get('pages', []) if p.get('status') == 'completed')
+            visited.extend(p['page_url'] for p in output.get('pages', [])
+                           if p.get('status') == 'completed' and p.get('page_url'))
+            if output.get('result_kind') == 'source_identity_inventory':
+                # Native batch compaction preserves captured identity paths
+                # after large mixed detail/text reads. Search inventories
+                # cannot enter this branch.
+                visited.extend(output.get('source_identity_url_paths', ()))
         if tool['tool_name'] == 'code_mode':
             for native in output.get('native_observations', []):
                 if native.get('tool_name') != 'browser_read_pages' or native.get('status') != 'completed':
@@ -667,6 +686,7 @@ def test_live_stage_large_transfer_after_numeric_choice(live_web,record_property
 
 def test_live_stage_flight_form_reaches_interactive_worker(live_web,record_property):
     """An interactive lookup cannot pass by returning only its initial page read."""
+    import re
     from datetime import datetime,timedelta
     from zoneinfo import ZoneInfo
     today=datetime.now(ZoneInfo('America/New_York')).date()
@@ -682,11 +702,20 @@ def test_live_stage_flight_form_reaches_interactive_worker(live_web,record_prope
         'If the source blocks the search, report the exact observed blocker.',timeout=420)
     results=turn.get('tool_results',[])
     workers=[r for r in results if r['tool_name']=='browser_run_task' and
-        r.get('output',{}).get('backend')=='browser-use']
+        r.get('output',{}).get('backend')=='stagehand']
     assert workers,'The requested interaction never reached its worker: '+str([
         (r['tool_name'],r['status'],r.get('output',{}).get('strategy')) for r in results])
     assert any(r['output'].get('performance',{}).get('model_calls',0)>0 for r in workers),workers
     assert response['text'] and 'https://' in response['text']
+    fares = set(re.findall(r"\$\s*[0-9][0-9,.]*", response['text']))
+    captured = " ".join(str(item.get('quote') or '') for row in workers
+                        for item in row['output'].get('observations', []))
+    captured_fares = set(re.findall(r"\$\s*[0-9][0-9,.]*", captured))
+    assert fares & captured_fares, "The reply must deliver at least one fare captured by the live worker."
+    record_property('flight_worker_input_tokens', sum(
+        row['output'].get('performance', {}).get('input_tokens', 0) for row in workers))
+    record_property('flight_worker_model_calls', sum(
+        row['output'].get('performance', {}).get('model_calls', 0) for row in workers))
     assert not any(r.get('output',{}).get('reason')=='code_mode_input_limit' for r in results)
     for r in workers:
         cleanup=r['output'].get('browser_tab_cleanup')
@@ -720,7 +749,11 @@ def test_live_stage_multi_source_facts_survive_compaction(live_web,record_proper
             'or summarize the optional page captures.',timeout=120)
         for name in ('vol','宿泊'):
             assert all(name+'-verified-'+str(i) in response['text'] for i in range(8)),response['text']
+        assert all(fact in response['text'] for fact in ('2031-04-08', '18:00', '€73')), response['text']
         results=turn.get('tool_results',[])
+        assert not any(r['tool_name'] == 'terminal_exec' for r in results), results
+        scopes = [r['output'] for r in results if r['tool_name'] == 'request_tool_scope' and r['status'] == 'completed']
+        assert all('terminal_exec' not in scope.get('required_tool_names', ()) for scope in scopes), scopes
         assert len([r for r in results if r['tool_name']=='file_read'])==2
         programs=[r for r in results if r['tool_name']=='code_mode']
         assert len(programs)==1 and programs[0]['status']=='completed',results
@@ -733,34 +766,46 @@ def test_live_stage_multi_source_facts_survive_compaction(live_web,record_proper
         for path in files:path.unlink(missing_ok=True)
 
 
-def test_live_stage_delegation_runs_native_preflight_without_repair_program(live_web, record_property):
-    _, frames, _, _, _, _ = live_web
-    before = len(frames)
-    args = {'url': 'https://example.com/', 'task':
-        'Read the heading and the More information link. Record those observations with source URLs, then report. Do not follow links or change the page.',
-        'execution_kind': 'adaptive_interaction', 'interaction_reason':
-        'Validate the delegated browser handoff after its native page preflight', 'max_steps': 4}
-    program = "r=call_tool('browser_run_task', " + repr(args) + ")\nr['output']"
+def test_live_stage_local_and_web_evidence_answer_compatibility(live_web, record_property):
+    """A local probe and the vendor docs jointly support the chat answer."""
     response, turn, elapsed = _submit(live_web,
-        'Read-only execution validation. Request only browser_run_task scope, then run exactly this single '
-        'Code Mode program. The native browser handler owns the initial page read; do not add separate '
-        'navigation or read calls before delegation. Report the heading and link returned by the tool.\n' + program,
+        'Can the Mac hosting Nullion run Google TimesFM locally? Read Google’s current documentation and use one '
+        'read-only local check for the machine model, chip, RAM and Python version. Do not install anything or '
+        'collect device identifiers. Lead with the compatibility conclusion and distinguish the machine you checked.',
         timeout=180)
     results = turn.get('tool_results', [])
-    programs = [r for r in results if r['tool_name'] == 'code_mode']
-    workers = [r for r in results if r['tool_name'] == 'browser_run_task']
-    assert len(programs) == len(workers) == 1, [(r['tool_name'], r['status']) for r in results]
-    assert programs[0]['status'] == workers[0]['status'] == 'completed', results
-    assert workers[0]['response_requirements']['_native_preflight']['adaptive_browser_started'] is True
-    assert not any(r.get('output', {}).get('reason') == 'tool_precondition_unmet' for r in results)
-    cleanup = workers[0]['output'].get('browser_tab_cleanup')
-    assert cleanup and cleanup.get('verified') is True and cleanup.get('remaining_target_count',
-        len(cleanup.get('remaining_target_ids') or ())) == 0, cleanup
-    assert 'Example Domain' in response['text'] and 'https://' in response['text'], response
-    updates = [frame.get('text', '') for frame in frames[before:] if frame.get('type') == 'progress']
-    assert any('Planning browser step' in update and 'page' in update for update in updates), updates
-    record_property('browser_progress', updates)
-    record_property('first_delegation_seconds', elapsed / 1000)
+    commands = [result for result in results if result['tool_name'] == 'terminal_exec']
+    assert len(commands) == 1 and commands[0]['status'] == 'completed'
+    assert commands[0]['output']['exit_code'] == 0 and 'Apple M4' in commands[0]['output']['stdout']
+    assert any(result['status'] == 'completed' and result['tool_name'] in {'browser_read_pages', 'web_fetch'}
+               for result in results)
+    reply = response['text']
+    assert turn.get('response_fulfilled') is True, reply
+    assert all(fact in reply for fact in ('M4', '24 GB', 'MLX')), reply
+    assert '[project]' not in reply and 'authors = [' not in reply and not response.get('artifacts'), reply
+    record_property('local_web_compatibility_seconds', elapsed / 1000)
+    assert elapsed < 120000, elapsed
+
+
+def test_live_stage_delegation_runs_native_preflight_without_repair_program(live_web, record_property):
+    args = {"url": "https://www.iana.org/about", "task":
+            "Read the main heading and the Contact us link. Do not follow links or change the page.",
+            "execution_kind": "read"}
+    program = "result = call_tool('browser_run_task', " + repr(args) + ")\nresult['output']"
+    response, turn, elapsed = _submit(live_web,
+        "Read-only execution validation. Request browser_run_task scope and run this single Code Mode program. "
+        "Report the heading and link returned by the tool.\n" + program, timeout=180)
+    results = turn.get("tool_results", [])
+    programs = [row for row in results if row["tool_name"] == "code_mode"]
+    reports = [row for row in results if row["tool_name"] == "browser_run_task"]
+    assert len(programs) == len(reports) == 1, [(row["tool_name"], row["status"]) for row in results]
+    assert programs[0]["status"] == reports[0]["status"] == "completed"
+    strategy = reports[0]["output"]["strategy"]
+    assert strategy["kind"] == "native_read_preflight" and strategy["adaptive_browser_started"] is False
+    documents = reports[0]["output"]["documents"]
+    assert any(row["url"].rstrip("/") == "https://www.iana.org/about" for row in documents)
+    assert "About IANA" in response["text"] and "https://www.iana.org/contact" in response["text"], response
+    record_property("native_preflight_seconds", elapsed / 1000)
 
 
 def test_live_stage_local_request_keeps_profile_after_separate_trip(live_web, record_property):

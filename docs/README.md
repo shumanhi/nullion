@@ -8,7 +8,9 @@ scheduled jobs, platform-aware delivery routing, validated planner task cards,
 separate verbose activity controls, LangChain model/tool adapters, LangGraph
 turn routing and delivery workflows, Deep Agents mini-agent execution, model
 fallback settings, default PDF/document skill packs, Builder-managed capability
-dependencies, browser-backed web research fallback, and cleaner activity traces.
+dependencies, browser-backed web research fallback, and cleaner activity traces. Linked follow-ups can reuse verified observations.
+Telegram accepts one-time location shares, and chat can offer a choice of
+formats for large tables.
 
 This docs folder is written for a mixed audience:
 
@@ -20,7 +22,7 @@ This docs folder is written for a mixed audience:
 - For commands and setup, use [Commands](commands.md) and
   [Configuration](configuration.md).
 - For time-sensitive monitoring, use [Live tracking](live-tracking.md).
-- For release highlights, see [v0.11.2 release notes](releases/v0.11.2.md).
+- For release highlights, see [v0.12.0 release notes](releases/v0.12.0.md).
 - For contributors, use [Architecture](architecture.md) and
   [Testing](e2e-testing.md).
 
@@ -183,7 +185,7 @@ runtime.
 | [Architecture](architecture.md) | Routing, follow-ups, delivery, persistence and source map |
 | [Testing](e2e-testing.md) | Repository-local suites, Docker and local operations |
 | [Security](../SECURITY.md) | Vulnerability reporting and local-data protection |
-| [Browser tasks](../src/nullion/plugins/browser_plugin/README.md) | Low-level sessions and the optional Browser Use worker |
+| [Browser tasks](../src/nullion/plugins/browser_plugin/README.md) | Low-level sessions and the optional Stagehand worker |
 
 The [online guide](https://www.nullion.ai/docs/) is maintained in the separate
 `nullion-website` repository. This app repository owns the guides listed above;

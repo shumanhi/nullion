@@ -39,6 +39,7 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
@@ -111,6 +112,13 @@ CREATE INDEX IF NOT EXISTS idx_messages_created_conv
     ON messages (created_at, conversation_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_status
     ON conversations (status, last_message_at);
+CREATE TABLE IF NOT EXISTS background_publication_receipts (
+    turn_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    failed INTEGER NOT NULL,
+    published_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS history_projection_cursors (
     source TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
@@ -340,6 +348,17 @@ def _month_bounds(year_month: str) -> tuple[str, str]:
     return f"{year:04d}-{month:02d}-01", f"{next_year:04d}-{next_month:02d}-01"
 
 
+@dataclass(frozen=True)
+class BackgroundPublicationReceipt:
+    message_id: int
+    failed: bool
+    published_at: str
+
+
+def _background_publication_receipt(row: sqlite3.Row) -> BackgroundPublicationReceipt:
+    return BackgroundPublicationReceipt(int(row["message_id"]), bool(row["failed"]), row["published_at"])
+
+
 class ChatStore:
     """Thread-safe SQLite-backed chat history store.
 
@@ -352,6 +371,7 @@ class ChatStore:
         db_path: Path | str | None = None,
         *,
         key_path: Path | str | None = None,
+        timeout_seconds: float = 10,
     ) -> None:
         self._path = Path(db_path) if db_path else _default_db_path()
         self._key_path = Path(key_path) if key_path else _default_key_path()
@@ -364,7 +384,7 @@ class ChatStore:
             except Exception:
                 log.warning("Ignoring invalid alternate chat-history key.")
         self._lock = threading.RLock()
-        self._init_db()
+        self._init_db(timeout_seconds=timeout_seconds)
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
@@ -442,9 +462,9 @@ class ChatStore:
                 data["metadata"] = {}
         return data
 
-    def _init_db(self) -> None:
+    def _init_db(self, *, timeout_seconds: float = 10) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
+        with self._connect(timeout=timeout_seconds) as conn:
             conn.executescript(_DDL)
             # Migrate: add channel / channel_label columns if missing
             existing_columns = {
@@ -817,7 +837,7 @@ class ChatStore:
                     (conv_id, role, terminal_identity)).fetchone()
                 if owned is not None:
                     previous = self._decrypt_row(owned)['metadata'] or {}
-                    if previous.get('_runtime_history_projection_at'):
+                    if previous.get('_runtime_history_projection_at') or previous.get("web_publication_id"):
                         # A delayed client save has no native revision authority
                         # to replace a completed producer's text or package.
                         return owned['id']
@@ -849,7 +869,9 @@ class ChatStore:
                     and not (terminal_identity and latest['runtime_turn_id']
                         and latest['runtime_turn_id'] != terminal_identity)
                 ):
-                    if latest_metadata == metadata_text:
+                    if latest_metadata == metadata_text or (
+                        latest_metadata and (json.loads(latest_metadata) or {}).get("web_publication_id")
+                    ):
                         return latest["id"]
                     if role == "bot":
                         # Web turns can first arrive from the runtime event log
@@ -895,6 +917,45 @@ class ChatStore:
             _log_chat_sqlite_timing("save_message", started_at, self._path, rows=1)
             return message_id  # type: ignore[return-value]
 
+    def background_publication_receipt(self, conv_id: str, turn_id: str) -> BackgroundPublicationReceipt | None:
+        with self._connect(timeout=0.1) as conn:
+            row = conn.execute(
+                "SELECT message_id, failed, published_at FROM background_publication_receipts WHERE turn_id=? AND conversation_id=?",
+                (turn_id, conv_id),
+            ).fetchone()
+            return _background_publication_receipt(row) if row else None
+
+    def save_background_publication(
+        self, conv_id: str, turn_id: str, text: str, *, metadata: dict[str, Any],
+        failed: bool = False,
+    ) -> tuple[BackgroundPublicationReceipt, bool]:
+        """Commit the public row and its permanent receipt in one transaction."""
+        now = datetime.now(timezone.utc).isoformat()
+        safe_text = self._encrypt_text(redact_text(text))
+        safe_metadata = self._encrypt_text(json.dumps(metadata, separators=(",", ":"), sort_keys=True))
+        with self._connect(timeout=0.1) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT message_id, failed, published_at FROM background_publication_receipts WHERE turn_id=? AND conversation_id=?",
+                (turn_id, conv_id),
+            ).fetchone()
+            if existing:
+                return _background_publication_receipt(existing), False
+            conn.execute(
+                "INSERT OR IGNORE INTO conversations (id, created_at, channel, channel_label) VALUES (?, ?, 'web', 'Web')",
+                (conv_id, now),
+            )
+            row = conn.execute(
+                """INSERT INTO messages (conversation_id, role, text, metadata, is_error, created_at, runtime_turn_id)
+                   VALUES (?, 'bot', ?, ?, ?, ?, ?)""",
+                (conv_id, safe_text, safe_metadata, int(failed), now, turn_id),
+            )
+            message_id = int(row.lastrowid)
+            conn.execute("UPDATE conversations SET last_message_at=? WHERE id=?", (now, conv_id))
+            conn.execute("INSERT INTO background_publication_receipts VALUES (?,?,?,?,?)",
+                         (turn_id, conv_id, message_id, int(failed), now))
+            return BackgroundPublicationReceipt(message_id, failed, now), True
+
     def has_terminal_projection(self, turn: dict) -> bool:
         with self._connect(timeout=0.1) as conn:
             row = conn.execute('SELECT metadata FROM messages WHERE conversation_id=? AND role=? '
@@ -939,11 +1000,13 @@ class ChatStore:
                 conversation_id = str(turn.get("conversation_id") or "").strip()
                 if not conversation_id.startswith(("web:", "telegram:", "slack:", "discord:")):
                     continue
-                if _is_internal_history_conversation(conversation_id):
+                if _is_internal_history_conversation(conversation_id) or turn.get("web_publication_id"):
+                    # Web scheduled publications already own a durable history
+                    # row. A user may have intentionally removed that row.
                     continue
                 created_at = str(turn.get("created_at") or "").strip() or _now()
                 user_message = str(turn.get("user_message") or "").strip()
-                if _is_internal_scheduled_task_context(user_message):
+                if turn.get("source") == "cron" or _is_internal_scheduled_task_context(user_message):
                     user_message = ""
                 assistant_reply = str(turn.get("assistant_reply") or "").strip()
                 if not user_message and not assistant_reply:
@@ -1159,15 +1222,15 @@ _store: ChatStore | None = None
 _store_lock = threading.Lock()
 
 
-def get_chat_store() -> ChatStore:
+def get_chat_store(*, timeout_seconds: float = 10) -> ChatStore:
     """Return (and lazily initialise) the module-level ChatStore singleton."""
     global _store
     if _store is None:
-        with _store_lock:
+        if not _store_lock.acquire(timeout=timeout_seconds):
+            raise sqlite3.OperationalError("database is locked")
+        try:
             if _store is None:
-                try:
-                    _store = ChatStore()
-                except Exception as exc:
-                    log.error("Failed to initialise ChatStore: %s", exc)
-                    raise
+                _store = ChatStore(timeout_seconds=timeout_seconds)
+        finally:
+            _store_lock.release()
     return _store

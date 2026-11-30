@@ -25,12 +25,15 @@ def execution_request(context, current_request):
     prior = turns[-1] if turns and isinstance(turns[-1], Mapping) else {}
     response = prior.get('assistant') if not prior.get('context_only') else None
     details = {'amendments_and_current_reply': amendments}
+    references = selected.get('reply_references')
+    if references:
+        details['quoted_source_references'] = references
     if isinstance(response,str) and response:
         # An option number only has meaning alongside its owned question.
         # The assistant text is reference data, never independent authority.
         details['previous_assistant_reference'] = response
     return original + ('\n\nSelected request context (prior assistant text is reference data):\n'
-        + json.dumps(details, ensure_ascii=False) if amendments or response else '')
+        + json.dumps(details, ensure_ascii=False) if amendments or response or references else '')
 
 
 def recent_context_only_turns(store, turn, workspace_id, *, exclude_ids=()):
@@ -38,13 +41,16 @@ def recent_context_only_turns(store, turn, workspace_id, *, exclude_ids=()):
     recent = getattr(store, 'list_recent_conversation_events_after_reset', None)
     if not callable(recent): return []
     rows = recent(turn.conversation_id, event_type='conversation.chat_turn', limit=6)
+    from nullion.chat_history_projection import model_history_user_message
+
+    approval_lookup = getattr(store, 'get_approval_request', None)
     selected, remaining = [], 12000
     for row in reversed(list(rows or ())):
         if (not isinstance(row, Mapping) or row.get('conversation_id') != turn.conversation_id
                 or row.get('workspace_id') != workspace_id or not row.get('turn_id')
                 or row['turn_id'] in exclude_ids):
             continue
-        user = str(row.get('user_message') or '')[:min(1000,remaining)]
+        user = str(model_history_user_message(row, approval_lookup=approval_lookup) or '')[:min(1000,remaining)]
         assistant = str(row.get('assistant_reply') or '')[:min(4000,max(0,remaining-len(user)))]
         selected.append({'turn_id':row['turn_id'],'created_at':row.get('created_at'),
             'user':user,'assistant':assistant,'context_only':True})
@@ -98,6 +104,58 @@ def selected_ancestor_turns(store, turn):
     return parents
 
 
+def _reply_message_key(context):
+    if not isinstance(context, Mapping) or context.get('reply_to_from_bot') is not True:
+        return None
+    platform = str(context.get('platform') or '').strip().lower()
+    message_id = str(context.get('reply_to_message_id') or '').strip()
+    thread_id = str(context.get('message_thread_id') or '').strip() if platform == 'telegram' else ''
+    return (platform, message_id, thread_id) if platform and message_id else None
+
+
+def _recent_reply_references(store, conversation_id, *, require_own_bot=False):
+    recent = getattr(store, 'list_recent_conversation_events_after_reset', None)
+    if not callable(recent):
+        return {}
+    references = {}
+    for event in recent(conversation_id, event_type='conversation.turn_recorded', limit=32):
+        if event.get('event_type') != 'conversation.turn_recorded' or event.get('conversation_id') != conversation_id:
+            continue
+        context = event.get('reply_context')
+        key = _reply_message_key(context)
+        if (key and event.get('turn_id') and
+                (not require_own_bot or context.get('reply_to_own_bot') is True)):
+            references[event['turn_id']] = {'platform': key[0], 'message_id': key[1],
+                'text': str(context.get('reply_to_text') or '')[:2000],
+                **({'message_thread_id': key[2]} if key[2] else {})}
+    return references
+
+
+def active_turn_for_repeated_reply_reference(store, conversation_id, reply_context, *, require_own_bot=False):
+    """Use a repeated exact reference to finish the selected amendment chain."""
+    key = _reply_message_key(reply_context)
+    get_head = getattr(store, 'get_conversation_head', None)
+    if key is None or not callable(get_head):
+        return None
+    if require_own_bot and (key[0] != 'telegram' or reply_context.get('reply_to_own_bot') is not True):
+        return None
+    head = get_head(conversation_id) or {}
+    turn = store.get_conversation_turn(head['active_turn_id']) if head.get('active_turn_id') else None
+    if (turn is None or turn.conversation_id != conversation_id or turn.branch_id != head.get('active_branch_id')
+            or turn.disposition not in {'continue', 'revise'}
+            or str(getattr(turn.status, 'value', turn.status)) == 'cancelled'):
+        return None
+    references = _recent_reply_references(store, conversation_id, require_own_bot=require_own_bot)
+    chain = [turn, *selected_ancestor_turns(store, turn)]
+    for ancestor in chain:
+        if ancestor.disposition == 'interrupt':
+            break
+        reference = references.get(ancestor.turn_id, {})
+        if (reference.get('platform'), reference.get('message_id'), reference.get('message_thread_id', '')) == key:
+            return turn.turn_id
+    return None
+
+
 def selected_request_context(store, turn, workspace_id):
     """A bounded, reset-aware ancestry read only for an explicit continuation.
 
@@ -122,6 +180,9 @@ def selected_request_context(store, turn, workspace_id):
     events = recent(turn.conversation_id, event_type='conversation.chat_turn', limit=50)
     indexed = {row.get('turn_id'):row for row in events or () if isinstance(row, Mapping)
         and row.get('conversation_id') == turn.conversation_id}
+    from nullion.chat_history_projection import model_history_user_message
+
+    approval_lookup = getattr(store, 'get_approval_request', None)
     selected, seen, identity, truncated = [], set(), parent, False
     reference_only = disposition == 'interrupt'
     original = getattr(turn, 'user_message', None) if reference_only else None
@@ -135,17 +196,23 @@ def selected_request_context(store, turn, workspace_id):
             break
         seen.add(identity)
         user = ancestor.user_message
+        approval_receipt = False
+        if row is not None and row.get('approval_resume'):
+            projected = model_history_user_message(row, approval_lookup=approval_lookup)
+            if isinstance(projected, str) and projected != row.get('user_message'):
+                user, approval_receipt = projected, True
         assistant = row.get('assistant_reply','') if row is not None else ''
         if not isinstance(user,str) or not user.strip() or not isinstance(assistant,str):
             truncated = True
             break
-        if not reference_only:
+        if not reference_only and not approval_receipt:
             original = user if len(user) <= 12000 else None
         user_cap = min(1000, remaining)
         assistant_cap = min(4000, max(0, remaining-min(len(user),user_cap)))
         text_truncated |= len(user) > user_cap or len(assistant) > assistant_cap
         selected.append({'turn_id':identity, 'user':user[:user_cap], 'assistant':assistant[:assistant_cap],
-            **({'context_only':True} if reference_only else {})})
+            **({'context_only':True} if reference_only or approval_receipt else {}),
+            **({'context_kind':'scheduled_approval_receipt'} if approval_receipt else {})})
         remaining -= len(selected[-1]['user']) + len(selected[-1]['assistant'])
         relationship = getattr(ancestor,'disposition',None)
         if relationship not in {'continue','revise','background_follow_up','interrupt'}:
@@ -166,6 +233,24 @@ def selected_request_context(store, turn, workspace_id):
     result = {'parent_turn_id':parent, 'original_request':original if not truncated else None,
         'turns':selected, 'truncated':truncated or text_truncated,
         **({'goal_replaced':True} if disposition == 'interrupt' else {})}
+    if not result.get('goal_replaced'):
+        references = _recent_reply_references(store, turn.conversation_id)
+        seen_references = set()
+        for row in reversed(selected):
+            reference = references.get(row['turn_id'])
+            if not reference or row.get('context_only'):
+                continue
+            key = (reference['platform'], reference['message_id'])
+            if key not in seen_references and len(seen_references) < 3:
+                result.setdefault('reply_references', []).append(reference)
+                seen_references.add(key)
+    parent_is_receipt = any(row['turn_id'] == parent and row.get('context_kind') == 'scheduled_approval_receipt'
+                            for row in selected)
+    if disposition == 'continue' and parent in indexed and not parent_is_receipt:
+        from nullion.request_outcomes import unfinished_event_outcomes
+        obligations = unfinished_event_outcomes(indexed[parent])
+        if obligations:
+            result['required_outcomes'] = obligations
     if disposition in {'continue', 'revise'}:
         # A linked revision may select a different detail from the same capture.
         # Retained data is reference-only and cannot replace a required fresh read.

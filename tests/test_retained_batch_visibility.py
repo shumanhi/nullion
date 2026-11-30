@@ -1,7 +1,12 @@
 """Exact newly requested evidence must reach the consumer before archiving."""
 import json
 
-from nullion.retained_work_context import ARCHIVED_RESULT_CHARS, HISTORY_CHARS, INSPECT_TOOL, inspect_retained, producer_context
+import pytest
+
+from nullion.retained_work_context import (
+    ARCHIVED_RESULT_CHARS, HISTORY_CHARS, INSPECT_TOOL, inspect_retained,
+    producer_context, repeated_inspection_rounds,
+)
 from nullion.tools import ToolResult
 from nullion.workflow_reasoning import remember_review_inspections
 from tests.test_retained_work_context import history
@@ -42,6 +47,35 @@ def test_ordinary_archived_result_keeps_its_per_result_cap_even_when_history_has
     assert archived['retained_evidence']['preview_only'] is True
 
 
+def test_research_archives_consumed_browser_copies_and_preserves_fresh_and_mixed_operations():
+    messages, results, metadata = [], [], {}
+    text = 'Site navigation. ' * 350 + 'Original listing €37'
+    document = ToolResult('page', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection', 'documents': [{'text': text}],
+    })
+    read = {'invocation_id': 'page', 'tool_name': 'browser_read_pages', 'operation_kind': 'read'}
+    wrapper = ToolResult('read', 'code_mode', 'completed', {'operations': [read], 'value': text})
+    mixed = ToolResult('mixed', 'code_mode', 'completed', {'operations': [read, {
+        'invocation_id': 'send', 'tool_name': 'email_send', 'operation_kind': 'external_write',
+    }], 'value': text})
+    fresh = ToolResult('new', 'browser_read_pages', 'completed', document.output)
+    add_batch(messages, results, metadata, [document, wrapper, mixed])
+    add_batch(messages, results, metadata, [fresh])
+
+    original = json.dumps(messages)
+    baseline, _ = producer_context(messages, results, metadata)
+    view, enabled = producer_context(messages, results, metadata,
+        research_source_completed=lambda result: result.tool_name == 'browser_read_pages')
+
+    assert enabled and len(json.dumps(view)) < len(json.dumps(baseline)) * .8
+    assert view[1]['content'][2] == messages[1]['content'][2]
+    assert view[3]['content'] == messages[3]['content']
+    assert json.dumps(messages) == original
+    window, = inspect_retained({'requests': [{'invocation_id': 'page',
+        'json_pointer': '/documents/0/text', 'offset': text.index('Original')}]}, results)['windows']
+    assert window['content'] == 'Original listing €37'
+
+
 def test_archived_mail_projection_charges_escaping_against_live_inspection_budget():
     messages, results, metadata = [], [], {}
     operations = [{'tool_name': 'email_read', 'invocation_id': f'owned-mail-{i}', 'status': 'completed'}
@@ -61,6 +95,47 @@ def test_archived_mail_projection_charges_escaping_against_live_inspection_budge
     wire = json.dumps(view, ensure_ascii=False)
     assert 'Dated obligation 9.' in wire
     assert len(wire) <= HISTORY_CHARS
+
+
+def test_account_citations_bind_displayed_mail_fields_to_original_batch():
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.retained_work_context import research_document_context
+
+    source = ToolResult('mail-batch', 'email_read', 'completed', {'result_kind': 'email_message_batch',
+        'messages': [{'status': 'completed', 'output': {'evidence_scope': {'kind': 'email_message'},
+            'message': {'subject': 'Revisión de Lumbre', 'date': '2027-02-04',
+                'body': 'token: fixture-sensitive-value\nThis text remains inspectable'}}},
+            {'status': 'completed', 'output': {'evidence_scope': {'kind': 'email_message'},
+                'message': {'body': 'Aviso seguro. 2027-02-07'}}}]})
+
+    context = research_document_context([source], lambda result: result is source, max_chars=4000)
+    text = context['content'][0]['text']
+    assert 'fixture-sensitive-value' not in text and 'account_fields' in text
+    start, end = text.index('[{"native_account_fields"'), text.rindex('}]')
+    displayed = json.loads(text[start:end + 2])[0]['native_account_fields']
+    assert [field['value'] for field in displayed] == ['Revisión de Lumbre', '2027-02-04', 'Aviso seguro. 2027-02-07']
+    assert [_resolve_excerpt_reference({'evidence_ref': field['evidence_ref']}, [source])['value']
+            for field in displayed] == [field['value'] for field in displayed]
+
+    source.response_requirements['_retained_observation'] = True
+    assert research_document_context([source], lambda result: result is source, max_chars=4000) is None
+    invalid = ToolResult('invalid', 'email_read', 'completed', {'result_kind': 'email_message_batch', 'messages': 17})
+    assert research_document_context([invalid], lambda result: result is invalid, max_chars=4000) is None
+
+
+def test_oversized_retained_window_preserves_valid_siblings_and_returns_next_page():
+    result = ToolResult('native', 'browser_read_pages', 'completed', {'large': '日' * 17000, 'small': '確認です'})
+    output = inspect_retained({'requests': [
+        {'invocation_id': 'native', 'json_pointer': '/small'},
+        {'invocation_id': 'native', 'json_pointer': '/large', 'length': 20000},
+        {'invocation_id': 'foreign', 'json_pointer': '/private'},
+    ]}, [result])
+    small, large = output['windows']
+    assert small['content'] == '確認です'
+    assert large['content'] == '日' * 12000 and large['shown_chars'] == 12000
+    assert output['request_errors'][0]['request_index'] == 2
+    tail, = inspect_retained({'requests': [large['next_inspection_request']]}, [result])['windows']
+    assert tail['offset'] == 12000 and tail['content'] == '日' * 5000
 
 
 def test_every_inspection_in_one_batch_keeps_its_exact_window():
@@ -101,6 +176,27 @@ def test_inspected_facts_survive_a_later_tool_batch_with_owned_source_validation
     assert not other_packet.get('previously_inspected_evidence')
 
 
+def test_adjacent_carryover_charges_serialized_escape_cost():
+    from nullion.retained_work_context import model_evidence_chars
+
+    messages, results, metadata = [], [], {}
+    source = ToolResult('page', 'browser_read_pages', 'completed', {'body': '\x01' * 9000 + 'a' * 6000})
+    results.append(source)
+    inspected = inspect_retained({'requests': [{'invocation_id': 'page', 'json_pointer': '/body',
+        'length': 9000}]}, results)
+    cache = {}
+    remember_review_inspections(cache, inspected['windows'], results=results, references={})
+    fresh = inspect_retained({'requests': [{'invocation_id': 'page', 'json_pointer': '/body',
+        'offset': 9000, 'length': 6000}]}, results)
+    add_batch(messages, results, metadata, [ToolResult('fresh', INSPECT_TOOL, 'completed', fresh)])
+
+    view, enabled = producer_context(messages, results, metadata, history_chars=24000,
+        include_unmapped=True, protected_result=lambda _: False, inspection_cache=cache)
+
+    assert enabled and model_evidence_chars(view, context_start=len(messages)) <= 24000
+    assert fresh['windows'][0]['content'] == 'a' * 6000
+
+
 def test_fresh_inspection_windows_are_not_repeated_in_the_retained_packet():
     messages, results, metadata = history(20)
     output = inspect_retained({'requests': [{'invocation_id': 'owned-0', 'json_pointer': '/body',
@@ -113,6 +209,319 @@ def test_fresh_inspection_windows_are_not_repeated_in_the_retained_packet():
     packet = json.loads(view[-1]['content'][0]['text'].split('\n', 1)[1])
     assert not packet.get('previously_inspected_evidence')
     assert 'EXACT=0' in json.dumps(view) and json.dumps(cache) == before
+
+
+def test_browser_research_preserves_connector_inspection_carryover():
+    messages, results, metadata = [], [], {}
+    fact = 'Afspraak om half vier'
+    body = 'a' * 10_000 + fact
+    mail = ToolResult('mail', 'email_read', 'completed', {'body': body})
+    browser = ToolResult('site', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection', 'documents': [{'text': 'b' * 4500}],
+    })
+    add_batch(messages, results, metadata, [mail, browser])
+    add_batch(messages, results, metadata, [ToolResult('fresh', 'opaque_check', 'completed', {'checked': True})])
+    inspected = inspect_retained({'requests': [{'invocation_id': 'mail',
+        'json_pointer': '/body', 'length': len(body)}]}, results)['windows']
+    cache = {}
+    remember_review_inspections(cache, inspected, results=results, references={})
+
+    view, _ = producer_context(messages, results, metadata, inspection_cache=cache,
+        research_source_completed=lambda result: result is browser)
+    packet = json.loads(view[-1]['content'][0]['text'].split('\n', 1)[1])
+    window, = packet['previously_inspected_evidence']
+    assert window['content'] == body
+
+
+def test_shared_budget_archives_large_consumed_views_without_mutating_receipts():
+    from nullion.retained_work_context import RESEARCH_EVIDENCE_CHARS, model_evidence_chars
+
+    messages, results, metadata = [], [], {}
+    messages.append({'role': 'user', 'content': '料金と時刻を確認してください。'})
+    for index in range(6):
+        read = ToolResult(f'page-{index}', 'browser_read_pages', 'completed', {
+            'result_kind': 'browser_page_collection', 'documents': [{
+                'url': f'https://rail.example.test/{index}', 'text': 'x' * 9500 + f'時刻 {index}:42',
+            }],
+        })
+        wrapper = ToolResult(f'program-{index}', 'code_mode', 'completed', {
+            'operations': [{'invocation_id': read.invocation_id, 'operation_kind': 'read'}],
+            'value': 'a' * 10000 + str(index) + 'z' * 9000,
+        })
+        results.append(read)
+        add_batch(messages, results, metadata, [wrapper])
+    add_batch(messages, results, metadata, [
+        ToolResult('pending', 'email_send', 'approval_required', {'approval_id': 'exact-consent'}),
+    ])
+    add_batch(messages, results, metadata, [
+        ToolResult('last', 'browser_extract_text', 'completed', {'text': '最後の結果 17:42'}),
+    ])
+    before = json.dumps(messages)
+    view, enabled = producer_context(messages, results, metadata,
+        history_chars=RESEARCH_EVIDENCE_CHARS, research_source_completed=lambda row: row.tool_name == 'browser_read_pages')
+    assert enabled and model_evidence_chars(view, context_start=len(messages)) < RESEARCH_EVIDENCE_CHARS
+    assert view[0] == messages[0] and view[-2] == messages[-1]
+    assert view[-4] == messages[-3]
+    assert model_evidence_chars(messages) > 3 * RESEARCH_EVIDENCE_CHARS and json.dumps(messages) == before
+    window, = inspect_retained({'requests': [{'invocation_id': 'page-0', 'json_pointer': '/documents/0/text',
+        'offset': 9500}]}, results)['windows']
+    assert window['content'] == '時刻 0:42'
+
+
+def test_fresh_program_shows_exact_inspection_once_inside_shared_budget():
+    from nullion.retained_work_context import model_evidence_chars
+
+    messages, results, metadata = [], [], {}
+    source = ToolResult('native-page', 'browser_extract_text', 'completed',
+        {'text': '情報 ' * 3600 + '17:42' + '続き' * 2000})
+    results.append(source)
+    inspection = ToolResult('native-inspection', INSPECT_TOOL, 'completed', inspect_retained({
+        'requests': [{'invocation_id': source.invocation_id, 'json_pointer': '/text', 'length': 12000}],
+    }, results))
+    results.append(inspection)
+    child = {'invocation_id': inspection.invocation_id, 'tool_name': INSPECT_TOOL,
+             'status': 'completed', 'operation_kind': 'read'}
+    program = ToolResult('program', 'code_mode', 'completed', {
+        'value': inspection.output, 'operations': [child],
+        'native_observations': [{**child, 'output': inspection.output}],
+    })
+    cache = {}
+    remember_review_inspections(cache, inspection.output['windows'], results=results, references={})
+    add_batch(messages, results, metadata, [program])
+    view, enabled = producer_context(messages, results, metadata, history_chars=20_000,
+                                     protected_result=lambda _: False, inspection_cache=cache)
+    assert enabled and model_evidence_chars(view, context_start=len(messages)) < 20_000
+    payload = json.loads(view[1]['content'][0]['content'][0]['text'])
+    visible = payload['output']
+    assert payload['security']['untrusted_tool_output'] is True
+    assert payload['untrusted_output_boundary']['start']
+    assert visible['operations'] == [child]
+    assert visible['native_observations'][0]['output'] == inspection.output
+    assert visible['value']['inspection_invocation_ids'] == [program.invocation_id]
+    assert program.output['value'] == inspection.output
+    assert 'previously_inspected_evidence' not in view[-1]['content'][0]['text']
+
+
+@pytest.mark.parametrize('expose_window', [True, False])
+def test_small_code_mode_inspection_carryover_depends_on_what_the_model_received(expose_window):
+    messages, results, metadata = history(3)
+    inspection = ToolResult('nested-inspection', INSPECT_TOOL, 'completed', inspect_retained({
+        'requests': [{'invocation_id': 'owned-0', 'json_pointer': '/body', 'offset': 5000, 'length': 7}],
+    }, results))
+    results.append(inspection)
+    cache = {}
+    remember_review_inspections(cache, inspection.output['windows'], results=results, references={})
+    add_batch(messages, results, metadata, [ToolResult('program', 'code_mode', 'completed', {
+        'operations': [{'invocation_id': inspection.invocation_id, 'tool_name': INSPECT_TOOL,
+                        'status': 'completed', 'operation_kind': 'read'}],
+        'value': inspection.output if expose_window else {'done': True},
+    })])
+
+    view, _ = producer_context(messages, results, metadata, history_chars=20_000,
+                               protected_result=lambda _: False, inspection_cache=cache)
+
+    packet = json.loads(view[-1]['content'][0]['text'].split('\n', 1)[1])
+    carryover = packet.get('previously_inspected_evidence', [])
+    assert [entry['content'] for entry in carryover] == ([] if expose_window else ['EXACT=0'])
+    assert json.dumps(view).count('EXACT=0') == 1
+
+
+def test_fresh_structured_inspection_keeps_exact_fields_when_raw_json_is_redundant():
+    from nullion.retained_work_context import model_evidence_chars
+
+    messages, results, metadata = [], [], {}
+    source = ToolResult('source', 'browser_snapshot', 'completed', {'elements': [
+        {'arrival': '17:42', 'platform': 'B7', 'description': 'a' * 9500},
+        {'arrival': '18:42', 'platform': 'A3', 'description': 'b' * 9500},
+    ]})
+    results.append(source)
+    requests = [{'invocation_id': source.invocation_id, 'json_pointer': f'/elements/{index}',
+                 'length': 12_000} for index in range(2)]
+    inspection = ToolResult('inspection', INSPECT_TOOL, 'completed',
+        inspect_retained({'requests': requests}, results, source_completed=lambda result: result is source))
+    results.append(inspection)
+    operation = {'invocation_id': inspection.invocation_id, 'tool_name': INSPECT_TOOL,
+                 'status': 'completed', 'operation_kind': 'read'}
+    program = ToolResult('program', 'code_mode', 'completed', {
+        'value': inspection.output, 'operations': [operation], 'native_observations': [
+            {**operation, 'output': inspection.output}],
+    })
+    add_batch(messages, results, metadata, [program])
+    view, enabled = producer_context(messages, results, metadata, history_chars=20_000,
+                                     protected_result=lambda _: False)
+    assert enabled and model_evidence_chars(view, context_start=len(messages)) < 20_000
+    payload = json.loads(view[1]['content'][0]['content'][0]['text'])
+    shown = payload['output']['native_observations'][0]['output']['windows']
+    assert all(before['evidence_fields'] == after['evidence_fields']
+               for before, after in zip(inspection.output['windows'], shown, strict=True))
+    retained = next(window for window in shown if window.get('retained_raw_window'))
+    assert 'content' not in retained and 'shown_chars' not in retained
+    recovered, = inspect_retained({'requests': [retained['retained_raw_window']]}, results)['windows']
+    exact = next(window for window in inspection.output['windows'] if window['json_pointer'] == retained['json_pointer'])
+    assert recovered['content'] == exact['content']
+
+
+def test_overlapping_inspections_measure_unique_progress_per_model_round():
+    result = ToolResult('page', 'browser_read_pages', 'completed', {'text': 'a' * 200})
+    results = [result]
+    metadata = {}
+
+    def inspect(identity, offset, length, iteration):
+        output = inspect_retained({'requests': [{'invocation_id': 'page', 'json_pointer': '/text',
+            'offset': offset, 'length': length}]}, results, source_completed=lambda r: r is result)
+        results.append(ToolResult(identity, INSPECT_TOOL, 'completed', output))
+        metadata[identity] = {'model_iteration': iteration}
+        return output['new_window_chars']
+
+    assert inspect('head', 0, 50, 1) == 50
+    assert inspect('extend', 40, 50, 2) == 40
+    assert inspect('repeat-1', 15, 60, 3) == 0
+    assert inspect('repeat-2', 70, 8, 3) == 0
+    assert repeated_inspection_rounds(results, metadata) == 1
+    assert inspect('repeat-3', 7, 68, 4) == 0
+    results.append(ToolResult('program', 'code_mode', 'completed', {'operations': [
+        {'invocation_id': 'repeat-3', 'operation_kind': 'read'},
+    ]}))
+    metadata['program'] = {'model_iteration': 4}
+    assert repeated_inspection_rounds(results, metadata) == 2
+    assert inspect('tail', 120, 10, 5) == 10
+    assert repeated_inspection_rounds(results, metadata) == 0
+
+
+def test_empty_owned_windows_do_not_disguise_repeated_inspections():
+    rows = [ToolResult("one", INSPECT_TOOL, "completed", {
+        "windows": [{"shown_chars": 0, "total_chars": 0}, {"shown_chars": 40, "total_chars": 100}],
+        "new_window_chars": 0,
+    })]
+    assert repeated_inspection_rounds(rows, {}) == 1
+    rows[0].output["windows"][0].update(total_chars=100, budget_exhausted=True)
+    assert repeated_inspection_rounds(rows, {}) == 1
+    rows.extend([
+        ToolResult("invalid", INSPECT_TOOL, "failed", {"executed": False,
+            "reason": "invalid_tool_arguments", "request_errors": [{"request_index": 0}]}),
+        ToolResult("program", "code_mode", "failed", {"operations": [{"invocation_id": "invalid"}]}),
+    ])
+    assert repeated_inspection_rounds(rows, {}) == 2
+    rows[0].output["new_window_chars"] = 10
+    assert repeated_inspection_rounds(rows, {}) == 1
+
+
+def test_empty_browser_capture_does_not_hide_last_usable_document_for_the_same_url():
+    from nullion.retained_work_context import research_document_context
+
+    url = "https://example.test/listado"
+    source = ToolResult("usable", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection", "documents": [{"url": url, "text": "8 plazas"}],
+    })
+    empty = ToolResult("empty", "browser_run_task", "completed", {
+        "result_kind": "source_observations", "observations": [],
+        "captured_documents": [{"source_url": url, "main_document_text": "0 plazas",
+            "visible_text_verified": False}],
+    })
+    published = research_document_context([source, empty], lambda _: True)["content"][0]["text"]
+    assert "8 plazas" in published and "usable" in published and "0 plazas" not in published
+    empty.output["captured_documents"].insert(0, {"source_url": url, "main_document_text": "6 plazas",
+        "visible_text_verified": True, "captured_at": 100})
+    empty.output["captured_documents"][1].update(captured_at=200, links=[{"url": "/invalid"}])
+    published = research_document_context([source, empty], lambda _: True)["content"][0]["text"]
+    assert "6 plazas" in published and "/captured_documents/0/main_document_text" in published
+    assert "8 plazas" not in published and "0 plazas" not in published
+
+
+def test_research_document_context_prefers_fresh_text_and_excludes_cross_window_secrets():
+    from nullion.retained_work_context import research_document_context
+    from nullion.tools import ToolResult
+
+    url = "https://example.test/listado"
+    old = ToolResult("old", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection", "items": [],
+        "documents": [{"url": url, "observed_text": "8 plazas", "links": []}],
+    })
+    secret = "test-f00bar-credential"
+    fresh = ToolResult("fresh", "browser_run_task", "completed", {
+        "result_kind": "source_observations", "observations": [],
+        "captured_documents": [
+            {"source_url": url, "visible_text_verified": True, "captured_at": 120, "main_document_text": "4 plazas"},
+            {"source_url": url, "visible_text_verified": True, "captured_at": 130,
+             "main_document_text": f"0 plazas. {'-' * 90} password={secret} {'-' * 1800}"},
+        ],
+    })
+    published = research_document_context([old, fresh], lambda _: True)["content"][0]["text"]
+    assert "0 plazas" in published and "/captured_documents/1/main_document_text" in published
+    assert "8 plazas" not in published and "4 plazas" not in published and secret not in published
+
+
+def test_inspection_reanchors_unredacted_passage_after_a_masked_credential():
+    from nullion.redaction import redact_value
+    from nullion.request_outcomes import apply_scope
+    from nullion.retained_work_context import inspect_retained
+    from nullion.tools import ToolResult
+
+    secret = 'synthetic-private-credential-5778'
+    excerpt = 'Wasabi · 17 €'
+    native_text = f'password={secret}\n{excerpt}'
+    source = ToolResult('native', 'browser_read_pages', 'completed', {'text': native_text})
+    shown = redact_value(source.output)['text']
+    assert secret not in shown and shown.index(excerpt) != native_text.index(excerpt)
+    view = inspect_retained({'requests': [{'invocation_id': 'native', 'json_pointer': '/text',
+        'offset': shown.index(excerpt), 'length': len(excerpt)}]}, [source], source_completed=lambda _: True)
+    block, = view['windows'][0]['evidence_blocks']
+    assert secret not in json.dumps(view)
+    scope = apply_scope({}, {'required_outcomes': [{'id': 'offer', 'description': 'Prijs'}]}, [])
+    outcomes = apply_scope(scope, {'outcome_updates': [{'id': 'offer', 'status': 'verified',
+        'evidence': [{'evidence_ref': block['evidence_ref']}]}]}, [source])
+    proof, = outcomes['offer']['evidence']
+    assert proof['offset'] == native_text.index(excerpt) and proof['value'] == excerpt
+
+
+def test_structured_inspection_references_only_complete_visible_native_fields():
+    from nullion.request_outcomes import apply_scope
+    from nullion.retained_work_context import inspect_retained
+    from nullion.tools import ToolResult
+
+    first_url = 'https://example.test/oferta-a?track=' + 'a' * 700
+    second_url = 'https://example.test/oferta-b?track=' + 'b' * 700
+    secret = 'synthetic-private-credential-4300'
+    fields = [{'text': 'Primera opción', 'url': first_url},
+              {'text': 'Segunda opción', 'url': second_url, 'price': 12.75, 'available': True,
+               'note': f'password={secret}'}]
+    source = ToolResult('native-links', 'browser_read_pages', 'completed',
+        {'result_kind': 'browser_page_collection', 'documents': [{'links': fields}]})
+    encoded = json.dumps(fields, sort_keys=True, ensure_ascii=False)
+    start = encoded.index(first_url) + 2
+    view = inspect_retained({'requests': [{'invocation_id': source.invocation_id, 'json_pointer': '/documents/0/links',
+        'offset': start, 'length': 2000}]}, [source], source_completed=lambda _: True)
+    by_path = {row['field']: row for row in view['windows'][0]['evidence_fields']}
+    root = '/documents/0/links'
+    assert f'{root}/0/url' not in by_path and f'{root}/1/note' not in by_path
+    assert secret not in json.dumps(view)
+    assert by_path[f'{root}/1/url']['value_truncated'] is True
+    expected = (('url', second_url), ('text', 'Segunda opción'), ('price', 12.75), ('available', True))
+    scope = apply_scope({}, {'required_outcomes': [{'id': key, 'description': key} for key, _ in expected]}, [])
+    reports = [{'id': key, 'status': 'verified',
+        'evidence': [{'evidence_ref': by_path[f'{root}/1/{key}']['evidence_ref']}]} for key, _ in expected]
+    bound = apply_scope(scope, {'outcome_updates': reports}, [source])
+    for key, value in expected:
+        proof, = bound[key]['evidence']
+        assert proof['invocation_id'] == source.invocation_id and proof['json_pointer'] == f'{root}/1/{key}'
+        assert proof['value'] == value and 'offset' not in proof
+
+
+def test_document_projection_references_exact_link_label_and_destination():
+    from nullion.retained_work_context import research_document_context
+    from nullion.tools import ToolResult
+
+    url = 'https://example.test/listado'
+    link = 'https://example.test/detalle?ref=observed'
+    source = ToolResult('native', 'browser_read_pages', 'completed',
+        {'result_kind': 'browser_page_collection', 'documents': [{'url': url, 'text': 'Una opción.',
+            'links': [{'url': link, 'text': 'Tamaño grande', 'heading_link': True}]}]})
+    from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END
+    content = research_document_context([source], lambda _: True)['content'][0]['text']
+    body = content.split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, 1)[0]
+    observed, = json.loads(body)[0]['documents'][0]['links']
+    assert observed['url'] == link
+    assert observed['label_evidence_ref'] != observed['evidence_ref']
 
 
 def test_archived_history_and_retained_windows_share_the_model_view_budget():

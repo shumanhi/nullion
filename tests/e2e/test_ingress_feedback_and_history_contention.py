@@ -85,9 +85,12 @@ def test_telegram_completed_replies_do_not_pollute_screenshot_followup_during_cl
                         assert await asyncio.to_thread(started_cleanup.wait, 2)
                     assert await service._turn_dispatch_tracker.active_turn_ids('telegram:77') == ()
                     assert not any('Which request' in s or 'database is locked' in s for s in wire.texts)
+                # Wire delivery can precede the handler's final event-loop
+                # turn. Assert it exits while checkpointing is still blocked.
+                finished, _ = await asyncio.wait(tasks[:1], timeout=2)
+                assert finished, 'Delivered turns must not wait for the background snapshot'
                 from nullion.runtime_checkpoints import _CHECKPOINT_INFLIGHT
                 assert id(runtime) in _CHECKPOINT_INFLIGHT, 'The slow snapshot fixture must still be active'
-                assert tasks[0].done(), 'Delivered turns must not wait for the background snapshot'
             finally:
                 release_cleanup.set(); await asyncio.gather(*tasks)
     asyncio.run(replay())
@@ -191,3 +194,82 @@ def test_busy_secondary_history_does_not_replace_real_http_clarification(tmp_pat
         if any(r.get('turn_id')=='question' and r['event_type']=='conversation.chat_turn' for r in restored.list_conversation_events(cid)):break
         assert time.monotonic()<deadline
         time.sleep(.03)
+
+
+def test_web_display_setting_publishes_only_a_committed_change(tmp_path, monkeypatch):
+    import threading
+    from fastapi.testclient import TestClient
+    from nullion import runtime as runtime_module, web_app
+    from nullion.runtime_persistence import _runtime_store_file_lock, load_runtime_store
+    from nullion.tools import ToolRegistry
+
+    path = tmp_path / "runtime.db"
+    runtime = runtime_module.bootstrap_persistent_runtime(path)
+    conversation = "web:display-setting-contention"
+    key = "activity_trace_enabled"
+    checkpoint = runtime_module.checkpoint_runtime_conversation_events
+
+    def short_checkpoint(*args, **kwargs):
+        return checkpoint(*args, **{**kwargs, "timeout_seconds": 0.1})
+
+    monkeypatch.setattr(runtime_module, "checkpoint_runtime_conversation_events", short_checkpoint)
+    ready, release = threading.Event(), threading.Event()
+
+    def hold_writer():
+        with _runtime_store_file_lock(path):
+            ready.set()
+            release.wait(5)
+
+    app = web_app.create_app(runtime, orchestrator=None, registry=ToolRegistry())
+    with TestClient(app) as client:
+        def send(command):
+            return client.post("/api/chat", json={"text": command, "conversation_id": conversation})
+
+        assert send("/verbose on").json()["text"] == "Verbose mode is on."
+        writer = threading.Thread(target=hold_writer)
+        writer.start()
+        try:
+            assert ready.wait(2)
+            assert send("/verbose off").status_code == 503
+            assert runtime.store.get_conversation_session_setting(conversation, key) is True
+        finally:
+            release.set()
+            writer.join(timeout=2)
+        assert load_runtime_store(path).get_conversation_session_setting(conversation, key) is True
+        assert send("/verbose off").json()["text"] == "Verbose mode is off."
+        assert load_runtime_store(path).get_conversation_session_setting(conversation, key) is False
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_web_health_remains_responsive_during_a_blocked_history_read(tmp_path, monkeypatch, exact):
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.tools import ToolRegistry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
+
+    runtime = isolate(tmp_path, monkeypatch)
+    conversation = "web:history-under-contention"
+    reading, release = threading.Event(), threading.Event()
+    store_type = type(runtime.store)
+    original = store_type.list_recent_conversation_events
+
+    def slow_history(store, conv_id, *args, **kwargs):
+        if store is runtime.store and conv_id == conversation and kwargs.get("event_type") == "conversation.reply_superseded":
+            reading.set()
+            assert release.wait(5)
+        return original(store, conv_id, *args, **kwargs)
+
+    monkeypatch.setattr(store_type, "list_recent_conversation_events", slow_history)
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=None), ToolRegistry())) as client, ThreadPoolExecutor(2) as pool:
+        params = {"turn_ids": json.dumps(["missing-turn"])} if exact else {}
+        history = pool.submit(client.get, f"/api/chat/history/{conversation}", params=params)
+        try:
+            assert reading.wait(2)
+            assert pool.submit(client.get, "/api/health").result(timeout=2).status_code == 200
+        finally:
+            release.set()
+        response = history.result(timeout=5)
+        assert response.status_code == 200 and response.json()["ok"] is True
+        assert response.json()["terminal_replies" if exact else "messages"] == []

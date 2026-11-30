@@ -65,6 +65,74 @@ def _declared_source_content(output, *, observed_urls=None):
     return captured
 
 
+def observed_source_urls(output, *, tool_name=None):
+    """Return the exact containing resources identified by a native read."""
+    from nullion.source_context_projection import native_document_has_evidence
+
+    captured_sources = {}
+    observations = set()
+    page = output.get('page') if isinstance(output.get('page'), Mapping) else {}
+    record = output.get('record') if isinstance(output.get('record'), Mapping) else {}
+    url = _url(output.get('page_url') or output.get('source_url') or page.get('url') or record.get('url'))
+    if not url and tool_name == 'web_fetch':
+        url = _url(output.get('url'))
+    kind = output.get('result_kind')
+    captured = output.get('observations') if kind == 'source_observations' else None
+    if isinstance(captured, list):
+        sources = output.get('sources')
+        for observation in captured:
+            if not isinstance(observation, Mapping):
+                continue
+            index = observation.get('source_index')
+            source = (sources[index] if isinstance(sources, list) and type(index) is int
+                      and 0 <= index < len(sources) and isinstance(sources[index], Mapping) else {})
+            observed = _url(observation.get('source_url') or source.get('source_url')
+                            or (url if source.get('page_url_ref') is True else None))
+            if observed:
+                captured_sources[observed] = None
+    if kind == 'source_observations' and isinstance(documents := output.get('captured_documents'), list):
+        for document in documents:
+            if (isinstance(document, Mapping) and document.get('record_kind') == 'captured_page_document'
+                    and native_document_has_evidence(document, captured=True)
+                    and (observed := _url(document.get('source_url')))):
+                observations.add(observed)
+    if kind == 'browser_page_collection':
+        # Older receipts may only expose the completed page rows. Native
+        # document rows link to their exact containing resource, not its links.
+        pages = output.get('pages')
+        pages = pages if isinstance(pages, (list, tuple)) else ()
+        incomplete = set()
+        for page in pages:
+            if not isinstance(page, Mapping):
+                continue
+            url_found = _url(page.get('page_url')) or _url(page.get('requested_url'))
+            if (page.get('status') == 'completed' and not page.get('error')
+                    and page.get('read_kind') in {'items', 'detail', 'text'}):
+                if observed := _url(page.get('page_url')):
+                    observations.add(observed)
+            elif url_found:
+                incomplete.add(url_found)
+        documents = output.get('documents')
+        documents = documents if isinstance(documents, (list, tuple)) else ()
+        for document in documents:
+            if (isinstance(document, Mapping) and document.get('status', 'completed') == 'completed'
+                    and not document.get('error') and native_document_has_evidence(document, captured=False)
+                    and (observed := _url(document.get('url'))) and observed not in incomplete):
+                observations.add(observed)
+    declared_content = _declared_source_content(output, observed_urls=observations)
+    captured_sources.update(dict.fromkeys(sorted(observations)))
+    # Navigation alone does not prove that a resource was observed.
+    if url and (kind == 'browser_item_collection' and isinstance(output.get('items'), list)
+                or declared_content
+                or isinstance(output.get('text'), str) and output['text'].strip()
+                or isinstance(record.get('text'), str) and record['text'].strip()
+                or isinstance(output.get('main_document_text'), str) and output['main_document_text'].strip()):
+        captured_sources[url] = None
+        if canonical := _url(output.get('canonical_source_url')):
+            captured_sources[canonical] = None
+    return tuple(captured_sources)
+
+
 def discovery_ledger(results, *, previous=None):
     """Reconstruct from full retained receipts, never compacted model messages."""
     candidates, observations = {}, {}
@@ -113,48 +181,8 @@ def discovery_ledger(results, *, previous=None):
                         'discovery_invocation_ids': [], 'observation_invocation_ids': []}
                 if ident not in candidates[url]['discovery_invocation_ids']:
                     candidates[url]['discovery_invocation_ids'].append(ident)
-        # A navigation receipt alone is not an observation of inventory.
-        page = output.get('page') if isinstance(output.get('page'), Mapping) else {}
-        record = output.get('record') if isinstance(output.get('record'), Mapping) else {}
-        url = _url(output.get('page_url') or output.get('source_url') or page.get('url') or record.get('url'))
-        captured = output.get('observations') if output.get('result_kind') == 'source_observations' else None
-        # A collection observes its containing page, not every linked item.
-        if isinstance(captured, list):
-            for observation in captured:
-                if not isinstance(observation, Mapping):
-                    continue
-                sources = output.get('sources')
-                index = observation.get('source_index')
-                source = (sources[index] if isinstance(sources, list) and type(index) is int
-                    and 0 <= index < len(sources) and isinstance(sources[index], Mapping) else {})
-                observed_url = _url(observation.get('source_url') or source.get('source_url')
-                    or (url if source.get('page_url_ref') is True else None))
-                if observed_url:
-                    observations.setdefault(observed_url, []).append(ident)
-        observed_urls = set()
-        if output.get('result_kind') == 'browser_page_collection':
-            # A native batch observes each successfully read page, never every
-            # outbound link on it. Failed and navigation-only pages prove none.
-            for item in output.get('pages', ()):
-                if (isinstance(item, Mapping) and item.get('status') == 'completed'
-                        and item.get('read_kind') in {'items', 'detail', 'text'}):
-                    observed = _url(item.get('page_url'))
-                    if observed:
-                        observed_urls.add(observed)
-        declared_content = _declared_source_content(output, observed_urls=observed_urls)
-        for observed_url in sorted(observed_urls):
-            observations.setdefault(observed_url, []).append(ident)
-        if url and (output.get('result_kind') == 'browser_item_collection' and isinstance(output.get('items'), list)
-                    or declared_content
-                    or isinstance(output.get('text'), str) and output['text'].strip()
-                    or isinstance(record.get('text'), str) and record['text'].strip()
-                    or isinstance(output.get('main_document_text'), str) and output['main_document_text'].strip()):
-            observations.setdefault(url, []).append(ident)
-            canonical = _url(output.get('canonical_source_url'))
-            if canonical:
-                # Explicit adapter metadata may identify a canonical document;
-                # its actual query/filter evidence still needs separate review.
-                observations.setdefault(canonical, []).append(ident)
+        for observed in observed_source_urls(output, tool_name=value('tool_name')):
+            observations.setdefault(observed, []).append(ident)
     if observations:
         for url, identities in observations.items():
             if url not in candidates:

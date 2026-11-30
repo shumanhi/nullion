@@ -97,13 +97,14 @@ def test_shared_initial_notice_is_visible_during_slow_preparation_provider(tmp_p
     from tests.e2e.test_web_surface_contracts import _UvicornThread,_free_port,_open_page
     from tests.workflow_provider_protocol import workflow_provider_reply
     runtime=isolate(tmp_path,monkeypatch)
-    primary=threading.Event();preparing=threading.Event()
+    primary=threading.Event();preparing=threading.Event();finish_preparation=threading.Event()
     class Model:
         def create(self,**kwargs):
             protocol=workflow_provider_reply(kwargs,completion=True)
             if protocol is not None:return protocol
             if not kwargs.get('tools'):
-                preparing.set();time.sleep(3.8)
+                preparing.set()
+                assert finish_preparation.wait(10), 'The initial notice never released the preparation provider'
                 return text('{}')
             primary.set();return text('確認済みの結果です。')
     app=create_app(runtime,AgentOrchestrator(model_client=Model()),ToolRegistry())
@@ -116,14 +117,21 @@ def test_shared_initial_notice_is_visible_during_slow_preparation_provider(tmp_p
     with _UvicornThread(app,_free_port()) as server:
         pw,browser,page,errors=_open_page(server.base_url,configure_page=configure)
         try:
-            for prompt in ['確認してください','Vérifiez ceci','Comprueba esto']:
+            for index, prompt in enumerate(['確認してください','Vérifiez ceci','Comprueba esto']):
+                # Probe the same cold context independently for each sample.
+                # Previous thread choices would introduce a different request.
+                if index:
+                    previous_cid=cid
+                    page.reload(wait_until='domcontentloaded')
+                cid=page.evaluate('conversationId')
+                if index:
+                    assert cid!=previous_cid
                 # A real unresolved context frame gates an auxiliary provider
                 # decision before primary inference, as in the cold prod turn.
-                cid=page.evaluate('conversationId')
                 _remember_chat_turn(runtime,chat_id=cid,conversation_id=cid,
                     user_message='Inspect https://example.test/source',
                     assistant_reply='Quelle source ?\n1. https://example.test/source\n2. Une autre source')
-                primary.clear();preparing.clear();started=time.monotonic()
+                primary.clear();preparing.clear();finish_preparation.clear();started=time.monotonic()
                 page.locator('#user-input').fill(prompt);page.locator('#send-btn').click()
                 expect(page.locator('#messages .status-bubble').filter(has_text='I can handle multiple at once')).to_have_count(1,timeout=3300)
                 samples.append(time.monotonic()-started)
@@ -131,7 +139,8 @@ def test_shared_initial_notice_is_visible_during_slow_preparation_provider(tmp_p
                     if preparing.is_set():break
                     page.wait_for_timeout(50)
                 assert preparing.is_set() and not primary.is_set(),'The notice waited until primary inference'
-                expect(page.locator('#messages .msg.bot .bubble').filter(has_text='確認済みの結果です。')).to_have_count(len(samples),timeout=20000)
+                finish_preparation.set()
+                expect(page.locator('#messages .msg.bot .bubble').filter(has_text='確認済みの結果です。')).to_have_count(1,timeout=20000)
             assert sum(samples)/len(samples)<3.1 and max(samples)<3.3,samples
             assert not errors
         except Exception:
@@ -142,6 +151,6 @@ def test_shared_initial_notice_is_visible_during_slow_preparation_provider(tmp_p
             (evidence/'failure.json').write_text(json.dumps({'frames':frames,
                 'bubbles':page.locator('#messages .bubble').all_text_contents()},ensure_ascii=False,indent=2))
             raise
-        finally:browser.close();pw.stop()
+        finally:finish_preparation.set();browser.close();pw.stop()
     record_property('mean_initial_notice_seconds',sum(samples)/len(samples))
     record_property('max_initial_notice_seconds',max(samples))

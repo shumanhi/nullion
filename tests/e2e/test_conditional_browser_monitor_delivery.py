@@ -14,7 +14,7 @@ pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='con
 
 
 @pytest.mark.parametrize('task',['指定日の劇場と形式を確認し、予約可能な席があれば通知。','Comprueba fecha, sala y formato; avisa solo si hay plazas verificadas.'])
-@pytest.mark.parametrize('outcome',['match','no_match','unverified'])
+@pytest.mark.parametrize('outcome',['match','no_match','unverified','selected_evidence','selected_evidence_partial'])
 def test_monitor_verifies_selected_scope_before_alerting(tmp_path,monkeypatch,task,outcome,record_property):
     from nullion import crons
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -33,12 +33,23 @@ def test_monitor_verifies_selected_scope_before_alerting(tmp_path,monkeypatch,ta
     monkeypatch.setenv('NULLION_MEMORY_ENABLED','false');monkeypatch.setenv('NULLION_CRON_AGENT_MAX_ITERATIONS','20')
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT',str(tmp_path/'workspaces'))
     date_label = '日付' if task.startswith('指定') else 'Fecha'
+    selected_marker = '対象の枠は受付終了 • La opción inicial ya cerró'
+    use_rows = outcome in {'selected_evidence','selected_evidence_partial'}
+    partial_rows = outcome == 'selected_evidence_partial'
+    result_unverified = outcome == 'unverified' or partial_rows
     class Page(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers()
             disabled=' disabled' if outcome=='unverified' else ''
             result=('No qualifying screenings for the selected date.' if outcome=='no_match' else
                     '<button id="showtime" onclick="document.querySelector(\'#seats\').hidden=false">IMAX 20:00</button>')
+            if use_rows:
+                result = ('<p>' + 'Informations générales ' * 45 + '</p><div class="slot">' + selected_marker
+                    + '</div><div class="slot" hidden>Hidden slot<button>Open</button></div>'
+                    '<div class="slot">Entrada general<button>Elegir</button></div>')
+                if partial_rows:
+                    result += '<div class="slot">別の時間</div>' * 23
+                    result += '<div class="slot">対象の枠<button>Elegir</button></div>'
             html=f'''<html><body><h1>Venue Z</h1><label>{date_label}<select aria-label="{date_label}" onchange="document.querySelector('#selected').textContent='Selected date: '+this.value;document.querySelector('#results').hidden=false">
             <option value="2026-10-13" selected>2026-10-13</option><option value="2026-10-16"{disabled}>2026-10-16</option></select></label>
             <p id="selected">Selected date: 2026-10-13</p><section id="results" hidden>{result}</section>
@@ -51,6 +62,7 @@ def test_monitor_verifies_selected_scope_before_alerting(tmp_path,monkeypatch,ta
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(rule_id='local',principal_id=GLOBAL_PERMISSION_PRINCIPAL,
         kind=BoundaryKind.OUTBOUND_NETWORK,mode=PolicyMode.ALLOW,selector='*',created_by='owner',created_at=datetime.now(UTC)))
     registry=ToolRegistry();register_browser_tools(registry,policy=BrowserPolicy());observations=[];reviews=[]
+    classifier_evidence = []
     class Provider:
         main=0;calls=0
         def create(self,**kw):
@@ -78,6 +90,19 @@ def test_monitor_verifies_selected_scope_before_alerting(tmp_path,monkeypatch,ta
                      {'requirement_id':row['requirement_id'],'requirement':row['requirement'],'requirement_kind':row['requirement_kind'],
                       'satisfied':good,'draft_covered':good,'evidence_invocation_ids':ids[-1:] if good else []}]}))
             if system.startswith('Classify delivery'):
+                if use_rows:
+                    prompt = kw['messages'][0]['content'][0]['text']
+                    selected = prompt.split('Exact source fields selected during this run',1)[1]
+                    selected = selected.split('\n',1)[1].split('\n\nVerified compact tool evidence',1)[0]
+                    classifier_evidence.extend(json.loads(selected))
+                    record = next(row for row in classifier_evidence if row['json_pointer']=='/rows')
+                    assert record['source']['row_coverage']=={
+                        'complete':not partial_rows,'visible_rows':26 if partial_rows else 2}
+                    rows = record['value']
+                    assert len(rows)==(25 if partial_rows else 2)
+                    assert rows[0]=={'text':selected_marker,'controls':[]}
+                    assert rows[1]['text']=='Entrada generalElegir'
+                    assert rows[1]['controls']==[{'kind':'submit','label':'Elegir','enabled':True,'selected':False}]
                 return text(json.dumps({'decision':'send' if outcome=='match' else 'silent',
                                        'reason':'verified_match' if outcome=='match' else 'insufficient_evidence' if outcome=='unverified' else 'no_verified_match'}))
             if system.startswith('You repair scheduled-task final answers'):
@@ -88,6 +113,20 @@ def test_monitor_verifies_selected_scope_before_alerting(tmp_path,monkeypatch,ta
             actions=[('browser_navigate',{'url':url}),('browser_extract_text',{}),
                      ('browser_select_combobox',{'label':date_label,'query':'2026-10-16','expected_text':'2026-10-16'})]
             if outcome=='match':actions += [('browser_click',{'selector':'#showtime'}),('browser_extract_text',{})]
+            elif use_rows:
+                actions += [('browser_extract_text', {'selector':'#results','row_selector':'.slot'})]
+                if self.main==5:
+                    source = next(r for r in reversed(observations)
+                                  if r.tool_name=='browser_extract_text' and r.status=='completed')
+                    assert source.output['row_coverage']=={
+                        'complete':not partial_rows,'visible_rows':26 if partial_rows else 2}
+                    actions.append(('request_tool_scope', {
+                        'capabilities': [], 'research_effort': 'standard',
+                        'required_outcomes': [{'id':'availability','description':'指定枠の状態'}],
+                        'outcome_updates': [{'id':'availability','status':'verified','evidence':[
+                            {'invocation_id':source.invocation_id, 'json_pointer':'/rows',
+                             'value':source.output['rows']}]}],
+                    }))
             else:actions += [('browser_extract_text',{})]
             action=actions[self.main-1] if self.main<=len(actions) else None
             if action:
@@ -110,27 +149,28 @@ def test_monitor_verifies_selected_scope_before_alerting(tmp_path,monkeypatch,ta
             health_store_path=db))
         from nullion.tracker_status import tracker_statuses
         health=tracker_statuses(db,[job])[job.id]
-        assert health['successful_checks_24h']==(0 if outcome=='unverified' else 1)
-        assert health['no_match_checks_24h']==(1 if outcome=='no_match' else 0)
-        assert bool(health['last_success_at']) is (outcome!='unverified')
+        assert health['successful_checks_24h']==(0 if result_unverified else 1)
+        assert health['no_match_checks_24h']==(1 if outcome in {'no_match','selected_evidence'} else 0)
+        assert bool(health['last_success_at']) is (not result_unverified)
         (tmp_path/'browser-monitor-evidence.json').write_text(json.dumps({'reviews':reviews,'tools':[(r.tool_name,r.status,r.output) for r in observations if r.status!='running']},ensure_ascii=False,default=str))
         record_property('model_calls',provider.calls)
         record_property('completion_reviews',len(reviews))
         assert not reviews
         assert any(r.tool_name=='browser_select_combobox' for r in observations)
         assert len(sent)==(1 if outcome=='match' else 0), {'result':result,'reviews':reviews,'tools':[(r.tool_name,r.status,r.output) for r in observations if r.status!='running']}
-        if outcome=='unverified':
+        if result_unverified:
             assert result['cron_report_failed'] and not result['execution_outcome']['execution_succeeded']
             assert result['cron_alert_delivery_reason']=='insufficient_evidence'
         else:
             assert result['response_fulfilled'] is True,result
             assert result['execution_outcome']['execution_succeeded'] is True
         if outcome=='match':assert 'seat A1' in sent[0]
+        if use_rows:assert classifier_evidence
         runtime.checkpoint(force=True)
         loaded=load_runtime_store(db)
         deliveries=[e for e in loaded.events if e.event_type=='cron.delivery.'+('sent' if sent else 'silent')]
         assert deliveries
-        if outcome=='unverified':
+        if result_unverified:
             assert deliveries[-1].payload['execution_succeeded'] is False
             assert deliveries[-1].payload['reason']
         assert provider.calls<30

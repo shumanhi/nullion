@@ -1203,6 +1203,8 @@ def test_log_buffer_and_runtime_history_sync(tmp_path) -> None:
     web_app._sync_runtime_chat_history_to_store(runtime, store)
     web_app._sync_runtime_chat_history_to_store(runtime, store)
     assert imported == [[{"event_type": "conversation.chat_turn", "user_message": "hi"}]]
+    web_app._sync_runtime_chat_history_to_store(runtime, store, force=True)
+    assert len(imported) == 2  # Explicit refresh bypasses both cache guards.
 
     missing_runtime = SimpleNamespace(checkpoint_path=tmp_path / "missing.json")
     web_app._sync_runtime_chat_history_to_store(missing_runtime, store)

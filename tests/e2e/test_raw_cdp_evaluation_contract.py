@@ -36,6 +36,50 @@ def test_raw_cdp_matches_real_playwright_function_expression_and_argument_result
     asyncio.run(run())
 
 
+def test_raw_cdp_click_returns_receipt_before_navigation_replaces_the_document(tmp_path):
+    from playwright.async_api import async_playwright
+
+    from nullion.plugins.browser_plugin.backends import cdp_backend
+    from nullion.plugins.browser_plugin.browser_tools import _browser_click_id_script
+
+    entry = tmp_path / "entry.html"
+    entry.write_text('<a href="outcome.html" data-nullion-eid="next">続ける</a>', encoding="utf-8")
+    outcome = tmp_path / "outcome.html"
+    outcome.write_text('<meta charset="utf-8"><main>受付時間 14:20</main>', encoding="utf-8")
+
+    async def run():
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        endpoint = f"http://127.0.0.1:{port}"
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True, args=[f"--remote-debugging-port={port}"])
+            page = await browser.new_page()
+            await page.goto(entry.as_uri())
+            targets = await asyncio.to_thread(cdp_backend._cdp_targets, endpoint)
+            target = next(row for row in targets if row.get("type") == "page" and row.get("url") == page.url)
+            raw = cdp_backend._RawCDPPage(target, cdp_url=endpoint)
+            commands = []
+            original_send = raw._client.send
+
+            async def record_command(method, *args, **kwargs):
+                commands.append(method)
+                return await original_send(method, *args, **kwargs)
+
+            raw._client.send = record_command
+            try:
+                receipt = json.loads(await raw.evaluate(_browser_click_id_script("next")))
+                assert receipt["clicked"] is True and receipt["element_id"] == "next"
+                assert commands == ["Runtime.evaluate"]
+                await page.wait_for_url(outcome.as_uri(), timeout=5000)
+                assert await page.locator("main").inner_text() == "受付時間 14:20"
+            finally:
+                await raw.close()
+                await browser.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('language',['en','es','ja'])
 @pytest.mark.parametrize('discovery_only',[False,True])
 def test_real_api_raw_browser_captures_three_bound_sources_and_delivers_once(tmp_path,monkeypatch,language,discovery_only):

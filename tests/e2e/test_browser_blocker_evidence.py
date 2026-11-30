@@ -1,10 +1,8 @@
 """Real SDK/Chromium -> native report -> Web API/store for disabled choices."""
-from tests.browser_model_protocol import browser_schema_messages
 import json,os,threading
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import pytest
 from tests.workflow_provider_protocol import workflow_provider_reply,fixture_source_plan,fixture_source_assessment
-from tests.e2e.test_browser_evidence_repair_runtime import page_feedback
 from tests.e2e.test_browser_use_runtime_contract import response
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker SDK/API boundary')
 
@@ -83,23 +81,22 @@ def test_disabled_requested_choice_reaches_web_as_grounded_blocker(tmp_path,monk
                     'unresolved_requirements':[],'retry_tool_names':[],'material_requirements':[
                         {'requirement_id':r['requirement_id'],'satisfied':True,'draft_covered':True,'evidence_invocation_ids':[ident]}
                         for r in packet['material_requirement_contract']]}))
-            schemas=[m['content'] for m in browser_schema_messages(kw)]
-            if schemas:
-                self.browser_calls+=1
-                if self.browser_calls==1:action={'read_page_state':{}}
-                else:
-                    assert self.browser_calls==2
-                    page=page_feedback(kw['messages']);control=next(c for c in page['controls'] if c['disabled'] is True)
-                    action={'done':{'success':False,'data':{'goal_status':'blocked','next_action':'report','blocker':detail,
-                        'observations':[{'label':'Requested choice','semantic_role':'interface_control','value':detail,'quote':detail,
-                            'source_id':page['source_id'],'control_index':control['control_index']}],'unknowns':['Inventory and price']}}}
-                schema=json.loads(schemas[-1].split(': ',1)[1]);payload={'evaluation_previous_goal':'Read current page','memory':'Keep captured blocker',
-                    'next_goal':'Report exact blocker','action':[action]}
-                if 'thinking' in schema.get('properties',{}):payload['thinking']='Read only'
-                for key in ('current_plan_item','plan_update'):
-                    if key in schema.get('properties',{}):payload[key]=None
-                return response(json.dumps(payload,ensure_ascii=False))
-            names={r['name'] for r in kw.get('tools',[])}
+            names = {tool['name'] for tool in kw.get('tools', [])}
+            if 'record_browser_evidence' in names:
+                from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+
+                self.browser_calls += 1
+                state = kw['messages'][-1]['content'].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].lstrip()
+                page = json.JSONDecoder().raw_decode(state)[0]['page']
+                control = next(row for row in page['controls'] if row.get('disabled') is True)
+                return {'stop_reason': 'tool_use', 'content': [{
+                    'type': 'tool_use', 'id': 'report-blocker', 'name': 'record_browser_evidence', 'input': {
+                        'goal_status': 'blocked', 'next_action': 'report', 'blocker': detail,
+                        'observations': [{'label': 'Requested choice', 'semantic_role': 'interface_control',
+                            'value': detail, 'quote': detail, 'source_id': page['source_id'],
+                            'control_index': control['control_index']}],
+                        'unknowns': ['Inventory and price'],
+                    }}]}
             if 'present_source_answer' in names:
                 from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START,UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END
                 raw=kw['messages'][0]['content'][0]['text'].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START+'\n',1)[1].split('\n'+UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END,1)[0]
@@ -131,7 +128,7 @@ def test_disabled_requested_choice_reaches_web_as_grounded_blocker(tmp_path,monk
             assert report['report_status']=='blocked' and report['observations'][0]['control_state']['disabled'] is True
             assert report['observations'][0]['evidence_kind']=='source_blocker' and not result.json()['artifacts']
             assert turns[-1].get('response_fulfilled') is True,json.dumps({'turn':turns[-1],'events':runtime.store.list_conversation_events(cid)},ensure_ascii=False)
-            assert model.browser_calls == 2 and model.plans == 0
+            assert model.browser_calls == 1 and model.plans == 0
             history=client.get('/api/chat/history/'+cid+'?sync_runtime=1').json()['messages']
             assert any(r['role']=='bot' and detail in r['text'] for r in history)
     finally:server.shutdown();server.server_close()

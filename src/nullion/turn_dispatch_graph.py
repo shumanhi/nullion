@@ -385,6 +385,14 @@ def route_turn_dispatch(text: str, *, active_turn_ids: tuple[str, ...] = ()) -> 
     return route_turn_dispatch_with_context(text, active_turn_ids=active_turn_ids)
 
 
+def _operator_control_decision(text: object) -> TurnDispatchDecision | None:
+    from nullion.operator_commands import is_operator_control_text
+
+    if is_operator_control_text(text):
+        return TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL, reason="explicit_operator_control")
+    return None
+
+
 def route_turn_dispatch_with_context(
     text: str,
     *,
@@ -395,6 +403,8 @@ def route_turn_dispatch_with_context(
     target_context_selected: bool = False,
     candidate_contexts: tuple[dict, ...] = (),
 ) -> TurnDispatchDecision:
+    if decision := _operator_control_decision(text):
+        return decision
     final_state = _compiled_turn_dispatch_graph().invoke(
         {
             "text": text,
@@ -420,8 +430,9 @@ class TurnPublicationRevoked(BaseException):
 class TurnPublicationGate:
     """Revoke obsolete generations and pause publication during overlap decisions."""
 
-    def __init__(self, *, on_revoke=None) -> None:
+    def __init__(self, *, on_revoke=None, operator_control: bool = False) -> None:
         self._on_revoke = on_revoke
+        self.operator_control = operator_control
         self._ready = asyncio.Event()
         self._ready.set()
         self._revoked = threading.Event()
@@ -551,13 +562,18 @@ class AsyncTurnDispatchTracker:
         finish_after_processing: bool = True,
         runtime_store=None,
     ) -> ActiveTurnRegistration:
+        if decision := _operator_control_decision(text):
+            return await self._register(conversation_id, text, turn_id=turn_id, task=task,
+                finish_after_processing=finish_after_processing, runtime_store=runtime_store,
+                control_decision=decision)
         conversation_key = _normalize_key(conversation_id, fallback="conversation:default")
         # Serialise only overlapping admission decisions for this conversation.
         # Waiting successors then observe the revision that preceded them.
         admission = self._admission_locks.setdefault(conversation_key, asyncio.Lock())
         async with admission:
             async with self._lock:
-                held = tuple(self._publication_by_conversation.get(conversation_key, {}).values())
+                held = tuple(gate for gate in self._publication_by_conversation.get(conversation_key, {}).values()
+                             if not gate.operator_control)
                 for gate in held:
                     gate.hold()
             try:
@@ -581,6 +597,7 @@ class AsyncTurnDispatchTracker:
         active_turn_followup_evidence: bool = False,
         finish_after_processing: bool = True,
         runtime_store=None,
+        control_decision: TurnDispatchDecision | None = None,
     ) -> ActiveTurnRegistration:
         conversation_key = _normalize_key(conversation_id, fallback="conversation:default")
         turn_key = _normalize_key(turn_id, fallback=f"turn-{uuid4().hex[:12]}")
@@ -588,13 +605,15 @@ class AsyncTurnDispatchTracker:
         if current_task is None:
             raise RuntimeError("register must be called from within an asyncio task")
         async with self._lock:
-            active_order = list(self._order_by_conversation.get(conversation_key, []))
+            gates = self._publication_by_conversation.get(conversation_key, {})
+            active_order = [turn for turn in self._order_by_conversation.get(conversation_key, ())
+                            if (gate := gates.get(turn)) is not None and not gate.operator_control]
             active_texts_by_id = dict(self._text_by_conversation.get(conversation_key, {}))
         active_turn_ids = tuple(active_order)
         active_turn_texts = tuple(active_texts_by_id.get(active_turn_id, "") for active_turn_id in active_order)
         dispatch_started_at = time.perf_counter()
         from .turn_dispatch_choices import dispatch_candidates, dispatch_candidate_contexts, record_dispatch_choice, selected_dispatch_choice, selected_conversation_option
-        choice = selected_dispatch_choice(runtime_store, conversation_key, text, reply_context)
+        choice = control_decision or selected_dispatch_choice(runtime_store, conversation_key, text, reply_context)
         if choice is not None:
             decision = choice
         elif reply_context:
@@ -683,7 +702,7 @@ class AsyncTurnDispatchTracker:
                         "event_type": "conversation.reply_superseded", "conversation_id": conversation_key,
                         "turn_id": turn_key, "created_at": datetime.now(timezone.utc).isoformat(),
                     })
-            publication_gate = TurnPublicationGate(on_revoke=record_revocation)
+            publication_gate = TurnPublicationGate(on_revoke=record_revocation, operator_control=control_decision is not None)
             self._publication_by_conversation.setdefault(conversation_key, {})[turn_key] = publication_gate
             active_tasks[turn_key] = current_task
             self._completion_by_conversation.setdefault(conversation_key, {})[turn_key] = asyncio.get_running_loop().create_future()

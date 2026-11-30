@@ -7,6 +7,7 @@ import json
 from nullion.agent_turn_limits import (
     AGENT_TURN_LIMIT_EXTENSION_ACTION, AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND,
     chosen_multiplier_from_resume_token, max_iterations_from_resume_token,
+    serialize_budget_result, restore_budget_result as restore_result,
 )
 from nullion.workflow_recovery import fingerprint
 
@@ -25,77 +26,6 @@ def is_scheduled_budget_turn(turn):
     return isinstance(token, dict) and isinstance(token.get('scheduled_execution'), dict)
 
 
-def _tool_rows(result):
-    from nullion.agent_orchestrator import _serialize_pending_tool_calls
-    return _serialize_pending_tool_calls(result.tool_results, result.invocation_metadata,
-        workflow_checkpoint=result.workflow_checkpoint, work_usage=result.work_usage)
-
-
-def _saved_result(result, artifacts=()):
-    from nullion.tools import ToolResult
-    fields = ('turn_id', 'final_text', 'artifacts', 'completed_invocation_signatures',
-        'workflow_checkpoint', 'work_usage', 'invocation_metadata')
-    value = {key: getattr(result, key) for key in fields}
-    value['artifacts'] = list(dict.fromkeys([*value['artifacts'], *artifacts]))
-    value['tool_results'] = _tool_rows(result)
-    for key in ('completed_read_results', 'completed_action_results'):
-        value[key] = {name: asdict(row) for name, row in getattr(result, key).items()
-                      if isinstance(row, ToolResult)}
-    from nullion.agent_orchestrator import _CompletionReviewHandoff
-    from nullion.completion_pipeline import RecoveryCheckpoint
-    handoff = getattr(result, 'completion_review_handoff', None)
-    if isinstance(handoff, _CompletionReviewHandoff) and isinstance(handoff.recovery_checkpoint, RecoveryCheckpoint):
-        value['recovery_checkpoint'] = asdict(handoff.recovery_checkpoint)
-    from nullion.execution_outcome import PreparedAnswer, owned_prepared_answer
-    answer = getattr(result, 'prepared_answer', None)
-    request = answer.outcome.requested_outcome if isinstance(answer, PreparedAnswer) else ''
-    if owned_prepared_answer(result, request) is not None:
-        value['prepared_answer'] = {'request': request, 'text': answer.outcome.user_visible_message,
-            'binding': answer.binding, 'complete': answer.outcome.status.value == 'succeeded',
-            'remaining_work': list(answer.outcome.missing_requirements)}
-    # Reject non-persistable receipts rather than publishing an unusable button.
-    return json.loads(json.dumps(value, ensure_ascii=False))
-
-
-def restore_result(value, snapshot):
-    from nullion.agent_orchestrator import TurnResult
-    from nullion.tools import ToolResult
-    def tool(row):
-        return ToolResult(row['invocation_id'], row['tool_name'], row['status'], row['output'],
-            row.get('error'), recovered_by=tuple(row.get('recovered_by') or ()),
-            response_requirements=row.get('response_requirements'))
-    result = TurnResult(value['turn_id'], value.get('final_text'), response_fulfilled=False,
-        messages_snapshot=list(snapshot), artifacts=list(value['artifacts']),
-        tool_results=[tool(row) for row in value['tool_results']],
-        completed_invocation_signatures=list(value['completed_invocation_signatures']),
-        workflow_checkpoint=dict(value['workflow_checkpoint']), work_usage=dict(value['work_usage']),
-        invocation_metadata=dict(value['invocation_metadata']))
-    for key in ('completed_read_results', 'completed_action_results'):
-        setattr(result, key, {name: tool(row) for name, row in value[key].items()})
-    recovery = value.get('recovery_checkpoint')
-    if isinstance(recovery, dict):
-        from nullion.agent_orchestrator import _CompletionReviewHandoff
-        from nullion.completion_pipeline import RecoveryCheckpoint
-        try:
-            checkpoint = RecoveryCheckpoint(tuple(recovery['identity']), recovery['attempts'],
-                tuple(recovery['progress']), tuple(recovery['tool_names']), recovery.get('compositions', 0))
-            result.completion_review_handoff = _CompletionReviewHandoff({}, None, None, checkpoint)
-        except (KeyError, TypeError, ValueError):
-            pass
-    saved_answer = value.get('prepared_answer')
-    if isinstance(saved_answer, dict):
-        from nullion.execution_outcome import prepare_answer
-        try:
-            answer = prepare_answer(saved_answer['request'], saved_answer['text'], result.tool_results,
-                result.artifacts, complete=saved_answer['complete'] is True,
-                remaining_work=tuple(saved_answer['remaining_work']))
-            if answer.binding == saved_answer['binding'] and saved_answer['text'] == result.final_text:
-                result.prepared_answer = answer
-        except (KeyError, TypeError, ValueError):
-            pass
-    return result
-
-
 def store_scheduled_budget_approval(runtime, *, job, original_job_binding, conversation_id,
         result, max_iterations, flow_context, connector_scope, tool_names, progress_text='', artifacts=(),
         agent_conversation_id=None):
@@ -106,7 +36,7 @@ def store_scheduled_budget_approval(runtime, *, job, original_job_binding, conve
         'agent_conversation_id': agent_conversation_id or conversation_id,
         'connector_scope': asdict(connector_scope), 'tool_names': list(tool_names),
         'snapshot_binding': fingerprint(result.messages_snapshot),
-        'result': _saved_result(result, artifacts)}
+        'result': serialize_budget_result(result, artifacts)}
     checkpoint = json.loads(json.dumps(checkpoint, ensure_ascii=False))
     from nullion.agent_turn_limits import store_budget_approval
     return store_budget_approval(runtime, conversation_id=conversation_id,
@@ -144,7 +74,7 @@ def resume_scheduled_budget_approval(runtime, suspended, *, background=False, re
     The scheduled delivery graph owns the final report, not this adapter.
     """
     from nullion.approval_resume import claim_approval_resume, approval_resume_claimed
-    from nullion.cron_scheduler_state import execution_lease, save_result, execution_result_label
+    from nullion.cron_scheduler_state import checkpoint_run_outcome, execution_lease, execution_result_label
     approval = runtime.store.get_approval_request(suspended.approval_id)
     if not _claim_owned and approval_resume_claimed(runtime, suspended.approval_id):
         return None
@@ -204,9 +134,12 @@ def resume_scheduled_budget_approval(runtime, suspended, *, background=False, re
             max_iterations_from_resume_token(token))
         result = runner(job, continuation, **({'cancellation_checker': cancellation_checker} if cancellation_checker else {}))
         runtime.store.remove_suspended_turn(approval.approval_id)
-        runtime.checkpoint()
-        if not return_result:
-            save_result(runtime.checkpoint_path, job, execution_result_label(result))
+        if not return_result and not result.get("cron_web_publication_pending"):
+            checkpoint_run_outcome(runtime.checkpoint_path, job, execution_result_label(result))
+        # The resume claim committed before execution. Retiring the saved
+        # turn is bookkeeping after the runner's delivery acknowledgement.
+        from nullion.runtime_checkpoints import schedule_runtime_checkpoint
+        schedule_runtime_checkpoint(runtime)
         if result.get('cron_delivery_failed') or result.get('cron_run_failed'):
             if return_result:
                 return result

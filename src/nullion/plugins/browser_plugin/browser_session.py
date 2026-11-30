@@ -10,6 +10,37 @@ from urllib.parse import urlsplit
 DOCUMENT_CONTENT_SCRIPT = "Boolean(document.body && (document.body.childElementCount || document.body.textContent.trim() || (document.body.getAttribute('style') || '').trim() || document.styleSheets.length))"
 
 
+async def post_saved_browser_form(page, source_url, submission, option_value):
+    """Send one operator-bound form in the browser's existing cookie context."""
+    request = getattr(page, "request", None)
+    if request is None:
+        return {"reason": "submission_transport_unavailable", "not_dispatched": True}
+    if page.url != source_url:
+        return {"reason": "source_url_changed", "not_dispatched": True}
+    origin = urlsplit(source_url)
+    response = await request.post(
+        submission.url,
+        form={**submission.fields, submission.option_field: option_value},
+        headers={"Origin": f"{origin.scheme}://{origin.netloc}", "Referer": source_url,
+                 "X-Requested-With": "XMLHttpRequest"},
+        timeout=12_000, max_redirects=0, max_retries=0,
+    )
+    try:
+        evidence = {"http_status": response.status}
+        if not response.ok:
+            return {**evidence, "reason": "submission_http_error"}
+        try:
+            payload = await response.json()
+        except ValueError:
+            return {**evidence, "reason": "submission_response_unrecognized"}
+        actual = payload.get(submission.success_field) if isinstance(payload, dict) else None
+        if type(actual) is not type(submission.success_value) or actual != submission.success_value:
+            return {**evidence, "reason": "submission_not_acknowledged"}
+        return {**evidence, "confirmed": True}
+    finally:
+        await response.dispose()
+
+
 async def goto_with_settled_failure(page, url):
     """Observe the error document's commit before allowing another navigation.
 
@@ -129,3 +160,31 @@ class BrowserSessionPool:
 
     def list_sessions(self) -> list[BrowserSession]:
         return list(self._sessions.values())
+
+
+class BrowserTargetError(RuntimeError):
+    """A browser target could not be resolved before an action was dispatched."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason.replace("_", " "))
+        self.reason = reason
+
+
+async def click_playwright_target(page, target, *, timeout_ms: int, wait_for_navigation: bool) -> None:
+    """Resolve at action time so hydration and delayed DOM insertion can complete."""
+    selector, label, placeholder, role, name, text = (
+        str(target.get(key) or "").strip() for key in ("selector", "label", "placeholder", "role", "name", "text")
+    )
+    if selector:
+        locator = page.locator(selector)
+    elif label:
+        locator = page.get_by_label(label, exact=True)
+    elif placeholder:
+        locator = page.get_by_placeholder(placeholder, exact=True)
+    elif role:
+        locator = page.get_by_role(role, **({"name": name or text, "exact": True} if name or text else {}))
+    elif name or text:
+        locator = page.get_by_text(text or name, exact=True)
+    else:
+        raise BrowserTargetError("missing_target")
+    await locator.and_(page.locator(":visible")).click(timeout=timeout_ms, no_wait_after=not wait_for_navigation)

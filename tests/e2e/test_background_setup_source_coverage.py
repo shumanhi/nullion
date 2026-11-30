@@ -7,6 +7,71 @@ from tests.workflow_provider_protocol import workflow_provider_reply
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Container E2E')
 
 
+@pytest.mark.parametrize('mixed', [False, True])
+def test_live_tracker_confirms_prepared_setup_without_reopening_sources(live_fixture, mixed):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.web_app import create_app
+    from tests.e2e.test_live_tracker_workflow import use
+
+    f = live_fixture
+
+    class Model(type(f.model)):
+        after_acceptance = 0
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            if self.created and kwargs.get('tools'):
+                self.after_acceptance += 1
+                assert mixed, 'A completed setup allowed the model to reopen research'
+                if self.after_acceptance == 1:
+                    response = use('observation_read', {'url': f.url + '?current=true'})
+                    response['content'][0]['id'] = 'separate-current-read'
+                    return response
+                if self.after_acceptance == 2:
+                    payload = next(json.JSONDecoder().raw_decode(block['content'][0]['text'])[0]
+                        for message in kwargs['messages'] for block in message['content']
+                        if block.get('tool_use_id') == 'separate-current-read')
+                    return use('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                        {'id': 'current', 'status': 'verified', 'evidence': [
+                            {'invocation_id': payload['invocation_id'], 'json_pointer': '/available', 'value': False},
+                        ]},
+                    ]})
+                return text('Live tracker is active. 現在は空きがありません。')
+            response = super().create(**kwargs)
+            block = response['content'][0]
+            if block.get('name') == 'request_tool_scope':
+                block['input']['required_outcomes'] = [
+                    {'id': 'setup', 'kind': 'setup_preparation', 'description': '観測準備'},
+                    {'id': 'start', 'kind': 'action', 'description': '監視開始'},
+                    *([{'id': 'current', 'kind': 'fact', 'description': '現在の空き状況'}] if mixed else []),
+                ]
+            return response
+
+    model = Model()
+    f.runtime.model_client = model
+    conversation = 'web:verified-tracker-setup'
+    prompt = '観測を準備して監視を開始してください。' + ('現在の空きも教えてください。' if mixed else '')
+    with TestClient(create_app(f.runtime, AgentOrchestrator(model_client=model), f.registry)) as client:
+        response = client.post('/api/chat', json={'text': prompt, 'conversation_id': conversation})
+        assert response.status_code == 200 and 'active' in response.json()['text'], response.text
+        assert ('現在は空きがありません' in response.json()['text']) is mixed
+        turn = f.runtime.store.list_recent_conversation_events(conversation, event_type='conversation.chat_turn')[-1]
+        assert turn['response_fulfilled'] is True, [
+            (row['tool_name'], row['status'], row['output'].get('request_outcomes'),
+             row['output'].get('outcome_validation_errors'), row['output'].get('reason'))
+            for row in turn['tool_results']]
+        tools = [r['tool_name'] for r in turn['tool_results']]
+        assert tools.count('create_live_tracker') == 1 and tools.count('observation_read') == (2 if mixed else 1)
+        if not mixed:
+            receipt = next(row['output']['action_receipt'] for row in turn['tool_results']
+                           if row['tool_name'] == 'create_live_tracker')
+            assert response.json()['text'].count(receipt['summary']) == 1, response.text
+            assert all(detail in response.json()['text'] for detail in receipt['details'])
+        assert model.after_acceptance == (3 if mixed else 0)
+
+
 @pytest.mark.parametrize('prompt,surface,mode',[
     ('観測を準備して有限の監視を開始してください。','browser','setup'),
     ('Prepara la fuente y activa el seguimiento temporal.','api','setup'),

@@ -63,6 +63,7 @@ def test_real_browser_report_recovers_missing_comparisons_and_pdf_arguments(tmp_
             record = '<h1>Explore destinations</h1><p>Suggested trips for unrelated dates.</p>'
             if route == 'AAA-BBB' and window in windows and mode == 'direct':
                 queries.append((route, window, mode))
+                time.sleep(0.12)  # Simulate a delayed navigation response before the next tool reads the page.
                 record = f'<article id="result">WINDOW {window}; AAA-BBB; direct; Carrier Q; 09:00–12:00; USD {costs[windows.index(window)]}</article>'
             form = '<form><input id="route" name="route"><input id="window" name="window"><input id="mode" name="mode"><button id="search">Search</button></form>'
             self.send_response(200)
@@ -166,7 +167,10 @@ def test_real_browser_report_recovers_missing_comparisons_and_pdf_arguments(tmp_
                 assert 'pdf_create requires at least one' in json.dumps(kwargs['messages'])
                 records = model_evidence(kwargs['messages'])
                 matching = [r for r in records if r.get('tool_name') == 'browser_extract_text' and 'WINDOW ' in json.dumps(r.get('output'))]
-                assert len(matching) == 3
+                assert len(matching) == 3, [
+                    (r.get('status'), (r.get('output') or {}).keys(), r.get('retained_evidence'))
+                    for r in records if r.get('tool_name') == 'browser_extract_text'
+                ]
                 body = '# Direct route comparison\n\n## Requested windows\n\n| Window | Cost |\n| --- | --- |\n'
                 body += ''.join(f'| **{window}** | USD {cost} |\n' for window, cost in zip(windows, costs))
                 body += '\n' + '\n\n'.join(r['output']['text'] for r in matching)
@@ -186,7 +190,10 @@ def test_real_browser_report_recovers_missing_comparisons_and_pdf_arguments(tmp_
             user_message=prompt + ' ' + url, conversation_history=[], tool_registry=registry, policy_store=runtime.store, approval_store=runtime.store,
             max_iterations=18, tool_flow_context={'requires_artifact_delivery': True, 'required_artifact_extensions': ['.pdf']})
         assert not result.reached_iteration_limit and not result.suspended_for_approval, result.final_text
-        assert not model.errors, json.dumps({'errors':model.errors,'reviews':[
+        assert not model.errors, json.dumps({'errors':model.errors, 'queries': queries,
+            'source_results': [(r.status, [window for window in windows if window in (r.output or {}).get('text', '')])
+                               for r in result.tool_results if r.tool_name == 'browser_extract_text'],
+            'reviews':[
             e for e in runtime.store.list_conversation_events('telegram:report-user')
             if e.get('event_type')=='conversation.completion_review']},ensure_ascii=False)
         assert result.response_fulfilled is True, json.dumps([{k:e.get(k) for k in ['disposition','review_error','response_diagnostics','unresolved_requirements']} for e in runtime.store.list_conversation_events('telegram:report-user') if e.get('event_type')=='conversation.completion_review'])

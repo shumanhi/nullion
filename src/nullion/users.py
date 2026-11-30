@@ -324,6 +324,20 @@ def resolve_messaging_user(
     return _admin_user(settings)
 
 
+def user_id_for_authenticated_principal(principal_id: str | None) -> str | None:
+    """Resolve a runtime-supplied principal to a stable user registry ID."""
+    from nullion.connections import principal_has_admin_access
+
+    principal = str(principal_id or "").strip()
+    if principal.startswith("user:"):
+        user_id = principal.removeprefix("user:")
+        return next((user.user_id for user in load_user_registry().users
+                     if user.active and user.user_id == user_id), None)
+    if principal_has_admin_access(principal):
+        return _ADMIN_ID
+    return None
+
+
 def tool_blocked_for_principal(
     principal_id: str | None,
     tool_name: str | None,

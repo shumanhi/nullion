@@ -1,6 +1,5 @@
 """Real browser interaction, selected controls, API persistence and delivery."""
 from __future__ import annotations
-from tests.browser_model_protocol import browser_schema_messages
 
 from tests.workflow_provider_protocol import workflow_provider_reply
 import json
@@ -24,10 +23,7 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
 
-    worker = os.environ.get('NULLION_BROWSER_USE_TEST_PYTHON')
-    if not worker:
-        pytest.skip('isolated Browser Use dependency required')
-    monkeypatch.setenv('NULLION_BROWSER_USE_PYTHON', worker)
+    pytest.importorskip('stagehand')
     monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE', 'false')
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS', 'true')
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
@@ -50,7 +46,16 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
                 <select aria-label="時刻" style="display:none"><option value="19:00" selected>7:00 PM</option><option value="18:00">6:00 PM</option><option value="17:00" disabled>5:00 PM</option></select>
                 <button onclick="document.getElementById('results').hidden=false;history.replaceState(null,'','?state='+('x'.repeat(6000)))">確認</button>
                 <section id="results" hidden><button>19:30</button><p>$84</p><p>12 units</p></section><input type="password" value="fixture-private-value">
-                <iframe name="dynamic-frame"></iframe><script>document.querySelector('iframe').contentWindow.location.replace('FRAME_URL')</script>
+                <output id="selection-events"></output><iframe name="dynamic-frame"></iframe>
+                <script>
+                    document.querySelector('iframe').contentWindow.location.replace('FRAME_URL');
+                    const time = document.querySelector('select[aria-label="時刻"]');
+                    for (const event of ['input', 'change']) {
+                        time.addEventListener(event, () => {
+                            document.getElementById('selection-events').textContent += event + ' ';
+                        });
+                    }
+                </script>
                 </body></html>'''.replace('FRAME_URL', f'http://127.0.0.1:{self.server.server_port}/frame').encode())
         def log_message(self, *_):
             pass
@@ -79,52 +84,56 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
                     protocol_reply = workflow_provider_reply(kwargs, completion=False)
                     if protocol_reply is not None: return protocol_reply
                     texts = [text for m in kwargs['messages'] for text in ([m['content']] if isinstance(m.get('content'), str) else [part.get('text', '') for part in m.get('content', []) if part.get('type') == 'text'])]
-                    schema_messages = [m['content'] for m in browser_schema_messages(kwargs)]
                     def reply(text):
                         return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': text}]}
-                    if schema_messages:
+                    names = {tool['name'] for tool in kwargs.get('tools', ())}
+                    if 'record_browser_evidence' in names:
+                        from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+
                         self.browser_calls += 1
+                        raw = kwargs['messages'][-1]['content'].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1]
+                        state = json.JSONDecoder().raw_decode(raw.lstrip())[0]
+                        page, prior = state['page'], state['prior']
                         if self.browser_calls == 1:
-                            dom = '\n'.join(texts)
-                            match = re.search(r'\[(\d+)\]<button[^>]*>\s*確認', dom)
-                            assert match, dom[-16000:]
-                            action = {'click': {'index': int(match.group(1))}}
-                        elif self.browser_calls == 2:
-                            action = {'read_page_state': {}}
-                        elif self.browser_calls == 3:
-                            assert '2026-10-10' in '\n'.join(texts)
-                            assert 'fixture-private-value' not in '\n'.join(texts)
-                            assert '"selected": true' in '\n'.join(texts)
-                            assert '"visible": false' in '\n'.join(texts)
-                            assert '"frames": [{' in '\n'.join(texts)
-                            assert f'http://127.0.0.1:{server.server_port}/frame' in '\n'.join(texts)
-                            action = {'record_observations': {**report, 'observations': [{**row, 'source_url': url + '?state=x'} for row in report['observations']]}}
-                        elif self.browser_calls == 4:
-                            assert 'source_not_captured' in '\n'.join(texts)
-                            action = {'record_observations': report}
-                        elif self.browser_calls == 5:
-                            action = {'select_captured_option': {'source_id': 0, 'control_index': 2, 'option_value': '18:00'}}
-                        elif self.browser_calls == 6:
-                            assert 'Page changed. Refresh read_page_state.' in '\n'.join(texts)
-                            source_id = int(re.findall(r'"source_id":\s*(\d+)', '\n'.join(texts))[-1])
-                            action = {'select_captured_option': {'source_id': source_id, 'control_index': 2, 'option_value': '18:00'}}
-                        elif self.browser_calls == 7:
-                            assert '"selected_value": "18:00"' in '\n'.join(texts)
-                            report['goal_status'] = 'answered'
-                            report['pending_controls'] = []
-                            observation = {'label': '時刻', 'value': '18:00', 'quote': '18:00', 'control_index': 2}
-                            if number == 1:
-                                observation.update(control_property='value', semantic_role='attribute')
-                            report['observations'].append(observation)
-                            action = {'record_observations': report}
+                            match = re.search(r'\[([0-9]+-[0-9]+)\][^\n]*確認', '\n'.join(texts))
+                            assert match
+                            tool = next(tool for tool in kwargs['tools'] if tool['name'] == 'stagehand_action')
+                            key, = tool['input_schema']['properties']
+                            fields = tool['input_schema']['properties'][key]['items']['required']
+                            action = {'elementId': match.group(1), 'description': '確認', 'method': 'click', 'arguments': []}
+                            name, args = 'stagehand_action', {key: [{field: action[field] for field in fields}]}
+                        elif self.browser_calls in (4, 5, 6):
+                            assert 'select_captured_option' in names
+                            if self.browser_calls == 5:
+                                assert prior['control_selection']['reason'] == 'capture_changed'
+                            if self.browser_calls == 6:
+                                assert prior['control_selection']['reason'] == 'option_unavailable'
+                            name, args = 'select_captured_option', {
+                                'source_id': 0 if self.browser_calls == 4 else page['source_id'],
+                                'control_index': 2, 'option_value': '17:00' if self.browser_calls == 5 else '18:00'}
                         else:
-                            pytest.fail('A grounded terminal report must not need a redundant done call')
-                        schema = json.loads(schema_messages[-1].split(': ', 1)[1])
-                        payload = {'evaluation_previous_goal': 'Observed current controls', 'memory': 'Use live values',
-                            'next_goal': 'Record current result', 'action': [action]}
-                        if 'thinking' in schema['properties']:
-                            payload['thinking'] = 'Use captured page evidence'
-                        return reply(json.dumps(payload, ensure_ascii=False))
+                            assert 'fixture-private-value' not in '\n'.join(texts)
+                            assert page['frames'][0]['source_url'] == f'http://127.0.0.1:{server.server_port}/frame'
+                            assert page['controls'][1]['visible'] is False
+                            if self.browser_calls == 2:
+                                fields = [{'source_url': url + '?state=x'} for _ in report['observations']]
+                            else:
+                                fields = [{'source_id': page['source_id']} for _ in report['observations']]
+                            if self.browser_calls == 3:
+                                assert all(row['reason'] == 'source_not_captured' for row in prior['report_rejections'])
+                            args = {**report, 'observations': [{**row, **field}
+                                for row, field in zip(report['observations'], fields, strict=True)],
+                                'pending_controls': [{'source_id': page['source_id'], 'control_index': 2}]}
+                            if self.browser_calls == 7:
+                                assert prior['control_selection']['selected_value'] == '18:00'
+                                assert page['controls'][2]['value'] == '18:00'
+                                assert any(line['text'].strip() == 'input change' for line in page['text_lines'])
+                                args.update(goal_status='answered', pending_controls=[])
+                                args['observations'].append({'label': '時刻', 'source_id': page['source_id'],
+                                    'control_index': 2, 'control_property': 'value', 'semantic_role': 'interface_control'})
+                            name = 'record_browser_evidence'
+                        return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': str(self.browser_calls),
+                            'name': name, 'input': args}]}
                     reviewed = source_summary_model_reply(kwargs)
                     if reviewed is not None:
                         if str(kwargs.get('system', '')).startswith('You are a semantic completion reviewer'):

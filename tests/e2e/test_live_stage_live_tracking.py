@@ -45,7 +45,7 @@ def _fixture_source_page_ids(endpoint, sources):
 @pytest.mark.skipif(not os.environ.get('NULLION_LIVE_NEWS_SOURCE'),reason='Controlled external source required')
 def test_live_stage_web_any_finite_window_and_same_tracker_amendments(live_web):
     from datetime import datetime, timedelta, timezone
-    from tests.e2e.test_live_stage_web_matrix import _submit,catalogue,_turns
+    from tests.e2e.test_live_stage_web_matrix import _submit_with_durable_tool_turn as _submit, catalogue, _turns
     page,frames,errors,database,conversation,base=live_web
     name='Finite window '+uuid4().hex[:8]
     source=os.environ['NULLION_LIVE_NEWS_SOURCE'].rstrip('/')+'/?observation_owner='+uuid4().hex
@@ -288,8 +288,9 @@ def test_live_stage_cnn_developing_section_delivers_one_grounded_match():
         prompt=(
             f'Create a temporary live tracker named {name} for 90 seconds with 5-second checks. '
             'Watch https://www.cnn.com and alert once for an article in its Developing section '
-            'other than the baseline Faith Hedgepeth verdict story at '
+            'other than the excluded Faith Hedgepeth verdict story at '
             'https://www.cnn.com/2026/10/23/us/faith-hedgepeth-murder-trial-verdict. '
+            'A different article already visible at setup should qualify on the first check. '
             'Section membership qualifies even if the headline does not repeat the label. '
             'Verify the section and direct article URLs before starting. Include the headline and URL, then stop.')
         _submit_tracker_creation(page,frames,errors,database,base,prompt,lambda:_tracking_evidence(database,name)['jobs'],timeout=240)
@@ -303,6 +304,7 @@ def test_live_stage_cnn_developing_section_delivers_one_grounded_match():
             assert time.monotonic()<deadline, (job,notices)
             page.wait_for_timeout(100)
         assert job['state']=='matched' and job['notification_status']=='sent' and job['consecutive_errors']==0
+        assert job['matcher']['history_mode']=='current',job['matcher']
         coverage=job['last_evaluation']['source_coverage']
         assert coverage and any(c['coverage']['sections'] for c in coverage)
         assert len(notices)==1 and tuple(notices[0][0:2])==('matched','sent')
@@ -496,7 +498,9 @@ def test_live_stage_web_real_semantic_tracker_alerts_only_for_a_new_url(live_web
             f'Create a temporary live tracker named "{name}" on {observation_url} for 150 seconds with 5-second checks. '
             'Use a bounded semantic condition over the complete article collection: alert only when a new article URL '
             'appears after the first poll, include its headline and direct URL, then stop. Existing article URLs are the baseline. '
-            'An edited headline on the same URL must not trigger an alert. Prepare and verify the read, start now without another confirmation.'
+            'An edited headline on the same URL must not trigger an alert. Use an observed collection container '
+            'or section heading for readiness so an edited headline cannot prevent the next check. '
+            'Prepare and verify the read, start now without another confirmation.'
             +_controlled_source_preparation())
         assert job(), 'No durable tracker was created'
         assert job()['matcher']['kind']=='semantic',job()
@@ -505,7 +509,9 @@ def test_live_stage_web_real_semantic_tracker_alerts_only_for_a_new_url(live_web
             assert time.monotonic()<deadline,job();page.wait_for_timeout(200)
         first=job();assert first['state']=='active' and first['observation_baseline_set'] and len(first['seen_observation_keys'])==1,first
         initial_pages=owned_page_ids()
-        control('clear-sessions');control('edit')
+        # The EventSource registers at connection time. Clearing the fixture's
+        # token set here loses the very session a correct worker keeps open.
+        control('edit')
         deadline=time.monotonic()+45
         while job()['checks']<=first['checks']:
             assert time.monotonic()<deadline,job();page.wait_for_timeout(200)
@@ -554,7 +560,7 @@ def test_live_stage_web_real_semantic_tracker_alerts_only_for_a_new_url(live_web
                    reason='Explicit controlled source and test-only CDP observation required')
 def test_live_stage_two_source_tracker_does_not_substitute_the_last_page(live_web):
     from playwright.sync_api import expect
-    from tests.e2e.test_live_stage_web_matrix import _submit,_turns
+    from tests.e2e.test_live_stage_web_matrix import _submit_with_durable_tool_turn as _submit, _turns
     page,frames,errors,database,conversation,base=live_web
     source=os.environ['NULLION_LIVE_NEWS_SOURCE'].rstrip('/')
     endpoint=os.environ['NULLION_LIVE_OBSERVATION_CDP_URL']
@@ -573,7 +579,7 @@ def test_live_stage_two_source_tracker_does_not_substitute_the_last_page(live_we
             page.wait_for_timeout(200)
     try:
         for index in range(2):control('reset',index)
-        _submit(live_web,
+        setup_reply, setup_turn, _ = _submit(live_web,
             f'Create a temporary tracker named "{name}" for these two independent feeds: {urls[0]} and {urls[1]}. '
             'Run for four minutes, check every five seconds, and stop after the first match. '
             'Alert only when BOTH News sections contain at least two article records. Either feed alone is insufficient. '
@@ -585,6 +591,14 @@ def test_live_stage_two_source_tracker_does_not_substitute_the_last_page(live_we
             'Do not add another confirmation unless the runtime actually requests approval.',timeout=240)
         assert job() and len(job()['probe'])==2,job()
         assert job()['matcher']['kind']=='structured',job()
+        assert setup_turn.get('response_fulfilled') is True and name in setup_reply['text'], setup_reply
+        calls = setup_turn['tool_results']
+        accepted = [index for index, row in enumerate(calls)
+                    if row['tool_name'] == 'create_live_tracker' and row['status'] == 'completed']
+        assert len(accepted) == 1, calls
+        receipt = calls[accepted[0]]['output']['action_receipt']
+        assert setup_reply['text'].count(receipt['summary']) == 1, setup_reply
+        assert not any(row['tool_name'].startswith('browser_') for row in calls[accepted[0] + 1:]), calls
         wait_checks(1)
         first=job()
         assert first['state']=='active' and first['last_outcome']=='no_match' and not first['last_problem'],first
@@ -687,7 +701,7 @@ def test_live_stage_web_repairs_changed_observation_region(live_web):
 @pytest.mark.skipif(not os.environ.get('NULLION_LIVE_NEWS_SOURCE'),reason='Controlled external source required')
 def test_live_stage_shared_presentation_and_filter_amendment(live_web):
     """Two real-provider UI turns; preserves the same saved source and deadline."""
-    from tests.e2e.test_live_stage_web_matrix import _submit, catalogue, _turns
+    from tests.e2e.test_live_stage_web_matrix import _submit_with_durable_tool_turn as _submit, catalogue, _turns
     from playwright.sync_api import expect
     page,frames,errors,database,conversation,base=live_web
     name='Shared presentation '+uuid4().hex[:8]
@@ -700,11 +714,13 @@ def test_live_stage_shared_presentation_and_filter_amendment(live_web):
         first,created,_=_submit(live_web,
             f'Start a live tracker named "{name}" for new headlines in the News section of {source}. '
             'Check every 15 minutes for one hour, continuing through matches. Prepare the source and create it now. '
-            'Use a semantic snapshot condition, establish a baseline and ignore timestamps and formatting changes. '
+            'Compare the complete News section with its previous successful reading. Set the semantic matcher '
+            'history_mode explicitly to snapshot, establish a baseline, and ignore timestamps and formatting changes. '
             'Do not send a recurring cron.'+_controlled_source_preparation(),timeout=240)
         before=owned();assert len(before)==1 and before[0]['state']=='active',(first,before)
         ident=before[0]['id'];config=receipt(created,'create_live_tracker')
         assert config['interval_seconds']==900 and config['stop_after_match'] is False
+        assert config['matcher']['history_mode']=='snapshot',config
         reply,updated,_=_submit(live_web,
             'Change only this same tracker’s alert condition: report new headlines only when they concern '
             'waterfront improvements, and suppress all other topics. Preserve the source, interval, deadline and '

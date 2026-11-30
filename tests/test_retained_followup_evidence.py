@@ -181,7 +181,8 @@ def test_retained_policy_hides_external_reads_even_if_requested(name,tags):
 
 
 @pytest.mark.parametrize('disposition',[Disposition.CONTINUE,Disposition.REVISE,Disposition.BACKGROUND_FOLLOW_UP])
-def test_completed_selected_parent_supplies_exact_reads_without_a_permission_grant(tmp_path,disposition):
+@pytest.mark.parametrize('scope_valid', [True, False])
+def test_completed_selected_parent_supplies_exact_reads_without_a_permission_grant(tmp_path,disposition,scope_valid):
     from nullion.chat_operator import _registry_with_inflight_revision_evidence
     from nullion.agent_orchestrator import _continuation_model_evidence_message
     runtime=bootstrap_persistent_runtime(tmp_path/'runtime.db');cid='web:retained';base=ToolRegistry()
@@ -196,14 +197,16 @@ def test_completed_selected_parent_supplies_exact_reads_without_a_permission_gra
             {'tool_name':'request_tool_scope','status':'completed','output':{'tools':['write']}},
             {'tool_name':'read','status':'failed','output':{}},
             {'tool_name':'read','status':'completed','error':'not reliable','output':{'text':'wrong'}}]})
-    registry=SimpleNamespace(turn_tool_scope_decision=TurnToolScopeDecision(valid=True,evidence_policy='retained'))
+    registry=SimpleNamespace(turn_tool_scope_decision=TurnToolScopeDecision(valid=scope_valid,evidence_policy='retained' if scope_valid else 'fresh'))
     linked=SimpleNamespace(turn=SimpleNamespace(conversation_id=cid,parent_turn_id='parent',disposition=disposition))
     wrapped=_registry_with_inflight_revision_evidence(registry,runtime=runtime,conversation_id=cid,principal_id=cid,
-        decision=None,base_registry=base,conversation_result=linked)
+        decision=None,base_registry=base,conversation_result=linked,retained_reference_available=True)
     evidence=wrapped.turn_continuation_evidence
     assert len(evidence.tool_results)==1 and evidence.tool_results[0].output=={'text':'資料 53'}
     assert not evidence.same_request_retry and not evidence.completed_action_results
-    assert evidence.retained_read_context['records']['continuation:parent:0']['observed_at']=='2028-01-02T10:00:00Z'
+    receipt = evidence.tool_results[0].response_requirements['_retained_observation']
+    assert receipt['observed_at'] == '2028-01-02T10:00:00Z'
+    assert evidence.retained_read_context['evidence_policy'] == ('retained' if scope_valid else 'undecided')
     text=str(_continuation_model_evidence_message(evidence.tool_results,provenance=evidence.retained_read_context))
     assert '資料 53' in text and '2028-01-02T10:00:00Z' in text
 

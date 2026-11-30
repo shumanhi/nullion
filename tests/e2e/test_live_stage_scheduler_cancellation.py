@@ -68,7 +68,7 @@ def test_live_stage_completed_scheduler_followup_and_adjacent_edit(live_web):
             if approvals and not approved:
                 pending=approvals[-1]
                 approval_turn_id = pending.get('turn_id')
-                cancelled = approve_owned_cron_delete(page, pending, base, ident, deadline=deadline)
+                cancelled = approve_owned_cron_delete(page, pending, base, ident, conversation=conversation, deadline=deadline)
                 approved=True
                 break
             terminals=[r for r in frames[before:] if r.get('type')=='done']

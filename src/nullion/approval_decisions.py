@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Iterable
 
 from nullion.agent_turn_limits import (
     AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND,
-    max_iterations_from_resume_token,
     multiplier_for_limit_extension_mode,
-    set_agent_turn_limit_resume_multiplier,
 )
 from nullion.approvals import (
+    ApprovalDecisionBusy,
+    ApprovalDecisionConflict,
     ApprovalRequest,
     ApprovalStatus,
     TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND,
@@ -131,6 +131,18 @@ def approve_request_with_mode(
     approval = store.get_approval_request(approval_id)
     if approval is None:
         raise KeyError(approval_id)
+    from nullion.admin_settings import SETTINGS_REQUEST_KIND, validate_settings_decision
+    if approval.request_kind == SETTINGS_REQUEST_KIND:
+        mode = normalize_approval_mode(mode, allowed=("once",))
+        validate_settings_decision(approval, mode=mode)
+        allow_redecide_denied = False
+    if approval.action == "use_tool" and approval.resource == "delete_live_tracker":
+        mode = normalize_approval_mode(mode, allowed=("once",))
+        allow_redecide_denied = False
+    research_budget = (approval.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+                       and isinstance(approval_context(approval).get("research_budget"), dict))
+    if research_budget:
+        allow_redecide_denied = False
     normalized_mode = normalize_approval_mode(
         mode,
         allowed=(
@@ -144,10 +156,11 @@ def approve_request_with_mode(
     if status == ApprovalStatus.DENIED.value:
         if not allow_redecide_denied:
             raise ValueError("This request was already denied.")
-        approval = replace(approval, status=ApprovalStatus.PENDING, decided_by=None, decided_at=None, decision_reason=None)
-        store.add_approval_request(approval)
     if status == ApprovalStatus.APPROVED.value:
-        return ApprovalDecisionResult(approval=approval, mode=normalized_mode)
+        committed_mode = approval_context(approval).get("decision_mode")
+        if research_budget and committed_mode and committed_mode != normalized_mode:
+            raise ApprovalDecisionConflict("This request already has a different decision.")
+        return ApprovalDecisionResult(approval=approval, mode=str(committed_mode or normalized_mode))
 
     boundary_kind = approval_boundary_kind(approval)
     is_run_wide_web = normalized_mode == "run" and boundary_kind is BoundaryKind.OUTBOUND_NETWORK
@@ -177,18 +190,13 @@ def approve_request_with_mode(
         actor="operator",
         reason=approval_decision_reason(mode=normalized_mode, source=source),
         decision_mode=normalized_mode,
+        expected_approval=approval,
+        reconsider_denied=allow_redecide_denied,
     )
 
-    if multiplier := multiplier_for_limit_extension_mode(normalized_mode):
-        suspended = store.get_suspended_turn(approval_id)
-        if suspended is not None:
-            budget = set_agent_turn_limit_resume_multiplier(suspended, multiplier)
-            store.add_suspended_turn(suspended)
-            approved = replace(approved, context={
-                **approval_context(approved), "approved_multiplier": multiplier,
-                "approved_max_iterations": max_iterations_from_resume_token(suspended.resume_token) or budget,
-            })
-            store.add_approval_request(approved)
+    committed_mode = str(approval_context(approved).get("decision_mode") or normalized_mode)
+    if committed_mode != normalized_mode:
+        return ApprovalDecisionResult(approval=approved, mode=committed_mode)
 
     auto_approved_ids: list[str] = []
     if is_run_wide_web and auto_approve_run_boundaries:
@@ -200,17 +208,25 @@ def approve_request_with_mode(
             if not is_outbound_boundary_approval(other):
                 continue
             other_boundary_kind = approval_boundary_kind(other)
-            runtime.approve_approval_request(
-                other.approval_id,
-                principal_id=other.requested_by,
-                permissions=approval_tool_permissions(other),
-                boundary_always_allow_selector="*",
-                boundary_kind=other_boundary_kind,
-                expires_at=decision_expires_at,
-                actor="operator",
-                reason=approval_decision_reason(mode="run", source=f"{source} global web access"),
-            )
-            auto_approved_ids.append(other.approval_id)
+            try:
+                secondary = runtime.approve_approval_request(
+                    other.approval_id,
+                    principal_id=other.requested_by,
+                    permissions=approval_tool_permissions(other),
+                    boundary_always_allow_selector="*",
+                    boundary_kind=other_boundary_kind,
+                    expires_at=decision_expires_at,
+                    actor="operator",
+                    reason=approval_decision_reason(mode="run", source=f"{source} global web access"),
+                    decision_mode="run",
+                    expected_approval=other,
+                )
+            except (ApprovalDecisionConflict, ApprovalDecisionBusy):
+                # The primary wildcard is already durable. A secondary card
+                # owned by another decision or temporarily locked stays independent.
+                continue
+            if approval_context(secondary).get("decision_mode") in {None, "run"}:
+                auto_approved_ids.append(other.approval_id)
 
     return ApprovalDecisionResult(
         approval=approved,

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import site
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -406,24 +407,26 @@ def test_browser_worker_closes_created_tabs_and_preserves_concurrent_user_tab(tm
     from playwright.sync_api import sync_playwright
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.plugins.browser_plugin import register_browser_tools
+    from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.stagehand_setup import browser_launch_flags, prepare_extension
     from nullion.preferences import save_preferences
+    from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
     from nullion.tools import ToolRegistry
     from nullion.web_app import create_app
-    from tests.browser_model_protocol import browser_schema_messages
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, call, text
     from tests.e2e.test_web_surface_contracts import _free_port
     from tests.source_answer_fixture import native_png_directives, source_presentation_response
     from tests.workflow_provider_protocol import workflow_provider_reply
     runtime = isolate(tmp_path, monkeypatch)
     save_preferences({"outbound_request_mode": "allow_all"})
-    worker = os.environ.get("NULLION_BROWSER_USE_TEST_PYTHON")
-    assert worker, "This regression requires the isolated Browser Use SDK"
+    home = nullion_runtime_home()
+    prepare_extension(home)
     port = _free_port()
     endpoint = f"http://127.0.0.1:{port}"
     for key, value in {"NULLION_CODE_MODE": "on", "NULLION_BROWSER_BACKEND": "cdp",
             "NULLION_BROWSER_CDP_URL": endpoint, "NULLION_BROWSER_USE_CDP_URL": endpoint,
-            "NULLION_BROWSER_USE_PYTHON": worker, "NULLION_BROWSER_BLOCK_PRIVATE": "false"}.items():
+            "NULLION_STAGEHAND_PYTHON": sys.executable, "NULLION_BROWSER_BLOCK_PRIVATE": "false"}.items():
         monkeypatch.setenv(key, value)
     class Source(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -442,10 +445,9 @@ def test_browser_worker_closes_created_tabs_and_preserves_concurrent_user_tab(tm
         phase = 0
         browser_calls = 0
         def create(self, **kw):
-            schema_messages = browser_schema_messages(kw)
-            if schema_messages:
+            names = {t["name"] for t in kw.get("tools", [])}
+            if "record_browser_evidence" in names:
                 self.browser_calls += 1
-                schema = json.loads(schema_messages[-1]["content"].split(": ", 1)[1])
                 if self.browser_calls == 1:
                     # A user-created tab during the job must not be swept up
                     # by a before/after target inventory difference.
@@ -454,19 +456,13 @@ def test_browser_worker_closes_created_tabs_and_preserves_concurrent_user_tab(tm
                     reached.set()
                     if outcome == "cancelled":
                         release.wait(25)
-                    actions = {"navigate": {"url": url.replace("/one", "/two"), "new_tab": True}}
-                else:
-                    report = {"goal_status": "answered", "next_action": "report", "observations": [
-                        {"label": "値", "value": "37", "quote": "Verified value: 37"}], "unknowns": []}
-                    actions = {"done": {"data": report, "success": True}}
-                value = {"evaluation_previous_goal": "Captured source", "memory": "37", "next_goal": "Report", "action": [actions]}
-                for key in ("thinking", "current_plan_item", "plan_update"):
-                    if key in schema.get("properties", {}): value[key] = "Inspect" if key == "thinking" else None
-                return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "browser-"+str(self.browser_calls),
-                    "name": "browser_decision", "input": value}]}
+                raw = kw["messages"][-1]["content"].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1]
+                page = json.JSONDecoder().raw_decode(raw.lstrip())[0]["page"]
+                return call("record_browser_evidence", {"goal_status": "answered", "next_action": "report",
+                    "observations": [{"label": "値", "value": "37", "quote": "Verified value: 37",
+                                      "source_id": page["source_id"]}], "unknowns": []})
             protocol = workflow_provider_reply(kw, completion=True)
             if protocol is not None: return protocol
-            names = {t["name"] for t in kw.get("tools", [])}
             if "present_source_answer" in names: return source_presentation_response(kw)
             if not names: return text("{}")
             self.phase += 1
@@ -484,8 +480,9 @@ def test_browser_worker_closes_created_tabs_and_preserves_concurrent_user_tab(tm
     started = time.monotonic()
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch_persistent_context(str(tmp_path/"profile"), headless=True,
-                args=[f"--remote-debugging-port={port}"])
+            browser = p.chromium.launch_persistent_context(str(tmp_path/"profile"), headless=True, channel="chromium",
+                args=[f"--remote-debugging-port={port}", *browser_launch_flags(home)],
+                ignore_default_args=["--disable-extensions"])
             try:
                 original = browser.pages[0]
                 original.goto("data:text/html,<title>User original</title>Untouched")
@@ -519,7 +516,7 @@ def test_browser_worker_closes_created_tabs_and_preserves_concurrent_user_tab(tm
                     expected = baseline | set(user_targets)
                     while True:
                         actual = {t["id"] for t in json.load(urllib.request.urlopen(endpoint+"/json/list")) if t["type"] == "page"}
-                        leases = list((tmp_path/"NULLION_HOME"/"browser-tab-leases").glob("*.json"))
+                        leases = list((home/"browser-tab-leases").glob("*.json"))
                         # Closing targets precedes the independent verification
                         # and ledger removal. Wait for both cleanup receipts;
                         # a cancelled HTTP observer can finish before its worker.

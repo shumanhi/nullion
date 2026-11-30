@@ -349,6 +349,14 @@ def _managed_profile_cdp_port(chrome_path: str) -> int | None:
     return next(iter(ports)) if len(ports) == 1 else None
 
 
+def _stagehand_launch_flags(host: str) -> list[str]:
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return []
+    from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
+    from nullion.plugins.browser_plugin.stagehand_setup import browser_launch_flags
+    return browser_launch_flags(nullion_runtime_home())
+
+
 def _launch_chrome(chrome_path: str) -> None:
     global _launched_proc
     if _is_cdp_reachable() and _running_cdp_matches_preference():
@@ -373,6 +381,7 @@ def _launch_chrome(chrome_path: str) -> None:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-default-apps",
+        *_stagehand_launch_flags(_cdp_endpoint()[0]),
     ]
 
     _launched_proc = subprocess.Popen(
@@ -424,7 +433,7 @@ def reopen_configured_desktop_browser(endpoint: str) -> bool:
         if _is_cdp_reachable_at(host, port):
             return True
         subprocess.Popen([executable, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
-            "--no-first-run", "--no-default-browser-check", "--disable-default-apps"],
+            "--no-first-run", "--no-default-browser-check", "--disable-default-apps", *_stagehand_launch_flags(host)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         for _ in range(25):
             if _is_cdp_reachable_at(host, port):
@@ -560,11 +569,11 @@ class AutoBackend:
     async def navigate(self, session_id: str, url: str) -> str:
         return await self._call("navigate", session_id, url)
 
-    async def click(self, session_id: str, selector: str) -> None:
-        await self._call("click", session_id, selector)
+    async def click(self, session_id: str, selector: str, **kwargs) -> None:
+        await self._call("click", session_id, selector, **kwargs)
 
-    async def click_element(self, session_id: str, target: dict[str, Any]) -> None:
-        await self._call("click_element", session_id, target)
+    async def click_element(self, session_id: str, target: dict[str, Any], **kwargs) -> None:
+        await self._call("click_element", session_id, target, **kwargs)
 
     async def type_text(self, session_id: str, selector: str, text: str) -> None:
         await self._call("type_text", session_id, selector, text)
@@ -599,6 +608,12 @@ class AutoBackend:
 
     async def run_js(self, session_id: str, script: str) -> Any:
         return await self._call("run_js", session_id, script)
+
+    async def post_saved_form(self, session_id, source_url, submission, option_value):
+        return await self._call("post_saved_form", session_id, source_url, submission, option_value)
+
+    async def start_action_observation(self, session_id: str):
+        return await self._call("start_action_observation", session_id)
 
     async def close_session(self, session_id: str) -> None:
         if self._backend:

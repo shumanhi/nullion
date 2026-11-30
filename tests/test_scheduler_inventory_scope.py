@@ -88,4 +88,5 @@ def test_scheduler_inventory_projections_preserve_page_index_and_scope(name):
         assert projected["inventory_index_complete"] is True
         assert projected["source_page_has_more"] is False
         assert projected["context_sample_only"] is True
-        assert projected["next_offset"] == 0
+        assert projected["has_more"] is False
+        assert projected["next_offset"] is None

@@ -16,11 +16,16 @@ Backend selection (NULLION_BROWSER_BACKEND):
 from __future__ import annotations
 
 import os
+from typing import Callable, Mapping
 
+from nullion.plugins.browser_plugin.browser_observation import (
+    DEFAULT_ACTION_OBSERVATION_SECONDS,
+    MAX_ACTION_OBSERVATION_SECONDS,
+)
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, get_default_policy
 from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
 from nullion.plugins.browser_plugin.browser_tools import BrowserTools, BROWSER_ITEM_FIELDS
-from nullion.tools import ToolInvocation, ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
 
 def _make_spec(
@@ -31,6 +36,7 @@ def _make_spec(
     side_effect: ToolSideEffectClass = ToolSideEffectClass.READ,
     requires_approval: bool = False,
     timeout: int = 30,
+    timeout_seconds_for_arguments: Callable[[Mapping[str, object]], float | None] | None = None,
     input_schema: dict[str, object] | None = None,
     continuation_tools: tuple[str, ...] = (),
     source_artifact_extensions: tuple[str, ...] = (),
@@ -49,6 +55,7 @@ def _make_spec(
     code_mode_allowed: bool | None = None,
     code_mode_observation_tools: tuple[str, ...] = (),
     code_mode_ui_interaction: bool = False,
+    research_observation: Callable[[Mapping[str, object], ToolResult | None], bool] | None = None,
 ) -> ToolSpec:
     return ToolSpec(
         name=name,
@@ -60,6 +67,7 @@ def _make_spec(
         side_effect_class=side_effect,
         requires_approval=requires_approval,
         timeout_seconds=timeout,
+        timeout_seconds_for_arguments=timeout_seconds_for_arguments,
         input_schema=input_schema,
         continuation_tools=continuation_tools,
         source_artifact_extensions=source_artifact_extensions,
@@ -75,6 +83,7 @@ def _make_spec(
         independent_batch=independent_batch,
         batch_item_required_fields=batch_item_required_fields,
         independent_batch_validator=independent_batch_validator,
+        research_observation=research_observation,
     )
 
 
@@ -98,13 +107,71 @@ def _object_schema(
 
 
 _BROWSER_TARGET_PROPERTIES: dict[str, object] = {
-    "selector": {"type": "string", "description": "CSS or Playwright selector. Prefer semantic fields when available."},
+    "selector": {"type": "string", "description": "An observed CSS selector or supported Playwright locator expression. Put human-readable names in name, text, or label."},
     "label": {"type": "string", "description": "Accessible label text for the element or field."},
     "placeholder": {"type": "string", "description": "Placeholder text for an input field."},
     "role": {"type": "string", "description": "ARIA role such as button, textbox, link, combobox, or option."},
     "name": {"type": "string", "description": "Accessible name used with role, or visible name fallback."},
     "text": {"type": "string", "description": "Visible text for a clickable element."},
 }
+
+_OUTCOME_LANDMARK_PROPERTIES = {
+    "ready_text": {"type": "string", "minLength": 1, "maxLength": 200},
+    "ready_selector": {"type": "string", "minLength": 1, "maxLength": 500,
+                       "description": "CSS selector for a visible result region or committed form field."},
+    "ready_contains": {"type": "string", "minLength": 1, "maxLength": 200,
+                       "description": "Require this text inside ready_selector."},
+    "ready_value": {"type": "string", "maxLength": 200,
+                    "description": "Require the exact value of the form field matched by ready_selector."},
+    "ready_url": {"type": "string", "minLength": 1, "maxLength": 1500,
+                  "description": "Exact observed URL or same-origin absolute path expected after the action."},
+}
+_OUTCOME_LANDMARK = {
+    "type": "object", "additionalProperties": False,
+    "oneOf": [{"required": [key]} for key in ("ready_text", "ready_selector", "ready_url")],
+    "dependentRequired": {"ready_contains": ["ready_selector"], "ready_value": ["ready_selector"]},
+    "properties": _OUTCOME_LANDMARK_PROPERTIES,
+}
+
+_OBSERVE_AFTER = {
+    "type": "object", "additionalProperties": False,
+    "description": (
+        "Listen before the action and capture its resulting controls and text in this tab. "
+        "For asynchronous lookups, prefer ready_any with visible result, explicit empty, or error "
+        "landmarks. Include a scoped text or committed field value if a default page could otherwise match. "
+        "An empty plan captures after observed same-origin traffic when available. "
+        "A network receipt alone does not verify the requested result."
+    ),
+    "not": {"anyOf": [{"required": [first, second]}
+                     for index, first in enumerate(("ready_text", "ready_selector", "ready_url", "ready_any"))
+                     for second in ("ready_text", "ready_selector", "ready_url", "ready_any")[index + 1:]]},
+    "dependentRequired": _OUTCOME_LANDMARK["dependentRequired"],
+    "properties": {
+        **_OUTCOME_LANDMARK["properties"],
+        "ready_any": {"type": "array", "items": _OUTCOME_LANDMARK, "minItems": 1, "maxItems": 4},
+        "timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": MAX_ACTION_OBSERVATION_SECONDS,
+                            "default": DEFAULT_ACTION_OBSERVATION_SECONDS,
+                            "description": "Maximum wait for outcome evidence. Returns as soon as it appears."},
+        "max_elements": {"type": "integer", "minimum": 1, "maximum": 250},
+    },
+}
+
+
+def _observes_after(arguments, result):
+    return (isinstance(arguments.get("observe_after"), dict)
+            and (result is None or (
+                result.output.get("observation_status") == "completed"
+                and (result.output.get("observation_readiness") or {}).get("verified") is True
+            )))
+
+
+def _observed_action_timeout(arguments):
+    plan = arguments.get("observe_after")
+    if isinstance(plan, dict):
+        # Dispatch and capture have their own bounds. Leave room for a
+        # responsive page to finish as soon as the requested landmark appears.
+        return 18 + float(plan.get("timeout_seconds", DEFAULT_ACTION_OBSERVATION_SECONDS))
+    return None
 
 
 def register_browser_tools(
@@ -135,7 +202,7 @@ def register_browser_tools(
     effective_policy = policy or get_default_policy()
     tools = BrowserTools(backend=backend, pool=pool, policy=effective_policy)
     registry.mark_plugin_installed("browser_plugin")
-    registry.register_cleanup_hook(tools.close_tracked_sessions, group="browser_plugin")
+    registry.register_cleanup_hook(tools.close_tracked_sessions, group="browser_plugin", resumable_resource=tools)
     from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, can_batch_read_plan
     registry.register(
         _make_spec(
@@ -190,14 +257,18 @@ def register_browser_tools(
         ),
         tools.browser_read_pages,
     )
-    from nullion.plugins.browser_plugin.browser_use_adapter import browser_use_available, browser_task_handler
+    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserInputQuestion, browser_use_available, browser_task_handler
     if model_client_getter is not None and browser_use_available():
         registry.register(
             _make_spec(
                 "browser_run_task",
-                "Delegate adaptive browser interaction and dynamic multi-step forms to Browser Use. Prefer lightweight readers such as browser_read_pages, web_fetch and web_search for known URLs and public-page research. Request browser_run_task in both tool_names and required_tool_names to delegate. Select this tool by exact name in both tool_names and required_tool_names through request_tool_scope only when delegating a full visual workflow. An optional tool_names entry does not launch or expose this several-minute worker; ordinary web research retains lightweight readers. If a dynamic workflow needs delegation later, request its exact required scope then. This tool captures PNG screenshots as internal evidence together with grounded observations and unknown requirements. Screenshots are delivered only when the typed task scope requests PNG attachments; otherwise return the findings as text. It fulfills requested screenshot capture without browser_screenshot. In Auto/CDP mode it uses the configured managed browser and its existing login. If this controller cannot attach, continue with ordinary browser tools on that same session; never replace it with a fresh browser. When the current capture includes an observed link to the intended results, read its exact URL directly with browser_read_pages before trying adaptive interaction or clicking its label. Explicit Playwright mode uses separate workspace-owned browser state and cannot borrow a managed-browser login. For an explicitly requested visual navigation task with screenshots, scope this tool; do not require a separate capture tool. Reuses the configured model. Use browser_read_pages first for readable pages and comparisons of known URLs. When captured page state or a registered recipe establishes stable controls, use a verified code_mode sequence of the scoped native browser tools. Check each prerequisite and the resulting page; stop the sequence at an unknown state. Delegate when captured page state establishes that adaptive interaction is needed; do not turn every comparison into a full visual workflow. Do not duplicate the same form workflow with a long low-level tool sequence before delegating it. For long pages, use captured-text query search to locate required rows. A verified no-result condition within the user's exact constraints is an outcome; do not broaden to different locations or constraints without permission. For readable public pages, use navigation and structured extraction directly; do not start a full visual worker just to read ordinary text or collect image URLs. When a visual workflow genuinely needs multiple sources, use one coherent multi-page objective rather than separate full workers for each source. Stop when the requested observations are captured and avoid optional detail exploration. Delegate only outcomes needed for the original user objective; do not make extra detail or a preferred intermediate source mandatory. For open-ended research, choose accessible, substantiated candidates before deep exploration; replace a blocked optional candidate instead of exhausting full workers on it. Preserve subjects and sources explicitly required by the user. Does not book or purchase. May take several minutes.",
+                ("Inspect websites and multi-step forms. Prefer lightweight readers for simple lookups. Use execution_kind=native_controls with the exact discovered URL to capture controls in the action tab. "
+                 "For a live tracking probe, use a dedicated source read such as browser_extract_items with an observed section and compact fields; this controller is discovery only. "
+                 "Then use browser_click_id or browser_select_combobox with observe_after for the next result. Use adaptive_interaction for controls the native tools cannot resolve. Prefer lightweight readers such as browser_read_pages, web_fetch and web_search for known URLs and public-page research. Request browser_run_task in both tool_names and required_tool_names to delegate. Select this tool by exact name in both tool_names and required_tool_names through request_tool_scope when a native-control or adaptive interaction is needed. Public text lookups use lightweight readers. If a dynamic workflow needs delegation later, request its exact required scope then. This tool captures PNG screenshots as internal evidence together with grounded observations and unknown requirements. Screenshots are delivered only when the typed task scope requests PNG attachments; otherwise return the findings as text. It fulfills requested screenshot capture without browser_screenshot. In Auto/CDP mode it uses the configured managed browser and its existing login. If this controller cannot attach, continue with ordinary browser tools on that same session; never replace it with a fresh browser. When the current capture includes an observed link to the intended results, read its exact URL directly with browser_read_pages before trying adaptive interaction or clicking its label. Explicit Playwright mode uses separate workspace-owned browser state and cannot borrow a managed-browser login. For an explicitly requested visual navigation task with screenshots, scope this tool; do not require a separate capture tool. Reuses the configured model. Use browser_read_pages first for readable pages and comparisons of known URLs. When captured page state or a registered recipe establishes stable controls, use a verified code_mode sequence of the scoped native browser tools. Check each prerequisite and the resulting page. If an input is missing, use execution_kind=clarify with the exact observed prerequisite before opening the interactive form. Stop the sequence at an unknown state. Delegate when captured page state establishes that adaptive interaction is needed; do not turn every comparison into a full visual workflow. Do not duplicate the same form workflow with a long low-level tool sequence before delegating it. For long pages, use captured-text query search to locate required rows. A verified no-result condition within the user's exact constraints is an outcome; do not broaden to different locations or constraints without permission. For readable public pages, use navigation and structured extraction directly; do not start a full visual worker just to read ordinary text or collect image URLs. When a visual workflow genuinely needs multiple sources, use one coherent multi-page objective rather than separate full workers for each source. Stop when the requested observations are captured and avoid optional detail exploration. Delegate only outcomes needed for the original user objective; do not make extra detail or a preferred intermediate source mandatory. For open-ended research, choose accessible, substantiated candidates before deep exploration; replace a blocked optional candidate instead of exhausting full workers on it. Preserve subjects and sources explicitly required by the user. Does not book or purchase. The adaptive worker may take several minutes."),
                 risk=ToolRiskLevel.MEDIUM, side_effect=ToolSideEffectClass.WRITE, timeout=650,
-                continuation_tools=("browser_run_task", "web_search", "web_fetch"),
+                research_observation=lambda arguments, result: arguments.get("execution_kind", "read") in (
+                    "read", "native_controls", "adaptive_interaction"),
+                continuation_tools=("browser_read_pages", "browser_run_task", "web_search", "web_fetch"),
                 source_artifact_extensions=(".png",),
                 delegated_tools=("browser_navigate", "browser_wait_for", "browser_extract_text", "browser_extract_items", "browser_extract_detail"),
                 discovery_parameters=("max_steps",),
@@ -213,14 +284,20 @@ def register_browser_tools(
                         "description":"For a read objective involving multiple sources, include every required source URL here. These pages must be independent; dependent navigation needs separate calls."},
                     "independent_pages": {"type":"boolean","default":False,
                         "description":"True only when the listed read_urls can be read independently; required for multiple sources in one read invocation."},
-                    "execution_kind": {"type":"string","enum":["read","adaptive_interaction"],"default":"read",
-                        "description":"Use read for research and public pages. Adaptive interaction starts a nested browser agent only for a remaining interactive or visual requirement established by page evidence."},
+                    "execution_kind": {"type":"string","enum":["read","native_controls","adaptive_interaction","clarify"],"default":"read",
+                        "description":"For a planned interaction, choose native_controls to open a user-supplied or discovered exact URL, wait for the relevant landmark and return live control IDs. Pass the returned session_id when acting on that target. If the URL is unknown, discover it first. Read is for text-only research. Adaptive interaction is for work the native controls cannot resolve."},
+                    "ready_text": {"type":"string","minLength":1,"maxLength":200,
+                        "description":"Visible landmark for the primary native read or native control capture. This condition never starts an adaptive worker."},
+                    "ready_selector": {"type":"string","minLength":1,"maxLength":500,
+                        "description":"Observed selector for the primary native read or native control capture. This condition never starts an adaptive worker."},
+                    "user_input": BrowserInputQuestion.model_json_schema(),
                     "interaction_reason": {"type":"string","minLength":1,"maxLength":1000,
                         "description":"Required for adaptive_interaction. Identify the observed control, visual state or native access failure and the requested interaction it requires; more research alone is not sufficient."}},
                     "required": ["task", "url"], "additionalProperties": False},
             ), browser_task_handler(model_client_getter, effective_policy, mode_getter=tools.session_browser_mode,
                                     connection_getter=tools.session_browser_connection,
-                                    read_preflight=tools.browser_task_read_preflight),
+                                    read_preflight=tools.browser_task_read_preflight, read_policy=tools._read_first_policy,
+                                    native_controls=tools.browser_task_native_controls),
         )
 
     registry.register(
@@ -277,19 +354,22 @@ def register_browser_tools(
     registry.register(
         _make_spec(
             "browser_click",
-            "Click an element on the current page identified by a CSS or Playwright selector. Prefer browser_click_element for QA/navigation.",
+            "Click an element by selector. Prefer browser_click_element for QA/navigation. Set observe_after for an interactive lookup.",
             risk=ToolRiskLevel.MEDIUM,
             side_effect=ToolSideEffectClass.WRITE,
             requires_approval=False,
             timeout=15,
+            timeout_seconds_for_arguments=_observed_action_timeout,
             code_mode_allowed=True,
             code_mode_ui_interaction=True,
+            research_observation=_observes_after,
             input_schema=_object_schema(
                 {
                     "selector": {
                         "type": "string",
                         "description": "CSS selector for the element to click, such as button[type=submit] or [aria-label='Search'].",
-                    }
+                    },
+                    "observe_after": _OBSERVE_AFTER,
                 },
                 required=["selector"],
             ),
@@ -299,14 +379,19 @@ def register_browser_tools(
     registry.register(
         _make_spec(
             "browser_click_element",
-            "Click an element using semantic page targets: label, visible text, role/name, placeholder, or selector. Prefer this over raw CSS for QA/navigation.",
+            "Click an observed element_id or a semantic page target. Use text or role/name for option labels, "
+            "never paste visible labels into selector. Set observe_after to capture the result in the same tab.",
             risk=ToolRiskLevel.MEDIUM,
             side_effect=ToolSideEffectClass.WRITE,
             requires_approval=False,
             timeout=15,
+            timeout_seconds_for_arguments=_observed_action_timeout,
             code_mode_allowed=True,
             code_mode_ui_interaction=True,
-            input_schema=_object_schema(_BROWSER_TARGET_PROPERTIES),
+            research_observation=_observes_after,
+            input_schema=_object_schema({**_BROWSER_TARGET_PROPERTIES,
+                "element_id": {"type": "string", "description": "Stable element ID from the current tab snapshot."},
+                "observe_after": _OBSERVE_AFTER}),
         ),
         tools.browser_click_element,
     )
@@ -352,6 +437,14 @@ def register_browser_tools(
         _make_spec(
             "browser_snapshot",
             "Inspect the current page and return visible interactive elements with stable element_id values for reliable follow-up actions. "
+            "After a text-only read, pass its observed URL to open that page in the action session. "
+            "If the expected UI renders asynchronously, supply ready_text or ready_selector and act on a matching element_id. "
+            "embedded_documents provides exact URLs for visible nested frames, with active_document or declared_source provenance. "
+            "Read a relevant frame URL when its contents are needed. A declared source only describes the frame's markup. "
+            "Read page_text_excerpt for prerequisites and instructions before following a link to an interactive form. "
+            "Ask for any missing user input as soon as the current page establishes it. "
+            "For a multi-step lookup, capture the observed form, calendar, or visible control by selector instead of inspecting full-page snapshots repeatedly. "
+            "Check source-reported constraints for the exact requested inputs before advancing. A disabled native choice can establish why a lookup cannot proceed. "
             "heading_links are exact URLs from visible linked headings. When reading multiple independent details, "
             "batch their captured URLs with browser_read_pages before considering click and back navigation. "
             "A link to a destination is not evidence that the destination is open. Follow observed links and verify the destination URL "
@@ -377,6 +470,10 @@ def register_browser_tools(
             code_mode_allowed=True,
             input_schema=_object_schema(
                 {
+                    "url": {"type": "string", "minLength": 1, "maxLength": 4000,
+                        "description": "Optional observed HTTP/HTTPS page URL to open in this action session before capturing controls."},
+                    "selector": {"type": "string", "minLength": 1, "maxLength": 500,
+                        "description": "Capture one observed visible region or native control and its available or disabled options."},
                     "ready_selector": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Observed source-content selector to wait for before each read and background poll."},
                     "ready_text": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Observed stable source-content label to wait for before each read and background poll."},
                     "max_elements": {
@@ -425,7 +522,7 @@ def register_browser_tools(
                     "fields": {
                         "type": "array", "minItems": 1, "maxItems": len(BROWSER_ITEM_FIELDS), "uniqueItems": True,
                         "items": {"type": "string", "enum": list(BROWSER_ITEM_FIELDS)},
-                        "description": "Optional item projection. For small article observations choose title and canonical_url. Section membership and source indices remain present; coverage is never changed by projection. Omit for the full item rows.",
+                        "description": "Optional item projection. For small article observations choose title and canonical_url. Live tracker observations retain a stable item URL when available. Section membership and source indices remain present; coverage is never changed by projection. Omit for the full item rows.",
                     },
                     "max_items": {
                         "type": "integer",
@@ -484,19 +581,23 @@ def register_browser_tools(
     registry.register(
         _make_spec(
             "browser_click_id",
-            "Click a visible page element by element_id from browser_snapshot. Prefer this after taking a snapshot.",
+            "Click a visible element_id from the current page capture. For interactive lookups, set observe_after to read the resulting state in the same tab as part of this action. "
+            "If the result snapshot shows a relevant embedded_documents entry, follow its exact URL to read that document.",
             risk=ToolRiskLevel.MEDIUM,
             side_effect=ToolSideEffectClass.WRITE,
             requires_approval=False,
             timeout=10,
+            timeout_seconds_for_arguments=_observed_action_timeout,
             code_mode_allowed=True,
             code_mode_ui_interaction=True,
+            research_observation=_observes_after,
             input_schema=_object_schema(
                 {
                     "element_id": {
                         "type": "string",
                         "description": "Stable element_id returned by browser_snapshot.",
-                    }
+                    },
+                    "observe_after": _OBSERVE_AFTER,
                 },
                 required=["element_id"],
             ),
@@ -532,13 +633,15 @@ def register_browser_tools(
     registry.register(
         _make_spec(
             "browser_select_combobox",
-            "Fill a dynamic combobox/autocomplete field, select a compatible visible option, and fail instead of choosing the wrong option.",
+            "Fill a combobox and activate a visible option. Set observe_after to capture the result in the same tab, including when the input clears. An option_activated receipt requires reading the resulting state.",
             risk=ToolRiskLevel.MEDIUM,
             side_effect=ToolSideEffectClass.WRITE,
             requires_approval=False,
             timeout=15,
+            timeout_seconds_for_arguments=_observed_action_timeout,
             code_mode_allowed=True,
             code_mode_ui_interaction=True,
+            research_observation=_observes_after,
             input_schema=_object_schema(
                 {
                     "element_id": {
@@ -553,6 +656,7 @@ def register_browser_tools(
                         "type": "string",
                         "description": "Expected selected option/value. Defaults to query.",
                     },
+                    "observe_after": _OBSERVE_AFTER,
                 },
                 required=["query"],
             ),
@@ -568,6 +672,8 @@ def register_browser_tools(
                 "or browser_extract_items/detail so record boundaries and hrefs stay together. Use observed direct "
                 "links in the answer. Discovery labels do not establish specific items, prices or inventory; read "
                 "the relevant detail before claiming those facts. "
+                "When the result depends on which option has an enabled control, pass the CSS row_selector inside "
+                "the observed results region. This returns visible labels and control states together, with coverage. "
                 "Check the observed page against the requested inputs and constraints. A loaded URL or generic "
                 "landing page does not prove a search was submitted or filters applied. When matching records are "
                 "missing, inspect interactive elements and complete the form or use another available source. "
@@ -597,6 +703,8 @@ def register_browser_tools(
                     },
                     "include_links": {"type": "boolean", "default": True,
                         "description": "Set false for a text-only observation, omitting the link index to keep a live probe small. Text and source URL remain intact."},
+                    "row_selector": {"type": "string", "minLength": 1, "maxLength": 500,
+                        "description": "CSS selector for option rows inside selector. Capture each row's visible text and enabled control state."},
                     "ready_selector": {"type": "string", "minLength": 1, "maxLength": 500,
                         "description": "Observed stable result-content CSS selector to wait for before reading, including every live poll. Do not use a guessed selector or the page shell."},
                     "ready_text": {"type": "string", "minLength": 1, "maxLength": 200,
@@ -778,7 +886,11 @@ def register_browser_tools(
                     "script": {
                         "type": "string",
                         "description": "JavaScript expression or function body to execute in the current page.",
-                    }
+                    },
+                    "capture_page_identity": {
+                        "type": "boolean",
+                        "description": "Set true when reporting the observed page title or source URL. Captures these fields independently before executing the script.",
+                    },
                 },
                 required=["script"],
             ),

@@ -341,7 +341,7 @@ def test_semantic_setup_requires_history_choice_and_can_repair_it_without_reread
     validation=wrong.output['validation']
     assert validation['selected_history_mode']=='records'
     assert validation['snapshot_history_available'] is False
-    assert set(validation['supported_history_modes'])=={'records','snapshot'}
+    assert set(validation['supported_history_modes']) == {'records', 'snapshot', 'current'}
     arguments['matcher']['history_mode']='snapshot'
     repaired=invoke('snapshot-mode')
     assert repaired.status=='completed',repaired

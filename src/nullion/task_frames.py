@@ -130,11 +130,11 @@ class _TaskFrameContinuationState(TypedDict, total=False):
     decision: TaskFrameContinuationDecision | None
 
 
-def _normalize_url(url: str) -> str:
+def _normalize_url(url: str, *, preserve_fragment: bool = False) -> str:
     parsed = _parse_url_candidate(url)
     if parsed is None:
         return url
-    normalized = parsed._replace(fragment="")
+    normalized = parsed if preserve_fragment else parsed._replace(fragment="")
     normalized_text = normalized.geturl()
     if parsed.path == "" and not normalized_text.endswith("/"):
         normalized_text = f"{normalized_text}/"
@@ -171,7 +171,8 @@ def _parse_url_candidate(raw_candidate: str):
         return None
 
 
-def _to_url_if_hosted(raw_candidate: str, *, has_explicit_scheme: bool) -> str | None:
+def _to_url_if_hosted(raw_candidate: str, *, has_explicit_scheme: bool,
+                      preserve_fragment: bool = False) -> str | None:
     parsed = _parse_url_candidate(raw_candidate)
     if parsed is None:
         return None
@@ -180,14 +181,14 @@ def _to_url_if_hosted(raw_candidate: str, *, has_explicit_scheme: bool) -> str |
     hostname = parsed.hostname or ""
     if not _looks_like_domain(hostname):
         return None
-    normalized = parsed._replace(fragment="")
+    normalized = parsed if preserve_fragment else parsed._replace(fragment="")
     if has_explicit_scheme and not parsed.scheme:
         # Defensive: if someone gave //example.com
         normalized = normalized._replace(scheme="https")
     return normalized.geturl()
 
 
-def _extract_url_target(text: str) -> TaskFrameTarget | None:
+def _extract_url_target(text: str, *, preserve_fragment: bool = False) -> TaskFrameTarget | None:
     for raw_token in text.split():
         candidate = _strip_url_enclosing_chars(raw_token)
         if not candidate:
@@ -195,42 +196,42 @@ def _extract_url_target(text: str) -> TaskFrameTarget | None:
 
         explicit_with_scheme = candidate.startswith("http://") or candidate.startswith("https://")
         if explicit_with_scheme:
-            raw_url = _to_url_if_hosted(candidate, has_explicit_scheme=True)
+            raw_url = _to_url_if_hosted(candidate, has_explicit_scheme=True, preserve_fragment=preserve_fragment)
             if raw_url is not None:
                 return TaskFrameTarget(
                     kind="url",
                     value=raw_url,
-                    normalized_value=_normalize_url(raw_url),
+                    normalized_value=_normalize_url(raw_url, preserve_fragment=preserve_fragment),
                 )
 
         if "//" not in candidate and "/" in candidate:
             prefixed = f"https://{candidate}"
-            raw_url = _to_url_if_hosted(prefixed, has_explicit_scheme=False)
+            raw_url = _to_url_if_hosted(prefixed, has_explicit_scheme=False, preserve_fragment=preserve_fragment)
             if raw_url is not None:
                 return TaskFrameTarget(
                     kind="url",
                     value=raw_url,
-                    normalized_value=_normalize_url(raw_url),
+                    normalized_value=_normalize_url(raw_url, preserve_fragment=preserve_fragment),
                 )
 
         candidate_without_trailing = candidate.rstrip("/")
         if "." in candidate_without_trailing:
             prefixed = f"https://{candidate_without_trailing}"
-            raw_url = _to_url_if_hosted(prefixed, has_explicit_scheme=False)
+            raw_url = _to_url_if_hosted(prefixed, has_explicit_scheme=False, preserve_fragment=preserve_fragment)
             if raw_url is not None:
                 return TaskFrameTarget(
                     kind="url",
                     value=raw_url,
-                    normalized_value=_normalize_url(raw_url),
+                    normalized_value=_normalize_url(raw_url, preserve_fragment=preserve_fragment),
                 )
 
     return None
 
 
-def extract_url_target(text: str) -> TaskFrameTarget | None:
+def extract_url_target(text: str, *, preserve_fragment: bool = False) -> TaskFrameTarget | None:
     """Extract a URL/domain target as structured evidence, without prose intent."""
 
-    return _extract_url_target(text)
+    return _extract_url_target(text, preserve_fragment=preserve_fragment)
 
 
 

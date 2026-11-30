@@ -5,13 +5,8 @@ selection. All other turns keep their existing route.
 """
 
 from nullion.live_tracking import ContinuationWindowEnded, local_time, public_tracker
+from nullion.sqlite_connections import is_storage_busy
 from nullion.tools import ToolResult, _action_receipt
-
-
-def is_storage_busy(exc):
-    import sqlite3
-    code = getattr(exc, "sqlite_errorcode", 0)
-    return isinstance(exc, sqlite3.OperationalError) and (code & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 
 
 def _choose_tracker_reply(choices, option, *, anchor_turn_id=None):

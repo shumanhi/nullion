@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from time import monotonic
 
 import pytest
 
@@ -18,11 +19,31 @@ def test_live_stage_plain_requests_preserve_fast_path_and_report_startup_timings
         response,turn,elapsed=_submit(live_web,prompt,timeout=60)
         assert marker in response['text'],response
         assert not turn.get('tool_results'),turn.get('tool_results')
-        rows=catalogue._conversation_event_payloads(live_web[3],live_web[4],event_type='conversation.latency_timing')
-        timing=next(row for row in reversed(rows) if row.get('turn_id')==turn['turn_id'] and row.get('surface')=='messaging')
-        phases=timing.get('phase_timings',())
-        memory=next(row['ms'] for row in phases if row.get('phase')=='memory_context')
-        proofs.append({'elapsed_ms':elapsed,'memory_ms':memory,'response':response,'turn_id':turn['turn_id'],'timing':timing})
+        proofs.append({'elapsed_ms': elapsed, 'response': response, 'turn_id': turn['turn_id']})
+
+    # The visible reply completes before the asynchronous timing checkpoint.
+    # Wait for the exact submitted turns without including that wait in latency.
+    pending = {row['turn_id'] for row in proofs}
+    timings = {}
+    deadline = monotonic() + 30
+    while pending:
+        rows = catalogue._conversation_event_payloads(
+            live_web[3], live_web[4], event_type='conversation.latency_timing')
+        for row in rows:
+            if row.get('turn_id') in pending and row.get('surface') == 'messaging':
+                timings[row['turn_id']] = row
+                pending.remove(row['turn_id'])
+        if not pending or monotonic() >= deadline:
+            break
+        live_web[0].wait_for_timeout(250)
+    assert not pending, f'Missing saved latency events for {sorted(pending)}'
+
+    for proof in proofs:
+        timing = timings[proof['turn_id']]
+        memory = next((row['ms'] for row in timing.get('phase_timings', ())
+                       if row.get('phase') == 'memory_context'), None)
+        assert memory is not None, timing
+        proof.update(memory_ms=memory, timing=timing)
     target=Path(os.environ['NULLION_LIVE_EVIDENCE_DIR']);target.mkdir(parents=True,exist_ok=True)
     (target/'startup-latency.json').write_text(json.dumps(proofs,ensure_ascii=False,indent=2))
     live_web[0].screenshot(path=str(target/'startup-latency.png'),full_page=True)

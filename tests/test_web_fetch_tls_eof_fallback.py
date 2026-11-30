@@ -25,6 +25,9 @@ def test_web_fetch_retries_same_url_over_http_after_https_transport_eof(monkeypa
         def read(self, size):
             return b"<?xml version='1.0'?><rss><channel><title>Noticias</title></channel></rss>"
 
+        def geturl(self):
+            return "http://feeds.example.test/redirected.xml"
+
     class FakeOpener:
         def open(self, request, timeout):
             calls.append(request.full_url)
@@ -47,6 +50,7 @@ def test_web_fetch_retries_same_url_over_http_after_https_transport_eof(monkeypa
         "http://feeds.example.test/noticias.xml",
     ]
     assert result["url"] == "http://feeds.example.test/noticias.xml"
+    assert result["page_url"] == "http://feeds.example.test/redirected.xml"
     assert result["requested_url"] == "https://feeds.example.test/noticias.xml"
     assert result["transport_fallback"] == {
         "from_scheme": "https",

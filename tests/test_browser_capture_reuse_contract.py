@@ -64,3 +64,38 @@ def test_browser_decision_preview_preserves_exact_references_and_selected_option
     assert view["controls"] == [{"tag": "SELECT", "control_index": 7, "option_count": 200,
                                 "selected_options": [{"value": "2", "selected": True}]}]
     assert state["controls"][0]["options"] == options
+
+
+
+def test_retained_native_page_requires_atomic_url_and_keeps_region():
+    from nullion.source_context_projection import native_single_page_snapshot
+
+    url = "https://example.test/observations"
+    page = {"status": "completed", "page_url": url}
+    document = {"url": url, "selector": "#結果", "text": "選択肢 37", "captured_at": 1000,
+                "truncated": False, "atomic_text_capture": True}
+    output = {"result_kind": "browser_page_collection", "pages": [page], "documents": [document]}
+    assert native_single_page_snapshot(output) == {
+        "source_url": url, "selector": "#結果", "text": "選択肢 37", "captured_at": 1000}
+    for override in ({"atomic_text_capture": False}, {"url": "https://example.test/other"}, {"truncated": True}):
+        assert native_single_page_snapshot({**output, "documents": [{**document, **override}]}) is None
+
+
+def test_native_item_snapshot_requires_complete_scope_and_matching_origin():
+    from nullion.source_context_projection import native_single_page_snapshot
+
+    url = "https://example.test/observations"
+    coverage = {"scope_found": True, "truncated": False, "candidate_count": 2, "returned_count": 2,
+                "selector": "#結果", "section_heading": "最新"}
+    page = {"status": "completed", "page_url": url, "read_kind": "items", "atomic_item_capture": True,
+            "captured_at": 1000, "coverage": coverage}
+    rows = [{"source_page_url": url, "compact_text": label} for label in ("選択肢 37", "選択肢 73")]
+    output = {"result_kind": "browser_page_collection", "pages": [page], "items": rows}
+    snapshot = native_single_page_snapshot(output)
+    assert snapshot == {"source_url": url, "selector": "#結果", "section_heading": "最新", "captured_at": 1000,
+                        "items": [{"compact_text": row["compact_text"]} for row in rows]}
+    for override in ({"atomic_item_capture": False}, {"coverage": {**coverage, "truncated": True}},
+                     {"coverage": {**coverage, "returned_count": 1}}):
+        assert native_single_page_snapshot({**output, "pages": [{**page, **override}]}) is None
+    assert native_single_page_snapshot({**output, "items": [rows[0], {**rows[1], "source_page_url":
+        "https://example.test/other"}]}) is None

@@ -92,8 +92,10 @@ def test_browser_delegation_is_discoverable_without_loading_or_launching_sdk(mon
     rows=[row for row in value['tool_contracts'] if row['tool_name']=='browser_run_task']
     assert len(rows)==1
     assert rows[0]['parameters']=={'max_steps':{'type':'integer','minimum':1,'maximum':30}}
-    assert 'multi-step forms' in rows[0]['description']
-    assert 'lightweight readers' in rows[0]['description']
+    assert 'native_controls' in rows[0]['description']
+    spec=registry.get_spec('browser_run_task')
+    assert spec.description.startswith(rows[0]['description'])
+    assert 'lightweight readers' in spec.description
     assert calls==[]
     assert 'required_scope_only' in registry.get_spec('browser_run_task').capability_tags
     assert index(registry)==value and calls==[]

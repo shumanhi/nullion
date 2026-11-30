@@ -4,7 +4,7 @@ Low-level tools such as `browser_navigate`, `browser_snapshot`, and
 `browser_extract_items` operate on retained sessions/pages. They share the
 configured backend and preserve trusted session identity across related reads.
 Temporary [live trackers](../../../../docs/live-tracking.md) use these narrow
-read tools when suitable; they do not invoke Browser Use on every poll.
+read tools when suitable; they do not invoke Stagehand on every poll.
 
 ## Batched rendered-page reads
 
@@ -28,88 +28,80 @@ The primary can continue remaining work or request adaptive browser interaction
 when the observed page requires it. Live trackers continue using their prepared
 narrow read contracts rather than starting multi-page research on each poll.
 
-## Optional Browser Use worker
+## Observing interactive results
 
-The optional `browser_run_task` tool uses Browser Use 0.13.10 with Nullion's
+Use `observe_after` with a native click or combobox selection to capture the
+next state in the action tab. Supply `ready_any` with visible landmarks for
+results, an explicit empty state, or an error. Each alternative accepts a
+`ready_selector` or `ready_text`. The action returns as soon as a landmark
+appears. A single `ready_selector` or `ready_text` still works.
+
+Listeners attach before the action. Their receipt describes same-origin
+document, fetch, or XHR traffic in the main page. The page snapshot and
+`observation_readiness` show which landmark was found. An empty observation
+plan captures the tab after candidate traffic settles, when it is observed.
+If a landmark does not appear in time, inspect the captured tab and the
+network receipt before deciding whether any further action is needed.
+
+## Optional Stagehand worker
+
+The optional `browser_run_task` tool uses Stagehand 4.5.0 with Nullion's
 configured model. Its adapter marks it `explicit_scope_only`: a structured plan
 or `request_tool_scope` call must select it by exact registered name. Broad web
 scopes and reader continuation metadata do not implicitly add this heavier
 worker. Existing low-level readers remain available, and an interactive workflow
 can request the worker when it needs visual navigation. This uses registry
 metadata without adding a classifier call to ordinary chat; idle chat never
-imports Browser Use or starts a browser.
+imports Stagehand or starts a browser.
 
 Select the worker in both `tool_names` and `required_tool_names`. Calls default
 to `execution_kind="read"`, which returns lightweight native page evidence and
-reuses a current-request read when available. To delegate an interaction after
-inspecting that evidence, set `execution_kind="adaptive_interaction"` and provide
-an `interaction_reason` grounded in the observed page. Additional research alone
-does not require the nested agent. A typed source-PNG capture request can use the
-visual worker directly. Cached reads are invalidated by native browser operations
-and cleared with request cleanup.
+reuses a current-request read when available. The first adaptive call to an
+unobserved URL also returns native evidence before opening the worker. If the
+page establishes a missing input, set `execution_kind="clarify"` and supply the
+exact prerequisite quote, question, and numbered choices. Native snapshots
+also expose a bounded excerpt of visible instructions for this check. For known inputs,
+use the scoped native control tools and wait for the observed results or error
+landmark. If that does not resolve the remaining interaction, use
+`execution_kind="adaptive_interaction"` with an evidence-grounded
+`interaction_reason`. A typed source-PNG capture request can use the visual
+worker directly. After two consecutive page capture failures the worker keeps
+its findings, reports the limitation and leaves native or alternate sources
+available. The same request cannot restart that worker on the stalled URL.
+Cached reads are invalidated by native browser operations and cleared with
+request cleanup.
 
-New installations prepare the worker automatically. Existing installations can
-run the plugin setup with their application Python:
+New installations prepare the isolated worker and pinned extension. Existing
+installations can run the setup with their application Python.
 
 ```sh
-python -m nullion.plugins.browser_plugin.browser_use_setup --home ~/.nullion
+python -m nullion.plugins.browser_plugin.stagehand_setup --home ~/.nullion
 ```
 
-The active lane automatically discovers `browser-use-venv`; an explicit
-`NULLION_BROWSER_USE_PYTHON` overrides it. Setup installs Chromium too and checks
-worker dependencies without changing the app environment.
+Nullion discovers `stagehand-venv` in the active lane. Set
+`NULLION_STAGEHAND_PYTHON` to override the worker interpreter. The worker uses
+an authenticated loopback bridge to the configured model. Provider credentials
+stay in the parent process.
 
-For manual setup, install the dependency in a separate virtual environment using
-`requirements-browser-use.txt`, then set `NULLION_BROWSER_USE_PYTHON` to that
-environment's Python executable. Browser Use pins some SDK/Pillow versions that
-conflict with Nullion's main environment, so install it separately. The worker
-uses its own dependencies first and falls back to app-only packages from the
-parent environment. Model calls use an authenticated ephemeral loopback bridge
-to the parent's configured client. No model credentials are passed to the worker.
+In Auto/CDP mode, Stagehand uses the configured managed browser and its existing
+profile. The browser starts with loopback DevTools and the pinned extension's
+single origin. A browser already running with older launch settings stays open.
+Native controls can continue there until the next normal managed-browser launch.
+Explicit Playwright mode uses an independent persistent workspace profile.
 
-In Auto/CDP mode, the worker uses the configured managed browser and its login
-state. To sign in, select **Auto visible browser**, open the agent browser from
-the Web header, and sign in in that window. Explicit Playwright mode uses
-separate workspace-owned SDK storage state. Install
-Chromium with the worker environment's `python -m playwright install chromium`.
-`NULLION_BROWSER_HEADLESS=true` selects headless browsing, which some sites reject.
-`NULLION_BROWSER_USE_EXECUTABLE_PATH` may select a compatible local Chromium
-binary. The sandbox defaults to enabled; containers which require an unsandboxed
-browser must explicitly set `NULLION_BROWSER_USE_SANDBOX=false`.
+`NULLION_BROWSER_CDP_URL` selects the shared endpoint. Installations with the
+legacy CDP setting can continue to use it when no managed endpoint is configured.
+Adaptive work is serialized per browser, observes only a task-owned tab, and
+closes only recorded task targets. Jobs run for up to 600 seconds and 30 steps.
 
-`NULLION_BROWSER_CDP_URL` selects the shared managed endpoint for both ordinary
-browser tools and the SDK controller. The legacy `NULLION_BROWSER_USE_CDP_URL`
-is used only when no managed endpoint is configured. The adapter detaches from
-an explicit CDP endpoint and kills only browsers it launched itself. SDK jobs
-serialize their access to the same endpoint. On SDK attach/capacity failure,
-ordinary controls can continue on that browser without creating a replacement.
-Native controls try a bounded reconnect after connection failure. If recovery
-fails, numbered choices let the user restore the existing browser or select a
-task-local headless session. Public pages often require no login; headless does
-not inherit the visible browser's login or change other tasks' browser settings.
-A concurrent job reports a busy resource instead of mixing its pages with another request. Browser Use jobs are bounded to 600 seconds and
-at most 30 steps; the default is 20 steps.
-
-A task supplies a URL and objective as structured tool arguments. Navigation
-and redirects remain subject to the configured browser policy. Policy is checked before
-startup; private IPs and blocked domains remain restricted. File upload, raw
-JavaScript, filesystem, PDF generation and separate extraction-model actions
-are excluded. This tool is for reading/comparing pages, not purchases, sign-in,
-or external messages.
-
-Each browser step supplies a bounded, runtime-captured page-state record before
-model inference. The model can cite its source and line indexes immediately;
-`read_page_state` supports literal `query` searches with surrounding text and
-original line indexes, avoiding sequential scans of long pages. It also remains
-available for additional lines or inspection. Page
-content stays inside an untrusted-data boundary. Up to three actions may share
-one model step, subject to the SDK's navigation and stale-state safeguards.
-This changes only explicitly selected browser tasks, not ordinary chat.
-
-SDK actions that return extracted fields alongside a compact memory summary
-preserve those fields for the next model step. This keeps element attributes and
-other action data available for reasoning while retaining the shorter summary
-for subsequent history. It does not treat the summary as the full extracted result.
+Stagehand proposes one action at a time. Nullion checks the DOM target, applies
+browser policy, and captures the resulting page and network receipt. The model
+receives a compact, untrusted source capture and can report exact visible facts
+or a grounded missing prerequisite. For exact metadata, the worker can read
+bounded public DOM attributes from visible elements and cite the corresponding
+native observation. Custom forms backed by hidden native dropdowns can select an
+enabled option only while the captured control and options still match the current
+page. A changed capture prompts a fresh inspection.
 
 The tool captures screenshots automatically and retains only evidence used by
 the report plus the last page/blocker capture. Exact quote/value matching grounds
@@ -141,7 +133,7 @@ New trackers default to `source_refresh: "navigate"`, refreshing the saved URL
 in that same worker tab on each check. Explicit `source_refresh: "reuse"` is for
 a verified self-updating page; it retains the loaded DOM. Locator discovery returns clipped labels with explicit truncation
 metadata and cannot substitute for a complete semantic monitoring source. Source tools
-remain subject to policy, bounded timeouts and workspace ownership. Browser Use
+remain subject to policy, bounded timeouts and workspace ownership. Stagehand
 is delegated multi-step work and cannot be a live probe.
 
 A running session can survive multiple checks, but an in-memory page is not
@@ -175,12 +167,6 @@ Rejected selections record a durable validation reason for runtime diagnosis.
 When an independently reviewed summary is useful but another requirement remains
 unavailable, recovery retains that summary and its selected limitations. It does
 not reconstruct the answer from raw fields or repeat summarized points.
-
-If the configured CDP browser has enough existing targets to exceed the SDK's
-startup event capacity, Browser Use runs that read-only lookup in a fresh,
-headless temporary browser instead. Existing tabs are preserved; cookies and
-sign-in state from the shared browser are not copied. The result records this
-recovery explicitly. Normal CDP jobs keep their configured session behavior.
 
 The native CDP fallback evaluates JavaScript functions with their arguments,
 including async functions, instead of returning a function object as an empty

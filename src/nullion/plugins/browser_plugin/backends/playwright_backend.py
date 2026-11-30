@@ -17,6 +17,7 @@ from typing import Any
 from nullion.plugins.browser_plugin.browser_session import (
     BrowserScreenshotResult,
     auto_screenshot_uses_full_page,
+    click_playwright_target,
 )
 
 try:
@@ -855,12 +856,19 @@ class PlaywrightBackend:
         status = response.status if response else 0
         return f"Navigated to {url} (status {status})"
 
-    async def click(self, session_id: str, selector: str) -> None:
-        page = await self._get_page(session_id)
-        await _click_with_dom_fallback(page, selector)
+    async def click(self, session_id: str, selector: str, *, page=None) -> None:
+        if page is not None:
+            await page.click(selector, timeout=_CLICK_TIMEOUT_MS, no_wait_after=True)
+            return
+        await _click_with_dom_fallback(await self._get_page(session_id), selector)
 
-    async def click_element(self, session_id: str, target: dict[str, Any]) -> None:
-        page = await self._get_page(session_id)
+    async def click_element(self, session_id: str, target: dict[str, Any], *, page=None) -> None:
+        wait_for_navigation = page is None
+        page = page if page is not None else await self._get_page(session_id)
+        if _PLAYWRIGHT_AVAILABLE and isinstance(page, Page):
+            await click_playwright_target(page, target, timeout_ms=_CLICK_TIMEOUT_MS,
+                                          wait_for_navigation=wait_for_navigation)
+            return
         if await _click_active_combobox_option(page, target):
             return
         original_error: BaseException | None = None
@@ -1056,6 +1064,16 @@ class PlaywrightBackend:
     async def run_js(self, session_id: str, script: str) -> Any:
         page = await self._get_page(session_id)
         return await page.evaluate(script)
+
+    async def post_saved_form(self, session_id, source_url, submission, option_value):
+        from nullion.plugins.browser_plugin.browser_session import post_saved_browser_form
+
+        return await post_saved_browser_form(await self._get_page(session_id), source_url, submission, option_value)
+
+    async def start_action_observation(self, session_id: str):
+        from nullion.plugins.browser_plugin.browser_observation import observe_playwright_network
+
+        return observe_playwright_network(await self._get_page(session_id))
 
     async def close_session(self, session_id: str) -> bool:
         async with self._lock:

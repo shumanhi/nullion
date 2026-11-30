@@ -87,6 +87,15 @@ def test_alternative_scope_clears_pending_question_without_granting_account_acce
     assert agent._account_source_selection_reply_from_scope_results(results)
 
 
+def test_explicit_source_choice_survives_unrelated_scope():
+    pending = source_result()
+    pending.output['source_choice_requested'] = True
+    later = ToolResult('support', 'request_tool_scope', 'completed', {
+        'capabilities': ['web'], 'available_tools': ['browser_navigate'],
+    })
+    assert agent._account_source_selection_reply_from_scope_results([pending, later])
+
+
 def test_nested_scope_registry_has_unique_tool_schemas(runtime):
     base=with_conversation_history_tool(ToolRegistry(),runtime=runtime,conversation_id='web:unique')
     scoped=turn_tool_registry_for_evidence(base,evidence=TurnToolEvidence(),model_client=None,user_message="Hello",skip_tool_scope_decision=True)

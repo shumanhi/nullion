@@ -21,12 +21,14 @@ import re
 from types import SimpleNamespace
 from typing import Any
 from urllib.request import Request, urlopen
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote, urlencode, urlparse, urlunparse
 
 from nullion.plugins.browser_plugin.browser_config import DEFAULT_AGENT_BROWSER_SESSION_ID
 from nullion.plugins.browser_plugin.browser_session import (
     BrowserScreenshotResult,
+    BrowserTargetError,
     auto_screenshot_uses_full_page,
+    click_playwright_target,
 )
 
 try:
@@ -969,6 +971,7 @@ class _RawCDPClient:
         self._pending: dict[int, asyncio.Future] = {}
         self._event_waiters: dict[str, list[asyncio.Future]] = {}
         self._event_backlog: dict[str, list[dict[str, object]]] = {}
+        self.network_observer = None
         self._reader_task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
 
@@ -999,6 +1002,13 @@ class _RawCDPClient:
                 method = message.get("method") if isinstance(message, dict) else None
                 if isinstance(method, str):
                     params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                    if method.startswith("Network."):
+                        if self.network_observer is not None:
+                            try:
+                                self.network_observer(method, params)
+                            except (AttributeError, TypeError, ValueError):
+                                pass  # A malformed optional event cannot stop the transport reader.
+                        continue  # Network payloads must never enter the event backlog.
                     waiters = self._event_waiters.pop(method, [])
                     delivered = False
                     for future in waiters:
@@ -1078,6 +1088,91 @@ class _RawCDPPage:
         self._cdp_url = str(cdp_url or "").strip()
         self._close_target_on_close = close_target_on_close
         self._closed = False
+        self._action_network_enabled = False
+        self._action_network_lock = asyncio.Lock()
+
+    async def post_saved_form(self, source_url, submission, option_value):
+        """Submit from an isolated world in this run's Chrome tab."""
+        tree = await self._client.send("Page.getFrameTree", timeout=1)
+        frame = tree["frameTree"]["frame"]
+        world = await self._client.send("Page.createIsolatedWorld", {
+            "frameId": frame["id"], "worldName": "nullion-saved-form",
+        }, timeout=1)
+        await self._client.send("Network.setBypassServiceWorker", {"bypass": True}, timeout=1)
+        params = json.dumps({
+            "source": source_url, "url": submission.url,
+            "body": urlencode({**submission.fields, submission.option_field: option_value}),
+            "field": submission.success_field, "expected": submission.success_value,
+        })
+        expression = """(async plan => {
+            if (location.href !== plan.source) return {reason:'source_url_changed', not_dispatched:true};
+            const response = await fetch(plan.url, {
+              method:'POST', credentials:'same-origin', mode:'same-origin', redirect:'manual',
+              headers:{'Content-Type':'application/x-www-form-urlencoded', 'X-Requested-With':'XMLHttpRequest'},
+              body:plan.body, signal:AbortSignal.timeout(10000),
+            });
+            if (response.type === 'opaqueredirect') return {reason:'submission_redirect_blocked'};
+            const http_status = response.status;
+            if (!response.ok) return {http_status, reason:'submission_http_error'};
+            let body;
+            try { body = await response.json(); }
+            catch { return {http_status, reason:'submission_response_unrecognized'}; }
+            if (body === null || typeof body !== 'object' || !Object.hasOwn(body, plan.field) ||
+                body[plan.field] !== plan.expected) return {http_status, reason:'submission_not_acknowledged'};
+            return {http_status, confirmed:true};
+        })(""" + params + ")"
+        result = await self._client.send("Runtime.evaluate", {
+            "expression": expression, "contextId": world["executionContextId"],
+            "awaitPromise": True, "returnByValue": True,
+        }, timeout=11)
+        evidence = result.get("result", {}).get("value")
+        return evidence if isinstance(evidence, dict) else {"reason": "submission_transport_failed"}
+
+    async def start_action_observation(self):
+        from nullion.plugins.browser_plugin.browser_observation import ActionNetworkObservation
+
+        try:
+            tree = await self._client.send("Page.getFrameTree", timeout=1)
+            frame = tree["frameTree"]["frame"]
+        except Exception:
+            return ActionNetworkObservation(self, self.url)
+        frame_id = frame["id"]
+        observation = ActionNetworkObservation(self, frame["url"])
+        def receive(method, params):
+            request_id = params.get("requestId")
+            if method == "Network.requestWillBeSent" and params.get("frameId") == frame_id:
+                redirect = params.get("redirectResponse")
+                if isinstance(redirect, dict):
+                    observation.response(request_id, redirect.get("status"))
+                    observation.finished(request_id)
+                request = params.get("request") or {}
+                observation.request(request_id, request.get("url", ""), params.get("type", ""))
+            elif method == "Network.responseReceived":
+                observation.response(request_id, (params.get("response") or {}).get("status"))
+            elif method in {"Network.loadingFinished", "Network.loadingFailed"}:
+                observation.finished(request_id, failed=method == "Network.loadingFailed")
+
+        async def detach():
+            async with self._action_network_lock:
+                if self._client.network_observer is receive:
+                    self._client.network_observer = None
+                    try:
+                        await self._client.send("Network.disable", timeout=0.5)
+                    except Exception:
+                        pass
+                    finally:
+                        self._action_network_enabled = False
+
+        async with self._action_network_lock:
+            if not self._action_network_enabled:
+                try:
+                    await self._client.send("Network.enable", {"maxPostDataSize": 0}, timeout=1)
+                except Exception:
+                    return observation
+                self._action_network_enabled = True
+            self._client.network_observer = receive
+        observation.attach(detach)
+        return observation
 
     def is_closed(self) -> bool:
         return self._closed
@@ -1138,6 +1233,58 @@ class _RawCDPPage:
         await self.evaluate(
             f"(() => {{ const el = document.querySelector({json.dumps(selector)}); if (!el) throw new Error('selector not found'); el.click(); }})()"
         )
+
+    async def click_target(self, target: dict[str, object]) -> None:
+        # A raw CDP page cannot interpret Playwright locators. Resolve
+        # semantic targets as DOM data and keep explicit CSS separate.
+        script = r"""(async target => {
+          const normalized = value => String(value || '').normalize('NFKC')
+            .replace(/\\s+/g, ' ').trim().toLocaleLowerCase();
+          const equal = (actual, expected) => normalized(actual) === normalized(expected);
+          const implicit = {BUTTON:'button', A:'link', INPUT:'textbox',
+            TEXTAREA:'textbox', SELECT:'combobox', OPTION:'option'};
+          const actionable = el => !el.matches(':disabled')
+            && !el.closest('[aria-disabled="true"],[inert]')
+            && !!el.getClientRects().length && getComputedStyle(el).visibility === 'visible'
+            && (!el.checkVisibility || el.checkVisibility({opacityProperty:true, visibilityProperty:true}));
+          const labels = el => [
+            el.getAttribute('aria-label'),
+            (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+              .map(id => document.getElementById(id)?.textContent || '').join(' '),
+            ...Array.from(el.labels || [], label => label.innerText),
+          ].filter(Boolean);
+          const matches = () => {
+            if (target.selector) return [...document.querySelectorAll(target.selector)].filter(actionable);
+            return [...document.querySelectorAll('button,a,input,textarea,select,option,label,li,[role],[tabindex]')]
+              .filter(el => {
+                if (!actionable(el)) return false;
+                if (target.role && !equal(el.getAttribute('role') || implicit[el.tagName], target.role)) return false;
+                if (target.label) return labels(el).some(label => equal(label, target.label));
+                if (target.placeholder) return equal(el.getAttribute('placeholder'), target.placeholder);
+                const name = target.name || target.text;
+                return !name ? Boolean(target.role) : [...labels(el), el.innerText].some(text => equal(text, name));
+              });
+          };
+          let found;
+          try { found = matches(); }
+          catch { return 'invalid_selector'; }
+          if (found.length !== 1) found = await new Promise(resolve => {
+            const done = () => { observer.disconnect(); clearTimeout(timer); resolve(found); };
+            const observer = new MutationObserver(() => { found = matches(); if (found.length === 1) done(); });
+            const timer = setTimeout(done, 5000);
+            observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+          });
+          if (found.length !== 1) return found.length ? 'ambiguous_target' : 'target_not_found';
+          const el = found[0];
+          el.scrollIntoView({block:'center', inline:'center'});
+          el.click();
+          return 'dispatched';
+        })("""
+        result = await self.evaluate(script + json.dumps(target) + ")")
+        if isinstance(result, str) and result in {"ambiguous_target", "invalid_selector", "target_not_found"}:
+            raise BrowserTargetError(result)
+        if result != "dispatched":
+            raise RuntimeError("Browser action returned no dispatch receipt.")
 
     async def fill(self, selector: str, text: str) -> None:
         await self.evaluate(
@@ -1694,13 +1841,22 @@ class CDPBackend:
         status = response.status if response else 0
         return f"Navigated to {url} (status {status}) — visible in your browser"
 
-    async def click(self, session_id: str, selector: str) -> None:
-        page = await self._get_page(session_id)
-        await _click_with_dom_fallback(page, selector)
+    async def click(self, session_id: str, selector: str, *, page=None) -> None:
+        if page is not None:
+            await page.click(selector, timeout=_CLICK_TIMEOUT_MS, no_wait_after=True)
+            return
+        await _click_with_dom_fallback(await self._get_page(session_id), selector)
 
-    async def click_element(self, session_id: str, target: dict[str, object]) -> None:
-        page = await self._get_page(session_id)
-        await _click_target_with_fallback(page, target)
+    async def click_element(self, session_id: str, target: dict[str, object], *, page=None) -> None:
+        wait_for_navigation = page is None
+        page = page if page is not None else await self._get_page(session_id)
+        if isinstance(page, _RawCDPPage):
+            await page.click_target(target)
+        elif _PLAYWRIGHT_AVAILABLE and isinstance(page, Page):
+            await click_playwright_target(page, target, timeout_ms=_CLICK_TIMEOUT_MS,
+                                          wait_for_navigation=wait_for_navigation)
+        else:
+            await _click_target_with_fallback(page, target)
 
     async def type_text(self, session_id: str, selector: str, text: str) -> None:
         page = await self._get_page(session_id)
@@ -1891,6 +2047,24 @@ class CDPBackend:
     async def run_js(self, session_id: str, script: str) -> Any:
         page = await self._get_page(session_id)
         return await page.evaluate(script)
+
+    async def post_saved_form(self, session_id, source_url, submission, option_value):
+        from nullion.plugins.browser_plugin.browser_session import post_saved_browser_form
+
+        page = await self._get_page(session_id)
+        if isinstance(page, _RawCDPPage):
+            if id(page) not in self._owned_pages():
+                return {"reason": "submission_tab_not_owned", "not_dispatched": True}
+            return await page.post_saved_form(source_url, submission, option_value)
+        return await post_saved_browser_form(page, source_url, submission, option_value)
+
+    async def start_action_observation(self, session_id: str):
+        from nullion.plugins.browser_plugin.browser_observation import observe_playwright_network
+
+        page = await self._get_page(session_id)
+        if isinstance(page, _RawCDPPage):
+            return await page.start_action_observation()
+        return observe_playwright_network(page)
 
     async def close_session(self, session_id: str) -> bool:
         async with self._lock:

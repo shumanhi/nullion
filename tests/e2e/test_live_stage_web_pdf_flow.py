@@ -8,6 +8,7 @@ Primary design references: docs/pdf-layout-guidelines.md, Playwright page.pdf
 """
 from __future__ import annotations
 
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -158,7 +159,11 @@ def test_live_web_pdf_report_flows_without_clipping_or_large_gaps(pdf_web, recor
     assert count == len(pages), f"Unexpectedly large report: rendered only {len(pages)} of {count} pages"
     from scripts.live_stage_chat_contract_probe import _validate_pdf_visual_content
     logical_text,_ = _validate_pdf_visual_content(filename,body)
-    raw_page_text = "\n".join(item["text"] for item in pages)
+    from pypdf import PdfReader
+
+    # PDFium supplies glyph geometry. Its text projection may contain a line
+    # per glyph, so use page text with physical wraps for exact source phrases.
+    raw_page_text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(body)).pages)
     proof["logical_visible_text"] = logical_text
     proof["text_oracle"] = "shared logical text; source dash tokens may cross a physical line break"
     proof_path.write_text(json.dumps(proof, ensure_ascii=False, indent=2))

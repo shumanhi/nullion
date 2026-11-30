@@ -177,8 +177,14 @@ def test_later_explicit_selection_can_restore_an_original_after_a_child_selectio
 def test_pdf_output_validation_catches_missing_raster_embedding(tmp_path):
     from pypdf import PdfWriter
     from nullion.tools import _validated_pdf_output_handler
-    path=tmp_path/'bad.pdf';writer=PdfWriter();writer.add_blank_page(width=100,height=100);writer.write(path)
-    handler=_validated_pdf_output_handler(lambda call:receipt(path,source_image_paths=[str(tmp_path/'photo.png')]))
+    def render_without_supplied_image(_invocation, stage_destination):
+        path = stage_destination(tmp_path / 'bad.pdf')
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.write(path)
+        return receipt(path, source_image_paths=[str(tmp_path / 'photo.png')])
+
+    handler = _validated_pdf_output_handler(render_without_supplied_image)
     result=handler(ToolInvocation('id','pdf_create','user:other',{}))
     assert result.status=='failed' and result.output['reason']=='artifact_validation_failed'
 

@@ -125,6 +125,34 @@ def test_gateway_restart_marker_records_and_completes_once(tmp_path, monkeypatch
     assert gateway.complete_gateway_restart_if_needed() is None
 
 
+def test_concurrent_gateway_startup_sends_one_online_notice(tmp_path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Barrier
+    from nullion import gateway_notifications as gateway
+
+    marker = tmp_path / "restart.json"
+    monkeypatch.setattr(gateway, "_STATE_DIR", tmp_path)
+    monkeypatch.setattr(gateway, "_EVENTS_PATH", tmp_path / "events.json")
+    monkeypatch.setattr(gateway, "_RESTART_MARKER_PATH", marker)
+    delivered = []
+    monkeypatch.setattr(gateway, "notify_telegram_gateway_event", lambda text, **kwargs: delivered.append(text))
+    gateway.begin_gateway_restart(async_delivery=False)
+    arrival = Barrier(2)
+    unlink = Path.unlink
+
+    def concurrent_unlink(path, **kwargs):
+        if path == marker:
+            arrival.wait(timeout=2)
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", concurrent_unlink)
+    with ThreadPoolExecutor(2) as workers:
+        completions = list(workers.map(lambda _: gateway.complete_gateway_restart_if_needed(), range(2)))
+    assert sum(completion is not None for completion in completions) == 1
+    assert len(delivered) == 2 and "back online" in delivered[-1]
+
+
 def test_gateway_restart_markers_are_scoped_to_nullion_home(tmp_path, monkeypatch) -> None:
     from nullion import gateway_notifications as gateway
 

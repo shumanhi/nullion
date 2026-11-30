@@ -2201,6 +2201,7 @@ def operation_failure_reply(tool_results: Iterable[ToolResult], *, required_tool
             "semantic_condition_unresolved": "the source did not provide enough information to evaluate the alert condition",
             "unrepeatable_probe": "the selected source check could not safely run repeatedly",
             "source_readiness_unverified": "the source was not ready for reliable repeated checks",
+            "source_replay_required": "the source could not be verified for automatic checks",
             "incomplete_observation": "the source read was incomplete",
         }.get(code, "the source check could not be validated")
         return f"I couldn't start the alert because {detail}. No new alert was created."

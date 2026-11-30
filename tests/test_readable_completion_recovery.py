@@ -59,6 +59,16 @@ def test_distinct_scope_transitions_continue_but_identical_contracts_stop(langua
     equivalent=ToolResult('scope3','request_tool_scope','completed',{'available_tools':['file_write','web_search'],'capabilities':['local_files','web'],'message':'different display wording'})
     assert stalled([done,web,equivalent])
 
+def test_recording_required_outcomes_does_not_trigger_scope_stall():
+    from nullion.agent_orchestrator import _scope_request_stalled_after_completed_tool as stalled
+
+    read = ToolResult("read", "source_read", "completed", {"observed": 37})
+    updates = [ToolResult(f"outcome-{n}", "request_tool_scope", "completed", {
+        "scope_changed": False, "request_outcomes": {"outcomes": [{"id": str(n), "status": "verified"}]}
+    }) for n in range(3)]
+    assert not stalled([read, *updates])
+
+
 @pytest.mark.parametrize('status,available,expected',[
     ('completed',['lectura_exacta'],True),('failed',['lectura_exacta'],False),('completed',['unrelated'],False)])
 def test_focus_extends_only_validated_exact_scope(status,available,expected):

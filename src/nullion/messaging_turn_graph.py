@@ -23,6 +23,9 @@ from nullion.attachment_format_graph import VALID_ATTACHMENT_EXTENSIONS
 from nullion import messaging_adapters as adapters
 from nullion.response_fulfillment_contract import strip_unselected_artifact_references
 from nullion.artifacts import filter_source_artifact_paths
+from nullion.chat_text import preserve_markdown_tables
+from nullion.table_delivery import TableDeliveryScope, TableDeliveryState
+from nullion.shared_location import SharedLocation
 
 
 logger = logging.getLogger(__name__)
@@ -66,6 +69,8 @@ class PlatformChatRequest:
     conversation_ingress_id: str | None = None
     reply_context: dict[str, object] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    shared_location: SharedLocation | None = None
+    table_delivery_scope: TableDeliveryScope | None = None
 
 
 @dataclass(slots=True)
@@ -86,6 +91,8 @@ class PlatformChatResponse:
     planner_status_text: str | None = None
     progress_status_text: str | None = None
     planner_status_owned_by_background: bool = False
+    native_table_markdown: str | None = None
+    table_delivery_state: TableDeliveryState | None = None
 
 
 def platform_chat_id(platform: str, conversation_id: str | None = None, chat_id: str | None = None) -> str | None:
@@ -1846,6 +1853,7 @@ def _latest_pending_runtime_approval_for_turn(
     return str(getattr(max(candidates, key=_created_at_key), "approval_id", "") or "").strip() or None
 
 
+@preserve_markdown_tables
 def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> PlatformChatResponse:
     """Execute a platform chat turn through the one shared chat-operator path."""
     from nullion.chat_operator import handle_chat_operator_message as _handle_chat_operator_message
@@ -1856,6 +1864,15 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
         principal_id,
         request.conversation_id,
     )
+    table_scope = request.table_delivery_scope
+    if (table_scope and table_scope.channel == request.platform and evidence_conversation_id
+            and not request.attachments and request.shared_location is None
+            and not getattr(request.turn_dispatch_decision, "clarification_targets", ())
+            and getattr(request.turn_dispatch_decision, "reason", None) != "numbered_dispatch_choice"
+            and not (request.cancellation_checker and request.cancellation_checker())):
+        table_reply = _deliver_table_choice(runtime, request, evidence_conversation_id, table_scope)
+        if table_reply is not None:
+            return table_reply
     text = _handle_chat_operator_message(
         runtime,
         request.text,
@@ -1876,6 +1893,7 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
         cancellation_checker=request.cancellation_checker,
         conversation_ingress_id=request.conversation_ingress_id,
         reply_context=request.reply_context,
+        **({"shared_location": request.shared_location} if request.shared_location is not None else {}),
     )
     marker = split_tool_approval_marker(text)
     approval_id = marker.approval_id if marker is not None else None
@@ -1929,7 +1947,8 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
             if stored_artifact_paths or stored_tool_results:
                 break
     delivery_metadata = _delivery_metadata_from_reply(text)
-    delivery_metadata.update(_delivery_metadata_from_tool_results(stored_tool_results))
+    tool_delivery_metadata = _delivery_metadata_from_tool_results(stored_tool_results)
+    delivery_metadata.update(tool_delivery_metadata)
     delivery_text = (
         stored_reply
         if isinstance(stored_reply, str) and stored_reply.strip()
@@ -2124,6 +2143,22 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
                     )
                     or delivery_text
                 )
+    if (request.platform in {"slack", "telegram", "discord"} and isinstance(delivery_text, str)
+            and "|" in delivery_text and not marker and not completed_run_cron_reply
+            and not local_discovery_or_sidecar and not required_attachment_extensions
+            and not raw_stored_artifact_paths and not stored_artifact_paths
+            and not current_reply_raw_artifact_paths and not delivery_metadata.get("mini_agent_dispatch")
+            and not tool_delivery_metadata.get("reply_already_sent")
+            and not _tool_results_include_pending_approval(stored_tool_results)
+            and not (request.cancellation_checker and request.cancellation_checker())):
+        table_reply = project_table_reply(
+            delivery_text, stored_tool_results, platform=request.platform, conversation_id=evidence_conversation_id,
+            turn_id=request.turn_id, request_id=request.request_id, scope=request.table_delivery_scope,
+        )
+        if table_reply is not None:
+            if table_reply.table_delivery_state is not None or table_reply.native_table_markdown is not None:
+                return table_reply
+            delivery_text = table_reply.text
     delivery = prepare_reply_for_platform_delivery(
         delivery_text,
         principal_id=principal_id,
@@ -2216,6 +2251,74 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
     )
 
 
+@preserve_markdown_tables
+def project_table_reply(answer, tool_results, *, platform, conversation_id, turn_id, request_id, scope):
+    from nullion.request_delivery_requirements import required_action_receipt_delivery
+    from nullion.table_delivery import propose_table_delivery, table_choice_prompt
+    from nullion.table_presentation import inspect_table_answer
+
+    if required_action_receipt_delivery(tool_results):
+        return None
+    visible = adapters.prepare_reply_for_platform_delivery(answer, allow_attachments=False,
+        delivery_contract=adapters.DeliveryContract.message_only(), tool_results=tool_results).text
+    table = inspect_table_answer(visible or "")
+    if table is None:
+        return None
+    supports_table = table.supports_native_table(platform)
+    can_offer = bool(scope and scope.channel == platform and conversation_id and turn_id and request_id)
+    needs_choice = table.requires_table_choice("telegram" if supports_table else platform)
+    for result in tool_results:
+        output = getattr(result, "output", None)
+        if (getattr(result, "tool_name", None) == "request_tool_scope"
+                and getattr(result, "status", None) == "completed"
+                and isinstance(output, dict) and output.get("table_delivery") == "inline"):
+            needs_choice = False
+            break
+    if can_offer and needs_choice:
+        choice = propose_table_delivery(scope=scope, conversation_id=conversation_id, source_turn_id=turn_id,
+            markdown=table.markdown, request_id=request_id)
+        return PlatformChatResponse(text=table_choice_prompt(table), table_delivery_state=choice,
+            native_table_markdown=table.render_markdown() if supports_table else None, tool_results=list(tool_results))
+    if supports_table:
+        return PlatformChatResponse(text=table.message_part_view(),
+            native_table_markdown=table.render_markdown(), tool_results=list(tool_results))
+    return PlatformChatResponse(text=table.message_part_view(), tool_results=list(tool_results))
+
+
+def _deliver_table_choice(runtime, request, conversation_id, scope):
+    from nullion.table_delivery import (
+        TableChoiceAlreadyHandled, TableChoiceUnavailable, claim_table_delivery, settle_table_delivery, write_table_export,
+    )
+
+    try:
+        choice = claim_table_delivery(runtime, scope=scope, conversation_id=conversation_id,
+            text=request.text, request_id=request.request_id, reply_context=request.reply_context)
+    except TableChoiceAlreadyHandled:
+        return PlatformChatResponse(text=None)
+    except TableChoiceUnavailable:
+        return PlatformChatResponse(text="I couldn't save your format choice. Please reply with it again.")
+    if choice is None:
+        return None
+    from nullion.table_presentation import inspect_table_answer
+    answer = inspect_table_answer(choice.markdown)
+    if answer is None:
+        settle_table_delivery(runtime, choice, None)
+        return PlatformChatResponse(text="I no longer have the saved table for this reply.")
+    if choice.extension == "chat":
+        return PlatformChatResponse(text=answer.message_part_view(), table_delivery_state=choice)
+    principal = adapters.principal_id_for_messaging_identity(scope.channel,
+        scope.target_id if scope.channel == "telegram" else scope.actor_id, request.settings)
+    try:
+        path = write_table_export(answer, choice.extension, principal_id=principal)
+    except (OSError, RuntimeError, ValueError):
+        logger.warning("Could not create the selected table export", exc_info=True)
+        settle_table_delivery(runtime, choice, None)
+        return PlatformChatResponse(text=f"I couldn't create the .{choice.extension} file. "
+            "Reply 1 to view the rows in chat or choose another format.")
+    return PlatformChatResponse(text=f"Attached the results table as .{choice.extension}.",
+        artifact_paths=[str(path)], table_delivery_state=choice)
+
+
 class MessagingTurnState(TypedDict, total=False):
     service: Any
     ingress: adapters.MessagingIngress
@@ -2223,6 +2326,8 @@ class MessagingTurnState(TypedDict, total=False):
     raw_reply: str | None
     raw_artifact_paths: tuple[str, ...]
     raw_reply_already_sent: bool
+    native_table_markdown: str | None
+    table_delivery_state: TableDeliveryState | None
     tool_results: tuple[object, ...]
     visible_reply: str | None
     reply: str | None
@@ -2244,6 +2349,8 @@ class MessagingTurnResult:
     reply_already_sent: bool = False
     artifact_paths: tuple[str, ...] = ()
     tool_results: tuple[object, ...] = ()
+    native_table_markdown: str | None = None
+    table_delivery_state: TableDeliveryState | None = None
 
 
 def _capture_decision_snapshot_node(state: MessagingTurnState) -> dict[str, object]:
@@ -2292,7 +2399,17 @@ def _run_service_node(state: MessagingTurnState) -> dict[str, object]:
         kwargs["activity_callback"] = state.get("activity_callback")
     if _handle_text_message_accepts_kw(handler, "conversation_ingress_id"):
         kwargs["conversation_ingress_id"] = ingress.request_id or ingress.message_id
-    raw_reply = handler(**kwargs)
+    if ingress.reply_context is not None and _handle_text_message_accepts_kw(handler, "reply_context"):
+        kwargs["reply_context"] = ingress.reply_context
+    if (ingress.delivery_target_id and ingress.channel in {"slack", "discord"}
+            and _handle_text_message_accepts_kw(handler, "table_delivery_scope")):
+        kwargs["table_delivery_scope"] = TableDeliveryScope(
+            ingress.channel, ingress.delivery_target_id, ingress.user_id, ingress.delivery_topic_id)
+    from nullion.admin_settings import messaging_settings_actor, settings_actor_scope
+    actor = (messaging_settings_actor(ingress.channel, ingress.user_id, getattr(service, "settings", None))
+             if ingress.channel in {"slack", "discord"} else None)
+    with settings_actor_scope(actor):
+        raw_reply = handler(**kwargs)
     artifact_paths = tuple(
         str(path)
         for path in getattr(raw_reply, "artifact_paths", ()) or ()
@@ -2304,6 +2421,8 @@ def _run_service_node(state: MessagingTurnState) -> dict[str, object]:
         "tool_results": tuple(getattr(raw_reply, "tool_results", ()) or ()),
         "raw_artifact_paths": artifact_paths,
         "raw_reply_already_sent": bool(getattr(raw_reply, "reply_already_sent", False)),
+        "native_table_markdown": getattr(raw_reply, "native_table_markdown", None),
+        "table_delivery_state": getattr(raw_reply, "table_delivery_state", None),
     }
 
 
@@ -2332,7 +2451,10 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
             *adapters._approval_text_fallback_for_marker(runtime, marker.approval_id),
         )
     reply = adapters._append_decision_fallbacks(visible_reply, fallbacks)
-    adapters.save_messaging_chat_history(ingress, reply)
+    # Slack can publish its native table or a transport-rejection fallback.
+    # The transport persists the history after it knows which one was visible.
+    if not (state.get("native_table_markdown") and reply == raw_reply):
+        adapters.save_messaging_chat_history(ingress, reply)
     if runtime is not None:
         try:
             if marker is not None or fallbacks:
@@ -2350,20 +2472,26 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
         for path in state.get("raw_artifact_paths", ()) or ()
         if str(path or "").strip()
     )
+    table_state = state.get("table_delivery_state")
+    if fallbacks and table_state is not None and table_state.extension is None:
+        # A concurrent control prompt must keep its own selection semantics.
+        table_state = None
+        reply = fallbacks[0] if len(fallbacks) == 1 else "\n\n".join(fallbacks)
+    if table_state is not None:
+        from nullion.table_delivery import table_delivery_contract
+        contract = table_delivery_contract(table_state)
+    else:
+        contract = adapters.delivery_contract_for_runtime_turn(runtime, ingress.operator_chat_id, ingress.text,
+            reply=reply, inbound_attachments=ingress.attachments, artifact_paths=artifact_paths,
+            requires_attachment_delivery=bool(artifact_paths))
     return {
         "visible_reply": visible_reply,
         "reply": reply,
+        "native_table_markdown": state.get("native_table_markdown") if reply == raw_reply else None,
+        "table_delivery_state": table_state,
         "artifact_paths": artifact_paths,
         "reply_already_sent": reply_already_sent,
-        "delivery_contract": adapters.delivery_contract_for_runtime_turn(
-            getattr(state["service"], "runtime", None),
-            ingress.operator_chat_id,
-            ingress.text,
-            reply=reply,
-            inbound_attachments=ingress.attachments,
-            artifact_paths=artifact_paths,
-            requires_attachment_delivery=bool(artifact_paths),
-        ),
+        "delivery_contract": contract,
         "status": "reply_ready" if reply is not None else "no_reply",
     }
 
@@ -2409,6 +2537,8 @@ def run_messaging_turn_graph(
         status = "no_reply"
     return MessagingTurnResult(
         reply=final_state.get("reply"),
+        native_table_markdown=final_state.get("native_table_markdown"),
+        table_delivery_state=final_state.get("table_delivery_state"),
         delivery_contract=delivery_contract,
         status=status,
         reply_already_sent=bool(final_state.get("reply_already_sent")),

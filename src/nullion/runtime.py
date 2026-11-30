@@ -12,7 +12,8 @@ import logging
 import os
 from pathlib import Path
 import re
-from time import perf_counter
+from time import perf_counter, sleep
+import sqlite3
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, TypedDict
 from uuid import uuid4
@@ -20,6 +21,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 
 from nullion.approvals import (
+    ApprovalDecisionConflict,
     ApprovalRequest,
     ApprovalStatus,
     TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND,
@@ -141,13 +143,17 @@ from nullion.intent_router import (
 )
 from nullion.runtime_store import RuntimeStore
 from nullion.runtime_persistence import (
+    RUNTIME_SQLITE_SUFFIXES,
     build_runtime_store_payload,
+    checkpoint_ordinary_approval_decision,
+    checkpoint_research_budget_decision,
     checkpoint_runtime_conversation_events,
     checkpoint_runtime_events,
     list_runtime_store_backups as _list_runtime_store_backups,
     load_runtime_store,
     render_runtime_store_payload_json,
     restore_runtime_store_backup,
+    runtime_store_file_lock,
     runtime_store_payload_fingerprint,
     save_runtime_store,
 )
@@ -280,6 +286,7 @@ class PersistentRuntime:
     model_client: Any | None = None
     scheduled_budget_runner: Any | None = None
     _checkpoint_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
+    _display_settings_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
     _reminder_mutation_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
 
     @property
@@ -314,7 +321,6 @@ class PersistentRuntime:
         payload = None if force else build_runtime_store_payload(self.store)
         fingerprint = None if payload is None else runtime_store_payload_fingerprint(payload)
         fingerprint_ms = (perf_counter() - started_at) * 1000
-        current_file_signature = _runtime_checkpoint_file_signature(self.checkpoint_path)
         if (
             not force
             and fingerprint == self.last_checkpoint_fingerprint
@@ -330,20 +336,24 @@ class PersistentRuntime:
                     fingerprint_ms,
                 )
             return self.checkpoint_path
-        merge_existing = (
-            current_file_signature is not None
-            and current_file_signature != self.last_checkpoint_file_signature
-        )
         save_started_at = perf_counter()
-        saved_path = checkpoint_runtime_store(
-            self.store,
-            self.checkpoint_path,
-            merge_existing=merge_existing,
-            payload=payload,
-        )
+        # A targeted commit can arrive after the snapshot was built. Read the
+        # disk version under the same lock used by the targeted and full writes.
+        with runtime_store_file_lock(self.checkpoint_path):
+            current_file_signature = _runtime_checkpoint_file_signature(self.checkpoint_path)
+            merge_existing = (
+                current_file_signature is not None
+                and current_file_signature != self.last_checkpoint_file_signature
+            )
+            saved_path = checkpoint_runtime_store(
+                self.store,
+                self.checkpoint_path,
+                merge_existing=merge_existing,
+                payload=payload,
+            )
+            self.last_checkpoint_file_signature = _runtime_checkpoint_file_signature(saved_path)
         save_ms = (perf_counter() - save_started_at) * 1000
         self.last_checkpoint_fingerprint = fingerprint
-        self.last_checkpoint_file_signature = _runtime_checkpoint_file_signature(saved_path)
         total_ms = (perf_counter() - started_at) * 1000
         if measure_sqlite:
             logger.info(
@@ -362,6 +372,33 @@ class PersistentRuntime:
             self.store, self.checkpoint_path, limit=limit, timeout_seconds=timeout_seconds,
             conversation_id=conversation_id,
         )
+
+    def commit_chat_display_setting(self, fields: dict[str, object]) -> None:
+        """Commit one settings event before updating the conversation projection."""
+        with self._display_settings_lock:
+            event = {
+                **fields,
+                "event_id": uuid4().hex,
+                "event_type": "conversation.session_settings",
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+            from nullion.runtime_persistence import RuntimeStoreBusy
+            from nullion.sqlite_connections import is_storage_busy
+
+            for attempt in range(3):
+                try:
+                    checkpoint_runtime_conversation_events(
+                        self.store, self.checkpoint_path, conversation_events=(event,),
+                        new_event_only=True, timeout_seconds=0.25,
+                    )
+                    break
+                except sqlite3.OperationalError as exc:
+                    if not isinstance(exc, RuntimeStoreBusy) and not is_storage_busy(exc):
+                        raise
+                    if attempt == 2:
+                        raise RuntimeStoreBusy("Could not save the conversation setting") from exc
+                    sleep(0.025 * (attempt + 1))
+            self.store.add_conversation_event(event)
 
     def checkpoint_runtime_events(self, events, *, audit_records=(), timeout_seconds: float = 0.1) -> Path:
         return checkpoint_runtime_events(self.store, self.checkpoint_path, events,
@@ -583,21 +620,48 @@ class PersistentRuntime:
         expires_at: datetime | None = None,
         reason: str | None = None,
         decision_mode: str | None = None,
+        expected_approval: ApprovalRequest | None = None,
+        reconsider_denied: bool = False,
     ) -> ApprovalRequest:
-        approval = approve_approval_request(
-            self.store,
-            approval_id,
-            principal_id=principal_id,
-            permissions=permissions,
-            actor=actor,
-            boundary_allow_once_selector=boundary_allow_once_selector,
-            boundary_allow_once_uses=boundary_allow_once_uses,
-            boundary_always_allow_selector=boundary_always_allow_selector,
-            boundary_kind=boundary_kind,
-            expires_at=expires_at,
-            reason=reason,
-            decision_mode=decision_mode,
-        )
+        def decide(store: RuntimeStore) -> ApprovalRequest:
+            return approve_approval_request(
+                store,
+                approval_id,
+                principal_id=principal_id,
+                permissions=permissions,
+                actor=actor,
+                boundary_allow_once_selector=boundary_allow_once_selector,
+                boundary_allow_once_uses=boundary_allow_once_uses,
+                boundary_always_allow_selector=boundary_always_allow_selector,
+                boundary_kind=boundary_kind,
+                expires_at=expires_at,
+                reason=reason,
+                decision_mode=decision_mode,
+            )
+
+        if self._uses_exact_research_decision(approval_id):
+            if tuple(permissions) or boundary_kind is not None or boundary_allow_once_selector or boundary_always_allow_selector:
+                raise ValueError("A research budget decision grants only research allowance.")
+            approval, _ = checkpoint_research_budget_decision(
+                self.store, self.checkpoint_path, approval_id, decide, require_continuation=True)
+            if (approval.status is not ApprovalStatus.APPROVED
+                    or (approval.context or {}).get("decision_mode") != decision_mode):
+                raise ValueError("This research approval already has a different decision.")
+            return approval
+
+        expected = expected_approval or self.store.get_approval_request(approval_id)
+        if expected is None or expected.approval_id != approval_id:
+            raise KeyError(approval_id)
+        if self.checkpoint_path.suffix.lower() in RUNTIME_SQLITE_SUFFIXES:
+            approval, _ = checkpoint_ordinary_approval_decision(
+                self.store, self.checkpoint_path, expected, decide, reconsider_denied=reconsider_denied)
+            if approval.status is not ApprovalStatus.APPROVED:
+                raise ApprovalDecisionConflict("This request was already denied.")
+            return approval
+        if reconsider_denied and expected.status is ApprovalStatus.DENIED:
+            self.store.add_approval_request(replace(expected, status=ApprovalStatus.PENDING,
+                decided_by=None, decided_at=None, decision_reason=None))
+        approval = decide(self.store)
         self.checkpoint()
         return approval
 
@@ -608,20 +672,78 @@ class PersistentRuntime:
         actor: str = "operator",
         reason: str | None = None,
     ) -> ApprovalRequest:
-        approval = deny_approval_request(
-            self.store,
-            approval_id,
-            actor=actor,
-            reason=reason,
-        )
+        from nullion.approval_resume import release_denied_approval_browser
+        from nullion.agent_turn_limits import finish_research_budget_notice
+
+        if self._uses_exact_research_decision(approval_id):
+            def stop(store: RuntimeStore) -> ApprovalRequest:
+                approval = deny_approval_request(store, approval_id, actor=actor, reason=reason)
+                # The staged store records cancellation without releasing any
+                # live browser or program before the durable decision wins.
+                store.remove_suspended_turn(approval_id)
+                finish_research_budget_notice(store, approval, stopped=True)
+                return approval
+
+            approval, retired_turn = checkpoint_research_budget_decision(
+                self.store, self.checkpoint_path, approval_id, stop, require_continuation=False)
+            if approval.status is not ApprovalStatus.DENIED:
+                raise ValueError("This research approval already has a different decision.")
+            if retired_turn is not None:
+                cleanup = RuntimeStore()
+                cleanup._memory_checkpoint_path = self.checkpoint_path
+                cleanup.add_suspended_turn(retired_turn)
+                finish_research_budget_notice(cleanup, approval, stopped=True, registry=self.active_tool_registry)
+            return approval
+
+        if self.checkpoint_path.suffix.lower() in RUNTIME_SQLITE_SUFFIXES:
+            expected = self.store.get_approval_request(approval_id)
+            if expected is None:
+                raise KeyError(approval_id)
+            def deny_pending(store: RuntimeStore) -> ApprovalRequest:
+                return deny_approval_request(store, approval_id, actor=actor, reason=reason)
+            approval, _ = checkpoint_ordinary_approval_decision(
+                self.store, self.checkpoint_path, expected, deny_pending)
+            if approval.status is not ApprovalStatus.DENIED:
+                raise ApprovalDecisionConflict("This request was already approved.")
+            release_denied_approval_browser(self.store, approval_id, self.active_tool_registry)
+            return approval
+        approval = deny_approval_request(self.store, approval_id, actor=actor, reason=reason)
+        release_denied_approval_browser(self.store, approval_id, self.active_tool_registry)
+        finish_research_budget_notice(self.store, approval, stopped=True, registry=self.active_tool_registry)
         self.checkpoint()
         return approval
+
+    def _uses_exact_research_decision(self, approval_id: str) -> bool:
+        from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_ACTION, AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+
+        approval = self.store.get_approval_request(approval_id)
+        return (self.checkpoint_path.suffix.lower() in RUNTIME_SQLITE_SUFFIXES and approval is not None
+                and approval.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+                and approval.action == AGENT_TURN_LIMIT_EXTENSION_ACTION
+                and isinstance((approval.context or {}).get("research_budget"), dict))
 
     def reconcile_effectively_approved_pending_approvals(
         self,
         *,
         actor: str = "runtime",
     ) -> list[ApprovalRequest]:
+        if self.checkpoint_path.suffix.lower() in RUNTIME_SQLITE_SUFFIXES:
+            reconciled = []
+            now = datetime.now(UTC)
+            for expected in self.store.list_approval_requests():
+                if not _pending_approval_already_covered(self.store, expected, now=now):
+                    continue
+                def reconcile(store: RuntimeStore) -> ApprovalRequest:
+                    approval = store.approval_requests[expected.approval_id]
+                    return _reconcile_covered_approval(store, approval, actor=actor, now=now)
+                try:
+                    approval, changed = checkpoint_ordinary_approval_decision(
+                        self.store, self.checkpoint_path, expected, reconcile)
+                except ApprovalDecisionConflict:
+                    continue
+                if changed:
+                    reconciled.append(approval)
+            return reconciled
         approvals = reconcile_effectively_approved_pending_approvals(self.store, actor=actor)
         if approvals:
             self.checkpoint()
@@ -2271,29 +2393,31 @@ def reconcile_effectively_approved_pending_approvals(
     decided_at = now or datetime.now(UTC)
     reconciled: list[ApprovalRequest] = []
     for approval in store.list_approval_requests():
-        if not _pending_approval_already_covered(store, approval, now=decided_at):
-            continue
-        updated = approve(
-            approval,
-            decided_by=actor,
-            decided_at=decided_at,
-            reason="Already covered by active permission or boundary policy",
-        )
-        store.add_approval_request(updated)
-        reconciled.append(updated)
-        payload = {
-            "approval_id": updated.approval_id,
-            "status": updated.status.value,
-            "requested_by": updated.requested_by,
-            "action": updated.action,
-            "resource": updated.resource,
-            "decided_by": updated.decided_by,
-            "decision_reason": updated.decision_reason,
-            "reconciled": True,
-        }
-        store.add_event(make_event(event_type="approval.request_reconciled", actor=actor, payload=payload))
-        store.add_audit_record(make_audit_record(action="approval.request_reconciled", actor=actor, details=payload))
+        updated = _reconcile_covered_approval(store, approval, actor=actor, now=decided_at)
+        if updated is not approval:
+            reconciled.append(updated)
     return reconciled
+
+
+def _reconcile_covered_approval(store: RuntimeStore, approval: ApprovalRequest, *, actor: str, now: datetime) -> ApprovalRequest:
+    if not _pending_approval_already_covered(store, approval, now=now):
+        return approval
+    updated = approve(approval, decided_by=actor, decided_at=now,
+                      reason="Already covered by active permission or boundary policy")
+    store.add_approval_request(updated)
+    payload = {
+        "approval_id": updated.approval_id,
+        "status": updated.status.value,
+        "requested_by": updated.requested_by,
+        "action": updated.action,
+        "resource": updated.resource,
+        "decided_by": updated.decided_by,
+        "decision_reason": updated.decision_reason,
+        "reconciled": True,
+    }
+    store.add_event(make_event(event_type="approval.request_reconciled", actor=actor, payload=payload))
+    store.add_audit_record(make_audit_record(action="approval.request_reconciled", actor=actor, details=payload))
+    return updated
 
 
 class _ApprovalDecisionState(TypedDict, total=False):
@@ -2327,6 +2451,13 @@ def _approval_decision_transition_node(state: _ApprovalDecisionState) -> dict[st
     approval = state["store"].get_approval_request(state["approval_id"])
     if approval is None:
         raise KeyError(state["approval_id"])
+    from nullion.admin_settings import SETTINGS_REQUEST_KIND, validate_settings_decision
+    settings_approver = None
+    if approval.request_kind == SETTINGS_REQUEST_KIND:
+        mode = state.get("decision_mode") if state["event_type"] == "approval.request_approved" else None
+        if state["event_type"] == "approval.request_approved" and mode != "once":
+            raise ValueError("Choose Apply once for this settings change.")
+        settings_approver = validate_settings_decision(approval, mode=mode)
     updated = state["transition"](
         approval,
         decided_by=normalized_actor,
@@ -2335,6 +2466,24 @@ def _approval_decision_transition_node(state: _ApprovalDecisionState) -> dict[st
     )
     if updated.status is ApprovalStatus.APPROVED and state.get("decision_mode"):
         updated = replace(updated, context={**(updated.context or {}), "decision_mode": state["decision_mode"]})
+    if updated.status is ApprovalStatus.APPROVED and settings_approver is not None:
+        updated = replace(updated, context={**(updated.context or {}), "settings_approved_by": settings_approver})
+    from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+    if updated.status is ApprovalStatus.APPROVED and updated.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND:
+        from nullion.agent_turn_limits import (finish_research_budget_notice, has_research_budget_checkpoint,
+            max_iterations_from_resume_token, multiplier_for_limit_extension_mode, set_agent_turn_limit_resume_multiplier)
+        suspended = state["store"].get_suspended_turn(updated.approval_id)
+        multiplier = multiplier_for_limit_extension_mode(state.get("decision_mode"))
+        is_research = isinstance((updated.context or {}).get("research_budget"), dict)
+        if is_research and (multiplier is None or not has_research_budget_checkpoint(suspended)):
+            raise ValueError("A saved research checkpoint and a budget choice are required.")
+        if suspended is not None and multiplier is not None:
+            budget = set_agent_turn_limit_resume_multiplier(suspended, multiplier)
+            state["store"].add_suspended_turn(suspended)
+            updated = replace(updated, context={**(updated.context or {}), "approved_multiplier": multiplier,
+                "approved_max_iterations": max_iterations_from_resume_token(suspended.resume_token) or budget})
+            if is_research:
+                finish_research_budget_notice(state["store"], updated)
     state["store"].add_approval_request(updated)
     ctx = updated.context if isinstance(updated.context, dict) else {}
     context_tool_name = ctx.get("tool_name") if isinstance(ctx.get("tool_name"), str) else None
@@ -3732,6 +3881,13 @@ def process_conversation_message(
     if dispatch_linked:
         disposition = normalized_dispatch_disposition or ConversationTurnDisposition.INDEPENDENT
         disposition_reason = _dispatch_reason_text(dispatch_reason, disposition)
+    elif (dispatch_reason == "explicit_reply_context" and normalized_dispatch_dependency_turn_ids
+          and dispatch_parent_turn is None):
+        # Platform-delivered notices may be valid references without a chat
+        # turn. Their own context travels with the message, without borrowing
+        # another request's active conversation branch.
+        disposition = ConversationTurnDisposition.INDEPENDENT
+        disposition_reason = _dispatch_reason_text(dispatch_reason, disposition)
     elif normalized_dispatch_disposition is ConversationTurnDisposition.INDEPENDENT and str(dispatch_reason or "").strip():
         disposition = ConversationTurnDisposition.INDEPENDENT
         disposition_reason = _dispatch_reason_text(dispatch_reason, disposition)
@@ -4212,7 +4368,7 @@ def _is_severe_sentinel_route(route: SignalRoute) -> bool:
 
 
 
-def _persist_signal_route(store: RuntimeStore, route: SignalRoute) -> SignalRoute:
+def _persist_signal_route(store: RuntimeStore, route: SignalRoute, *, recorded: dict | None = None) -> SignalRoute:
     payload = {
         "target": route.target.value,
         "severity": route.severity,
@@ -4237,9 +4393,14 @@ def _persist_signal_route(store: RuntimeStore, route: SignalRoute) -> SignalRout
         action = doctor_action_for_recommendation(recommendation)
         existing_action = _find_open_matching_doctor_action(store, action)
         if existing_action is not None:
+            action = existing_action
             store.update_doctor_action(existing_action)
         else:
-            store.add_doctor_action(_uniquify_doctor_action_id(store, action))
+            action = _uniquify_doctor_action_id(store, action)
+            store.add_doctor_action(action)
+        if recorded is not None:
+            recorded.update(doctor_signals=route, doctor_recommendations=recommendation,
+                            doctor_actions=store.get_doctor_action(action["action_id"]))
         event_type = "doctor.signal_received"
         audit_action = "doctor.signal_received"
     elif route.target is SignalTarget.SENTINEL:
@@ -4262,8 +4423,12 @@ def _persist_signal_route(store: RuntimeStore, route: SignalRoute) -> SignalRout
         event_type = "signal.noop"
         audit_action = "signal.noop"
 
-    store.add_event(make_event(event_type=event_type, actor="runtime", payload=payload))
-    store.add_audit_record(make_audit_record(action=audit_action, actor="runtime", details=payload))
+    event = make_event(event_type=event_type, actor="runtime", payload=payload)
+    audit = make_audit_record(action=audit_action, actor="runtime", details=payload)
+    store.add_event(event)
+    store.add_audit_record(audit)
+    if recorded is not None:
+        recorded.update(events=event, audit_records=audit)
     return route
 
 
@@ -4274,6 +4439,7 @@ def report_health_issue(
     source: str,
     message: str,
     details: dict[str, object] | None = None,
+    *, recorded: dict | None = None,
 ) -> SignalRoute:
     alert = make_health_alert(
         issue_type=issue_type,
@@ -4300,7 +4466,7 @@ def report_health_issue(
         and os.environ.get("NULLION_DOCTOR_ENABLED", "true").strip().lower() in {"0", "false", "no", "off"}
     ):
         return route
-    return _persist_signal_route(store, route)
+    return _persist_signal_route(store, route) if recorded is None else _persist_signal_route(store, route, recorded=recorded)
 
 
 

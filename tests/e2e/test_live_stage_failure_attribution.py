@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(
     ('このページの候補を比較してください。最初に #empty の詳細レコードを取得し、データがなければ '
      '#observations の本文を読んで続けてください。確認した内容と未完了の比較を区別してください。購入しないでください。',
      '情報源を再取得せず、確認済みの内容と残っている不確実性を説明してください。'),
-])
+], ids=['spanish', 'japanese'])
 def test_live_fallback_keeps_confirmed_findings_and_current_uncertainty(live_web, prompt, followup):
     from playwright.sync_api import expect
     page, frames, errors, database, conversation, base = live_web
@@ -37,19 +37,37 @@ def test_live_fallback_keeps_confirmed_findings_and_current_uncertainty(live_web
         and r['status'] == 'completed']
     # Native batched reads expose the same unsuccessful detail and subsequent
     # text evidence as their individual-tool equivalents.
-    batches = [r for r in results if r['tool_name'] == 'browser_read_pages'
-               and r['status'] == 'completed']
+    batches = [r for r in results if r['tool_name'] == 'browser_read_pages']
+    failed.extend(r for r in batches if any(
+        receipt.get('read_kind') == 'detail' and receipt.get('status') == 'failed'
+        and receipt.get('requested_url') == url.split('#', 1)[0] + '#empty'
+        and receipt.get('page_url') == receipt['requested_url']
+        and receipt.get('failure_reason') == 'expected_detail_heading_missing'
+        for receipt in r.get('output', {}).get('pages', [])))
     failed.extend(r for r in batches if any(
         detail.get('selector') == '#empty' and detail.get('ok') is False
         for detail in r.get('output', {}).get('details', [])))
     reads.extend(r for r in batches if any(
         isinstance(document.get('text'), str) and document['text']
         for document in r.get('output', {}).get('documents', [])))
+    # A native snapshot can already contain the requested region and its
+    # visible facts. Requiring a second extraction would discard that read.
+    for receipt in results:
+        output = receipt.get('output') or {}
+        snapshot = output.get('snapshot') or {}
+        if (receipt['tool_name'] == 'browser_snapshot' and receipt['status'] == 'completed'
+                and output.get('page_url') == url.split('#', 1)[0]
+                and any(region.get('selector') == '#observations' for region in snapshot.get('regions', ()))
+                and all(value in snapshot.get('page_text_excerpt', '')
+                        for value in (expected, '100', '9.00', '0.09', 'Sample B'))):
+            reads.append(receipt)
     empty.extend(r for r in batches if any(
         document.get('selector') == '#empty' and document.get('text') == ''
         and document.get('text_length') == 0
         for document in r.get('output', {}).get('documents', [])))
     assert (failed or empty) and reads, turn
+    assert any(results.index(attempt) <= results.index(read)
+               for attempt in failed + empty for read in reads), turn
     assert expected in json.dumps([r['output'] for r in reads], ensure_ascii=False)
     assert expected in response['text']
     assert "The browser operation failed. The requested result wasn't confirmed." not in response['text']

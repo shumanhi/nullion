@@ -6,13 +6,13 @@ This is a coverage catalogue, not an execution-status record. Redundant entry po
 
 ## Counts
 
-The complete source inventory contains **304 potential parameterized entries** across 51 files and 157 test functions, with all 75 API scenarios explicitly selected.
+The complete source inventory contains **307 potential parameterized entries** across 51 files and 160 test functions, with all 75 API scenarios explicitly selected.
 
 The earlier 276-case combined selection was a particular run selection, not the whole repository inventory. An empty API scenario selection is a skipped placeholder, not a real workflow. A pytest case can contain several requests or scenarios; counts are not model-call counts.
 
 | Execution type | Entries | Meaning |
 | --- | ---: | --- |
-| `live_workflow` | 281 | A running stage workflow that can consume model or tool quota. One case may send multiple chat requests. |
+| `live_workflow` | 284 | A running stage workflow that can consume model or tool quota. One case may send multiple chat requests. |
 | `saved_replay` | 14 | Stage UI/history/byte checks of saved evidence; no new test-initiated model or source work. |
 | `local_harness` | 9 | Deterministic local fixture/control checks; no real stage/provider workflow. |
 | `aggregate_entry_point` | 0 | An alternative multi-scenario entry point; do not combine it with individual scenario cases. |
@@ -23,10 +23,10 @@ The earlier 276-case combined selection was a particular run selection, not the 
 | --- | ---: | --- |
 | `latency` — Plain chat and latency | 14 | First-response timing, model-call counts, startup and ordinary-turn fast paths. |
 | `context` — Context, memory and retained evidence | 35 | Follow-ups, profile facts, history, numbered choices, compaction and exact retained references. |
-| `research` — Research and source accuracy | 47 | Search coverage, bounded research, recommendations, prices, source links and missing facts. |
-| `browser` — Browser lifecycle and recovery | 25 | Desktop attachment, navigation, screenshots, native delegation, owned tabs and recovery. |
+| `research` — Research and source accuracy | 48 | Search coverage, bounded research, recommendations, prices, source links and missing facts. |
+| `browser` — Browser lifecycle and recovery | 26 | Desktop attachment, navigation, screenshots, native delegation, owned tabs and recovery. |
 | `artifacts` — Files and generated deliverables | 61 | Document creation, format fidelity, selected versions, downloadable bytes and artifact reuse. |
-| `execution` — Code Mode and terminal execution | 17 | Programs, host modules, projections, reusable tools, unsupported imports and terminal outcomes. |
+| `execution` — Code Mode and terminal execution | 18 | Programs, host modules, projections, reusable tools, unsupported imports and terminal outcomes. |
 | `scheduler` — Scheduled jobs and live trackers | 43 | Owned job changes, cancellation, finite lifetimes, conditions, alert delivery and saved-run recovery. |
 | `consent` — Account access and approvals | 32 | Source consent, read-only account boundaries, explicit choices and action approvals. |
 | `presentation` — Progress, rendering and delivery | 21 | Shared status, compact reports, exact captions, Web history, sockets and reload behavior. |
@@ -193,6 +193,7 @@ Skip flags below come from declared test decorators. They are not a complete dep
 | `tests/e2e/test_live_stage_web_batched_research.py::test_live_research_uses_short_reads_and_keeps_plain_and_weather_turns_fast` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_web_batched_research.py::test_live_text_reader_preserves_exact_links` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_web_batched_research.py::test_live_readable_news_uses_shared_native_read_policy` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
+| `tests/e2e/test_live_stage_web_batched_research.py::test_live_parent_keeps_both_source_outcomes_through_followup` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_web_extended.py::test_live_web_missing_public_fact_is_explained_once_without_losing_findings` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_web_followups.py::test_live_web_browser_report_synthesis_preserves_helmet_answer` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_web_matrix.py::test_live_stage_web_catalogue[weather]` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
@@ -228,6 +229,7 @@ Skip flags below come from declared test decorators. They are not a complete dep
 | `tests/e2e/test_live_stage_browser_capture_reuse.py::test_native_sequence_on_stage` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_browser_capture_reuse.py::test_adaptive_capture_followup_on_stage` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_chat_contracts.py::test_live_stage_text_lookup_keeps_browser_evidence_internal` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
+| `tests/e2e/test_live_stage_chat_contracts.py::test_live_stage_public_booking_follow_up_uses_public_source` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_code_mode.py::test_live_stage_read_only_code_mode` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_code_mode.py::test_live_stage_inline_read_recovery_stays_in_one_program` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_code_mode.py::test_live_stage_recovers_capture_in_one_code_session` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
@@ -325,6 +327,7 @@ Skip flags below come from declared test decorators. They are not a complete dep
 | `tests/e2e/test_live_stage_code_mode.py::test_live_stage_assignment_only_program_returns_page_evidence` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_code_mode.py::test_live_stage_local_renderer_delivers_png_without_image_provider` | 2 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_code_mode.py::test_live_stage_host_modules_create_and_deliver_html` | 2 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
+| `tests/e2e/test_live_stage_code_mode.py::test_live_stage_local_and_web_evidence_answer_compatibility` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_code_mode.py::test_live_stage_terminal_timeout_retains_partial_output_without_rescan` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_web_matrix.py::test_live_stage_web_catalogue[local_system_terminal_fallback]` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |
 | `tests/e2e/test_live_stage_web_matrix.py::test_live_stage_web_catalogue[local_system_followup_terminal_fallback]` | 1 | `live_workflow` | NULLION_LIVE_STAGE_E2E |

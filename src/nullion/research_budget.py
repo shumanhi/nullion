@@ -18,6 +18,16 @@ import time
 
 _current = ContextVar('research_budget', default=None)
 _EFFORT = {'standard': 1, 'extended': 2, 'exhaustive': 4}
+_PAUSE_REASONS = frozenset({'model_call_limit', 'native_call_limit'})
+# Previously saved checkpoints can carry a deadline-only writing phase.
+_LEGACY_DEADLINES = {1, 2}
+_APPROVED_LIMIT_KEYS = ('native_calls', 'model_calls')
+_DELIVERY_RESERVE_SECONDS = 2.
+_RESEARCH_USAGE_COUNTERS = frozenset({
+    'research_native_calls', 'research_model_calls', 'research_writing_calls', 'research_cache_hits',
+    'research_writing_phase', 'research_effort_scale', 'research_elapsed_ms', 'research_writing_elapsed_ms',
+    'research_model_latency_high_water_ms',
+})
 
 
 def _number(name, default):
@@ -28,8 +38,13 @@ def _number(name, default):
         return float(default)
 
 
-def is_research_tool(spec):
-    if spec is None or str(getattr(spec.side_effect_class, 'value', spec.side_effect_class)) != 'read':
+def is_research_tool(spec, arguments=None, result=None):
+    if spec is None:
+        return False
+    classify = getattr(spec, 'research_observation', None)
+    if classify is not None:
+        return arguments is None or classify(arguments, result) is True
+    if str(getattr(spec.side_effect_class, 'value', spec.side_effect_class)) != 'read':
         return False
     from nullion.turn_context_policy import tool_uses_external_observation
     return tool_uses_external_observation(spec) or bool(set(spec.capability_tags).intersection({'web', 'browser', 'account_read'}))
@@ -38,6 +53,12 @@ def is_research_tool(spec):
 def _specs(registry):
     method = getattr(registry, 'list_specs', None) or getattr(registry, 'all_specs', None)
     return method() if callable(method) else ()
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchModelAttempt:
+    phase: str
+    time_limit: float | None
 
 
 @dataclass
@@ -54,12 +75,16 @@ class ResearchBudget:
     cache_hits: int = 0
     writer_forced_stop: bool = False
     source_names: set = field(default_factory=set)
+    conditional_sources: dict = field(default_factory=dict)
     required_sources: set[str] = field(default_factory=set)
     attempted_sources: set[str] = field(default_factory=set)
     completed_sources: set[str] = field(default_factory=set)
     reads: dict = field(default_factory=dict)
     local_operations: set = field(default_factory=set)
     paused_at: float | None = None
+    approved_limits: dict = field(default_factory=dict)
+    model_latency_high_water: float = 0.
+    followup_metadata: dict = field(default_factory=dict)
     lock: object = field(default_factory=threading.RLock, repr=False)
 
     def configure(self, registry, decision=None):
@@ -86,19 +111,28 @@ class ResearchBudget:
 
     def source_reservation(self, tool_name):
         if len(self.required_sources) < 2:
-            return [], 0.0
-        outstanding = (self.required_sources - self.attempted_sources) - {tool_name}
-        reserved = self.limits()['seconds'] * .3 if outstanding else 0.0
-        if tool_name in self.required_sources and tool_name not in self.completed_sources:
-            # A first or still unsuccessful required read may be the
-            # prerequisite for another. Never reserve away its entire attempt.
-            reserved = min(reserved, self.remaining() * .4)
-        return sorted(outstanding), reserved
+            return []
+        return sorted(self.required_sources - self.attempted_sources - {tool_name})
 
     def register_sources(self, registry):
         specs = _specs(registry)
         with self.lock:
-            self.source_names.update(spec.name for spec in specs if is_research_tool(spec))
+            for spec in specs:
+                if is_research_tool(spec):
+                    self.register_source(spec)
+
+    def register_source(self, spec):
+        self.source_names.add(spec.name)
+        if (classify := getattr(spec, 'research_observation', None)) is not None:
+            self.conditional_sources[spec.name] = classify
+
+    def unconditional_sources(self):
+        return self.source_names - self.conditional_sources.keys()
+
+    def source_completed(self, result):
+        return (result.status == 'completed' and result.tool_name in self.source_names
+                and (result.tool_name not in self.conditional_sources
+                     or (result.response_requirements or {}).get('_native_research_observation') is True))
 
     def activate(self):
         if not self.active:
@@ -106,20 +140,16 @@ class ResearchBudget:
             self.started = time.monotonic()
 
     def limits(self):
+        if self.approved_limits:
+            return dict(self.approved_limits)
         scale = _EFFORT[self.effort]
-        return {'native_calls': int(_number('NULLION_RESEARCH_TOOL_CALLS', 24)*scale),
-                'model_calls': int(_number('NULLION_RESEARCH_MODEL_CALLS', 8)*scale),
-                'seconds': _number('NULLION_RESEARCH_SECONDS', 75)*scale}
+        return {'native_calls': int(_number('NULLION_RESEARCH_TOOL_CALLS', 48)*scale),
+                'model_calls': int(_number('NULLION_RESEARCH_MODEL_CALLS', 16)*scale)}
 
     def finish_research(self, reason):
         if self.writing_started is None:
             self.reason = reason
             self.writing_started = time.monotonic()
-
-    def remaining(self):
-        if not self.active:
-            return None
-        return max(0., self.limits()['seconds']-((self.paused_at or time.monotonic())-self.started))
 
     def writing(self):
         with self.lock:
@@ -130,8 +160,6 @@ class ResearchBudget:
                 self.finish_research('native_call_limit')
             elif self.model_calls >= limits['model_calls']:
                 self.finish_research('model_call_limit')
-            elif self.remaining() <= 0:
-                self.finish_research('research_deadline')
             return self.writing_started is not None
 
     def writing_remaining(self):
@@ -144,23 +172,51 @@ class ResearchBudget:
         return self.writing() and (self.writing_calls >= int(_number('NULLION_RESEARCH_WRITING_CALLS', 8))
                                    or self.writing_remaining() <= 0)
 
-    def prompt(self):
+    def answer_seconds(self, attempt_timeout=None):
+        writing_window = _number('NULLION_RESEARCH_WRITING_SECONDS', 60)
+        # Short evidence-selection responses must not shrink the time already
+        # reserved for synthesis from the full retained context.
+        reserve = max(writing_window / 2, self.model_latency_high_water * 1.5)
+        return min(writing_window * .75, float(attempt_timeout or writing_window), reserve)
+
+    def discretionary_writing_seconds(self, remaining, attempt_timeout, *, next_attempt=False, required_action=False):
+        if self.writing_calls + int(next_attempt) >= int(_number('NULLION_RESEARCH_WRITING_CALLS', 8)):
+            return None
+        delivery_reserve = min(_DELIVERY_RESERVE_SECONDS, remaining / 4)
+        available = remaining - self.answer_seconds(attempt_timeout) - delivery_reserve
+        writing_window = _number('NULLION_RESEARCH_WRITING_SECONDS', 60)
+        # Skip optional work when its allowance is shorter than a response
+        # this run already needed. Give the remaining time to composition.
+        minimum = min(1., writing_window / 10)
+        if not required_action:
+            minimum = max(minimum, min(self.model_latency_high_water, float(attempt_timeout or writing_window)))
+        return available if available >= minimum else None
+
+    def model_returned(self, elapsed):
+        self.model_latency_high_water = max(self.model_latency_high_water, elapsed)
+
+    def prompt(self, *, phase=None):
         if not self.active:
             return ''
         writing = self.writing()
+        if phase == 'final_answer':
+            guidance = ('Final answer pass. Answer the original request from the evidence already collected. '
+                        'Give the supported findings now and name any specific missing fact.')
+        elif writing:
+            guidance = ('Research is closed. Compose the answer from completed evidence. State unresolved required '
+                        'facts explicitly. Do not claim complete coverage from a budget limit. Retained inspection and '
+                        'requested local artifacts/actions remain available, but do not search, fetch or widen research again.')
+        else:
+            guidance = ('Resolve only material questions of the original request. Return a useful supported answer '
+                        'as soon as they are resolved. Start independently callable required source tools before repeated '
+                        'reads of one source. Honor data dependencies when a later tool needs an earlier result. '
+                        'Additional alternatives, media or background are optional unless the user required them.')
         return ('\n\nRuntime research state (authoritative): ' + json.dumps({
             'phase': 'writing' if writing else 'research', 'effort': self.effort,
             'native_calls': self.native_calls, 'model_calls': self.model_calls,
-            'remaining_seconds': round(self.writing_remaining() if writing else self.remaining(), 1),
+            **({'remaining_writing_seconds': round(self.writing_remaining(), 1)} if writing else {}),
             'limits': self.limits(), 'required_questions': list(self.questions), 'reason': self.reason,
-            'unattempted_required_source_tools': sorted(self.required_sources - self.attempted_sources)}) +
-            ('\nResearch is closed. Compose the answer from completed evidence. State unresolved required facts explicitly; '
-             'do not claim complete coverage from a budget limit. Retained inspection and requested local artifacts/actions '
-             'remain available, but do not search, fetch or widen research again.' if writing else
-             '\nResolve only material questions of the original request. Return a useful supported answer as soon as they '
-             'are resolved. Start independently callable required source tools before repeated reads of one source; '
-             'honor data dependencies when a later tool needs an earlier result. '
-             'Additional alternatives, media or background are optional unless the user required them.'))
+            'unattempted_required_source_tools': sorted(self.required_sources - self.attempted_sources)}) + '\n' + guidance)
 
     def usage(self):
         if not self.active:
@@ -169,13 +225,18 @@ class ResearchBudget:
                 'research_writing_calls': self.writing_calls, 'research_cache_hits': self.cache_hits,
                 'research_writing_phase': int(self.writing()), 'research_effort_scale': _EFFORT[self.effort],
                 'research_elapsed_ms': int(((self.writing_started or time.monotonic())-self.started)*1000),
-                'research_writing_elapsed_ms': int((time.monotonic()-self.writing_started)*1000) if self.writing_started else 0}
+                'research_writing_elapsed_ms': int((time.monotonic()-self.writing_started)*1000) if self.writing_started else 0,
+                'research_model_latency_high_water_ms': round(self.model_latency_high_water * 1000),
+                **{f'research_approved_{key}': value for key, value in self.approved_limits.items()}}
 
     def restore(self, usage):
         if self.active or not usage.get('research_effort_scale'):
             return
+        usage = without_legacy_research_deadline(usage)
         self.active = True
         self.effort = next((key for key, scale in _EFFORT.items() if scale == usage['research_effort_scale']), 'standard')
+        self.approved_limits = approved_limits_from_usage(usage)
+        self.model_latency_high_water = max(0, int(usage.get('research_model_latency_high_water_ms', 0))) / 1000
         for attr in ('native_calls', 'model_calls', 'writing_calls', 'cache_hits'):
             setattr(self, attr, max(0, int(usage.get('research_'+attr, 0))))
         elapsed = max(0, int(usage.get('research_elapsed_ms', 0)))/1000
@@ -185,6 +246,121 @@ class ResearchBudget:
             self.reason = 'retained_research_limit'
         else:
             self.started = time.monotonic()-elapsed
+
+    def remember_followup_metadata(self, spec, principal, result):
+        if describe := getattr(spec, 'research_followups', None):
+            for name, arguments, metadata in describe(result):
+                if arguments and metadata:
+                    key = (principal, name, frozenset(arguments.items()))
+                    self.followup_metadata[key] = dict(metadata)
+
+    def restore_sources(self, registry, results, *, principal=None):
+        if not self.active:
+            return
+        decision = getattr(registry, 'turn_tool_scope_decision', None)
+        self.configure(registry, decision)
+        with self.lock:
+            if not self.questions and getattr(decision, 'valid', False):
+                self.questions = tuple(getattr(decision, 'research_questions', ()) or ())
+            completed = {row.tool_name for row in results if self.source_completed(row)}
+            self.attempted_sources.update(completed)
+            self.completed_sources.update(completed)
+            if principal is not None:
+                for result in results:
+                    try:
+                        spec = registry.get_spec(result.tool_name)
+                    except (AttributeError, KeyError):
+                        continue
+                    self.remember_followup_metadata(spec, principal, result)
+
+
+def capture_research_scope(registry):
+    """Snapshot the existing tool view for a pause in this same request."""
+    from dataclasses import asdict
+    from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolScopeDecision
+
+    scope = getattr(registry, 'turn_tool_scope_decision', None)
+    underlying = registry
+    while not isinstance(underlying, ScopedTurnToolRegistry):
+        underlying = getattr(underlying, '_delegate', None)
+        if underlying is None:
+            break
+    return {'allowed_tools': sorted({spec.name for spec in _specs(registry)}),
+            'scope': asdict(scope) if isinstance(scope, TurnToolScopeDecision) else None,
+            'scope_evidence': asdict(underlying._evidence) if underlying is not None else None}
+
+
+def suspended_research_scope(rows):
+    return next((row['research_scope'] for row in rows or ()
+        if isinstance(row, dict) and isinstance(row.get('research_scope'), dict)), None)
+
+
+def restore_research_scope(registry, saved):
+    """Rebuild the saved view over the currently registered, policy-checked tools."""
+    from nullion.agent_orchestrator import _FocusedRecoveryToolRegistry
+    from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
+
+    scope = saved['scope']
+    evidence = saved['scope_evidence']
+    if scope is not None and evidence is not None:
+        scope_values = {name: tuple(value) if isinstance(value, list) else value for name, value in scope.items()}
+        evidence_values = {name: tuple(value) if isinstance(value, list) else value for name, value in evidence.items()}
+        registry = ScopedTurnToolRegistry(registry, tool_scope_decision=TurnToolScopeDecision(**scope_values),
+            evidence=TurnToolEvidence(**evidence_values))
+    return _FocusedRecoveryToolRegistry(ensure_research_scope(registry), set(saved['allowed_tools']))
+
+
+def research_pause(budget, *, outcomes, results, registry, unavailable=()):
+    """Offer continuation only for unfinished, still actionable source work."""
+    if budget is None or not budget.active or budget.reason not in _PAUSE_REASONS:
+        return None
+    from nullion.request_outcomes import pending
+
+    unfinished = [row['description'] for row in pending(outcomes).values() if row.get('kind', 'fact') == 'fact']
+    if not unfinished:
+        return None
+    saved_scope = capture_research_scope(registry)
+    viable = budget.source_names & (set(saved_scope['allowed_tools']) - set(unavailable))
+    if not viable or not any(budget.source_completed(row) for row in results):
+        return None
+    return {'reason': budget.reason, 'limits': budget.limits(), 'remaining': unfinished, **saved_scope}
+
+
+def approved_research_usage(usage, limits, multiplier):
+    # An explicit extension reopens research and gives its next writing phase
+    # the normal bounded composition window. Used research still counts.
+    spent = without_legacy_research_deadline(usage)
+    return {**spent, **{f'research_approved_{key}': limits[key] * multiplier for key in _APPROVED_LIMIT_KEYS},
+            'research_writing_phase': 0, 'research_writing_elapsed_ms': 0, 'research_writing_calls': 0}
+
+
+def approved_limits_from_usage(usage):
+    limits = {key: usage.get(f'research_approved_{key}') for key in _APPROVED_LIMIT_KEYS}
+    return limits if all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                         for value in limits.values()) else {}
+
+
+def without_legacy_research_deadline(usage):
+    """Translate old checkpoints before merging them into new turn state."""
+    if 'research_followup_deadline' not in usage and 'research_approved_seconds' not in usage:
+        return usage
+    migrated = dict(usage)
+    deadline = migrated.pop('research_followup_deadline', None)
+    migrated.pop('research_approved_seconds', None)
+    if deadline in _LEGACY_DEADLINES:
+        migrated.update(research_writing_phase=0, research_writing_elapsed_ms=0, research_writing_calls=0)
+    return migrated
+
+
+def suspended_research_usage(usage):
+    """Restore the private counters and approved limits from a stored tool approval."""
+    usage = without_legacy_research_deadline(usage)
+    counters = {key: value for key, value in usage.items()
+                if key in _RESEARCH_USAGE_COUNTERS and type(value) is int and value >= 0}
+    if counters.get('research_effort_scale') not in _EFFORT.values():
+        return {}
+    return {**counters, **{f'research_approved_{key}': value
+                          for key, value in approved_limits_from_usage(usage).items()}}
 
 
 def current_budget():
@@ -223,31 +399,46 @@ def prepare_model(state):
         return None
     registry = state.get('tool_registry')
     if state.get('research_resume') is True:
-        budget.restore(state.get('work_usage') or {})
+        state['work_usage'] = without_legacy_research_deadline(state.get('work_usage') or {})
+        budget.restore(state['work_usage'])
     budget.configure(registry, getattr(registry, 'turn_tool_scope_decision', None))
     state.setdefault('work_usage', {}).update(budget.usage())
     return budget if budget.active else None
 
 
-def prepare_model_request(kwargs, budget=None, *, production=False):
-    """Apply the same budget at each actual model attempt, including retries."""
+def prepare_model_request(kwargs, budget=None, *, production=False, protect_answer=False, force_answer=False,
+                          required_action=False):
+    """Apply shared call accounting to every model attempt, including retries."""
     budget = budget or current_budget()
     if budget is None or not budget.active:
         return
     with budget.lock:
         if budget.model_calls + 1 >= budget.limits()['model_calls']:
             budget.finish_research('model_call_limit')
-        writing = budget.writing()
-        if writing:
-            budget.writing_calls += 1
-            kwargs['tools'] = [tool for tool in kwargs.get('tools', ()) if tool.get('name') not in budget.source_names]
+        phase = 'research'
+        remaining = None
+        if budget.writing():
+            phase = 'writing'
             remaining = budget.writing_remaining()
+            budget.writing_calls += 1
+            definitions = kwargs.get('tools', ())
+            if protect_answer and not production:
+                discretionary = budget.discretionary_writing_seconds(remaining, kwargs.get('timeout'),
+                                                                      required_action=required_action)
+                if force_answer or discretionary is None:
+                    phase = 'final_answer'
+                    remaining -= min(_DELIVERY_RESERVE_SECONDS, remaining / 4)
+                    definitions = []
+                else:
+                    remaining = discretionary
+            source_names = budget.unconditional_sources()
+            kwargs['tools'] = [tool for tool in definitions if tool.get('name') not in source_names]
         else:
             budget.model_calls += 1
-            remaining = budget.remaining()
-        if not production and isinstance(kwargs.get('timeout'), (int, float)):
+        if remaining is not None and not production and isinstance(kwargs.get('timeout'), (int, float)):
             kwargs['timeout'] = max(.1, min(kwargs['timeout'], remaining))
-        kwargs['system'] = str(kwargs.get('system') or '') + budget.prompt()
+        kwargs['system'] = str(kwargs.get('system') or '') + budget.prompt(phase=phase)
+        return ResearchModelAttempt(phase, remaining if not production else None)
 
 
 def _cache_key(spec, invocation):
@@ -267,10 +458,10 @@ def before_tool(spec, invocation):
     with budget.lock:
         if getattr(spec, 'invalidates_read_cache', False) or str(spec.side_effect_class.value) != 'read':
             budget.reads.clear()
-        source = is_research_tool(spec)
+        source = is_research_tool(spec, invocation.arguments)
         if source:
             budget.activate()
-            budget.source_names.add(spec.name)
+            budget.register_source(spec)
         key = _cache_key(spec, invocation)
         if spec.same_request_read_cache and key in budget.reads:
             cached = budget.reads[key]
@@ -283,22 +474,28 @@ def before_tool(spec, invocation):
             batch = getattr(spec, 'independent_batch', ())
             entries = invocation.arguments.get(batch[0]) if batch else None
             units = len(entries) if isinstance(entries, list) else 1
-            outstanding, reserve = budget.source_reservation(spec.name)
+            outstanding = budget.source_reservation(spec.name)
             priority_read = spec.name in budget.required_sources and spec.name not in budget.completed_sources
             if (outstanding and not priority_read and not budget.writing()
-                    and (budget.remaining() <= reserve
-                         or budget.native_calls + units + len(outstanding) > budget.limits()['native_calls'])):
-                return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {
+                    and budget.native_calls + units + len(outstanding) > budget.limits()['native_calls']):
+                return ToolResult(invocation.invocation_id, spec.name, 'failed', {
                     'reason': 'research_reserved_for_required_sources', 'executed': False,
                     'unattempted_required_source_tools': outstanding},
                     error='The remaining research allowance is reserved for required source tools that have not run.')
             if budget.native_calls + units > budget.limits()['native_calls']:
                 budget.finish_research('native_call_limit')
             if budget.writing():
-                return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {
+                return ToolResult(invocation.invocation_id, spec.name, 'failed', {
                     'reason': 'research_budget_exhausted', 'executed': False, 'failure_scope': 'request',
                     'research': budget.usage(), 'next_phase': 'writing'},
                     error='Research is closed; compose the answer from retained evidence and disclose remaining gaps.')
+            if spec.research_followup_arguments:
+                identity = frozenset((field, invocation.arguments.get(field))
+                                     for field in spec.research_followup_arguments
+                                     if isinstance(invocation.arguments.get(field), str))
+                metadata = budget.followup_metadata.get((invocation.principal_id, spec.name, identity))
+                if metadata is not None:
+                    invocation.research_followup_metadata = dict(metadata)
             budget.native_calls += units
             budget.attempted_sources.add(spec.name)
         elif budget.active:
@@ -329,20 +526,15 @@ def after_tool(spec, invocation, result):
                 budget.writing_started = time.monotonic()
                 if budget.local_operations:
                     budget.paused_at = time.monotonic()
-        if result.status == 'completed' and spec.name in budget.source_names:
+        budget.remember_followup_metadata(spec, invocation.principal_id, result)
+        if result.status == 'completed' and is_research_tool(spec, invocation.arguments, result):
+            if spec.name in budget.conditional_sources:
+                result.response_requirements = {**(result.response_requirements or {}),
+                                                '_native_research_observation': True}
             budget.completed_sources.add(spec.name)
         if spec.same_request_read_cache and result.status == 'completed':
             key = _cache_key(spec, invocation)
             budget.reads[key] = deepcopy(result)
-
-
-def source_timeout(spec):
-    budget = current_budget()
-    if budget is None or not budget.active or not is_research_tool(spec):
-        return None
-    with budget.lock:
-        _, reserved = budget.source_reservation(spec.name)
-        return max(0.0, budget.remaining() - reserved)
 
 
 class _FixedResearchScope:
@@ -392,6 +584,9 @@ class _FixedResearchScope:
         return name == 'request_tool_scope' or self._delegate.can_invoke_tool(name)
 
     def apply_scope_request(self, invocation):
+        from nullion.request_outcomes import update_only, update_receipt
+        if update_only(invocation.arguments):
+            return update_receipt(invocation), self
         from jsonschema import validate, ValidationError
         from nullion.tools import ToolResult
         from nullion.turn_context_policy import TurnToolScopeDecision, _research_scope_values
@@ -454,16 +649,31 @@ def ensure_research_scope(registry):
     return _FixedResearchScope(registry) if any(is_research_tool(spec) for spec in _specs(registry)) else registry
 
 
-def call_model(create, kwargs, *, cancellation_checker=None, production=False, time_limit=None):
+class ModelAttemptDeadlineExceeded(TimeoutError):
+    """Nullion stopped waiting before the provider call returned."""
+
+    def __init__(self, seconds: float):
+        super().__init__("The model call exceeded its attempt timeout")
+        self.seconds = seconds
+
+
+_MODEL_SLOW_WAIT_NOTICE_SECONDS = 10
+
+
+def call_model(create, kwargs, *, cancellation_checker=None, production=False, time_limit=None, on_slow_wait=None):
     """Bound active research even when a provider ignores its timeout option."""
     budget = current_budget()
     if budget is None or not budget.active:
         return create(**kwargs)
-    remaining = budget.writing_remaining() if budget.writing() else budget.remaining()
-    limit = float(kwargs.get('timeout') or remaining)
-    if time_limit is not None:
-        limit = min(limit, time_limit) if kwargs.get('timeout') else time_limit
-    deadline = max(.001, limit if production else min(limit, remaining))
+    remaining = budget.writing_remaining()
+    timeout = kwargs.get('timeout')
+    if timeout is None and time_limit is None:
+        from nullion.agent_orchestrator import _agent_model_timeout_seconds
+        timeout = _agent_model_timeout_seconds()
+    limit = min(float(value) for value in (timeout, time_limit) if value is not None)
+    if remaining is not None and not production:
+        limit = min(limit, remaining)
+    deadline = max(.001, limit)
     started = time.monotonic()
     done, values = threading.Event(), []
     context = copy_context()
@@ -480,28 +690,31 @@ def call_model(create, kwargs, *, cancellation_checker=None, production=False, t
         if callable(cancellation_checker) and cancellation_checker():
             from concurrent.futures import CancelledError
             raise CancelledError('request_cancelled')
-        if time.monotonic() >= end:
-            # An attempt timeout can be retried within the same request budget.
-            # Do not retire source tools until the shared allowance is spent.
-            if budget.remaining() <= 0:
-                budget.finish_research('model_deadline')
-            raise TimeoutError('The active research model call exceeded its remaining allowance')
+        now = time.monotonic()
+        if now >= end:
+            raise ModelAttemptDeadlineExceeded(deadline)
+        if on_slow_wait is not None and now - started >= _MODEL_SLOW_WAIT_NOTICE_SECONDS:
+            notify, on_slow_wait = on_slow_wait, None
+            notify()
     success, value = values[0]
     if not success:
         raise value
-    if production and isinstance(value, dict):
+    budget.model_returned(time.monotonic() - started)
+    if production and budget.writing_started is not None and isinstance(value, dict):
         calls = [block for block in value.get('content', ()) if isinstance(block, dict) and block.get('type') == 'tool_use']
-        names = {block.get('name') for block in calls}
-        for block in calls:
-            if block.get('name') == 'code_mode':
-                names.update((block.get('input') or {}).get('tool_names') or ())
-        if calls and not names.intersection(budget.source_names):
-            # Artifact-capable calls keep their registered generation timeout.
-            # Only a verified non-source tool selection earns this time back;
-            # choosing another read still consumes the research allowance.
+        def selects_source(block):
+            name = block.get('name')
+            arguments = block.get('input') or {}
+            if name == 'code_mode':
+                return bool(budget.source_names.intersection(arguments.get('tool_names') or ()))
+            if classify := budget.conditional_sources.get(name):
+                return classify(arguments, None) is True
+            return name in budget.source_names
+
+        if calls and not any(selects_source(block) for block in calls):
+            # Artifact production does not spend the composition window.
             now = time.monotonic()
             with budget.lock:
-                budget.started += now-started
                 if budget.writing_started is not None:
                     budget.writing_started += now-max(started, budget.writing_started)
     return value

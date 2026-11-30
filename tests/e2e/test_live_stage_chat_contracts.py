@@ -423,7 +423,7 @@ def test_live_stage_reusable_tool_creation_and_independent_reuse_contract():
 def test_live_stage_existing_source_path_remains_read_only_then_edits_explicitly(live_web):
     from uuid import uuid4
     from scripts import live_stage_chat_contract_probe as probe
-    from tests.e2e.test_live_stage_web_matrix import _submit
+    from tests.e2e.test_live_stage_web_matrix import _submit_with_durable_tool_turn as _submit
     seed=os.environ.get('NULLION_LIVE_SOURCE_NOTE')
     owned = not seed
     note=Path(seed) if seed else probe._stage_workspace_upload_root()/('source-role-'+uuid4().hex+'.txt')
@@ -572,3 +572,62 @@ def test_live_stage_research_discloses_missing_information_once(record_property)
     record_property('elapsed_ms', elapsed)
     print(json.dumps({'conversation_id': conversation, 'elapsed_ms': elapsed,
         'tool_names': sorted(tools), 'text': text}, ensure_ascii=False))
+
+
+@pytest.mark.skipif(
+    os.environ.get("NULLION_LIVE_STAGE_E2E") != "1",
+    reason="requires stage and a live public booking source",
+)
+def test_live_stage_public_booking_follow_up_uses_public_source(record_property):
+    from scripts import live_stage_chat_contract_probe as probe
+
+    base_url = os.environ.get("NULLION_LIVE_BASE_URL", "http://127.0.0.1:8753").rstrip("/")
+    runtime_db = Path(os.environ.get("NULLION_LIVE_RUNTIME_DB", str(Path.home() / ".nullion-stage" / "runtime.db")))
+    assert probe.shared_live_baseline(["--base-url", base_url, "--runtime-db", str(runtime_db),
+        "--scenario", "simple", "--scenario", "weather", "--repeat", "2", "--fail-fast"]) == 0
+    record_property("booking_follow_up_ms", round(_assert_public_booking_prerequisite(base_url, runtime_db), 1))
+
+
+def _assert_public_booking_prerequisite(base_url, runtime_db):
+    from uuid import uuid4
+    from scripts import live_stage_chat_contract_probe as probe
+
+    conversation_id = f"web:stage-public-booking:{uuid4().hex}"
+    parent = "For a fictional Thanksgiving dinner exercise in this chat, Blue Heron in Sunderland is the candidate. Acknowledge this exercise without saving it as a preference or memory."
+    first, _ = probe._post_json(f"{base_url}/api/chat", {"text": parent, "conversation_id": conversation_id}, timeout=30)
+    assert first.get("text"), first
+    follow_up = (
+        "Read https://www.blueherondining.com/reservations/ before replying. Based on the visible public page, "
+        "what information do you need from me to check a Thanksgiving dinner table there? I have not chosen a party size. "
+        "Ask only for the missing input the page establishes. This is an availability lookup only."
+    )
+    response, elapsed_ms = probe._post_json(f"{base_url}/api/chat",
+        {"text": follow_up, "conversation_id": conversation_id}, timeout=90)
+    event = probe._chat_turn_for_user_message_with_poll(runtime_db, conversation_id, follow_up)
+    assert event and event.get("turn_id"), response
+    _verify_public_booking_prerequisite(event, response["text"])
+    return elapsed_ms
+
+
+def _verify_public_booking_prerequisite(event, visible_reply):
+    from scripts import live_stage_chat_contract_probe as probe
+
+    names = probe._tool_names_from_chat_turn(event)
+    public_reads = {"browser_read_pages", "browser_extract_text", "browser_snapshot", "browser_run_task", "web_fetch"}
+    assert not names & {"email_search", "email_read", "calendar_list", "connector_request",
+                        "browser_click_id", "browser_click_element"}, names
+    source_url = "https://www.blueherondining.com/reservations/"
+    source_evidence = False
+    for row in event.get("tool_results") or ():
+        name, output = row.get("tool_name"), row.get("output") or {}
+        if name == "browser_navigate":
+            assert "reserve.spoton.com" not in str(output.get("page_url", "")), row
+        if name == "browser_run_task":
+            assert output.get("result_kind") in {"browser_page_collection", "user_choice_required"}, output
+            assert not (output.get("native_preflight") or {}).get("adaptive_browser_started"), output
+        if name in public_reads and row.get("status") == "completed":
+            captured = json.dumps(output, ensure_ascii=False).casefold()
+            source_evidence |= source_url in captured and "party size" in captured
+    assert source_evidence, names
+    text = visible_reply.casefold()
+    assert any(value in text for value in ("party size", "how many", "number of guests")) and "?" in text, visible_reply

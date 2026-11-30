@@ -2042,7 +2042,10 @@ def test_agent_orchestrator_widens_scope_when_fulfillment_requires_structured_to
     }
 
 
-def test_agent_orchestrator_repeats_required_tool_nudge_after_generic_delivery_nudge() -> None:
+@pytest.mark.parametrize("closed_tools,raw_draft", [
+    ((), False), (("web_search",), False), (("browser_click_element",), False), (("browser_click_element",), True),
+])
+def test_agent_orchestrator_repeats_required_tool_nudge_only_while_it_is_available(closed_tools, raw_draft) -> None:
     from nullion import agent_orchestrator
 
     registry = SimpleNamespace(
@@ -2054,23 +2057,18 @@ def test_agent_orchestrator_repeats_required_tool_nudge_after_generic_delivery_n
             {"name": "browser_click_element"},
         ],
     )
+    source_output = {"results": [{"title": "General source page", "url": "https://source.example.test/guide",
+                                  "snippet": "Raw internal tool payload"}]}
+    draft = json.dumps(source_output) if raw_draft else "I couldn't complete the requested operation."
     update = agent_orchestrator._agent_turn_finalize_node(
         {
-            "content": [{"type": "text", "text": "I couldn't complete the requested operation."}],
+            "content": [{"type": "text", "text": draft}],
             "tool_results": [
                 ToolResult(
                     "search",
                     "web_search",
                     "completed",
-                    {
-                        "results": [
-                            {
-                                "title": "General source page",
-                                "url": "https://source.example.test/guide",
-                                "snippet": "A source page without structured entity records.",
-                            }
-                        ]
-                    },
+                    source_output,
                 ),
                 ToolResult(
                     "nav",
@@ -2104,9 +2102,19 @@ def test_agent_orchestrator_repeats_required_tool_nudge_after_generic_delivery_n
             "tool_recovery_scopes_attempted": [],
             "post_tool_delivery_nudged": True,
             "missing_required_tool_nudge_count": 1,
+            "research_final_closed_tools": closed_tools,
         }
     )
 
+    if "browser_click_element" in closed_tools:
+        result = update["result"]
+        if raw_draft:
+            assert "Raw internal tool payload" not in result.final_text
+        else:
+            assert draft in result.final_text
+        assert result.response_fulfilled is False
+        assert not result.model_timed_out
+        return
     assert "result" not in update
     assert update["missing_required_tool_nudge_count"] == 2
     assert "browser_click_element" in update["messages"][-1]["content"][0]["text"]
@@ -3797,6 +3805,21 @@ def test_email_read_summary_survives_invalid_attachment_detour() -> None:
     assert reply is not None
     assert "Weekly account update" in reply
     assert "same email attachment read step failed" not in reply
+
+
+def test_attachment_approval_receipt_preserves_the_answer_from_the_completed_read() -> None:
+    answer = "出発時刻は17:42です。"
+    results = [
+        ToolResult("read", "email_read", "completed", {"message": {"id": "observed-message"}}),
+        ToolResult("attachment", "email_attachment_read", "denied",
+                   {"reason": "approval_required", "requires_approval": True}),
+        ToolResult("attachment", "email_attachment_read", "completed",
+                   {"message_id": "observed-message", "attachment_id": "observed-attachment",
+                    "text_preview": "出発時刻は17:42です。"}),
+    ]
+    reply = sanitize_user_visible_reply(user_message="予約の時刻を確認して。", reply=answer,
+                                        tool_results=results, source="agent")
+    assert answer in reply
 
 
 def test_append_chat_artifacts_prefers_same_source_image_package_and_excludes_extra_formats(
@@ -14154,6 +14177,20 @@ def test_chat_reply_sanitizer_withholds_short_browser_ui_dump() -> None:
     assert 'Search along the route' in reply
     assert '26 min' in reply
     assert 'Live-search blocker' not in reply
+
+
+@pytest.mark.parametrize("scope_verified", [True, False])
+def test_short_native_result_requires_verified_result_region(scope_verified):
+    from nullion.response_sanitizer import _browser_raw_extract_dump_replacement
+
+    value, url = "2名 19:30", "https://example.test/booking"
+    result = ToolResult("read", "browser_extract_text", "completed", {
+        "result_kind": "browser_rendered_text", "page_url": url, "selector": "#results", "text": value,
+        "record": {"url": url, "text": value, "selector": "#results"},
+        "observation_readiness": {"verified": True, "scope_verified": scope_verified},
+    })
+    reply = _browser_raw_extract_dump_replacement([result], extracted_text=value)
+    assert (value in reply and url in reply) is scope_verified
 
 
 def test_chat_artifact_delivery_withholds_exact_browser_extract_dump(tmp_path: Path) -> None:

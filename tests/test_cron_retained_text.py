@@ -85,9 +85,9 @@ def test_later_connection_failure_does_not_erase_previous_findings():
     assert state['response_fulfilled'] is False
 
 
-def test_report_writer_inspection_and_transport_share_one_deadline(monkeypatch):
+def test_report_writer_keeps_per_request_timeouts_and_bounded_retries(monkeypatch):
     clock = [0.0]
-    monkeypatch.setattr(delivery.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(delivery, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     state = {'text': 'Preview', 'response_presentation': {'kind': 'source_preview'},
              'tool_results': [ToolResult('read-a', 'web_fetch', 'completed', {'text': 'Appointment at 7 PM.'})]}
     calls = []
@@ -103,11 +103,12 @@ def test_report_writer_inspection_and_transport_share_one_deadline(monkeypatch):
     events = []
     delivery._repair_cron_agent_final_text_if_needed(SimpleNamespace(name='確認', task='確認'), state,
         model_client=Provider(), record_preflight=lambda stage, **values: events.append((stage, values)))
-    assert calls == [45, 45, 5] and clock[0] == 60
+    assert calls == [45, 45, 60] and clock[0] == 115
     assert state['cron_agent_final_repair_failed'] and state['response_fulfilled'] is False
     assert state['cron_agent_final_repair_failure'] == 'model_timeout'
     errors = [row for stage, row in events if stage == 'final_repair_error']
-    assert errors and all(row['error_type'] == 'TimeoutError' and row['timed_out'] for row in errors)
+    assert len(errors) == 2 and all(row['error_type'] == 'TimeoutError' and row['timed_out'] for row in errors)
+    assert [row['phase'] for row in errors] == ['model_request', 'model_request']
     assert 'report writer timed out' in delivery._cron_report_failure_notice(state)
     assert 'provider writer timed out' not in json.dumps(errors)
 

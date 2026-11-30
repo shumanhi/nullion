@@ -2,7 +2,7 @@
 import os
 from uuid import uuid4
 import pytest
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit
+from tests.e2e.test_live_stage_web_matrix import live_web, _submit_with_durable_tool_turn as _submit
 from tests.e2e.test_live_stage_live_tracking import _tracking_evidence, _stop_owned_tracker
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_LIVE_STAGE_E2E') != '1', reason='Opt-in stage')

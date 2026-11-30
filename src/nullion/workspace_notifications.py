@@ -199,6 +199,9 @@ def _deliver_approval_notification_target(
 
 def _approval_broadcast_prepare_node(state: _ApprovalBroadcastState) -> dict[str, object]:
     approval = state["approval"]
+    from nullion.admin_settings import SETTINGS_REQUEST_KIND
+    if approval.request_kind == SETTINGS_REQUEST_KIND:
+        return {"delivered": (), "skip_reason": "settings_requester_only"}
     if approval.status is not ApprovalStatus.PENDING:
         return {"delivered": (), "skip_reason": "approval_not_pending"}
     runtime = state.get("runtime")

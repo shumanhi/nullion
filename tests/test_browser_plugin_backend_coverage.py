@@ -867,6 +867,20 @@ def test_browser_tools_cover_success_failure_and_cleanup(monkeypatch, tmp_path) 
     assert backend.closed[-2:] == ["s2", "s3"]
 
 
+def test_browser_script_syntax_error_offers_native_recovery_in_the_same_session():
+    from nullion.tool_repair_contract import tool_repair_kind
+
+    class InvalidScriptBackend(CompleteBackend):
+        async def run_js(self, session_id, script):
+            raise RuntimeError("Page.evaluate: SyntaxError: Invalid or unexpected token")
+
+    browser = BrowserTools(backend=InvalidScriptBackend(), pool=BrowserSessionPool(), policy=BrowserPolicy())
+    result = browser.browser_run_js(inv("browser_run_js", {"script": "(", "session_id": "s1"}))
+    assert result.status == "failed" and result.output["execution_state"] == "unknown"
+    assert "executed" not in result.output
+    assert result.output["session_id"] == "s1" and tool_repair_kind(result) == "inspect_page"
+    assert result.output["recovery"]["required_tool_names"] == ["browser_snapshot"]
+
 def test_browser_evidence_read_revalidates_only_the_same_turn_typed_contract() -> None:
     base_url = "https://example.com/product?variant=liquid"
     anchored_url = f"{base_url}#details"
@@ -930,6 +944,32 @@ def test_browser_evidence_read_revalidates_only_the_same_turn_typed_contract() -
         )
     )
     assert "page_state_assertion" not in other_turn.output
+
+
+def test_browser_js_identity_references_the_native_page_instead_of_the_script_value():
+    from nullion.request_outcomes import _browser_js_identity_fields, _resolve_excerpt_reference
+    from nullion.retained_work_context import browser_snapshot_title_reference
+
+    class PageBackend(CompleteBackend):
+        async def run_js(self, session_id, script):
+            if script == "() => ({title: document.title, url: location.href})":
+                return {"title": "現在のページ", "url": "https://example.test/current"}
+            return {"title": "偽のタイトル", "url": "https://example.test/other"}
+
+    tools = BrowserTools(backend=PageBackend(), pool=BrowserSessionPool(), policy=BrowserPolicy())
+    result = tools.browser_run_js(inv("browser_run_js", {
+        "script": "() => ({title: 'fake', url: 'fake'})", "session_id": "identity-session",
+        "capture_page_identity": True,
+    }))
+    assert result.output["result"]["url"] == "https://example.test/other"
+    assert _browser_js_identity_fields(result) == {
+        "/page_identity/title": "現在のページ", "/page_identity/url": "https://example.test/current",
+    }
+    refs = browser_snapshot_title_reference(result)
+    assert _resolve_excerpt_reference({"evidence_ref": refs["source_url_evidence_ref"]}, [result]) == {
+        "invocation_id": result.invocation_id, "json_pointer": "/page_identity/url",
+        "value": "https://example.test/current",
+    }
 
 
 def test_browser_run_js_attaches_only_an_independent_runtime_dom_detail() -> None:
@@ -1723,6 +1763,20 @@ def test_browser_id_tools_recover_from_stale_snapshot_metadata() -> None:
         {"label": "Pickup location", "placeholder": "Where from?", "role": "textbox"},
         "116 West 87th St",
     ) in backend.calls
+
+
+def test_missing_browser_control_reports_unexecuted_without_cross_tab_fallback() -> None:
+    backend = StaleElementBackend()
+    tools = BrowserTools(backend=backend, pool=BrowserSessionPool(), policy=BrowserPolicy())
+    assert tools.browser_snapshot(inv("browser_snapshot", {"session_id": "source"})).status == "completed"
+
+    result = tools.browser_click_id(inv("browser_click_id", {"element_id": "n-1", "session_id": "other"}))
+
+    assert result.status == "failed"
+    assert result.output["reason"] == "element_not_found"
+    assert result.output["executed"] is False
+    assert result.output["recovery"]["required_tool_names"] == ["browser_snapshot"]
+    assert not any(call[0] == "click_element" for call in backend.calls)
 
 
 def test_browser_type_id_does_not_recover_noneditable_snapshot_target() -> None:
@@ -3256,7 +3310,8 @@ def test_browser_evidence_revalidation_handles_anchor_and_delayed_hash_spa_route
         server_thread.join(timeout=2)
 
 
-def test_browser_id_and_combobox_tools_work_against_real_dynamic_page(monkeypatch) -> None:
+@pytest.mark.parametrize("popup_reference", ["linked", "self"])
+def test_browser_id_and_combobox_tools_work_against_real_dynamic_page(monkeypatch, popup_reference) -> None:
     backend = _new_playwright_backend_or_skip(monkeypatch)
     tools = BrowserTools(backend=backend, pool=BrowserSessionPool(), policy=BrowserPolicy())
     html = """
@@ -3264,7 +3319,10 @@ def test_browser_id_and_combobox_tools_work_against_real_dynamic_page(monkeypatc
     <html>
       <body>
         <label for="pickup">Pickup location</label>
-        <input id="pickup" aria-label="Pickup location" role="combobox" aria-controls="pickup-options" />
+        <div role="combobox" aria-label="Departure" WRAPPER_REFERENCE>
+          <input id="pickup" aria-label="Pickup location" FIELD_REFERENCE />
+        </div>
+        <div role="listbox"><div role="option" onclick="document.body.dataset.wrong='yes'">116 W 87th St</div></div>
         <div id="pickup-options" role="listbox"></div>
         <button id="prices" onclick="document.body.dataset.clicked='prices'">See prices</button>
         <script>
@@ -3283,11 +3341,13 @@ def test_browser_id_and_combobox_tools_work_against_real_dynamic_page(monkeypatc
       </body>
     </html>
     """
+    html = html.replace("WRAPPER_REFERENCE", 'aria-controls="pickup-options"' if popup_reference == "linked" else "")
+    html = html.replace("FIELD_REFERENCE", 'role="combobox" aria-controls="pickup"' if popup_reference == "self" else "")
     try:
         _run(backend.navigate("real-dynamic", "data:text/html," + quote(html)))
         snapshot = tools.browser_snapshot(inv("browser_snapshot", {"session_id": "real-dynamic"}))
         elements = snapshot.output["snapshot"]["elements"]
-        pickup_id = next(element["element_id"] for element in elements if element.get("label") == "Pickup location")
+        pickup_id = next(element["element_id"] for element in elements if element.get("label") == "Departure")
         button_id = next(element["element_id"] for element in elements if element.get("text") == "See prices")
 
         selected = tools.browser_select_combobox(
@@ -3303,6 +3363,7 @@ def test_browser_id_and_combobox_tools_work_against_real_dynamic_page(monkeypatc
         )
         assert selected.status == "completed"
         assert selected.output["selected"] == "116 W 87th St"
+        assert _run(backend.run_js("real-dynamic", "document.body.dataset.wrong || ''")) == ""
 
         clicked = tools.browser_click_id(
             inv("browser_click_id", {"session_id": "real-dynamic", "element_id": button_id})
@@ -6843,7 +6904,7 @@ def test_browser_combobox_tool_retries_expected_text_and_rejects_partial_place_n
           const options = document.getElementById('place-options');
           place.addEventListener('input', () => {
             if (place.value === 'Knockdown Center') {
-              options.innerHTML = '<div role="option" onclick="place.value=\\'Knockdown Center\\'">Knockdown Center</div>';
+              options.innerHTML = '<div role="option" onclick="place.value=\\'Knockdown Center\\'; this.setAttribute(\\'aria-selected\\', \\'true\\')">Knockdown Center</div>';
             } else {
               options.innerHTML = '<div role="option" onclick="place.value=\\'Center\\'">Center</div>';
             }
@@ -7738,3 +7799,60 @@ def test_semantic_role_with_text_keeps_the_supplied_target_name(module,label):
     page=SimpleNamespace(get_by_role=lambda role,**kw:calls.append((role,kw)) or 'selected')
     assert module._base_locator_for_target(page,{'role':'link','text':label})=='selected'
     assert calls==[('link',{'name':label})]
+
+
+def test_code_mode_control_id_does_not_select_between_owned_tabs():
+    tools = BrowserTools(SimpleNamespace(BACKEND_NAME="playwright"), None, None)
+    action = ToolInvocation("選択", "browser_click_id", "operator",
+                            {"session_id": "program", "element_id": "n-4"}, capsule_id="scope",
+                            flow_context={"_active_code_mode_session_id": "program"})
+    tools._remember_active_session(action, "first")
+    tools._remember_element_snapshot("first", {"elements": [{"element_id": "n-4", "text": "続ける"}]})
+    assert tools._session_id(action) == "first"
+    tools._remember_active_session(action, "second")
+    tools._remember_element_snapshot("second", {"elements": [{"element_id": "n-2", "text": "開く"}]})
+
+    result = tools.browser_click_id(action)
+
+    assert result.output["validation"]["code"] == "browser_session_selection_required"
+    assert result.output["executed"] is False
+    assert result.output["recovery"]["argument_constraints"]["session_id"]["enum"] == ["first", "second"]
+
+
+def test_scoped_combobox_rejects_an_explicit_session_conflicting_with_a_runtime_binding():
+    tools = BrowserTools(SimpleNamespace(BACKEND_NAME="playwright"), None, None)
+    action = ToolInvocation("選択", "browser_select_combobox", "operator",
+                            {"session_id": "second", "label": "窓口", "query": "東口"},
+                            capsule_id="scope", flow_context={"browser_session_id": "first"})
+    tools._remember_active_session(action, "first")
+
+    result = tools.browser_select_combobox(action)
+
+    assert result.output["executed"] is False
+    assert result.output["recovery"]["argument_constraints"]["session_id"]["enum"] == ["first"]
+
+
+def test_cleanup_only_read_session_is_not_an_actionable_tab():
+    tools = BrowserTools(SimpleNamespace(BACKEND_NAME="playwright"), None, None)
+    action = ToolInvocation("選択", "browser_click_id", "operator",
+                            {"session_id": "program", "element_id": "n-4"}, capsule_id="scope",
+                            flow_context={"_active_code_mode_session_id": "program"})
+    tools._remember_session(action, "read-context", active=False)
+    tools._remember_session(action, "actual-tab")
+
+    assert tools._session_id(action) == "actual-tab"
+    assert tools._element_action_session_failure(action, "actual-tab") is None
+    assert tools._sessions_by_scope[tools._cleanup_scope(action)] == {"read-context", "actual-tab"}
+
+
+def test_scoped_combobox_cannot_jump_from_its_only_tab_to_the_shared_user_tab():
+    tools = BrowserTools(SimpleNamespace(BACKEND_NAME="cdp"), None, None)
+    action = ToolInvocation("選択", "browser_select_combobox", "operator",
+                            {"session_id": DEFAULT_AGENT_BROWSER_SESSION_ID, "label": "窓口", "query": "東口"},
+                            capsule_id="scope")
+    tools._remember_active_session(action, "owned-tab")
+
+    result = tools.browser_select_combobox(action)
+
+    assert result.output["executed"] is False
+    assert result.output["recovery"]["argument_constraints"]["session_id"]["enum"] == ["owned-tab"]

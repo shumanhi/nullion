@@ -146,6 +146,9 @@ itself grant account-level messaging access.
 
 ## Updates and help
 
+See [release highlights](docs/releases/v0.12.0.md) for browser, report, and
+scheduled-work improvements in v0.12.0.
+
 Update an installed copy to the latest release:
 
 ```bash

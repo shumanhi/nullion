@@ -36,6 +36,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import ssl
 import stat
 import subprocess
@@ -44,8 +45,8 @@ import tempfile
 import tarfile
 import textwrap
 import threading
-from time import monotonic, perf_counter
-from typing import Callable, Iterable, Mapping, Protocol
+from time import perf_counter
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Protocol
 import base64
 import unicodedata
 import urllib.error
@@ -571,6 +572,10 @@ def _tool_blocked_for_principal(principal_id: str | None, tool_name: str | None)
         return False
 
 
+if TYPE_CHECKING:
+    from nullion.calendar_memory import CalendarMemoryObservation
+    from nullion.read_delivery import ReadPresentation
+
 logger = logging.getLogger(__name__)
 
 _SCHEDULER_CREATION_CAPSULE_LOCK = threading.Lock()
@@ -822,7 +827,11 @@ def _with_resolved_virtual_workspace_paths(invocation: ToolInvocation) -> ToolIn
         value = arguments.get(key)
         if not isinstance(value, str) or not value:
             continue
-        resolved_value = _resolve_virtual_workspace_path(value, principal_id=invocation.principal_id)
+        resolved_value = (
+            _image_generation_output_path(invocation, value)
+            if invocation.tool_name == "image_generate" and key == "output_path"
+            else _resolve_virtual_workspace_path(value, principal_id=invocation.principal_id)
+        )
         if resolved_value == value:
             continue
         arguments[key] = resolved_value
@@ -1700,6 +1709,19 @@ class ToolSpec:
     # Presentation only: keep a scoped native choice visible while also
     # allowing programs to compose it. Execution still uses native policy.
     code_mode_keep_native: bool = False
+    # Built-in adapters can own a stronger review contract that includes
+    # server-computed preview data and consumes its own exact authority.
+    handler_managed_approval: bool = False
+    # Some tools can observe an external source or perform another operation.
+    # This adapter-owned classifier governs research metering only.
+    research_observation: Callable[[Mapping[str, object], ToolResult | None], bool] | None = None
+    # Optional handler deadline for structured variants of a registered tool.
+    timeout_seconds_for_arguments: Callable[[Mapping[str, object]], float | None] | None = None
+    # Exact, same-request read continuations projected from adapter receipts.
+    research_followups: Callable[[ToolResult], Iterable[tuple[str, Mapping[str, str], Mapping[str, str]]]] | None = None
+    research_followup_arguments: tuple[str, ...] = ()
+    # Server-owned rendering of user-visible fields from a completed native read.
+    read_presentation: Callable[[ToolResult], ReadPresentation | None] | None = None
 
 
 @dataclass(slots=True)
@@ -1715,6 +1737,7 @@ class ToolInvocation:
     # approval state. Adapters report counts, not source text or internal notes.
     progress_callback: Callable[[dict[str, object]], None] | None = field(default=None, repr=False, compare=False)
     reviewed_email_files: dict[str, str] | None = field(default=None, repr=False, compare=False)
+    research_followup_metadata: dict[str, str] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(slots=True)
@@ -1728,15 +1751,19 @@ class ToolResult:
     recovered_by: tuple[str, ...] = ()
     # Runtime-owned request/output contract. Provider output cannot establish it.
     response_requirements: dict[str, object] | None = None
+    # Trusted native projection, never exposed as model or provider output.
+    calendar_memory: CalendarMemoryObservation | None = field(default=None, repr=False, compare=False)
 
 
 ToolHandler = Callable[[ToolInvocation], ToolResult]
 ToolCleanupHook = Callable[[str | None], None]
 
 
-def _tool_handler_timeout_seconds(spec: ToolSpec) -> float | None:
+def _tool_handler_timeout_seconds(spec: ToolSpec, arguments: Mapping[str, object]) -> float | None:
+    override = (spec.timeout_seconds_for_arguments(arguments)
+                if spec.timeout_seconds_for_arguments is not None else None)
     try:
-        timeout = float(spec.timeout_seconds)
+        timeout = float(override if override is not None else spec.timeout_seconds)
     except (TypeError, ValueError):
         return None
     if timeout <= 0:
@@ -1796,6 +1823,12 @@ def tool_execution_owner() -> dict[str, str]:
     return {key: value for key, value in values.items() if isinstance(value, str) and value}
 
 
+def tool_execution_store():
+    """Return the policy gateway's store to runtime-owned tool adapters."""
+    authority = _TOOL_EXECUTION_AUTHORITY.get()
+    return authority[0]._store if authority is not None else None
+
+
 def tool_execution_remaining_seconds() -> float | None:
     """Remaining registered handler budget, shared with cooperative adapters."""
     deadline = _TOOL_EXECUTION_DEADLINE.get()
@@ -1807,19 +1840,7 @@ def _invoke_tool_handler_with_timeout(
     handler: ToolHandler,
     invocation: ToolInvocation,
 ) -> ToolResult:
-    timeout_seconds = _tool_handler_timeout_seconds(spec)
-    from nullion.research_budget import source_timeout
-    remaining_research = source_timeout(spec)
-    if remaining_research is not None:
-        timeout_seconds = max(.001, min(timeout_seconds, remaining_research)) if timeout_seconds is not None else max(.001, remaining_research)
-    recovery_deadline = (invocation.flow_context or {}).get("scheduled_artifact_recovery_deadline")
-    if isinstance(recovery_deadline, (int, float)):
-        remaining = recovery_deadline - monotonic()
-        if remaining <= 0:
-            return ToolResult(invocation.invocation_id, spec.name, "failed",
-                {"reason": "scheduled_artifact_recovery_expired", "executed": False},
-                "The scheduled file recovery window closed.")
-        timeout_seconds = min(timeout_seconds, remaining) if timeout_seconds is not None else remaining
+    timeout_seconds = _tool_handler_timeout_seconds(spec, invocation.arguments)
     deadline = perf_counter() + timeout_seconds if timeout_seconds is not None else None
     cancellation_checker = _TOOL_EXECUTION_CANCEL_CHECK.get()
     authority = _TOOL_EXECUTION_AUTHORITY.get()
@@ -1958,7 +1979,9 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                 "query": {"type": "string", "description": "Optional case-insensitive substring to find in stored cron names or task instructions. Use a distinctive term from the requested task; omit for all jobs."},
                 "target_id": {"type": "string", "description": "Return only this exact scheduled task ID."},
                 "workspace_id": {"type": "string", "description": "Workspace id to list. Defaults to the current workspace."},
-                "include_all_workspaces": {"type": "boolean", "description": "Whether to include crons from every workspace."},
+                "include_all_workspaces": {"type": "boolean", "description": "Whether an admin should include crons from every workspace."},
+                "creator_filter": {"type": "string", "enum": ["all", "self", "other_users", "unknown"],
+                    "description": "Filter by recorded creator relative to the authenticated requester. Use other_users for jobs created by other people. Unknown creators never count as other users."},
             },
             "additionalProperties": False,
         },
@@ -4714,6 +4737,7 @@ class ToolRegistry:
         self._handlers: dict[str, ToolHandler] = {}
         self._cleanup_hooks: list[ToolCleanupHook] = []
         self._cleanup_hook_groups: dict[str, list[ToolCleanupHook]] = {}
+        self._resumable_resources: dict[str, object] = {}
         self._plugin_registration_allowed = plugin_registration_allowed
         self._installed_plugins: set[str] = set()
         self._filesystem_allowed_roots = tuple(Path(root).resolve() for root in (filesystem_allowed_roots or ()))
@@ -4835,7 +4859,7 @@ class ToolRegistry:
         return self._preflight_schema_result(self.get_spec(invocation.tool_name), invocation)
 
     def invoke(self, invocation: ToolInvocation) -> ToolResult:
-        invocation = _with_resolved_virtual_workspace_paths(invocation)
+        invocation = replace(_with_resolved_virtual_workspace_paths(invocation), research_followup_metadata=None)
         handler = self._handlers.get(invocation.tool_name)
         if handler is None:
             raise KeyError(f"Unknown tool: {invocation.tool_name}")
@@ -4858,6 +4882,7 @@ class ToolRegistry:
         metadata = dict(result.response_requirements) if isinstance(result.response_requirements, dict) else {}
         metadata.pop('_native_unavailable_file_producer_formats',None)
         metadata.pop('_native_scheduled_source_artifact', None)
+        metadata.pop('_native_research_observation', None)
         if ((invocation.flow_context or {}).get("scheduled_task_run") and result.status == "completed"
                 and (spec.source_artifact_only or spec.name == "file_download")):
             metadata['_native_scheduled_source_artifact'] = True
@@ -4903,10 +4928,16 @@ class ToolRegistry:
         after_tool(spec, invocation, result)
         return result
 
-    def register_cleanup_hook(self, hook: ToolCleanupHook, *, group: str | None = None) -> None:
+    def register_cleanup_hook(self, hook: ToolCleanupHook, *, group: str | None = None,
+            resumable_resource: object | None = None) -> None:
         self._cleanup_hooks.append(hook)
         if group is not None:
             self._cleanup_hook_groups.setdefault(group, []).append(hook)
+            if resumable_resource is not None:
+                self._resumable_resources[group] = resumable_resource
+
+    def get_resumable_resource(self, group: str) -> object | None:
+        return self._resumable_resources.get(group)
 
     def replace_tool_group(
         self,
@@ -4934,6 +4965,9 @@ class ToolRegistry:
         self._specs, self._handlers = specs, handlers
         self._cleanup_hooks = hooks
         self._cleanup_hook_groups[cleanup_group] = list(replacement._cleanup_hooks)
+        self._resumable_resources.pop(cleanup_group, None)
+        if cleanup_group in replacement._resumable_resources:
+            self._resumable_resources[cleanup_group] = replacement._resumable_resources[cleanup_group]
         self._installed_plugins.difference_update(plugin_names)
         self._installed_plugins.update(replacement._installed_plugins)
         self._registry_revision += 1
@@ -5090,6 +5124,35 @@ def _account_tool_failure_output(
             "before concluding account access is unavailable."
         )
     return output
+
+
+def _unavailable_email_read_provider(invocation: "ToolInvocation") -> "ToolResult | None":
+    """Reject a mistyped selector before offering consent for an unavailable account."""
+    if invocation.tool_name not in {"email_search", "email_read", "email_attachment_read"}:
+        return None
+    provider_id = invocation.arguments.get("provider_id")
+    if not isinstance(provider_id, str) or not provider_id.strip():
+        return None
+    from nullion.connections import (connection_for_principal, default_email_connector_provider_id,
+                                     infer_email_plugin_provider)
+    try:
+        connection = connection_for_principal(invocation.principal_id, provider_id.strip())
+        if connection is not None and connection.active:
+            return None
+        default_provider = (infer_email_plugin_provider(principal_id=invocation.principal_id)
+                            or default_email_connector_provider_id(invocation.principal_id))
+    except Exception:
+        return None  # The registry's existing policy remains authoritative.
+    if not default_provider or default_provider == provider_id.strip():
+        return None
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+        "reason": "invalid_tool_arguments", "executed": False,
+        "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+            "approval_bypass": False,
+            "argument_constraints": {"provider_id": {"const": default_provider}},
+            "instruction": "The selected account provider is unavailable. If the connected account is the intended "
+                           "source, reuse its exact provider ID. Do not transfer a message ID or cursor between accounts."},
+    }, "The selected email provider is unavailable for this workspace.")
 
 
 def _connector_request_boundary_preapproved(invocation: "ToolInvocation", fact: BoundaryFact) -> bool:
@@ -6306,6 +6369,19 @@ class ToolExecutor:
             error=error,
         )
 
+    def _claim_exact_approval(self, invocation: ToolInvocation, approval_id: str, *, already_used_error: str) -> ToolResult | None:
+        from nullion.approval_resume import NativeApprovalClaimBusy, claim_approved_tool_use
+
+        try:
+            if claim_approved_tool_use(self._store, approval_id):
+                return None
+        except NativeApprovalClaimBusy as error:
+            reason = "approval_execution_claim_busy"
+            return self._deny_invocation(invocation, reason=reason, error=str(error),
+                                         output={"reason": reason, "executed": False})
+        return self._deny_invocation(invocation, reason="approval_already_used",
+                                     error=already_used_error, output={"reason": "approval_already_used"})
+
     def _has_active_grant(self, *, principal_id: str, permissions: Iterable[str]) -> bool:
         required = set(permissions)
         principal_ids = _tool_grant_principal_candidates(principal_id)
@@ -6675,6 +6751,16 @@ class ToolExecutor:
                 )
             )
         return rules
+
+    def saved_browser_destination_allowed(self, invocation: ToolInvocation, target: str) -> bool:
+        """Honor network deny rules for an operator-bound browser destination."""
+        fact = BoundaryFact(kind=BoundaryKind.OUTBOUND_NETWORK, tool_name=invocation.tool_name,
+                            operation="connect", target=target, attributes={})
+        principal = _boundary_policy_principal_for_fact(invocation.principal_id, fact)
+        return evaluate_boundary_request(
+            BoundaryPolicyRequest(principal_id=principal, boundary=fact),
+            rules=self._boundary_rules_for_fact(invocation, fact=fact),
+        ) is not PolicyDecision.DENY
 
     def _filesystem_boundary_roots(self, principal_id: str | None = None) -> tuple[Path, ...]:
         return tuple(dict.fromkeys((
@@ -7106,6 +7192,7 @@ class ToolExecutor:
                 baseline=PolicyDecision.REQUIRE_APPROVAL,
             )
             if (spec.requires_approval or self._sentinel_policy.mode.value == "ask_all")
+            and not spec.handler_managed_approval
             else PolicyDecision.ALLOW
         )
         exact_grants = (self._matching_exact_tool_review_grants(invocation)
@@ -7149,14 +7236,14 @@ class ToolExecutor:
                 },
             )
 
+        if invalid_provider := _unavailable_email_read_provider(invocation):
+            return invalid_provider
         preflight_result = self._preflight_boundary_policy_result(invocation)
         if preflight_result is not None:
             return preflight_result
         invocation = self._with_trusted_filesystem_selectors(invocation)
 
         if exact_grants:
-            from nullion.approval_resume import claim_approved_tool_use
-
             approved = self._store.get_approval_request(exact_grants[0].approval_id)
             context = approved.context or {}
             if invocation.tool_name == "email_send":
@@ -7169,19 +7256,17 @@ class ToolExecutor:
                         output={"reason": "email_source_not_reviewed"})
                 invocation = replace(invocation, reviewed_email_files=reviewed_files)
             if invocation.tool_name == "email_send" or context.get("decision_mode") != "always":
-                if not claim_approved_tool_use(self._store, approved.approval_id):
-                    return self._deny_invocation(invocation, reason="approval_already_used",
-                        error="This approval was already used. The action will not run again.",
-                        output={"reason": "approval_already_used"})
+                claim_denied = self._claim_exact_approval(invocation, approved.approval_id,
+                    already_used_error="This approval was already used. The action will not run again.")
+                if claim_denied is not None:
+                    return claim_denied
 
         if destructive_grants:
-            from nullion.approval_resume import claim_approved_tool_use
-
             review = destructive_grants[0]
-            if not claim_approved_tool_use(self._store, review.approval_id):
-                return self._deny_invocation(invocation, reason="approval_already_used",
-                    error="This delete approval was already used. The command will not run again.",
-                    output={"reason": "approval_already_used"})
+            claim_denied = self._claim_exact_approval(invocation, review.approval_id,
+                already_used_error="This delete approval was already used. The command will not run again.")
+            if claim_denied is not None:
+                return claim_denied
             current_grant = self._store.get_permission_grant(review.grant_id)
             if current_grant is None or not is_permission_grant_active(current_grant):
                 return self._deny_invocation(invocation, reason="approval_no_longer_active",
@@ -7216,8 +7301,19 @@ class ToolExecutor:
         finally:
             _TOOL_EXECUTION_AUTHORITY.reset(authority_token)
         duration_ms = (perf_counter() - started_at) * 1000
+        calendar_observation = getattr(result, "calendar_memory", None)
         result = normalize_tool_result(result)
         result = _with_default_action_receipt(spec=spec, invocation=invocation, result=result)
+        if calendar_observation is not None:
+            scheduled_read = invocation.tool_name == "calendar_list" and (invocation.flow_context or {}).get("scheduled_task_run")
+            if (result.status == "completed" and not scheduled_read
+                    and os.environ.get("NULLION_MEMORY_ENABLED", "1").strip().lower() not in {"0", "false", "off", "no"}):
+                try:
+                    from nullion.calendar_memory import remember_calendar_observation
+
+                    remember_calendar_observation(self._store, calendar_observation)
+                except Exception:
+                    logger.debug("Calendar context could not be saved", exc_info=True)
         if invocation.tool_name == "terminal_exec" and result.status != "denied":
             self._revoke_terminal_destructive_grants(invocation)
             if invocation.arguments.get("saved_tool"):
@@ -7636,8 +7732,12 @@ def _build_file_read_handler(
                     "page_count": page_count, "content": "", "content_available": False,
                     "inspection_kind": "pdf_metadata", "visual_content_verified": False,
                     "message": "PDF is readable but contains no extractable text. Its visual content has not been inspected."})
+            # The physical extraction is retained at /content. Join only
+            # single-line wraps that split a dash-joined token, preserving the dash.
+            logical_content = re.sub(r"(?<=\w)([-‐])[ \t]*\n[ \t]*(?=\w)", r"\1", content)
             return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
                 "path": str(path), "type": "pdf", "media_type": media_type, "content": content,
+                **({"logical_content": logical_content} if logical_content != content else {}),
                 "page_count": page_count, "truncated": truncated, "extraction_method": "pypdf"})
 
         if media_type.startswith("image/") and path.suffix.lower() != ".svg":
@@ -7777,9 +7877,17 @@ def _build_file_write_handler(
         # enforcement remains at the execution boundary for generated code.
         placeholder_errors = (_text_artifact_placeholder_url_errors(raw_content)
                               if path.suffix.lower() in {".html", ".htm", ".md", ".txt", ".csv", ".tsv", ".svg"} else [])
-        observed_urls = (invocation.flow_context or {}).get('_native_observed_reference_urls', ())
+        flow_context = invocation.flow_context or {}
+        observed_urls = flow_context.get('_native_observed_reference_urls', ())
         placeholder_errors = [url for url in placeholder_errors if url not in observed_urls]
-        if placeholder_errors:
+        draft_citation_warning = (
+            bool(placeholder_errors)
+            and path.suffix.lower() in {".html", ".htm"}
+            and not existing_file
+            and flow_context.get('_allow_unverified_draft_citations') is True
+            and all(_artifact_reference_key(url) is not None for url in placeholder_errors)
+        )
+        if placeholder_errors and not draft_citation_warning:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
@@ -7849,6 +7957,7 @@ def _build_file_write_handler(
                     "Use complete local image bytes or browser-collected image artifacts before writing the HTML."
                 ),
             )
+        draft_notice_position = None
         if path.suffix.lower() in {".html", ".htm"}:
             normalized_html = content.strip().casefold()
             missing_document_parts = [
@@ -7856,6 +7965,10 @@ def _build_file_write_handler(
                 for token in ("<html", "<body", "</body>", "</html>")
                 if token not in normalized_html
             ]
+            if draft_citation_warning and not missing_document_parts:
+                draft_notice_position = _html_body_close_offset(content)
+                if draft_notice_position is None:
+                    missing_document_parts.append("</body>")
             if missing_document_parts:
                 return ToolResult(
                     invocation_id=invocation.invocation_id,
@@ -7943,10 +8056,18 @@ def _build_file_write_handler(
             if path.suffix.lower() in {".html", ".htm"}:
                 from nullion.artifacts import ensure_utf8_html_encoding
 
+                if draft_notice_position is not None:
+                    content = _html_draft_citation_notice(content, draft_notice_position, placeholder_errors)
                 content = ensure_utf8_html_encoding(content, title=path.stem)
             path.write_text(content, encoding="utf-8")
         bytes_written = path.stat().st_size if path.exists() else len(content.encode("utf-8"))
         output: dict[str, object] = {"path": str(path), "bytes_written": bytes_written}
+        if draft_citation_warning:
+            output["citation_warning"] = {
+                "kind": "unverified_source_links",
+                "urls": placeholder_errors[:10],
+                "additional_count": max(0, len(placeholder_errors) - 10),
+            }
         if path.suffix.lower() in {".csv", ".tsv"}:
             from nullion.artifact_evidence import artifact_structure_evidence
             inspection = artifact_structure_evidence(path)
@@ -8031,46 +8152,127 @@ def _build_file_write_handler(
 _TEXT_ARTIFACT_URL_RE = re.compile(r"https?://[^\s\"'<>),;]+", flags=re.IGNORECASE)
 
 
+def _artifact_reference_key(url):
+    """Compare HTTP origin spellings without substituting another resource."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username is not None:
+            return None
+        _ = parsed.port
+    except ValueError:
+        return None
+    # HTTP empty paths and '/' denote the same resource. Keep the rest exact.
+    return parsed._replace(path=parsed.path or '/').geturl()
+
+
+def _requires_verified_artifact_citations(context, results):
+    if _flow_context_is_scheduled_task_run(context):
+        return True
+    typed_requirements = ('connector_source_evidence_required', 'source_artifact_retrieval_only')
+    if any(context.get(key) is True for key in typed_requirements):
+        return True
+    for result in results:
+        if result.tool_name != 'request_tool_scope' or normalize_tool_status(result.status) != 'completed':
+            continue
+        output = result.output if isinstance(result.output, dict) else {}
+        if output.get('research_questions') or any(output.get(key) is True for key in typed_requirements):
+            return True
+        plan = output.get('request_outcomes')
+        outcomes = plan.get('outcomes') if isinstance(plan, dict) else None
+        if isinstance(outcomes, list) and any(
+            row.get('kind') == 'fact' and row.get('required') is True
+            for row in outcomes if isinstance(row, dict)
+        ):
+            return True
+    return False
+
+
+def _html_body_close_offset(content):
+    class BodyCloseParser(HTMLParser):
+        position = None
+
+        def handle_endtag(self, tag):
+            if tag == 'body':
+                self.position = self.getpos()
+
+    parser = BodyCloseParser()
+    try:
+        parser.feed(content)
+        parser.close()
+    except (ValueError, AssertionError):
+        return None
+    if parser.position is None:
+        return None
+    row, column = parser.position
+    return len(content) - len(content.split('\n', row - 1)[-1]) + column
+
+
+def _html_draft_citation_notice(content, body_end, urls):
+    links = ''.join(f'<li><code>{html.escape(url)}</code></li>' for url in urls[:10])
+    if len(urls) > 10:
+        links += f'<li>{len(urls) - 10} additional unverified links</li>'
+    notice = ('<aside aria-label="Citation notice"><p>Unverified source links in this draft</p>'
+              f'<ul>{links}</ul></aside>')
+    return content[:body_end] + notice + content[body_end:]
+
+
 def with_observed_artifact_reference_urls(invocation, prior_results, *, registry):
-    """Accept exact references in completed native reads, without trusting a guessed URL."""
+    """Bind captured source identities to a write on either model execution path."""
     context = dict(invocation.flow_context or {})
     context.pop('_native_observed_reference_urls', None)
+    context.pop('_allow_unverified_draft_citations', None)
     if invocation.tool_name != 'file_write':
         return replace(invocation, flow_context=context or None)
-    candidates = set(_text_artifact_placeholder_url_errors(str(invocation.arguments.get('content') or '')))
+    candidates = _text_artifact_placeholder_url_errors(str(invocation.arguments.get('content') or ''))
     if not candidates:
         return replace(invocation, flow_context=context or None)
-    def reference_key(url):
-        # An empty origin path and '/' identify the same HTTP resource. Keep
-        # every other path, query and fragment exact; this is comparison only.
-        try:
-            parsed = urlparse(url)
-            return parsed._replace(path=parsed.path or '/').geturl()
-        except ValueError:
-            return url
     candidate_keys = {}
     for url in candidates:
-        candidate_keys.setdefault(reference_key(url), set()).add(url)
+        if key := _artifact_reference_key(url):
+            candidate_keys.setdefault(key, set()).add(url)
+
+    from nullion.request_outcomes import _native_spec
+    from nullion.search_coverage import observed_source_urls
+    from nullion.turn_context_policy import tool_uses_external_observation
+
+    results = tuple(prior_results)
     observed = set()
-    for row in prior_results:
-        if normalize_tool_status(row.status) != 'completed':
+
+    def bind(url):
+        if key := _artifact_reference_key(url):
+            observed.update(candidate_keys.get(key, ()))
+
+    for row in results:
+        if normalize_tool_status(row.status) != 'completed' or row.error:
             continue
-        try:
-            spec = registry.get_spec(row.tool_name)
-        except (AttributeError, KeyError):
+        spec = _native_spec(registry, row.tool_name)
+        if spec is None:
             continue
-        if spec.side_effect_class not in {ToolSideEffectClass.READ, ToolSideEffectClass.DANGEROUS_EXEC}:
+        requirements = row.response_requirements
+        conditional_read = (
+            callable(getattr(spec, 'research_observation', None)) and isinstance(requirements, dict)
+            and requirements.get('_native_research_observation') is True and tool_uses_external_observation(spec)
+        )
+        if not conditional_read and spec.side_effect_class not in {
+            ToolSideEffectClass.READ, ToolSideEffectClass.DANGEROUS_EXEC,
+        }:
             continue
         output = row.output if isinstance(row.output, dict) else {}
-        # Paths and authoring arguments cannot attest observed source content.
-        values = [output.get(key) for key in ('content', 'text', 'stdout', 'record', 'results', 'sources')]
-        if spec.side_effect_class is ToolSideEffectClass.READ:
-            from nullion.turn_context_policy import tool_uses_external_observation
-            if tool_uses_external_observation(spec):
-                # Native adapters expose the containing page separately from
-                # its rendered text. It is source evidence, not an authored URL.
-                values.extend(output.get(key) for key in ('page_url', 'source_url', 'url'))
-        pending = list(values)
+        if conditional_read or (spec.side_effect_class == ToolSideEffectClass.READ and tool_uses_external_observation(spec)):
+            for url in observed_source_urls(output, tool_name=row.tool_name):
+                bind(url)
+            if conditional_read or output.get('result_kind') in {
+                'public_search_results', 'browser_page_collection', 'browser_item_collection', 'source_observations',
+            }:
+                # These adapters already distinguish captured resources from
+                # candidates, links and failed reads in their native receipts.
+                continue
+            for key in ('page_url', 'source_url', 'url'):
+                if isinstance(url := output.get(key), str):
+                    bind(url)
+        # Keep exact references exposed by legacy reader results. Do not scan
+        # authoring arguments, filesystem paths, or arbitrary receipt fields.
+        pending = [output.get(key) for key in ('content', 'text', 'stdout', 'record', 'results', 'sources')]
         while pending:
             value = pending.pop()
             if isinstance(value, dict):
@@ -8078,9 +8280,11 @@ def with_observed_artifact_reference_urls(invocation, prior_results, *, registry
             elif isinstance(value, (list, tuple)):
                 pending.extend(value)
             elif isinstance(value, str):
-                observed.update(candidate for url in _TEXT_ARTIFACT_URL_RE.findall(unescape(value))
-                    if (key := reference_key(url.rstrip('.,)'))) in candidate_keys for candidate in candidate_keys[key])
+                for url in _TEXT_ARTIFACT_URL_RE.findall(unescape(value)):
+                    bind(url.rstrip('.,)'))
     context['_native_observed_reference_urls'] = sorted(observed)
+    if not _requires_verified_artifact_citations(context, results):
+        context['_allow_unverified_draft_citations'] = True
     return replace(invocation, flow_context=context)
 
 
@@ -11910,6 +12114,40 @@ def _pdf_card_argument_failure(invocation: ToolInvocation, error: str) -> ToolRe
                 "omit_arguments": ["html_pages", "text_pages"]}}}, error)
 
 
+def _fit_explicit_html_pdf_pages(page, *, content_height_inches, minimum_scale=0.75):
+    """Measure a readable, content-preserving scale for modest print overflow."""
+    geometry = page.evaluate("""() => {
+      const sections = [...document.querySelectorAll('body > .designed-page')];
+      let smallest = Infinity;
+      for (const section of sections) {
+        const walker = document.createTreeWalker(section, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          if (!node.textContent.trim()) continue;
+          const el = node.parentElement;
+          if (el && el.getClientRects().length && getComputedStyle(el).visibility === 'visible') {
+            const size = parseFloat(getComputedStyle(el).fontSize);
+            if (size > 0) smallest = Math.min(smallest, size);
+          }
+        }
+      }
+      return {
+        height: Math.max(0, ...sections.map(el => Math.max(el.getBoundingClientRect().height, el.scrollHeight))),
+        smallest: Number.isFinite(smallest) ? smallest : null,
+      };
+    }""")
+    if not isinstance(geometry, dict) or not isinstance(geometry.get("height"), (int, float)):
+        return None
+    height = geometry["height"]
+    if height <= 0:
+        return None
+    scale = min(0.97, (content_height_inches * 96 - 4) / height)
+    smallest = geometry.get("smallest")
+    if scale < minimum_scale or (smallest is not None and smallest * scale < 8 * 96 / 72):
+        return None
+    return scale
+
+
 def _save_html_pdf_with_chromium(
     path: Path,
     *,
@@ -11919,6 +12157,8 @@ def _save_html_pdf_with_chromium(
     screenshot_paths: list[Path] | tuple[Path, ...] = (),
     page_size_name: str,
     pagination: str = "flow",
+    expected_page_count: int | None = None,
+    render_receipt: dict | None = None,
 ) -> bool:
     try:
         asyncio.get_running_loop()
@@ -11929,7 +12169,8 @@ def _save_html_pdf_with_chromium(
             return executor.submit(
                 _save_html_pdf_with_chromium, path, title=title, html_pages=html_pages,
                 image_paths=image_paths, screenshot_paths=screenshot_paths, page_size_name=page_size_name,
-                pagination=pagination,
+                pagination=pagination, expected_page_count=expected_page_count,
+                render_receipt=render_receipt,
             ).result()
     try:
         from playwright.sync_api import sync_playwright
@@ -12046,13 +12287,28 @@ def _save_html_pdf_with_chromium(
             _repair_pdf_html_media_sources(page, [media_src for _, _, media_src, _ in media_data])
             _apply_pdf_html_print_safety(page)
             _prepare_pdf_fragmentation(page, content_height_inches=content_height_inches)
-            page.pdf(
-                path=str(path),
-                format="A4" if page_size_name == "a4" else "Letter",
-                print_background=True,
-                prefer_css_page_size=False,
-                scale=1,
-            )
+            options = {"format": "A4" if page_size_name == "a4" else "Letter",
+                       "print_background": True, "prefer_css_page_size": False}
+            page.pdf(path=str(path), scale=1, **options)
+            if (pagination == "pages" and expected_page_count == len(html_pages)
+                    and _pdf_page_count(path, fallback=expected_page_count) > expected_page_count
+                    and (scale := _fit_explicit_html_pdf_pages(page, content_height_inches=content_height_inches))):
+                from pypdf import PdfReader
+
+                # Scale the measured layout inside its typed paper box so
+                # Chromium reflows grid rows and margins at the fitted size.
+                page.evaluate("""factor => {
+                  for (const inner of document.querySelectorAll('body > .designed-page > .designed-page-inner')) {
+                    const width = inner.getBoundingClientRect().width;
+                    inner.style.setProperty('width', width + 'px', 'important');
+                    inner.style.setProperty('zoom', String(factor), 'important');
+                  }
+                }""", scale)
+                fitted = page.pdf(scale=1, **options)
+                if len(PdfReader(BytesIO(fitted)).pages) == expected_page_count:
+                    path.write_bytes(fitted)
+                    if render_receipt is not None:
+                        render_receipt.update(scale=round(scale, 4), overflow="fit_to_requested_pages")
         finally:
             browser.close()
     return True
@@ -12141,13 +12397,13 @@ def _save_pdf_pages(path: Path, pages: list[object], *, title: str) -> None:
     )
 
 
-def _validated_pdf_output_handler(handler: ToolHandler) -> ToolHandler:
-    def validated(invocation: ToolInvocation) -> ToolResult:
+def _validated_pdf_output_handler(handler) -> ToolHandler:
+    def produce(invocation, stage_destination) -> ToolResult:
         expected = invocation.arguments.get("expected_page_count")
         if expected is not None and (type(expected) is not int or not 1 <= expected <= 500):
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                 {"reason": "invalid_tool_arguments"}, "expected_page_count must be an integer from 1 to 500")
-        result = handler(invocation)
+        result = handler(invocation, stage_destination)
         if normalize_tool_status(result.status) != "completed" or not isinstance(result.output, dict):
             return result
         output = result.output
@@ -12183,10 +12439,50 @@ def _validated_pdf_output_handler(handler: ToolHandler) -> ToolHandler:
                 "expected_page_count": expected, "inspection": output["inspection"],
                 **{key: output[key] for key in ("pagination", "pagination_receipt", "embedded_html_images",
                     "source_image_paths", "source_screenshot_paths") if key in output},
-                "recovery": {"kind": "repair_existing_artifact", "tool_name": "pdf_create",
-                    "path": str(path), "expected_page_count": expected}},
+                "recovery": {"kind": "repair_existing_artifact", "retry_tool_name": invocation.tool_name,
+                    "approval_bypass": False, "path": str(path), "expected_page_count": expected,
+                    "instruction": "Repair the existing output before starting more research. Adjust layout "
+                                   "spacing or page geometry within the requested format, preserve required "
+                                   "content, and retry the same output path and expected page count."}},
                 f"PDF has {count} pages; the required count is {expected}. Repair the layout without dropping content.")
         return result
+
+    def validated(invocation: ToolInvocation) -> ToolResult:
+        original = None
+        staged = None
+
+        def stage_destination(path):
+            nonlocal original, staged
+            if not path.is_file():
+                return path
+            # Render a replacement alongside the current output. The same
+            # directory preserves source references and preview storage.
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".nullion-pdf-", suffix=".pdf", delete=False) as handle:
+                staged = Path(handle.name)
+            original = path
+            return staged
+
+        try:
+            result = produce(invocation, stage_destination)
+            if staged is None:
+                return result
+            if result.status == "completed":
+                try:
+                    staged.replace(original)
+                except OSError as error:
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                        {"path": str(original), "reason": "artifact_publish_failed", "previous_output_preserved": True},
+                        f"Could not replace the existing PDF: {error}")
+                result.output.update(path=str(original), artifact_path=str(original), artifact_paths=[str(original)])
+            elif result.output.get("path") == str(staged):
+                result.output.update(path=str(original), previous_output_preserved=True)
+                if isinstance(recovery := result.output.get("recovery"), dict) and recovery.get("path") == str(staged):
+                    recovery["path"] = str(original)
+            return result
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
     return validated
 
 
@@ -12199,7 +12495,7 @@ def _build_pdf_create_handler(
     resolved_root = Path(workspace_root).resolve() if workspace_root is not None else None
     resolved_allowed_roots = tuple(Path(root).resolve() for root in allowed_roots) if allowed_roots is not None else None
 
-    def handler(invocation: ToolInvocation) -> ToolResult:
+    def handler(invocation: ToolInvocation, stage_destination) -> ToolResult:
         effective_roots = _effective_filesystem_roots(
             invocation=invocation,
             resolved_root=resolved_root,
@@ -12300,6 +12596,8 @@ def _build_pdf_create_handler(
                 output={},
                 error=f"Output path is outside workspace root: {output_path}",
             )
+
+        output_path = stage_destination(output_path)
 
         if html_pages:
             inlined_html_pages: list[str] = []
@@ -12405,6 +12703,10 @@ def _build_pdf_create_handler(
                         "recovery": {"kind": "correct_arguments", "retry_tool_name": "pdf_create",
                             "instruction": "Reference every required supplied image in the authored HTML using its local path. Omit separate media inputs only when they are not required. The authored layout was not rewritten."},
                     }, "Supplied media are not placed in the authored HTML. No completed PDF is available.")
+            fitting = {"scale": 1, "overflow": "continue_on_next_page"}
+            expected_pages = invocation.arguments.get("expected_page_count")
+            fit_options = ({"expected_page_count": expected_pages, "render_receipt": fitting}
+                           if pagination == "pages" and expected_pages == len(html_pages) else {})
             try:
                 if _save_html_pdf_with_chromium(
                     output_path,
@@ -12414,6 +12716,7 @@ def _build_pdf_create_handler(
                     screenshot_paths=source_screenshots,
                     page_size_name=raw_page_size,
                     pagination=pagination,
+                    **fit_options,
                 ):
                     size_bytes = output_path.stat().st_size if output_path.exists() else 0
                     has_media = bool(source_images or source_screenshots or embedded_html_images)
@@ -12437,9 +12740,8 @@ def _build_pdf_create_handler(
                             "bytes_written": size_bytes,
                             "page_count": actual_page_count,
                             "pagination": pagination,
-                            "pagination_receipt": {"mode": pagination, "scale": 1,
-                                "section_count": len(html_pages) if html_pages else len(text_pages_for_render),
-                                "overflow": "continue_on_next_page", "visual_review_required": True},
+                            "pagination_receipt": {"mode": pagination, **fitting,
+                                "section_count": len(html_pages), "visual_review_required": True},
                             "html_pages": len(html_pages),
                             "source_image_paths": [str(path) for path in source_images],
                             "source_screenshot_paths": [str(path) for path in source_screenshots],
@@ -12671,7 +12973,7 @@ def _build_pdf_edit_handler(
     resolved_root = Path(workspace_root).resolve() if workspace_root is not None else None
     resolved_allowed_roots = tuple(Path(root).resolve() for root in allowed_roots) if allowed_roots is not None else None
 
-    def handler(invocation: ToolInvocation) -> ToolResult:
+    def handler(invocation: ToolInvocation, stage_destination) -> ToolResult:
         try:
             from pypdf import PdfReader, PdfWriter
         except Exception as exc:
@@ -12756,6 +13058,8 @@ def _build_pdf_edit_handler(
             rotate_degrees = 0
         if not isinstance(rotate_degrees, int) or rotate_degrees not in {0, 90, 180, 270}:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, "rotate_degrees must be one of 0, 90, 180, 270")
+
+        output_path = stage_destination(output_path)
 
         temp_paths: list[Path] = []
         try:
@@ -13678,6 +13982,8 @@ def _fetch_web_url_once(url: str, timeout_seconds: int, *, allow_redirects: bool
     opener = _build_web_fetch_opener()
     with opener.open(request, timeout=timeout_seconds) as response:
         status_code = getattr(response, "status", 200)
+        get_url = getattr(response, "geturl", None)
+        page_url = (get_url() if callable(get_url) else None) or url
         content_type = response.headers.get_content_type()
         data = response.read(_WEB_FETCH_MAX_BODY_BYTES + 1)
     truncated = len(data) > _WEB_FETCH_MAX_BODY_BYTES
@@ -13686,6 +13992,7 @@ def _fetch_web_url_once(url: str, timeout_seconds: int, *, allow_redirects: bool
     if not _web_fetch_is_textual(content_type, data):
         return {
             "url": url,
+            "page_url": page_url,
             "status_code": status_code,
             "content_type": content_type,
             "content_kind": "binary",
@@ -13700,6 +14007,7 @@ def _fetch_web_url_once(url: str, timeout_seconds: int, *, allow_redirects: bool
     text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()
     return {
         "url": url,
+        "page_url": page_url,
         "status_code": status_code,
         "content_type": content_type,
         "title": title,
@@ -15089,6 +15397,7 @@ def register_market_quote_tool(
         return registry
     except KeyError:
         pass
+    from nullion.read_delivery import present_market_quote
     registry.register(
         ToolSpec(
             name="market_quote",
@@ -15103,6 +15412,7 @@ def register_market_quote_tool(
             timeout_seconds=20,
             input_schema=_default_input_schema_for_tool("market_quote"),
             capability_tags=("public_web", "market_data", "quote"),
+            read_presentation=present_market_quote,
         ),
         _build_market_quote_handler(quote_fetcher or _default_market_quote_fetcher),
     )
@@ -15402,6 +15712,8 @@ def _build_kernel_tool_registry(
     register_reusable_tools(registry)
     from nullion.live_tracking_tools import register_live_tracker_tools
     register_live_tracker_tools(registry)
+    from nullion.admin_settings import register_admin_settings_tools
+    register_admin_settings_tools(registry)
     return registry
 
 
@@ -15716,6 +16028,7 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 capability_tags=("email", "connector", "account_read"),
                 same_request_read_cache=True,
                 independent_batch=("ids", "independent_messages"),
+                research_followups=_email_attachment_followups,
             ),
             _build_connector_email_read_handler(),
         )
@@ -15739,12 +16052,14 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 input_schema=_email_attachment_read_input_schema(),
                 capability_tags=("email", "connector", "account_read"),
                 continuation_tools=("file_read", "terminal_exec"),
+                research_followup_arguments=("provider_id", "message_id", "attachment_id"),
             ),
             _build_connector_email_attachment_read_handler(),
         )
     try:
         registry.get_spec("calendar_list")
     except KeyError:
+        from nullion.read_delivery import present_calendar_list
         registry.mark_plugin_installed("connector_plugin")
         registry.register(
             ToolSpec(
@@ -15761,6 +16076,7 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 timeout_seconds=20,
                 input_schema=_calendar_list_input_schema(),
                 capability_tags=("calendar", "connector", "account_read"),
+                read_presentation=present_calendar_list,
             ),
             _build_connector_calendar_list_handler(),
         )
@@ -15907,11 +16223,24 @@ class _EmailReadBatchBinding:
 
 _EMAIL_READ_BATCH_BINDING: ContextVar[_EmailReadBatchBinding | None] = ContextVar(
     "email_read_batch_binding", default=None)
+_EMAIL_CONNECTION_OBSERVATION: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "email_connection_observation", default=None)
 
 
 def _connector_connection_identity(connection: object | None) -> tuple[object, ...]:
     return tuple(getattr(connection, field, None) for field in ("connection_id", "workspace_id", "provider_id",
         "provider_profile", "credential_ref", "credential_scope", "active", "permission_mode"))
+
+
+def _mail_connection_binding(identity: tuple[object, ...], headers: Mapping[str, str],
+                             request_url: str, allowed_bases: Iterable[str]) -> str:
+    from nullion.workflow_recovery import fingerprint
+    origin = urlparse(request_url)
+    return fingerprint((identity, dict(headers), origin.scheme, origin.netloc.lower(), sorted(allowed_bases)))
+
+
+class _MailConnectionChanged(RuntimeError):
+    pass
 
 
 _CONNECTOR_READ_METHODS = {"GET", "HEAD"}
@@ -16565,6 +16894,15 @@ def _connector_json_request(
         allowed_bases = binding.allowed_bases
     request_url, resolution = _connector_request_target(url, params or {}, connection, provider_id, allowed_bases=allowed_bases)
     headers = _connector_request_headers(connection, provider_id) if binding is None else dict(binding.headers)
+    late_binding = (invocation.research_followup_metadata or {}).get("connection_binding")
+    observe_connection = _EMAIL_CONNECTION_OBSERVATION.get()
+    if late_binding is not None or observe_connection is not None:
+        connection_binding = _mail_connection_binding(
+            _connector_connection_identity(connection), headers, request_url, allowed_bases)
+        if late_binding is not None and connection_binding != late_binding:
+            raise _MailConnectionChanged("The mailbox connection changed since the source message was read.")
+        if observe_connection is not None:
+            observe_connection(connection_binding)
     data = None
     if json_payload is not None:
         headers["Content-Type"] = "application/json"
@@ -17194,9 +17532,10 @@ def _build_connector_email_attachment_read_handler() -> ToolHandler:
                 error="Invalid email attachment id: use ids returned by email_read.",
             )
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
-        mime_type = str(invocation.arguments.get("mime_type") or "").strip()
+        followup = invocation.research_followup_metadata or {}
+        mime_type = str(followup.get("mime_type") or invocation.arguments.get("mime_type") or "").strip()
         filename, stem, suffix = _email_attachment_safe_filename(
-            invocation.arguments.get("filename"),
+            followup.get("filename") or invocation.arguments.get("filename"),
             mime_type=mime_type,
         )
         try:
@@ -17268,6 +17607,10 @@ def _build_connector_email_attachment_read_handler() -> ToolHandler:
                 output=output,
                 error=None,
             )
+        except _MailConnectionChanged as exc:
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                {"reason": "source_connection_changed", "executed": False, "provider_id": provider_id,
+                 "message_id": message_id, "attachment_id": attachment_id}, str(exc))
         except Exception as exc:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -17321,6 +17664,34 @@ def _email_message_evidence_scope(message: object) -> dict[str, object]:
             "current_account_state_verified": False}
 
 
+def _email_attachment_followups(result: ToolResult) -> Iterable[tuple[str, Mapping[str, str], Mapping[str, str]]]:
+    output = result.output
+    rows = ([row.get('output') for row in output.get('messages', ())
+             if isinstance(row, dict) and row.get('status') == 'completed'] if output.get('result_kind') == 'email_message_batch'
+            else [output] if result.status == 'completed' else [])
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        provider = row.get('provider_id')
+        message = row.get('message')
+        if not isinstance(message, dict) or not isinstance(provider, str) or not provider:
+            continue
+        message_id = message.get('id')
+        if not isinstance(message_id, str) or not message_id or message_id != row.get('id'):
+            continue
+        scope = row.get('evidence_scope')
+        binding = scope.get('mail_connection_binding') if isinstance(scope, dict) else None
+        if not isinstance(binding, str) or not binding:
+            continue
+        for attachment in message.get('attachments', ()):
+            attachment_id = attachment.get('attachmentId') if isinstance(attachment, dict) else None
+            if isinstance(attachment_id, str) and attachment_id:
+                metadata = {key: attachment[field] for key, field in (('filename', 'filename'), ('mime_type', 'mimeType'))
+                            if isinstance(attachment.get(field), str)}
+                yield 'email_attachment_read', {'provider_id': provider, 'message_id': message_id,
+                                                'attachment_id': attachment_id}, {**metadata, 'connection_binding': binding}
+
+
 def _build_connector_email_read_handler() -> ToolHandler:
     def prepare_batch(invocation, provider_id):
         connection = _connector_connection_for_invocation(invocation, provider_id)
@@ -17357,12 +17728,17 @@ def _build_connector_email_read_handler() -> ToolHandler:
                 endpoint = _email_messages_endpoint_for_provider(connection, provider_id)
             else:
                 endpoint = binding.endpoint
-            message = _connector_json_request(
-                invocation,
-                provider_id=provider_id,
-                url=f"{endpoint}/{quote(raw_id.strip(), safe='')}",
-                params={"format": "full"},
-            )
+            connection_observation = []
+            token = _EMAIL_CONNECTION_OBSERVATION.set(connection_observation.append)
+            try:
+                message = _connector_json_request(
+                    invocation,
+                    provider_id=provider_id,
+                    url=f"{endpoint}/{quote(raw_id.strip(), safe='')}",
+                    params={"format": "full"},
+                )
+            finally:
+                _EMAIL_CONNECTION_OBSERVATION.reset(token)
             compact_message = _compact_gmail_message(message, include_body=True)
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -17372,7 +17748,8 @@ def _build_connector_email_read_handler() -> ToolHandler:
                     "id": raw_id.strip(),
                     "provider_id": provider_id,
                     "message": compact_message,
-                    "evidence_scope": _email_message_evidence_scope(compact_message),
+                    "evidence_scope": {**_email_message_evidence_scope(compact_message),
+                        **({"mail_connection_binding": connection_observation[0]} if connection_observation else {})},
                 },
                 error=None,
             )
@@ -17418,9 +17795,13 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
         if page_token is not None and (not isinstance(page_token, str) or not page_token):
             return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {}, 'Invalid calendar page_token')
         try:
+            started_at = datetime.now(UTC)
             if not provider_id:
                 provider_id = _default_calendar_connector_provider_id(invocation.principal_id)
             connection = _connector_connection_for_invocation(invocation, provider_id)
+            from nullion.calendar_memory import calendar_connection_binding, calendar_memory_observation
+
+            source_binding = calendar_connection_binding(connection)
             endpoint = _calendar_events_endpoint_for_provider(connection, provider_id)
             listing = _connector_json_request(
                 invocation,
@@ -17448,10 +17829,19 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
                 for item in items[:limit]
                 if isinstance(item, dict)
             ]
+            selected = _calendar_selected_results_payload(results, query=query)
+            complete = not page_token and not next_token and len(items) <= limit and "items" in listing
+            start, end = raw_start.strip(), raw_end.strip()
+            observed = calendar_memory_observation(
+                invocation, connection, started_at=started_at, source_binding=source_binding, rows=results,
+                selected=selected.get("selected_results", []) if query else None,
+                timezone=listing.get("timeZone"), complete_window=(start, end) if complete else None,
+            )
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="completed",
+                calendar_memory=observed,
                 output={
                     "provider_id": provider_id,
                     "start": raw_start.strip(),
@@ -17461,6 +17851,7 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
                     "result_count": len(results),
                     "results": results,
                     "source_record_collections": _calendar_record_collections(),
+                    "window_complete": complete,
                     'has_more': bool(next_token), 'next_page_token': next_token,
                     'next_page_request': ({'provider_id': provider_id, 'start': raw_start.strip(),
                         'end': raw_end.strip(), 'max': limit, **({'query': query} if query else {}),
@@ -17469,7 +17860,7 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
                         'principal_id': invocation.principal_id,
                         'provider_id': provider_id, 'start': raw_start.strip(), 'end': raw_end.strip(), 'query': query},
                         cursor=page_token, next_cursor=next_token, result_count=len(results)),
-                    **_calendar_selected_results_payload(results, query=query),
+                    **selected,
                 },
                 error=None,
             )
@@ -17591,6 +17982,9 @@ def _calendar_write_result(
     action: str,
     event: dict[str, object] | None = None,
     event_id: str | None = None,
+    connection: object | None = None,
+    started_at: datetime | None = None,
+    source_binding: str | None = None,
 ) -> ToolResult:
     compact_event = _compact_google_calendar_event(event or {}) if isinstance(event, dict) else {}
     resolved_id = str(event_id or compact_event.get("id") or "").strip()
@@ -17605,12 +17999,23 @@ def _calendar_write_result(
     }
     if compact_event:
         output["event"] = compact_event
+    observation = None
+    if connection and source_binding and started_at and resolved_id and _calendar_id_from_invocation(invocation) == "primary":
+        from nullion.calendar_memory import calendar_memory_observation
+
+        rows = [compact_event] if compact_event.get("id") == resolved_id else []
+        if action == "calendar_delete":
+            rows = [{"id": resolved_id, "status": "cancelled"}]
+        observation = calendar_memory_observation(
+            invocation, connection, started_at=started_at, source_binding=source_binding, rows=rows, selected=rows,
+        )
     return ToolResult(
         invocation_id=invocation.invocation_id,
         tool_name=invocation.tool_name,
         status="completed",
         output={key: value for key, value in output.items() if value not in (None, "", [], {})},
         error=None,
+        calendar_memory=observation,
     )
 
 
@@ -17618,7 +18023,11 @@ def _build_connector_calendar_create_handler() -> ToolHandler:
     def handler(invocation: ToolInvocation) -> ToolResult:
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         try:
+            from nullion.calendar_memory import calendar_connection_binding
+
+            started_at = datetime.now(UTC)
             provider_id, connection = _calendar_write_provider_and_connection(invocation)
+            source_binding = calendar_connection_binding(connection)
             endpoint = _calendar_events_endpoint_for_provider(
                 connection,
                 provider_id,
@@ -17636,7 +18045,10 @@ def _build_connector_calendar_create_handler() -> ToolHandler:
                     require_times=True,
                 ),
             )
-            return _calendar_write_result(invocation, provider_id=provider_id, action="calendar_create", event=event)
+            return _calendar_write_result(
+                invocation, provider_id=provider_id, action="calendar_create", event=event,
+                connection=connection, started_at=started_at, source_binding=source_binding,
+            )
         except PermissionError as exc:
             return _calendar_write_read_only_result(invocation, str(exc))
         except Exception as exc:
@@ -17658,7 +18070,11 @@ def _build_connector_calendar_update_handler() -> ToolHandler:
             return _invalid_calendar_event_id_result(invocation, raw_event_id)
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         try:
+            from nullion.calendar_memory import calendar_connection_binding
+
+            started_at = datetime.now(UTC)
             provider_id, connection = _calendar_write_provider_and_connection(invocation)
+            source_binding = calendar_connection_binding(connection)
             payload = _calendar_event_payload_from_invocation(invocation)
             if not payload:
                 raise ValueError("Provide at least one event field to update.")
@@ -17680,6 +18096,7 @@ def _build_connector_calendar_update_handler() -> ToolHandler:
                 invocation,
                 provider_id=provider_id,
                 action="calendar_update",
+                connection=connection, started_at=started_at, source_binding=source_binding,
                 event=event,
                 event_id=raw_event_id.strip(),
             )
@@ -17780,7 +18197,11 @@ def _build_connector_calendar_delete_handler() -> ToolHandler:
             return _invalid_calendar_event_id_result(invocation, raw_event_id)
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         try:
+            from nullion.calendar_memory import calendar_connection_binding
+
+            started_at = datetime.now(UTC)
             provider_id, connection = _calendar_write_provider_and_connection(invocation)
+            source_binding = calendar_connection_binding(connection)
             endpoint = _calendar_event_endpoint_for_provider(
                 connection,
                 provider_id,
@@ -17798,6 +18219,7 @@ def _build_connector_calendar_delete_handler() -> ToolHandler:
                 invocation,
                 provider_id=provider_id,
                 action="calendar_delete",
+                connection=connection, started_at=started_at, source_binding=source_binding,
                 event_id=raw_event_id.strip(),
             )
         except PermissionError as exc:
@@ -18445,6 +18867,7 @@ def register_calendar_plugin(
     try:
         registry.get_spec("calendar_list")
     except KeyError:
+        from nullion.read_delivery import present_calendar_list
         registry.register(
             ToolSpec(
                 name="calendar_list",
@@ -18455,6 +18878,7 @@ def register_calendar_plugin(
                 timeout_seconds=20,
                 input_schema=_calendar_list_input_schema(include_provider_id=False),
                 capability_tags=("calendar", "connector", "account_read"),
+                read_presentation=present_calendar_list,
             ),
             _build_calendar_list_handler(calendar_lister),
         )
@@ -18772,6 +19196,14 @@ def _image_generation_http_failure(error: BaseException) -> dict[str, object]:
     return {}
 
 
+def _image_generation_output_path(invocation: ToolInvocation, value: str) -> str:
+    path = Path(_resolve_virtual_workspace_path(value, principal_id=invocation.principal_id)).expanduser()
+    if not path.is_absolute():
+        path = _workspace_generated_artifact_path(invocation, raw_path=value,
+            suffix=path.suffix.lower() or ".png", stem="generated-image")
+    return str(path.resolve())
+
+
 def _build_image_generate_handler(
     image_generator: Callable[..., dict[str, object]] | None,
 ) -> ToolHandler:
@@ -18812,6 +19244,22 @@ def _build_image_generate_handler(
                 output={},
                 error="source_path must be a string when provided",
             )
+        output_path = _image_generation_output_path(invocation, raw_output_path)
+        requested_path = Path(output_path)
+
+        def completed(payload: dict[str, object]) -> ToolResult:
+            output = {"output_path": output_path, **payload}
+            primary = payload.get("raster_path") if payload.get("fallback_used") is True else None
+            primary = primary or payload.get("path") or output_path
+            if isinstance(primary, str):
+                path = (requested_path.parent / Path(primary).expanduser()).resolve()
+                if path.is_file() and path.stat().st_size:
+                    output.setdefault("artifact_path", str(path))
+                    output.setdefault("artifact_paths", [str(path)])
+                    output.setdefault("artifact_descriptors", [artifact_output_descriptor(path, kind="generated_image")])
+            return ToolResult(invocation_id=invocation.invocation_id, tool_name=invocation.tool_name,
+                status="completed", output=output, error=None)
+
         if image_generator is None:
             try:
                 from nullion.providers import _fallback_svg_image_generate
@@ -18820,17 +19268,11 @@ def _build_image_generate_handler(
                 # callers get a real local artifact plus setup guidance.
                 payload = _fallback_svg_image_generate(
                     raw_prompt,
-                    raw_output_path,
+                    output_path,
                     raw_size,
                     fallback_error="No image-generation provider was registered for this runtime.",
                 )
-                return ToolResult(
-                    invocation_id=invocation.invocation_id,
-                    tool_name=invocation.tool_name,
-                    status="completed",
-                    output={"output_path": raw_output_path, **payload},
-                    error=None,
-                )
+                return completed(payload)
             except Exception as exc:  # pragma: no cover - fallback filesystem guard
                 return ToolResult(
                     invocation_id=invocation.invocation_id,
@@ -18850,11 +19292,11 @@ def _build_image_generate_handler(
                 except (TypeError, ValueError):
                     accepts_source = False
                 if accepts_source:
-                    payload = image_generator(raw_prompt, raw_output_path, raw_size, raw_source_path)
+                    payload = image_generator(raw_prompt, output_path, raw_size, raw_source_path)
                 else:
-                    payload = image_generator(raw_prompt, raw_output_path, raw_size)
+                    payload = image_generator(raw_prompt, output_path, raw_size)
             else:
-                payload = image_generator(raw_prompt, raw_output_path, raw_size)
+                payload = image_generator(raw_prompt, output_path, raw_size)
         except Exception as exc:  # pragma: no cover - provider guard
             from nullion.model_clients import is_model_timeout_error
             return ToolResult(
@@ -18865,13 +19307,7 @@ def _build_image_generate_handler(
                     "failure_scope": "invocation", **_image_generation_http_failure(exc)},
                 error=str(exc),
             )
-        return ToolResult(
-            invocation_id=invocation.invocation_id,
-            tool_name=invocation.tool_name,
-            status="completed",
-            output={"output_path": raw_output_path, **payload},
-            error=None,
-        )
+        return completed(payload)
 
     return handler
 
@@ -19745,6 +20181,7 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
     def handle(invocation: ToolInvocation) -> ToolResult:
         from nullion.cron_delivery import normalize_cron_delivery_channel
         from nullion.crons import add_cron, cron_display_fields, update_cron
+        from nullion.users import user_id_for_authenticated_principal
         args = invocation.arguments or {}
         name     = str(args.get("name", "")).strip()
         schedule = str(args.get("schedule", "")).strip()
@@ -19755,6 +20192,10 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
         if artifact_options is not None and not isinstance(artifact_options, dict):
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {},
                               "artifact_delivery_options must be an object")
+        from nullion.scheduled_browser_action import OPTION as guarded_browser_option
+        if guarded_browser_option in (artifact_options or {}):
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "denied", {},
+                              "A guarded browser action must be configured by the operator.")
         workspace_id = _workspace_id_from_invocation(invocation, args)
         denial = _cron_workspace_access_denial(invocation, workspace_id)
         if denial is not None:
@@ -19914,6 +20355,8 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                 workspace_id=workspace_id,
                 artifact_delivery_options=artifact_options,
                 execution_window=args.get("execution_window"),
+                creator_user_id=(None if flow_context.get("scheduled_task_run") else
+                                 user_id_for_authenticated_principal(invocation.principal_id)),
             )
         except Exception as exc:
             return ToolResult(
@@ -19990,9 +20433,10 @@ def _build_list_crons_handler():
 
     def handle(invocation: ToolInvocation) -> ToolResult:
         from nullion.connections import workspace_id_for_principal
-        from nullion.crons import cron_display_fields, cron_display_timezone, list_crons
+        from nullion.crons import cron_display_fields, cron_display_timezone, cron_schedule_state, list_crons
         from nullion.crons import _runtime_db_path
         from nullion.tracker_status import tracker_statuses
+        from nullion.users import user_id_for_authenticated_principal
 
         args = invocation.arguments or {}
         include_all = bool(args.get("include_all_workspaces", False))
@@ -20000,7 +20444,15 @@ def _build_list_crons_handler():
         denial = _cron_workspace_access_denial(invocation, None if include_all else workspace_id)
         if denial is not None:
             return denial
-        jobs = list_crons(workspace_id=None if include_all else workspace_id, refresh_next_runs=False)
+        creator_filter = args.get("creator_filter") or "all"
+        if creator_filter not in ("all", "self", "other_users", "unknown"):
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, "Invalid creator filter")
+        inventory_workspace = None if include_all else workspace_id
+        try:
+            jobs = list_crons(workspace_id=inventory_workspace, refresh_next_runs=False, require_readable=True)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                              {"reason": "cron_inventory_unavailable"}, "The scheduler inventory could not be read.")
         total_count = len(jobs)
         target_id = str(args.get("target_id") or "").strip()
         query = str(args.get("query") or "").strip().casefold()
@@ -20011,13 +20463,40 @@ def _build_list_crons_handler():
             # classification or decomposition of the user's message.
             jobs = [job for job in jobs if query in str(job.id).casefold() or query in str(job.name).casefold()
                     or query in str(job.task).casefold()]
+        requester = user_id_for_authenticated_principal(invocation.principal_id)
+        if creator_filter in ("self", "other_users") and not requester:
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                              {"reason": "creator_requester_unavailable"}, "The requester has no authenticated user identity.")
+        creator_relations = {}
+        unknown_count = 0
+        for job in jobs:
+            creator = getattr(job, "creator_user_id", None)
+            if not creator:
+                unknown_count += 1
+                creator_relations[job.id] = "unknown"
+            elif requester:
+                creator_relations[job.id] = "self" if creator == requester else "other_users"
+            else:
+                creator_relations[job.id] = "recorded"
+        creator_attribution = {
+            "filter": creator_filter, "jobs_in_scope": len(jobs), "unknown_creator_count": unknown_count,
+        }
+        if creator_filter != "all":
+            jobs = [job for job in jobs if creator_relations[job.id] == creator_filter]
+        inventory_scope = {
+            "scheduler_kind": "cron", "coverage": "single_kind_only",
+            "workspace_scope": "all_authorized_workspaces" if include_all else "one_workspace",
+            **({} if include_all else {"workspace_id": workspace_id}),
+            **({"target_id": target_id} if target_id else {}),
+        }
         offset = args.get("offset", 0)
         limit = args.get("limit", 100)
         if not isinstance(offset, int) or offset < 0 or not isinstance(limit, int) or not 1 <= limit <= 1000:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, "Invalid inventory pagination")
         matching_count = len(jobs)
         inventory_version = hashlib.sha256(json.dumps([(job.id, job.name, job.enabled, job.schedule,
-            getattr(job, "schedule_timezone", None)) for job in jobs], ensure_ascii=False).encode()).hexdigest()
+            getattr(job, "schedule_timezone", None), getattr(job, "creator_user_id", None))
+            for job in jobs] + [inventory_scope, creator_attribution], ensure_ascii=False).encode()).hexdigest()
         if args.get("inventory_version") and args["inventory_version"] != inventory_version:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                 {"reason": "inventory_changed", "inventory_version": inventory_version,
@@ -20037,10 +20516,12 @@ def _build_list_crons_handler():
                 tool_name=invocation.tool_name,
                 status="completed",
                 output={"crons": [], "count": 0,
-                        "inventory_scope": {"scheduler_kind": "cron", "coverage": "single_kind_only"},
+                        "inventory_scope": inventory_scope, "creator_attribution": creator_attribution,
                         **pagination,
                         **({"query": query, "total_count": total_count} if query else {}),
                         "message": "No scheduled tasks on this page." if matching_count else
+                            "No scheduled tasks have the requested recorded creator in this scope." if creator_filter != "all" else
+                            "This scheduled task is absent from the requested scope." if target_id else
                             "No scheduled tasks match this search." if query else "No crons scheduled."},
                 error=None,
             )
@@ -20051,6 +20532,9 @@ def _build_list_crons_handler():
         for index, j in enumerate(jobs, start=offset + 1):
             display = cron_display_fields(j, tz=cron_tz)
             lines.append(_cron_display_line(index, j, display))
+            schedule_state = cron_schedule_state(j)
+            if schedule_state == "invalid_schedule":
+                lines[-1] += "\n   No future run. Fix the invalid schedule to resume automatic checks."
             run_by_name = f'run_cron name="{j.name}"'
             crons.append(
                 {
@@ -20059,17 +20543,20 @@ def _build_list_crons_handler():
                     "name": j.name,
                     "display_name": j.name,
                     "workspace_id": j.workspace_id,
+                    "creator_relation": creator_relations[j.id],
                     "delivery_channel": j.delivery_channel,
                     "delivery_target": j.delivery_target,
                     "html_image_delivery_mode": getattr(j, "html_image_delivery_mode", ""),
                     "enabled": j.enabled,
                     "schedule_description": display["schedule_description"],
                     "next_run_description": display["next_run_description"],
+                    "schedule_state": schedule_state,
                     "last_run": j.last_run,
                     "tracker_status": health[j.id],
                     "run_by_name": run_by_name,
                     "presentation_hint": (
                         "Show schedule_description and next_run_description for timing. "
+                        "When schedule_state is invalid_schedule, explain that automatic checks need a schedule repair. "
                         "Do not show cron expressions, raw ids, ISO timestamps, or UTC conversions unless the user asks for technical details. "
                         "When asking the user to choose, show exactly one numbered options list and accept the number."
                     ),
@@ -20085,7 +20572,8 @@ def _build_list_crons_handler():
             status="completed",
             output={
                 "crons": crons,
-                "inventory_scope": {"scheduler_kind": "cron", "coverage": "single_kind_only"},
+                "inventory_scope": inventory_scope,
+                "creator_attribution": creator_attribution,
                 "count": len(crons),
                 **pagination,
                 **({"query": query, "total_count": total_count} if query else {}),
@@ -20294,6 +20782,11 @@ def _build_update_cron_handler():
             if field == "artifact_delivery_options" and not isinstance(value, dict):
                 return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {},
                                   "artifact_delivery_options must be an object")
+            if field == "artifact_delivery_options":
+                from nullion.scheduled_browser_action import OPTION as guarded_browser_option
+                if guarded_browser_option in value:
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "denied", {},
+                                      "A guarded browser action must be configured by the operator.")
             if field == "artifact_delivery_options" and existing is not None:
                 value = {**dict(existing.artifact_delivery_options or {}), **value}
             updates[field] = value
@@ -21084,7 +21577,7 @@ def _build_run_cron_handler(cron_runner: Callable[..., str | dict[str, object] |
                 error="This runtime can list crons but cannot run them on demand.",
             )
         from nullion.crons import _runtime_db_path
-        from nullion.cron_scheduler_state import begin_manual_run, save_result
+        from nullion.cron_scheduler_state import begin_manual_run, checkpoint_run_outcome
         result_store_path = _runtime_db_path()
         stamp = begin_manual_run(result_store_path, job)
         if stamp is None:
@@ -21108,7 +21601,7 @@ def _build_run_cron_handler(cron_runner: Callable[..., str | dict[str, object] |
         try:
             runner_output = _call_cron_runner(cron_runner, job, invocation)
         except Exception as exc:
-            save_result(result_store_path, job, "error: manual run could not start")
+            checkpoint_run_outcome(result_store_path, job, "error: manual run could not start")
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
@@ -21161,7 +21654,7 @@ def _build_run_cron_handler(cron_runner: Callable[..., str | dict[str, object] |
         # A deferred receipt is startup state, not the terminal result. The
         # owning background run saves its outcome using this exact run stamp.
         if delivery_status_text != "deferred":
-            save_result(result_store_path, job, stored_outcome)
+            checkpoint_run_outcome(result_store_path, job, stored_outcome)
         run_message = f"Ran cron '{job.name}' ({job.id}) now."
         if delivery_status_text == "deferred":
             run_message = _foreground_cron_status_text(job, delivery_status) or run_message
@@ -21291,6 +21784,8 @@ def register_cron_tools(
     Call this after building the registry so the agent can create, list,
     update, toggle, run, and delete scheduled cron jobs.
     """
+    from nullion.read_delivery import present_cron_inventory
+
     def _register(spec: ToolSpec, handler: Callable[..., object]) -> None:
         if spec.side_effect_class is not ToolSideEffectClass.READ:
             spec.replay_safe_after_completion = True
@@ -21315,7 +21810,7 @@ def register_cron_tools(
                 "Optional: enabled (bool, default true), workspace_id, delivery_channel, delivery_target, "
                 "html_image_delivery_mode (linked|auto|self_contained). "
                 "Set artifact_delivery_options.alert_delivery_mode explicitly from the user's notification requirements. "
-                "Doctor monitors completed runs and sends one notice after 12 consecutive failures or verified no-match checks. No daily summaries or recovery alerts. "
+                "Doctor sends one notice after 3 consecutive failed checks or 12 verified checks with no match by default. No daily summaries or recovery alerts. "
                 "Set artifact_delivery_options.doctor_monitoring_enabled=false to disable Doctor notices without disabling match alerts. "
                 "If workspace and delivery are omitted, Nullion uses the current workspace and chat adapter defaults."
             ),
@@ -21337,8 +21832,13 @@ def register_cron_tools(
                 "List scheduled cron jobs for the current workspace with their id, workspace, schedule, "
                 "enabled state, next run time, last attempt, last successful check, verified check counts, "
                 "tracker health, and stored task instructions in structured output. "
+                "For a concise inventory, leave limit unset and use the exact names from the compact inventory index. "
+                "Follow next_offset only when has_more is true; no retained-detail inspection is needed for the list. "
                 "Use query to search stored names and instructions for a specific tracker instead of listing unrelated jobs. "
-                "Optional args: query, workspace_id, include_all_workspaces."
+                "For requests about who created jobs, use creator_filter and report unknown_creator_count separately. "
+                "A workspace or delivery target does not identify the creator. If an admin asks about other users across workspaces, "
+                "use include_all_workspaces with creator_filter=other_users. A zero match count is a valid result. "
+                "Optional args: query, workspace_id, include_all_workspaces, creator_filter."
             ),
             risk_level=ToolRiskLevel.LOW,
             side_effect_class=ToolSideEffectClass.READ,
@@ -21346,6 +21846,7 @@ def register_cron_tools(
             timeout_seconds=10,
             capability_tags=("scheduler", "cron", "scheduler_inventory"),
             continuation_tools=("run_cron", "delete_cron", "update_cron", "toggle_cron"),
+            read_presentation=present_cron_inventory,
         ),
         _build_list_crons_handler(),
     )
@@ -21369,7 +21870,7 @@ def register_cron_tools(
                 "Optional mutable fields: name, schedule, task, enabled, workspace_id, delivery_channel, "
                 "delivery_target, html_image_delivery_mode, artifact_delivery_options. "
                 "When changing notification requirements, also set artifact_delivery_options.alert_delivery_mode. "
-                "Use artifact_delivery_options.doctor_monitoring_enabled (bool) and doctor_streak_limit (integer 1–1000, default 12) for Doctor monitoring; "
+                "Use artifact_delivery_options.doctor_monitoring_enabled (bool) and doctor_streak_limit (integer 1–1000) to customize Doctor monitoring. Without an override, the thresholds are 3 failed checks and 12 verified no-match checks. "
                 "preserve existing delivery options when updating it."
             ),
             risk_level=ToolRiskLevel.MEDIUM,

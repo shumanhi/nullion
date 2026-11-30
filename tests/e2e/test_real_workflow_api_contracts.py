@@ -2195,6 +2195,17 @@ def test_cron_scheduler_execution_uses_workspace_derived_targets_when_delivery_t
     assert updated_job.last_result == "ok"
 
 
+def _expected_private_report_notice(job, withheld_content, *, label):
+    from nullion.cron_delivery import scheduled_task_delivery_text
+
+    body = (
+        "The scheduled task checked connected account data, but the generated delivery copied "
+        f"{withheld_content} instead of the scheduled-task report. That connector dump was not delivered. "
+        "No verified deadline/action report was produced for this run."
+    )
+    return scheduled_task_delivery_text(job, body, run_label=label)
+
+
 def test_cron_delivery_contract_e2e_matrix_covers_text_file_both_silent_and_default(tmp_path: Path) -> None:
     from nullion.cron_delivery import (
         CronRunDeliveryCallbacks,
@@ -2651,8 +2662,9 @@ def test_cron_delivery_contract_e2e_matrix_covers_text_file_both_silent_and_defa
                     }
                 ],
             },
-            "status": "failed",
+            "status": "sent",
             "reason": "cron_run_internal_tool_output_leaked",
+            "withheld_content": "internal connector/tool documentation",
             "sent_text": None,
             "delivery_text": None,
             "attachment_count": 0,
@@ -2711,6 +2723,15 @@ def test_cron_delivery_contract_e2e_matrix_covers_text_file_both_silent_and_defa
         result = run_cron_delivery_workflow(job, label="Scheduled task", callbacks=callbacks)
 
         assert result["cron_delivery_status"] == case["status"], case["name"]
+        if "withheld_content" in case:
+            assert result["reason"] == case["reason"]
+            assert result["cron_failure_notice"] is True and result["response_fulfilled"] is False
+            assert result["cron_delivery_message_only"] is True and result["artifacts"] == []
+            notice, = sent
+            assert "cron.delivery.sent" in events
+            assert notice == _expected_private_report_notice(job, case["withheld_content"], label="Scheduled task")
+            assert cleared == [principal_id]
+            continue
         if case["status"] == "silent":
             assert sent == [], case["name"]
             assert "cron.delivery.silent" in events
@@ -2923,8 +2944,8 @@ def test_cron_account_identifier_leak_is_blocked_for_every_delivery_channel(chan
             }
         ],
     }
-    sent: list[tuple[str, str]] = []
-    saved: list[tuple[str, str]] = []
+    sent = []
+    saved = []
     events: list[str] = []
     job = CronJob(
         id=f"cron-account-id-leak-{channel}",
@@ -2945,20 +2966,26 @@ def test_cron_account_identifier_leak_is_blocked_for_every_delivery_channel(chan
             artifacts,
             text=text,
         ),
-        save_web_delivery=lambda _job, _conv_id, text, _artifacts, _result: saved.append((channel, text)) or True,
-        send_platform_delivery=lambda _job, delivery_channel, text: sent.append((delivery_channel, text)) or True,
+        save_web_delivery=lambda _job, _conv_id, text, artifacts, _result:
+            saved.append((channel, text, tuple(artifacts or ()))) or True,
+        send_platform_delivery=lambda _job, delivery_channel, text, *, exact_artifact_paths=None:
+            sent.append((delivery_channel, text, exact_artifact_paths)) or True,
         start_background_delivery=lambda _conv_id, _job: None,
         clear_background_delivery=lambda _conv_id: None,
     )
 
     result = run_cron_delivery_workflow(job, label="Tarea programada", callbacks=callbacks)
 
-    assert "cron.delivery.failed" in events
-    assert result["cron_delivery_status"] == "failed"
+    expected_status = "saved" if channel == "web" else "sent"
+    assert events == ["cron.delivery.started", f"cron.delivery.{expected_status}"]
+    assert result["cron_delivery_status"] == expected_status
     assert result["reason"] == "cron_run_raw_tool_payload"
     assert result["cron_sensitive_tool_identifier_withheld"] is True
-    assert saved == []
-    assert sent == []
+    assert result["cron_failure_notice"] is True and result["response_fulfilled"] is False
+    assert result["cron_delivery_message_only"] is True and result["artifacts"] == []
+    assert bool(saved) is (channel == "web") and bool(sent) is (channel != "web")
+    assert saved + sent == [(channel, _expected_private_report_notice(
+        job, "account message identifiers", label="Tarea programada"), ())]
 
 
 @pytest.mark.parametrize("channel", ["telegram", "slack", "discord", "web"])
@@ -2984,8 +3011,8 @@ def test_cron_internal_reference_output_is_blocked_for_every_delivery_channel(ch
             }
         ],
     }
-    sent: list[tuple[str, str]] = []
-    saved: list[tuple[str, str]] = []
+    sent = []
+    saved = []
     events: list[str] = []
     job = CronJob(
         id=f"cron-reference-leak-{channel}",
@@ -3006,19 +3033,26 @@ def test_cron_internal_reference_output_is_blocked_for_every_delivery_channel(ch
             artifacts,
             text=text,
         ),
-        save_web_delivery=lambda _job, _conv_id, text, _artifacts, _result: saved.append((channel, text)) or True,
-        send_platform_delivery=lambda _job, delivery_channel, text: sent.append((delivery_channel, text)) or True,
+        save_web_delivery=lambda _job, _conv_id, text, artifacts, _result:
+            saved.append((channel, text, tuple(artifacts or ()))) or True,
+        send_platform_delivery=lambda _job, delivery_channel, text, *, exact_artifact_paths=None:
+            sent.append((delivery_channel, text, exact_artifact_paths)) or True,
         start_background_delivery=lambda _conv_id, _job: None,
         clear_background_delivery=lambda _conv_id: None,
     )
 
     result = run_cron_delivery_workflow(job, label="Tarea programada", callbacks=callbacks)
 
-    assert "cron.delivery.failed" in events
-    assert result["cron_delivery_status"] == "failed"
+    expected_status = "saved" if channel == "web" else "sent"
+    assert events == ["cron.delivery.started", f"cron.delivery.{expected_status}"]
+    assert result["cron_delivery_status"] == expected_status
     assert result["reason"] == "cron_run_internal_tool_output_leaked"
-    assert saved == []
-    assert sent == []
+    assert result["cron_internal_reference_output_withheld"] is True
+    assert result["cron_failure_notice"] is True and result["response_fulfilled"] is False
+    assert result["cron_delivery_message_only"] is True and result["artifacts"] == []
+    assert bool(saved) is (channel == "web") and bool(sent) is (channel != "web")
+    assert saved + sent == [(channel, _expected_private_report_notice(
+        job, "internal connector/tool documentation", label="Tarea programada"), ())]
 
 
 def test_manual_cron_raw_connector_block_does_not_surface_connector_details(

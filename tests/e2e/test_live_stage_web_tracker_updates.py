@@ -6,7 +6,7 @@ import time
 from uuid import uuid4
 
 import pytest
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit, catalogue, _turns
+from tests.e2e.test_live_stage_web_matrix import live_web, _submit_with_durable_tool_turn as _submit, catalogue, _turns
 from tests.e2e.test_live_stage_live_tracking import _tracking_evidence, _stop_owned_tracker
 
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_LIVE_STAGE_E2E')!='1',reason='Opt-in real stage UI')
@@ -37,10 +37,13 @@ def test_live_web_amended_filter_continues_for_new_matches_without_duplicate_ale
             f'Create a live tracker named "{name}" for new headlines in the News section of {url}. '
             'Check every 10 seconds for 10 minutes and keep monitoring after each match until that deadline. '
             'Use semantic snapshot comparison, with the initial reading as a baseline; ignore timestamps. '
+            'Prepare the probe with browser_extract_items and the compact field selection ["title", "compact_text"]. '
             'Prepare this read-only source and create it now; use no recurring cron.',timeout=240)
         data=wait(lambda d:len(d['jobs'])==1 and d['jobs'][0]['checks']>=1)
         before=data['jobs'][0]
         assert before['state']=='active' and before['stop_after_match'] is False,(reply,before)
+        assert len(before['probe']) == 1, before['probe']
+        assert before['probe'][0]['arguments']['fields'] == ['title', 'compact_text'], before['probe']
         reply,updated,amend_ms=_submit(live_web,
             'Cambia únicamente la condición de este mismo seguimiento: avisa solo de noticias nuevas sobre '
             'mejoras del paseo marítimo, no de otros temas. Conserva la fuente, la frecuencia, la fecha límite '

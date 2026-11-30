@@ -275,6 +275,9 @@
     "tests/e2e/test_live_stage_chat_contracts.py::test_live_stage_existing_source_path_remains_read_only_then_edits_explicitly": {
       "category": "execution"
     },
+    "tests/e2e/test_live_stage_chat_contracts.py::test_live_stage_public_booking_follow_up_uses_public_source": {
+      "category": "browser"
+    },
     "tests/e2e/test_live_stage_chat_contracts.py::test_live_stage_research_discloses_missing_information_once": {
       "category": "research"
     },
@@ -316,6 +319,9 @@
     },
     "tests/e2e/test_live_stage_code_mode.py::test_live_stage_large_transfer_after_numeric_choice": {
       "category": "context"
+    },
+    "tests/e2e/test_live_stage_code_mode.py::test_live_stage_local_and_web_evidence_answer_compatibility": {
+      "category": "execution"
     },
     "tests/e2e/test_live_stage_code_mode.py::test_live_stage_local_request_keeps_profile_after_separate_trip": {
       "category": "context"
@@ -657,7 +663,8 @@
       "test_live_stage_existing_source_path_remains_read_only_then_edits_explicitly",
       "test_live_stage_source_comparison_retains_verified_quotes",
       "test_live_stage_draft_artifact_is_never_delivered_or_restored",
-      "test_live_stage_research_discloses_missing_information_once"
+      "test_live_stage_research_discloses_missing_information_once",
+      "test_live_stage_public_booking_follow_up_uses_public_source"
     ],
     "test_live_stage_code_mode.py": [
       "test_live_stage_pdf_email_shows_native_approval_without_sending",
@@ -683,6 +690,7 @@
       "test_live_stage_large_transfer_after_numeric_choice",
       "test_live_stage_flight_form_reaches_interactive_worker",
       "test_live_stage_multi_source_facts_survive_compaction",
+      "test_live_stage_local_and_web_evidence_answer_compatibility",
       "test_live_stage_delegation_runs_native_preflight_without_repair_program",
       "test_live_stage_local_request_keeps_profile_after_separate_trip",
       "test_live_stage_quote_keeps_billing_period_separate_from_elapsed_duration",
@@ -766,7 +774,8 @@
       "test_live_text_reader_preserves_exact_links",
       "test_live_native_reads_show_meaningful_shared_progress",
       "test_live_readable_news_uses_shared_native_read_policy",
-      "test_live_research_preserves_schedule_and_delivers_generated_page"
+      "test_live_research_preserves_schedule_and_delivers_generated_page",
+      "test_live_parent_keeps_both_source_outcomes_through_followup"
     ],
     "test_live_stage_web_compact_report.py": [
       "test_live_compact_scheduled_report_preserves_required_findings"

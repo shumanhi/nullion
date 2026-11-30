@@ -156,7 +156,8 @@ def test_large_email_batch_preserves_deadline_comparison_through_chat(tmp_path, 
                     'tool_names': ['email_search', 'email_read', 'calendar_list'],
                     'required_tool_names': ['email_search', 'email_read', 'calendar_list'],
                     'source_user_requested': True, 'connector_app_ids': ['google-mail', 'google-calendar'],
-                    'source_evidence': prompt})
+                    'source_evidence': prompt,
+                    'required_outcomes': [{'id': 'comparison', 'kind': 'fact', 'description': prompt}]})
             if self.phase == 2:
                 return call('code_mode', {'tool_names': ['email_search', 'email_read', 'calendar_list'], 'code':
                     "hits = call_tool('email_search', {'query':'fixture', 'limit':10})['output']['results']\n"
@@ -164,14 +165,17 @@ def test_large_email_batch_preserves_deadline_comparison_through_chat(tmp_path, 
                     "messages = [call_tool('email_read', {'id':hit['id']})['output'] for hit in hits]\n"
                     "{'calendar':calendar,'messages':messages}"})
             evidence = json.dumps(kwargs['messages'], ensure_ascii=False)
-            if self.phase == 3 and late_body:
-                assert 'Easement renewal: 2027-02-07, 73 USD.' not in evidence
+            if self.phase == 3:
                 payloads = [json.loads(part['text']) for message in kwargs['messages']
                     for block in message.get('content', []) if block.get('type') == 'tool_result'
                     for part in block['content'] if part.get('type') == 'text' and part['text'].startswith('{')]
-                observation = next(row for payload in payloads
-                    for row in (payload.get('output') or {}).get('native_observations', [])
-                    if (row.get('output') or {}).get('id') == 'mail-9')
+                observations = [row for payload in payloads
+                    for row in (payload.get('output') or {}).get('native_observations', [])]
+                self.native_ids = {(row.get('output') or {}).get('id'): row['invocation_id'] for row in observations}
+                self.calendar_id = next(row['invocation_id'] for row in observations if row['tool_name'] == 'calendar_list')
+            if self.phase == 3 and late_body:
+                assert 'Easement renewal: 2027-02-07, 73 USD.' not in evidence
+                observation = next(row for row in observations if (row.get('output') or {}).get('id') == 'mail-9')
                 message = observation['output']['message']
                 assert message['body_truncated'] and ['message', 'body'] in observation['omitted_paths']
                 request = {**observation['inspection_request'], 'offset': len(message['body']), 'length': 4000}
@@ -190,8 +194,21 @@ def test_large_email_batch_preserves_deadline_comparison_through_chat(tmp_path, 
             self.evidence_received = all(self.evidence_checks.values())
             if not self.evidence_received:
                 return text('The evidence needed to compare the account records was unavailable.')
-            return text('Observatory permit, 2027-02-04, 42 USD: calendar match. '
-                        'Easement renewal, 2027-02-07, 73 USD: no calendar match.')
+            final_tool = next(tool for tool in kwargs['tools'] if tool['name'] == 'present_research_answer')
+            assert 'invocation_id, json_pointer and the exact value' in final_tool['description']
+            references = [
+                {'invocation_id': self.native_ids[identity], 'json_pointer': '/message/body',
+                 'text_match': 'unique_substring', 'value': quote}
+                for identity, quote in (
+                    ('mail-8', 'Observatory permit: 2027-02-04, 42 USD.'),
+                    ('mail-9', 'Easement renewal: 2027-02-07, 73 USD.'))
+            ]
+            references.append({'invocation_id': self.calendar_id, 'json_pointer': '/results/0/start', 'value': '2027-02-04'})
+            return call('present_research_answer', {
+                'answer': ('Observatory permit, 2027-02-04, 42 USD: calendar match. '
+                           'Easement renewal, 2027-02-07, 73 USD: no calendar match.'),
+                'outcome_updates': [{'id': 'comparison', 'status': 'verified', 'evidence': references}],
+            })
 
     model = Model()
     conversation = 'web:deadline-account-comparison'

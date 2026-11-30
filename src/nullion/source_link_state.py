@@ -10,7 +10,7 @@ import json
 import re
 import time
 from hashlib import sha256
-from datetime import date
+from datetime import date, datetime
 from urllib.parse import parse_qsl, urlsplit
 
 _LINK = re.compile(r'\[([^\]\n]*)\]\((https?://[^\s<>]+)\)')
@@ -28,7 +28,19 @@ def _day(value):
         return None
 
 
-def calendar_context(results):
+def _calendar_time(value):
+    if isinstance(value, dict):
+        value = value.get('dateTime') or value.get('date')
+    if not isinstance(value, str):
+        return None
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return value
+
+
+def calendar_context(results, *, include_times=False):
     records = []
     for result in results or ():
         if result.tool_name != 'calendar_list' or result.status != 'completed' or not isinstance(result.output, dict):
@@ -36,7 +48,8 @@ def calendar_context(results):
         for row in result.output.get('results') or ():
             if not isinstance(row, dict):
                 continue
-            start, end = _day(row.get('start')), _day(row.get('end'))
+            parse = _calendar_time if include_times else _day
+            start, end = parse(row.get('start')), parse(row.get('end'))
             if start or end:
                 records.append({'invocation_id':result.invocation_id, 'id':row.get('id'),
                     'summary':str(row.get('summary') or '')[:300], 'start':start, 'end':end})

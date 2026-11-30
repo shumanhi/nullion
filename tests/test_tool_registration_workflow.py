@@ -3086,7 +3086,9 @@ def test_list_crons_exposes_typed_zero_result_count(monkeypatch) -> None:
         "crons": [],
         "count": 0,
         "message": "No crons scheduled.",
-        "inventory_scope": {"scheduler_kind": "cron", "coverage": "single_kind_only"},
+        "inventory_scope": {"scheduler_kind": "cron", "coverage": "single_kind_only",
+                            "workspace_scope": "one_workspace", "workspace_id": "workspace_admin"},
+        "creator_attribution": {"filter": "all", "jobs_in_scope": 0, "unknown_creator_count": 0},
         "offset": 0,
         "limit": 100,
         "matched_count": 0,
@@ -4506,7 +4508,7 @@ def test_exact_observed_source_url_is_not_rejected_as_fabricated(tmp_path,status
     source=tools.ToolResult('source','source',status,{'content':json.dumps({'url':url})})
     invocation=_invoke('file_write',{'path':str(tmp_path/'report.html'),
         'content':'<html><body><a href="'+url.replace('&','&amp;')+'">Aurora 73</a></body></html>'})
-    invocation=replace(invocation,flow_context={'_native_observed_reference_urls':[url]})
+    invocation=replace(invocation,flow_context={'scheduled_task_run': True, '_native_observed_reference_urls':[url]})
     bound=tools.with_observed_artifact_reference_urls(invocation,[source],registry=registry)
     result=tools._build_file_write_handler(workspace_root=tmp_path)(bound)
     assert result.status==expected,result
@@ -4533,3 +4535,92 @@ def test_native_containing_page_attests_exact_artifact_reference(tmp_path,status
     assert bool(bound.flow_context['_native_observed_reference_urls']) is accepted
     if accepted:
         assert set(bound.flow_context['_native_observed_reference_urls']) == {'https://example.com', 'https://example.com/'}
+
+
+def test_citation_attestation_uses_exact_browser_and_connector_receipts(tmp_path):
+    registry = tools.ToolRegistry()
+    for name, tags in (('browser_read_pages', ('web',)), ('web_search', ('web',)), ('fixture_connector', ('connector',))):
+        registry.register(tools.ToolSpec(name, 'Captured source', tools.ToolRiskLevel.LOW,
+            tools.ToolSideEffectClass.READ, False, 5, capability_tags=tags), lambda _: None)
+
+    opened = 'https://example.com/doc?id=37'
+    connector = 'https://example.net/record'
+    elsewhere = 'https://example.com/doc?id=38'
+    failed = 'https://example.com/failed'
+    browser_result = tools.ToolResult('browser', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'requested_url': failed, 'status': 'failed', 'read_kind': 'text'}],
+        'documents': [
+            {'url': opened, 'text': '観測 37', 'links': [{'url': elsewhere}]},
+            {'url': failed, 'text': 'Unconfirmed'},
+        ],
+    })
+    connector_result = tools.ToolResult('connector', 'fixture_connector', 'completed', {
+        'records': [{'id': 37, 'resolved_url': connector}],
+        'source_record_collections': [{
+            'path': ['records'], 'identity_fields': ['id'], 'observed_url_fields': ['resolved_url'],
+        }],
+    })
+    discovery_result = tools.ToolResult('search', 'web_search', 'completed', {
+        'result_kind': 'public_search_results', 'results': [{'url': elsewhere}],
+    })
+    content = '<html><body>' + ''.join(
+        f'<a href="{url}">出典</a>' for url in (opened, connector, elsewhere, failed)
+    ) + '</body></html>'
+    invocation = _invoke('file_write', {'path': str(tmp_path / '観測.html'), 'content': content})
+    class ProducerScope:
+        _delegate = registry
+
+        def get_spec(self, name):
+            raise KeyError(name)
+
+    # Source capabilities can be retired after the capture. Only the
+    # metadata path may see their previous native receipts.
+    bound = tools.with_observed_artifact_reference_urls(
+        invocation, [browser_result, connector_result, discovery_result], registry=ProducerScope())
+    assert set(bound.flow_context['_native_observed_reference_urls']) == {opened, connector}
+
+
+@pytest.mark.parametrize('marker', [True, False, 'unknown', None])
+def test_citation_attestation_uses_only_runtime_typed_conditional_observations(tmp_path, marker):
+    registry = tools.ToolRegistry()
+    registry.register(tools.ToolSpec('browser_run_task', 'Conditional browser reader', tools.ToolRiskLevel.LOW,
+        tools.ToolSideEffectClass.WRITE, False, 5, research_observation=lambda *_: True), lambda _: None)
+    opened, guessed = 'https://example.com/read', 'https://example.com/guessed'
+    result = tools.ToolResult('browser', 'browser_run_task', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'documents': [{'url': opened, 'text': '観測 37'}],
+        'content': f'Guessed destination {guessed}',
+        '_native_research_observation': True,
+    }, response_requirements={'_native_research_observation': marker})
+    invocation = _invoke('file_write', {'path': str(tmp_path / '観測.html'),
+        'content': f'<html><body><a href="{opened}">出典</a><a href="{guessed}">Fuente</a></body></html>'})
+    bound = tools.with_observed_artifact_reference_urls(invocation, [result], registry=registry)
+    assert bound.flow_context['_native_observed_reference_urls'] == ([opened] if marker is True else [])
+
+
+@pytest.mark.parametrize('mode', ['ordinary', 'required', 'scheduled', 'malformed', 'revision'])
+def test_html_draft_warns_without_weakening_strict_source_or_format_validation(tmp_path, mode):
+    registry = tools.ToolRegistry()
+    url = 'https://[bad-host/' if mode == 'malformed' else 'https://example.org/source'
+    path = tmp_path / 'draft.html'
+    if mode == 'revision':
+        path.write_text('Previous contents')
+    content = (f'<!doctype html><html><body><p>İnformación</p><a href="{url}">出典</a></BODY>'
+               '<script>const sample = "</body>";</script></html>')
+    invocation = ToolInvocation('write', 'file_write', 'web:draft', {'path': str(path), 'content': content},
+        flow_context={'scheduled_task_run': True} if mode == 'scheduled' else None)
+    results = [tools.ToolResult('scope', 'request_tool_scope', 'completed', {
+        'request_outcomes': {'outcomes': [{'id': 'source', 'kind': 'fact', 'required': True}]},
+    })] if mode == 'required' else []
+    invocation = tools.with_observed_artifact_reference_urls(invocation, results, registry=registry)
+    result = tools._build_file_write_handler(workspace_root=tmp_path)(invocation)
+    if mode == 'ordinary':
+        assert result.status == 'completed'
+        assert result.output['citation_warning']['urls'] == [url]
+        actual = path.read_text()
+        assert '<p>İnformación</p>' in actual and 'Unverified source links in this draft' in actual
+        assert f'<code>{url}</code>' in actual and actual.index('</aside>') < actual.index('</BODY>')
+    else:
+        assert result.status == 'failed' and result.output['reason'] == 'placeholder_source_urls'
+        assert path.read_text() == 'Previous contents' if mode == 'revision' else not path.exists()

@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import asyncio
+import httpx
 import pytest
 
 from nullion import discord_app
@@ -139,6 +140,75 @@ async def test_slack_message_uses_dispatch_model_and_sends_plain_reply(monkeypat
     assert tracker.calls[0][2]["model_client"] is service.model_client
     assert tracker.registration.waited
     assert tracker.registration.finished
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_outcome", ["accepted", "format_rejected", "unconfirmed", "missing_ack_id"])
+async def test_slack_native_table_uses_exact_thread_and_delivery_ack(monkeypatch, tmp_path, native_outcome):
+    tracker = FakeDispatchTracker()
+    markdown = "| 場所 | 営業時間 |\n| --- | --- |\n| 向日葵 | 午前9時 |"
+    fallback = "• 場所: 向日葵 · 営業時間: 午前9時"
+    native_posts = []
+    fallback_posts = []
+
+    async def no_attachments(*args, **kwargs):
+        return []
+
+    def prepare_reply(service, ingress, **kwargs):
+        assert ingress.delivery_target_id == "C1"
+        assert ingress.delivery_topic_id == "10.100"
+        assert ingress.message_id == "10.101"
+        return SimpleNamespace(reply=fallback, native_table_markdown=markdown,
+                               reply_already_sent=True, delivery_contract=None)
+
+    async def post_native(**kwargs):
+        native_posts.append(kwargs)
+        if native_outcome == "format_rejected":
+            return {"ok": False, "error": "invalid_blocks"}
+        if native_outcome == "unconfirmed":
+            raise httpx.ReadTimeout("Slack may already have accepted the message")
+        if native_outcome == "missing_ack_id":
+            return {"ok": True}
+        return {"ok": True, "ts": "10.120"}
+
+    async def say(text, **kwargs):
+        fallback_posts.append((text, kwargs))
+        return {"ok": True, "ts": "10.121"}
+
+    monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(slack_app, "GLOBAL_TURN_DISPATCH_TRACKER", tracker)
+    monkeypatch.setattr(slack_app, "_download_slack_attachments", no_attachments)
+    monkeypatch.setattr(slack_app, "handle_messaging_ingress_result", prepare_reply)
+
+    await handle_slack_message(
+        SimpleNamespace(model_client=object()),
+        NullionSettings(slack=SlackSettings(operator_user_id="U1")),
+        event={"user": "U1", "text": "営業時間一覧", "channel": "C1", "thread_ts": "10.100",
+               "event_ts": "10.102", "ts": "10.101"},
+        say=say,
+        client=SimpleNamespace(chat_postMessage=post_native),
+    )
+
+    assert native_posts == [{"channel": "C1", "thread_ts": "10.100", "text": fallback,
+                             "blocks": [{"type": "markdown", "text": markdown}],
+                             "unfurl_links": False, "unfurl_media": False}]
+    receipt, = messaging_adapters.list_platform_delivery_receipts()
+    assert receipt["target_id"] == "C1"
+    assert receipt["request_id"] == "10.102"
+    if native_outcome in {"unconfirmed", "missing_ack_id"}:
+        assert not fallback_posts
+        assert receipt["status"] == "unknown"
+        assert receipt["message_id"] is None
+    elif native_outcome == "format_rejected":
+        assert fallback_posts == [(fallback, {"thread_ts": "10.100"})]
+        assert receipt["status"] == "succeeded"
+        assert receipt["message_id"] == "10.121"
+        assert receipt["delivered_text"] == fallback
+    else:
+        assert not fallback_posts
+        assert receipt["status"] == "succeeded"
+        assert receipt["message_id"] == "10.120"
+        assert receipt["delivered_text"] == markdown
 
 
 @pytest.mark.asyncio

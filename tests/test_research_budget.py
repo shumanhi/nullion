@@ -27,6 +27,17 @@ def invoke(tools, number, arguments=None, principal='member', name='source_read'
     return tools.invoke(ToolInvocation(str(number), name, principal, arguments or {}))
 
 
+@pytest.mark.parametrize("setting,expected", [(None, 60.0), ("invalid", 60.0), ("45", 45.0)])
+def test_agent_model_attempt_timeout_default_and_override(monkeypatch, setting, expected):
+    from nullion.agent_orchestrator import _agent_model_timeout_seconds
+
+    if setting is None:
+        monkeypatch.delenv("NULLION_AGENT_MODEL_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("NULLION_AGENT_MODEL_TIMEOUT_SECONDS", setting)
+    assert _agent_model_timeout_seconds() == expected
+
+
 def test_native_limits_cannot_be_reset_by_multiple_programs_or_scope_upgrades(monkeypatch):
     monkeypatch.setenv('NULLION_RESEARCH_TOOL_CALLS', '3')
     tools, calls = registry()
@@ -42,6 +53,48 @@ def test_native_limits_cannot_be_reset_by_multiple_programs_or_scope_upgrades(mo
         assert denied.output['reason'] == 'research_budget_exhausted'
         assert budget.effort == 'standard' and len(calls) == 3
         assert invoke(tools, 5, name='local_write').status == 'completed'
+
+
+def test_mixed_write_meters_only_source_invocations_and_keeps_ordinary_actions(monkeypatch):
+    from nullion.research_budget import research_pause
+    from nullion.tools import tool_execution_remaining_seconds
+
+    monkeypatch.setenv('NULLION_RESEARCH_TOOL_CALLS', '2')
+    monkeypatch.setenv('NULLION_RESEARCH_SECONDS', '15')
+    tools, _ = registry()
+    deadlines = []
+    name = 'native_control'
+
+    def handle(invocation):
+        deadlines.append(tool_execution_remaining_seconds())
+        status = invocation.arguments.get('capture_status')
+        return ToolResult(invocation.invocation_id, name, 'completed', {'observation_status': status},
+                          response_requirements={'_native_research_observation': True})
+
+    spec = ToolSpec(name, 'External control', ToolRiskLevel.MEDIUM, ToolSideEffectClass.WRITE, True, 100,
+        research_observation=lambda arguments, result: arguments.get('observe') is True and (
+            result is None or result.output['observation_status'] == 'completed'))
+    tools.register(spec, handle)
+    with research_context() as budget:
+        budget.configure(tools, TurnToolScopeDecision(valid=True, requested_tool_names=(name,),
+            research_questions=('窓口の空き状況',)))
+        unobserved = invoke(tools, 1, name=name)
+        missed = invoke(tools, 2, {'observe': True, 'capture_status': 'failed'}, name=name)
+        captured = invoke(tools, 3, {'observe': True, 'capture_status': 'completed'}, name=name)
+        denied = invoke(tools, 4, {'observe': True}, name=name)
+        assert denied.output['reason'] == 'research_budget_exhausted'
+        assert invoke(tools, 5, name=name).status == 'completed'
+        assert budget.native_calls == 2 and spec.requires_approval
+        assert spec.side_effect_class is ToolSideEffectClass.WRITE
+        assert all(99 < value <= 100 for value in deadlines)
+        assert not unobserved.response_requirements and not missed.response_requirements
+
+        row = {'description': '窓口の空き状況', 'kind': 'fact', 'required': True, 'status': 'pending'}
+        assert research_pause(budget, outcomes={'fact': row}, results=[unobserved, missed], registry=tools) is None
+        assert research_pause(budget, outcomes={'fact': row}, results=[captured], registry=tools)['reason'] == 'native_call_limit'
+        options = {'tools': [{'name': name}], 'system': ''}
+        prepare_model_request(options, budget)
+        assert options['tools'] == [{'name': name}]
 
 
 def test_independent_batch_is_counted_before_any_of_its_items_execute(monkeypatch):
@@ -105,7 +158,7 @@ def test_fixed_workflow_scope_preserves_tools_permissions_and_accepts_structured
 
 
 @pytest.mark.parametrize('selected', ['local_write', 'source_read'])
-def test_artifact_generation_preserves_native_timeout_without_refunding_source_selection(monkeypatch, selected):
+def test_production_preserves_its_attempt_timeout_and_actual_research_elapsed(monkeypatch, selected):
     clock = [100.0]
     monkeypatch.setattr('nullion.research_budget.time.monotonic', lambda: clock[0])
     tools, _ = registry()
@@ -119,7 +172,8 @@ def test_artifact_generation_preserves_native_timeout_without_refunding_source_s
             clock[0] += 10
             return {'content':[{'type':'tool_use', 'name':selected, 'input':{}}]}
         call_model(provider, options, production=True)
-        assert budget.started == started + (10 if selected == 'local_write' else 0)
+        assert budget.started == started
+        assert budget.usage()['research_elapsed_ms'] == 10_000
 
 
 def test_model_attempts_transition_to_writing_with_a_reserved_timeout(monkeypatch):
@@ -135,6 +189,118 @@ def test_model_attempts_transition_to_writing_with_a_reserved_timeout(monkeypatc
         assert 0 < options['timeout'] <= 60
         assert 'unresolved' in options['system']
         assert invoke(tools, 2).status == 'failed'
+
+
+def test_answer_reserve_retains_slower_model_latency_and_preserves_production_tools(monkeypatch):
+    from nullion import research_budget
+
+    clock = [100.]
+    monkeypatch.setattr(research_budget, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setenv('NULLION_RESEARCH_WRITING_SECONDS', '60')
+    with research_context() as budget:
+        budget.activate()
+        assert budget.answer_seconds() == 30.
+        budget.model_returned(24.)
+        for _ in range(6):
+            budget.model_returned(1.)
+        budget.finish_research('native_call_limit')
+        clock[0] += 20.
+
+        def options():
+            return {'tools': [{'name': 'local_write'}], 'system': '', 'timeout': 45.}
+
+        working = options()
+        attempt = prepare_model_request(working, protect_answer=True)
+        assert attempt.phase == 'final_answer' and attempt.time_limit == 38.
+        assert working['timeout'] == 38.
+        clock[0] += 2.
+        answer = options()
+        assert prepare_model_request(answer, protect_answer=True).phase == 'final_answer'
+        assert answer['tools'] == [] and answer['timeout'] == 36.
+        assert 'Final answer pass.' in answer['system']
+        artifact = options()
+        attempt = prepare_model_request(artifact, protect_answer=True, production=True)
+        assert attempt.phase == 'writing' and attempt.time_limit is None
+        assert artifact['tools'] == [{'name': 'local_write'}] and artifact['timeout'] == 45.
+
+
+def test_uncooperative_client_without_timeout_cannot_spend_answer_reserve(monkeypatch):
+    from threading import Event
+
+    monkeypatch.setenv('NULLION_RESEARCH_WRITING_SECONDS', '4')
+    release = Event()
+
+    def provider(*, tools, system):
+        release.wait(6.)
+
+    with research_context() as budget:
+        budget.activate()
+        budget.finish_research('native_call_limit')
+        budget.model_returned(.1)
+        budget.writing_started -= .6
+        working = {'tools': [], 'system': ''}
+        attempt = prepare_model_request(working, protect_answer=True)
+        assert attempt.phase == 'writing' and 'timeout' not in working
+        try:
+            with pytest.raises(TimeoutError):
+                call_model(provider, working, time_limit=attempt.time_limit)
+            answer = {'tools': [], 'system': ''}
+            assert prepare_model_request(answer, protect_answer=True).phase == 'final_answer'
+            assert budget.writing_remaining() > 2.
+        finally:
+            release.set()
+
+
+def test_doctor_extension_retains_research_usage_and_renews_the_writing_attempt_window(monkeypatch):
+    from nullion.research_budget import approved_research_usage, suspended_research_usage
+
+    monkeypatch.setenv('NULLION_RESEARCH_WRITING_CALLS', '2')
+    with research_context() as budget:
+        budget.activate()
+        budget.model_calls = 5
+        budget.native_calls = 3
+        budget.model_returned(24.)
+        budget.finish_research('native_call_limit')
+        budget.writing_calls = 2
+        assert budget.exhausted_writer()
+        approved = approved_research_usage(budget.usage(), budget.limits(), 2)
+
+    with research_context() as resumed:
+        resumed.restore(suspended_research_usage(approved))
+        assert resumed.native_calls == 3 and resumed.model_calls == 5
+        assert resumed.writing_calls == 0 and resumed.answer_seconds() == 36.
+        resumed.finish_research('native_call_limit')
+        answer = {'tools': [], 'system': '', 'timeout': 60.}
+        attempt = prepare_model_request(answer, protect_answer=True)
+        assert attempt.phase == 'final_answer' and 57 < answer['timeout'] <= 58
+        assert resumed.writing_calls == 1
+
+
+@pytest.mark.parametrize('replacement', ['connection', 'credential', 'endpoint'])
+def test_late_mail_attachment_does_not_call_a_replaced_connection(monkeypatch, replacement):
+    from nullion import tools
+
+    old = SimpleNamespace(connection_id='original')
+    current = SimpleNamespace(connection_id='replacement') if replacement == 'connection' else old
+    monkeypatch.setattr(tools, '_connector_connection_for_invocation', lambda *_: current)
+    old_headers = {'Authorization': 'fixture-old'}
+    current_headers = {'Authorization': 'fixture-new'} if replacement == 'credential' else old_headers
+    monkeypatch.setattr(tools, '_connector_request_headers', lambda *_: current_headers)
+    old_base = 'https://connector.test/'
+    current_base = 'https://replacement.test/' if replacement == 'endpoint' else old_base
+    monkeypatch.setattr(tools, '_connector_allowed_base_urls', lambda *_: (current_base,))
+    monkeypatch.setattr(tools, '_connector_request_target', lambda *args, **kwargs: (current_base+'resource', None))
+    requested = []
+    monkeypatch.setattr(tools, '_build_web_fetch_opener', lambda: requested.append(True))
+    invocation = ToolInvocation('attachment', 'email_attachment_read', 'member',
+        {'message_id': 'fixture-message', 'attachment_id': 'fixture-file', 'provider_id': 'gmail'},
+        research_followup_metadata={'connection_binding': tools._mail_connection_binding(
+            tools._connector_connection_identity(old), old_headers, old_base+'resource', (old_base,))})
+    result = tools._build_connector_email_attachment_read_handler()(invocation)
+    assert result.status == 'failed' and result.output['reason'] == 'source_connection_changed'
+    assert result.output['message_id'] == 'fixture-message'
+    assert result.output['attachment_id'] == 'fixture-file'
+    assert not requested
 
 
 def test_request_snapshots_preserve_values_and_invalidate_after_write_and_between_requests():
@@ -174,14 +340,29 @@ def test_failed_read_is_not_cached():
         assert budget.native_calls == 2 and not budget.reads
 
 
-def test_remaining_source_time_clamps_the_actual_native_boundary():
+def test_old_countdown_cannot_shorten_the_registered_tool_timeout(monkeypatch):
+    from threading import Event
+
+    monkeypatch.setenv('NULLION_RESEARCH_SECONDS', '1')
+    release = Event()
     tools, _ = registry()
-    tools._handlers['source_read'] = lambda inv: (time.sleep(.2) or ToolResult(inv.invocation_id, inv.tool_name,'completed',{}))
+    tools.get_spec('source_read').timeout_seconds = .04
+
+    def stalled(invocation):
+        release.wait(1)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {})
+
+    tools._handlers['source_read'] = stalled
     with research_context() as budget:
-        budget.activate(); budget.started -= 74.97
-        started = time.monotonic(); result = invoke(tools, 1)
-        assert result.status == 'failed' and time.monotonic()-started < .15
-        assert budget.writing()
+        budget.activate()
+        budget.started -= 301
+        try:
+            result = invoke(tools, 1)
+            assert result.output['reason'] == 'handler_timeout'
+            assert result.output['timeout_seconds'] == .04
+            assert not budget.writing()
+        finally:
+            release.set()
 
 
 @pytest.mark.parametrize('production', [False, True])
@@ -195,24 +376,22 @@ def test_provider_attempt_timeout_preserves_remaining_research(production):
             with pytest.raises(TimeoutError):
                 call_model(lambda **kw: release.wait(1), {'timeout':.02}, production=production)
             assert time.monotonic()-started < .2 and not budget.writing()
-            assert budget.reason is None and budget.remaining() < 75
+            assert budget.reason is None
             assert call_model(lambda **kw: {'content':[]}, {'timeout':.02}, production=production) == {'content':[]}
         finally: release.set()
 
 
-def test_provider_ignoring_timeout_cannot_extend_total_research():
-    import threading
-    release = threading.Event()
+def test_model_attempt_keeps_its_timeout_after_the_former_deadline(monkeypatch):
+    monkeypatch.setenv('NULLION_RESEARCH_SECONDS', '1')
     with research_context() as budget:
-        budget.activate(); budget.started -= 74.98
-        try:
-            started = time.monotonic()
-            with pytest.raises(TimeoutError):
-                call_model(lambda **kw: release.wait(1), {'timeout':1})
-            assert time.monotonic()-started < .2 and budget.writing()
-            assert budget.remaining() == 0
-        finally:
-            release.set()
+        budget.activate()
+        budget.started -= 301
+        options = {'tools': [], 'timeout': .1}
+        attempt = prepare_model_request(options)
+        assert attempt.phase == 'research' and attempt.time_limit is None
+        assert options['timeout'] == .1
+        assert call_model(lambda **kw: {'content': []}, options) == {'content': []}
+        assert budget.model_calls == 1 and not budget.writing()
 
 
 def test_resume_restores_spent_work_without_counting_human_wait(monkeypatch):
@@ -291,6 +470,57 @@ def test_cancelled_model_call_returns_without_waiting_for_provider():
         finally: release.set()
 
 
+def test_wait_notice_does_not_interrupt_an_active_model_call(monkeypatch):
+    import threading
+    from nullion import research_budget
+
+    monkeypatch.setattr(research_budget, '_MODEL_SLOW_WAIT_NOTICE_SECONDS', 0)
+    release = threading.Event()
+    notices = []
+
+    def publish_notice():
+        notices.append('waiting')
+        release.set()
+
+    with research_context() as budget:
+        budget.activate()
+        assert call_model(lambda **kw: release.wait(2), {'timeout': 1}, on_slow_wait=publish_notice)
+    assert notices == ['waiting']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stalled', [False, True])
+async def test_delegated_model_research_keeps_its_individual_timeout(monkeypatch, stalled):
+    import asyncio
+
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+    from nullion.langchain_adapters import _call_nullion_model
+
+    monkeypatch.setenv('NULLION_RESEARCH_SECONDS', '1')
+    monkeypatch.setenv('NULLION_LANGCHAIN_MODEL_RETRIES', '1')
+    monkeypatch.setenv('NULLION_LANGCHAIN_MODEL_CALL_TIMEOUT_SECONDS', '.1')
+    visited = []
+
+    async def create(**options):
+        visited.append(options['system'])
+        if stalled:
+            await asyncio.Event().wait()
+        return {'content': [{'type': 'text', 'text': '確認済み'}]}
+
+    with research_context() as budget:
+        budget.activate()
+        budget.started -= 301
+        attempt = _call_nullion_model(SimpleNamespace(create=create), messages=[HumanMessage(content='確認')],
+            tools=(), default_max_tokens=None, message_types=(AIMessage, HumanMessage, SystemMessage, ToolMessage))
+        if stalled:
+            with pytest.raises(TimeoutError):
+                await attempt
+        else:
+            assert (await attempt)['content'][0]['text'] == '確認済み'
+        assert len(visited) == 1 and '"phase": "research"' in visited[0]
+        assert budget.model_calls == 1 and not budget.writing()
+
+
 @pytest.mark.asyncio
 async def test_delegated_writer_limit_cannot_be_reported_as_success(monkeypatch):
     from nullion.deep_agent_runner import DeepAgentMiniAgentRunner
@@ -307,22 +537,127 @@ async def test_delegated_writer_limit_cannot_be_reported_as_success(monkeypatch)
     assert result.report_presentation['fulfillment_satisfied'] is False
 
 
-def test_first_required_read_retains_time_when_other_sources_are_unattempted(monkeypatch):
-    from nullion.research_budget import source_timeout
-
-    clock = [0.0]
-    monkeypatch.setattr('nullion.research_budget.time.monotonic', lambda: clock[0])
-    monkeypatch.setenv('NULLION_RESEARCH_SECONDS', '75')
+def test_optional_repeated_read_leaves_call_slots_for_required_sources(monkeypatch):
+    monkeypatch.setenv('NULLION_RESEARCH_TOOL_CALLS', '3')
     tools, _ = registry()
-    spec = tools.get_spec('source_read')
-
     with research_context() as budget:
         budget.activate()
         budget.required_sources = {'source_read', 'message_detail', 'calendar_source'}
-        clock[0] = 63.0
-        assert source_timeout(spec) == pytest.approx(7.2)
         result = invoke(tools, 1)
         assert result.status == 'completed'
         repeated = invoke(tools, 2)
         assert repeated.output['reason'] == 'research_reserved_for_required_sources'
         assert repeated.output['unattempted_required_source_tools'] == ['calendar_source', 'message_detail']
+
+
+def test_resumed_budget_does_not_reserve_a_call_for_a_retained_completed_source():
+    from nullion.research_budget import approved_research_usage
+
+    tools, _ = registry()
+    tools.register(ToolSpec('second_read', 'Read another source', ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+                            False, 5, capability_tags=('web',)), lambda invocation: None)
+    decision = TurnToolScopeDecision(valid=True, research_questions=('料金',),
+                                    required_tool_names=('source_read', 'second_read'))
+    tools.turn_tool_scope_decision = decision
+    with research_context() as first:
+        first.configure(tools, decision)
+        assert first.source_reservation('second_read') == ['source_read']
+        receipt = invoke(tools, 1)
+        usage = approved_research_usage(first.usage(), first.limits(), 2)
+    with research_context() as resumed:
+        resumed.restore(usage)
+        resumed.restore_sources(tools, [receipt])
+        assert resumed.source_reservation('second_read') == []
+        assert resumed.questions == ('料金',)
+        assert resumed.native_calls == 1
+
+
+def test_standard_research_defaults_and_operator_overrides(monkeypatch):
+    monkeypatch.delenv("NULLION_RESEARCH_TOOL_CALLS", raising=False)
+    monkeypatch.delenv("NULLION_RESEARCH_MODEL_CALLS", raising=False)
+    monkeypatch.delenv("NULLION_RESEARCH_SECONDS", raising=False)
+    assert ResearchBudget().limits() == {"native_calls": 48, "model_calls": 16}
+    assert ResearchBudget(effort="extended").limits() == {"native_calls": 96, "model_calls": 32}
+    monkeypatch.setenv("NULLION_RESEARCH_TOOL_CALLS", "12")
+    monkeypatch.setenv("NULLION_RESEARCH_MODEL_CALLS", "7")
+    assert ResearchBudget().limits() == {"native_calls": 12, "model_calls": 7}
+
+
+@pytest.mark.parametrize("reason", ["model_call_limit", "native_call_limit"])
+def test_budget_pause_requires_pending_facts_and_a_viable_source(reason):
+    from nullion.research_budget import research_pause
+
+    registry = ToolRegistry()
+    name = "source_read"
+    registry.register(ToolSpec(name, "Read", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 3,
+        capability_tags=("web",)), lambda invocation: None)
+    budget = ResearchBudget()
+    budget.activate()
+    budget.source_names.add(name)
+    budget.finish_research(reason)
+    receipt = ToolResult("prior-read", name, "completed", {"value": 37})
+    row = {"description": "Résultat du deuxième lot", "kind": "fact", "required": True, "status": "pending"}
+
+    summary = research_pause(budget, outcomes={"fact": row}, results=[receipt], registry=registry)
+    assert summary["reason"] == reason and summary["remaining"] == [row["description"]]
+    assert research_pause(budget, outcomes={"fact": row}, results=[receipt],
+        registry=registry, unavailable=[name]) is None
+    for status in ("verified", "blocked"):
+        assert research_pause(budget, outcomes={"fact": {**row, "status": status}},
+            results=[receipt], registry=registry) is None
+
+
+@pytest.mark.parametrize('legacy_deadline', [1, 2])
+def test_resuming_legacy_deadline_reopens_research_and_keeps_call_counts(legacy_deadline):
+    from nullion.research_budget import suspended_research_usage
+
+    tools, _ = registry()
+    usage = suspended_research_usage({
+        'research_effort_scale': 2, 'research_elapsed_ms': 310_000,
+        'research_followup_deadline': legacy_deadline, 'research_writing_phase': 1, 'research_writing_calls': 2,
+        'research_native_calls': 5, 'research_model_calls': 7,
+        'research_approved_native_calls': 192, 'research_approved_model_calls': 64,
+        'research_approved_seconds': 300,
+    })
+    assert 'research_followup_deadline' not in usage and 'research_approved_seconds' not in usage
+    with research_context() as budget:
+        budget.restore(usage)
+        assert not budget.writing() and budget.writing_calls == 0
+        assert budget.limits() == {'native_calls': 192, 'model_calls': 64}
+        assert invoke(tools, 6).status == 'completed'
+        assert (budget.native_calls, budget.model_calls) == (6, 7)
+        budget.finish_research('native_call_limit')
+        prepare_model_request({'tools': []})
+        usage.update(budget.usage())
+    with research_context() as resumed:
+        resumed.restore(usage)
+        assert resumed.writing() and resumed.writing_calls == 1
+        assert (resumed.native_calls, resumed.model_calls) == (6, 7)
+
+
+def test_next_writing_attempt_uses_the_same_reserve_and_call_limit(monkeypatch):
+    monkeypatch.setenv('NULLION_RESEARCH_WRITING_SECONDS', '60')
+    monkeypatch.setenv('NULLION_RESEARCH_WRITING_CALLS', '8')
+    budget = ResearchBudget(writing_calls=2)
+    assert budget.discretionary_writing_seconds(60, 45, next_attempt=True) == 28
+    assert budget.discretionary_writing_seconds(21, 45, next_attempt=True) is None
+    budget.writing_calls = 7
+    assert budget.discretionary_writing_seconds(60, 45) == 28
+    assert budget.discretionary_writing_seconds(60, 45, next_attempt=True) is None
+
+
+def test_short_writing_attempt_goes_directly_to_answer(monkeypatch):
+    monkeypatch.setenv('NULLION_RESEARCH_WRITING_SECONDS', '60')
+    budget = ResearchBudget(model_latency_high_water=11.)
+    budget.activate()
+    budget.finish_research('model_call_limit')
+    budget.writing_started -= 21.
+    options = {'tools': [{'name': 'inspect_retained_evidence'}], 'system': '', 'timeout': 60.}
+    attempt = prepare_model_request(options, budget, protect_answer=True)
+    assert attempt.phase == 'final_answer'
+    assert 36 < options['timeout'] <= 37
+    assert options['tools'] == []
+    action = {'tools': [{'name': 'local_action'}], 'system': '', 'timeout': 60.}
+    attempt = prepare_model_request(action, budget, protect_answer=True, required_action=True)
+    assert attempt.phase == 'writing' and 6 < action['timeout'] <= 7
+    assert action['tools'] == [{'name': 'local_action'}]

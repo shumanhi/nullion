@@ -5,6 +5,7 @@ import hashlib
 import json
 
 STREAK_LIMIT = 12
+FAILURE_STREAK_LIMIT = 3
 
 @dataclass(frozen=True)
 class CronNotice:
@@ -23,15 +24,40 @@ ISSUES = {
     'incomplete': 'The check did not produce a verified, complete outcome. No more specific cause was recorded.',
 }
 
+def scheduled_check_summary(facts: dict, next_check: str) -> str:
+    if facts.get('state') == 'running':
+        return 'A check is in progress.'
+    if not facts.get('next_check_at'):
+        return 'The next check time is not available.'
+    if facts.get('next_check_due'):
+        return f'Check due since {next_check}.'
+    return f'Next scheduled check: {next_check}.'
+
+
+def cron_recovery_notice(*, label: str, outcome: str, completed_at: str) -> str:
+    from nullion.chat_text import UserMessage, render_user_message
+
+    result = {
+        "no_match": "Nothing met the saved conditions.",
+        "match": "A match met the saved conditions.",
+    }.get(outcome)
+    return render_user_message(UserMessage(
+        kind="success",
+        summary=f'"{label}" recovered. A verified check completed at {completed_at}.',
+        paragraphs=(result,) if result else (),
+        footer="The scheduled task is still enabled.",
+    ))
+
+
 def cron_notice(job, facts: dict, *, label: str, schedule: str, last_success: str, next_check: str) -> CronNotice | None:
     from nullion.chat_text import UserMessage, ReplySection, render_user_message
-    if not job.enabled or facts.get('state') in {'running','waiting_for_approval','cancelled'}:
+    if not job.enabled or facts.get('state') in {'waiting_for_approval','cancelled'}:
         return None
     limit = facts.get('doctor_streak_limit',STREAK_LIMIT)
     failed = int(facts.get('consecutive_failures',0))
     empty = int(facts.get('consecutive_no_matches',0))
-    next_label = 'Scheduled check (overdue)' if facts.get('overdue') else 'Next scheduled check'
-    if failed >= limit:
+    timing = scheduled_check_summary(facts, next_check)
+    if failed >= facts.get('doctor_failure_streak_limit', limit):
         kind='failure';episode=facts.get('failure_since')
         review_unavailable = facts.get('last_issue') in {'review_timeout', 'review_unavailable'}
         summary = (f'"{label}" has not reached verified completion in its last {failed} runs.' if review_unavailable else
@@ -41,18 +67,21 @@ def cron_notice(job, facts: dict, *, label: str, schedule: str, last_success: st
         advice = ('The review needs a successful retry before completion can be confirmed. Source access may still have separate limitations.'
             if review_unavailable else
             'No repair has been confirmed. Review its source access, permissions, and task settings if the problem continues.')
-        text=render_user_message(UserMessage(kind='warning',
+        if facts.get('state') == 'running' and not review_unavailable:
+            advice = ''
+        text=render_user_message(UserMessage(kind='error',
             summary=summary,
             sections=(ReplySection('Latest recorded problem', paragraphs=(
                 ISSUES.get(facts.get('last_issue'), ISSUES['incomplete']),)),),
-            footer=f'Last successful check: {last_success}.\nThe task remains enabled. {next_label}: {next_check}. '
-                + advice))
-    elif empty >= limit:
+            footer=f'Last successful check: {last_success}.\nThe task remains enabled. {timing}'
+                + (f' {advice}' if advice else '')))
+    elif (empty >= limit and facts.get('state') != 'running'
+            and (getattr(job, 'artifact_delivery_options', {}) or {}).get('tracker_no_match_notifications') is True):
         kind='no_match';episode=facts.get('no_match_since')
         text=render_user_message(UserMessage(kind='update',
             summary=f'I checked "{label}" {empty} consecutive times successfully. No match met its saved conditions.',
             paragraphs=(f'The tracker is still active. Schedule: {schedule}.',),
-            footer=f'Latest successful check: {last_success}. {next_label}: {next_check}.\n'
+            footer=f'Latest successful check: {last_success}. {timing}\n'
                 'I will alert you when a verified match is found. This is one status notice for this streak.'))
     else:
         return None
@@ -62,7 +91,7 @@ def cron_notice(job, facts: dict, *, label: str, schedule: str, last_success: st
 
 
 def sync_cron_doctor_action(runtime, job, facts: dict, notice: CronNotice | None, *, scope: str) -> None:
-    """Persist one actionable Doctor incident; resolve silently on verified success."""
+    """Persist one actionable Doctor incident and resolve it on verified success."""
     from nullion.doctor_actions import create_doctor_action
     from dataclasses import asdict
     changed=False

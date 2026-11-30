@@ -11,7 +11,9 @@ from tests.workflow_provider_protocol import workflow_provider_reply
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Native PDF boundary in Docker')
 
 
-def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_arguments=None):
+def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_arguments=None,
+                     expected_repair_reason='html_pdf_unplaced_media', code_mode_budget_repair=False,
+                     repair_after_final_answer=False):
     from fastapi.testclient import TestClient
     from playwright.sync_api import sync_playwright
     from nullion import web_app
@@ -21,6 +23,8 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
     runtime = setup_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv('NULLION_CHAT_STARTUP_WARMUP', '0')
     monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'off')
+    if code_mode_budget_repair:
+        monkeypatch.setenv('NULLION_CODE_MODE', 'on')
     with sync_playwright() as playwright:
         monkeypatch.setenv('NULLION_CHROMIUM_EXECUTABLE', playwright.chromium.executable_path)
     cid = 'web:pagination-' + label
@@ -31,10 +35,12 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
         result = native(invocation)
         if result.output.get('reason') == 'html_pdf_unplaced_media':
             assert not output.exists() and not result.output.get('artifact_paths')
-        receipts.append(result); return result
+        receipts.append(result)
+        return result
+
     registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
     registry.register(ToolSpec('pdf_create', 'Create a local PDF report', ToolRiskLevel.LOW,
-                              ToolSideEffectClass.WRITE, False, 30), create)
+                              ToolSideEffectClass.WRITE, False, 30, code_mode_allowed=True), create)
     class Provider:
         phase = 0
         def create(self, **kwargs):
@@ -48,25 +54,67 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
             if self.phase == 1:
                 return tool_response('request_tool_scope', {'capabilities': ['local_files'],
                     'tool_names': ['pdf_create'], 'required_tool_names': ['pdf_create'], 'artifact_extensions': ['.pdf']})
-            if self.phase == 2:
-                return tool_response('pdf_create', {'output_path': str(output), **arguments})
-            if self.phase == 3 and repair_arguments is not None:
-                return tool_response('pdf_create', {'output_path': str(output), **repair_arguments})
-            assert self.phase == (4 if repair_arguments is not None else 3), receipts
+            repair_phase = 4 if repair_after_final_answer else 3
+            if repair_after_final_answer and self.phase == 3:
+                return text_response('Listo.')
+            if self.phase == 2 or (self.phase == repair_phase and repair_arguments is not None):
+                if repair_after_final_answer and self.phase == repair_phase:
+                    assert any("Render one layout repair" in block.get("text", "")
+                               for message in kwargs["messages"] for block in message["content"])
+                if code_mode_budget_repair:
+                    from nullion.research_budget import current_budget
+                    budget = current_budget()
+                    assert budget is not None
+                    if self.phase == 2:
+                        budget.activate()
+                        budget.finish_research('model_call_limit')
+                        budget.writing_calls = 100
+                    else:
+                        assert budget.exhausted_writer()
+                        assert any("Render one layout repair" in block.get("text", "")
+                                   for message in kwargs["messages"] for block in message["content"])
+                inputs = {'output_path': str(output), **(arguments if self.phase == 2 else repair_arguments)}
+                if code_mode_budget_repair and 'code_mode' in names:
+                    program = f"created = call_tool('pdf_create', {inputs!r})\n"
+                    if self.phase == 3:
+                        duplicate = {**inputs, 'text_pages': ['別の内容']}
+                        program += (f"duplicate = call_tool('pdf_create', {duplicate!r}, on_error='return')\n"
+                                    "assert duplicate['output']['reason'] == 'pdf_page_repair_scope_mismatch'\n"
+                                    "assert duplicate['output']['executed'] is False\n")
+                    result = tool_response('code_mode', {'tool_names': ['pdf_create'],
+                        'code': program + "created['output']"})
+                else:
+                    assert not code_mode_budget_repair or self.phase == 3, names
+                    result = tool_response('pdf_create', inputs)
+                result['content'][0]['id'] = f"pdf-production-{self.phase}"
+                return result
+            assert self.phase == (repair_phase + 1 if repair_arguments is not None else 3), receipts
+            if code_mode_budget_repair:
+                assert 'request_tool_scope' in names, names
             return text_response('Listo.\nMEDIA:' + str(output))
     model = Provider(); runtime.model_client = model
     with TestClient(web_app.create_app(runtime, orchestrator=AgentOrchestrator(model_client=model), registry=registry)) as api:
         response = api.post('/api/chat', json={'text': 'Prepara el informe PDF adjunto.', 'conversation_id': cid}).json()
         assert len(receipts) == (2 if repair_arguments is not None else 1) and receipts[-1].status == 'completed', (response, receipts)
         if repair_arguments is not None:
-            assert receipts[0].status == 'failed' and receipts[0].output['reason'] == 'html_pdf_unplaced_media'
+            assert receipts[0].status == 'failed' and receipts[0].output['reason'] == expected_repair_reason
         assert len(response.get('artifacts', [])) == 1, response
         downloaded = api.get(response['artifacts'][0]['url'])
         assert downloaded.status_code == 200 and downloaded.content == output.read_bytes()
         turn = next(event for event in reversed(runtime.store.list_conversation_events(cid))
                     if event.get('event_type') == 'conversation.chat_turn')
         assert turn['response_fulfilled'] is True, turn
-        assert [result for result in turn['tool_results'] if result['tool_name'] == 'pdf_create'][-1]['status'] == 'completed'
+        if code_mode_budget_repair:
+            stopped = next(row for row in turn['tool_results'] if row['tool_name'] == 'code_mode'
+                           and row['status'] == 'failed')
+            assert stopped['output']['stopped_native_operation_id'] == receipts[0].invocation_id
+            assert model.phase == 4
+            duplicate = next(row for row in turn['tool_results'] if row['tool_name'] == 'pdf_create'
+                             and row['output'].get('reason') == 'pdf_page_repair_scope_mismatch')
+            assert duplicate['output']['executed'] is False
+        native = [row for row in turn['tool_results'] if row['tool_name'] == 'pdf_create'
+                  and row['output'].get('executed') is not False]
+        assert native[-1]['status'] == 'completed'
     receipt = dict(receipts[-1].output)
     if repair_arguments is not None: receipt['prior_failure'] = receipts[0].output
     return downloaded.content, receipt
@@ -143,6 +191,51 @@ def test_explicit_section_boundaries_are_preserved_without_shrinking(tmp_path, m
     assert 'UNO' in pages[0]['text'] and 'DEUX' not in pages[0]['text'] and 'DEUX' in pages[1]['text']
     assert receipt['pagination'] == 'pages'
     assert min(c['size'] for p in pages for c in p['chars'] if c['text'].strip()) >= 10
+
+
+@pytest.mark.parametrize("code_mode_budget_repair", [False, True], ids=["direct", "code-mode-soft-limit"])
+def test_wrong_page_count_repair_delivers_only_the_corrected_pdf(tmp_path, monkeypatch, code_mode_budget_repair):
+    from nullion.tool_repair_contract import tool_repair_kind
+
+    label = "typed-page-repair-code-mode" if code_mode_budget_repair else "typed-page-repair"
+    data, receipt = _download_report(tmp_path, monkeypatch, {
+        "text_pages": ["Contenido A", "Contenido B"], "expected_page_count": 1,
+    }, label=label, repair_arguments={
+        "text_pages": ["Contenido A\n\nContenido B"], "expected_page_count": 1,
+    }, expected_repair_reason="artifact_page_count_mismatch", code_mode_budget_repair=code_mode_budget_repair)
+    pages = _inspect(data, label)
+    assert len(pages) == 1 and all(value in pages[0]["text"] for value in ("Contenido A", "Contenido B"))
+    from nullion.tools import ToolResult
+    failed = ToolResult("wrong-page-count", "pdf_create", "failed", receipt["prior_failure"])
+    assert tool_repair_kind(failed) == "repair_existing_artifact"
+
+
+def test_delivery_attempt_repairs_required_pdf_before_publication(tmp_path, monkeypatch):
+    data, receipt = _download_report(tmp_path, monkeypatch, {
+        "text_pages": ["Contenido A", "Contenido B"], "expected_page_count": 1,
+    }, label="repair-before-delivery", repair_arguments={
+        "text_pages": ["Contenido A\n\nContenido B"], "expected_page_count": 1,
+    }, expected_repair_reason="artifact_page_count_mismatch", repair_after_final_answer=True)
+    page, = _inspect(data, "repair-before-delivery")
+    assert "Contenido A" in page["text"] and "Contenido B" in page["text"]
+    assert receipt["prior_failure"]["page_count"] == 2
+
+
+def test_modest_overflow_fits_authored_flyer_without_clipping(tmp_path, monkeypatch):
+    markup = (
+        '<main style="font-size:16pt"><h1>Festival del barrio</h1>'
+        '<section style="height:460px">Programa de la tarde</section>'
+        '<section style="height:460px">Detalles de acceso</section>'
+        '<p>Entrada gratuita hasta las 21:00.</p></main>'
+    )
+    data, receipt = _download_report(tmp_path, monkeypatch, {
+        "html_pages": [markup], "expected_page_count": 1,
+    }, label="fit-authored-flyer")
+    page, = _inspect(data, "fit-authored-flyer")
+    assert receipt["pagination_receipt"]["overflow"] == "fit_to_requested_pages"
+    for line in ("Festival del barrio", "Programa de la tarde", "Detalles de acceso", "Entrada gratuita"):
+        assert line in page["text"]
+    assert min(c["size"] for c in page["chars"] if c["text"].strip()) >= 10
 
 
 def test_oversized_exact_page_constraint_is_repairable_without_losing_content(tmp_path, monkeypatch):
@@ -315,3 +408,156 @@ def test_typed_paper_size_cannot_be_silently_scaled_by_authored_page_rules(tmp_p
     assert min(c['size'] for c in pages[0]['chars'] if c['text'].strip()) >= 11.9
     assert min(c['top'] - c['bottom'] for c in pages[0]['chars'] if c['text'] in 'PAPER') >= 7.8
     assert min(c['left'] for c in pages[0]['chars'] if c['text'].strip()) < 35  # fixed .42in margin
+
+
+@pytest.mark.parametrize('scenario', ['one_selected', 'unique_pending', 'two_pending', 'missing_file',
+    'duplicate_binding', 'distinct_formats'])
+def test_selected_package_validates_pending_file_bindings(tmp_path, monkeypatch, scenario):
+    from fastapi.testclient import TestClient
+    from nullion import web_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
+    from nullion.tools import _build_file_write_handler, _build_pdf_create_handler
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'off')
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
+    cid = 'web:artifact-outcome-package'
+    root = artifact_root_for_principal(cid)
+    root.mkdir(parents=True, exist_ok=True)
+    keys = ('informe', 'anexo') if scenario == 'distinct_formats' else ('informe', 'anexo', 'borrador')
+    paths = {key: root / f'{key}.pdf' for key in keys}
+    if scenario == 'distinct_formats':
+        paths['anexo'] = paths['anexo'].with_suffix('.csv')
+    outcome_keys = ('informe',) if scenario == 'one_selected' else ('informe', 'anexo')
+    final_names = {paths[key].name for key in outcome_keys}
+    formats = list(dict.fromkeys(path.suffix for path in paths.values()))
+    producers = ['pdf_create', 'file_write'] if scenario == 'distinct_formats' else ['pdf_create']
+    native = _build_pdf_create_handler(tmp_path, allowed_roots=[tmp_path])
+    receipts = {}
+
+    def create(invocation):
+        result = native(invocation)
+        if result.status == 'completed':
+            receipts[Path(result.output['artifact_path']).stem] = result
+        return result
+
+    registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
+    registry.register(ToolSpec('pdf_create', 'Create a local PDF', ToolRiskLevel.LOW,
+                              ToolSideEffectClass.WRITE, False, 30), create)
+    if 'file_write' in producers:
+        registry.register(ToolSpec('file_write', 'Write CSV', ToolRiskLevel.LOW,
+                                  ToolSideEffectClass.WRITE, False, 15),
+                          _build_file_write_handler(tmp_path, allowed_roots=[tmp_path]))
+
+    class Provider:
+        phase = 0
+
+        def create(self, **kwargs):
+            from json import JSONDecoder
+
+            from nullion.agent_orchestrator import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+
+            protocol = workflow_provider_reply(kwargs)
+            if protocol is not None:
+                return protocol
+            names = {tool['name'] for tool in kwargs.get('tools', [])}
+            if 'select_attachment_format' in names:
+                return tool_response('select_attachment_format', {'extension': '.pdf', 'confidence': 1})
+            if 'select_artifact_delivery' in names:
+                text = kwargs['messages'][0]['content'][0]['text']
+                candidates, _ = JSONDecoder().raw_decode(text.split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].lstrip())
+
+                wanted = {paths['anexo'].name} if scenario == 'missing_file' else final_names
+                selection = {Path(row['filename']).stem: row['candidate_id'] for row in candidates
+                             if row['filename'] in wanted}
+                bindings = []
+                if scenario in {'two_pending', 'duplicate_binding', 'distinct_formats'}:
+                    bindings = [{'outcome_id': key, 'candidate_id': selection[key]} for key in ('informe', 'anexo')]
+                    if scenario == 'duplicate_binding':
+                        bindings[1]['candidate_id'] = bindings[0]['candidate_id']
+                return tool_response('select_artifact_delivery', {
+                    'status': 'selected', 'selected_ids': list(selection.values()),
+                    'required_html_variants': [], 'artifact_outcome_bindings': bindings,
+                    'reason': 'Selección final.'})
+            if not names:
+                return text_response('{}')
+            self.phase += 1
+            if self.phase == 1:
+                return tool_response('request_tool_scope', {'capabilities': ['local_files'],
+                    'tool_names': producers, 'artifact_extensions': formats,
+                    'required_outcomes': [{'id': key, 'kind': 'artifact', 'description': f'Entregar {paths[key].name}'}
+                                          for key in outcome_keys]})
+            if 2 <= self.phase < 2 + len(keys):
+                key = keys[self.phase - 2]
+                path = paths[key]
+                if path.suffix == '.csv':
+                    reply = tool_response('file_write', {'path': str(path), 'content': 'Nombre,Valor\nCedar,37\n'})
+                else:
+                    reply = tool_response('pdf_create', {'output_path': str(path), 'text_pages': [key]})
+                reply['content'][0]['id'] = f'package-{key}'
+                return reply
+            if self.phase == 5 and scenario in {'unique_pending', 'missing_file'}:
+                receipt = receipts['informe']
+                reply = tool_response('request_tool_scope', {'capabilities': ['local_files'],
+                    'outcome_updates': [{'id': 'informe', 'status': 'verified', 'evidence': [{
+                        'invocation_id': receipt.invocation_id, 'json_pointer': '/artifact_path',
+                        'value': str(paths['informe'])}]}]})
+                reply['content'][0]['id'] = 'package-bind-first'
+                return reply
+            return text_response('Los archivos están preparados.\n' + '\n'.join(
+                'MEDIA:' + str(paths[key]) for key in keys))
+
+    model = Provider()
+    runtime.model_client = model
+    with TestClient(web_app.create_app(runtime, orchestrator=AgentOrchestrator(model_client=model), registry=registry)) as api:
+        prompt = 'Crea y adjunta ' + ' y '.join(paths[key].name for key in outcome_keys) + '.'
+        response = api.post('/api/chat', json={'text': prompt, 'conversation_id': cid})
+        assert response.status_code == 200
+        result = response.json()
+        turn = next(event for event in reversed(runtime.store.list_conversation_events(cid))
+                    if event.get('event_type') == 'conversation.chat_turn')
+        complete_package = scenario in {'one_selected', 'unique_pending', 'two_pending', 'distinct_formats'}
+        assert turn['response_fulfilled'] is complete_package, (result, turn)
+        if complete_package:
+            assert {row['name'] for row in result['artifacts']} == final_names
+            for row in result['artifacts']:
+                assert api.get(row['url']).content == paths[Path(row['name']).stem].read_bytes()
+
+
+@pytest.mark.parametrize('operation', ['pdf_create', 'pdf_edit'])
+def test_rejected_pdf_replacement_preserves_verified_file_and_producer(tmp_path, monkeypatch, operation):
+    from playwright.sync_api import sync_playwright
+    from nullion.artifact_lifecycle import filter_delivery_paths
+    from nullion.tools import ToolInvocation, _build_pdf_create_handler, _build_pdf_edit_handler
+
+    with sync_playwright() as playwright:
+        monkeypatch.setenv('NULLION_CHROMIUM_EXECUTABLE', playwright.chromium.executable_path)
+    target = tmp_path / 'informe.pdf'
+    create = _build_pdf_create_handler(tmp_path)
+    first = create(ToolInvocation('initial', 'pdf_create', 'operator', {
+        'output_path': str(target), 'text_pages': ['Contenido original'], 'expected_page_count': 1}))
+    assert first.status == 'completed'
+    original_bytes = target.read_bytes()
+    if operation == 'pdf_edit':
+        handler = _build_pdf_edit_handler(tmp_path)
+        arguments = {'input_path': str(target), 'append_text_pages': ['Apéndice']}
+    else:
+        handler = create
+        arguments = {'text_pages': ['Primero', 'Segundo']}
+    rejected = handler(ToolInvocation('invalid', operation, 'operator', {
+        **arguments, 'output_path': str(target), 'expected_page_count': 1}))
+    assert rejected.status == 'failed' and rejected.output['reason'] == 'artifact_page_count_mismatch'
+    assert rejected.output['previous_output_preserved'] is True
+    assert rejected.output['path'] == rejected.output['recovery']['path'] == str(target)
+    assert not rejected.output.get('artifact_paths')
+    assert target.read_bytes() == original_bytes
+    assert filter_delivery_paths([str(target)], [first, rejected]) == [str(target)]
+    assert not list(tmp_path.glob('.nullion-pdf-*.pdf'))
+
+    replaced = handler(ToolInvocation('corrected', operation, 'operator', {
+        **arguments, 'output_path': str(target), 'expected_page_count': 2}))
+    assert replaced.status == 'completed' and replaced.output['artifact_paths'] == [str(target)]
+    assert target.read_bytes() != original_bytes
+    assert filter_delivery_paths([str(target)], [first, rejected, replaced]) == [str(target)]

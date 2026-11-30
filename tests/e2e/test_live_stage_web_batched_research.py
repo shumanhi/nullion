@@ -107,6 +107,62 @@ def test_live_comparison_uses_visible_quantities_without_an_extra_tool_round(liv
     record_property('comparison_latency_ms', elapsed)
 
 
+def _snapshot_proves_party_size_at_observed_slots(results):
+    import re
+
+    native = {row['invocation_id']: row for row in results if row['status'] == 'completed'
+              and row['tool_name'].startswith('browser_')}
+    model_views = {
+        view['invocation_id']: view['output']
+        for result in results if result['tool_name'] == 'code_mode' and result['status'] == 'completed'
+        for view in (result.get('output') or {}).get('native_observations', ())
+        if view.get('invocation_id') in native and view.get('tool_name') == native[view['invocation_id']]['tool_name']
+        and isinstance(view.get('output'), dict)
+    }
+    party_sources, slot_sources = set(), set()
+    page_by_session = {}
+    epochs = {}
+    requested_slots = {'5:30 PM', '6:00 PM', '6:30 PM'}
+
+    def field(output, key):
+        if key in output:
+            return output[key]
+        prefix = (output.get('preview') or '')
+        match = re.search(r'"' + key + r'"\s*:\s*', prefix)
+        if match:
+            try:
+                return json.JSONDecoder().raw_decode(prefix[match.end():])[0]
+            except ValueError:
+                pass
+        return None
+
+    for invocation_id, row in native.items():
+        output = row.get('output') or {}
+        view = model_views.get(invocation_id, output)
+        snapshot = view.get('snapshot') or {}
+        session = field(output, 'session_id') or view.get('session_id')
+        if not session:
+            continue
+        page = field(output, 'page_url') or view.get('page_url') or snapshot.get('url') or page_by_session.get(session)
+        if row['tool_name'] == 'browser_navigate' or (page and page != page_by_session.get(session)):
+            epochs[session] = epochs.get(session, 0) + 1
+        page_by_session[session] = page
+        source = (session, page, epochs.get(session, 0))
+        if not page:
+            continue
+        controls = snapshot.get('control_selections') or field(output, 'control_selections') or []
+        if any(control.get('label', '').casefold().startswith('party size')
+               and control.get('selected_option_text') == '2 people' for control in controls):
+            party_sources.add(source)
+        if row['tool_name'] == 'browser_find':
+            elements = output.get('elements') or ()
+        else:
+            elements = snapshot.get('elements') or ()
+        if any(element.get('tag') in {'a', 'button'} and element.get('text') in requested_slots for element in elements):
+            slot_sources.add(source)
+    return bool(party_sources & slot_sources)
+
+
 def test_live_availability_reconsiders_sources_before_giving_up(live_web, record_property):
     page, frames, errors, database, conversation, base = live_web
     started = datetime.now(timezone.utc).isoformat()
@@ -126,9 +182,21 @@ def test_live_availability_reconsiders_sources_before_giving_up(live_web, record
         'couldn’t verify', "couldn't verify", 'could not verify', 'unable to verify',
         'couldn’t confirm', "couldn't confirm", 'could not confirm', 'no verified availability',
     )), response
-    source_text = json.dumps([r.get('output', {}) for r in results], ensure_ascii=False)
-    assert any(value in source_text for value in ('6:00', '5:30', '6:30')), source_text[-2000:]
-    assert month_day in source_text and 'for a party of 2' in source_text, source_text[-2000:]
+    native = [r for r in results if r['status'] == 'completed' and
+              (r['tool_name'].startswith('browser_') or r['tool_name'] == 'inspect_retained_evidence')]
+    source_text = json.dumps([r.get('output', {}) for r in native], ensure_ascii=False)
+    assert any(value in source_text for value in ('6:00', '5:30', '6:30')), 'Native evidence lacks matching times'
+    assert any(value in source_text for value in (month_day, monday.strftime('%b %-d, %Y'), monday.isoformat())), (
+        'Native evidence lacks the requested date')
+    def selected_party(row):
+        import re
+        output = row.get('output') or {}
+        preview = output.get('preview') or ''
+        return row['tool_name'] == 'browser_select_combobox' and (
+            output.get('selected') == '2 people' or bool(re.search(r'"selected"\s*:\s*"2 people"', preview)))
+    assert ('for a party of 2' in source_text or any(map(selected_party, native))
+            or _snapshot_proves_party_size_at_observed_slots(results)), (
+        'Native evidence lacks the requested party size')
     assert 'https://' in response['text'] and not response.get('artifacts'), response
     timings = [row for row in catalogue._conversation_event_payloads(
         database, conversation, event_type='conversation.model_timing') if row.get('created_at', '') >= started]
@@ -143,33 +211,48 @@ def test_live_availability_reconsiders_sources_before_giving_up(live_web, record
 
 
 def test_live_compact_plain_turns_keep_one_model_call_and_fast_feedback(live_web, record_property):
-    import time
-    from tests.e2e.test_live_stage_web_matrix import watch_chat_frames
     page, frames, errors, database, conversation, base = live_web
-    samples=[];sizes=[];notice_times=[]
+    page.evaluate("""() => {
+        const input = document.querySelector('#user-input');
+        const messages = document.querySelector('#messages');
+        const selector = '.msg.bot .bubble[data-turn-id]';
+        const acknowledgments = window.plainAcknowledgments = {};
+        let submission;
+        input.addEventListener('keydown', event => {
+            if (event.key !== 'Enter' || event.shiftKey) return;
+            submission = {started: performance.now(),
+                previous: new Set(Array.from(messages.querySelectorAll(selector), node => node.dataset.turnId))};
+        }, {capture: true});
+        new MutationObserver(() => {
+            if (!submission) return;
+            for (const node of messages.querySelectorAll(selector + '.request-progress-bubble')) {
+                const id = node.dataset.turnId;
+                if (!submission.previous.has(id) && acknowledgments[id] === undefined && node.getClientRects().length)
+                    acknowledgments[id] = (performance.now() - submission.started) / 1000;
+            }
+        }).observe(messages, {subtree: true, childList: true, attributes: true,
+            attributeFilter: ['class', 'data-turn-id']});
+    }""")
+    samples, sizes, notice_times = [], [], []
     for prompt in ['Bonjour', 'こんにちは', 'Hola']:
-        seen=[];started=time.monotonic()
-        watch_chat_frames(page,[],errors,base,on_frame=lambda frame:
-            seen.append(time.monotonic()-started) if frame.get('type')=='progress'
-            and 'I can handle multiple at once' in frame.get('text','') else None)
-        before=datetime.now(timezone.utc).isoformat()
-        response,turn,elapsed=_submit(live_web,prompt,timeout=45)
+        before = datetime.now(timezone.utc).isoformat()
+        response, turn, elapsed = _submit(live_web, prompt, timeout=45)
         samples.append(elapsed)
-        assert response['text'].strip() and not response.get('artifacts') and not turn.get('tool_results'),response
-        timings=[row for row in catalogue._conversation_event_payloads(database,conversation,event_type='conversation.model_timing')
-                 if row.get('created_at','')>=before]
-        assert len(timings)==1,timings
+        assert response['text'].strip() and not response.get('artifacts') and not turn.get('tool_results'), response
+        timings = [row for row in catalogue._conversation_event_payloads(database, conversation,
+                   event_type='conversation.model_timing') if row.get('created_at', '') >= before]
+        assert len(timings) == 1, timings
         sizes.append(timings[0]['text_chars'])
-        if seen:notice_times.append(seen[0])
-    metrics={'conversation_id':conversation,'plain_latency_ms':samples,'model_context_chars':sizes,
-             'initial_progress_seconds':notice_times}
+        notice_times.append(page.evaluate('(id) => window.plainAcknowledgments[id] ?? null', turn['turn_id']))
+    metrics = {'conversation_id': conversation, 'plain_latency_ms': samples, 'model_context_chars': sizes,
+               'visible_acknowledgment_seconds': notice_times}
     root=Path(os.environ.get('NULLION_LIVE_EVIDENCE_DIR','/tmp/live-web-evidence'))
     (root/'compact-turn-metrics.json').write_text(json.dumps(metrics,ensure_ascii=False,indent=2))
     record_property('mean_plain_latency_ms',sum(samples)/len(samples))
     record_property('max_plain_latency_ms',max(samples))
     record_property('max_initial_model_context_chars',max(sizes))
     assert sum(samples)/len(samples)<20000 and max(samples)<30000,metrics
-    assert max(sizes)<24000 and (not notice_times or max(notice_times)<3.5),metrics
+    assert max(sizes) < 24000 and all(value is not None and value < 3.5 for value in notice_times), metrics
     assert not errors
 
 
@@ -211,15 +294,18 @@ def test_live_screenshot_followup_keeps_the_current_page_context(live_web, recor
     from urllib.parse import urljoin
     from PIL import Image
     page, frames, errors, database, conversation, base = live_web
+    fixture = os.environ.get('NULLION_LIVE_CAPTURE_SOURCE')
+    source = fixture or 'https://en.wikipedia.org/wiki/Ada_Lovelace'
+    heading = os.environ.get('NULLION_LIVE_FALLBACK_EXPECTED_TEXT', 'Two synthetic options') if fixture else 'Ada Lovelace'
     response, turn, elapsed = _submit(live_web,
-        'Open https://example.com in the configured browser and tell me its main heading. Keep the page open.', timeout=90)
-    assert 'Example Domain' in response['text'], response
+        f'Open {source} in the configured browser and tell me its main heading. Keep the page open.', timeout=90)
+    assert heading in response['text'], response
     assert any(r['tool_name']=='browser_navigate' and r['status']=='completed'
         for r in turn.get('tool_results', [])), turn
     response, turn, followup_elapsed = _submit(live_web, 'Send me screenshot', timeout=120)
     artifacts = response.get('artifacts', [])
     assert artifacts and 'Which request' not in response['text'], response
-    assert any(r['tool_name']=='browser_screenshot' and r['status']=='completed'
+    assert any(r['tool_name']=='browser_screenshot' and r['status']=='completed' and r['output'].get('page_url') == source
         for r in turn.get('tool_results', [])), turn
     downloaded = False
     for artifact in artifacts:
@@ -369,3 +455,63 @@ def test_live_research_preserves_schedule_and_delivers_generated_page(live_web, 
         (root/name).write_bytes(data)
     record_property('artifact_latency_ms',elapsed)
     assert not errors
+
+
+def _stage_native_record(conversation_id, path, **query):
+    from urllib.parse import urlencode
+    from urllib.request import Request, urlopen
+    from scripts.live_stage_http import read_json
+
+    bridge = json.loads(Path(os.environ['NULLION_LIVE_NATIVE_EVIDENCE_CONNECTION']).read_text())
+    target = f"http://host.docker.internal:{bridge['port']}/{path}?" + urlencode({
+        'conversation_id': conversation_id, **query})
+    return read_json(Request(target, headers={'Authorization': 'Bearer ' + bridge['token']}),
+        timeout=15, opener=urlopen)
+
+
+def _assert_comparison_followup_reuses_evidence(parent, followup, observations):
+    policy = next(row for row in observations if row.get('event_type') == 'conversation.observation_policy'
+                  and row.get('turn_id') == followup['turn_id'])
+    assert policy['parent_turn_id'] == parent['turn_id'] and policy['retained_read_count'] > 0, policy
+    assert policy['evidence_policy'] == ('retained' if policy['scope_valid'] else 'undecided'), policy
+    # Retained evidence is present in chat history as ToolResults. Only native
+    # invocation timings show whether the browser actually ran again.
+    fresh_source_calls = [row for row in observations if row.get('event_type') == 'conversation.tool_timing'
+        and row['created_at'] > parent['created_at'] and row['tool_name'].startswith(('web_', 'browser_'))]
+    assert not fresh_source_calls, fresh_source_calls
+
+
+def test_live_parent_keeps_both_source_outcomes_through_followup(live_web, record_property):
+    """Fresh provider decides scope/completion; fixture supplies observations only."""
+    source = os.environ.get('NULLION_LIVE_FALLBACK_SOURCE_URL')
+    if not source:
+        pytest.skip('Owned two-source observation fixture required')
+    response, turn, elapsed = _submit(live_web,
+        f'Check both listed options at {source}. For each option, give the current price and '
+        'whether it is available. These are synthetic read-only observations for this test. '
+        'Do not book, hold, purchase or send anything. Give a short comparison.', timeout=240)
+    text = response['text']
+    assert '37' in text and '47' in text and 'Orion' in text and 'Lyra' in text, response
+    assert turn.get('response_fulfilled') is True, turn
+    rows = turn.get('tool_results') or []
+    native = json.dumps(rows, ensure_ascii=False)
+    assert '37' in native and '47' in native, rows
+    snapshots = [r.get('output', {}).get('request_outcomes') for r in rows if r['tool_name'] == 'request_tool_scope']
+    snapshots = [s for s in snapshots if isinstance(s, dict) and s.get('outcomes')]
+    assert snapshots, rows
+    checkpoint = _stage_native_record(live_web[4], 'workflow-outcomes')
+    declared = {row['id'] for row in snapshots[0]['outcomes'] if row['required']}
+    required = {key: row for key, row in checkpoint['outcomes'].items() if row['required']}
+    assert checkpoint['phase'] == 'verified' and declared and declared <= required.keys(), checkpoint
+    assert all(row['status'] == 'verified' and row['evidence_count'] > 0 for row in required.values()), checkpoint
+    later, later_turn, later_elapsed = _submit(live_web,
+        'Using only what you just verified, which is cheaper and by how much? Do not check the sources again.', timeout=60)
+    assert 'Orion' in later['text'] and '10' in later['text'], later
+    observations = _stage_native_record(live_web[4], 'conversation-events')['events']
+    _assert_comparison_followup_reuses_evidence(turn, later_turn, observations)
+    root = Path(os.environ.get('NULLION_LIVE_EVIDENCE_DIR', '/tmp/live-web-evidence'))
+    (root/'parent-outcomes.json').write_text(json.dumps({'conversation_id': live_web[4],
+        'first': response, 'followup': later, 'first_turn': turn, 'followup_turn': later_turn,
+        'elapsed_ms': elapsed, 'followup_elapsed_ms': later_elapsed, 'checkpoint': checkpoint}, ensure_ascii=False, indent=2))
+    record_property('parent_outcomes_elapsed_ms', elapsed)
+    record_property('parent_followup_elapsed_ms', later_elapsed)

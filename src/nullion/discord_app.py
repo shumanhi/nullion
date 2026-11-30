@@ -77,6 +77,36 @@ def _optional_message_text(value: object) -> str | None:
     return text or None
 
 
+def _discord_reply_context(message, *, channel_id: str | None, bot_user_id: object) -> dict[str, object] | None:
+    reference = getattr(message, "reference", None)
+    reference_id = _optional_message_text(getattr(reference, "message_id", None))
+    if not reference_id:
+        return None
+    context: dict[str, object] = {"platform": "discord", "reply_to_message_id": reference_id}
+    reference_channel = _optional_message_text(getattr(reference, "channel_id", None))
+    reference_type = getattr(reference, "type", None)
+    if (not channel_id or reference_channel != channel_id
+            or getattr(reference_type, "value", reference_type) not in (None, 0)):
+        # Keep the explicit anchor so the chooser cannot fall back to an
+        # unrelated pending offer in the current channel.
+        return context
+    replied = getattr(reference, "resolved", None) or getattr(reference, "cached_message", None)
+    if _optional_message_text(getattr(replied, "id", None)) != reference_id:
+        return context
+    replied_channel = _optional_message_text(getattr(getattr(replied, "channel", None), "id", None))
+    if replied_channel is not None and replied_channel != channel_id:
+        return context
+    replied_text = _optional_message_text(getattr(replied, "content", None))
+    if replied_text:
+        context["reply_to_text"] = replied_text
+    author = getattr(replied, "author", None)
+    own_bot_id = _optional_message_text(bot_user_id)
+    if (own_bot_id and getattr(author, "bot", False) is True
+            and _optional_message_text(getattr(author, "id", None)) == own_bot_id):
+        context.update(reply_to_from_bot=True, reply_to_own_bot=True)
+    return context
+
+
 def _handle_messaging_ingress_result_with_dispatch(
     service,
     ingress,
@@ -221,6 +251,7 @@ class _DiscordTextDeltaStreamer:
         self._parts: list[str] = []
         self._last_update_at = 0.0
         self._last_text = ""
+        self._stopped = False
         self._updates = LatestTextUpdateQueue(loop, self._publish_draft)
 
     @property
@@ -246,6 +277,14 @@ class _DiscordTextDeltaStreamer:
             except Exception:
                 logger.warning("Could not withdraw a superseded Discord draft", exc_info=True)
 
+    async def supersede(self) -> None:
+        self._stopped = True
+        try:
+            await self._updates.drain()
+        except Exception:
+            logger.debug("Discord draft update failed before withdrawal", exc_info=True)
+        await self.discard()
+
     async def _publish(self, text: str) -> bool:
         if self._message is not None and self._last_text == text:
             return True
@@ -263,7 +302,7 @@ class _DiscordTextDeltaStreamer:
         return delivered
 
     def emit(self, delta: str) -> None:
-        if not delta or self._channel is None:
+        if self._stopped or not delta or self._channel is None:
             return
         self._parts.append(delta)
         if self._publication_gate is not None and not self._publication_gate.can_publish():
@@ -276,7 +315,8 @@ class _DiscordTextDeltaStreamer:
         self._updates.submit(text)
 
     async def _publish_draft(self, text: str) -> None:
-        await self._send_or_edit(text)
+        if not self._stopped:
+            await self._send_or_edit(text)
 
     async def finish(self, final_text: str | None) -> bool:
         try:
@@ -514,7 +554,7 @@ async def _download_discord_attachments(
     return tuple(attachments)
 
 
-async def handle_discord_message(service, settings: NullionSettings, message) -> None:
+async def handle_discord_message(service, settings: NullionSettings, message, *, bot_user_id=None) -> None:
     started_at = time.perf_counter()
     timing_marks: list[str] = []
     timing_last_at = started_at
@@ -606,6 +646,8 @@ async def handle_discord_message(service, settings: NullionSettings, message) ->
         _log_turn_timing(turn_outcome)
         return
 
+    channel_id = _optional_message_text(getattr(getattr(message, "channel", None), "id", None))
+    reply_context = _discord_reply_context(message, channel_id=channel_id, bot_user_id=bot_user_id)
     ingress = MessagingIngress(
         channel="discord",
         user_id=user_id,
@@ -613,7 +655,8 @@ async def handle_discord_message(service, settings: NullionSettings, message) ->
         attachments=attachments,
         request_id=_optional_message_text(getattr(message, "id", None)),
         message_id=_optional_message_text(getattr(message, "id", None)),
-        delivery_target_id=_optional_message_text(getattr(getattr(message, "channel", None), "id", None)),
+        delivery_target_id=channel_id,
+        reply_context=reply_context,
     )
     if is_stop_command_text(ingress.text):
         stop_result = await stop_session_async(
@@ -675,37 +718,71 @@ async def handle_discord_message(service, settings: NullionSettings, message) ->
             reply = turn_result.reply
         _mark_timing("handler_completed")
         if await turn_registration.is_superseded():
+            table_state = getattr(turn_result, "table_delivery_state", None)
+            if table_state is not None and table_state.extension is not None:
+                from nullion.table_delivery import settle_table_delivery
+
+                await asyncio.to_thread(settle_table_delivery, getattr(service, "runtime", None), table_state, None)
             await text_streamer.discard()
             turn_outcome = "superseded"
             _log_turn_timing(turn_outcome)
             return
         principal_id = principal_id_for_messaging_identity("discord", user_id, settings)
         reply_already_sent = bool(getattr(turn_result, "reply_already_sent", False))
+        table_state = getattr(turn_result, "table_delivery_state", None)
+        final_channel = delivery_channel
+        outbound_message_id = None
+        delivery_options = {}
+        if table_state is not None:
+            await text_streamer.supersede()
+
+            async def send_table_message(*args, **kwargs):
+                nonlocal outbound_message_id
+                sent = await delivery_channel.send(*args, **kwargs)
+                outbound_message_id = _optional_message_text(getattr(sent, "id", None)) or outbound_message_id
+                return sent
+
+            final_channel = SimpleNamespace(send=send_table_message)
+            delivery_options["delivered_message_id"] = lambda: outbound_message_id
 
         async def _send_text(reply_text: str) -> bool:
-            await _send_discord_chunks_with_plain_fallback(delivery_channel, reply_text, limit=1900)
+            try:
+                await _send_discord_chunks_with_plain_fallback(final_channel, reply_text, limit=1900)
+            except UnconfirmedDelivery:
+                raise
+            except Exception as error:
+                if outbound_message_id is not None:
+                    # A later rejected chunk cannot reopen a choice whose
+                    # earlier message reached Discord.
+                    raise UnconfirmedDelivery(status="partial", message_ids=(outbound_message_id,)) from error
+                raise
             return True
 
-        await execute_platform_reply_delivery(
+        delivery = await execute_platform_reply_delivery(
             reply,
             channel="discord",
             tool_results=getattr(turn_result, "tool_results", ()),
-            target_id=_optional_message_text(getattr(message.channel, "id", None)),
+            target_id=ingress.delivery_target_id,
             principal_id=principal_id,
             delivery_contract=turn_result.delivery_contract,
             artifact_paths=getattr(turn_result, 'artifact_paths', ()),
             request_id=ingress.request_id,
             message_id=ingress.message_id,
-            reply_already_sent=reply_already_sent,
+            reply_already_sent=reply_already_sent and table_state is None,
             publication_gate=turn_registration.publication_gate,
             send_text=_send_text,
-            finalize_stream=text_streamer.finish,
+            finalize_stream=text_streamer.finish if table_state is None else None,
             send_attachments=lambda initial_text, paths: _send_discord_reply_files(
-                delivery_channel,
+                final_channel,
                 text=initial_text,
                 paths=paths,
             ),
+            **delivery_options,
         )
+        if table_state is not None:
+            from nullion.table_delivery import settle_table_delivery
+
+            await asyncio.to_thread(settle_table_delivery, service.runtime, table_state, delivery.receipt)
         _mark_timing("delivery_complete")
         _log_turn_timing(turn_outcome)
     finally:
@@ -798,7 +875,8 @@ async def run_discord_app(
 
         async def on_message(self, message) -> None:  # type: ignore[no-untyped-def]
             try:
-                await handle_discord_message(service, settings, message)
+                bot_user_id = getattr(getattr(self, "user", None), "id", None)
+                await handle_discord_message(service, settings, message, bot_user_id=bot_user_id)
             except Exception:
                 logger.exception(
                     "Unhandled error in Discord on_message (channel=%s, author=%s)",
