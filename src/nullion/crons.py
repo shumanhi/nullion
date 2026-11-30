@@ -62,6 +62,10 @@ _CRON_TABLE = "reminders_crons"
 _LOCAL_CRON_SCHEDULE_CUTOFF = datetime(2026, 5, 15, 12, 45, tzinfo=timezone.utc)
 _CRON_DELETED_MARKER = "_deleted"
 
+def _normalized_cron_creator(value: object) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
 # ── Data model ─────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -82,6 +86,7 @@ class CronJob:
     last_run:    str | None = None
     last_result: str | None = None
     next_run:    str | None = None
+    creator_user_id: str | None = None
 
     # ── convenience ──────────────────────────────────────────────────────────
 
@@ -101,6 +106,7 @@ class CronJob:
         if mode_value in {None, ""} and d.get("html_image_mode") is not None:
             mode_value = d.get("html_image_mode")
         payload["html_image_delivery_mode"] = normalize_html_image_delivery_mode(mode_value)
+        payload["creator_user_id"] = _normalized_cron_creator(payload.get("creator_user_id"))
         return cls(**payload)
 
     def next_run_dt(self) -> datetime | None:
@@ -451,6 +457,20 @@ def cron_display_fields(job: CronJob, *, tz: tzinfo | None = None) -> dict[str, 
     }
 
 
+def cron_schedule_state(job: CronJob) -> str:
+    if not job.enabled:
+        return "disabled"
+    if job.next_run_dt() is not None:
+        return "scheduled"
+    try:
+        from croniter import croniter
+
+        valid = croniter.is_valid(job.schedule)
+    except ImportError:
+        valid = bool(_CRON_RE.fullmatch(job.schedule.strip()))
+    return "no_next_run" if valid else "invalid_schedule"
+
+
 def _compute_job_next_run(job: CronJob, *, after: datetime | None = None) -> str | None:
     return _compute_next_run(job.schedule, after=after, tz=_job_schedule_timezone(job))
 
@@ -552,7 +572,7 @@ def _ensure_cron_table(conn: sqlite3.Connection) -> None:
     )
 
 
-def _load_crons_db_snapshot() -> tuple[list[CronJob], datetime | None] | None:
+def _load_crons_db_snapshot(*, require_readable: bool = False) -> tuple[list[CronJob], datetime | None] | None:
     db_path = _runtime_db_path()
     if not db_path.exists():
         return None
@@ -566,6 +586,8 @@ def _load_crons_db_snapshot() -> tuple[list[CronJob], datetime | None] | None:
             ).fetchall()
     except sqlite3.Error as exc:
         log.warning("Failed to load crons from runtime DB %s: %s", db_path, exc)
+        if require_readable:
+            raise
         return None
     jobs: list[CronJob] = []
     for row in rows:
@@ -596,8 +618,13 @@ def load_crons(*, refresh_next_runs: bool = True) -> list[CronJob]:
     return _return_crons(db_snapshot[0], persist_refreshed=refresh_next_runs)
 
 
-def list_crons(*, workspace_id: str | None = None, refresh_next_runs: bool = True) -> list[CronJob]:
-    jobs = load_crons(refresh_next_runs=refresh_next_runs)
+def list_crons(*, workspace_id: str | None = None, refresh_next_runs: bool = True,
+               require_readable: bool = False) -> list[CronJob]:
+    if require_readable:
+        snapshot = _load_crons_db_snapshot(require_readable=True)
+        jobs = _return_crons(snapshot[0], persist_refreshed=refresh_next_runs) if snapshot is not None else []
+    else:
+        jobs = load_crons(refresh_next_runs=refresh_next_runs)
     if workspace_id is None:
         return jobs
     requested_workspace = str(workspace_id or _DEFAULT_WORKSPACE_ID).strip() or _DEFAULT_WORKSPACE_ID
@@ -677,12 +704,15 @@ def _save_crons_db(
                         f"SELECT payload, updated_at FROM {_CRON_TABLE} WHERE collection = ? AND item_key = ?",
                         (_CRON_COLLECTION, job.id),
                     ).fetchone()
-                    if existing is not None and _payload_is_deleted(existing[0]):
+                    existing_payload = json.loads(existing[0]) if existing is not None else None
+                    if isinstance(existing_payload, dict) and existing_payload.get(_CRON_DELETED_MARKER) is True:
                         raise RuntimeError(f"Scheduled task {job.id} was deleted during this update; reload before trying again.")
                     expected_updated_at = str(getattr(job, "_persisted_updated_at", "") or "")
                     existing_updated_at = str(existing[1] or "") if existing is not None else ""
                     if expected_updated_at and existing_updated_at and existing_updated_at != expected_updated_at:
                         raise RuntimeError(f"Scheduled task {job.id} changed during this update; reload before trying again.")
+                    if isinstance(existing_payload, dict):
+                        job.creator_user_id = _normalized_cron_creator(existing_payload.get("creator_user_id"))
                     conn.execute(
                         f"""INSERT INTO {_CRON_TABLE}
                             (collection, item_key, payload, updated_at)
@@ -750,6 +780,8 @@ def add_cron(
     workspace_id: str = _DEFAULT_WORKSPACE_ID,
     execution_window: dict[str, object] | None = None,
     schedule_timezone: str | None = None,
+    *,
+    creator_user_id: str | None = None,
 ) -> CronJob:
     """Create and persist a new cron job. Returns the saved CronJob."""
     from nullion.cron_delivery import normalize_cron_delivery_channel, normalize_html_image_delivery_mode
@@ -779,6 +811,7 @@ def add_cron(
         enabled=enabled,
         created_at=_now_iso(),
         next_run=None,
+        creator_user_id=creator_user_id,
     )
     job.next_run = _compute_job_next_run(job) if enabled else None
     save_crons([job])
@@ -829,6 +862,15 @@ def update_cron(cron_id: str, **kwargs) -> CronJob | None:
     jobs = load_crons()
     for job in jobs:
         if job.id == cron_id:
+            from nullion.scheduled_browser_action import OPTION as guarded_browser_option
+            current_guard = (job.artifact_delivery_options or {}).get(guarded_browser_option)
+            if current_guard:
+                options = kwargs.get("artifact_delivery_options", job.artifact_delivery_options)
+                new_guard = (options or {}).get(guarded_browser_option)
+                identity_changed = (kwargs.get("task", job.task) != job.task
+                    or kwargs.get("workspace_id", job.workspace_id) != job.workspace_id)
+                if not new_guard or (identity_changed and new_guard == current_guard):
+                    raise ValueError("Changing the guarded action requires a new explicit browser contract.")
             mutable = {
                 "name",
                 "schedule",
@@ -865,10 +907,16 @@ def update_cron(cron_id: str, **kwargs) -> CronJob | None:
 
 def _validate_tracker_options(options: object) -> None:
     if isinstance(options, dict):
+        from nullion.scheduled_browser_action import OPTION as guarded_browser_option, GuardedBrowserAction
+        if guarded_browser_option in options:
+            if options.get("alert_delivery_mode") != "verified_matches_only":
+                raise ValueError("Guarded browser actions require verified-matches-only delivery.")
+            GuardedBrowserAction.model_validate(options[guarded_browser_option])
         if "artifact_deliverables" in options:
             from nullion.scheduled_artifact_contract import normalize_deliverables
             normalize_deliverables(options["artifact_deliverables"])
-        for key in ("tracker_status_notifications", "tracker_health_notifications", "doctor_monitoring_enabled"):
+        for key in ("tracker_status_notifications", "tracker_health_notifications",
+                    "tracker_no_match_notifications", "doctor_monitoring_enabled"):
             if key in options and type(options[key]) is not bool:
                 raise ValueError(f"{key} must be a boolean")
         limit = options.get("doctor_streak_limit",12)
@@ -981,23 +1029,30 @@ class CronScheduler:
                     release(self._store_path,job.id,token)
                     raise
 
-    def _run_job(self,job,token):
-        from nullion.cron_scheduler_state import release,save_result,scheduled_token,load_jobs
+    def _run_job(self, job, token):
+        from nullion.cron_scheduler_state import (
+            checkpoint_lease_release, checkpoint_run_outcome, execution_result_label, load_jobs, scheduled_token,
+        )
         try:
-            current=next((j for j in load_jobs(self._store_path) if j.id==job.id),None)
-            if current is None or not current.enabled or any(getattr(current,k)!=getattr(job,k) for k in ('task','workspace_id','delivery_channel','delivery_target')):return
-            with scheduled_token(token):
-                result=self._fire(job)
-            if isinstance(result,dict) and result.get('cron_run_skipped'):return
-            from nullion.cron_scheduler_state import execution_result_label
-            outcome = execution_result_label(result)
-            save_result(self._store_path,job,outcome)
-        except Exception as exc:
-            log.warning('Cron %s failed: %s',job.id,exc)
-            save_result(self._store_path,job,'error: '+str(exc))
+            try:
+                current = next((candidate for candidate in load_jobs(self._store_path) if candidate.id == job.id), None)
+                if current is None or not current.enabled or any(
+                        getattr(current, key) != getattr(job, key)
+                        for key in ('task', 'workspace_id', 'delivery_channel', 'delivery_target')):
+                    return
+                with scheduled_token(token):
+                    result = self._fire(job)
+                if isinstance(result, dict) and (result.get('cron_run_skipped') or result.get('cron_web_publication_pending')):
+                    return
+                outcome = execution_result_label(result)
+            except Exception as error:
+                log.warning('Cron %s failed: %s', job.id, error)
+                outcome = 'error: ' + str(error)
+            checkpoint_run_outcome(self._store_path, job, outcome)
         finally:
             try:
-                release(self._store_path,job.id,token)
+                checkpoint_lease_release(self._store_path, job.id, token)
             finally:
-                with self._lock:self._running.pop(job.id,None)
+                with self._lock:
+                    self._running.pop(job.id, None)
                 self._wake.set()

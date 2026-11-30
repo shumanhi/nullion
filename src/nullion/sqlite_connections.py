@@ -7,6 +7,11 @@ import sqlite3
 from typing import Any
 
 
+def is_storage_busy(exc: BaseException) -> bool:
+    code = getattr(exc, "sqlite_errorcode", 0)
+    return isinstance(exc, sqlite3.OperationalError) and (code & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+
 @contextmanager
 def sqlite_connection(*args: Any, **kwargs: Any) -> Iterator[sqlite3.Connection]:
     """Commit/rollback like Connection's context manager, then always close.

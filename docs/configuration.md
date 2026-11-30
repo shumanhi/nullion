@@ -43,7 +43,7 @@ A failure to establish the connection can still use the existing CLI fallback.
 | `NULLION_OPENAI_API_KEY` | Key for the OpenAI-compatible client; provider-specific credential settings are also supported |
 | `NULLION_OPENAI_BASE_URL` | Optional base URL for a compatible endpoint |
 | `NULLION_REASONING_EFFORT` | `low`, `medium`, or `high`, where supported by the model |
-| `NULLION_AGENT_MODEL_TIMEOUT_SECONDS` | Per ordinary agent model call: default 45 seconds, bounded to 10–180 seconds |
+| `NULLION_AGENT_MODEL_TIMEOUT_SECONDS` | Per ordinary agent model call: default 60 seconds, bounded to 10–180 seconds |
 | `NULLION_ARTIFACT_MODEL_TIMEOUT_SECONDS` | Per artifact or structured source-answer preparation call: default 120 seconds, bounded to 30–180 seconds |
 
 These are per-call deadlines, not a total task duration. Exhausted model-call
@@ -83,7 +83,8 @@ unchanged; parallel inspections must not erase one another's findings.
 | `NULLION_BROWSER_ENABLED` | Enable the browser capability |
 | `NULLION_BROWSER_BACKEND` | `auto`, `cdp`, or `playwright` for low-level browser tools |
 | `NULLION_BROWSER_PREFERRED` | Preferred visible browser app |
-| `NULLION_BROWSER_CDP_URL` | Low-level browser CDP endpoint, when configured |
+| `NULLION_BROWSER_CDP_URL` | Managed browser CDP endpoint, when configured |
+| `NULLION_STAGEHAND_PYTHON` | Optional override for the isolated Stagehand worker interpreter |
 | `NULLION_DIRECT_WEB_FETCH_ENABLED` | Opt in to the direct fetch tool |
 
 `/verbose on`, `/verbose off`, and `/verbose status` control activity details.
@@ -99,17 +100,48 @@ See [Plugins](plugins.md), [Skill packs](skill-packs.md), and
 Live-tracker worker capacity and recurring-job capacity are separate persisted
 Web settings, not undocumented environment switches.
 
+On upgrades that used a custom adaptive browser environment, switch its
+interpreter override to `NULLION_STAGEHAND_PYTHON` and install the optional
+worker with the setup command in the browser guide. Managed browser profiles
+keep their existing sign-in state when used by the new worker.
+
+### Research and chat settings
+
+Standard research uses allowances of 48 tool calls and 16 model calls.
+Structured effort selection can scale those counts. Eligible runs can pause
+for Doctor approval to continue with a larger allowance. The writing phase has
+its own defaults of eight calls and 60 seconds. Per-model deadlines and request
+cancellation still apply. Configure the base values with
+`NULLION_RESEARCH_TOOL_CALLS`, `NULLION_RESEARCH_MODEL_CALLS`,
+`NULLION_RESEARCH_WRITING_CALLS`, and `NULLION_RESEARCH_WRITING_SECONDS`.
+
+An authenticated admin can read supported settings in chat and preview one
+change for approval. Supported settings include planner cards, activity
+display, chat streaming, and live-tracker concurrency. The approval shows
+the exact proposed value.
+
 ## Chat adapters
 
 Telegram uses `NULLION_TELEGRAM_BOT_TOKEN`,
 `NULLION_TELEGRAM_OPERATOR_CHAT_ID`, and `NULLION_TELEGRAM_CHAT_ENABLED`.
-Use `/chat <message>` when plain-text chat is disabled.
+Use `/chat <message>` when plain-text chat is disabled. Share a location using
+Telegram's native attachment control and send the related request in that chat.
+The share is temporary and scoped to the sender and chat.
 
 Slack uses `NULLION_SLACK_ENABLED`, `NULLION_SLACK_BOT_TOKEN`, and
 `NULLION_SLACK_APP_TOKEN`. Discord uses `NULLION_DISCORD_ENABLED`,
 `NULLION_DISCORD_BOT_TOKEN`, and `NULLION_DISCORD_OPERATOR_USER_ID` for its
 single-user operator. Authorize member accounts under Settings → Users.
 Never use a bot token as a substitute for an authorized user's identity.
+
+## Memory
+
+Short-term memory can keep user-provided details that are useful for days,
+such as a selected document or an upcoming deadline. Mid-term memory can retain
+context for several weeks, such as an active project or ongoing decision.
+Long-term memory holds lasting preferences, including consent rules.
+Use `/memory` to see saved entries and `/memory delete` to remove them.
+Calendar context can also expire after the observed event.
 
 ## Data and encryption
 
@@ -159,6 +191,20 @@ prior work retained. They do not change `NULLION_CRON_AGENT_MAX_ITERATIONS`,
 future schedules, connector access or action approvals. Declining affects only
 the continuation. Each approved scheduled continuation shares its granted rounds
 across execution recovery; recovery cannot silently double that grant.
+
+When Doctor has delivered a scheduled-task failure alert, the next verified
+check queues one recovery update for the same chat. For trackers, the update
+says whether anything met the saved conditions.
+
+Scheduled browser checks can capture visible option rows and their enabled
+controls together. Alert decisions retain the selected evidence from that
+check so a listed label alone cannot establish that the option is available.
+
+An operator can save a `guarded_browser_action` with `submission_mode: observe`
+on a verified-matches-only scheduled task using the authenticated cron API.
+It checks the exact option labels and their controls on the saved page and
+sends an availability update when a matching option is enabled. The observer
+only reads the page.
 
 `NULLION_WEB_INTERACTIVE_FAST_MAX_TOKENS` and
 `NULLION_MESSAGING_INTERACTIVE_FAST_MAX_TOKENS` apply to the interactive chat

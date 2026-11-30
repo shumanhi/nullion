@@ -7,7 +7,7 @@ structured tool contracts and outcomes only.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -31,6 +31,7 @@ DEFAULT_INTERVAL = 15
 DEFAULT_SOURCE_REFRESH = "navigate"
 EXTENSION_OPTIONS = {1: 3600, 2: 7200, 3: 14400, 4: 0}
 LEASE_SECONDS = 15
+DELETE_DELIVERY_WAIT_SECONDS = 5
 MAX_PROBE_OUTPUT_CHARS = 18000
 MAX_OBSERVATION_IDENTITIES = 10000
 # All three admitted observations plus the admitted 1,200-character condition
@@ -85,6 +86,10 @@ class LiveTrackerStateError(ValueError):
         self.tracker_state = {key: job[key] for key in ('id', 'state', 'expires_at')}
 
 
+class LiveTrackerDeletionBusy(ValueError):
+    """A tracker alert is still in the delivery critical section."""
+
+
 class LiveTrackerPlanError(ValueError):
     """A source/condition contract failure with machine-readable repair facts."""
 
@@ -121,8 +126,40 @@ def incomplete_collection_coverage(output):
     return facts
 
 
-def observation_preparation(step, output):
-    """Same lossless admission limit at setup and polling, including Unicode."""
+def repeatable_observation_spec(spec):
+    from nullion.tools import ToolSideEffectClass
+
+    return (spec.side_effect_class is ToolSideEffectClass.READ and not spec.delegated_tools
+            and not spec.source_artifact_extensions and not spec.source_artifact_only
+            and isinstance(spec.timeout_seconds, (int, float)) and 0 < spec.timeout_seconds <= 30)
+
+
+def observation_read_candidates(spec, registry):
+    candidates = []
+    for name in dict.fromkeys((*spec.delegated_tools, *spec.continuation_tools)):
+        try:
+            candidate = registry.get_spec(name)
+        except KeyError:
+            continue
+        # Setup-dependent tools declare a portable recipe for fresh sessions.
+        if candidate.observation_requires_setup and repeatable_observation_spec(candidate):
+            candidates.append(name)
+    return candidates[:6]
+
+
+def is_observation_setup_read(output):
+    return isinstance(output, dict) and output.get("result_kind") == "browser_navigation"
+
+
+def observation_preparation(step, output, registry=None):
+    """Describe whether the observed read can become a repeatable probe."""
+    if registry is not None:
+        spec = registry.get_spec(step["tool_name"])
+        setup_only = is_observation_setup_read(output)
+        if setup_only or not repeatable_observation_spec(spec):
+            return {"status": "needs_dedicated_read", "probe": step,
+                    "next_action": "prepare_a_dedicated_source_read",
+                    "source_read_tools": observation_read_candidates(spec, registry)}
     try:
         size = len(_encode_probe_observation(output))
     except (TypeError, ValueError):
@@ -136,9 +173,22 @@ def observation_preparation(step, output):
             'observed_chars': size, 'limit_chars': MAX_PROBE_OUTPUT_CHARS,
             'next_action': 'read_again_with_verified_readiness',
             'supported_parameters': readiness.get('supported_parameters', []), **evidence}
-    return {"status": "ready" if size <= MAX_PROBE_OUTPUT_CHARS else "needs_narrower_source",
+    if size <= MAX_PROBE_OUTPUT_CHARS and registry is not None:
+        from nullion.observation_replay import validated_observation_setup
+
+        try:
+            validated_observation_setup(registry, step['tool_name'], output)
+        except ValueError:
+            spec = registry.get_spec(step['tool_name'])
+            return {'status': 'needs_source_replay', 'probe': step,
+                    'observed_chars': size, 'limit_chars': MAX_PROBE_OUTPUT_CHARS,
+                    'next_action': 'open_the_verified_source_and_read_again_or_choose_a_repeatable_source',
+                    'supported_parameters': list(spec.observation_repair_parameters), **evidence}
+    fits = size <= MAX_PROBE_OUTPUT_CHARS
+    return {"status": "ready" if fits else "needs_narrower_source",
             "probe": step, "observed_chars": size, "limit_chars": MAX_PROBE_OUTPUT_CHARS,
-            "next_action": "reuse_exact_probe" if size <= MAX_PROBE_OUTPUT_CHARS else "narrow_and_read_source_again",
+            "next_action": "reuse_exact_probe" if fits else "narrow_and_read_source_again",
+            **({"source_read_tools": observation_read_candidates(spec, registry)} if not fits and registry is not None else {}),
             **evidence}
 
 
@@ -218,9 +268,9 @@ def validate_plan(plan: object, matcher: object, registry) -> tuple[list[dict], 
             "Choose a structured condition or a bounded semantic condition"
         )
     if matcher["kind"] == "semantic":
-        if matcher.get('history_mode', 'records') not in {'records', 'snapshot'}:
+        if matcher.get('history_mode', 'records') not in {'current', 'records', 'snapshot'}:
             raise LiveTrackerPlanError('Choose a declared semantic history mode',
-                code='invalid_history_mode', allowed=['records', 'snapshot'])
+                code='invalid_history_mode', allowed=['current', 'records', 'snapshot'])
         if (
             not isinstance(matcher.get("instruction"), str)
             or not 1 <= len(matcher["instruction"].strip()) <= 1200
@@ -280,6 +330,10 @@ def validate_prepared_observations(plan, matcher, observations, preparations=Non
                 raise LiveTrackerPlanError('Re-read this source with an observed stable results-readiness landmark before repeating it in a fresh worker.',
                     code='source_readiness_unverified', step=index,
                     supported_parameters=receipt.get('supported_parameters', []))
+            if receipt.get('status') == 'needs_source_replay':
+                raise LiveTrackerPlanError('The read has no verified way to reopen its source. Open the verified source and read it again, or choose a source that can be checked automatically.',
+                    code='source_replay_required', step=index, tool_name=step['tool_name'],
+                    supported_parameters=receipt.get('supported_parameters', []))
             if receipt.get("status") == "needs_narrower_source":
                 raise LiveTrackerPlanError(
                     "The source read completed, but its observation is too large for live checks. Narrow the read using the source tool's schema, execute it again, and use that exact prepared probe. Do not retry this unchanged plan.",
@@ -292,12 +346,20 @@ def validate_prepared_observations(plan, matcher, observations, preparations=Non
                 "Test each exact probe tool and arguments before starting live tracking. Use a ready prepared probe or execute the requested read first.",
                 code="unprepared_probe", step=index)
         outputs.append(observations[signature])
+    if outputs and all(is_observation_setup_read(output) for output in outputs):
+        raise LiveTrackerPlanError("A navigation opens the source. Include a prepared read that observes the requested data.",
+            code="missing_source_data_probe")
     for index, output in enumerate(outputs):
         readiness = output.get('observation_readiness') if isinstance(output, dict) else None
         if isinstance(readiness, dict) and readiness.get('verified') is False:
             raise LiveTrackerPlanError('The source needs a verified result-readiness condition before it can be repeated in a fresh worker. Re-read with an observed stable readiness landmark.',
                 code='source_readiness_unverified', step=index,
                 supported_parameters=readiness.get('supported_parameters', []))
+        if _readiness_depends_on_a_tracked_record(plan[index]['arguments'], output):
+            raise LiveTrackerPlanError(
+                'The readiness text is the title of an observed record. The record can change or disappear. '
+                'Re-read the same collection using an observed container or section heading for readiness.',
+                code='record_dependent_readiness', step=index, supported_parameters=['ready_selector', 'ready_text'])
         size = len(_encode_probe_observation(output))
         if size > MAX_PROBE_OUTPUT_CHARS:
             raise LiveTrackerPlanError("The prepared observation is too large for a live check; narrow the read before starting tracking",
@@ -318,6 +380,26 @@ def validate_prepared_observations(plan, matcher, observations, preparations=Non
                 "Ask before narrowing the requested coverage if a complete read cannot fit.",
                 code="incomplete_observation", coverage_gaps=coverage_gaps,
             )
+        # A document is an observation, not a collection of newly identified
+        # records. Require the caller to choose how its content is evaluated.
+        from nullion.source_context_projection import native_single_page_snapshot
+
+        def is_document(output):
+            if not isinstance(output, dict):
+                return False
+            if output.get('result_kind') == 'browser_rendered_text':
+                return bool(output.get('text')) and 'rows' not in output
+            snapshot = native_single_page_snapshot(output)
+            return snapshot is not None and 'text' in snapshot
+
+        if (matcher.get('history_mode') == 'records'
+                and not observation_identity_history(outputs)[0]['available']
+                and any(is_document(output) for output in outputs)):
+            raise LiveTrackerPlanError(
+                'The prepared document has no stable record identities. Choose snapshot to compare with the '
+                'previous successful reading, or current to evaluate the condition on each current reading. '
+                'Reuse the same prepared read.',
+                code='document_history_mode_required', allowed_history_modes=['snapshot', 'current'])
         if len(_semantic_packet(matcher, outputs)) > MAX_SEMANTIC_PACKET_CHARS:
             raise ValueError("The prepared evidence exceeds the live evaluation limit; narrow the source before starting tracking")
     if matcher["kind"] == "structured":
@@ -327,6 +409,15 @@ def validate_prepared_observations(plan, matcher, observations, preparations=Non
                     "The condition pointer does not exist in the verified source output. Pointers are relative to the output object itself, without a tool-result wrapper. Inspect the source, correct the pointer and retry."
                     , code="observation_pointer_missing", step=row["step"], pointer=row["pointer"]
                 )
+
+
+def _readiness_depends_on_a_tracked_record(arguments, output):
+    if (not isinstance(output, dict) or output.get('result_kind') != 'browser_item_collection'
+            or arguments.get('ready_selector') or not isinstance(arguments.get('ready_text'), str)):
+        return False
+    ready_text = arguments['ready_text'].strip().casefold()
+    return bool(ready_text) and any(isinstance(item, dict) and isinstance(item.get('title'), str)
+        and item['title'].strip().casefold() == ready_text for item in output.get('items') or ())
 
 
 @dataclass(frozen=True)
@@ -509,6 +600,7 @@ def observation_problem(outcome):
         "coverage_incomplete": "The source read did not include the complete section needed to rule out a match.",
         "source_readiness_unverified": "The saved read has no verified condition for waiting until the source results have rendered.",
         "source_not_ready": "The saved results-readiness landmark did not appear before the source-check deadline.",
+        "source_replay_required": "The browser could not verify which page produced the source text.",
         "stale_data": "The source was read, but its information was too old to evaluate the condition.",
         "ambiguous_data": "The source was read, but its information was ambiguous.",
         "condition_unknown": "The source was read, but it did not provide enough information to evaluate the condition.",
@@ -539,6 +631,7 @@ def observation_problem(outcome):
         "coverage_incomplete": "Ask me to narrow the saved read to the relevant section and verify its heading and items before resuming.",
         "source_readiness_unverified": "Ask me to inspect the rendered results and repair the saved read with an observed readiness landmark before resuming.",
         "source_not_ready": "Ask me to inspect the current results page and repair its saved readiness landmark, then resume tracking.",
+        "source_replay_required": "Ask me to verify the current source page before resuming tracking.",
         "source_scope_missing": "Ask me to inspect the current page and repair the saved section selector before resuming.",
         "field_missing": "Ask me to recheck the source and update this tracker's condition before resuming.",
         "field_type": "Ask me to update the saved condition to match the source's current data, then resume.",
@@ -899,6 +992,10 @@ class LiveTrackerStore:
                 CREATE TABLE IF NOT EXISTS live_tracker_restarts (
                     request_key TEXT PRIMARY KEY, tracker_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
                     conversation_id TEXT NOT NULL, expires_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS live_tracker_deleted_requests (
+                    workspace_id TEXT NOT NULL, request_key_hash TEXT NOT NULL, tracker_id TEXT NOT NULL,
+                    deletion_key_hash TEXT,
+                    PRIMARY KEY (workspace_id, request_key_hash), UNIQUE (workspace_id, tracker_id));
                 CREATE TABLE IF NOT EXISTS live_tracker_settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS live_tracker_notifications (
                     id TEXT PRIMARY KEY, tracker_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -996,6 +1093,11 @@ class LiveTrackerStore:
             ).fetchone()
             if old:
                 return json.loads(old[0])
+            if db.execute(
+                "SELECT 1 FROM live_tracker_deleted_requests WHERE workspace_id=? AND request_key_hash=?",
+                (workspace_id, hashlib.sha256(request_key.encode()).hexdigest()),
+            ).fetchone():
+                raise ValueError("This tracker was deleted. Start a new request to create it again.")
             count = db.execute(
                 "SELECT COUNT(*) FROM live_trackers WHERE workspace_id=? AND state IN ('active','blocked') AND expires_at>?",
                 (workspace_id, stamp),
@@ -1083,6 +1185,53 @@ class LiveTrackerStore:
                 (ident,),
             )
         return job
+
+    def _notification_delivery_lock(self, ident, *, timeout_seconds=None):
+        from nullion.runtime_persistence import runtime_store_file_lock
+
+        # Bucket the cross-process guards so they don't accumulate per tracker.
+        bucket = hashlib.sha256(ident.encode()).hexdigest()[:2]
+        return runtime_store_file_lock(
+            self.path.with_name(f"{self.path.name}.live-notice-{bucket}"), timeout_seconds=timeout_seconds,
+        )
+
+    def delete(self, ident, workspace_id, *, deletion_key=None):
+        key_hash = hashlib.sha256(deletion_key.encode()).hexdigest() if deletion_key else None
+        def prior_receipt(db):
+            if key_hash and db.execute(
+                "SELECT 1 FROM live_tracker_deleted_requests WHERE workspace_id=? AND tracker_id=? AND deletion_key_hash=?",
+                (workspace_id, ident, key_hash),
+            ).fetchone():
+                return {"id": ident}
+            return None
+
+        if self.get(ident, workspace_id) is None:
+            with self.connection() as db:
+                return prior_receipt(db)
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._notification_delivery_lock(ident, timeout_seconds=DELETE_DELIVERY_WAIT_SECONDS))
+            except sqlite3.OperationalError as exc:
+                raise LiveTrackerDeletionBusy("An alert is being delivered for this tracker. Try deleting it again shortly.") from exc
+            db = stack.enter_context(self.connection())
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT request_key,payload FROM live_trackers WHERE id=? AND workspace_id=?",
+                (ident, workspace_id),
+            ).fetchone()
+            if row is None:
+                return prior_receipt(db)
+            job = json.loads(row["payload"])
+            # An old create retry must not bring back a deleted tracker.
+            db.execute(
+                "INSERT INTO live_tracker_deleted_requests VALUES (?,?,?,?)",
+                (workspace_id, hashlib.sha256(row["request_key"].encode()).hexdigest(), ident, key_hash),
+            )
+            db.execute("DELETE FROM live_tracker_choices WHERE tracker_id=?", (ident,))
+            db.execute("DELETE FROM live_tracker_restarts WHERE tracker_id=?", (ident,))
+            db.execute("DELETE FROM live_tracker_notifications WHERE tracker_id=?", (ident,))
+            db.execute("DELETE FROM live_trackers WHERE id=? AND workspace_id=?", (ident, workspace_id))
+        return {"id": ident, "name": job["name"]}
 
     def resume(self, ident, workspace_id, now=None):
         now = now or utcnow()
@@ -1632,19 +1781,29 @@ class LiveTrackerStore:
 
     def capacity(self, default=4):
         with self.connection() as db:
-            row = db.execute(
-                "SELECT value FROM live_tracker_settings WHERE key='max_parallel'"
-            ).fetchone()
+            row = db.execute("SELECT value FROM live_tracker_settings WHERE key='max_parallel'").fetchone()
         return int(row[0]) if row else default
 
-    def set_capacity(self, value):
+    def capacity_snapshot(self, default=4):
+        with self.connection() as db:
+            values = dict(db.execute("SELECT key, value FROM live_tracker_settings WHERE key IN "
+                                     "('max_parallel','max_parallel_revision')").fetchall())
+        return int(values.get("max_parallel", default)), int(values.get("max_parallel_revision", 0))
+
+    def set_capacity(self, value, *, expected_revision=None):
         if type(value) is not int or not 1 <= value <= 16:
             raise ValueError("Choose between 1 and 16 parallel live checks")
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM live_tracker_settings WHERE key='max_parallel_revision'").fetchone()
+            revision = int(row[0]) if row else 0
+            if expected_revision is not None and expected_revision != revision:
+                raise ValueError("Live tracker concurrency changed after this preview. Ask for a fresh preview.")
             db.execute(
                 "INSERT OR REPLACE INTO live_tracker_settings VALUES ('max_parallel',?)",
                 (value,),
             )
+            db.execute("INSERT OR REPLACE INTO live_tracker_settings VALUES ('max_parallel_revision',?)", (revision + 1,))
         return value
 
     def renew_notice(self, notice, now=None):
@@ -1990,7 +2149,7 @@ class LiveTrackerEngine:
                     output = result.output if isinstance(result.output, dict) else {}
                     access = bool(output.get("approval_id")) or status == "denied"
                     failure_reason = output.get("failure_reason")
-                    if failure_reason not in {"browser_connection_unavailable", "source_timeout", "source_scope_missing", "source_not_ready"}:
+                    if failure_reason not in {"browser_connection_unavailable", "source_timeout", "source_scope_missing", "source_not_ready", "source_replay_required"}:
                         failure_reason = "source_error"
                     return {
                         "outcome": Observation(
@@ -2103,10 +2262,14 @@ class LiveTrackerEngine:
         try:
             job = self.store.get(notice["tracker_id"])
             if job and self.store.notice_is_current(notice) and not self._stop.is_set():
-                if self.ready_to_deliver(job):
-                    delivered = bool(self.deliver(job, notice["text"], notice["id"]))
-                else:
+                if not self.ready_to_deliver(job):
                     deferred = True
+                else:
+                    # Deletion either invalidates this claim before dispatch or
+                    # waits for the already-started delivery to finish.
+                    with self.store._notification_delivery_lock(job["id"]):
+                        if self.store.notice_is_current(notice):
+                            delivered = bool(self.deliver(job, notice["text"], notice["id"]))
         except UnconfirmedDelivery:
             unconfirmed = True
             log.warning("Live tracker notification acknowledgement is unknown; not replaying")

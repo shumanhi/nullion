@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,6 +85,30 @@ async def test_async_turn_dispatch_tracker_runs_independent_turns_without_waitin
     await asyncio.gather(first_turn(), follow_up_turn())
 
     assert events == ["first:start", "second:start", "first:end"]
+
+
+@pytest.mark.asyncio
+async def test_local_control_is_hidden_from_model_relationship_admission():
+    import json
+
+    tracker = AsyncTurnDispatchTracker()
+    active = await tracker.register("telegram:42", "資料を読む", turn_id="active")
+    control = await tracker.register("telegram:42", "/update", turn_id="control")
+    calls = []
+
+    def classify(**kwargs):
+        assert control.publication_gate.can_publish()
+        payload = json.loads(kwargs["messages"][0]["content"][0]["text"])
+        assert len(payload["active_requests"]) == 1 and "/update" not in json.dumps(payload)
+        calls.append(payload)
+        return {"content": [{"type": "text", "text": '{"relationship":"separate","confidence":1}'}]}
+
+    followup = await tracker.register("telegram:42", "別の依頼", turn_id="later",
+        model_client=SimpleNamespace(create=classify))
+    assert calls and not followup.decision.dependency_turn_ids
+    assert control.publication_gate.can_publish()
+    for turn in (followup, control, active):
+        await turn.finish()
 
 
 @pytest.mark.asyncio

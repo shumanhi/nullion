@@ -77,7 +77,8 @@ def record(db,j,kind,when):
     finish_check(db,j,run_id,result,now=when+timedelta(seconds=1))
 
 
-def test_real_worker_delivers_one_doctor_notice_and_silently_resolves(tmp_path,monkeypatch):
+def test_real_worker_delivers_failure_and_verified_recovery_to_web(tmp_path,monkeypatch):
+    import sqlite3
     from fastapi.testclient import TestClient
     from nullion.crons import load_crons
     from nullion.chat_store import get_chat_store
@@ -86,7 +87,7 @@ def test_real_worker_delivers_one_doctor_notice_and_silently_resolves(tmp_path,m
     now=datetime.now(timezone.utc)
     with TestClient(app) as client:
         j=add(client,name='確認')
-        for index in range(11):record(db,j,'incomplete',now-timedelta(seconds=120-index*5))
+        for index in range(2):record(db,j,'incomplete',now-timedelta(seconds=120-index*5))
         assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now)==0
         record(db,j,'incomplete',now-timedelta(seconds=1))
         assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now)==1
@@ -94,13 +95,99 @@ def test_real_worker_delivers_one_doctor_notice_and_silently_resolves(tmp_path,m
         actions=runtime.store.list_doctor_actions()
         assert len(actions)==1 and actions[0]['status']=='pending'
         record(db,j,'no_match',now+timedelta(days=1,seconds=1))
-        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now+timedelta(days=1,seconds=3))==0
+        recovered = now+timedelta(days=1,seconds=3)
+        with sqlite3.connect(db) as conn:
+            notice_key,pending_recovery = conn.execute(
+                "SELECT notice_key,payload FROM cron_tracker_notices WHERE notice_key LIKE '%:doctor:recovery:%'"
+            ).fetchone()
+        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),recovered)==1
+        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),recovered+timedelta(minutes=5))==0
         assert runtime.store.list_doctor_actions()[0]['status']=='cancelled'
         history=get_chat_store().load_messages('web:fixture',limit=50)
-        assert len(history)==1 and 'last 12 checks' in history[0]['text'] and '確認' in history[0]['text']
-        assert 'No repair has been confirmed' in history[0]['text']
+        assert len(history)==2
+        assert any('last 3 checks' in message['text'] and '確認' in message['text'] for message in history)
+        assert any('確認' in message['text'] and 'recovered' in message['text']
+                   and 'Nothing met the saved conditions.' in message['text'] for message in history)
         events=[e for e in load_runtime_store(db).events if e.event_type=='cron.tracker_status.sent']
-        assert [e.payload['notification_kind'] for e in events]==['failure']
+        assert [e.payload['notification_kind'] for e in events]==['failure','recovery']
+        # Web committed the visible message before the worker could record its acknowledgement.
+        get_chat_store().save_message('web:fixture','user','確認しました')
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE cron_tracker_notices SET payload=? WHERE notice_key=?", (pending_recovery,notice_key))
+        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),recovered+timedelta(minutes=6))==1
+        history=client.get('/api/chat/history/web%3Afixture').json()['messages']
+        recoveries=[message for message in history if 'recovered' in message['text']]
+        assert len(recoveries)==1
+        assert recoveries[0]['metadata']['web_publication_id'].startswith('doctor-cron-')
+
+
+def test_rotated_failure_streak_does_not_send_old_notice(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion.tracker_status import dispatch_tracker_updates
+
+    app, _, db = setup(tmp_path, monkeypatch)
+    now = datetime.now(timezone.utc)
+    with TestClient(app) as client:
+        job = add(client, name='障害の確認')
+        for index in range(3):
+            record(db, job, 'incomplete', now-timedelta(minutes=5, seconds=5-index))
+        deliveries = []
+
+        def rotate_streak():
+            record(db, job, 'no_match', now-timedelta(minutes=2))
+            for index in range(3):
+                record(db, job, 'incomplete', now-timedelta(seconds=30-index*5))
+            return [job]
+
+        def send(job, channel, target, text, kind, notice_id):
+            deliveries.append((kind, text))
+            return True
+
+        args = {"resolve_route": lambda job: ("web", "web:fixture"), "send": send, "now": now}
+        assert dispatch_tracker_updates(db, [job], current_jobs=rotate_streak, **args) == 0
+        observed = []
+
+        def observe(job, status, notice, scope):
+            assert deliveries, "Doctor bookkeeping must not delay delivery"
+            observed.append(notice.kind)
+
+        assert dispatch_tracker_updates(db, [job], observe=observe, **args) == 1
+        assert dispatch_tracker_updates(db, [job], **args) == 0
+        assert len(deliveries) == 1 and deliveries[0][0] == "failure"
+        assert observed == ["failure"]
+
+
+def test_notice_refreshes_active_check_and_doctor_does_not_reopen_after_recovery(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion.doctor_crons import sync_cron_doctor_action
+    from nullion.tracker_status import dispatch_tracker_updates, finish_check, start_check
+
+    app, runtime, db = setup(tmp_path, monkeypatch)
+    now = datetime.now(timezone.utc)
+    with TestClient(app) as client:
+        job = add(client, name='障害の確認')
+        for index in range(3):
+            record(db, job, 'incomplete', now-timedelta(seconds=30-index*5))
+        deliveries = []
+
+        def current_jobs():
+            start_check(db, job, 'fresh-check', now=now-timedelta(seconds=2))
+            return [job]
+
+        def send(job, channel, target, text, kind, notice_id):
+            deliveries.append(text)
+            finish_check(db, job, 'fresh-check', {'response_fulfilled': True,
+                'execution_outcome': {'execution_succeeded': True},
+                'cron_alert_delivery_decision': 'silent',
+                'cron_alert_delivery_reason': 'no_verified_match'}, now=now)
+            return True
+
+        assert dispatch_tracker_updates(db, [job], resolve_route=lambda j: ("web", "web:fixture"),
+            send=send, now=now, current_jobs=current_jobs,
+            observe=lambda j, facts, notice, scope: sync_cron_doctor_action(runtime, j, facts, notice, scope=scope)) == 1
+        assert len(deliveries) == 1 and "A check is in progress." in deliveries[0]
+        assert "Next scheduled check" not in deliveries[0]
+        assert not runtime.store.list_doctor_actions()
 
 
 @pytest.mark.parametrize('timeout',[True,False])
@@ -137,11 +224,13 @@ def test_report_review_outage_delivered_result_and_doctor_reason_reach_real_web_
         assert len(runtime.store.list_doctor_actions())==1
 
 
-def test_tracker_notification_uses_actual_telegram_formatter_and_receipt(tmp_path,monkeypatch):
+@pytest.mark.parametrize('emoji_level', ['minimal', 'none'])
+def test_tracker_notification_uses_actual_telegram_formatter_and_receipt(tmp_path,monkeypatch,emoji_level):
     from fastapi.testclient import TestClient
     from nullion import config, web_app
     from nullion.config import NullionSettings,TelegramSettings
     from nullion.crons import load_crons
+    from nullion.preferences import save_preferences
     deliveries=[]
     class Bot:
         def __init__(self,*a,**kw):pass
@@ -156,17 +245,54 @@ def test_tracker_notification_uses_actual_telegram_formatter_and_receipt(tmp_pat
     monkeypatch.setattr(config,'load_settings',lambda *a,**kw:settings)
     monkeypatch.setattr(web_app,'load_settings',lambda *a,**kw:settings)
     app,runtime,db=setup(tmp_path,monkeypatch);now=datetime.now(timezone.utc)
+    save_preferences({'emoji_level':emoji_level})
     with TestClient(app) as client:
         j=add(client,name='Condition <neutral>',channel='telegram',target='4242')
-        for i in range(12):record(db,j,'incomplete',now-timedelta(seconds=120-i*5))
+        for i in range(3):record(db,j,'incomplete',now-timedelta(seconds=120-i*5))
+        from nullion.tracker_status import finish_check, start_check
+        start_check(db,j,'next-attempt',now=now-timedelta(seconds=2))
+        assert client.get('/api/crons').json()[0]['tracker_status']['state']=='running'
         assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now)==1
         assert len(deliveries)==1 and deliveries[0][0]=='4242'
-        assert 'last 12 checks' in deliveries[0][1]
+        assert ('❌' in deliveries[0][1]) is (emoji_level == 'minimal')
+        assert '✅' not in deliveries[0][1]
+        assert 'last 3 checks' in deliveries[0][1]
+        assert 'A check is in progress.' in deliveries[0][1]
+        assert 'Next scheduled check' not in deliveries[0][1]
+        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now+timedelta(seconds=1))==0
         assert deliveries[0][2]['parse_mode']=='HTML'
         assert '&lt;neutral&gt;' in deliveries[0][1]
+        finish_check(db,j,'next-attempt',{'response_fulfilled':True,
+            'execution_outcome':{'execution_succeeded':True},
+            'cron_alert_delivery_decision':'silent','cron_alert_delivery_reason':'no_verified_match'},
+            now=now+timedelta(seconds=2))
+        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now+timedelta(seconds=3))==1
+        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now+timedelta(minutes=6))==0
+        assert len(deliveries)==2 and deliveries[1][0]=='4242'
+        assert ('🩺' in deliveries[1][1]) is (emoji_level == 'minimal')
+        assert ('✅' in deliveries[1][1]) is (emoji_level == 'minimal')
+        assert '❌' not in deliveries[1][1] and '&lt;neutral&gt;' in deliveries[1][1]
+        assert 'recovered' in deliveries[1][1] and 'Nothing met the saved conditions.' in deliveries[1][1]
+        visible = client.get('/api/crons').json()[0]['tracker_status']
+        assert visible['consecutive_failures']==0 and visible['last_outcome']=='no_match'
         receipts=[json.loads(line) for line in (tmp_path/'data/delivery_receipts.jsonl').read_text().splitlines()]
         assert receipts[-1]['status']=='succeeded' and receipts[-1]['channel']=='telegram'
         assert not receipts[-1].get('attachment_paths')
+
+        from nullion.cron_scheduler_state import connection, scheduled_token
+
+        token = 'fixture:expired-worker'
+        with connection(db) as conn:
+            conn.execute('INSERT INTO cron_execution_leases VALUES (?,?,?)',
+                         (j.id, token, (now + timedelta(minutes=9)).isoformat()))
+        with scheduled_token(token):
+            start_check(db, j, 'interrupted-check', now=now + timedelta(minutes=5))
+        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False), now + timedelta(minutes=10)) == 1
+        assert len(deliveries) == 3
+        interrupted_text = deliveries[-1][1]
+        assert 'Scheduled task interrupted' in interrupted_text
+        assert ('❌' in interrupted_text) is (emoji_level == 'minimal')
+        assert '✅' not in interrupted_text
 
 
 def test_notification_names_are_readable_and_never_attach_files(tmp_path,monkeypatch):
@@ -355,7 +481,7 @@ def test_rendered_delayed_check_has_no_failure_label(tmp_path,monkeypatch):
         browser.close()
 
 
-def test_successful_no_match_streak_delivers_one_informational_notice(tmp_path,monkeypatch):
+def test_successful_no_match_streak_stays_silent_until_opted_in(tmp_path,monkeypatch):
     from fastapi.testclient import TestClient
     from nullion.crons import load_crons
     from nullion.chat_store import get_chat_store
@@ -363,6 +489,11 @@ def test_successful_no_match_streak_delivers_one_informational_notice(tmp_path,m
     with TestClient(app) as client:
         j=add(client,name='Flight watch')
         for i in range(12):record(db,j,'no_match',now-timedelta(minutes=20-i))
+        assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now)==0
+        assert get_chat_store().load_messages('web:fixture',limit=50)==[]
+        response=client.patch('/api/crons/'+j.id,json={'artifact_delivery_options':{
+            **j.artifact_delivery_options,'tracker_no_match_notifications':True}})
+        assert response.status_code==200,response.text
         assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now)==1
         assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now+timedelta(days=2))==0
         history=get_chat_store().load_messages('web:fixture',limit=50)
@@ -370,7 +501,8 @@ def test_successful_no_match_streak_delivers_one_informational_notice(tmp_path,m
         assert 'saved conditions' in history[0]['text'] and 'Flight watch' in history[0]['text']
         assert runtime.store.list_doctor_actions()==[]
 
-@pytest.mark.parametrize('options',[{'doctor_monitoring_enabled':'false'},{'doctor_streak_limit':0},{'doctor_streak_limit':1.5}])
+@pytest.mark.parametrize('options',[{'doctor_monitoring_enabled':'false'},{'doctor_streak_limit':0},
+    {'doctor_streak_limit':1.5},{'tracker_no_match_notifications':'true'}])
 def test_invalid_doctor_controls_rejected_at_api_boundary(tmp_path,monkeypatch,options):
     from fastapi.testclient import TestClient
     app,runtime,db=setup(tmp_path,monkeypatch)

@@ -32,7 +32,8 @@ def assert_public_followup_outcome(*, response, turns, reviews):
             if not isinstance(captured,dict):continue
             record=captured.get('record') or {}
             url=captured.get('page_url') or captured.get('source_url') or captured.get('source_page_url') or captured.get('url')
-            body=captured.get('text') or record.get('text') or record.get('details')
+            body=(captured.get('text') or captured.get('observed_text') or captured.get('details')
+                  or captured.get('description') or record.get('text') or record.get('details'))
             if (isinstance(url,str) and urlsplit(url).scheme in {'http','https'} and url in text
                     and isinstance(body,str) and body.strip()):
                 observed.append({'url':url,'invocation_id':row['invocation_id'],'observed_chars':len(body)})

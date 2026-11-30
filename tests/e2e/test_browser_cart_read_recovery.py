@@ -85,3 +85,110 @@ def test_large_cart_snapshot_and_script_scope_keep_reads_fast(tmp_path, monkeypa
             assert result.json()['text']=='24' and time.monotonic()-start<2
     finally:
         registry.run_cleanup_hooks(); site.shutdown(); site.server_close()
+
+
+def test_browser_reads_visible_embedded_document_after_click(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.plugins.browser_plugin import register_browser_tools
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.tools import ToolRegistry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text, call
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_CODE_MODE", "on")
+    monkeypatch.setenv("NULLION_BROWSER_BACKEND", "playwright")
+    monkeypatch.setenv("NULLION_BROWSER_HEADLESS", "true")
+    monkeypatch.setenv("NULLION_BROWSER_BLOCK_PRIVATE", "false")
+    panel_path = "/r/936?edition=2&pass=4"
+    fact = "Première série à 19 €"
+
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/listing":
+                content = f"""<button id="open">Voir les tarifs</button>
+                    <iframe title="Tarifs" id="offer" hidden></iframe>
+                    <iframe title="Masqué" src="/ignored" hidden></iframe>
+                    <iframe title="Adresse invalide" src="http://["></iframe>
+                    <script>
+                    document.getElementById('open').onclick = () => {{
+                      const frame = document.getElementById('offer');
+                      frame.hidden = false;
+                      frame.contentWindow.location.replace({json.dumps(panel_path)});
+                      document.getElementById('open').remove();
+                    }};
+                    </script>"""
+            elif self.path == panel_path:
+                content = f'<main id="options">{fact}</main>'
+            else:
+                content = "<main>Document non pertinent</main>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(content.encode())
+
+        def log_message(self, *_):
+            pass
+
+    site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    origin = f"http://localhost:{site.server_port}"
+    names = ["browser_navigate", "browser_snapshot", "browser_click_id", "browser_extract_text"]
+    program = (
+        f"nav = call_tool('browser_navigate', {{'url': {origin + '/listing'!r}}})\n"
+        "session = nav['output']['session_id']\n"
+        "snap = call_tool('browser_snapshot', {'session_id': session})['output']['snapshot']\n"
+        "opener = [e['element_id'] for e in snap['elements'] if e['text'] == 'Voir les tarifs'][0]\n"
+        "panel = call_tool('browser_click_id', {'session_id': session, 'element_id': opener, "
+        "'observe_after': {'timeout_seconds': 4}})['output']['snapshot']\n"
+        "documents = panel['embedded_documents']\n"
+        "assert len(documents) == 1 and documents[0]['title'] == 'Tarifs'\n"
+        "assert documents[0]['source'] == 'active_document'\n"
+        "call_tool('browser_navigate', {'session_id': session, 'url': documents[0]['url']})\n"
+        "call_tool('browser_extract_text', {'session_id': session, "
+        "'ready_selector': '#options', 'selector': '#options'})['output']['text']"
+    )
+
+    class Model:
+        phase = 0
+
+        def create(self, **kwargs):
+            protocol = workflow_provider_reply(kwargs)
+            if protocol is not None:
+                return protocol
+            if not kwargs.get("tools"):
+                return text("{}")
+            self.phase += 1
+            if self.phase == 1:
+                return call("request_tool_scope", {"capabilities": ["web"], "tool_names": names})
+            if self.phase == 2:
+                return call("code_mode", {"tool_names": names, "code": program})
+            assert self.phase == 3
+            assert fact in json.dumps(kwargs["messages"], ensure_ascii=False)
+            return text(fact)
+
+    model = Model()
+    registry = ToolRegistry()
+    register_browser_tools(registry, policy=BrowserPolicy())
+    conversation = "web:embedded-price"
+    try:
+        with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+            response = client.post("/api/chat", json={
+                "text": f"Quel est le tarif de la première série ? {origin}/listing",
+                "conversation_id": conversation,
+            })
+            reply = response.json()["text"]
+            assert response.status_code == 200 and fact in reply, response.text
+            assert origin + panel_path in reply
+            turn = next(event for event in reversed(runtime.store.list_conversation_events(conversation))
+                        if event.get("event_type") == "conversation.chat_turn")
+            assert turn["response_fulfilled"] is True
+            expected_results = {"browser_click_id", "browser_extract_text"}
+            completed = {row["tool_name"] for row in turn["tool_results"] if row["status"] == "completed"}
+            assert expected_results <= completed
+    finally:
+        registry.run_cleanup_hooks()
+        site.shutdown()
+        site.server_close()

@@ -167,8 +167,8 @@ EXPECT
 
 assert_installed_entrypoints() {
   local expected_key_storage="${1:-local}"
-  test -x "$HOME/.nullion/browser-use-venv/bin/python"
-    "$HOME/.nullion/browser-use-venv/bin/python" -c "import browser_use; import playwright"
+  test -x "$HOME/.nullion/stagehand-venv/bin/python"
+    "$HOME/.nullion/stagehand-venv/bin/python" -c "import stagehand; import playwright"
     test -x "$HOME/.nullion/venv/bin/nullion"
   test -x "$HOME/.nullion/venv/bin/nullion-web"
   test -x "$HOME/.nullion/venv/bin/nullion-tray"

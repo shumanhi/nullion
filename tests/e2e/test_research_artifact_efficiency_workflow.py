@@ -37,7 +37,8 @@ def test_research_pdf_avoids_setup_classifiers_reinspection_and_duplicate_files(
     def calendar(inv):
         external.append(inv.tool_name)
         return ToolResult(inv.invocation_id, inv.tool_name, "completed", {"results": [
-            {"summary": "固定の予定", "start": "2026-11-21T10:53:00-05:00", "end": "2026-11-21T12:58:00-05:00"}]})
+            {"summary": "固定の予定", "start": "2026-11-21T10:53:00-05:00", "end": "2026-11-21T12:58:00-05:00"},
+            {"summary": "Museum visit", "start": "2026-11-22T10:00:00-05:00", "end": "2026-11-22T12:30:00-05:00"}]})
     def sources(inv):
         external.append(inv.tool_name)
         return ToolResult(inv.invocation_id, inv.tool_name, "completed", {"findings": [
@@ -87,8 +88,17 @@ def test_research_pdf_avoids_setup_classifiers_reinspection_and_duplicate_files(
             if self.phase == 3:
                 wire = json.dumps(kw["messages"], ensure_ascii=False)
                 assert "Restaurant 37" in wire and "Activity 73" in wire
-                assert "2026-11-21T10:53:00-05:00" in wire
-                page = {"title": "Weekend plan", "cards": [{"heading": "Fixed schedule", "text": "10:53 AM - 12:58 PM"},
+                calendar_packets = [
+                    block["text"] for message in kw["messages"] for block in message.get("content", [])
+                    if isinstance(block, dict) and block.get("type") == "text"
+                    and block["text"].startswith("Calendar source records for the current deliverable.")
+                ]
+                assert len(calendar_packets) == 1
+                assert all(value in calendar_packets[0] for value in
+                           ("固定の予定", "2026-11-21T10:53:00-05:00", "2026-11-21T12:58:00-05:00",
+                            "Museum visit", "2026-11-22T10:00:00-05:00", "2026-11-22T12:30:00-05:00"))
+                page = {"title": "Weekend plan", "cards": [{"heading": "Fixed schedule",
+                         "text": "Saturday 10:53 AM - 12:58 PM. Sunday Museum visit 10:00 AM - 12:30 PM."},
                         {"heading": "Suggested restaurant", "text": "Restaurant 37"},
                         {"heading": "Suggested activity", "text": "Activity 73"}]}
                 args = json.dumps({"output_path": str(self.path), "card_pages": [page], "expected_page_count": 1})
@@ -144,7 +154,7 @@ def test_research_pdf_avoids_setup_classifiers_reinspection_and_duplicate_files(
             assert len([t for t in tools if t["tool_name"] == "pdf_create"]) == 1
             assert not any(t["tool_name"] == "inspect_retained_evidence" for t in tools)
             pdf_text = "\n".join(page.extract_text() for page in PdfReader(model.path).pages)
-            assert all(value in pdf_text for value in ["10:53 AM", "Restaurant 37", "Activity 73"])
+            assert all(value in pdf_text for value in ["10:53 AM", "Museum visit 10:00 AM - 12:30 PM", "Restaurant 37", "Activity 73"])
             assert not list(root.glob("requested_artifact_*.pdf"))
             delivery = prepare_reply_for_platform_delivery("📅\n\nMEDIA:" + str(model.path), principal_id=cid)
             assert delivery.attachments == (model.path,) and any(c.isalnum() for c in delivery.text)

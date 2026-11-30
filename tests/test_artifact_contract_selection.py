@@ -14,6 +14,51 @@ def test_typed_formats_exclude_supporting_verification_files(tmp_path,extension)
     assert select_delivery_paths([final,support],[], 'MEDIA:'+support,required_extensions=[extension])==([final],False)
 
 
+@pytest.mark.parametrize("case", ["identical", "different", "linked", "unowned", "already_reviewed"])
+def test_only_identical_native_standalone_html_is_equivalent(tmp_path, case):
+    from nullion.artifact_lifecycle import equivalent_html_report, record_delivery_manifest
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec("file_write", "Write report", ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+        False, 5), lambda _: None)
+    first, final = (tmp_path / name for name in ("working.html", "report.html"))
+    html = "<html><body><p>価格 42</p></body></html>"
+    if case == "linked":
+        html = '<html><body><img src="figure.png"></body></html>'
+    first.write_text(html, encoding="utf-8")
+    final.write_text(html.replace("42", "43") if case == "different" else html, encoding="utf-8")
+    paths = [str(first), str(final)]
+    receipts = [ToolResult(f"write-{index}", "file_write", "completed", {"artifact_paths": [path]})
+                for index, path in enumerate(paths)]
+    if case == "unowned":
+        receipts.pop()
+    if case == "already_reviewed":
+        record_delivery_manifest(receipts, [str(first)], candidate_paths=paths)
+    assert equivalent_html_report(paths, receipts, [], registry=registry, allowed_roots=[tmp_path],
+        role="file") == (str(final) if case == "identical" else None)
+    if case == "identical":
+        assert equivalent_html_report(paths, receipts, [str(first)], registry=registry, allowed_roots=[tmp_path],
+            role="file") == str(first)
+        assert equivalent_html_report(paths, receipts, [], registry=registry, allowed_roots=[tmp_path],
+            role="embedded_html") is None
+
+
+def test_single_html_report_uses_the_saved_roles_before_the_legacy_report_contract():
+    from nullion.scheduled_artifact_contract import single_html_report_role
+
+    flow = {"scheduled_task_run": True, "scheduled_single_html_report": True}
+    state = {"tool_flow_context": flow}
+    assert single_html_report_role(state) == "file"
+    html = {"role": "embedded_html", "extension": ".html", "required": True}
+    flow["scheduled_artifact_deliverables"] = [html]
+    assert single_html_report_role(state) == "embedded_html"
+    flow["scheduled_artifact_deliverables"].append({"role": "linked_html", "extension": ".html", "required": True})
+    assert single_html_report_role(state) is None
+    flow["scheduled_task_run"] = False
+    assert single_html_report_role(state) is None
+
+
 def test_plain_terminal_preserves_configured_cwd(tmp_path,monkeypatch):
     monkeypatch.setenv('NULLION_HOME',str(tmp_path/'home'))
     result=_build_terminal_exec_handler(tmp_path,allowed_roots=[tmp_path])(
@@ -207,3 +252,56 @@ def test_malformed_external_source_urls_cannot_crash_or_leak_into_handoff(url):
     context=_prior_source_step_context([source,search])
     assert context[0]["source_urls"]==["https://example.org/valid"] and context[0]["observations"]==[]
     assert [r["url"] for r in context[1]["source_candidates"]]==["https://example.org/good"]
+
+
+def test_repair_scope_does_not_exclude_a_previously_produced_sibling(tmp_path):
+    from nullion.agent_orchestrator import _required_attachment_extensions_from_turn_state
+    from nullion.tools import ToolResult
+
+    output = tmp_path / "report.pdf"
+    results = [
+        ToolResult("original", "request_tool_scope", "completed",
+                   {"artifact_extensions": [".pdf", ".html"], "excluded_artifact_extensions": [".json"]}),
+        ToolResult("pdf", "pdf_create", "completed", {"artifact_path": str(output)}),
+        ToolResult("repair", "request_tool_scope", "completed",
+                   {"artifact_extensions": [".html"], "excluded_artifact_extensions": [".json", ".pdf"]}),
+    ]
+    assert set(_required_attachment_extensions_from_turn_state({"tool_results": results})) == {".pdf", ".html"}
+
+
+def test_prepared_zip_counts_only_for_its_exact_linked_report(tmp_path):
+    from zipfile import ZipFile
+    from nullion.artifact_evidence import bundled_html_replacements
+
+    linked = tmp_path / "report.html"
+    asset = tmp_path / "hero.svg"
+    sibling = tmp_path / "standalone.html"
+    archive = tmp_path / "report.zip"
+    linked.write_text('<html><body><img src="hero.svg"></body></html>')
+    asset.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    sibling.write_text("<html><body>Other separate report</body></html>")
+    with ZipFile(archive, "w") as bundle:
+        bundle.write(linked, linked.name)
+        bundle.write(asset, asset.name)
+    paths = [str(path) for path in (linked, sibling, archive)]
+    assert bundled_html_replacements(paths) == {str(linked): {str(archive)}}
+    asset.write_text('<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>')
+    assert bundled_html_replacements(paths) == {}
+
+
+def test_typed_html_variant_repair_can_finish_after_research_budget():
+    from nullion.agent_orchestrator import _FocusedRecoveryToolRegistry, _artifact_packaging_recovery_active
+    from nullion.tools import ToolRegistry
+
+    registry = _FocusedRecoveryToolRegistry(ToolRegistry(), {"request_tool_scope", "file_patch", "archive_create"})
+    state = {
+        "artifact_packaging_selection_required": True,
+        "artifact_missing_html_variants": ["linked"],
+        "artifact_repair_attempt_count": 1,
+        "artifact_packaging_start_iteration": 20,
+        "iterations": 21,
+        "tool_registry": registry,
+    }
+    assert _artifact_packaging_recovery_active(state)
+    assert not _artifact_packaging_recovery_active({**state, "iterations": 23})
+    assert not _artifact_packaging_recovery_active({**state, "artifact_missing_html_variants": []})

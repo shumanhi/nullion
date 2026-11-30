@@ -248,12 +248,13 @@ def begin_gateway_restart(
 
 def complete_gateway_restart_if_needed(*, settings: NullionSettings | None = None) -> GatewayLifecycleEvent | None:
     marker_path = _restart_marker_path()
-    if not marker_path.exists():
-        return None
     try:
         marker_path.unlink()
-    except Exception:
+    except FileNotFoundError:
+        return None
+    except OSError:
         logger.debug("Could not clear gateway restart marker", exc_info=True)
+        return None
     text = "🟢 Nulliøn gateway is back online."
     event = record_gateway_lifecycle_event("online", text)
     notify_telegram_gateway_event(text, settings=settings)

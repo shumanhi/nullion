@@ -110,17 +110,27 @@ def test_shared_preflight_cannot_be_bypassed_by_client_or_history_and_invalidate
     from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.browser_use_adapter import browser_task_handler
-    from nullion.tools import ToolInvocation
+    from nullion.tools import ToolInvocation, ToolResult
     class Browser:
         BACKEND_NAME = 'cdp'
         reads = 0
+        readiness = []
+        capture_url = None
+        async def wait_for(self, session, selector, url, text, timeout):
+            self.readiness.append((selector, text, timeout))
         async def navigate(self, session, url): return url
         async def extract_text(self, session, selector):
             self.reads += 1
             return '現在の値: 17'
         async def run_js(self, session, script):
             if script == '() => location.href': return 'https://example.test/current'
-            return {'url':'https://example.test/current', 'links':[]}
+            result = {'url':'https://example.test/current', 'links':[]}
+            if '"captureText": true' in script:
+                self.reads += 1
+                result.update(text='現在の値: 17', readiness_matched=True)
+                if self.capture_url:
+                    result['url'] = self.capture_url
+            return result
         async def close_session(self, session): pass
     backend = Browser()
     owner = BrowserTools(backend, BrowserSessionPool(), BrowserPolicy())
@@ -137,17 +147,38 @@ def test_shared_preflight_cannot_be_bypassed_by_client_or_history_and_invalidate
         assert strategy['kind'] == 'native_read_preflight' and strategy['adaptive_browser_started'] is False
         assert strategy['continuation']['execution_kind'] == 'adaptive_interaction'
         assert strategy['continuation']['url'] == invocation.arguments['url']
+        assert strategy['continuation']['native_step'] == {
+            'tool_name': 'browser_snapshot', 'arguments': {'url': invocation.arguments['url']}}
         assert owner._read_first_policy.contains(invocation, invocation.arguments['url'])
         next_read=owner.browser_task_read_preflight(replace(invocation, invocation_id=client+'-next'))
         assert next_read.output['strategy']['read_reused'] is True
+        guarded = replace(invocation, arguments={**invocation.arguments, 'ready_text': '現在の値'})
+        # A followed-link result belongs to its destination, not the listing.
+        source_url = invocation.arguments['url']
+        destination_url = 'https://example.test/other'
+        owner._read_first_policy.remember_result(guarded, ToolResult('followed', 'browser_read_pages', 'completed', {
+            'pages': [{'status': 'completed', 'requested_url': source_url, 'page_url': destination_url,
+                'followed_link': {'destination_url': destination_url},
+                'readiness': {'text': '現在の値', 'condition_verified': True, 'verified_in_capture': True}}],
+        }))
+        observed = handler(guarded)
+        assert observed.output['pages'][0]['readiness']['verified_in_capture'] is True
+        assert observed.output['strategy']['read_reused'] is False
+        assert handler(guarded).output['strategy']['read_reused'] is True
+        assert backend.readiness[-1] == (None, '現在の値', 5)
         adaptive=replace(invocation,arguments={**invocation.arguments,'execution_kind':'adaptive_interaction','interaction_reason':'Observed control requires interaction'})
         assert owner.browser_task_read_preflight(adaptive) is None
         amended = replace(invocation, flow_context={**invocation.flow_context,'user_request':'別の確認'})
         assert not owner._read_first_policy.contains(amended, invocation.arguments['url'])
         assert handler(amended).output['strategy']['kind'] == 'native_read_preflight'
+        backend.capture_url = destination_url
+        changed = handler(replace(guarded, arguments={**guarded.arguments, 'ready_text': '別の値'}))
+        backend.capture_url = None
+        assert changed.status == 'failed' and changed.output['pages'][0]['failure_reason'] == 'source_context_unverified'
+        assert not changed.output['documents']
         owner.close_tracked_sessions(client)
         assert not owner._read_first_policy.contains(invocation, invocation.arguments['url'])
-    assert backend.reads == 8
+    assert backend.reads == 16
 
 
 @pytest.mark.parametrize('url,observed',[('https://example.test/form',True),('about:blank',False)])
@@ -172,6 +203,140 @@ def test_native_snapshot_counts_as_current_request_observation_without_an_extra_
     assert backend.reads==1 and owner._read_first_policy.contains(invocation,url) is observed
     assert not owner._read_first_policy.contains(replace(invocation,capsule_id='other-request'),url)
     assert not owner._read_first_policy.contains(replace(invocation,flow_context={'user_request':'別の内容'}),url)
+
+
+def test_url_bound_snapshot_preserves_page_when_the_expected_control_never_loads():
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
+    from nullion.plugins.browser_plugin.browser_tools import BrowserTools
+    from nullion.tools import ToolInvocation
+
+    url = "https://example.test/programa"
+    calls = []
+
+    class Browser:
+        async def navigate(self, session, target):
+            calls.append(("navigate", session, target))
+            return target
+
+        async def wait_for(self, session, selector, url, text, timeout):
+            calls.append(("wait", session, text))
+            assert timeout == 5
+            raise TimeoutError
+
+        async def run_js(self, session, script):
+            calls.append(("capture", session))
+            return {"url": url, "page_text_excerpt": "Sin servicio", "elements": []}
+
+    browser = BrowserTools(Browser(), BrowserSessionPool(), BrowserPolicy())
+    result = browser.browser_snapshot(ToolInvocation("with-url", "browser_snapshot", "member",
+        {"url": url, "ready_text": "18:30"}, capsule_id="request"))
+    assert result.status == "completed" and result.output["page_url"] == url
+    assert result.output["snapshot"]["page_text_excerpt"] == "Sin servicio"
+    assert result.output["observation_readiness"]["verified"] is False
+    assert result.output["observation_readiness"]["reason"] == "source_not_ready"
+    session = result.output["session_id"]
+    assert calls == [("navigate", session, url), ("wait", session, "18:30"), ("capture", session)]
+
+    denied = browser.browser_snapshot(ToolInvocation("local", "browser_snapshot", "member", {
+        "url": "file:///etc/passwd"}, capsule_id="request"))
+    assert denied.status == "failed" and denied.output["reason"] == "invalid_tool_arguments"
+    assert len(calls) == 3
+
+
+def test_interactive_entry_uses_exact_native_or_user_url():
+    from nullion.plugins.browser_plugin.browser_reads import observed_interaction_url
+    from nullion.tools import ToolResult
+
+    url = "https://catalog.example/lieu-まち?day=2&variant=3"
+    guessed = "https://catalog.example/lieu-まち?day=3&variant=3"
+    observation = ToolResult("read", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "page_url": guessed}],
+        "documents": [{"url": guessed, "links": [{"url": url, "text": "Horarios"}]}],
+    })
+    assert observed_interaction_url(url, request="Consulta esto", results=[observation])
+    assert not observed_interaction_url(guessed, request="", results=[observation])
+    opened = ToolResult("native", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "requested_url": guessed, "page_url": guessed}],
+    })
+    assert observed_interaction_url(guessed, request="", results=[opened])
+    assert not observed_interaction_url(url, request="", results=[
+        ToolResult("program", "code_mode", "completed", observation.output)])
+    assert observed_interaction_url(guessed, request=f"開く {guessed}", results=[])
+
+
+def test_embedded_document_is_an_exact_native_destination_after_compaction():
+    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.plugins.browser_plugin.browser_reads import observed_interaction_url
+    from nullion.tools import ToolResult
+
+    url = "https://catalog.example/窓口?date=2&section=3"
+    document = {"url": url, "title": "受付窓口", "source": "active_document"}
+    output = {"snapshot": {"embedded_documents": [document], "elements": []}}
+    read = ToolResult("open", "browser_click_id", "completed", output)
+
+    assert _compact_tool_output_for_model_context("browser_click_id", output)["snapshot"]["embedded_documents"] == [document]
+    assert observed_interaction_url(url, request="受付を確認", results=[read])
+    assert not observed_interaction_url(url.replace("date=2", "date=3"), request="受付を確認", results=[read])
+    assert not observed_interaction_url(url, request="", results=[ToolResult("open", "code_mode", "completed", output)])
+
+
+def test_interactive_entry_follows_grounded_native_redirects_and_exact_heading_links():
+    from nullion.plugins.browser_plugin.browser_reads import observed_interaction_url
+    from nullion.tools import ToolResult
+
+    entry = "https://catalog.example/entry?lieu=町"
+    final = "https://catalog.example/live?date=2&section=3#窓口"
+    snapshot = ToolResult("snapshot", "browser_snapshot", "completed", {"snapshot": {
+        "heading_links": [{"title": "受付窓口", "url": entry}], "elements": [],
+    }})
+    page = {"status": "completed", "requested_url": entry, "page_url": final}
+    read_output = {"result_kind": "browser_page_collection", "pages": [page]}
+    redirect = ToolResult("redirect", "browser_read_pages", "completed", read_output)
+
+    assert observed_interaction_url(entry, request="受付を確認", results=[snapshot])
+    assert observed_interaction_url(final, request="受付を確認", results=[snapshot, redirect])
+    assert observed_interaction_url(final, request=f"確認 {entry}", results=[redirect])
+    assert not observed_interaction_url(final, request="", results=[redirect, snapshot])
+    assert not observed_interaction_url(final.replace("date=2", "date=3"), request="", results=[snapshot, redirect])
+    assert not observed_interaction_url(final.split("#")[0], request="", results=[snapshot, redirect])
+    assert not observed_interaction_url(final, request="", results=[snapshot,
+        ToolResult("fake", "code_mode", "completed", read_output)])
+    assert not observed_interaction_url(final, request="", results=[snapshot,
+        ToolResult("failed", "browser_read_pages", "completed", {**read_output, "pages": [{**page, "status": "failed"}]})])
+
+
+def test_native_controls_use_a_distinct_session_per_grounded_source():
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
+    from nullion.plugins.browser_plugin.browser_tools import BrowserTools
+    from nullion.tools import ToolInvocation
+
+    pages = {}
+
+    class Browser:
+        async def navigate(self, session, url):
+            pages[session] = url
+            return url
+
+        async def run_js(self, session, script):
+            return {"url": pages[session], "elements": []}
+
+    browser = BrowserTools(Browser(), BrowserSessionPool(), BrowserPolicy())
+    urls = ["https://example.test/p/431", "https://example.test/p/687"]
+    sessions = []
+    for index, url in enumerate(urls):
+        invocation = ToolInvocation(str(index), "browser_run_task", "member", {"url": url},
+                                    capsule_id="request")
+        refused = browser.browser_task_native_controls(invocation)
+        assert refused.status == "failed" and refused.output["executed"] is False
+        invocation.flow_context = {"_grounded_browser_interaction_url": url}
+        opened = browser.browser_task_native_controls(invocation)
+        assert opened.status == "completed" and opened.output["page_url"] == url
+        sessions.append(opened.output["session_id"])
+    assert len(set(sessions)) == 2 and [pages[session] for session in sessions] == urls
 
 
 @pytest.mark.parametrize('reason', ['choice','cancelled','read_error','visual'])
@@ -223,6 +388,7 @@ def test_failed_native_preflight_records_that_delegated_interaction_did_not_exec
     assert result.status=='failed' and result.output['executed'] is False
     assert result.output['execution_scope']=='delegated_interaction'
     assert result.output['strategy']['adaptive_browser_started'] is False
+    assert 'native_step' not in result.output['strategy']['continuation']
     assert owner._read_first_policy.contains(inv,inv.arguments['url']) is (failure not in {'choice','request_cancelled'})
 
 

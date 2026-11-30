@@ -10,6 +10,16 @@ use **Settings → Crons**. Agent tool names such as `create_live_tracker` and
 `create_cron` are not slash commands. `/stop` cancels active session work; it
 does not mean “delete every schedule or stop every persistent tracker.”
 
+## Chat requests without slash commands
+
+Ask for a particular format when requesting a table. For a large table without
+a chosen format, Nullion can offer numbered choices for a chat table or an
+export. Available formats depend on the conversation's delivery support.
+Reply with the option number.
+
+An authenticated admin can ask to read supported settings or request a change.
+Review the proposed value and approve it in the chat where it was requested.
+
 ## Chat commands
 
 The following catalog matches `operator_commands.py`. Angle-bracket arguments

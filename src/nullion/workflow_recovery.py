@@ -48,6 +48,42 @@ def recovered_failure_ids(results) -> set[str]:
     return recovered
 
 
+def _retain_file_contract_during_shell_check(outcomes, arguments, scope, receipts):
+    """A local inspection of an existing deliverable does not declare another file."""
+    from nullion.artifacts import artifact_format_extension, normalize_artifact_extensions
+
+    selected = set(scope.output.get('selected_tool_names') or ()) if isinstance(scope.output, Mapping) else set()
+    if scope.status != 'completed' or not selected or not selected <= {'terminal_exec', 'local_exec', 'file_read'}:
+        return arguments
+    declarations = arguments.get('required_outcomes')
+    if not isinstance(declarations, list):
+        return arguments
+    prior_artifacts = {key for key, row in outcomes.items() if row['kind'] == 'artifact' and row['required']}
+    candidates = {row.get('id') for row in declarations if isinstance(row, Mapping) and row.get('kind') == 'artifact'
+                  and row.get('required', True) and isinstance(row.get('id'), str) and row['id'] not in outcomes}
+    if not prior_artifacts or not candidates:
+        return arguments
+    verified = {key for key in prior_artifacts if outcomes[key]['status'] == 'verified'}
+    updates = arguments.get('outcome_updates') or ()
+    for update in updates if isinstance(updates, list) else ():
+        if isinstance(update, Mapping) and update.get('id') in prior_artifacts and update.get('status') == 'verified':
+            verified.add(update['id'])
+    if verified != prior_artifacts:
+        return arguments
+    from nullion.artifact_lifecycle import artifact_candidate_versions
+
+    produced = {artifact_format_extension(path) for path in artifact_candidate_versions(receipts)}
+    requested = set(normalize_artifact_extensions(arguments.get('artifact_extensions')))
+    if not produced or requested - produced:
+        return arguments
+    return {**arguments,
+            'required_outcomes': [row for row in declarations
+                                  if not isinstance(row, Mapping) or row.get('id') not in candidates],
+            **({'outcome_updates': [row for row in updates
+                                   if not isinstance(row, Mapping) or row.get('id') not in candidates]}
+               if isinstance(updates, list) and 'outcome_updates' in arguments else {})}
+
+
 @dataclass
 class WorkflowCheckpoint:
     workflow_id: str
@@ -61,15 +97,17 @@ class WorkflowCheckpoint:
     revision: int = 0
     discovered_sources: dict = field(default_factory=dict)
     browser_provider_snapshots: list = field(default_factory=list)
+    outcomes: dict = field(default_factory=dict)
 
     def observe(self, results, metadata, registry):
         """A successful unrelated call never erases a failed prerequisite."""
-        from nullion.tool_repair_contract import tool_repair_kind
+        from nullion.tool_repair_contract import prerequisite_recovery_tools, tool_repair_kind
         results = list(results)
+        allow_retained = getattr(getattr(registry, 'turn_tool_scope_decision', None), 'evidence_policy', None) in {'retained', 'mixed'}
         from nullion.search_coverage import discovery_ledger
         self.discovered_sources = discovery_ledger(results, previous=self.discovered_sources) or {}
         known = set(self.observations)
-        for result in results:
+        for index, result in enumerate(results):
             ident = result.invocation_id
             status = str(result.status)
             previous = self.observations.get(ident)
@@ -79,6 +117,52 @@ class WorkflowCheckpoint:
             if status not in {'completed', 'failed', 'denied'}:
                 continue
             info = metadata.get(ident, {})
+            arguments = info.get('arguments') or {}
+            # A proposed question is control flow. Its speculative outcome
+            # declarations must not become answer gates, even when the model
+            # subsequently corrects the source and completes the read.
+            if (result.tool_name == 'request_tool_scope' and arguments.get('source_choice_requested') is not True
+                    and any(key in arguments for key in ('required_outcomes', 'outcome_updates'))):
+                from nullion.request_outcomes import apply_scope, snapshot
+                from jsonschema.exceptions import ValidationError
+                try:
+                    declared = arguments if status == 'completed' else {
+                        key: arguments[key] for key in ('required_outcomes',) if key in arguments}
+                    declared = _retain_file_contract_during_shell_check(self.outcomes, declared, result, results[:index])
+                    self.outcomes = apply_scope(self.outcomes,
+                        {key: value for key, value in declared.items() if key != 'outcome_updates'}, results[:index],
+                        allow_retained=allow_retained, registry=registry)
+                    errors = []
+                    for row in declared.get('outcome_updates', []):
+                        try:
+                            self.outcomes = apply_scope(self.outcomes, {'outcome_updates': [row]}, results[:index],
+                                allow_retained=allow_retained, registry=registry)
+                        except (ValueError, TypeError, KeyError, IndexError, ValidationError) as error:
+                            outcome_id = row.get('id') if isinstance(row, Mapping) else None
+                            detail = {'id': outcome_id, 'error': str(error)[:600]}
+                            outcome = self.outcomes.get(outcome_id)
+                            if (outcome and isinstance(row, Mapping) and row.get('status') == 'verified'
+                                    and outcome.get('kind') in {'fact', 'computation'}):
+                                from nullion.request_outcomes import _research_citation_error
+
+                                refs = row.get('evidence')
+                                if isinstance(refs, list) and all(isinstance(ref, Mapping) for ref in refs):
+                                    try:
+                                        repair = _research_citation_error(
+                                            row, results[:index], allow_retained, registry, outcome['kind'])
+                                    except (ValueError, TypeError, KeyError, IndexError):
+                                        repair = {}
+                                    for key in ('displayed_references', 'native_text_matches'):
+                                        if repair.get(key):
+                                            detail[key] = repair[key]
+                            errors.append(detail)
+                    if errors:
+                        result.output['outcome_validation_errors'] = errors
+                        result.output['outcome_validation_error'] = errors[0]['error']
+                    result.output['request_outcomes'] = snapshot(self.outcomes)
+                except (ValueError, TypeError, KeyError, IndexError, ValidationError) as error:
+                    result.output['outcome_validation_error'] = str(error)[:600]
+                    result.output['request_outcomes'] = snapshot(self.outcomes)
             signature = fingerprint([result.tool_name, info.get('arguments')]) if 'arguments' in info else ''
             output = result.output if isinstance(result.output, Mapping) else {}
             if result.tool_name == "browser_read_pages" and output.get("verified_pages"):
@@ -102,6 +186,7 @@ class WorkflowCheckpoint:
                 kind = tool_repair_kind(result)
                 declared = recovery.get('required_tool_names') if kind else ()
                 names = list(declared) if isinstance(declared, (list, tuple)) else []
+                names.extend(prerequisite_recovery_tools(result))
                 try:
                     names.extend(registry.get_spec(result.tool_name).continuation_tools)
                 except (KeyError, AttributeError):
@@ -121,6 +206,12 @@ class WorkflowCheckpoint:
                     self.issues[result.invocation_id].update(state='recovered', evidence_ids=list(result.recovered_by))
             self.phase = 'recovering' if self.open_issues else 'executing'
         # Re-apply persisted resolutions to live result objects after a resume.
+        if self.outcomes:
+            from nullion.request_outcomes import refresh
+            before = fingerprint(self.outcomes)
+            refresh(self.outcomes, results, allow_retained=allow_retained, registry=registry)
+            if before != fingerprint(self.outcomes):
+                self.revision += 1
         for result in results:
             issue = self.issues.get(result.invocation_id)
             if issue and issue['state'] == 'recovered':
@@ -130,15 +221,17 @@ class WorkflowCheckpoint:
     def open_issues(self):
         return {key: issue for key, issue in self.issues.items() if issue['state'] == 'open'}
 
-    def recovery_context(self, registry):
+    def recovery_context(self, registry, *, include_outcomes=False):
         if self.recovery_rounds >= MAX_RECOVERY_ROUNDS:
             return None
         allowed = {spec.name for spec in registry.list_specs()}
         issues = {key: issue for key, issue in self.open_issues.items()
                   if issue['repairable'] and (set(issue['recovery_tools']) & allowed or issue['tool_name'] in allowed)}
-        if not issues:
+        from nullion.request_outcomes import pending, snapshot
+        unresolved = pending(self.outcomes) if include_outcomes else {}
+        if not issues and not unresolved:
             return None
-        digest = fingerprint(issues)
+        digest = fingerprint([issues, unresolved])
         if digest == self.last_recovery_digest:
             return None
         self.last_recovery_digest = digest
@@ -147,9 +240,13 @@ class WorkflowCheckpoint:
         return {'kind': 'workflow_recovery', 'workflow_id': self.workflow_id,
                 'remaining_recovery_rounds': MAX_RECOVERY_ROUNDS - self.recovery_rounds,
                 'open_issues': issues,
+                **({'request_outcomes': snapshot(self.outcomes)} if self.outcomes else {}),
                 'completed_evidence_ids': [key for key, row in self.observations.items() if row['useful']][-48:]}
 
     def finish(self, results, *, verified=False, suspended=False, failed=False, delivered=False):
+        from nullion.request_outcomes import satisfied
+        if self.outcomes and not satisfied(self.outcomes):
+            verified, failed = False, True
         if verified:
             evidence = [r.invocation_id for r in results if r.status == 'completed' and self.observations.get(r.invocation_id, {}).get('useful')]
             for ident, issue in self.open_issues.items():
@@ -170,7 +267,8 @@ class WorkflowCheckpoint:
                 'last_recovery_digest': self.last_recovery_digest, 'revision': self.revision,
                 **({'discovered_sources': self.discovered_sources} if self.discovered_sources else {}),
                 **({'browser_provider_snapshots': self.browser_provider_snapshots}
-                   if self.browser_provider_snapshots else {})}
+                   if self.browser_provider_snapshots else {}),
+                **({'outcomes': self.outcomes} if self.outcomes else {})}
 
     @classmethod
     def restore(cls, value, *, workflow_id, conversation_id, goal_digest):
@@ -182,6 +280,39 @@ class WorkflowCheckpoint:
                 raise ValueError('Unsupported checkpoint')
             observations = value.get('observations')
             issues = value.get('issues')
+            outcomes = value.get('outcomes') or {}
+            if (not isinstance(outcomes, dict) or len(outcomes) > 32
+                    or any(not isinstance(row, dict) or not isinstance(row.get('description'), str)
+                        or type(row.get('required')) is not bool
+                        or row.get('status') not in {'pending', 'verified', 'blocked'}
+                        or not isinstance(row.get('evidence'), list) for row in outcomes.values())):
+                raise ValueError('Invalid request outcomes')
+            # Persisted obligations survive a malformed/stale evidence entry.
+            # Discard its authority, rather than dropping the required work.
+            from jsonschema import validate, ValidationError
+            from nullion.request_outcomes import scope_properties, valid_selected_artifact_binding
+            schema = scope_properties()
+            evidence_schema = schema['outcome_updates']['items']['properties']['evidence']
+            outcome_kinds = schema['required_outcomes']['items']['properties']['kind']['enum']
+            for row in outcomes.values():
+                row.setdefault('kind', 'fact')
+                valid_kind = isinstance(row['kind'], str) and row['kind'] in outcome_kinds
+                try:
+                    if not valid_kind:
+                        raise ValueError('Invalid outcome kind')
+                    if '_selected_artifact' in row and (
+                            row['kind'] != 'artifact' or not valid_selected_artifact_binding(row['_selected_artifact'])):
+                        row.pop('_selected_artifact')
+                        raise ValueError('Invalid artifact binding')
+                    validate([{k: v for k, v in ref.items() if k != 'receipt'}
+                        for ref in row['evidence']], evidence_schema)
+                    if row['status'] != 'pending' and (not row['evidence'] or
+                            any(not isinstance(ref.get('receipt'), str) for ref in row['evidence'])):
+                        raise ValueError('Missing native receipt')
+                except (ValidationError, ValueError, AttributeError, TypeError):
+                    row.update(status='pending', evidence=[])
+                    if not valid_kind:
+                        row['kind'] = 'fact'
             if not isinstance(observations, dict) or not isinstance(issues, dict):
                 raise ValueError('Invalid evidence')
             if any(not isinstance(row, dict) or row.get('status') not in {'completed', 'failed', 'denied'}
@@ -201,6 +332,7 @@ class WorkflowCheckpoint:
             else:
                 browser_snapshots = []
             return cls(workflow_id, conversation_id, goal_digest, phase=str(value.get('phase', 'executing')),
+                       outcomes={key: dict(row) for key, row in outcomes.items()},
                        browser_provider_snapshots=browser_snapshots,
                        observations=dict(observations), issues={k: dict(v) for k, v in issues.items()},
                        recovery_rounds=min(MAX_RECOVERY_ROUNDS, max(0, int(value.get('recovery_rounds') or 0))),
@@ -265,7 +397,8 @@ def checkpoint_for_state(state):
     checkpoint = state.get('workflow_checkpoint')
     if isinstance(checkpoint, WorkflowCheckpoint):
         return checkpoint
-    if (not state.get('tool_results') or not state.get('cleanup_scope')
+    selected = (state.get('tool_flow_context') or {}).get('selected_request_context') or {}
+    if (not (state.get('tool_results') or selected.get('required_outcomes')) or not state.get('cleanup_scope')
             or not all(key in state for key in ('principal_id', 'conversation_id', 'user_message'))
             or not callable(getattr(state.get('tool_registry'), 'get_spec', None))):
         return None
@@ -275,6 +408,9 @@ def checkpoint_for_state(state):
         and saved.get('conversation_id') == state['conversation_id'] and saved.get('goal_digest') == goal_digest else None)
     checkpoint = WorkflowCheckpoint.restore(saved, workflow_id=workflow_id or state['cleanup_scope'],
         conversation_id=state['conversation_id'], goal_digest=goal_digest)
+    if not checkpoint.outcomes and selected.get('required_outcomes'):
+        from nullion.request_outcomes import apply_scope
+        checkpoint.outcomes = apply_scope({}, {'required_outcomes': selected['required_outcomes']}, [])
     state['workflow_checkpoint'] = checkpoint
     return checkpoint
 

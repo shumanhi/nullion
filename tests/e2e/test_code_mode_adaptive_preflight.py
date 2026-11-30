@@ -91,6 +91,9 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
                 'required_tool_names':['browser_open','browser_run_task'] if initial_open else ['browser_run_task']})
             if self.phase==2:return call('code_mode',{'tool_names':['browser_open','browser_run_task'] if initial_open else ['browser_run_task'],'code':
                 ("call_tool('browser_open', {})\n" if initial_open else '')+
+                "read=call_tool('browser_run_task', "+repr({'url':url,'task':'Read the route and date fields',
+                    'ready_selector':'form input[name=date]'})+")\n"
+                "assert read['status']=='completed' and read['output']['strategy']['kind']=='native_read_preflight'\n"
                 "r=call_tool('browser_run_task', "+repr({'url':url,'task':'EWR → LAX, 2031-04-08, 18:00',
                     'execution_kind':'adaptive_interaction','interaction_reason':'Submit the observed route and date controls'})+")\nr['output']"})
             assert self.phase==3,'No extra primary call or program needed for the handoff'
@@ -141,9 +144,11 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
                 turn=runtime.store.list_recent_conversation_events(cid,event_type='conversation.chat_turn')[-1]
                 results=turn['tool_results']
                 native=[r for r in results if r['tool_name']=='browser_run_task']
-                assert len(native)==1 and native[0]['status']=='completed'
-                assert native[0]['response_requirements']['_native_preflight']['adaptive_browser_started'] is True
-                assert native[0]['output']['goal_status']=='answered'
+                assert len(native)==2 and all(r['status']=='completed' for r in native)
+                assert native[0]['output']['strategy']['adaptive_browser_started'] is False
+                assert native[0]['output']['pages'][0]['status'] == 'completed'
+                assert native[1]['response_requirements']['_native_preflight']['adaptive_browser_started'] is True
+                assert native[1]['output']['goal_status']=='answered'
                 assert all(r['status']=='completed' for r in results),results
                 assert not any(r['tool_name'] in {'browser_navigate','browser_extract_text','browser_read_pages'} for r in results),results
                 assert len([r for r in results if r['tool_name']=='code_mode'])==1
@@ -154,3 +159,95 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
         record_property('preflight_form_mean_seconds',sum(samples)/len(samples))
     finally:
         registry.run_cleanup_hooks();site.shutdown();site.server_close()
+
+
+@pytest.mark.parametrize('landmark', ['販売中の一覧', 'Disponibles ahora', 'الخيارات المتاحة'])
+def test_public_listing_readiness_opens_the_observed_detail_without_a_worker(tmp_path, monkeypatch, record_property, landmark):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.plugins.browser_plugin import register_browser_tools, browser_use_adapter, browser_use_worker
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.preferences import save_preferences
+    from nullion.tools import ToolRegistry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text, call
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    save_preferences({'outbound_request_mode': 'allow_all'})
+    for key, value in {'NULLION_CODE_MODE': 'off', 'NULLION_BROWSER_BACKEND': 'playwright',
+                       'NULLION_BROWSER_HEADLESS': 'true', 'NULLION_BROWSER_BLOCK_PRIVATE': 'false'}.items():
+        monkeypatch.setenv(key, value)
+    reads = []
+    workers = []
+    quote = '37 EUR · 4.7 / 5'
+
+    class Catalog(BaseHTTPRequestHandler):
+        def do_GET(self):
+            reads.append(self.path)
+            contents = f'<main>{quote}</main>' if self.path == '/detail' else (
+                f'<title>{landmark} · catálogo local de opciones disponibles</title><main id="offers"></main>'
+                '<script>setTimeout(() => {document.getElementById("offers").innerHTML = '
+                + json.dumps(f'<h1>{landmark} · catálogo local de opciones disponibles</h1>'
+                             '<h2><a href="/detail">商品 A</a></h2>') + '}, 100)</script>')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(contents.encode())
+
+        def log_message(self, *_args):
+            pass
+
+    def unexpected_worker(*_args, **_kwargs):
+        workers.append(True)
+        raise AssertionError('Reading a public listing never needs an adaptive worker')
+
+    site = ThreadingHTTPServer(('127.0.0.1', 0), Catalog)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    root = f'http://localhost:{site.server_port}'
+    url = root + '/catalog'
+    detail = root + '/detail'
+    monkeypatch.setattr(browser_use_adapter, 'browser_use_python', lambda: sys.executable)
+    monkeypatch.setattr(browser_use_worker, 'run_isolated_browser_task', unexpected_worker)
+
+    class Model:
+        phase = 0
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            self.phase += 1
+            if self.phase == 1:
+                return call('request_tool_scope', {'capabilities': ['web'],
+                    'tool_names': ['browser_run_task', 'browser_read_pages'], 'required_tool_names': ['browser_run_task']})
+            if self.phase == 2:
+                return call('browser_run_task', {'task': landmark, 'url': url, 'ready_text': landmark})
+            if self.phase == 3:
+                assert detail in str(kwargs['messages'])
+                return call('browser_read_pages', {'pages': [{'url': detail, 'read_kind': 'text'}]})
+            assert self.phase == 4 and quote in str(kwargs['messages'])
+            return text(quote)
+
+    model = Model()
+    registry = ToolRegistry()
+    register_browser_tools(registry, policy=BrowserPolicy(), model_client_getter=lambda: model)
+    conversation_id = 'web:listing-readiness'
+    try:
+        with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+            started = time.monotonic()
+            response = client.post('/api/chat', json={'text': f'{landmark} {url}', 'conversation_id': conversation_id})
+            elapsed = time.monotonic() - started
+            assert response.status_code == 200 and quote in response.json()['text'], response.text
+            assert elapsed < 8, elapsed
+            record_property('listing_readiness_seconds', elapsed)
+        turn = runtime.store.list_recent_conversation_events(conversation_id, event_type='conversation.chat_turn')[-1]
+        by_name = {row['tool_name']: row for row in turn['tool_results']}
+        first = by_name['browser_run_task']['output']
+        assert first['strategy']['adaptive_browser_started'] is False
+        assert all('observed_text' not in page for page in first['documents'])
+        assert by_name['browser_read_pages']['status'] == 'completed'
+        assert [path for path in reads if path != '/favicon.ico'] == ['/catalog', '/detail'] and not workers
+    finally:
+        registry.run_cleanup_hooks()
+        site.shutdown()
+        site.server_close()

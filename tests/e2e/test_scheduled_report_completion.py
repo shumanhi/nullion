@@ -78,7 +78,29 @@ def telegram_boundary(monkeypatch):
     return deliveries, send
 
 
-@pytest.mark.parametrize('mode', ['complete', 'partial', 'unverified', 'over_batch_limit', 'withheld', 'empty_manifest'])
+def test_scheduled_doctor_notice_reaches_telegram_with_task_name(tmp_path, monkeypatch):
+    from nullion.agent_orchestrator import _notify_long_running_tool_loop
+    from nullion.preferences import Preferences
+    from nullion.tools import ToolResult
+
+    setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setattr("nullion.preferences.load_preferences", lambda: Preferences(emoji_level="minimal"))
+    deliveries, send = telegram_boundary(monkeypatch)
+
+    def deliver(conversation_id, text, **metadata):
+        assert metadata["kind"] == "doctor_progress"
+        return send(None, "telegram", conversation_id.split(":", 1)[1], text, exact_artifact_paths=())
+
+    _notify_long_running_tool_loop(deliver, conversation_id="telegram:123", scheduled_task_name="Informe semanal",
+        tool_results=[ToolResult(f"call-{i}", "code_mode", "completed", {}) for i in range(60)])
+
+    notice, = deliveries
+    assert str(notice["chat_id"]) == "123"
+    assert notice["text"] == "🩺 Doctor is watching the scheduled task Informe semanal. It’s still active after 60 tool steps."
+
+
+@pytest.mark.parametrize('mode', ['complete', 'complete_after_failed_probe', 'partial', 'unverified',
+                                  'over_batch_limit', 'withheld', 'empty_manifest'])
 def test_scheduled_manifest_owns_the_exact_telegram_uploads(tmp_path, monkeypatch, mode):
     from base64 import b64encode
     from PIL import Image
@@ -112,11 +134,13 @@ def test_scheduled_manifest_owns_the_exact_telegram_uploads(tmp_path, monkeypatc
     outputs = [ToolResult('produce', 'terminal_exec', 'completed', {
         'artifact_descriptors': [{'path': p, 'role': 'deliverable'} for p in [*selected, str(draft)]],
     })]
+    if mode == 'complete_after_failed_probe':
+        outputs.insert(0, ToolResult('alternate', 'terminal_exec', 'denied', {}, error='Alternate route denied'))
     record_delivery_manifest(outputs, [] if mode == 'empty_manifest' else selected, review_status='completed')
     expected = {p.name: p.read_bytes() for p in (embedded, linked, data, asset)}
     job = CronJob('artifact-fixture', '成果物', '* * * * *', '二種類のHTMLと表と画像を送信。',
         delivery_channel='telegram', delivery_target='123', html_image_delivery_mode='auto')
-    complete = mode in {'complete', 'over_batch_limit', 'empty_manifest'}
+    complete = mode in {'complete', 'complete_after_failed_probe', 'over_batch_limit', 'empty_manifest'}
     producer = {'text': f'生成済み。\nMEDIA:{draft}', 'artifacts': selected, 'tool_results': outputs,
         'artifact_delivery_required': True, 'artifact_delivery_satisfied': complete,
         'response_fulfilled': complete, 'cron_report_request': job.task}
@@ -134,7 +158,7 @@ def test_scheduled_manifest_owns_the_exact_telegram_uploads(tmp_path, monkeypatc
         silent_delivery_text=(lambda *args: 'No verified results.') if mode == 'withheld' else None))
     actual = {Path(entry['path']).name: entry['bytes'] for entry in deliveries if 'bytes' in entry}
     guard = _CRON_RESPONSIVE_HTML_GUARD.encode()
-    guarded = mode in {'complete', 'partial', 'over_batch_limit'}
+    guarded = mode in {'complete', 'complete_after_failed_probe', 'partial', 'over_batch_limit'}
     current = {p.name: p.read_bytes() for p in (embedded, linked, data, asset)}
     if guarded:
         for path in (embedded, linked):
@@ -152,6 +176,82 @@ def test_scheduled_manifest_owns_the_exact_telegram_uploads(tmp_path, monkeypatc
     if mode == 'partial':
         assert result['execution_outcome']['status'] == 'partially_succeeded'
         assert 'Partial result' in manual_cron_terminal_status_text(job, result=result)
+    if mode == 'complete_after_failed_probe':
+        assert result['execution_outcome']['status'] == 'succeeded'
+        assert result['execution_outcome']['completion_verified'] is True
+        assert 'Result delivered to this chat.' in manual_cron_terminal_status_text(job, result=result)
+
+
+@pytest.mark.parametrize('mode', ['unsafe', 'structured_block', 'partial', 'matches_only',
+    'changed_at_send', 'changed_alert_at_send'])
+def test_scheduled_telegram_replaces_unsafe_caption_and_preserves_verified_file(tmp_path, monkeypatch, mode):
+    from nullion import cron_delivery
+    from nullion.artifact_lifecycle import record_delivery_manifest
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.cron_delivery import CronRunDeliveryCallbacks, cron_delivery_block_reason, run_cron_delivery_workflow
+    from nullion.crons import CronJob
+    from nullion.report_completion import bind_report_outcome
+    from nullion.tools import ToolResult
+
+    setup_runtime(tmp_path, monkeypatch)
+    deliveries, send = telegram_boundary(monkeypatch)
+    root = artifact_root_for_principal('telegram:2222')
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / 'deadlines.csv'
+    verified_bytes = b'deadline\n2028-04-09\n'
+    path.write_bytes(verified_bytes)
+    if mode in {'changed_at_send', 'changed_alert_at_send'}:
+        verify_at_handoff = cron_delivery._verified_cron_delivery_state
+
+        def rewrite_at_handoff(state, result, paths):
+            path.write_bytes(b'deadline\n2028-04-10\n')
+            return verify_at_handoff(state, result, paths)
+
+        monkeypatch.setattr(cron_delivery, '_verified_cron_delivery_state', rewrite_at_handoff)
+    internal_id = '19e4e04ed4b961f3'
+    job = CronJob('caption-fixture', '期限', '* * * * *', '期限の表を添付。',
+        delivery_channel='telegram', delivery_target='2222')
+    if mode in {'matches_only', 'changed_alert_at_send'}:
+        job.artifact_delivery_options['alert_delivery_mode'] = 'verified_matches_only'
+    files = [str(path)]
+    outputs = [ToolResult('produce', 'file_write', 'completed', {'path': str(path)}),
+               ToolResult('account', 'email_search', 'completed', {'messages': [{'id': internal_id}]})]
+    record_delivery_manifest(outputs, files, review_status='completed')
+    receipt = {'status': 'partial', 'remaining_work': ['Verify the second deadline']} if mode == 'partial' else {
+        'status': 'complete'}
+    producer = {'text': f'Provider source Gmail id {internal_id}', 'artifacts': files, 'tool_results': outputs,
+        'artifact_delivery_required': True, 'artifact_delivery_satisfied': True,
+        'raw_tool_payload_blocked': mode == 'structured_block',
+        'response_fulfilled': mode in {'unsafe', 'matches_only', 'changed_at_send'},
+        'cron_report_request': job.task,
+        'cron_report_content_receipt': bind_report_outcome(job.task, receipt, files)}
+    if mode == 'changed_alert_at_send':
+        producer.update(text='Verified deadline on April 9.', response_fulfilled=True,
+            cron_alert_delivery_decision='send', response_presentation={'scheduled_report_files_verified': True})
+
+    result = run_cron_delivery_workflow(job, label='Scheduled task', callbacks=CronRunDeliveryCallbacks(
+        effective_channel=lambda job: job.delivery_channel, delivery_target=lambda job, channel: job.delivery_target,
+        run_agent_turn=lambda *args, **kwargs: producer, record_event=lambda *args, **kwargs: None,
+        block_reason=cron_delivery_block_reason, save_web_delivery=lambda *args: None, send_platform_delivery=send))
+
+    if mode in {'matches_only', 'changed_alert_at_send'}:
+        assert not deliveries and result['cron_delivery_status'] == 'silent'
+        assert result['execution_outcome']['status'] == 'failed'
+    elif mode == 'changed_at_send':
+        notice, = deliveries
+        assert 'changed after verification' in notice['text']
+        assert result['execution_outcome']['status'] == 'failed'
+        assert result['execution_outcome']['artifacts_delivered'] == []
+    else:
+        upload, = deliveries
+        assert upload['bytes'] == verified_bytes and internal_id not in upload['caption']
+        if mode == 'partial':
+            assert 'Partial report attached' in upload['caption']
+            assert result['cron_report_content_receipt']['remaining_work'] == ['Verify the second deadline', 'Chat summary']
+        else:
+            assert 'Report attached' in upload['caption']
+        assert result['execution_outcome']['status'] == 'partially_succeeded'
+        assert result['execution_outcome']['artifacts_delivered'] == files
 
 
 def run_scheduled(job, client, runtime, registry, send, *, agent_conversation_id=None, record_chat_turn=None):
@@ -169,6 +269,91 @@ def run_scheduled(job, client, runtime, registry, send, *, agent_conversation_id
         record_event=record, block_reason=cron_delivery_block_reason,
         save_web_delivery=lambda *args: None, send_platform_delivery=send,record_chat_turn=record_chat_turn,
     ), agent_conversation_id=agent_conversation_id)
+
+
+@pytest.mark.parametrize(("different", "caption_names_both", "saved_role"), [
+    (False, False, True), (False, True, False), (True, True, False),
+])
+def test_scheduled_html_copies_yield_one_verified_telegram_attachment(tmp_path, monkeypatch,
+                                                                    different, caption_names_both, saved_role):
+    from nullion import crons
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _build_file_write_handler
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        rule_id="file-report-fixture", principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+        kind=BoundaryKind.FILESYSTEM_ACCESS, mode=PolicyMode.ALLOW, selector="*",
+        created_by="fixture", created_at=datetime.now(UTC)))
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    registry.register(ToolSpec("file_write", "Write the report", ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+        False, 10, capability_tags=("local_files",), produced_artifact_extensions=(".html",),
+        input_schema={"type":"object", "properties":{"path":{"type":"string"}, "content":{"type":"string"}},
+                      "required":["path","content"]}), _build_file_write_handler(allowed_roots=(tmp_path,)))
+    delivery_options = {"requires_attachment_delivery": True, "required_artifact_extensions": [".html"],
+            "deliver_required_extensions_only": True, "required_artifact_content_tokens": ["料金"],
+            "html_image_mode": "self_contained"}
+    if saved_role:
+        delivery_options["artifact_deliverables"] = [{"role": "file", "extension": ".html"}]
+    job = crons.add_cron("料金の要約", "* * * * *", "検証した料金をまとめた自己完結型の HTML レポートを添付してください。",
+        enabled=False, delivery_channel="telegram", delivery_target="2222", artifact_delivery_options=delivery_options)
+    root = artifact_root_for_principal("telegram:2222")
+    copies = [root / "copy-one.html", root / "copy-two.html"]
+    report = '<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>料金</title></head><body><h1>料金</h1><p>料金 42 円</p></body></html>'
+    final_report = report.replace("42", "43") if different else report
+
+    class Client:
+        phase = 0
+        selections = 0
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            names = {tool["name"] for tool in kwargs.get("tools", [])}
+            if names == {"select_artifact_delivery"}:
+                self.selections += 1
+                return tool_response("select_artifact_delivery", {
+                    "status": "selected" if different else "none_ready",
+                    "selected_ids": ["a1"] if different else [], "reason": "Choose a distinct revision."
+                })
+            if not names:
+                return text_response(json.dumps({"requirements_satisfied": True, "html": ""}))
+            self.phase += 1
+            if self.phase == 1:
+                return tool_response("request_tool_scope", {
+                    "capabilities": ["local_files"], "tool_names": ["file_write"], "required_tool_names": ["file_write"],
+                    "artifact_extensions": [".html"], "artifact_deliverables": [{"role": "file", "extension": ".html"}],
+                    "research_effort": "standard"})
+            if self.phase in {2, 3}:
+                index = self.phase - 2
+                reply = tool_response("file_write", {"path": str(copies[index]), "content": (report, final_report)[index]})
+                reply["content"][0]["id"] = f"write-html-{index}"
+                return reply
+            caption = "料金のレポートを作成しました。"
+            if caption_names_both:
+                caption += "".join(f"\nMEDIA:{path}" for path in copies)
+            return text_response(caption)
+
+    client = Client()
+    result = run_scheduled(job, client, runtime, registry, send)
+    from nullion.artifact_lifecycle import delivery_manifest
+    evidence = {
+        key: result.get(key) for key in ("reason", "text", "artifacts", "artifact_delivery_satisfied",
+            "cron_artifact_validation_errors", "cron_artifact_deliverables", "cron_missing_artifact_deliverables",
+            "response_presentation", "cron_report_partial", "cron_report_content_receipt", "cron_source_verification_feedback")
+    } | {"selection_calls": client.selections, "manifest": delivery_manifest(result["tool_results"])}
+    assert result["response_fulfilled"] is True and result["cron_delivery_status"] == "sent", json.dumps(
+        evidence, ensure_ascii=False, default=str)
+    assert client.selections == int(different)
+    uploads = [delivery for delivery in deliveries if "bytes" in delivery]
+    assert len(uploads) == 1
+    assert uploads[0]["bytes"] == Path(uploads[0]["path"]).read_bytes()
+    assert ("料金 43 円" if different else "料金 42 円").encode() in uploads[0]["bytes"]
+    assert "料金のレポート" in "\n".join(item.get("caption", "") or item.get("text", "") for item in deliveries)
+    assert len([row for row in result["tool_results"] if row.tool_name == "file_write" and row.status == "completed"]) == 2
+    assert all(path.is_file() for path in copies)
 
 
 @pytest.mark.parametrize('persist_ok', [True, False])
@@ -205,7 +390,7 @@ def test_web_scheduler_records_delivery_only_after_actual_chat_storage(tmp_path,
         job.next_run=(datetime.now(UTC)-timedelta(minutes=1)).isoformat();crons.save_crons([job])
         if not persist_ok:
             def unavailable_storage(*args,**kwargs): raise OSError('Simulated unavailable storage boundary')
-            monkeypatch.setattr(chat_store.ChatStore,'save_message',unavailable_storage)
+            monkeypatch.setattr(chat_store.ChatStore,'save_background_publication',unavailable_storage)
         schedulers[-1]._tick()
         from cron_scheduler_helpers import finish_scheduler
         finish_scheduler(schedulers[-1])
@@ -480,11 +665,15 @@ def test_written_cron_report_survives_a_failed_model_response(tmp_path, monkeypa
     test_completed_report_delivers_without_extra_model_review(tmp_path, monkeypatch, '価格と時刻を表示', 'model-response')
 
 
-@pytest.mark.parametrize('recover', [True, False, None])
+@pytest.mark.parametrize('recover', [True, False, None, 'inspection-timeout'])
 def test_scheduled_email_report_empty_repair_delivers_correct_result_and_persists_status(tmp_path, monkeypatch, recover):
-    from nullion import crons
+    from nullion import cron_delivery, crons
     from nullion.tools import ToolRegistry, register_email_plugin
     runtime = setup_runtime(tmp_path, monkeypatch)
+    clock = [time.monotonic()]
+    if recover == 'inspection-timeout':
+        monkeypatch.setattr(cron_delivery, 'time', SimpleNamespace(**{
+            **vars(time), 'monotonic': lambda: clock[0]}))
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
     for kind in (BoundaryKind.OUTBOUND_NETWORK, BoundaryKind.ACCOUNT_ACCESS):
         runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
@@ -508,12 +697,23 @@ def test_scheduled_email_report_empty_repair_delivers_correct_result_and_persist
     class Client:
         agent_calls = 0
         repair_calls = 0
+        reasoning_effort = 'high' if recover == 'inspection-timeout' else None
         def create(self, **kwargs):
             protocol_reply = workflow_provider_reply(kwargs, completion=True)
             if protocol_reply is not None: return protocol_reply
             if not kwargs.get('tools'):
                 # Only report synthesis may run here; no writes or source rereads.
                 self.repair_calls += 1
+                if recover == 'inspection-timeout':
+                    assert kwargs['timeout'] == 60
+                    if self.repair_calls == 1:
+                        clock[0] += 6
+                        return text_response(json.dumps({'disposition': 'inspect_evidence',
+                            'evidence_requests': [{'invocation_id': 'e0', 'json_pointer': '', 'offset': 0, 'length': 500}]}))
+                    assert 'Additional retained evidence' in kwargs['messages'][0]['content'][0]['text']
+                    if self.repair_calls == 2:
+                        clock[0] += kwargs['timeout']
+                        raise TimeoutError('Temporary writer timeout after successful evidence inspection')
                 if recover is None:
                     raise TimeoutError('Private provider diagnostics must not appear in delivery')
                 if self.repair_calls == 1 or not recover:
@@ -539,7 +739,12 @@ def test_scheduled_email_report_empty_repair_delivers_correct_result_and_persist
     assert reads == ['9bf5c72109a44e92']
     stored = crons.get_cron(job.id)
     result = outcomes[0]
-    assert client.repair_calls == 2, result
+    assert client.repair_calls == (3 if recover == 'inspection-timeout' else 2), result
+    if recover == 'inspection-timeout':
+        trace = [e.payload for e in runtime.store.list_events() if e.event_type == 'cron.delivery.agent_preflight']
+        assert sum(row.get('stage') == 'final_repair_evidence_inspected' for row in trace) == 1
+        errors = [row for row in trace if row.get('stage') == 'final_repair_error']
+        assert len(errors) == 1 and errors[0]['phase'] == 'model_request' and errors[0]['timed_out']
     if not recover:
         assert not result.get('cron_completion_continuations'), result
     assert result['cron_delivery_status'] == 'sent'
@@ -561,6 +766,277 @@ def test_scheduled_email_report_empty_repair_delivers_correct_result_and_persist
             assert 'Private provider diagnostics' not in deliveries[0]['text']
     assert any(event.event_type == 'cron.delivery.sent' for event in runtime.store.list_events())
     assert stored.next_run_dt() > datetime.now(UTC)
+
+
+@pytest.mark.parametrize('name,prompt,label', [
+    ('email_search', 'Vérifie les messages et résume le résultat.', 'Renouvellement du bail'),
+    ('calendar_list', '予定表を確認し、結果を報告してください。', '契約更新の面談'),
+])
+def test_scheduled_code_mode_reuses_account_receipt_and_delivers_report(
+        tmp_path, monkeypatch, record_property, name, prompt, label):
+    from nullion import crons
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.tools import ToolRegistry, register_calendar_plugin, register_email_plugin
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    for kind in (BoundaryKind.OUTBOUND_NETWORK, BoundaryKind.ACCOUNT_ACCESS):
+        runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+            rule_id='reuse-fixture-' + kind.value, principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+            kind=kind, mode=PolicyMode.ALLOW, selector='*', created_by='fixture', created_at=datetime.now(UTC)))
+    runtime.checkpoint(force=True)
+    registry = ToolRegistry()
+    reads = []
+
+    def messages(query, limit):
+        reads.append('email_search')
+        return [{'id': '9bf5c72109a44e92', 'subject': label, 'snippet': '2028-04-09'}]
+
+    def calendar(start, end, limit):
+        reads.append('calendar_list')
+        return [{'id': 'appointment-37', 'summary': label, 'start': {'dateTime': '2028-04-09T12:00:00Z'},
+                 'end': {'dateTime': '2028-04-09T12:30:00Z'}}]
+
+    register_email_plugin(registry, email_searcher=messages)
+    register_calendar_plugin(registry, calendar_lister=calendar)
+    deliveries, send = telegram_boundary(monkeypatch)
+    job = crons.add_cron('報告', '* * * * *', prompt, enabled=False, delivery_channel='telegram', delivery_target='2222')
+    inputs = {'query': 'renewal'} if name == 'email_search' else {
+        'start': '2028-04-09T00:00:00Z', 'end': '2028-04-10T00:00:00Z'}
+    title_field = 'subject' if name == 'email_search' else 'summary'
+
+    class Client:
+        steps = 0
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            self.steps += 1
+            if self.steps == 1:
+                return tool_response('request_tool_scope', {
+                    'capabilities': ['email', 'calendar'], 'tool_names': ['email_search', 'calendar_list'],
+                    'required_tool_names': [name]})
+            if self.steps == 2:
+                body = (f"first = call_tool({name!r}, {inputs!r})\n"
+                        f"reused = call_tool({name!r}, {inputs!r})\n"
+                        f"reused['output']['results'][0][{title_field!r}]")
+                return tool_response('code_mode', {'tool_names': [name], 'code': body})
+            return text_response(f'{label} · 2028-04-09')
+
+    client = Client()
+    started = time.monotonic()
+    result = run_scheduled(job, client, runtime, registry, send)
+    elapsed = time.monotonic() - started
+    programs = [row for row in result['tool_results'] if row.tool_name == 'code_mode']
+    assert len(programs) == 1 and programs[0].status == 'completed', json.dumps([row.output for row in programs])
+    first, reused = programs[0].output['operations']
+    assert first['invocation_id'] == reused['invocation_id']
+    assert not first['reused'] and reused['reused'] and programs[0].output['value'] == label
+    assert reads == [name] and client.steps == 3
+    assert result['cron_delivery_status'] == 'sent'
+    assert len(deliveries) == 1 and label in deliveries[0]['text']
+    assert elapsed < 4, elapsed
+    record_property('scheduled_receipt_reuse_seconds', elapsed)
+
+
+@pytest.mark.parametrize('mode,prompt', [
+    ('partial', '確認できた予定と日付を報告。'),
+    ('structured', 'Informe o preço confirmado.'),
+    ('failed', 'Informa de los plazos verificados.'),
+])
+def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monkeypatch, mode, prompt):
+    from nullion import crons
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.tools import ToolRegistry, register_market_quote_tool, register_web_fetch_tool
+    from cron_scheduler_helpers import finish_scheduler
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        rule_id='crash-source', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+        kind=BoundaryKind.OUTBOUND_NETWORK, mode=PolicyMode.ALLOW, selector='*',
+        created_by='fixture', created_at=datetime.now(UTC)))
+    runtime.checkpoint(force=True)
+    reads = []
+    registry = ToolRegistry()
+    captured = 'AAA was quoted at 37.' if mode == 'structured' else 'The renewal deadline is 2028-04-09.'
+    source, capability, inputs, read_key = (
+        ('market_quote', 'market_data', {'symbols': ['AAA']}, 'AAA') if mode == 'structured'
+        else ('web_fetch', 'web', {'url': 'https://example.test/renewal'}, 'https://example.test/renewal')
+    )
+
+    def fetch(url, timeout):
+        reads.append(url)
+        return {'url': url, 'text': captured, 'status_code': 200}
+
+    def quote(symbol, timeout):
+        reads.append(symbol)
+        return {'symbol': symbol, 'price': 37, 'change_percent': 2}
+
+    register_web_fetch_tool(registry, fetch)
+    register_market_quote_tool(registry, quote_fetcher=quote)
+    deliveries, send = telegram_boundary(monkeypatch)
+    job = crons.add_cron('期限', '* * * * *', prompt, delivery_channel='telegram', delivery_target='2222')
+    job.next_run = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    crons.save_crons([job])
+
+    class Client:
+        execution_calls = 0
+        writer_calls = 0
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            if not kwargs.get('tools'):
+                self.writer_calls += 1
+                assert mode != 'failed'
+                evidence = kwargs['messages'][0]['content'][0]['text']
+                assert ('37' if mode == 'structured' else captured) in evidence
+                return text_response(json.dumps({'requirements_satisfied': False, 'source_state': 'available',
+                    'evidence_refs': ['e0'], 'report': captured}))
+            self.execution_calls += 1
+            if self.execution_calls == 1:
+                return tool_response('request_tool_scope', {'capabilities': [capability],
+                    'tool_names': [source], 'required_tool_names': [source],
+                    'required_outcomes': [{'id': 'coverage', 'description': prompt}]})
+            assert self.execution_calls == 2
+            prefix = f"call_tool({source!r}, {inputs!r})\n" if mode != 'failed' else ''
+            return tool_response('code_mode', {'tool_names': [source], 'code': prefix + "huge='x'*100_000_000"})
+
+    client = Client()
+    results = []
+    def fire(job):
+        result = run_scheduled(job, client, runtime, registry, send)
+        results.append(result)
+        return result
+    scheduler = crons.CronScheduler(fire)
+    scheduler._tick()
+    finish_scheduler(scheduler)
+    result, = results
+    assert client.execution_calls == 2 and result['response_fulfilled'] is False
+    assert any(row.tool_name == 'code_mode' and row.output.get('reason') == 'code_mode_resource_limit'
+               for row in result['tool_results'])
+    message, = deliveries
+    assert result['cron_delivery_status'] == 'sent'
+    if mode != 'failed':
+        assert reads == [read_key] and client.writer_calls == 1
+        assert captured in message['text'] and 'unconfirmed' in message['text']
+        assert result['execution_outcome']['status'] == 'partially_succeeded'
+        assert crons.get_cron(job.id).last_result == 'partial_success'
+    else:
+        assert not reads and client.writer_calls == 0
+        assert captured not in message['text'] and result['cron_failure_notice_sent'] is True
+        assert result['execution_outcome']['status'] == 'failed'
+        assert crons.get_cron(job.id).last_result.startswith('error:')
+
+
+@pytest.mark.parametrize('mode,prompt', [
+    ('verified', '検証した値の要約と HTML を添付。'),
+    ('artifact-only', 'HTML を添付。'),
+    ('summary-timeout', 'Özet ve HTML dosyası gönder.'),
+    ('summary-incomplete', 'Rapporteer de bevestigde waarde samen met het HTML-bestand.'),
+    ('pending', 'Incluye el informe HTML y resume el valor.'),
+    ('changed', 'Fournis un résumé et joins le rapport HTML.'),
+    ('changed-timeout', 'Voeg het rapport en een samenvatting toe.'),
+])
+def test_verified_scheduled_file_ends_execution_before_final_summary(tmp_path, monkeypatch, record_property, mode, prompt):
+    from nullion import crons
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.cron_delivery import _responsive_html_with_delivery_guard
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult, _build_file_write_handler
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        rule_id='verified-file', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+        kind=BoundaryKind.FILESYSTEM_ACCESS, mode=PolicyMode.ALLOW, selector='*',
+        created_by='fixture', created_at=datetime.now(UTC)))
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    reads, writes = [], []
+    path = artifact_root_for_principal('telegram:2222') / 'verified.html'
+    html = _responsive_html_with_delivery_guard('<!doctype html><html><body><h1>Value</h1><p>37</p></body></html>')
+
+    def read(invocation):
+        reads.append(invocation.invocation_id)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {'value': 37})
+
+    handler = _build_file_write_handler(allowed_roots=(tmp_path,))
+    def write(invocation):
+        writes.append(invocation.invocation_id)
+        return handler(invocation)
+
+    registry.register(ToolSpec('report_value', 'Load report value', ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+        False, 5, capability_tags=('web',), input_schema={'type': 'object'}), read)
+    registry.register(ToolSpec('file_write', 'Save report', ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+        False, 5, capability_tags=('local_files',), produced_artifact_extensions=('.html',),
+        input_schema={'type': 'object'}), write)
+    deliveries, send = telegram_boundary(monkeypatch)
+    job = crons.add_cron('Report', '* * * * *', prompt, enabled=False,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options={
+            'requires_attachment_delivery': True, 'required_artifact_extensions': ['.html']})
+
+    class Client:
+        calls = 0
+        summary_calls = 0
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            self.calls += 1
+            if self.calls == 1:
+                required = [{'id': 'file', 'kind': 'artifact', 'description': 'HTML report'}]
+                if mode != 'artifact-only':
+                    required.insert(0, {'id': 'value', 'description': 'Value'})
+                return tool_response('request_tool_scope', {
+                    'capabilities': ['web', 'local_files'], 'tool_names': ['report_value', 'file_write'],
+                    'required_tool_names': ['report_value', 'file_write'], 'artifact_extensions': ['.html'],
+                    'required_outcomes': required})
+            if self.calls == 2:
+                return tool_response('code_mode', {'tool_names': ['report_value', 'file_write'],
+                    'code': "call_tool('report_value', {})\n" +
+                        f"call_tool('file_write', {{'path':{str(path)!r},'content':{html!r}}})"})
+            if self.calls == 3 or mode == 'pending' and self.calls == 4:
+                assert kwargs.get('tools')
+                facts = {'id': 'value', 'status': 'verified', 'evidence': [
+                    {'invocation_id': reads[0], 'json_pointer': '/value', 'value': 37}]}
+                artifact = {'id': 'file', 'status': 'verified', 'evidence': [
+                    {'invocation_id': writes[0], 'json_pointer': '/artifact_path', 'value': str(path)}]}
+                updates = ([artifact] if mode == 'artifact-only' or self.calls == 3 and mode == 'pending' else
+                           [facts] if mode == 'pending' else [facts, artifact])
+                reply = tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': updates})
+                reply['content'][0]['id'] += f'-{self.calls}'
+                return reply
+            assert not kwargs.get('tools'), 'Production tools were reopened after verification'
+            assert "use the language of the saved task" in kwargs["system"]
+            self.summary_calls += 1
+            assert self.summary_calls == 1
+            if mode.startswith('changed'):
+                path.write_text(html.replace('37', '99'))
+            if mode in {'summary-timeout', 'changed-timeout'}:
+                raise TimeoutError('The final summary request timed out')
+            if mode == 'summary-incomplete':
+                return {**text_response('The report included'),
+                    'completion': {'status': 'incomplete', 'reason': 'max_output_tokens'}}
+            return text_response('Verified value 37.')
+
+    client = Client()
+    started = time.monotonic()
+    result = run_scheduled(job, client, runtime, registry, send)
+    elapsed = time.monotonic() - started
+    assert client.summary_calls == (0 if mode == 'artifact-only' else 1)
+    assert len(reads) == len(writes) == 1
+    assert elapsed < 4, elapsed
+    record_property('verified_scheduled_report_seconds', elapsed)
+    if mode.startswith('changed'):
+        assert all('bytes' not in item for item in deliveries)
+        assert result['cron_report_failed'] and result['response_fulfilled'] is False
+    else:
+        summary_unavailable = mode in {'summary-timeout', 'summary-incomplete'}
+        assert result['response_fulfilled'] is not summary_unavailable, result.get('execution_outcome')
+        assert [item['bytes'] for item in deliveries if 'bytes' in item] == [html.encode()]
+        if summary_unavailable:
+            assert result['execution_outcome']['status'] == 'partially_succeeded'
+            assert any('chat summary' in (item.get('caption') or '') for item in deliveries)
 
 
 @pytest.mark.parametrize('recover', [True, False])
@@ -962,7 +1438,8 @@ def test_scheduled_monitor_recovers_sources_without_internal_docs_and_respects_s
 
 
 @pytest.mark.parametrize('prompt', ['Run this saved report.', '保存済みのレポートを実行して。', 'Ejecuta este informe guardado.'])
-def test_manual_report_start_receipt_survives_extra_foreground_source_requirements(tmp_path, monkeypatch, prompt):
+@pytest.mark.parametrize('declared_outcomes', [False, True])
+def test_manual_report_start_receipt_survives_extra_foreground_source_requirements(tmp_path, monkeypatch, prompt, declared_outcomes):
     from fastapi.testclient import TestClient
     from nullion import crons, config, web_app
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -995,12 +1472,17 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
         ident = ''
         scoped = False
         dispatched = False
+        closed = False
+        dispatch_message = ''
+        calls = []
         def create(self, **kwargs):
             protocol_reply = workflow_provider_reply(kwargs, completion=True)
             if protocol_reply is not None: return protocol_reply
             names = {row['name'] for row in kwargs.get('tools', [])}
             system = str(kwargs.get('system') or '')
             messages = json.dumps(kwargs.get('messages', []), ensure_ascii=False)
+            self.calls.append({'names': sorted(names), 'dispatched': self.dispatched,
+                'closed': self.closed, 'task_in_messages': task in messages})
             if 'select_attachment_format' in names:
                 return tool_response('select_attachment_format', {'extension': None, 'confidence': 1})
             if not names and 'web_action' in system and 'scheduler_action' in system:
@@ -1012,7 +1494,7 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
                     'required_tool_names': ['run_cron'], 'confidence': 1}))
             if not names:
                 return text_response('{}')
-            if task in messages and 'market_quote' in names:
+            if self.dispatched and 'market_quote' in names and 'run_cron' not in names:
                 if '"tool_result"' not in messages:
                     return tool_response('market_quote', {'symbols': ['AAA']})
                 return text_response('AAA السعر 20 USD.')
@@ -1020,11 +1502,30 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
                 self.scoped = True
                 return tool_response('request_tool_scope', {'capabilities': ['scheduler_run'],
                     'tool_names': ['email_read', 'email_search', 'run_cron'], 'required_tool_names': ['run_cron'],
-                    'scheduler_action': 'run', 'scheduler_selection_policy': 'user_selected'})
+                    'scheduler_action': 'run', 'scheduler_selection_policy': 'user_selected',
+                    **({'required_outcomes': [{'id': 'dispatch', 'description': '保存済みレポートの実行開始',
+                        'kind': 'action'}]} if declared_outcomes else {})})
             if 'run_cron' in names and not self.dispatched:
                 self.dispatched = True
                 return tool_response('run_cron', {'id': self.ident})
-            return text_response('Started the saved report. The result will arrive here.')
+            if declared_outcomes and self.dispatched and not self.closed:
+                receipts = []
+                for message in kwargs['messages']:
+                    for block in message.get('content', []) if isinstance(message.get('content'), list) else []:
+                        if isinstance(block, dict) and block.get('type') == 'tool_result':
+                            for row in block.get('content') or []:
+                                if isinstance(row, dict) and row.get('type') == 'text':
+                                    receipts.append(json.JSONDecoder().raw_decode(row['text'])[0])
+                receipt = next(r for r in receipts if r.get('output', {}).get('id') == self.ident
+                    and r['output'].get('action_receipt'))
+                self.closed = True
+                self.dispatch_message = receipt['output']['message']
+                update = tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'dispatch', 'status': 'verified', 'evidence': [{'invocation_id': receipt['invocation_id'],
+                        'json_pointer': '/action_receipt/type', 'value': 'action_receipt'}]}]})
+                update['content'][0]['id'] += '-closed'
+                return update
+            return text_response(self.dispatch_message or 'Started the saved report. The result will arrive here.')
     model = Client()
     class ObservedOrchestrator(AgentOrchestrator):
         def __init__(self, **kwargs):
@@ -1057,7 +1558,15 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
         assert set(scope['requested_required_tool_names']) == {'run_cron'}
         dispatched = next(result for result in orchestrator.results
                           if any(tool.tool_name == 'run_cron' for tool in result.tool_results))
+        if dispatched.response_fulfilled is not True:
+            from pathlib import Path
+            from dataclasses import asdict
+            Path('/outputs/request-outcome-contract/scheduler-outcome-failure.json').write_text(json.dumps({
+                'closed': model.closed, 'calls': model.calls,
+                'results': [asdict(row) for row in dispatched.tool_results],
+                'metadata': dispatched.invocation_metadata}, ensure_ascii=False, indent=2, default=str))
         assert dispatched.response_fulfilled is True
+        assert model.closed is declared_outcomes
         deadline = time.monotonic()+5
         while time.monotonic() < deadline:
             turns = runtime.store.list_recent_conversation_events('web:receipt-history', event_type='conversation.chat_turn', limit=20)
@@ -1069,7 +1578,20 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
         # completion deliberately persists off the response hot path.
         from nullion.runtime_checkpoints import wait_runtime_checkpoints
         assert wait_runtime_checkpoints(runtime, timeout=5)
+        cache_key = str(runtime.checkpoint_path.resolve())
+        web_app._RUNTIME_HISTORY_SYNC_MTIMES[cache_key] = runtime.checkpoint_path.stat().st_mtime
+        web_app._RUNTIME_HISTORY_SYNC_CHECKED_AT[cache_key] = time.monotonic()
         history = client.get('/api/chat/history/web%3Areceipt-history?sync_runtime=1').json()
+        if not any(row['role'] == 'bot' and row['text'] == receipt['message'] for row in history['messages']):
+            import sqlite3
+            from pathlib import Path
+            from nullion.chat_store import get_chat_store
+            with sqlite3.connect(runtime.checkpoint_path) as db:
+                durable = [json.loads(row[0]) for row in db.execute('SELECT payload FROM conversation_events')]
+            Path('/outputs/request-outcome-contract/manual-history-failure.json').write_text(json.dumps({
+                'receipt': receipt, 'memory_turns': turns, 'durable': durable, 'history': history,
+                'history_path': str(get_chat_store()._path), 'runtime_path': str(runtime.checkpoint_path)},
+                ensure_ascii=False, indent=2))
         assert any(row['role'] == 'bot' and row['text'] == receipt['message'] for row in history['messages']), history
         assert crons.get_cron(model.ident).enabled is False
 
@@ -1199,6 +1721,60 @@ def test_html_producer_preserves_annual_ranges_without_review_or_regeneration(tm
                for event in runtime.store.list_events())
     assert any(event.event_type == 'tool.invocation.completed' and event.payload.get('tool_name') == 'file_write'
                for event in runtime.store.list_events())
+
+
+@pytest.mark.parametrize(("answer", "verified_match"), [
+    ("\u200b", False), ("\u200b", True), ("Observación confirmada.", False),
+])
+def test_invisible_cron_output_does_not_send_a_header_only_notice(tmp_path, monkeypatch, answer, verified_match):
+    from nullion import crons
+    from nullion.cron_delivery import CronRunDeliveryCallbacks, run_cron_delivery_workflow, scheduled_task_delivery_text
+    from nullion.events import make_event
+    from nullion.runtime_persistence import load_runtime_store
+    from nullion.tools import ToolResult
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    job = crons.add_cron("Resumen", "* * * * *", "Avisa solo si hay una observación.",
+        enabled=False, delivery_channel="telegram", delivery_target="2222")
+    deliveries, send = telegram_boundary(monkeypatch)
+    checkpoint = tmp_path / "workspaces" / "workspace_admin" / "files" / "checkpoint.json"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text('{"status":"saved","records":[]}')
+    receipt = ToolResult("fixture-write", "file_write", "completed", {"path": str(checkpoint)})
+    produced = {"text": answer, "response_fulfilled": True, "tool_results": [receipt]}
+    if verified_match:
+        produced.update(cron_alert_delivery_decision="send", cron_alert_delivery_reason="verified_match")
+
+    def record(kind, current_job, *_args, **extra):
+        runtime.store.add_event(make_event(kind, "cron_scheduler", {"cron_id": current_job.id, **extra}))
+
+    def send_result(current_job, channel, target, text, **kwargs):
+        return send(current_job, channel, target, scheduled_task_delivery_text(current_job, text), **kwargs)
+
+    result = run_cron_delivery_workflow(job, label="Scheduled task", callbacks=CronRunDeliveryCallbacks(
+        effective_channel=lambda _: "telegram",
+        delivery_target=lambda *_: job.delivery_target,
+        run_agent_turn=lambda *_: produced,
+        record_event=record,
+        block_reason=lambda *_: None,
+        save_web_delivery=lambda *_: False,
+        send_platform_delivery=send_result,
+    ))
+    runtime.checkpoint(force=True)
+    recorded = [event.event_type for event in load_runtime_store(runtime.checkpoint_path).list_events()
+                if event.payload.get("cron_id") == job.id]
+    if verified_match:
+        assert result["response_fulfilled"] is False
+        assert result["reason"] == "cron_verified_alert_text_missing"
+        assert "A match was verified" in str(deliveries)
+    elif answer == "\u200b":
+        assert result["cron_delivery_status"] == "silent"
+        assert recorded[-1] == "cron.delivery.silent"
+        assert deliveries == []
+    else:
+        assert result["cron_delivery_status"] == "sent"
+        assert recorded[-1] == "cron.delivery.sent"
+        assert answer in str(deliveries)
 
 
 @pytest.mark.parametrize('instructions', ['Report only new upcoming events; stay silent otherwise.', '新しい今後のイベントだけを報告し、なければ通知不要。', 'Informa solo eventos futuros nuevos; si no hay, no envíes nada.'])
@@ -1398,12 +1974,16 @@ def test_saved_disabled_task_checkpoint_is_execution_and_keeps_normal_approval(t
 
 
 @pytest.mark.parametrize('task', ['条件に一致する新しい記録のみ通知。', 'Notifica solo registros nuevos que coincidan.'])
-@pytest.mark.parametrize('failure', ['truncated', 'invalid', 'incomplete', 'permanent', 'exception'])
+@pytest.mark.parametrize('failure', ['truncated', 'invalid', 'incomplete', 'permanent', 'exception', 'slow-invalid'])
 def test_alert_decision_recovers_provider_format_without_repeating_research(tmp_path, monkeypatch, task, failure):
     from dataclasses import dataclass, field
-    from nullion import crons
+    from nullion import cron_delivery, crons
     from nullion.tools import ToolRegistry, register_web_fetch_tool
     runtime = setup_runtime(tmp_path, monkeypatch)
+    clock = [time.monotonic()]
+    if failure == 'slow-invalid':
+        monkeypatch.setattr(cron_delivery, 'time', SimpleNamespace(**{
+            **vars(time), 'monotonic': lambda: clock[0]}))
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(rule_id='fixture-source',
         principal_id=GLOBAL_PERMISSION_PRINCIPAL, kind=BoundaryKind.OUTBOUND_NETWORK,
@@ -1428,6 +2008,9 @@ def test_alert_decision_recovers_provider_format_without_repeating_research(tmp_
                 # The configured research profile must not leak into a tiny JSON decision.
                 assert self.reasoning_effort == 'low'
                 assert kwargs['max_tokens'] >= 1500
+                if failure == 'slow-invalid':
+                    assert kwargs['timeout'] == 45.0
+                    clock[0] += 45
                 if failure == 'exception': raise TimeoutError('Provider unavailable')
                 if failure == 'incomplete' and len(self.calls) == 1:
                     return {**text_response('{"decision":"send","reason":"verified_match"}'),
@@ -1587,10 +2170,12 @@ def test_saved_alert_reuses_bound_full_evidence_review_for_delivery(tmp_path, mo
     assert len(events) == 3 and all(row.payload.get('verified_by') != 'completion_review' for row in events)
 
 
-@pytest.mark.parametrize('decision', ['send', 'silent'])
-def test_web_saved_alert_persists_only_the_bound_public_delivery(tmp_path, monkeypatch, decision):
+@pytest.mark.parametrize('decision,locked', [('send', False), ('silent', False), ('send', True)])
+def test_web_saved_alert_persists_only_the_bound_public_delivery(tmp_path, monkeypatch, decision, locked):
     from fastapi.testclient import TestClient
-    from nullion import crons, config, web_app
+    from nullion import chat_store, crons, config, web_app
+    from nullion.cron_scheduler_state import begin_manual_run
+    from nullion.web_cron_publication import web_cron_publication_pending
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.config import NullionSettings
     from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
@@ -1632,9 +2217,28 @@ def test_web_saved_alert_persists_only_the_bound_public_delivery(tmp_path, monke
         assert created.status_code == 200, created.text
         ident = created.json()['job']['id']; job = crons.get_cron(ident)
         job.next_run = (datetime.now(UTC)-timedelta(minutes=1)).isoformat(); crons.save_crons([job])
-        schedulers[-1]._tick()
         from cron_scheduler_helpers import finish_scheduler
-        finish_scheduler(schedulers[-1])
+        if locked:
+            with sqlite3.connect(chat_store.get_chat_store()._path) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                schedulers[-1]._tick()
+                finish_scheduler(schedulers[-1])
+                job = crons.get_cron(ident)
+                assert web_cron_publication_pending(runtime.checkpoint_path, job_id=ident, matches_only=True)
+                job.next_run = datetime.now(UTC).isoformat()
+                crons.save_crons([job])
+                schedulers[-1]._tick()
+                assert ident not in schedulers[-1]._running
+                assert crons.get_cron(ident).next_run == job.next_run
+                assert begin_manual_run(runtime.checkpoint_path, job) is None
+                assert len(reads) == 1
+            deadline = time.monotonic() + 6
+            while web_cron_publication_pending(runtime.checkpoint_path, job_id=ident, matches_only=True):
+                assert time.monotonic() < deadline
+                time.sleep(.04)
+        else:
+            schedulers[-1]._tick()
+            finish_scheduler(schedulers[-1])
         history = client.get('/api/chat/history/web%3Averified-alert').json()
         messages = [row for row in history['messages'] if row.get('role') == 'bot']
         assert len(messages) == (1 if decision == 'send' else 0), history
@@ -1646,15 +2250,20 @@ def test_web_saved_alert_persists_only_the_bound_public_delivery(tmp_path, monke
         assert len(reads) == 1
 
 
-@pytest.mark.parametrize('recovery_succeeds', [True, False])
+@pytest.mark.parametrize('recovery_succeeds', [True, False, 'delayed'])
 def test_legacy_multi_file_scope_survives_writer_timeout_without_text_repair(tmp_path, monkeypatch, recovery_succeeds):
-    from nullion import crons
+    from nullion import agent_orchestrator, crons
     from nullion.artifacts import artifact_root_for_principal
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
     from nullion.tools import (ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass,
                                register_market_quote_tool, _build_file_write_handler)
 
     runtime = setup_runtime(tmp_path, monkeypatch)
+    clock_offset = 0
+    if recovery_succeeds == 'delayed':
+        monkeypatch.setenv('NULLION_ARTIFACT_MODEL_TIMEOUT_SECONDS', '120')
+        monkeypatch.setattr(agent_orchestrator, 'time', SimpleNamespace(**{
+            **vars(time), 'monotonic': lambda: time.monotonic() + clock_offset}))
     calls = []
     for kind in (BoundaryKind.OUTBOUND_NETWORK, BoundaryKind.FILESYSTEM_ACCESS):
         runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
@@ -1678,6 +2287,7 @@ def test_legacy_multi_file_scope_survives_writer_timeout_without_text_repair(tmp
     class Client:
         rounds = 0
         def create(self, **kwargs):
+            nonlocal clock_offset
             if 'rejected draft final response' in str(kwargs.get('messages')).lower():
                 calls.append('text_composer')
                 raise TimeoutError('Unexpected text-only recovery for missing files')
@@ -1700,8 +2310,12 @@ def test_legacy_multi_file_scope_survives_writer_timeout_without_text_repair(tmp
                 assert 'request_tool_scope' not in offered
                 if not recovery_succeeds:
                     raise TimeoutError('Writer could not recover the CSV')
+                if recovery_succeeds == 'delayed':
+                    assert kwargs['timeout'] >= 120
                 self.recovery_rounds = getattr(self, 'recovery_rounds', 0) + 1
                 if self.recovery_rounds == 1:
+                    if recovery_succeeds == 'delayed':
+                        clock_offset += 46
                     return tool_response('request_tool_scope', {
                         'capabilities': ['market_data'], 'tool_names': ['market_quote'],
                         'required_tool_names': [], 'research_effort': 'standard'})

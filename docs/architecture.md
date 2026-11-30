@@ -94,6 +94,10 @@ read permission before preparing the send approval. A legacy draft with files
 and no review digest requires a fresh draft.
 
 Approval continuation uses the saved action or the exact suspended program.
+When a foreground graph pauses for an approval, the same runtime process can
+hold its request-owned browser tabs for the bounded approval wait. Approved
+continuations reclaim those tabs. Denial or expiry releases them. Saved evidence
+survives a lost tab, and recovery uses a fresh observation for live controls.
 An unavailable action is reported as a continuation failure. Shared progress
 reports active work during resume and finalization. Web approval feedback belongs
 to the original response and slow continuation work runs off the event loop.
@@ -147,6 +151,17 @@ the defaults. The budgets are independent; serialized byte size does not predict
 the allocation cost of structured data. A request-owned session retains its
 configured limits through continuations and approval resumes. Plain chat does
 not load the interpreter or add a model call.
+Standard research defaults to 16 model calls and 48 research tool calls. The
+model can choose Extended for dependent source steps or independent live checks
+across required targets. Extended and Exhaustive scale the Standard call limits.
+Foreground research that reaches a call limit can pause when
+the primary agent has declared a required fact that is still pending and a
+source tool remains available. Doctor presents the retained findings and the
+existing budget choices. The approval extends only this request's research
+allowance. Resume uses the checkpointed execution principal, scoped tools,
+completed receipts and Code Mode state. A stop decision returns the saved
+partial answer and closes the suspension.
+
 The serialized checkpoint allowance scales with the configured memory budget
 (one quarter of it, with a 6,000,000-byte floor), so raising transfer capacity
 does not leave the old fixed checkpoint allowance as the next failure point.
@@ -251,8 +266,12 @@ requirements and recovery receipts while discarding obsolete review authority.
 A terminal checkpoint binds the chosen answer to the request, tool evidence and
 current file bytes so an adapter cannot restart finished work. Approval and
 budget resumptions discard obsolete quality-review state while retaining native
-receipts, tool evidence and selected files. Requested source-file delivery uses
-validated structured scope and current file descriptors, not an extra AI plan.
+receipts, tool evidence and selected files. For one unambiguous required output,
+finalization can close the file obligation directly from the selected native
+producer and the file's digest. That binding survives resume and changed bytes
+require a newer producer receipt. Other obligations still use their own evidence.
+Requested source-file delivery uses validated structured scope and current file
+descriptors, not an extra AI plan.
 Conditional alert matching remains the task's business logic; it is not a
 quality-review pass and continues to distinguish a negative check from failure.
 
@@ -370,10 +389,10 @@ Shared CDP recovery matches native target identities, never URLs, and preserves
 task ownership across transport replacement. A missing original target requires
 explicit recovery instead of adopting another user's tab. Resolved local-browser
 connections cannot fall back to an unrelated environment CDP endpoint.
-The Browser Use adapter installs target ownership before SDK startup and on
-reconnect, blocks startup normalization of unowned tabs, and cleans up partial
-attachments after failure or cancellation. Lost focus may return to a surviving
-owned target; cleanup closes only recorded task targets.
+Native controls and the Stagehand worker retain target ownership across browser
+operations. A worker attached to the managed browser borrows the session and
+its sign-in state. Cleanup releases task-owned targets and leaves unrelated
+tabs and the browser profile in place.
 
 The terminal preparation phase says "Preparing your response" for text and file
 results alike. A phase name inherited from artifact preparation does not prove
@@ -465,11 +484,14 @@ across the primary LangGraph loop, Code Mode's native calls, common recovery,
 approval continuation, scheduled reports and Deep Agents. The primary's existing
 validated scope selects `research_effort` (`standard`, `extended`, `exhaustive`)
 and optional material `research_questions`; no prompt keyword classifier or
-additional ordinary-chat model call selects a policy. Standard defaults are 24
-native read units, eight research model attempts and 75 seconds of research;
-extended and exhaustive allow twice and four times that work. Independently
-batched reads count their items before admission. Scope widening and retrying
-programs do not reset spent work or upgrade an already-reading request.
+additional ordinary-chat model call selects a policy. Standard defaults are 48
+native read units and 16 research model attempts. Extended and exhaustive
+allow twice and four times that work. Independently batched reads count their
+items before admission. Scope widening and retrying programs preserve spent
+work. Individual source and model attempts use their registered timeouts.
+After the final research answer pass, an unresolved required source tool that
+is closed by the research allowance stays incomplete. Delivery preserves the
+primary's authored findings and native limitation without retrying that tool.
 
 At exhaustion, both model visibility and the native boundary close external
 research. The primary retains exact source receipts, local inspection and
@@ -477,8 +499,8 @@ requested production/actions, and composes findings with explicit unresolved
 facts. Writing has a separate 60-second/eight-call allowance; native local or
 action waits do not spend composition time, and completed productive writes
 renew only composition, never research. Artifact-capable model calls retain their
-registered generation timeout; only a structured non-source tool selection earns
-that generation time back. Selecting another source still spends research time.
+registered generation timeout. A structured non-source tool selection keeps
+generation time out of the composition window.
 Artifact focusing alone never certifies that required source work is complete.
 Fixed-tool scheduled/delegated workflows expose the same scope control for
 declaring effort, while retaining exactly their existing tool permissions.
@@ -566,7 +588,10 @@ Text reads retain a bounded visible-link index with coverage alongside the text.
 The same index is used by ordinary `browser_extract_text`; links are source
 references rather than inferred real-world entities.
 Actual constituent reads receive registry-validated native receipts, so the
-runtime does not demand redundant navigation/extraction calls. These receipts
+runtime does not demand redundant navigation/extraction calls. A scope that
+selects the batch reader alone uses its observation as the required browser
+entry point. Explicitly selected navigation remains available for interactive
+work. These receipts
 cannot attest writes, come from adapter metadata rather than page payloads,
 and survive normal continuation and request-delivery metadata updates.
 
@@ -582,6 +607,10 @@ promote research screenshots to the requested final image. Pending recovery cons
 execution. This rule is shared tool execution policy for every client and adds
 no classifier or ordinary-chat model call.
 
+Repeated adaptive actions on unchanged page state hand off with the captured
+observations. A fresh post-action capture confirms the stall before the worker
+stops, and productive interactions keep running.
+
 Screenshot extent belongs to the existing structured tool-scope decision and
 survives scope expansion and Code Mode. Automatic captures use a viewport for
 websites and preserve complete local rendered documents. An explicit full-page
@@ -590,18 +619,13 @@ does not itself prove intent. A screenshot argument cannot expand the selected
 extent. Native receipts retain requested and effective modes and any adjustment;
 completion checks the actual PNG against the selected capture contract.
 
-The optional delegated Browser Use worker performs adaptive multi-step browsing
-when interaction is needed. Auto/CDP mode reuses the configured managed browser;
-explicit Playwright/headless selection uses independent workspace-owned state.
-Borrowed CDP sessions retain the user's permissions, viewport, download behavior
-and pending dialogs. Shared attachment omits global profile mutations and
-automatic dialog handling through supported SDK hooks. Security cleanup checks
-the target lease even before attachment is ready; URL restrictions still apply
-to task-owned navigation. Dedicated browser profiles retain their own policy.
-Neither multi-page research nor delegated browsing is the worker used for
-frequent live polling. The primary retains the original requested dimensions
-and decides when enough evidence has been gathered, without a separate planner
-or quality-grading call. Plain turns do not enter either browser path.
+The optional Stagehand worker handles adaptive multi-step browsing after an
+exact structured scope selection. Auto or CDP mode uses the configured managed
+browser. Explicit Playwright or headless mode uses an isolated browser. The
+worker uses the configured model through a local bridge. Native tools handle
+straightforward page reads and form actions. Frequent live polling uses its
+prepared narrow read contract. See the [browser guide](../src/nullion/plugins/browser_plugin/README.md)
+for setup and ownership details.
 
 Model timing events retain reported token counts when the provider supplies
 them. Nested browser performance records retain model/capture time, call count,
@@ -622,6 +646,14 @@ A remote transport can still have ambiguous send outcomes during a crash; this
 is not an absolute exactly-once guarantee across third-party systems.
 
 ## Linked source context and history reads
+
+A linked turn can reuse verified observations from its selected parent, gather
+fresh observations, or combine both. If the initial scope is undecided, the
+running turn can select an evidence policy through its existing scope tool.
+Historical observations retain their timestamp and original receipt. Browser
+compaction can omit rows while preserving their native indexes and exact
+citation references. File verification binds a selected final attachment to
+its native producer or to the authorized saved file version.
 
 Uploaded source descriptors are recorded before model work and retained only on
 the selected request ancestry. In-flight amendments can reuse the source even
@@ -1032,24 +1064,12 @@ An unsuccessful final edit withdraws the draft before fallback
 delivery; a draft is also withdrawn when a decision or attachment owns the final
 response. Typed already-delivered metadata survives response unwrapping.
 
-Browser Use source tasks reuse the SDK's fresh decision snapshot for captured
-evidence instead of independently taking another snapshot before and after
-each inference. The SDK's automatic vision mode uses text and controls first;
-a structured screenshot action includes the current image when visual inspection
-is needed. This action cannot create or attach an extra file. Existing runtime
-source screenshots remain available as evidence. Explicit page reads and completion checks still capture fresh
-state after actions. The adapter reports model/capture timings and publishes
-deduplicated runtime page/finding counts through the existing shared activity
-channel, including through the authenticated isolated-worker bridge. It never
-uses source prose as a progress message or claims that a finding completes the
-request. Optional progress failure does not fail the lookup; ordinary turns
-do not load the browser, poll progress or make another inference call.
-Nested model/capture timings and browser session-recovery reasons are preserved
-in tool timing events even when source receipts are compacted for history.
-Browser decisions use one native `browser_decision` schema through the configured
-model client and isolated-worker bridge. They are validated before the SDK acts;
-text-JSON compatibility still uses the same validator without another request.
-The schema is no longer appended as a large user message at every decision.
+Interactive actions attach observation listeners before sending the action in
+the selected tab. Network events record same-origin request and response facts.
+A visible readiness landmark establishes result, empty, or error state. The
+current capture and typed observation are returned together so a slow result
+can be inspected without replaying an action. Stagehand carries observations
+through the same tool and progress contracts.
 
 Native browser tools try one bounded reconnect to the configured browser after a
 verified connection failure. Observation/navigation operations may replay; clicks,
@@ -1414,7 +1434,10 @@ unknown citations cannot support publication. A limitation certificate never
 satisfies a material requirement or grants file delivery.
 Clarification and approval retain certified findings followed by numbered
 choices. Existing artifact selection, validation and delivery guards remain in
-force; a created file is distinct from a delivered file.
+force. A scheduled request with one required standalone HTML report can reuse
+one current output when the producer receipts and bytes establish equivalent
+copies. The delivery manifest binds the chosen file before transport and normal
+content validation still applies.
 
 ### SQLite connection ownership and source failure facts
 
@@ -1700,28 +1723,11 @@ Web active and archived history share one restore renderer. Stored
 turn registration. Reconnect and terminal delivery can therefore recognize the
 existing reply rather than creating a second bubble after reload.
 
-The Browser Use adapter bounds SDK awaits without waiting indefinitely for SDK
-cancellation handlers. Its execution budget includes initialization time; final
-inspection and detach remain separately bounded. The isolated worker atomically
-publishes its native report before Python drains SDK background tasks. The parent
-can accept that report and terminate the remaining worker process, retaining
-validated observations and incomplete-audit flags. A timeout or partial report
-does not certify a complete lookup or turn an unobserved absence into a fact.
-Owner cancellation still takes priority over accepting a late report.
-
-A configured Browser Use CDP session is started under a bounded readiness check
-before creating the agent. A typed timeout, including a timeout wrapped by SDK
-exceptions, permits a temporary isolated-browser fallback within the same task
-budget. Other connection errors remain errors. This does not change the saved
-endpoint, reuse a failed connection, or start a model step before readiness.
-Worker exceptions are also published before asynchronous shutdown, so a hanging
-SDK background task cannot replace a concrete failure with an outer timeout.
-
-A published browser report also survives a subsequent nonzero worker exit.
-The parent reads an available atomic native report independently of process
-shutdown status and retains concrete worker errors as errors. Owner cancellation
-is checked again after exit, so cancellation cannot lose a race to late publication.
-Missing/malformed reports still fail, and existing resource cleanup remains active.
+Browser execution, source observations and output delivery have separate
+outcomes. Failure or timeout can retain exact captured observations. Those
+observations can support a partial answer, while mandatory unobserved results
+remain pending. Browser cleanup tracks the target and its owner even when an
+action or connection fails.
 
 Read-handler timeouts and empty search result sets declare invocation-scoped
 failures. Recovery preserves the reader for other sources or queries, including
@@ -1928,11 +1934,10 @@ an unrelated turn or a website's proposed choices cannot authorize it. Rejected
 mode selections leave the configured profile/session intact and return a typed
 correction to use `mode="configured"`.
 
-The Browser Use adapter estimates startup event pressure from page/tab targets,
-which emit tab lifecycle events. Iframes and workers do not count as tabs. An
-actual capacity skip is reported as such; it is not an attempted attachment
-failure. Startup still has a bounded deadline and retains the managed browser
-and its login if another controller must continue.
+Adaptive browsing uses the configured browser readiness and ownership gates.
+When a worker cannot attach, the task can continue through an admitted native
+controller or present a recovery choice.
+
 The native live-stage harness checks that a configured desktop endpoint belongs
 to the selected macOS browser before validation, rejecting Docker/proxy owners.
 It also fingerprints browser settings and fails if validation leaves them

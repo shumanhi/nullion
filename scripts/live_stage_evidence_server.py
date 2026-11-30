@@ -52,6 +52,54 @@ def main():
                 self.send_response(200);self.send_header('Content-Type','application/json')
                 self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
             prefixes=('web:',)
+            if url.path == '/mini-agent-runs':
+                if not cid.startswith('web:live-stage-contract:') or len(cid) > 160:
+                    self.send_error(400)
+                    return
+                from live_stage_chat_contract_probe import (
+                    _conversation_collection_payloads,
+                    _local_mini_agent_runs_for_conversation,
+                    _planner_group_ids_from_turns,
+                )
+                try:
+                    events = _conversation_collection_payloads(
+                        database, collection='conversation_events',
+                        conversation_id=cid, event_type='conversation.chat_turn',
+                    )
+                    group_ids = _planner_group_ids_from_turns(events)
+                    runs = _local_mini_agent_runs_for_conversation(database, cid, group_ids)
+                except sqlite3.DatabaseError:
+                    self.send_error(503)
+                    return
+                evidence = [
+                    {'capsule_id': run.get('capsule_id'), 'status': run.get('status')}
+                    for run in runs
+                ]
+                body = json.dumps({'conversation_id': cid, 'runs': evidence}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if url.path == '/workflow-outcomes':
+                if not cid.startswith('web:live-ui-audit:') or len(cid)>160:
+                    self.send_error(400);return
+                try:
+                    with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as db:
+                        latest=db.execute(
+                            "SELECT json_extract(payload,'$.phase'), json_extract(payload,'$.outcomes') "
+                            "FROM workflow_checkpoints WHERE conversation_id=? ORDER BY updated_at DESC LIMIT 1",
+                            (cid,)).fetchone()
+                    phase,outcomes=latest or (None,None)
+                    outcomes=json.loads(outcomes) if outcomes else {}
+                    projected={key:{'required':row['required'],'status':row['status'],
+                        'evidence_count':len(row.get('evidence') or ())} for key,row in outcomes.items()}
+                    body=json.dumps({'phase':phase,'outcomes':projected}).encode()
+                except sqlite3.DatabaseError:
+                    self.send_error(503);return
+                self.send_response(200);self.send_header('Content-Type','application/json')
+                self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
             if url.path == '/runtime-events':
                 if not cid.startswith(prefixes) or len(cid)>160:
                     self.send_error(400);return
@@ -83,6 +131,34 @@ def main():
                     self.send_error(503);return
                 self.send_response(200);self.send_header('Content-Type','application/json')
                 self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
+            if url.path == '/scheduler-approval':
+                arguments = parse_qs(url.query)
+                approval_id = arguments.get('approval_id', [''])[0]
+                if not cid.startswith('web:live-ui-audit:') or len(cid) > 160 or not 1 <= len(approval_id) <= 160:
+                    self.send_error(400)
+                    return
+                try:
+                    with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+                        row = db.execute(
+                            """SELECT json_extract(payload, '$.resource'), json_extract(payload, '$.status'),
+                                      json_extract(payload, '$.context.scheduler_target.id')
+                               FROM approvals WHERE collection='approval_requests' AND item_key=?
+                                 AND json_extract(payload, '$.requested_by')=?""",
+                            (approval_id, cid),
+                        ).fetchone()
+                except sqlite3.DatabaseError:
+                    self.send_error(503)
+                    return
+                if row is None:
+                    self.send_error(404)
+                    return
+                body = json.dumps({'resource': row[0], 'status': row[1], 'target_id': row[2]}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if url.path == '/cron-runs':
                 if not cid.startswith('web:live-ui-audit:') or len(cid)>160:
                     self.send_error(400);return
@@ -105,9 +181,13 @@ def main():
                         metadata=json.loads(path.read_text())
                         if (metadata.get('owner') or {}).get('conversation_id') != cid:
                             continue
-                        log=path.parent/'worker.log'
-                        jobs.append({'resource_id':path.parent.name,
-                            'worker_log_bytes':log.stat().st_size if log.is_file() else 0})
+                        lease_name = Path(metadata.get('tab_lease_path') or '').name
+                        lease_path = database.parent / 'browser-tab-leases' / lease_name
+                        try:
+                            tab_count = len(json.loads(lease_path.read_text()).get('target_ids', [])) if lease_name else 0
+                        except (OSError, ValueError):
+                            tab_count = 0
+                        jobs.append({'resource_id':path.parent.name,'owned_tab_count':tab_count})
                     except (OSError,ValueError):
                         continue
                 body=json.dumps({'conversation_id':cid,'jobs':jobs}).encode()

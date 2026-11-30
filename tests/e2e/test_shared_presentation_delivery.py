@@ -63,7 +63,7 @@ def test_saved_policy_reaches_chat_scheduled_report_and_doctor_without_another_m
                 json={'role':'bot','text':authored}).status_code==200
             saved=client.get('/api/chat/history/'+cid).json()['messages']
             assert [row['text'] for row in saved if row['role']=='bot']==[value]
-            assert '|---|' not in value
+            assert '|---|' in value
             samples.append(time.monotonic()-started)
         assert len(systems)==3, 'Formatting must not add an ordinary-turn model call'
         # Background callers with no chat preference history use that exact policy.
@@ -86,7 +86,9 @@ def test_saved_policy_reaches_chat_scheduled_report_and_doctor_without_another_m
         for i in range(12):record(db,j,'incomplete',now-timedelta(seconds=120-i*5))
         assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now)==1
         notice=get_chat_store().load_messages('web:fixture',limit=50)[-1]['text']
-        assert ('⚠' in notice)==(emoji!='none') and 'last 12 checks' in notice
+        assert ('🩺' in notice) == (emoji != 'none')
+        assert ('❌' in notice) == (emoji != 'none')
+        assert 'last 12 checks' in notice
         assert 'Latest recorded problem' in notice and 'No repair has been confirmed' in notice
     assert len(systems)==4
     assert all(s.count('Shared presentation policy')==1 for s in systems)

@@ -2,6 +2,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC,datetime
 from types import SimpleNamespace
+import sqlite3
 import threading
 import pytest
 from nullion.approval_resume import claim_approval_resume,approval_resume_claimed
@@ -21,6 +22,75 @@ def test_claim_survives_other_runtime_and_checkpoint(tmp_path):
     assert approval_resume_claimed(restored,'same-approved-action')
     assert not claim_approval_resume(restored,'same-approved-action')
     assert claim_approval_resume(restored,'new-approved-action')
+
+
+def test_locked_native_claim_does_not_consume_authority(tmp_path, monkeypatch):
+    from nullion import approval_resume
+    from nullion.sqlite_connections import sqlite_connection
+
+    path = tmp_path / "runtime.db"
+    first = bootstrap_persistent_runtime(path)
+    first.checkpoint(force=True)
+    approval_id = "locked-native-action"
+    assert claim_approval_resume(first, approval_id)
+    monkeypatch.setattr(approval_resume, "_NATIVE_CLAIM_INITIAL_WAIT_SECONDS", 0)
+    monkeypatch.setattr(approval_resume, "_CLAIM_WAIT_SECONDS", 0)
+
+    with sqlite_connection(path, timeout=0) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(approval_resume.NativeApprovalClaimBusy) as raised:
+            approval_resume.claim_approved_tool_use(first.store, approval_id)
+        assert raised.value.__cause__.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+        assert "tool-use:" + approval_id not in first.store.approval_resume_claims
+
+    restored = bootstrap_persistent_runtime(path)
+    assert not approval_resume_claimed(restored, "tool-use:" + approval_id)
+    assert approval_resume.claim_approved_tool_use(restored.store, approval_id)
+    assert not approval_resume.claim_approved_tool_use(first.store, approval_id)
+
+
+def test_native_claim_propagates_unrelated_sqlite_error_without_retry(tmp_path, monkeypatch):
+    from nullion import approval_resume
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    attempts = []
+    error = sqlite3.OperationalError("test schema failure")
+    error.sqlite_errorcode = sqlite3.SQLITE_ERROR
+
+    def broken_claim(*args, **kwargs):
+        attempts.append(args)
+        raise error
+
+    monkeypatch.setattr(approval_resume, "_claim_approved_execution", broken_claim)
+    with pytest.raises(sqlite3.OperationalError) as raised:
+        approval_resume.claim_approved_tool_use(runtime.store, "broken-claim")
+    assert raised.value is error
+    assert len(attempts) == 1
+
+
+def test_browser_checkpoint_requires_the_saved_approved_turn():
+    from dataclasses import replace
+
+    from nullion.approval_resume import approved_browser_checkpoint
+    from nullion.approvals import ApprovalStatus
+    from nullion.runtime_store import RuntimeStore
+
+    store = RuntimeStore()
+    approval = create_approval_request(requested_by="actor", action="use_tool", resource="read_protected")
+    store.add_approval_request(approval)
+    checkpoint = {"approval_id": approval.approval_id, "lease_id": "paused-browser:one",
+        "scope": "originating-turn", "expired_receipts": ["prior-receipt"]}
+    rows = [{"_browser_approval_checkpoint": checkpoint}]
+    store.add_suspended_turn(SuspendedTurn(approval.approval_id, "web:owner", None, "続ける", None, None,
+        datetime.now(UTC), pending_tool_calls=rows))
+    assert not approved_browser_checkpoint(store, rows, conversation_id="web:owner", principal_id="actor")
+
+    store.add_approval_request(replace(approval, status=ApprovalStatus.APPROVED))
+    assert not approved_browser_checkpoint(store, rows, conversation_id="web:other", principal_id="actor")
+    assert not approved_browser_checkpoint(store, rows, conversation_id="web:owner", principal_id="another")
+    substituted = [{"_browser_approval_checkpoint": {**checkpoint, "lease_id": "paused-browser:other"}}]
+    assert not approved_browser_checkpoint(store, substituted, conversation_id="web:owner", principal_id="actor")
+    assert approved_browser_checkpoint(store, rows, conversation_id="web:owner", principal_id="actor") == checkpoint
 
 
 @pytest.mark.parametrize('prompt',['Restart the local helper','ローカルヘルパーを再起動して','Reinicia el proceso local'])
@@ -129,3 +199,51 @@ def test_numeric_approval_selection_rejects_mixed_or_other_card_metadata():
     assert telegram_app._approval_callback_for_numeric_reply(message,bot_id=888) is None
     card.reply_markup.inline_keyboard=[[SimpleNamespace(callback_data=data('proposal','one'))]]
     assert telegram_app._approval_callback_for_numeric_reply(message,bot_id=888) is None
+
+
+def test_scheduled_confirmation_requires_the_bound_approved_native_send():
+    from dataclasses import replace
+
+    from nullion.approval_resume import scheduled_email_confirmation_receipt
+    from nullion.approvals import ApprovalStatus
+    from nullion.tools import ToolResult
+
+    flow = {
+        "conversation_id": "telegram:scheduled",
+        "scheduled_task_run": True,
+        "planned_action_tool_names": ["email_send"],
+        "requires_artifact_delivery": False,
+        "scheduled_chat_delivery_mode": "confirmation_only",
+    }
+    approval = replace(create_approval_request(requested_by="operator", action="use_tool",
+        resource="email_send", context={"approval_invocation_id": "approved-native", "trigger_flow": flow}),
+        status=ApprovalStatus.APPROVED)
+    receipt = ToolResult("approved-native", "email_send", "completed", {"to": "example@example.test"})
+    wrong_receipts = [
+        replace(receipt, invocation_id="another-send"),
+        replace(receipt, tool_name="code_mode"),
+        replace(receipt, status="failed"),
+        replace(receipt, error="Send failed"),
+    ]
+
+    def selected(record=approval, results=(receipt,), conversation_id="telegram:scheduled"):
+        return scheduled_email_confirmation_receipt(record, conversation_id=conversation_id, tool_results=results)
+
+    assert selected(results=(*wrong_receipts, receipt)) is receipt
+    assert selected(results=wrong_receipts) is None
+    legacy_scope = ToolResult("scope", "request_tool_scope", "completed", {"artifact_extensions": [".pdf"]})
+    assert selected(results=(legacy_scope, receipt)) is None
+    assert selected(conversation_id="telegram:another") is None
+    assert selected(replace(approval, status=ApprovalStatus.PENDING)) is None
+    for change in (
+        {"scheduled_task_run": False},
+        {"scheduled_chat_delivery_mode": "report"},
+        {"planned_action_tool_names": ["email_send", "create_cron"]},
+        {"requires_artifact_delivery": True},
+        {"scheduled_artifact_deliverables": [{"role": "file", "extension": ".pdf", "required": True}]},
+        {"required_artifact_extensions": [".html"]},
+        {"requested_artifact_extensions": [".pdf"]},
+        {"required_embedded_media_extensions": [".png"]},
+    ):
+        changed = replace(approval, context={**approval.context, "trigger_flow": {**flow, **change}})
+        assert selected(changed) is None

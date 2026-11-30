@@ -12,7 +12,8 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
 
 
 @pytest.mark.parametrize('execution,extent', [('native','auto'),('native','full_page'),('code_mode','auto'),('code_mode','full_page')])
-def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tmp_path, monkeypatch, record_property, execution, extent):
+@pytest.mark.parametrize('explicit_outcomes', [False, True])
+def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tmp_path, monkeypatch, record_property, execution, extent, explicit_outcomes):
     from fastapi.testclient import TestClient
     from PIL import Image
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -37,6 +38,7 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
     quote = 'ページ全体を画像でください。' if extent == 'full_page' else '現在の画面を画像でください。'
     prompt = quote+' '+url
     names = ['browser_navigate','browser_wait_for','browser_screenshot']
+    captured = {}
     class Model:
         phase = 0
         def create(self,**kwargs):
@@ -49,7 +51,9 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
             if self.phase == 1:
                 return call('request_tool_scope',{'capabilities':['web'],'tool_names':names,'required_tool_names':names,
                     'browser_capture_extent':extent,'browser_capture_request_evidence':quote if extent=='full_page' else '',
-                    'source_artifact_delivery_requested':True,'source_artifact_request_evidence':quote})
+                    'source_artifact_delivery_requested':True,'source_artifact_request_evidence':quote,
+                    **({'artifact_extensions': ['.png'], 'required_outcomes': [
+                        {'id': 'capture', 'description': quote, 'kind': 'artifact'}]} if explicit_outcomes else {})})
             if execution == 'code_mode' and self.phase == 2:
                 return call('code_mode',{'tool_names':names,'code':
                     "nav=call_tool('browser_navigate',"+repr({'url':url})+")\nsid=nav['output']['session_id']\n"
@@ -59,10 +63,23 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
                 if self.phase == 2: return call('browser_navigate',{'url':url})
                 if self.phase == 3: return call('browser_wait_for',{'text':'CAPTUREFIXTURE'})
                 if self.phase == 4: return call('browser_screenshot',{'mode':'full_page'})
+            if explicit_outcomes and self.phase == (3 if execution == 'code_mode' else 5):
+                assert captured['id'] in json.dumps(kwargs['messages'])
+                reply = call('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'capture', 'status': 'verified', 'evidence': [{'invocation_id': captured['id'],
+                        'json_pointer': '/artifact_path', 'value': captured['path']}]}]})
+                reply['content'][0]['id'] = 'close-capture'
+                return reply
             return text('画像を添付しました。')
     model = Model(); registry = ToolRegistry()
     policy = BrowserPolicy(); policy.block_private = False
     register_browser_tools(registry,policy=policy,model_client_getter=lambda:model)
+    native_capture = registry._handlers['browser_screenshot']
+    def observed_capture(invocation):
+        result = native_capture(invocation)
+        captured.update(id=invocation.invocation_id, path=result.output.get('artifact_path'))
+        return result
+    monkeypatch.setitem(registry._handlers, 'browser_screenshot', observed_capture)
     started = time.monotonic()
     try:
         with TestClient(create_app(runtime,AgentOrchestrator(model_client=model),registry)) as client:
@@ -72,6 +89,11 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
             downloaded = client.get(artifacts[0]['url']); assert downloaded.status_code == 200
             events = runtime.store.list_conversation_events('web:extent')
             results = [r for e in events if e.get('event_type')=='conversation.chat_turn' for r in e.get('tool_results',[])]
+            if explicit_outcomes:
+                turn = next(e for e in reversed(events) if e.get('event_type') == 'conversation.chat_turn')
+                assert turn['response_fulfilled'] is True, turn
+                states = [r['output']['request_outcomes'] for r in results if r['tool_name'] == 'request_tool_scope']
+                assert states[-1]['satisfied'] is True, states
             screenshot = next(r for r in results if r['tool_name']=='browser_screenshot')
             output = screenshot['output']; assert screenshot['status'] == 'completed',screenshot
             assert output['requested_mode'] == 'full_page'

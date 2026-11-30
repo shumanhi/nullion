@@ -145,6 +145,7 @@ def test_recovery_waits_for_numeric_choice_and_keeps_other_tasks_configured(tmp_
             else:
                 second = client.post('/api/chat', json={'text':'2', 'conversation_id':cid})
                 assert second.status_code == 200 and '37' in second.json()['text'], second.text
+            assert model.phase == 7
             assert visits and all(not cookie for cookie in visits)
             # A separate task still uses the configured browser. The choice
             # must not mutate environment defaults or another task's backend.

@@ -1,6 +1,7 @@
 services:
   nullion-e2e:
     image: ${NULLION_E2E_IMAGE:-nullion-e2e:local}
+    init: true
     build:
       context: .
       dockerfile: docker/e2e.Dockerfile

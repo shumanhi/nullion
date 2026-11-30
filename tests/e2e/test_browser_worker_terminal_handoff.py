@@ -59,9 +59,11 @@ from types import SimpleNamespace
 from urllib.request import urlopen
 from nullion.plugins.browser_plugin import browser_use_adapter as adapter
 from nullion.plugins.browser_plugin import browser_use_worker as worker
+from nullion.plugins.browser_plugin import stagehand_adapter
 job=json.loads(Path(sys.argv[-2]).read_text())
 Path(MARKER).write_text(str(os.getpid()))
-async def sdk_read(task,client,principal_id,policy,timeout,progress_callback=None,browser_mode="configured",tab_lease_path=None,browser_connection=None):
+assert job.get('engine') != 'browser_use'
+async def sdk_read(task,*,client,principal_id,policy,timeout,progress_callback=None,browser_mode="configured",tab_lease_path=None,browser_connection=None):
     async def stubborn():
         while True:
             try:await asyncio.sleep(60)
@@ -81,7 +83,7 @@ async def sdk_read(task,client,principal_id,policy,timeout,progress_callback=Non
         'visited_urls':[task.url],'action_names':['record_observations'],'read_only_actions_only':False,
         'host_file_actions_enabled':False,'downloaded_file_count':0,'captures_are_internal':True}
     return result
-adapter.run_browser_task=sdk_read
+stagehand_adapter.run_stagehand_task=sdk_read
 if EXIT:
     publish=worker._publish_worker_result
     def publish_then_exit(path,result):
@@ -91,7 +93,7 @@ if EXIT:
 asyncio.run(worker._worker(job,Path(sys.argv[-1])))
 '''.replace('MARKER',repr(str(marker))).replace('READY',repr(str(ready))).replace('FAIL',repr(fail)).replace('EXIT',repr(exit_after_publish)))
     sdk.chmod(0o700)
-    for key,value in {'NULLION_HOME':str(tmp_path/'home'),'NULLION_BROWSER_USE_PYTHON':str(sdk),
+    for key,value in {'NULLION_HOME':str(tmp_path/'home'),'NULLION_STAGEHAND_PYTHON':str(sdk),
         'NULLION_BROWSER_BACKEND':'playwright','NULLION_BROWSER_HEADLESS':'true',
         'NULLION_BROWSER_BLOCK_PRIVATE':'false','NULLION_MEMORY_ENABLED':'false','NULLION_WORKSPACE_STORAGE_ROOT':str(tmp_path/'workspaces')}.items():monkeypatch.setenv(key,value)
     monkeypatch.setattr(chat_store,'_store',chat_store.ChatStore(tmp_path/'chat.db'))

@@ -85,13 +85,15 @@ def test_live_image_question_followed_by_event_link(live_web,tmp_path):
             and f.get('text') in {image_prompt,'https://ra.co/events/2556108'}
             and f.get('conversation_id')==conversation}
         assert len(owned)==2,owned
-        delivered={f['turn_id']:f for f in frames if f.get('type')=='done' and f.get('turn_id') in owned}
-        assert set(delivered)==owned,delivered
+        terminals={f['turn_id']:f for f in frames if f.get('type')=='done' and f.get('turn_id') in owned}
+        assert set(terminals)==owned,terminals
+        delivered={identity:f for identity,f in terminals.items() if not f.get('superseded')}
+        assert delivered and all(f.get('text') for f in delivered.values()),terminals
         combined='\n\n'.join(f['text'] for f in delivered.values())
         _assert_artist_sources(combined)
-        # Facts already delivered for the owned image need not be repeated in
-        # a subsequent date correction. Both replies must remain visible.
-        for identity in owned:
+        # An in-flight amendment can supersede the first turn. If both turns
+        # finished independently, check both replies at the visible boundary.
+        for identity in delivered:
             bubble=page.locator('.msg.bot .bubble[data-turn-id='+json.dumps(identity)+']')
             expect(bubble).to_be_visible()
         assert not any(f.get('artifacts') for f in delivered.values()),delivered

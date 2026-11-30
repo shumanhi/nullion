@@ -125,6 +125,26 @@ def test_doctor_async_notice_uses_persistent_callback_owner_loop():
     orchestrator.shutdown_dispatcher_sync()
 
 
+@pytest.mark.parametrize("emoji_level,marker", [("minimal", "🩺 "), ("none", "")])
+def test_doctor_progress_names_scheduled_task_in_shared_message(monkeypatch, emoji_level, marker):
+    from nullion.agent_orchestrator import _notify_long_running_tool_loop
+    from nullion.preferences import Preferences
+    from nullion.tools import ToolResult
+
+    monkeypatch.setattr("nullion.preferences.load_preferences", lambda: Preferences(emoji_level=emoji_level))
+    sent = []
+
+    def deliver(target, text, **metadata):
+        sent.append((target, text, metadata))
+
+    _notify_long_running_tool_loop(deliver, conversation_id="telegram:1", scheduled_task_name="週次レポート",
+        tool_results=[ToolResult("i", "code_mode", "completed", {})])
+
+    assert sent == [("telegram:1", marker + "Doctor is watching the scheduled task 週次レポート. "
+        "It’s still active after 1 tool step.", {"kind": "doctor_progress", "tool_count": 1,
+        "last_tool": "code_mode", "last_status": "completed"})]
+
+
 def test_timed_out_doctor_notice_does_not_publish_after_terminal_reply():
     import time
     from nullion.agent_orchestrator import AgentOrchestrator, _notify_long_running_tool_loop

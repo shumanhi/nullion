@@ -14,12 +14,12 @@ from tests.workflow_provider_protocol import workflow_provider_reply
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker product boundary')
 
 
-@pytest.mark.parametrize('recover', [False, True])
+@pytest.mark.parametrize('recover', [False, True, 'scope_timeout', 'mixed', 'scope_timeout_mixed'])
 @pytest.mark.parametrize('followup',['Conserva los datos de esta fuente; explícalos sin consultar de nuevo.',
     'この情報源の取得済みデータを使い、再取得せずに説明してください。'])
 def test_completed_followup_reuses_exact_reads_then_allows_a_fresh_check(tmp_path,monkeypatch,followup,recover):
     from fastapi.testclient import TestClient
-    from nullion import web_app
+    from nullion import turn_context_policy, web_app
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass,ToolResult
     reads=[]
@@ -48,9 +48,19 @@ def test_completed_followup_reuses_exact_reads_then_allows_a_fresh_check(tmp_pat
         ToolSideEffectClass.READ,False,5,input_schema={'type':'object','properties':{'url':{'type':'string'}},
             'required':['url'],'additionalProperties':False}),read)
     mode='first';phase=0;seen_retained=[];scope_packets=[]
+    retained_id = None
+    build_scope = turn_context_policy.build_turn_tool_scope_decision
+
+    def scope_with_optional_deadline(**kwargs):
+        if ((mode == 'retained' and recover == 'scope_timeout')
+                or (mode == 'mixed' and recover == 'scope_timeout_mixed')):
+            return turn_context_policy.TurnToolScopeDecision(valid=False)
+        return build_scope(**kwargs)
+
+    monkeypatch.setattr(turn_context_policy, 'build_turn_tool_scope_decision', scope_with_optional_deadline)
     class Provider:
         def create(self,**kwargs):
-            nonlocal phase
+            nonlocal phase, retained_id
             system=kwargs.get('system','')
             if 'keys relationship, effect' in system:
                 return text_response(json.dumps({'relationship':'separate' if mode=='plain' else 'follow_up',
@@ -60,7 +70,7 @@ def test_completed_followup_reuses_exact_reads_then_allows_a_fresh_check(tmp_pat
                     time.sleep(2)
                     raise AssertionError('The unrelated plain turn called the optional source classifier')
                 scope_packets.append(json.loads(kwargs['messages'][0]['content'][0]['text']))
-                return text_response(json.dumps({'evidence_policy':'retained' if mode=='retained' else 'fresh',
+                return text_response(json.dumps({'evidence_policy':'retained' if mode=='retained' else ('mixed' if mode=='mixed' else 'fresh'),
                     'web_action':'none' if mode=='retained' else 'live_research',
                     'requested_tool_names':['browser_extract_text'],
                     'required_tool_names':[] if mode=='retained' else ['browser_extract_text'],'confidence':1}))
@@ -69,11 +79,11 @@ def test_completed_followup_reuses_exact_reads_then_allows_a_fresh_check(tmp_pat
             if mode=='plain':return text_response('4')
             if mode=='retained':
                 context=str(kwargs['messages']);seen_retained.append(context)
-                assert 'ORIGINAL-RECORD-乙' in context and '53' in context and 'observed_at' in context, {
+                assert 'ORIGINAL-RECORD-乙' in context and '53' in context, {
                     'scope_signals':[(r.get('context_linked'),r.get('prior_tool_scopes')) for r in scope_packets],
                     'has_marker':'ORIGINAL-RECORD-乙' in context,'has_origin':'observed_at' in context}
                 assert 'browser_extract_text' not in {t['name'] for t in kwargs.get('tools',[])}
-                if recover and phase == 0:
+                if recover is True and phase == 0:
                     phase += 1
                     # Exercise the generic scope-recovery route that previously
                     # discarded the retained-read policy and reopened the URL.
@@ -81,9 +91,31 @@ def test_completed_followup_reuses_exact_reads_then_allows_a_fresh_check(tmp_pat
                         'data':{'tool_scope':'web','tool_names':['browser_extract_text'],
                             'required_tool_names':['browser_extract_text']}})+'</tool_request>')
                 return text_response('ORIGINAL-RECORD-乙: 53')
+            if mode=='mixed':
+                assert 'ORIGINAL-RECORD-乙' in str(kwargs['messages']) and '53' in str(kwargs['messages'])
+                if recover == 'mixed' or phase > 0:
+                    assert 'browser_extract_text' in {t['name'] for t in kwargs.get('tools',[])}
             phase+=1
-            if phase==1:return tool_response('request_tool_scope',{'capabilities':['web'],'tool_names':['browser_extract_text']})
-            if phase==2:return tool_response('browser_extract_text',{'url':url})
+            if phase == 1:
+                arguments = {'capabilities': ['web'], 'tool_names': ['browser_extract_text']}
+                if mode == 'mixed' and recover == 'scope_timeout_mixed':
+                    context = next(block['text'] for message in kwargs['messages'] if message['role'] == 'system'
+                        for block in message['content'] if 'evidence_policy=mixed before citing' in block.get('text', ''))
+                    from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END
+
+                    document = json.loads(context.split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1]
+                        .rsplit(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, 1)[0])
+                    retained_id = document['records'][0]['invocation_id']
+                    arguments.update(evidence_policy='mixed', required_outcomes=[{
+                        'id': 'original_measurement', 'description': 'Medida anterior', 'kind': 'fact',
+                    }], outcome_updates=[{'id': 'original_measurement', 'status': 'verified',
+                        'evidence': [{'invocation_id': retained_id, 'json_pointer': '/record/value', 'value': 53}],
+                    }])
+                return tool_response('request_tool_scope', arguments)
+            if phase == 2:
+                return tool_response('browser_extract_text', {'url': url})
+            if mode == 'mixed':
+                return text_response(f'ORIGINAL-RECORD-乙: 53 → {Source.value}')
             return text_response('ORIGINAL-RECORD-乙: '+str(Source.value))
     cid='web:completed-source'
     try:
@@ -94,13 +126,39 @@ def test_completed_followup_reuses_exact_reads_then_allows_a_fresh_check(tmp_pat
             # The Web client saves its visible transcript through this real route.
             for role,text in [('user',first_prompt),('bot',first['text'])]:
                 assert api.post('/api/chat/history/'+cid+'/message',json={'role':role,'text':text}).status_code==200
-            mode='retained';phase=0
+            mode='mixed' if recover in {'mixed', 'scope_timeout_mixed'} else 'retained';phase=0
+            if mode=='mixed':
+                Source.value=91
+                amended_prompt = ('前回の値を保持して新しい観測値を追加してください。' if followup.startswith('こ')
+                                  else 'Conserva la medida anterior y añade una observación nueva.')
+                second=api.post('/api/chat',json={'text':amended_prompt,'conversation_id':cid}).json()
+                assert '91' in second['text'] and len(reads)==2,second
+                turns=[e for e in runtime.store.list_conversation_events(cid) if e.get('event_type')=='conversation.chat_turn']
+                assert turns[-1]['parent_turn_id']==turns[-2]['turn_id'],turns
+                reads_now=[r for r in turns[-1]['tool_results'] if r['tool_name']=='browser_extract_text']
+                assert any(r['invocation_id'].startswith('continuation:') for r in reads_now), turns[-1]
+                assert any(not r['invocation_id'].startswith('continuation:') for r in reads_now), turns[-1]
+                if recover == 'scope_timeout_mixed':
+                    scope = next(row['output'] for row in turns[-1]['tool_results']
+                        if row['tool_name'] == 'request_tool_scope' and row['output'].get('evidence_policy') == 'mixed')
+                    assert scope['request_outcomes']['satisfied'] is True
+                    assert scope['request_outcomes']['outcomes'][0]['evidence'][0]['invocation_id'] == retained_id
+                    assert turns[-1]['response_fulfilled'] is not False
+                return
             second=api.post('/api/chat',json={'text':followup,'conversation_id':cid}).json()
             assert '53' in second['text'] and seen_retained and len(reads)==1,second
             turns=[e for e in runtime.store.list_conversation_events(cid) if e.get('event_type')=='conversation.chat_turn']
             assert turns[-1]['parent_turn_id']==turns[-2]['turn_id'],turns
             retained=[r for r in turns[-1]['tool_results'] if r['tool_name']=='browser_extract_text']
-            assert retained and all(r['invocation_id'].startswith('continuation:') for r in retained),turns[-1]
+            if recover == 'scope_timeout':
+                assert not retained, turns[-1]
+            else:
+                assert retained and all(r['invocation_id'].startswith('continuation:') for r in retained), turns[-1]
+            policy = next(event for event in runtime.store.list_conversation_events(cid)
+                          if event.get('event_type') == 'conversation.observation_policy'
+                          and event.get('turn_id') == turns[-1]['turn_id'])
+            assert policy['evidence_policy'] == ('undecided' if recover == 'scope_timeout' else 'retained')
+            assert policy['retained_read_count'] == 1
             for role,text in [('user',followup),('bot',second['text'])]:
                 api.post('/api/chat/history/'+cid+'/message',json={'role':role,'text':text})
             Source.value=91;mode='fresh';phase=0

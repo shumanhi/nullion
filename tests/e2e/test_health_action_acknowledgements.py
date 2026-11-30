@@ -234,3 +234,78 @@ def test_sentinel_status_receipts_are_explicit_and_match_persisted_state(tmp_pat
         repeated = client.post(url+'/resolve').json()
         assert 'already resolved' in repeated['message']
         assert runtime.store.get_sentinel_escalation(escalation.escalation_id).status.value == 'resolved'
+
+
+def test_telegram_finished_turn_does_not_publish_a_stall_for_its_progress_milestone(tmp_path, monkeypatch):
+    from datetime import UTC
+    from telegram import Bot, Chat, Message, Update, User
+    from nullion import telegram_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.config import load_settings
+    from nullion.telegram_transport import build_telegram_bot
+    from nullion.tools import ToolRegistry, ToolSpec, ToolResult, ToolSideEffectClass, ToolRiskLevel
+    from tests.e2e.test_delivery_acknowledgement_boundary import TOKEN, TelegramWire, install_wire
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
+    from tests.e2e.test_scheduled_report_completion import text_response, tool_response
+    from tests.workflow_provider_protocol import workflow_provider_reply
+    import httpx
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_TOOL_LOOP_DOCTOR_THRESHOLD', '1')
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
+    registry = ToolRegistry()
+    registry.register(ToolSpec('file_read', 'Read a fixture record', ToolRiskLevel.LOW,
+                               ToolSideEffectClass.READ, False, 5),
+                      lambda inv: ToolResult(inv.invocation_id, inv.tool_name, 'completed', {'content': '42'}))
+    runtime.active_tool_registry = registry
+
+    class Provider:
+        phase = 0
+
+        def create(self, **kwargs):
+            protocol = workflow_provider_reply(kwargs)
+            if protocol is not None:
+                return protocol
+            if not kwargs.get('tools'):
+                return text_response('確認結果は42です。')
+            self.phase += 1
+            if self.phase == 1:
+                return tool_response('request_tool_scope', {'capabilities': ['local_files'],
+                    'tool_names': ['file_read'], 'required_tool_names': ['file_read']})
+            if self.phase == 2:
+                return tool_response('file_read', {'path': 'fixture.txt'})
+            return text_response('確認結果は42です。')
+
+    wire = TelegramWire()
+    original = wire.handle
+
+    async def handle(request):
+        if request.url.path.endswith('/sendChatAction'):
+            return httpx.Response(200, json={'ok': True, 'result': True})
+        return await original(request)
+
+    wire.handle = handle
+    install_wire(monkeypatch, wire)
+    settings = load_settings(env={'NULLION_TELEGRAM_BOT_TOKEN': TOKEN,
+        'NULLION_TELEGRAM_OPERATOR_CHAT_ID': '77', 'NULLION_TELEGRAM_CHAT_ENABLED': 'true'})
+    model = Provider()
+    orchestrator = AgentOrchestrator(model_client=model)
+    milestones = []
+    orchestrator.set_deliver_fn(lambda _target, _text, **metadata: milestones.append(metadata))
+    service = telegram_app.ChatOperatorService(runtime=runtime, settings=settings, bot_token=TOKEN,
+        operator_chat_id='77', model_client=model, agent_orchestrator=orchestrator)
+
+    async def run():
+        async with build_telegram_bot(Bot, TOKEN) as bot:
+            message = Message(message_id=1, date=datetime.now(UTC), chat=Chat(77, 'private'),
+                              from_user=User(77, 'Fixture', False), text='記録を確認してください。')
+            message.set_bot(bot)
+            message.chat.set_bot(bot)
+            await service.on_message(Update(update_id=1, message=message), SimpleNamespace(bot=bot))
+
+    asyncio.run(run())
+
+    assert any(row['kind'] == 'doctor_progress' and row['last_tool'] == 'file_read'
+               and row['last_status'] == 'completed' for row in milestones), milestones
+    assert not runtime.store.list_doctor_actions()
+    assert wire.texts == ['確認結果は42です。']

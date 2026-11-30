@@ -4126,7 +4126,8 @@ def test_web_background_message_reuses_active_turn_bubble_for_ungrouped_replies(
     assert "const groupId = String(data.group_id || '');" in _HTML
     assert "const groupTurnId = _turnIdByTaskGroup.get(groupId) || data.turn_id || null;" in _HTML
     assert "Boolean(groupTurnId && _botTurnBubbles.has(groupTurnId))" in _HTML
-    assert "} else {\n            const bubble = renderLiveTrackerNotice(data) || renderServerDeliveredBackgroundReply(data) || existingServerDeliveredReply(data.text || '');" in _HTML
+    assert ("} else {\n            const bubble = renderScheduledWebPublication(data) || renderLiveTrackerNotice(data)\n"
+            "              || renderServerDeliveredBackgroundReply(data) || existingServerDeliveredReply(data.text || '');") in _HTML
     assert "if (!bubble) addMessage('bot', data.text || '', false, { artifacts });\n          }" in _HTML
 
 
@@ -4350,8 +4351,10 @@ def test_web_dashboard_refresh_and_profile_placeholders_are_release_safe() -> No
     assert 'placeholder="Your name"' in _HTML
     assert 'placeholder="jane@example.com"' not in _HTML
     assert 'placeholder="+1 555 000 0000"' not in _HTML
-    assert "setInterval(() => fetch('/api/crons')" in _HTML
-    assert "120000" in _HTML
+    assert "setInterval(() => readCronInventory().then(renderCronsDash)" in _HTML
+    assert "showCronInventoryError('crons-dash-list', error.message)), 120000);" in _HTML
+    cron_reader = _HTML.split("async function readCronInventory()", 1)[1].split("\n}", 1)[0]
+    assert "fetch('/api/crons')" in cron_reader and "!response.ok" in cron_reader
     assert "setInterval(refreshDashboard, 30000);" in _HTML
     status_stream_source = inspect.getsource(create_app)
     assert "await asyncio.sleep(15.0)" in status_stream_source
@@ -5083,7 +5086,7 @@ def test_web_approval_card_uses_explicit_web_flag_for_id_only_details() -> None:
     assert "Boolean(resume.is_web_request)" in _HTML
     assert (
         "function approvalActionsHtml(approvalId, toolName, detail, "
-        "sessionAllowLabel = 'for all workspaces', forceWeb = false, requestKind = '')"
+        "sessionAllowLabel = 'for all workspaces', forceWeb = false, requestKind = '', budgetKind = '', displayChoices = [])"
     ) in _HTML
     assert "const isWeb = approvalWebScopeFromContract(toolName, detail, forceWeb, requestKind);" in _HTML
     assert "if (requestKind === 'terminal_destructive_action') return false;" in _HTML
@@ -5188,10 +5191,11 @@ def test_web_approval_resume_returns_new_structured_approval_when_delegated_task
     assert runtime.store.get_suspended_turn(approval.approval_id) is None
 
 
-def test_web_approval_resumes_suspended_turn_when_approval_row_is_gone(tmp_path) -> None:
+def test_web_approval_rejects_suspended_turn_when_approval_row_is_gone(tmp_path) -> None:
     from fastapi.testclient import TestClient
 
     from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.approval_resume import approval_resume_claimed
     from nullion.suspended_turns import SuspendedTurn
     from nullion.tools import ToolRegistry
 
@@ -5215,29 +5219,25 @@ def test_web_approval_resumes_suspended_turn_when_approval_row_is_gone(tmp_path)
         )
     )
 
+    attempts = []
     class Orchestrator:
         model_client = None
 
         def run_turn(self, **kwargs):  # noqa: ANN003
-            assert kwargs["conversation_id"] == "web:operator"
-            return SimpleNamespace(
-                final_text="Resumed and sent the approved email.",
-                tool_results=[],
-                artifacts=[],
-                reached_iteration_limit=False,
-                suspended_for_approval=False,
-                turn_id="turn-resumed-after-consumed-approval",
-            )
+            attempts.append(kwargs)
+            raise AssertionError("An orphaned snapshot cannot authorize a turn")
 
-    app = create_app(runtime, orchestrator=Orchestrator(), registry=ToolRegistry())
+    orchestrator, registry = Orchestrator(), ToolRegistry()
+    app = create_app(runtime, orchestrator=orchestrator, registry=registry)
     response = TestClient(app).post(f"/api/approve/{approval_id}", json={"mode": "once"})
 
-    assert response.status_code == 200
-    data = response.json()
-    assert data["ok"] is True
-    assert data["already_handled"] is True
-    assert data["resume"]["text"] == "Resumed and sent the approved email."
-    assert runtime.store.get_suspended_turn(approval_id) is None
+    assert response.status_code == 410
+    assert response.json()["stale"] is True
+    assert web_app._resume_web_turn_from_snapshot(runtime, approval_id=approval_id,
+        orchestrator=orchestrator, registry=registry) is None
+    assert runtime.store.get_suspended_turn(approval_id) is not None
+    assert not approval_resume_claimed(runtime, approval_id)
+    assert attempts == []
 
 
 def test_task_cards_expose_kill_controls_and_doctor_cleanup_copy() -> None:
@@ -5616,8 +5616,8 @@ def test_chat_history_endpoint_does_not_sync_runtime_history_by_default(tmp_path
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "nullion-home"))
     chat_store_module._store = None
-    calls: list[str] = []
-    monkeypatch.setattr(web_app, "_sync_runtime_chat_history_to_store", lambda _runtime, _store: calls.append("sync"))
+    calls: list[bool] = []
+    monkeypatch.setattr(web_app, "_sync_runtime_chat_history_to_store", lambda _runtime, _store, *, force=False: calls.append(force))
 
     client = TestClient(create_app(bootstrap_persistent_runtime(tmp_path / "runtime.db"), orchestrator=None, registry=ToolRegistry()))
 
@@ -5625,7 +5625,7 @@ def test_chat_history_endpoint_does_not_sync_runtime_history_by_default(tmp_path
     assert calls == []
 
     assert client.get("/api/chat/history/web:empty?sync_runtime=1").status_code == 200
-    assert calls == ["sync"]
+    assert calls == [True]
 
 
 def test_all_channel_history_endpoints_do_not_sync_runtime_history_by_default(tmp_path, monkeypatch) -> None:
@@ -5637,8 +5637,8 @@ def test_all_channel_history_endpoints_do_not_sync_runtime_history_by_default(tm
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "nullion-home"))
     chat_store_module._store = None
-    calls: list[str] = []
-    monkeypatch.setattr(web_app, "_sync_runtime_chat_history_to_store", lambda _runtime, _store: calls.append("sync"))
+    calls: list[bool] = []
+    monkeypatch.setattr(web_app, "_sync_runtime_chat_history_to_store", lambda _runtime, _store, *, force=False: calls.append(force))
 
     client = TestClient(create_app(bootstrap_persistent_runtime(tmp_path / "runtime.db"), orchestrator=None, registry=ToolRegistry()))
 
@@ -5650,7 +5650,7 @@ def test_all_channel_history_endpoints_do_not_sync_runtime_history_by_default(tm
     assert client.get("/api/history/channels?sync_runtime=1").status_code == 200
     assert client.get("/api/history/calendar/web?month=2026-05&sync_runtime=1").status_code == 200
     assert client.get("/api/history/conversations/web/2026-05-28?sync_runtime=1").status_code == 200
-    assert calls == ["sync", "sync", "sync"]
+    assert calls == [True, True, True]
 
 
 def test_web_restore_loads_latest_active_conversation_before_history() -> None:
@@ -6769,3 +6769,28 @@ def test_terminal_recovery_route_requires_exact_turn_and_preserves_artifact_byte
     assert client.get(reply['artifacts'][0]['url']).content == image.read_bytes()
     for invalid in ('not-json', '{}', '[1]', '[""]', json.dumps(['id'] * 51)):
         assert client.get(f'/api/chat/history/{conv}', params={'turn_ids': invalid}).status_code == 400
+
+
+def test_web_fetch_artifact_recovery_respects_message_only_scope(monkeypatch):
+    from nullion.tools import ToolResult
+
+    results = [
+        ToolResult("scope", "request_tool_scope", "completed", {
+            "artifact_extensions": [],
+            "source_artifact_delivery_requested": False,
+        }),
+        ToolResult("shell", "terminal_exec", "completed", {"stdout": "./artifacts/note.pdf\n"}),
+        ToolResult("code", "code_mode", "completed", {"native_evidence_refs": ["shell"]}),
+    ]
+
+    def unexpected_materialization(*_args, **_kwargs):
+        pytest.fail("A message-only plan must not invoke file generation")
+
+    monkeypatch.setattr(web_app, "run_fetch_artifact_workflow", unexpected_materialization)
+
+    assert web_app._materialize_fetch_artifact_for_web(
+        object(),
+        prompt="一覧を表示 note.pdf",
+        tool_results=results,
+        requested_extension=".pdf",
+    ) == []

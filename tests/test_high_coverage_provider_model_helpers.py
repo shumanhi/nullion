@@ -370,8 +370,8 @@ def test_codex_adapter_stops_stream_on_response_completed(monkeypatch) -> None:
 
 
 def test_codex_adapter_enforces_wall_clock_timeout_budget(monkeypatch) -> None:
-    clock = iter([0.0, 0.5, 1.2])
-    monkeypatch.setattr(model_clients._time, "monotonic", lambda: next(clock))
+    clock = [0.0]
+    monkeypatch.setattr(model_clients._time, "monotonic", lambda: clock[0])
 
     class Response:
         status_code = 200
@@ -381,7 +381,9 @@ def test_codex_adapter_enforces_wall_clock_timeout_budget(monkeypatch) -> None:
             return None
 
         def iter_lines(self):
+            clock[0] = 0.5
             yield 'data: {"type":"response.output_text.delta","delta":"hello"}'
+            clock[0] = 1.2
             yield 'data: {"type":"response.output_text.delta","delta":"still-going"}'
 
     class Stream:

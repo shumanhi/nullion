@@ -1,8 +1,10 @@
 """Exact approvals through the real Web action endpoint and SQLite runtime."""
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+import sqlite3
 import threading
 
 import pytest
@@ -75,6 +77,222 @@ def test_approve_email_sends_exact_bytes_or_refuses_mutation(tmp_path, monkeypat
         assert "email sent" in approved.json()["resumed_text"].lower()
     expected_reason = "email_source_not_reviewed" if changed == "legacy" else "approval_already_used"
     assert executor.invoke(invocation).output["reason"] == expected_reason
+
+
+@pytest.mark.parametrize("lock_clears", [True, False])
+def test_web_approved_email_retries_contended_native_claim_once(tmp_path, monkeypatch, lock_clears):
+    from nullion import approval_resume
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.sqlite_connections import sqlite_connection
+    from nullion.web_app import create_app
+
+    sent = []
+    contention = []
+
+    def sender(message, _attachments):
+        assert contention == [sqlite3.SQLITE_BUSY]
+        sent.append(message["Subject"])
+        return {"message_id": "after-native-claim-retry"}
+
+    runtime, registry, executor, invocation, _ = email_fixture(tmp_path, monkeypatch, sender)
+    approval_id = executor.invoke(invocation).output["approval_id"]
+    monkeypatch.setattr(approval_resume, "_NATIVE_CLAIM_INITIAL_WAIT_SECONDS", 0)
+
+    @contextmanager
+    def claim_connection(*args, **kwargs):
+        block_retry = not lock_clears and len(contention) == 1 and kwargs.get("timeout") == approval_resume._CLAIM_WAIT_SECONDS
+        if kwargs.get("timeout") != 0 and not block_retry:
+            with sqlite_connection(*args, **kwargs) as connection:
+                yield connection
+            return
+        # The outer Web continuation claim has already committed. Hold an
+        # independent writer through the first exact action claim transaction.
+        assert approval_resume.approval_resume_claimed(runtime, approval_id)
+        with sqlite_connection(runtime.checkpoint_path, timeout=0) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                with sqlite_connection(*args, **{**kwargs, "timeout": 0}) as connection:
+                    yield connection
+            except sqlite3.OperationalError as error:
+                contention.append(error.sqlite_errorcode & 0xFF)
+                assert sent == []
+                raise
+
+    monkeypatch.setattr(approval_resume, "sqlite_connection", claim_connection)
+    with TestClient(create_app(runtime, orchestrator=None, registry=registry)) as client:
+        approved = client.post(f"/api/approve/{approval_id}", json={"mode": "once"})
+        assert approved.status_code == 200, approved.text
+
+    restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
+    if not lock_clears:
+        assert "action did not start" in approved.json()["resumed_text"]
+        assert contention == [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY]
+        assert sent == []
+        assert not approval_resume.approval_resume_claimed(restarted, "tool-use:" + approval_id)
+        assert any(event.payload.get("reason") == "approval_execution_claim_busy"
+                   for event in runtime.store.list_events())
+        return
+
+    assert "email sent" in approved.json()["resumed_text"].lower()
+    assert approval_resume.approval_resume_claimed(restarted, "tool-use:" + approval_id)
+    with TestClient(create_app(restarted, orchestrator=None, registry=registry)) as client:
+        duplicate = client.post(f"/api/approve/{approval_id}", json={"mode": "once"})
+        assert duplicate.json()["already_handled"] is True
+    assert sent == ["レポート"]
+
+
+@pytest.mark.parametrize("brief_lock", [True, False])
+def test_web_approval_waits_for_durable_decision_before_sending(tmp_path, monkeypatch, brief_lock):
+    from nullion import runtime_persistence
+    from nullion.approvals import ApprovalStatus
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.sqlite_connections import sqlite_connection
+    from nullion.web_app import create_app
+
+    sent = []
+
+    def sender(message, _attachments):
+        durable = bootstrap_persistent_runtime(runtime.checkpoint_path).store
+        assert durable.get_approval_request(approval_id).status is ApprovalStatus.APPROVED
+        assert any(grant.approval_id == approval_id for grant in durable.list_permission_grants())
+        sent.append(message["Subject"])
+        return {"message_id": "durable-approved-email"}
+
+    runtime, registry, executor, invocation, _ = email_fixture(tmp_path, monkeypatch, sender)
+    approval_id = executor.invoke(invocation).output["approval_id"]
+    runtime.checkpoint(force=True)
+    other = bootstrap_persistent_runtime(runtime.checkpoint_path)
+    url = f"/api/approve/{approval_id}"
+    monkeypatch.setattr(runtime_persistence, "_APPROVAL_DECISION_FIRST_WAIT", 0)
+    if brief_lock:
+        commit = runtime_persistence._commit_ordinary_approval_decision
+        errors = []
+
+        def compete_on_first_attempt(*args, timeout, **kwargs):
+            if timeout > 0:
+                return commit(*args, timeout=timeout, **kwargs)
+            with sqlite_connection(runtime.checkpoint_path, timeout=0) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                try:
+                    return commit(*args, timeout=timeout, **kwargs)
+                except sqlite3.OperationalError as error:
+                    errors.append(error.sqlite_errorcode & 0xFF)
+                    assert runtime.store.get_approval_request(approval_id).status is ApprovalStatus.PENDING
+                    assert runtime.store.list_permission_grants() == [] and sent == []
+                    raise
+
+        monkeypatch.setattr(runtime_persistence, "_commit_ordinary_approval_decision", compete_on_first_attempt)
+        with TestClient(create_app(runtime, orchestrator=None, registry=registry)) as client:
+            approved = client.post(url, json={"mode": "once"})
+        assert errors == [sqlite3.SQLITE_BUSY]
+    else:
+        monkeypatch.setattr(runtime_persistence, "_APPROVAL_DECISION_RETRY_WAIT", 0)
+        with TestClient(create_app(runtime, orchestrator=None, registry=registry)) as client:
+            with sqlite_connection(runtime.checkpoint_path, timeout=0) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                busy = client.post(url, json={"mode": "once"})
+                assert busy.status_code == 503, busy.text
+                assert busy.json()["retryable"] is True
+                assert busy.json()["code"] == "approval_decision_not_committed"
+                assert "try the same decision" in busy.json()["error"].lower()
+            assert runtime.store.get_approval_request(approval_id).status is ApprovalStatus.PENDING
+            assert runtime.store.list_permission_grants() == [] and sent == []
+            durable = bootstrap_persistent_runtime(runtime.checkpoint_path).store
+            assert durable.get_approval_request(approval_id).status is ApprovalStatus.PENDING
+            assert durable.list_permission_grants() == []
+        # A different runtime can now safely commit and resume the same review.
+        monkeypatch.setattr(runtime_persistence, "_APPROVAL_DECISION_RETRY_WAIT", 1)
+        with TestClient(create_app(other, orchestrator=None, registry=registry)) as client:
+            approved = client.post(url, json={"mode": "once"})
+
+    assert approved.status_code == 200, approved.text
+    assert "email sent" in approved.json()["resumed_text"].lower()
+    with TestClient(create_app(runtime, orchestrator=None, registry=registry)) as client:
+        assert client.post(url, json={"mode": "once"}).json()["already_handled"] is True
+    assert sent == ["レポート"]
+
+
+def test_web_approval_button_retries_a_proven_uncommitted_decision(tmp_path, monkeypatch):
+    from nullion import runtime_persistence
+    from nullion.approvals import ApprovalStatus
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.sqlite_connections import sqlite_connection
+    from nullion.web_app import create_app
+    from playwright.sync_api import expect
+    from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page
+
+    sent = []
+    def sender(message, _attachments):
+        sent.append(message['Subject'])
+        return {'message_id': 'sent-after-retry'}
+
+    runtime, registry, executor, invocation, _ = email_fixture(tmp_path, monkeypatch, sender)
+    approval_id = executor.invoke(invocation).output['approval_id']
+    runtime.checkpoint(force=True)
+    monkeypatch.setattr(runtime_persistence, '_APPROVAL_DECISION_FIRST_WAIT', 0)
+    monkeypatch.setattr(runtime_persistence, '_APPROVAL_DECISION_RETRY_WAIT', 0)
+    commit = runtime_persistence._commit_ordinary_approval_decision
+    attempts = []
+
+    def contend_first_decision(*args, **kwargs):
+        attempts.append(args[2].approval_id)
+        if len(attempts) <= 2:
+            with sqlite_connection(runtime.checkpoint_path, timeout=0) as writer:
+                writer.execute('BEGIN IMMEDIATE')
+                return commit(*args, **kwargs)
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_persistence, '_commit_ordinary_approval_decision', contend_first_decision)
+    with _UvicornThread(create_app(runtime, orchestrator=None, registry=registry), _free_port()) as server:
+        pw, browser, page, errors = _open_page(server.base_url)
+        try:
+            page.locator('#attention-chip').click()
+            card = page.locator(f'#attention-body .approval-panel-card[data-approval-id="{approval_id}"]')
+            expect(card).to_be_visible(timeout=10000)
+            statuses = []
+            page.on('response', lambda response: statuses.append(response.status)
+                    if response.url.endswith('/api/approve/' + approval_id) else None)
+            with page.expect_response(lambda response: response.url.endswith('/api/approve/' + approval_id)
+                                      and response.status == 200):
+                card.get_by_role('button', name='Send email', exact=True).click()
+            expect(card).to_have_count(0, timeout=10000)
+            assert statuses == [503, 200] and attempts == [approval_id] * 3
+            other_errors = [error for error in errors
+                            if '(Service Unavailable)' not in error or '/api/approve/' + approval_id not in error]
+            assert not other_errors
+        finally:
+            browser.close()
+            pw.stop()
+    durable = bootstrap_persistent_runtime(runtime.checkpoint_path).store
+    assert durable.get_approval_request(approval_id).status is ApprovalStatus.APPROVED
+    assert sent == ['レポート']
+
+
+def test_orphaned_approval_snapshot_cannot_send_email(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    from nullion.approval_resume import approval_resume_claimed
+    from nullion.suspended_turns import SuspendedTurn
+    from nullion.web_app import create_app
+
+    writes = []
+    runtime, registry, _, invocation, _ = email_fixture(tmp_path, monkeypatch,
+        lambda *args: writes.append(args))
+    approval_id = 'absent-review'
+    runtime.store.add_suspended_turn(SuspendedTurn(approval_id=approval_id,
+        conversation_id=invocation.principal_id, chat_id=invocation.principal_id, message='資料を送信。',
+        request_id=None, message_id=None, created_at=datetime.now(UTC),
+        messages_snapshot=[{'role':'user','content':'資料を送信。'}]))
+
+    class ModelMustRemainUnused:
+        model_client = None
+        def run_turn(self, **kwargs):
+            pytest.fail('A stale approval must not reopen execution')
+
+    with TestClient(create_app(runtime, orchestrator=ModelMustRemainUnused(), registry=registry)) as api:
+        result = api.post('/api/approve/'+approval_id, json={'mode':'once'})
+    assert result.status_code == 410 and result.json()['stale'] is True
+    assert not writes and not approval_resume_claimed(runtime, approval_id)
+    assert runtime.store.get_suspended_turn(approval_id) is not None
 
 
 def test_fresh_draft_reviews_changed_file_while_previous_card_is_pending(tmp_path, monkeypatch):
@@ -187,6 +405,7 @@ def test_web_approval_publishes_owned_progress_during_delivery(tmp_path, monkeyp
 
 def test_web_rejection_keeps_health_responsive_and_denies_review(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
+    from nullion import runtime as decision_runtime
     from nullion.web_app import create_app
 
     def unexpected_send(*args):
@@ -195,19 +414,19 @@ def test_web_rejection_keeps_health_responsive_and_denies_review(tmp_path, monke
     runtime, registry, executor, invocation, _ = email_fixture(tmp_path, monkeypatch, unexpected_send)
     approval_id = executor.invoke(invocation).output["approval_id"]
     entered, release = threading.Event(), threading.Event()
-    checkpoint = type(runtime).checkpoint
+    deny = decision_runtime.deny
 
-    def slow_checkpoint(self, **kwargs):
-        if self is runtime and runtime.store.get_approval_request(approval_id).status.value == "denied":
-            entered.set()
-            assert release.wait(8)
-        return checkpoint(self, **kwargs)
+    def slow_deny(*args, **kwargs):
+        entered.set()
+        assert release.wait(8)
+        return deny(*args, **kwargs)
 
-    monkeypatch.setattr(type(runtime), "checkpoint", slow_checkpoint)
+    monkeypatch.setattr(decision_runtime, "deny", slow_deny)
     with TestClient(create_app(runtime, orchestrator=None, registry=registry)) as client, ThreadPoolExecutor() as pool:
         call = pool.submit(client.post, f"/api/reject/{approval_id}")
         try:
             assert entered.wait(5)
+            assert runtime.store.get_approval_request(approval_id).status.value == "pending"
             assert pool.submit(client.get, "/api/health").result(timeout=2).status_code == 200
         finally:
             release.set()
@@ -233,7 +452,7 @@ def test_web_approval_and_rejection_have_one_winner(tmp_path, monkeypatch, first
     first_transition = "approve" if first_action == "approve" else "deny"
     other_transition = "approve_approval_request" if other_action == "approve" else "deny_approval_request"
     transition = getattr(decision_runtime, first_transition)
-    other_transition_func = getattr(decision_runtime, other_transition)
+    other_transition_func = getattr(type(runtime), other_transition)
 
     def pause_transition(*args, **kwargs):
         entered.set()
@@ -245,7 +464,7 @@ def test_web_approval_and_rejection_have_one_winner(tmp_path, monkeypatch, first
         return other_transition_func(*args, **kwargs)
 
     monkeypatch.setattr(decision_runtime, first_transition, pause_transition)
-    monkeypatch.setattr(decision_runtime, other_transition, observe_competing_request)
+    monkeypatch.setattr(type(runtime), other_transition, observe_competing_request)
     with TestClient(create_app(runtime, orchestrator=None, registry=registry)) as client, ThreadPoolExecutor() as pool:
         first = pool.submit(client.post, f"/api/{first_action}/{approval_id}", json={"mode": "once"})
         try:
@@ -476,9 +695,11 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
         assert claim_approved_tool_use(restarted.store, approval_id)
 
     emitted_reports = []
+    resume_model_calls = []
 
     class ResumeModel:
         def create(self, **kwargs):
+            resume_model_calls.append(True)
             assert not alter_journal
             assert sent, "The exact reviewed send must run before any model call"
             protocol = workflow_provider_reply(kwargs, completion=True)
@@ -497,7 +718,19 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
 
     runner = AgentOrchestrator(model_client=ResumeModel())
     if channel == "web":
-        from nullion.web_app import create_app
+        from nullion.web_app import _remember_web_chat_turn, create_app
+
+        if report_reply:
+            from nullion.chat_operator import _approval_resume_source
+
+            restarted.process_conversation_message(conversation_id=invocation.principal_id,
+                user_message="別の会話", turn_id="unrelated-web-turn")
+            _remember_web_chat_turn(restarted, conversation_id=invocation.principal_id,
+                conversation_turn_id="unrelated-web-turn",
+                user_message="別の会話", assistant_reply="別の応答")
+            receipt_source = _approval_resume_source(restarted, restarted.store.get_approval_request(approval_id),
+                restarted.store.get_suspended_turn(approval_id))
+            assert receipt_source is not None and receipt_source.turn_id != "unrelated-web-turn"
 
         with TestClient(create_app(restarted, runner, registry)) as client:
             result = client.post(f"/api/approve/{approval_id}", json={"mode": "once"})
@@ -505,6 +738,17 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
             reply = result.json()["resumed_text"]
             if receipt_only:
                 assert result.json()["resume"]["artifacts"] == []
+                assert result.json()["resume"]["turn_id"] == receipt_source.turn_id
+            if report_reply:
+                events = restarted.store.list_recent_conversation_events(
+                    invocation.principal_id, event_type="conversation.chat_turn", limit=6)
+                receipt_event = next(row for row in events
+                                     if (row.get("approval_resume") or {}).get("approval_id") == approval_id)
+                assert receipt_event["turn_id"] == receipt_source.turn_id
+                assert any(row.get("turn_id") == "unrelated-web-turn" and row.get("assistant_reply") == "別の応答"
+                           for row in events)
+                assert any(row["user"] == "Scheduled task approval — 日次レポート"
+                           for row in restarted.list_conversation_chat_turns(invocation.principal_id))
             duplicate = client.post(f"/api/approve/{approval_id}", json={"mode": "once"})
             assert duplicate.json()["already_handled"] is True
     elif telegram_callback:
@@ -554,9 +798,10 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
         return
     if mode == "missing_and_timeout":
         assert "The follow-up response timed out." in reply
-    if report_reply:
+    if mixed_delivery:
         assert emitted_reports
     if receipt_only:
+        assert resume_model_calls == []
         from html import unescape
 
         assert unescape(reply).strip().removeprefix("✉️ ") == (

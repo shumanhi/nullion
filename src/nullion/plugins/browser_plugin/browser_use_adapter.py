@@ -110,7 +110,8 @@ def _browser_task_connection():
     if str(os.environ.get("NULLION_BROWSER_BACKEND") or "auto").strip().lower() == "playwright":
         # The UI explicitly describes this backend as non-interactive. It
         # cannot borrow a different managed browser's login implicitly.
-        return (str(os.environ.get("NULLION_BROWSER_USE_CDP_URL") or "").strip() or None, False)
+        return (str(os.environ.get("NULLION_STAGEHAND_CDP_URL") or
+                    os.environ.get("NULLION_BROWSER_USE_CDP_URL") or "").strip() or None, False)
     return shared_browser_cdp_url(), True
 
 
@@ -151,6 +152,8 @@ class BrowserObservation(BaseModel):
     value: str | None = Field(default=None, min_length=1, max_length=2000, description="Exact displayed value, included verbatim in quote. Omit with text_selection or control_property to retain the native value. An exact short quote can supply both fields. A context value equal to the exact captured source_url needs no page-text quote.")
     source_url: str | None = Field(default=None, description="Exact captured URL. Prefer source_id from read_page_state for long URLs. Omit both to bind to the current captured page; never shorten or reconstruct a URL.")
     source_id: int | None = Field(default=None, ge=0, description="Runtime source_id returned by read_page_state or record_observations feedback.")
+    attribute_index: int | None = Field(default=None, ge=0,
+        description="Exact attribute index from a native DOM read. Use its source_id and omit value and quote.")
     control_index: int | None = Field(default=None, ge=0, description="Exact control_index returned on the captured control by read_page_state. It is not an SDK click index. Use current enabled controls for availability; a selected preference is not an available result.")
     control_property: Literal['value', 'checked', 'selected', 'disabled', 'expanded', 'label', 'text'] | None = Field(default=None,
         description="With control_index, select this exact captured property. Use label or text for a visible control's accessible label or displayed text, such as a result whose full details appear in its label. The runtime supplies its value and quote. Boolean values use JSON true/false. Do not combine with text_selection.")
@@ -164,17 +167,26 @@ class BrowserPendingControl(BaseModel):
     control_index: int = Field(ge=0)
 
 
-class BrowserUserInput(BaseModel):
+class BrowserInputQuestion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason: Literal["missing_parameter", "ambiguous_selection", "constraint_mismatch"]
-    source_id: int = Field(ge=0)
     evidence_quote: str = Field(min_length=1, max_length=2000,
-        description="Exact current captured text or control text/value demonstrating the unresolved prerequisite.")
-    control_index: int | None = Field(default=None, ge=0)
+        description="Exact current captured text demonstrating the unresolved prerequisite.")
     question: str = Field(min_length=1, max_length=1000,
         description="Ask only for the unresolved input. Retain the user's already-known request/profile values.")
     options: list[str] = Field(min_length=2, max_length=6,
         description="Concise choices accepting a numeric reply; include an option to leave the task unchanged.")
+
+    def choice_output(self):
+        return {"result_kind": "user_choice_required", "requires_user_choice": True,
+                "user_question": self.question, "input_reason": self.reason,
+                "recovery_options": [{"number": number, "label": label}
+                                     for number, label in enumerate(self.options, 1)]}
+
+
+class BrowserUserInput(BrowserInputQuestion):
+    source_id: int = Field(ge=0)
+    control_index: int | None = Field(default=None, ge=0)
 
 
 class BrowserReport(BaseModel):
@@ -211,10 +223,16 @@ class BrowserTask(BaseModel):
     read_urls: list[str] = Field(default_factory=list, max_length=6)
     independent_pages: bool = False
     max_steps: int = Field(default=20, ge=1, le=30)
-    execution_kind: Literal['read', 'adaptive_interaction'] = Field(default='read',
+    execution_kind: Literal['read', 'native_controls', 'adaptive_interaction', 'clarify'] = Field(default='read',
         description='Use read for research, following links and reading public pages. Adaptive interaction starts a nested agent; select it only for a remaining interactive or visual requirement established by a native page observation.')
+    ready_text: str | None = Field(default=None, min_length=1, max_length=200)
+    ready_selector: str | None = Field(default=None, min_length=1, max_length=500)
     interaction_reason: str | None = Field(default=None, min_length=1, max_length=1000,
         description='Required for adaptive_interaction: identify the remaining requested interaction and the observed page control, visual state or native access failure requiring it. More research or more sources alone is not an interaction requirement.')
+
+    user_input: BrowserInputQuestion | None = Field(default=None,
+        description="For clarify only: ask for one missing input supported by an exact quote on the current native read. "
+        "Use the URL of that read. Keep all parameters the user already supplied.")
 
 
 def _browser_task_objective(task: BrowserTask) -> str:
@@ -264,11 +282,12 @@ def _browser_task_objective(task: BrowserTask) -> str:
 
 
 def browser_use_python() -> str | None:
-    configured = os.environ.get("NULLION_BROWSER_USE_PYTHON")
+    """Locate the adaptive worker. Keep the old probe name for existing callers."""
+    configured = os.environ.get("NULLION_STAGEHAND_PYTHON")
     if configured:
         return str(Path(configured).expanduser())
     from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
-    from nullion.plugins.browser_plugin.browser_use_setup import worker_python
+    from nullion.plugins.browser_plugin.stagehand_setup import worker_python
     installed = worker_python(nullion_runtime_home())
     return str(installed) if installed.is_file() else None
 
@@ -277,7 +296,7 @@ def browser_use_available() -> bool:
     configured = browser_use_python()
     if configured:
         return Path(configured).is_file() and os.access(configured, os.X_OK)
-    return importlib.util.find_spec("browser_use") is not None
+    return importlib.util.find_spec("stagehand") is not None
 
 
 def _content(content: object) -> object:
@@ -446,6 +465,35 @@ def _captured_select_value_is_enabled(control, value):
                     and option.get('disabled') is False for option in control.get('options') or ()))
 
 
+class _BrowserStepProgress:
+    """Stop repeating an action on an unchanged captured page."""
+    def __init__(self):
+        self.previous = None
+        self.repeats = 0
+
+    @staticmethod
+    def physical_state(page):
+        controls = [
+            {name: control.get(name) for name in (
+                'tag', 'role', 'label', 'text', 'value', 'selected', 'checked', 'expanded', 'disabled', 'visible', 'options')}
+            for control in page.get('controls', ())
+        ]
+        return (page['url'], ' '.join((page.get('visible_text') or page['text']).split()), controls,
+                [frame.get('source_url') for frame in page.get('frames', ())], page.get('viewport'))
+
+    def stalled(self, page, actions, accepted_findings):
+        if not actions or any(isinstance(scroll := action.get('scroll'), dict) and scroll.get('index') is not None
+                              for action in actions):
+            # The capture has document scroll offsets, not those of nested controls.
+            self.repeats = 0
+            return False
+        fingerprint = hashlib.sha256(json.dumps(
+            (self.physical_state(page), actions, accepted_findings), sort_keys=True, ensure_ascii=False).encode()).digest()
+        self.repeats = self.repeats + 1 if fingerprint == self.previous else 1
+        self.previous = fingerprint
+        return self.repeats >= 3
+
+
 class PageEvidence:
     """Only captured page text can ground observations; agent success is advisory."""
     def __init__(self, principal_id: str, policy: BrowserPolicy, text_capture=None):
@@ -476,6 +524,7 @@ class PageEvidence:
         visible_text = ""
         controls = []
         frames = []
+        viewport = None
         if self.text_capture is not None:
             try:
                 captured = await _bounded_sdk_await(self.text_capture(),5)
@@ -483,6 +532,7 @@ class PageEvidence:
                     visible_text = str(captured.get("text") or "")
                     controls = captured.get("controls") or []
                     frames = captured.get("frames") or []
+                    viewport = captured.get("viewport")
             except Exception:
                 pass
         png = base64.b64decode(state.screenshot, validate=True) if state.screenshot else b""
@@ -502,7 +552,7 @@ class PageEvidence:
             path = str(artifact)
         self.pages.append({"url": state.url, "title": state.title, "text": dom, "visible_text": visible_text,
             "text_lines": (visible_text or dom).splitlines(), "controls": controls, "frames": frames,
-            "path": path, "step": step, "captured_at": time.time(), "digest": digest})
+            "viewport": viewport, "path": path, "step": step, "captured_at": time.time(), "digest": digest})
 
     def close(self):
         self._resources.close()
@@ -667,7 +717,22 @@ class PageEvidence:
                 candidates = self.pages[-1:]
             native_page, native_kind = None, None
             selected_setting = False
-            if observation.control_property is not None:
+            if observation.attribute_index is not None:
+                if (observation.source_id is None or selection is not None or observation.control_index is not None
+                        or observation.control_property is not None):
+                    selection_reason = 'conflicting_evidence_references'
+                elif candidates and observation.attribute_index < len(candidates[0].get('attributes', ())):
+                    candidate = candidates[0]
+                    attribute = candidate['attributes'][observation.attribute_index]
+                    observed = attribute['value']
+                    if value not in (None, observed) or raw_quote not in (None, observed):
+                        selection_reason = 'attribute_value_mismatch'
+                    else:
+                        value = raw_quote = observed
+                        native_page, native_kind = candidate, 'captured_dom_attribute'
+                else:
+                    selection_reason = 'attribute_not_captured'
+            elif observation.control_property is not None:
                 if observation.control_index is None or selection is not None:
                     selection_reason = 'conflicting_evidence_references'
                 else:
@@ -798,6 +863,8 @@ class PageEvidence:
                 "source_url": page["url"], "evidence_path": page["path"], "captured_at": page["captured_at"]}
             if native_kind is not None:
                 item['evidence_kind'] = native_kind
+            if native_kind == 'captured_dom_attribute':
+                item['attribute_name'] = page['attributes'][observation.attribute_index]['attribute']
             if report.goal_status == "blocked":
                 item["evidence_kind"] = "source_blocker"
             if selected_setting:
@@ -848,9 +915,7 @@ class PageEvidence:
             request = report.user_input
             if report.goal_status != 'answered' and self._current_user_input(request):
                 self._user_input_request = request
-                self.user_choice = {'result_kind':'user_choice_required', 'requires_user_choice':True,
-                    'user_question':request.question, 'input_reason':request.reason,
-                    'recovery_options':[{'number':index, 'label':label} for index, label in enumerate(request.options, 1)]}
+                self.user_choice = request.choice_output()
             else:
                 self.next_action = 'report'
                 self.last_rejections.append({'reason':'user_input_not_grounded_in_current_page'})
@@ -1256,7 +1321,8 @@ async def run_browser_task(task: BrowserTask, *, client: object, principal_id: s
                             (node.getAttribute('aria-checked') === 'true' ? true : node.getAttribute('aria-checked') === 'false' ? false : node.getAttribute('aria-checked')) : undefined,
                         expanded: node.getAttribute('aria-expanded'),
                         disabled: node.matches(':disabled') || node.closest('[aria-disabled="true"], [inert]') !== null}));
-                return {url: location.href, text: document.body?.innerText || '', controls};
+                return {url: location.href, text: document.body?.innerText || '', controls,
+                    viewport: [Math.round(scrollX), Math.round(scrollY), innerWidth, innerHeight]};
             }""".replace('CONTROL_SELECTOR', json.dumps(CAPTURED_CONTROLS_SELECTOR))))
             # A dynamically navigated iframe can have no DOM src attribute.
             # Read its actual navigation URL from the active page's frame tree.
@@ -1280,22 +1346,73 @@ async def run_browser_task(task: BrowserTask, *, client: object, principal_id: s
             return captured
         evidence.text_capture = capture_visible_text
         browser.browser_profile.block_ip_addresses = policy.block_private
+        step_state = None
+        consecutive_capture_failures = 0
+        capture_recovery_exhausted = False
+        progress = _BrowserStepProgress()
+        interaction_stalled = False
+        model_capture = None
+        checked_capture = None
+
         async def capture_model_evidence():
-            # The SDK has just captured the state used in its current prompt.
-            # Reuse that fresh state instead of another DOM/screenshot round
-            # before AND after each model decision. Explicit observation tools
-            # still capture afresh after actions, so changed controls stay real.
+            nonlocal model_capture
+            # Reuse the exact state supplied to this SDK step. Asking the SDK
+            # for cached=True can start another 30-second capture when the
+            # current state has no selectors or screenshot.
+            if step_state is None or getattr(step_state, "state_error", None):
+                return {"status": "not_captured"}
             try:
-                state = await _bounded_sdk_await(browser.get_browser_state_summary(cached=True), 10)
-                await evidence.capture(state, step="model")
+                previous_count = len(evidence.pages)
+                await evidence.capture(step_state, step="model")
+                if len(evidence.pages) > previous_count:
+                    model_capture = evidence.pages[-1]
                 publish_progress('verifying_evidence' if evidence.last_rejections else
                     'reviewing_findings' if evidence.observations else 'reading_pages')
                 return evidence.page_state()
             except Exception:
-                pass
-            return {"status": "not_captured"}
+                return {"status": "not_captured"}
+
+        async def check_step_progress(worker):
+            nonlocal checked_capture, interaction_stalled
+            if model_capture is None or model_capture is checked_capture or evidence.finished_report or evidence.user_choice:
+                return
+            checked_capture = model_capture
+            history = worker.history.history
+            model_output = history[-1].model_output if history else None
+            actions = [action.model_dump(exclude_none=True) for action in getattr(model_output, 'action', ()) or ()]
+            if not progress.stalled(model_capture, actions, len(evidence.observations)):
+                return
+            # This hook runs after the repeated action. Check its result once
+            # before stopping so late hydration or a changed control survives.
+            try:
+                post_action = await _bounded_sdk_await(browser.get_browser_state_summary(), 5)
+                previous_count = len(evidence.pages)
+                if not getattr(post_action, 'state_error', None):
+                    await evidence.capture(post_action, step='progress_check')
+                if (len(evidence.pages) == previous_count
+                        or progress.physical_state(evidence.pages[-1]) != progress.physical_state(model_capture)):
+                    progress.repeats = 0
+                    return
+            except Exception:
+                progress.repeats = 0
+                return
+            interaction_stalled = True
+            worker.stop()
 
         class SessionOwningAgent(Agent):
+            async def _prepare_context(self, step_info=None):
+                nonlocal step_state, consecutive_capture_failures, capture_recovery_exhausted
+                step_state = await super()._prepare_context(step_info)
+                if not getattr(step_state, "state_error", None):
+                    consecutive_capture_failures = 0
+                    return step_state
+                consecutive_capture_failures += 1
+                if consecutive_capture_failures >= 2:
+                    capture_recovery_exhausted = True
+                    self.stop()
+                    raise TimeoutError("Browser page state remained unavailable after recovery")
+                return step_state
+
             async def close(self):
                 if storage_state_path is not None and not cdp_url:
                     # The SDK kills its owned Chromium process; profile cookies may
@@ -1332,7 +1449,7 @@ async def run_browser_task(task: BrowserTask, *, client: object, principal_id: s
         history_complete = False
         try:
             remaining=max(0,timeout-(time.monotonic()-started))
-            history = await _bounded_sdk_await(agent.run(max_steps=task.max_steps),remaining)
+            history = await _bounded_sdk_await(agent.run(max_steps=task.max_steps, on_step_end=check_step_progress), remaining)
             # Normal step-limit termination still has a complete action log.
             # Task success and execution observability are separate facts.
             history_complete = True
@@ -1344,18 +1461,25 @@ async def run_browser_task(task: BrowserTask, *, client: object, principal_id: s
                 done = False
                 error = "Browser task ended without a validated report"
             elif not done:
-                error = "Browser task reached its step limit before completing the lookup"
+                if interaction_stalled:
+                    error = "Repeated browser actions left the page unchanged"
+                elif capture_recovery_exhausted:
+                    error = "Browser page state remained unavailable after recovery"
+                else:
+                    error = "Browser task reached its step limit before completing the lookup"
         except Exception as exc:
             if filesystem_error_metadata(exc, reason="browser_task_unavailable")["reason"] == "storage_exhausted":
                 resource_failure = exc
             error = f"{type(exc).__name__}: {str(exc)[:300]}" if not isinstance(exc, TimeoutError) else "Browser task reached its time limit"
         finally:
             # Include the final observed page in the bounded URL inventory.
-            final_capture_complete = False
+            final_capture_complete = interaction_stalled
             try:
-                state = await _bounded_sdk_await(browser.get_browser_state_summary(),10)
-                await evidence.capture(state, step="final")
-                final_capture_complete = True
+                if not capture_recovery_exhausted and not interaction_stalled:
+                    state = await _bounded_sdk_await(browser.get_browser_state_summary(), 10)
+                    if not getattr(state, "state_error", None):
+                        await evidence.capture(state, step="final")
+                        final_capture_complete = True
             except Exception as exc:
                 if filesystem_error_metadata(exc, reason="browser_task_unavailable")["reason"] == "storage_exhausted":
                     resource_failure = exc
@@ -1389,6 +1513,22 @@ async def run_browser_task(task: BrowserTask, *, client: object, principal_id: s
         raise resource_failure
     result = evidence.result(error=error, elapsed=time.monotonic() - started, steps=steps, done=done)
     result['execution_audit'] = audit
+    if capture_recovery_exhausted:
+        result["failure_reason"] = "browser_page_capture_stalled"
+        result["continuation"] = {
+            "kind": "alternative_source", "source_url": task.url,
+            "tool_names": ["browser_read_pages", "browser_extract_text", "web_fetch"],
+            "guidance": "Preserve captured findings. Use a relevant native read or a different source if one can "
+                        "answer the remaining question. Otherwise report the verified findings and the limitation.",
+        }
+    if interaction_stalled:
+        result["failure_reason"] = "browser_interaction_stalled"
+        result["next_action"] = "alternative_source"
+        result["continuation"] = {
+            "kind": "alternative_source", "reason": "browser_interaction_stalled", "source_url": model_capture["url"],
+            "tool_names": ["browser_read_pages", "browser_snapshot", "browser_extract_text", "web_fetch"],
+            "guidance": "Keep the captured findings. Read a known results URL or use a different source for any missing facts.",
+        }
     if tab_cleanup is not None:
         result['browser_tab_cleanup'] = tab_cleanup
     result['performance'] = {'model_calls': len(browser_model._timings),
@@ -1406,7 +1546,9 @@ async def run_browser_task(task: BrowserTask, *, client: object, principal_id: s
     return result
 
 
-def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPolicy, *, mode_getter=None, connection_getter=None, read_preflight=None):
+def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPolicy, *,
+                         mode_getter=None, connection_getter=None, read_preflight=None, read_policy=None,
+                         native_controls=None):
     def handle(invocation: ToolInvocation) -> ToolResult:
         try:
             # Match native navigation's principal-backed private-host grant.
@@ -1418,12 +1560,9 @@ def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPol
             if _principal_allows_private_host_navigation(invocation.principal_id):
                 invocation_policy.block_private = False
             task = BrowserTask.model_validate(invocation.arguments)
-            if task.execution_kind == 'adaptive_interaction' and not (task.interaction_reason or '').strip():
-                return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {
-                    'reason':'invalid_tool_arguments', 'executed':False,
-                    'recovery':{'kind':'correct_arguments','retry_tool_name':invocation.tool_name,
-                        'approval_bypass':False,'instruction':'Use execution_kind=read for research. Adaptive interaction requires an observed interaction_reason.'}},
-                    'Adaptive interaction requires a structured interaction reason.')
+            governed_entry = (invocation.flow_context or {}).get("_browser_entry_after_discovery") is True
+            adaptive_without_observation = (
+                task.execution_kind == "adaptive_interaction" and not (task.interaction_reason or "").strip())
             prior_steps = (invocation.flow_context or {}).get("prior_source_steps")
             task = task.model_copy(update={"prior_source_steps": prior_steps[:6]
                 if isinstance(prior_steps,list) and all(isinstance(row,dict) for row in prior_steps) else []})
@@ -1439,27 +1578,72 @@ def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPol
                 and isinstance(value,str) and len(value)<=100} if isinstance(clock,dict) else None
             task = task.model_copy(update={'request_time_context':clock})
             invocation_policy.check_url(task.url)
-            native_preflight = None
+            if task.execution_kind == "clarify":
+                from nullion.plugins.browser_plugin.browser_reads import native_browser_input_choice
+
+                return native_browser_input_choice(read_policy, invocation, task)
+            if task.user_input is not None:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                    {"reason": "invalid_tool_arguments", "executed": False}, "Use user_input only with clarify.")
+            ungrounded_entry = (governed_entry
+                and (invocation.flow_context or {}).get("_grounded_browser_interaction_url") != task.url)
+            if ungrounded_entry:
+                if task.execution_kind == "read" and "execution_kind" in invocation.arguments and read_preflight is not None:
+                    if (native_read := read_preflight(invocation)) is not None:
+                        return native_read
+                from nullion.plugins.browser_plugin.browser_reads import browser_interaction_discovery_required
+
+                return browser_interaction_discovery_required(invocation)
+            first_adaptive_entry = (task.execution_kind == "adaptive_interaction"
+                and (read_policy is None or not read_policy.contains(invocation, task.url)))
+            if task.ready_text and task.ready_selector:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                    "reason": "invalid_tool_arguments", "executed": False,
+                }, "Specify one readiness condition per browser step.")
+            if task.execution_kind == "native_controls" or (governed_entry and (
+                    first_adaptive_entry or adaptive_without_observation or "execution_kind" not in invocation.arguments)):
+                if task.read_urls or task.independent_pages or native_controls is None:
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                        "reason": "invalid_tool_arguments", "executed": False,
+                    }, "Capture controls on one target per browser step.")
+                return native_controls(invocation)
+            if (task.execution_kind == "adaptive_interaction" and read_policy is not None
+                    and read_policy.worker_stalled(invocation, task.url)):
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                    "reason": "browser_page_capture_stalled", "executed": False, "page_url": task.url,
+                }, "Page capture already stalled here. Use the retained evidence or a different source.")
             if read_preflight is not None:
                 native_read = read_preflight(invocation)
                 if native_read is not None:
-                    # A read-only request finishes here. An explicitly selected
-                    # interaction continues after this request's verified read,
-                    # instead of reporting the untouched search form as done.
-                    observed = (task.execution_kind == 'adaptive_interaction'
-                        and native_read.status == 'completed'
-                        and native_read.output.get('result_kind') == 'browser_page_collection'
-                        and native_read.output.get('completed_pages', 0) > 0
-                        and native_read.output.get('strategy', {}).get('kind') == 'native_read_preflight'
-                        and not native_read.output.get('requires_user_choice'))
-                    if not observed:
-                        return native_read
-                    from nullion.source_context_projection import compact_collections
-                    native_preflight = native_read
-                    task = task.model_copy(update={'prior_source_steps': [*task.prior_source_steps[-5:], {
-                        'tool_name':'browser_read_pages', 'invocation_id':native_read.invocation_id,
-                        'status':native_read.status,
-                        'output':compact_collections(native_read.output, budget=8000, preserve_identities=True)}]})
+                    # Give the caller the observation before opening a worker.
+                    # It can answer, ask for missing input, or use native controls.
+                    return native_read
+
+            if adaptive_without_observation:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {
+                    'reason':'invalid_tool_arguments', 'executed':False,
+                    'recovery':{'kind':'correct_arguments','retry_tool_name':invocation.tool_name,
+                        'approval_bypass':False,'instruction':'Use execution_kind=read for research. Adaptive interaction requires an observed interaction_reason.'}},
+                    'Adaptive interaction requires a structured interaction reason.')
+
+            if task.ready_text or task.ready_selector:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                    "reason": "browser_native_read_unavailable", "executed": False,
+                }, "A native browser read is required to apply the readiness condition.")
+
+            native_preflight = read_policy.read_result(invocation, task.url) if read_policy is not None else None
+            if native_preflight is not None and native_preflight.status == "completed":
+                from nullion.source_context_projection import compact_collections
+
+                if not any(row.get("invocation_id") == native_preflight.invocation_id
+                           for row in task.prior_source_steps):
+                    task = task.model_copy(update={"prior_source_steps": [*task.prior_source_steps[-5:], {
+                        "tool_name": "browser_read_pages", "invocation_id": native_preflight.invocation_id,
+                        "status": native_preflight.status,
+                        "output": compact_collections(native_preflight.output, budget=8000, preserve_identities=True),
+                    }]})
+            else:
+                native_preflight = None
             client = client_getter()
             if client is None:
                 raise ValueError("No configured model is available for browser navigation")
@@ -1480,7 +1664,12 @@ def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPol
                 from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
                 output = run_isolated_browser_task(task, client=client, principal_id=invocation.principal_id, policy=invocation_policy, timeout=budget, python=worker_python, progress_callback=invocation.progress_callback, browser_mode=browser_mode, **connection_args)
             else:
-                output = _run(run_browser_task(task, client=client, principal_id=invocation.principal_id, policy=invocation_policy, timeout=budget, progress_callback=invocation.progress_callback, browser_mode=browser_mode, **connection_args), timeout_seconds=budget + 25)
+                from nullion.plugins.browser_plugin.stagehand_adapter import run_stagehand_task
+                output = _run(run_stagehand_task(task, client=client, principal_id=invocation.principal_id,
+                    policy=invocation_policy, timeout=budget, progress_callback=invocation.progress_callback,
+                    browser_mode=browser_mode, **connection_args), timeout_seconds=budget + 25)
+            if output.get("failure_reason") == "browser_page_capture_stalled" and read_policy is not None:
+                read_policy.remember_worker_stall(invocation, task.url)
             if native_preflight is not None:
                 output['native_preflight'] = {
                     'completed_pages':native_preflight.output['completed_pages'],
@@ -1521,5 +1710,5 @@ def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPol
         except Exception as exc:
             logging.getLogger(__name__).warning("Delegated browser invocation failed id=%s", invocation.invocation_id, exc_info=True)
             from nullion.plugins.browser_plugin.browser_tools import _browser_failure_output
-            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {"backend": "browser-use", "report_status": "blocked", **filesystem_error_metadata(exc, reason="browser_task_unavailable"), **_browser_failure_output(exc)}, str(exc)[:400])
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {"backend": "stagehand", "report_status": "blocked", **filesystem_error_metadata(exc, reason="browser_task_unavailable"), **_browser_failure_output(exc)}, str(exc)[:400])
     return handle

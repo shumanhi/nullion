@@ -59,6 +59,8 @@ def _model_probe_error_details(exc: Exception) -> dict[str, object]:
     """Extract structured provider facts from model probe exceptions."""
     text = str(exc)
     status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
     provider_code = getattr(exc, "code", None)
     error_type = None
     if provider_code is None:

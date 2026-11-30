@@ -166,3 +166,49 @@ def test_recent_browser_capture_only_follows_selected_ancestry():
     assert selected_request_context(store, turn, "workspace-a")["browser_snapshot"]["source_invocation_id"] == "selected"
     turn.disposition = D.INTERRUPT
     assert "browser_snapshot" not in (selected_request_context(store, turn, "workspace-a") or {})
+
+
+def test_durable_reply_reference_survives_revision_and_rejoins_the_same_active_chain():
+    from nullion.request_lineage import active_turn_for_repeated_reply_reference, execution_request
+
+    store, turn, rows = fixture()
+    quote = {'platform':'telegram', 'reply_to_message_id':43, 'reply_to_from_bot':True,
+        'reply_to_text':'販売通知・光祭。1. 延長　2. 停止'}
+    reference = {'event_type':'conversation.turn_recorded', 'conversation_id':'web:a',
+        'turn_id':'root', 'reply_context':quote}
+    store.list_recent_conversation_events_after_reset = lambda *a, event_type, **kw: (
+        [reference] if event_type == 'conversation.turn_recorded' else rows)
+    store.get_conversation_head = lambda cid: {'active_turn_id':'units', 'active_branch_id':'selected'}
+    selected = selected_request_context(store, turn, 'workspace-a')
+    assert selected['reply_references'] == [{'platform':'telegram', 'message_id':'43', 'text':quote['reply_to_text']}]
+    assert quote['reply_to_text'] in execution_request({'selected_request_context':selected}, '３か月。')
+    assert active_turn_for_repeated_reply_reference(store, 'web:a', quote) == 'units'
+    assert active_turn_for_repeated_reply_reference(store, 'web:a', {**quote, 'reply_to_message_id':44}) is None
+    assert active_turn_for_repeated_reply_reference(store, 'web:a', {**quote, 'reply_to_from_bot':False}) is None
+    assert active_turn_for_repeated_reply_reference(store, 'web:b', quote) is None
+    store.list_recent_conversation_events_after_reset = lambda *a, **kw: []
+    assert active_turn_for_repeated_reply_reference(store, 'web:a', quote) is None
+
+
+def test_receiptless_repeat_requires_the_same_bot_chat_and_topic():
+    from nullion.request_lineage import active_turn_for_repeated_reply_reference
+
+    store, _, _ = fixture()
+    for identity in ('root', 'units'):
+        store.get_conversation_turn(identity).conversation_id = 'telegram:123'
+    quote = {'platform': 'telegram', 'reply_to_message_id': 43, 'message_thread_id': 9,
+             'reply_to_from_bot': True, 'reply_to_own_bot': True, 'reply_to_text': '案内'}
+    reference = {'event_type': 'conversation.turn_recorded', 'conversation_id': 'telegram:123',
+                 'turn_id': 'root', 'reply_context': quote}
+    store.list_recent_conversation_events_after_reset = lambda *a, **kw: [reference]
+    store.get_conversation_head = lambda cid: {'active_turn_id': 'units', 'active_branch_id': 'selected'}
+
+    def matched(current, conversation='telegram:123'):
+        return active_turn_for_repeated_reply_reference(store, conversation, current, require_own_bot=True)
+
+    assert matched({**quote, 'reply_to_text': 'Translated notice'}) == 'units'
+    assert matched({**quote, 'message_thread_id': 10}) is None
+    assert matched({**quote, 'reply_to_own_bot': False}) is None
+    assert matched(quote, 'telegram:456') is None
+    reference['reply_context'] = {**quote, 'reply_to_own_bot': False}
+    assert matched(quote) is None

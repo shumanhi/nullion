@@ -258,3 +258,74 @@ async def test_raw_cdp_close_does_not_mark_failed_target_closed(monkeypatch):
     monkeypatch.setattr(cdp_backend, '_async_close_cdp_target', closed)
     await page.close()
     assert page.is_closed()
+
+
+def test_doctor_tab_lease_adopts_only_issued_sessions_for_its_own_scope():
+    backend = FakeBrowserBackend()
+    tools = BrowserTools(backend=backend, pool=BrowserSessionPool(), policy=BrowserPolicy())
+    for session, scope in [("requested-tab", "target-turn"), ("other-tab", "other-turn")]:
+        result = tools.browser_navigate(ToolInvocation(f"nav-{session}", "browser_navigate", "operator",
+            {"url": "https://example.com"}, capsule_id="original-capsule", flow_context={
+                "browser_session_id": session, "browser_session_scope": scope, "browser_session_owner": "request"}))
+        assert result.status == "completed"
+    try:
+        lease = tools.retain_paused_sessions(source_scope="original-capsule", browser_scope="target-turn",
+            request_owner="request")
+        assert lease
+        tools.close_tracked_sessions("original-capsule")
+        tools.close_tracked_sessions("request")
+        assert backend.closed_sessions == ["other-tab"]
+        assert not tools.adopt_paused_sessions(lease, browser_scope="other-turn", destination_scope="other")
+        assert tools.adopt_paused_sessions(lease, browser_scope="target-turn", destination_scope="resume")
+        assert not tools.adopt_paused_sessions(lease, browser_scope="target-turn", destination_scope="replay")
+        tools.close_paused_lease(lease)
+        assert backend.closed_sessions == ["other-tab"]
+        tools.close_tracked_sessions("resume")
+        assert backend.closed_sessions == ["other-tab", "requested-tab"]
+    finally:
+        tools.close_tracked_sessions()
+
+
+def test_doctor_tab_close_retries_without_making_stopped_lease_adoptable(monkeypatch):
+    from nullion.plugins.browser_plugin import browser_tools
+
+    class RetryBackend(FakeBrowserBackend):
+        attempts = 0
+
+        async def close_session(self, session_id):
+            self.attempts += 1
+            if self.attempts <= 2:
+                raise RuntimeError("transient close failure")
+            await super().close_session(session_id)
+
+    pending = []
+
+    class Timer:
+        def __init__(self, interval, function, args):
+            self.function = function
+            self.args = args
+            self.cancelled = False
+
+        def start(self):
+            pending.append(self)
+
+        def cancel(self):
+            self.cancelled = True
+
+    monkeypatch.setattr(browser_tools.threading, "Timer", Timer)
+    backend = RetryBackend()
+    tools = BrowserTools(backend=backend, pool=BrowserSessionPool(), policy=BrowserPolicy())
+    result = tools.browser_navigate(ToolInvocation("nav", "browser_navigate", "operator",
+        {"url": "https://example.com"}, capsule_id="opening", flow_context={
+            "browser_session_scope": "turn", "browser_session_id": "tab"}))
+    assert result.status == "completed"
+    lease = tools.retain_paused_sessions(source_scope="opening", browser_scope="turn", request_owner=None)
+    assert lease
+    tools.close_tracked_sessions("opening")
+    tools.close_paused_lease(lease)
+    assert pending[0].cancelled and len(pending) == 2
+    assert not tools.adopt_paused_sessions(lease, browser_scope="turn", destination_scope="resume")
+    retry = pending[1]
+    retry.function(*retry.args)
+    assert backend.closed_sessions == ["tab"]
+    assert len(pending) == 2

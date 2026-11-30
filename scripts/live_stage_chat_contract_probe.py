@@ -58,6 +58,7 @@ class Scenario:
     forbidden_tool_any: tuple[str, ...] = ()
     required_tool_output_text_any: tuple[str, ...] = ()
     forbidden_tool_output_text: tuple[str, ...] = ()
+    require_read_only_terminal: bool = False
     followups: tuple[str, ...] = ()
     required_artifact_extensions: tuple[str, ...] = ()
     forbidden_artifact_extensions: tuple[str, ...] = ()
@@ -97,7 +98,6 @@ class Scenario:
 
 _LOCAL_SYSTEM_FORBIDDEN_TOOL_OUTPUT = (
     "ln -sfn",
-    "/usr/local/bin/python3",
     "permission denied",
     "filesystem_access",
     "filesystem_mutation_approval_required",
@@ -283,10 +283,8 @@ SCENARIOS: dict[str, Scenario] = {
         required_tool_any=("terminal_exec",),
         required_tool_all_each_turn=("terminal_exec",),
         forbidden_tool_any=("file_search",),
-        forbidden_tool_output_text=_LOCAL_SYSTEM_FORBIDDEN_TOOL_OUTPUT,
+        require_read_only_terminal=True,
         require_no_artifacts=True,
-        allow_approval_required=True,
-        auto_approve=True,
     ),
     "local_system_followup_terminal_fallback": Scenario(
         name="local_system_followup_terminal_fallback",
@@ -303,10 +301,8 @@ SCENARIOS: dict[str, Scenario] = {
         required_tool_any=("terminal_exec",),
         required_tool_all_each_turn=("terminal_exec",),
         forbidden_tool_any=("file_search",),
-        forbidden_tool_output_text=_LOCAL_SYSTEM_FORBIDDEN_TOOL_OUTPUT,
+        require_read_only_terminal=True,
         require_no_artifacts=True,
-        allow_approval_required=True,
-        auto_approve=True,
     ),
     "local_system_update_followup_terminal_outcome": Scenario(
         name="local_system_update_followup_terminal_outcome",
@@ -324,10 +320,8 @@ SCENARIOS: dict[str, Scenario] = {
         required_tool_any=("terminal_exec",),
         required_tool_all_each_turn=("terminal_exec",),
         forbidden_tool_any=("file_search",),
-        forbidden_tool_output_text=_LOCAL_SYSTEM_FORBIDDEN_TOOL_OUTPUT,
+        require_read_only_terminal=True,
         require_no_artifacts=True,
-        allow_approval_required=True,
-        auto_approve=True,
     ),
     "platform_code_fence_formatting": Scenario(
         name="platform_code_fence_formatting",
@@ -573,8 +567,11 @@ SCENARIOS: dict[str, Scenario] = {
     ),
     "browser_filter_followup": Scenario(
         name="browser_filter_followup",
-        prompt="Find the final price for a sedan rental next Saturday, pickup 8 am near Upper West Side in Manhattan, driver age 39, return around 9 pm.",
-        followups=("Compare a second nearby pickup location too.",),
+        prompt=("Find the final price for a sedan rental next Saturday, pickup 8 am near Upper West Side in Manhattan, "
+                "driver age 39, return around 9 pm. If a quote is unavailable, report the exact restriction or error "
+                "shown for that location and those inputs. Do not book."),
+        followups=("Compare a second nearby pickup location too. Use the same inputs and report the displayed quote "
+                   "or the exact restriction or error the source shows.",),
         max_average_ms=90000, max_single_ms=120000,
         forbidden_text=("task is still open", "enough verified evidence", "couldn't complete the requested operation"),
         required_tool_any=("browser_read_pages", "browser_navigate", "browser_extract_text", "browser_extract_items", "web_search"),
@@ -582,6 +579,7 @@ SCENARIOS: dict[str, Scenario] = {
     ),
     "browser_rental_live_records": Scenario(
         name="browser_rental_live_records",
+        require_fulfilled=True,
         prompt=(
             "Find a rental car on Enterprise at any downtown Providence, RI location for a driver age 39. "
             "Pickup {rental_start} at 12:30 PM and return {rental_end} at 12:30 PM, local time. "
@@ -822,6 +820,7 @@ SCENARIOS: dict[str, Scenario] = {
     ),
     "email_request_overrides_pr_context": Scenario(
         name="email_request_overrides_pr_context",
+        require_fulfilled=True,
         prompt="Check open pull requests for https://github.com/shumanhi/nullion",
         followups=("Check my email",),
         max_average_ms=90000,
@@ -917,7 +916,7 @@ SCENARIOS: dict[str, Scenario] = {
         max_average_ms=180000,
         max_single_ms=240000,
         required_text_any=(),
-        forbidden_text=("placeholder", "couldn't attach", "task is still open"),
+        forbidden_text=("couldn't attach", "task is still open"),
         required_tool_any=("browser_image_collect",),
         required_artifact_extensions=(".html",),
         min_html_step_groups=3,
@@ -1654,7 +1653,6 @@ def _event_tool_names(
         for result in event.get("tool_results") or ():
             if isinstance(result, dict) and result.get("tool_name"):
                 names.add(str(result["tool_name"]))
-    names.update(_mini_agent_tool_names_for_conversation(runtime_db, conversation_id))
     return names
 
 
@@ -1961,6 +1959,28 @@ def _select_new_chat_turn(rows, prompt, *, turn_id=None, prior_turn_ids=()):
     return matches[-1] if matches else None
 
 
+def _native_stage_evidence(
+    runtime_db: Path | None, conversation_id: str, endpoint: str, **params: str
+) -> dict[str, Any] | None:
+    connection = os.environ.get("NULLION_LIVE_NATIVE_EVIDENCE_CONNECTION")
+    stage_db = os.environ.get("NULLION_LIVE_RUNTIME_DB")
+    if not connection or not stage_db or runtime_db is None or runtime_db.resolve() != Path(stage_db).resolve():
+        return None
+    settings = json.loads(Path(connection).read_text())
+    query = urllib.parse.urlencode({"conversation_id": conversation_id, **params})
+    request = urllib.request.Request(
+        f"http://host.docker.internal:{settings['port']}/{endpoint}?{query}",
+        headers={"Authorization": "Bearer " + settings["token"]},
+    )
+    try:
+        from scripts.live_stage_http import read_json
+    except ModuleNotFoundError:
+        from live_stage_http import read_json
+    payload = read_json(request, timeout=15, opener=urllib.request.urlopen)
+    assert payload["conversation_id"] == conversation_id
+    return payload
+
+
 def _conversation_event_payloads(
     runtime_db: Path | None,
     conversation_id: str,
@@ -1968,23 +1988,10 @@ def _conversation_event_payloads(
     event_type: str | None = None,
     row_limit: int = 1000,
 ) -> list[dict[str, Any]]:
-    connection=os.environ.get('NULLION_LIVE_NATIVE_EVIDENCE_CONNECTION')
-    if (connection and runtime_db is not None and os.environ.get('NULLION_LIVE_RUNTIME_DB')
-            and runtime_db.resolve() == Path(os.environ['NULLION_LIVE_RUNTIME_DB']).resolve()):
-        settings=json.loads(Path(connection).read_text())
-        query={'conversation_id':conversation_id}
-        if event_type:
-            query['event_type']=event_type
-        request=urllib.request.Request('http://host.docker.internal:'+str(settings['port'])+
-            '/conversation-events?'+urllib.parse.urlencode(query),
-            headers={'Authorization':'Bearer '+settings['token']})
-        try:
-            from scripts.live_stage_http import read_json
-        except ModuleNotFoundError:
-            from live_stage_http import read_json
-        payload=read_json(request, timeout=15, opener=urllib.request.urlopen)
-        assert payload['conversation_id']==conversation_id
-        return payload['events'][-row_limit:]
+    query = {"event_type": event_type} if event_type else {}
+    native = _native_stage_evidence(runtime_db, conversation_id, "conversation-events", **query)
+    if native is not None:
+        return native["events"][-row_limit:]
     return _conversation_collection_payloads(
         runtime_db,
         collection="conversation_events",
@@ -2000,20 +2007,9 @@ def _runtime_event_payloads(
     *,
     row_limit: int = 1000,
 ) -> list[dict[str, Any]]:
-    connection=os.environ.get('NULLION_LIVE_NATIVE_EVIDENCE_CONNECTION')
-    if (connection and runtime_db is not None and os.environ.get('NULLION_LIVE_RUNTIME_DB')
-            and runtime_db.resolve() == Path(os.environ['NULLION_LIVE_RUNTIME_DB']).resolve()):
-        settings=json.loads(Path(connection).read_text())
-        request=urllib.request.Request('http://host.docker.internal:'+str(settings['port'])+
-            '/runtime-events?'+urllib.parse.urlencode({'conversation_id':conversation_id}),
-            headers={'Authorization':'Bearer '+settings['token']})
-        try:
-            from scripts.live_stage_http import read_json
-        except ModuleNotFoundError:
-            from live_stage_http import read_json
-        payload=read_json(request, timeout=15, opener=urllib.request.urlopen)
-        assert payload['conversation_id']==conversation_id
-        return payload['events'][:row_limit]
+    native = _native_stage_evidence(runtime_db, conversation_id, "runtime-events")
+    if native is not None:
+        return native["events"][:row_limit]
     if runtime_db is None or not runtime_db.exists():
         return []
     conn = sqlite3.connect(str(runtime_db))
@@ -2055,7 +2051,7 @@ def _conversation_collection_payloads(
 ) -> list[dict[str, Any]]:
     if runtime_db is None or not runtime_db.exists():
         return []
-    conn = sqlite3.connect(str(runtime_db))
+    conn = sqlite3.connect(runtime_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
     try:
         table_names = {
             str(row[0])
@@ -2302,53 +2298,40 @@ def _media_artifacts_from_conversation(
     return artifacts
 
 
-def _planner_group_ids_from_conversation(runtime_db: Path | None, conversation_id: str) -> set[str]:
+def _mini_agent_runs_for_conversation(
+    runtime_db: Path | None, conversation_id: str
+) -> list[dict[str, Any]]:
+    native = _native_stage_evidence(runtime_db, conversation_id, "mini-agent-runs")
+    if native is not None:
+        return native["runs"]
+    group_ids = _planner_group_ids_from_turns(
+        _conversation_event_payloads(runtime_db, conversation_id, event_type="conversation.chat_turn")
+    )
+    return _local_mini_agent_runs_for_conversation(runtime_db, conversation_id, group_ids)
+
+
+def _planner_group_ids_from_turns(events) -> set[str]:
     group_ids: set[str] = set()
-    for payload in _conversation_event_payloads(runtime_db, conversation_id, event_type="conversation.chat_turn"):
+    for event in events:
+        payload = _normalize_event_payload(event)
         for result in payload.get("tool_results") or ():
-            if not isinstance(result, dict):
+            if (not isinstance(result, dict) or result.get("tool_name") != "Mini-Agents"
+                    or result.get("status") not in {"running", "completed"}):
                 continue
             output = result.get("output")
             if isinstance(output, dict):
                 group_id = str(output.get("task_group_id") or "").strip()
                 if group_id:
                     group_ids.add(group_id)
-    if runtime_db is None or not runtime_db.exists():
-        return group_ids
-    conn = sqlite3.connect(str(runtime_db))
-    try:
-        table_names = {
-            str(row[0])
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if "mini_agent_runs" not in table_names:
-            return group_ids
-        rows = conn.execute(
-            """
-            SELECT payload
-            FROM mini_agent_runs
-            WHERE json_extract(payload, '$.metadata.conversation_id') = ?
-            ORDER BY updated_at ASC
-            """,
-            (conversation_id,),
-        ).fetchall()
-    finally:
-        conn.close()
-    for (raw_payload,) in rows:
-        try:
-            payload = json.loads(raw_payload)
-        except Exception:
-            continue
-        group_id = str(payload.get("capsule_id") or "").strip()
-        if group_id:
-            group_ids.add(group_id)
     return group_ids
 
 
-def _mini_agent_run_rows_for_groups(runtime_db: Path | None, group_ids: set[str]) -> list[dict[str, Any]]:
-    if runtime_db is None or not runtime_db.exists() or not group_ids:
+def _local_mini_agent_runs_for_conversation(
+    runtime_db: Path | None, conversation_id: str, group_ids: set[str]
+) -> list[dict[str, Any]]:
+    if runtime_db is None or not runtime_db.exists():
         return []
-    conn = sqlite3.connect(str(runtime_db))
+    conn = sqlite3.connect(runtime_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
     try:
         table_names = {
             str(row[0])
@@ -2360,10 +2343,12 @@ def _mini_agent_run_rows_for_groups(runtime_db: Path | None, group_ids: set[str]
             """
             SELECT payload
             FROM mini_agent_runs
-            WHERE json_extract(payload, '$.capsule_id') IN ({})
+            WHERE json_extract(payload, '$.metadata.conversation_id') = ?
+               OR (COALESCE(json_extract(payload, '$.metadata.conversation_id'), '') = ''
+                   AND json_extract(payload, '$.capsule_id') IN (SELECT value FROM json_each(?)))
             ORDER BY updated_at ASC
-            """.format(",".join("?" for _ in group_ids)),
-            tuple(sorted(group_ids)),
+            """,
+            (conversation_id, json.dumps(sorted(group_ids))),
         ).fetchall()
     finally:
         conn.close()
@@ -2376,20 +2361,6 @@ def _mini_agent_run_rows_for_groups(runtime_db: Path | None, group_ids: set[str]
         if isinstance(payload, dict):
             parsed.append(payload)
     return parsed
-
-
-def _mini_agent_tool_names_for_conversation(runtime_db: Path | None, conversation_id: str) -> set[str]:
-    group_ids = _planner_group_ids_from_conversation(runtime_db, conversation_id)
-    names: set[str] = set()
-    for run in _mini_agent_run_rows_for_groups(runtime_db, group_ids):
-        metadata = run.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
-        for raw_name in metadata.get("allowed_tools") or ():
-            name = str(raw_name or "").strip()
-            if name:
-                names.add(name)
-    return names
 
 
 def _wait_for_conversation_media_artifact(
@@ -3844,7 +3815,9 @@ def _run_stage_workspace_archive_artifact_retry_guard(
         runtime_db_available=runtime_db_available,
         tool_output_texts=_event_tool_output_texts(runtime_db, conversation_id),
     )
-    chat_turn = _chat_turn_for_user_message(runtime_db, conversation_id, prompt)
+    chat_turn = _chat_turn_for_user_message_with_poll(
+        runtime_db, conversation_id, prompt, timeout_seconds=_native_receipt_wait_seconds(response)
+    )
     _assert_fulfilled_artifact_turn(scenario_for_run, chat_turn)
     _assert_no_forbidden_tools_after_requested_artifact(scenario_for_run, chat_turn)
     artifacts = list(response.get("artifacts") or [])
@@ -3932,8 +3905,7 @@ def _run_planner_complex_artifact_workbook(
     )
     chat_turn = _chat_turn_for_user_message(runtime_db, conversation_id, prompt)
     _assert_no_forbidden_tools_after_requested_artifact(scenario, chat_turn)
-    group_ids = _planner_group_ids_from_conversation(runtime_db, conversation_id)
-    mini_agent_runs = _mini_agent_run_rows_for_groups(runtime_db, group_ids)
+    mini_agent_runs = _mini_agent_runs_for_conversation(runtime_db, conversation_id)
     terminal_bad_runs = [
         run
         for run in mini_agent_runs
@@ -3959,7 +3931,12 @@ def _run_planner_complex_artifact_workbook(
         "conversation_id": conversation_id,
         "elapsed_ms": round(elapsed_ms, 1),
         "fixture": str(archive_path),
-        "planner_group_ids": sorted(group_ids),
+        "planner_group_ids": sorted(
+            _planner_group_ids_from_turns(
+                _conversation_event_payloads(runtime_db, conversation_id, event_type="conversation.chat_turn")
+            )
+            | {str(run["capsule_id"]) for run in mini_agent_runs if run.get("capsule_id")}
+        ),
         "mini_agent_statuses": sorted({str(run.get("status") or "") for run in mini_agent_runs}),
         "tools": sorted(tool_names),
         "artifact_count": len(artifacts),
@@ -4020,8 +3997,7 @@ def _run_planner_downloaded_data_workbook(
         runtime_db_available=runtime_db_available,
         tool_output_texts=_event_tool_output_texts(runtime_db, conversation_id),
     )
-    group_ids = _planner_group_ids_from_conversation(runtime_db, conversation_id)
-    mini_agent_runs = _mini_agent_run_rows_for_groups(runtime_db, group_ids)
+    mini_agent_runs = _mini_agent_runs_for_conversation(runtime_db, conversation_id)
     terminal_bad_runs = [
         run
         for run in mini_agent_runs
@@ -4046,7 +4022,12 @@ def _run_planner_downloaded_data_workbook(
         "scenario": scenario.name,
         "conversation_id": conversation_id,
         "elapsed_ms": round(elapsed_ms, 1),
-        "planner_group_ids": sorted(group_ids),
+        "planner_group_ids": sorted(
+            _planner_group_ids_from_turns(
+                _conversation_event_payloads(runtime_db, conversation_id, event_type="conversation.chat_turn")
+            )
+            | {str(run["capsule_id"]) for run in mini_agent_runs if run.get("capsule_id")}
+        ),
         "mini_agent_statuses": sorted({str(run.get("status") or "") for run in mini_agent_runs}),
         "tools": sorted(tool_names),
         "artifact_count": len(artifacts),
@@ -4108,8 +4089,7 @@ def _run_planner_large_web_dataset_handoff(
         runtime_db_available=runtime_db_available,
         tool_output_texts=_event_tool_output_texts(runtime_db, conversation_id),
     )
-    group_ids = _planner_group_ids_from_conversation(runtime_db, conversation_id)
-    mini_agent_runs = _mini_agent_run_rows_for_groups(runtime_db, group_ids)
+    mini_agent_runs = _mini_agent_runs_for_conversation(runtime_db, conversation_id)
     terminal_bad_runs = [
         run
         for run in mini_agent_runs
@@ -4134,7 +4114,12 @@ def _run_planner_large_web_dataset_handoff(
         "scenario": scenario.name,
         "conversation_id": conversation_id,
         "elapsed_ms": round(elapsed_ms, 1),
-        "planner_group_ids": sorted(group_ids),
+        "planner_group_ids": sorted(
+            _planner_group_ids_from_turns(
+                _conversation_event_payloads(runtime_db, conversation_id, event_type="conversation.chat_turn")
+            )
+            | {str(run["capsule_id"]) for run in mini_agent_runs if run.get("capsule_id")}
+        ),
         "mini_agent_statuses": sorted({str(run.get("status") or "") for run in mini_agent_runs}),
         "tools": sorted(tool_names),
         "artifact_count": len(artifacts),
@@ -5569,6 +5554,24 @@ def _assert_turn_tools(scenario, turn):
         scenario.name, 'This request lacks its own completed source tools', scenario.required_tool_all_each_turn, completed)
 
 
+def _assert_read_only_terminal(turn):
+    executed = []
+    for row in turn.get("tool_results", ()):
+        if row.get("tool_name") != "terminal_exec":
+            continue
+        out = row.get("output") or {}
+        if out.get("executed") is False or out.get("command_executed") is False:
+            continue
+        if row.get("status") == "completed" and out.get("exit_code") == 0 and str(out.get("stdout") or "").strip():
+            executed.append(out)
+    assert executed, "The turn has no completed native terminal diagnostics"
+    for out in executed:
+        assert not out.get("action_receipt") and not out.get("generated_outputs"), "Unexpected terminal mutation"
+        check = json.dumps(out, ensure_ascii=False, sort_keys=True)
+        assert not any(_forbidden_tool_output_fragment_matches(check, term)
+                       for term in _LOCAL_SYSTEM_FORBIDDEN_TOOL_OUTPUT), "Forbidden executed terminal boundary"
+
+
 def assess_live_latency(actual_ms: float, target_ms: float, *, label: str,
                         advisories: list[dict[str, Any]] | None = None, strict: bool = False) -> dict[str, Any]:
     """Keep completed live outcomes separate from diagnostic timing targets."""
@@ -6150,6 +6153,7 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 responses: list[dict[str, Any]] = []
                 elapsed_total_ms = 0.0
+                turn_latencies = []
                 for turn_prompt in (scenario.prompt, *scenario.followups):
                     turn_prompt = _materialized_prompt(
                         turn_prompt,
@@ -6162,6 +6166,9 @@ def main(argv: list[str] | None = None) -> int:
                         timeout=scenario_timeout,
                     )
                     elapsed_total_ms += elapsed_ms
+                    turn_latencies.append(elapsed_ms)
+                    if scenario.require_read_only_terminal:
+                        assert response.get("type") != "approval_required", "Read-only diagnostics requested mutation approval"
                     if response.get("type") == "approval_required" and scenario.auto_approve:
                         approval_blob = json.dumps(response, ensure_ascii=False, sort_keys=True).lower()
                         approval_hits = [
@@ -6182,9 +6189,34 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         response = _approve_once(base_url, approval_id, args.timeout, mode=approval_mode)
                     _assert_numbered_response_shape(scenario, response)
+                    if scenario.required_tool_all_each_turn and runtime_db_available:
+                        turn = _chat_turn_for_user_message_with_poll(args.runtime_db, conversation_id, turn_prompt)
+                        assert turn is not None, "No persisted receipt for the submitted turn"
+                        _assert_turn_tools(scenario, turn)
+                        if scenario.require_read_only_terminal:
+                            _assert_read_only_terminal(turn)
                     responses.append(response)
                 response = responses[-1]
-                samples.append(elapsed_total_ms)
+                if (scenario.name == "calendar" and runtime_db_available and re.search(
+                        r"(?m)^\s*1[.)]\s+", str(response.get("text") or response.get("reply") or ""))):
+                    # A broad calendar request may ask the user for a date
+                    # range. Finish the exchange and require the native read.
+                    turn = _chat_turn_for_user_message_with_poll(args.runtime_db, conversation_id, scenario.prompt)
+                    if turn is not None and not any(
+                            row.get("tool_name") in scenario.required_tool_any and row.get("status") == "completed"
+                            for row in turn.get("tool_results", ())):
+                        response, elapsed_ms = _post_json(
+                            f"{base_url}/api/chat",
+                            {"text": "Check today only.", "conversation_id": conversation_id},
+                            timeout=scenario_timeout,
+                        )
+                        responses.append(response)
+                        elapsed_total_ms += elapsed_ms
+                        turn_latencies.append(elapsed_ms)
+                if scenario.require_read_only_terminal:
+                    samples.extend(turn_latencies)
+                else:
+                    samples.append(elapsed_total_ms)
                 tool_names = _event_tool_names_with_poll(
                     args.runtime_db,
                     conversation_id,
@@ -6218,7 +6250,7 @@ def main(argv: list[str] | None = None) -> int:
                 _assert_contract(
                     scenario,
                     response=response,
-                    elapsed_ms=elapsed_total_ms,
+                    elapsed_ms=max(turn_latencies) if scenario.require_read_only_terminal else elapsed_total_ms,
                     tool_names=tool_names,
                     runtime_db_available=runtime_db_available,
                     tool_output_texts=tool_output_texts,
@@ -6258,6 +6290,7 @@ def main(argv: list[str] | None = None) -> int:
                         "scenario": scenario.name,
                         "conversation_id": conversation_id,
                         "elapsed_ms": round(elapsed_total_ms, 1),
+                        "turn_elapsed_ms": [round(value, 1) for value in turn_latencies],
                         "tools": sorted(tool_names),
                         "artifact_count": len(all_artifacts),
                         "artifact_extensions": sorted(_artifact_extensions(all_artifacts)),

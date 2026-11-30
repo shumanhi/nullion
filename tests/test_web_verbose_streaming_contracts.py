@@ -15,10 +15,17 @@ def test_web_verbose_streaming_parallel_followup_and_planner_feed_contract(tmp_p
     from nullion.turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
 
     starts: list[str] = []
+    fast_streamed = threading.Event()
+    follow_registered = threading.Event()
+    release_slow = threading.Event()
+    slow_wait_expired = threading.Event()
 
     def fake_route_turn_dispatch_with_context(text, *, active_turn_ids=(), **kwargs):  # noqa: ANN001, ANN003
         if text == "follow-up":
             assert "turn:slow" in active_turn_ids
+            follow_registered.set()
+            if fast_streamed.is_set():
+                release_slow.set()
             return TurnDispatchDecision(
                 policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE,
                 dependency_turn_ids=("turn:slow",),
@@ -34,7 +41,11 @@ def test_web_verbose_streaming_parallel_followup_and_planner_feed_contract(tmp_p
         if activity_callback is not None:
             activity_callback({"id": f"agent-{user_text}", "label": "Agent", "status": "running", "detail": str(user_text)})
         if user_text == "slow":
-            time.sleep(0.25)
+            # Model completion is controlled by observable transport and
+            # dispatch events. A serialized fast turn still fails the ordering
+            # assertion after the bounded fixture wait.
+            if not release_slow.wait(5):
+                slow_wait_expired.set()
             return platform_chat.PlatformChatResponse(text="slow done " * 24)
         if user_text == "fast":
             return platform_chat.PlatformChatResponse(text="fast done " * 24)
@@ -83,11 +94,16 @@ def test_web_verbose_streaming_parallel_followup_and_planner_feed_contract(tmp_p
             while done_turns != {"turn:slow", "turn:fast", "turn:planner", "turn:follow"}:
                 event = websocket.receive_json()
                 events.append(event)
+                if event.get("turn_id") == "turn:fast" and event.get("type") == "chunk":
+                    fast_streamed.set()
+                    if follow_registered.is_set():
+                        release_slow.set()
                 if event.get("type") == "done":
                     done_turns.add(event["turn_id"])
 
     assert "fast" in starts
     assert "slow" in starts
+    assert not slow_wait_expired.is_set()
     assert not [event for event in events if event.get("type") == "error"]
     assert starts.index("fast") < starts.index("follow-up")
     assert starts.index("slow") < starts.index("follow-up")

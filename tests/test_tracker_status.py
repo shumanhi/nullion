@@ -61,7 +61,7 @@ def check(path, j, kind, at, identity=None):
 def dispatch(path,jobs,at,sent,deliver=True):
     return dispatch_tracker_updates(path,jobs,now=at,
         resolve_route=lambda j:(j.delivery_channel,j.delivery_target),
-        send=lambda j,c,t,text,kind:sent.append((j.id,c,t,text)) or deliver)
+        send=lambda j,c,t,text,kind,notice_id:sent.append((j.id,c,t,text)) or deliver)
 
 
 @pytest.mark.parametrize('name,task', [('通知条件','条件を確認する'),('تنبيه','تحقق من الشرط'),('Aviso','Comprueba la condición')])
@@ -86,6 +86,8 @@ def test_unverified_or_delivery_failed_never_count_as_success(tmp_path):
     variants=[{'cron_source_verification_required':True,'cron_source_verification_satisfied':False},
               {'cron_report_failed':True}, {'cron_delivery_failed':True},
               {'cron_alert_delivery_reason':'insufficient_evidence'},
+              {'execution_outcome':{'execution_succeeded':True, 'delivery_succeeded':True,
+                                    'report_content_status':'complete', 'completion_verified':False}},
               {'execution_outcome':{'execution_succeeded':'true'}}]
     for index,extra in enumerate(variants):
         run=str(index);start_check(db,j,run,now=NOW)
@@ -117,15 +119,20 @@ def test_failure_cause_preserves_review_outage_and_actual_delivery_receipt(tmp_p
 
 
 
-def test_delivery_failure_retries_without_false_recovery(tmp_path):
+def test_warning_delivery_retry_is_followed_by_verified_recovery(tmp_path, monkeypatch):
+    from nullion import preferences
+    monkeypatch.setattr(preferences, 'load_preferences',
+                        lambda: preferences.PresentationPolicy(emoji_level='minimal'))
     db=tmp_path/'r.db';j=job();sent=[]
     for i in range(12):check(db,j,'incomplete',NOW+timedelta(seconds=i))
     assert dispatch(db,[j],NOW+timedelta(seconds=10),sent,False)==0
     assert dispatch(db,[j],NOW+timedelta(minutes=1),sent)==0
     assert dispatch(db,[j],NOW+timedelta(minutes=6),sent)==1
     assert len(sent)==2
+    assert sent[-1][3].startswith('❌ ')
     check(db,j,'no_match',NOW+timedelta(minutes=7))
-    assert dispatch(db,[j],NOW+timedelta(minutes=8),sent)==0
+    assert dispatch(db,[j],NOW+timedelta(minutes=8),sent)==1
+    assert sent[-1][3].startswith('✅ ') and 'recovered' in sent[-1][3]
 
 
 def test_no_recovery_message_for_warning_that_was_never_delivered(tmp_path):

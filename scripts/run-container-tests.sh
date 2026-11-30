@@ -2,19 +2,23 @@
 set -euo pipefail
 # Both source mounts are read-only. All installs, runtime data and test output
 # live in the container; the contributor checkout and host services stay intact.
-mkdir -p /tmp/nullion-src
-# Saved evidence is not source. This runner creates fresh writable outputs
-# below and timing history has its own mount; do not copy history first.
-tar -C /inputs/app --exclude='./.e2e-artifacts' -cf - . | tar -C /tmp/nullion-src -xf -
-rm -rf /tmp/nullion-src/.git
-# The suite owns collection. An older candidate must not resurrect retired tests.
-rm -rf /tmp/nullion-src/tests
-mkdir -p /tmp/nullion-src/{tests,scripts,docker}
-cp -a /inputs/suite/tests/. /tmp/nullion-src/tests/
-cp -a /inputs/suite/scripts/. /tmp/nullion-src/scripts/
-cp -a /inputs/suite/docker/. /tmp/nullion-src/docker/
-cp /inputs/suite/conftest.py /inputs/suite/docker-compose.e2e.yml /tmp/nullion-src/
-cd /tmp/nullion-src
+if [[ -n "${NULLION_WARM_TEST_SOURCE:-}" ]]; then
+  cd "$NULLION_WARM_TEST_SOURCE"
+else
+  mkdir -p /tmp/nullion-src
+  # Saved evidence is not source. This runner creates fresh writable outputs
+  # below and timing history has its own mount; do not copy history first.
+  tar -C /inputs/app --exclude='./.e2e-artifacts' -cf - . | tar -C /tmp/nullion-src -xf -
+  rm -rf /tmp/nullion-src/.git
+  # The suite owns collection. An older candidate must not resurrect retired tests.
+  rm -rf /tmp/nullion-src/tests
+  mkdir -p /tmp/nullion-src/{tests,scripts,docker}
+  cp -a /inputs/suite/tests/. /tmp/nullion-src/tests/
+  cp -a /inputs/suite/scripts/. /tmp/nullion-src/scripts/
+  cp -a /inputs/suite/docker/. /tmp/nullion-src/docker/
+  cp /inputs/suite/conftest.py /inputs/suite/docker-compose.e2e.yml /tmp/nullion-src/
+  cd /tmp/nullion-src
+fi
 rm -rf .e2e-artifacts
 export_results() {
   if [[ -d /outputs ]]; then
@@ -29,7 +33,9 @@ export_results() {
 }
 trap export_results EXIT
 export NULLION_APP_REPO="$PWD"
-python -m pip install --disable-pip-version-check --no-build-isolation '.[test]'
+if [[ -z "${NULLION_WARM_TEST_SOURCE:-}" ]]; then
+  python -m pip install --disable-pip-version-check --no-build-isolation '.[test]'
+fi
 # Legacy environment selectors remain whitespace-separated. CLI selectors use
 # the JSON array decoded by pytest_target_order so option values stay intact.
 read -r -a pytest_args <<< "${NULLION_E2E_PYTEST_ARGS:-tests/e2e}"

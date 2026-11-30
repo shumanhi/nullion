@@ -133,9 +133,16 @@ def test_implicit_session_reuses_last_physical_session_only_in_owning_scope():
     assert tools._session_id(ToolInvocation("other", "browser_screenshot", "operator", {}, capsule_id="turn-two")) != session
 
 
-@pytest.mark.parametrize('fields',[None,['title','canonical_url'],['url']])
+@pytest.mark.parametrize('fields,context,identity',[
+    (None, {}, 'canonical_url'),
+    (['title', 'canonical_url'], {}, 'canonical_url'),
+    (['url'], {}, 'url'),
+    (['title'], {}, None),
+    (['title'], {'prepare_live_observation': True}, 'canonical_url'),
+    (['title'], {'flow_kind': 'live_tracker'}, 'canonical_url'),
+])
 @pytest.mark.parametrize('truncated',[False,True])
-def test_item_projection_preserves_coverage_membership_and_stable_identity(fields,truncated):
+def test_item_projection_preserves_coverage_membership_and_stable_identity(fields,context,identity,truncated):
     from nullion.plugins.browser_plugin.browser_tools import BrowserTools
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
@@ -148,14 +155,21 @@ def test_item_projection_preserves_coverage_membership_and_stable_identity(field
                 'items':[{'title':'Story','url':'https://example.test/news/story','canonical_url':'https://example.test/news/story','image_url':'https://example.test/photo.png','section_id':'s1','source_index':1}]}
     tools=BrowserTools(Backend(),BrowserSessionPool(),BrowserPolicy())
     args={} if fields is None else {'fields':fields}
-    result=tools.browser_extract_items(ToolInvocation('read','browser_extract_items','operator',args,capsule_id='projection'))
+    result=tools.browser_extract_items(ToolInvocation('read','browser_extract_items','operator',args,
+        capsule_id='projection',flow_context=context))
     assert result.status=='completed',result
     assert result.output['coverage']['truncated'] is truncated and result.output['item_count']==1
     item=result.output['items'][0]
     assert item['section_id']=='s1' and item['source_index']==1
-    if fields is not None:assert set(item)==set(fields)|{'source_index','section_id'}
+    if fields is not None:
+        expected = set(fields) | {'source_index', 'section_id'}
+        if identity:
+            expected.add(identity)
+        assert set(item) == expected
+    if identity:
+        assert item[identity] == 'https://example.test/news/story'
     meta=result.output['source_record_collections'][0]
-    assert meta['change_identity_fields']==(['url'] if fields==['url'] else ['canonical_url'])
+    assert meta['change_identity_fields'] == ([identity] if identity else [])
 
 
 @pytest.mark.parametrize('fields',[[],['unknown'],'title'])

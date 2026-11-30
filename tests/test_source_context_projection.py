@@ -112,6 +112,111 @@ def test_large_captured_document_index_cannot_displace_accepted_source_findings(
     assert view['report_status']=='partial' and [r['value'] for r in view['observations']]==['$80','$88']
     assert view['unknowns']==['After-hours return'] and view['captured_document_inspection']['tool_name']=='inspect_retained_evidence'
     assert len(json.dumps(view))<14000
+
+
+def test_native_document_view_keeps_exact_text_and_links_under_a_shared_budget():
+    from nullion.retained_work_context import inspect_retained
+    from nullion.source_context_projection import compact_native_document_evidence
+    from nullion.tools import ToolResult
+
+    exact_entry = 'https://example.test/窓口?choice=2&currency=EUR#offre'
+    original = {'result_kind': 'browser_page_collection', 'completed_pages': 2, 'requested_pages': 2,
+                'items': [], 'details': [], 'documents': [
+        {'url': 'https://example.test/catalog', 'document_title': 'Catálogo', 'text': '入口 7,25 €\n' * 1200,
+         'links': [{'url': 'https://example.test/' + 'x' * 6000}, {'url': exact_entry, 'text': '窓口 / Offre'}]},
+        {'url': exact_entry, 'observed_title': 'Produit', 'observed_text': '17,15 €\n4,8 avis',
+         'text': 'Navigation bar\n' * 1000, 'links': []},
+    ]}
+    before = deepcopy(original)
+    view = compact_native_document_evidence(original, max_chars=2300)
+    first, second = view['document_evidence']
+    assert len(json.dumps(view, ensure_ascii=False)) <= 2300 and original == before
+    assert first['source_url_pointer'] == '/documents/0/url'
+    assert first['text_pointer'] == '/documents/0/text'
+    assert second['text_pointer'] == '/documents/1/observed_text'
+    assert first['retained_link_count'] == 2 and first['links'][0] == {
+        'url': exact_entry, 'json_pointer': '/documents/0/links/1/url',
+        'label': '窓口 / Offre', 'label_pointer': '/documents/0/links/1/text',
+    }
+    assert second['title_pointer'] == '/documents/1/observed_title'
+    windows = [row['text_windows'][0] for row in (first, second)]
+    assert windows[1]['json_pointer'] == '/documents/1/observed_text'
+    assert windows[0]['length'] < windows[0]['available_chars']
+    assert view['document_evidence_coverage']['omissions_are_not_absence'] is True
+    inspected = inspect_retained({'requests': [{'invocation_id': 'native', **{key: window[key] for key in (
+        'json_pointer', 'offset', 'length')}} for window in windows] + [
+        {'invocation_id': 'native', 'json_pointer': first['links'][0]['json_pointer']},
+    ]}, [ToolResult('native', 'browser_read_pages', 'completed', original)])
+    assert [window['content'] for window in inspected['windows']] == [*(w['value'] for w in windows), exact_entry]
+    assert compact_native_document_evidence({**original, 'items': [{'title': 'Existing structured row'}]}) is None
+
+
+def test_native_document_projection_reaches_past_navigation_into_middle_and_tail():
+    from nullion.source_context_projection import compact_native_document_evidence
+
+    middle = '\n受付可能 14:20 / 27,50 €\n'
+    tail = '\nDimanche / 18,25 €'
+    text = ('メニュー項目 ' * 600) + middle + ('選択肢情報 ' * 700) + tail
+    links = [{'url': f'https://example.test/portal/{index}', 'text': f'区分 {index}'} for index in range(150)]
+    exact = 'https://example.test/inscription?day=2&zone=est#entrée'
+    links[147] = {'url': exact, 'text': '受付可能', 'heading_link': True}
+    output = {'result_kind': 'browser_page_collection', 'documents': [
+        {'url': 'https://example.test/portal', 'text': text, 'links': links},
+    ]}
+    view = compact_native_document_evidence(output, max_chars=4500)
+    document = view['document_evidence'][0]
+    assert len(json.dumps(view, ensure_ascii=False)) <= 4500
+    starts = [window['offset'] for window in document['text_windows']]
+    assert len(starts) == 3 and starts[0] == 0 and starts[1] > 3000 and starts[2] > 7000
+    for window in document['text_windows']:
+        assert window['value'] == text[window['offset']:window['offset'] + window['length']]
+    assert middle in document['text_windows'][1]['value'] and tail in document['text_windows'][-1]['value']
+    assert document['links'][0]['json_pointer'] != '/documents/0/links/0/url'
+    assert any(link['url'] == exact and link['json_pointer'] == '/documents/0/links/147/url'
+               for link in document['links'])
+
+
+def test_adaptive_capture_view_keeps_raw_visible_text_separate_from_accepted_observations():
+    from nullion.source_observation_contract import compact_source_observations
+
+    original = {'result_kind': 'source_observations', 'report_status': 'blocked', 'goal_status': 'blocked',
+                'observations': [], 'captured_documents': [
+        {'source_url': 'https://example.test/verified', 'visible_text_verified': True,
+         'main_document_text': '週末 19:30', 'controls': [{'value': 'internal control state'}]},
+        {'source_url': 'https://example.test/preview', 'visible_text_verified': False,
+         'main_document_text': 'Unverified capture fallback'},
+    ]}
+    model = compact_source_observations(original, max_chars=2400)
+    assert model['goal_status'] == 'blocked' and model['observations'] == []
+    assert model['document_evidence'][0]['text_windows'] == [{
+        'json_pointer': '/captured_documents/0/main_document_text', 'offset': 0,
+        'length': 8, 'value': '週末 19:30', 'available_chars': 8,
+    }]
+    assert model['document_evidence_coverage']['shown_documents'] == 1
+    assert 'internal control state' not in json.dumps(model) and 'Unverified capture fallback' not in json.dumps(model)
+    assert compact_source_observations(model, max_chars=2000)['document_evidence'] == model['document_evidence']
+    history = compact_source_observations(original, max_chars=2400, retain_result_page=True)
+    assert 'document_evidence' not in history and history['captured_document_count'] == 2
+
+
+@pytest.mark.parametrize('timestamps, expected_index', [((90, 110), 1), ((110, 90), 0), ((None, None), 1)])
+def test_adaptive_document_projection_keeps_latest_capture_at_its_original_pointer(timestamps, expected_index):
+    from nullion.source_context_projection import compact_native_document_evidence
+
+    documents = [{'source_url': 'https://example.test/calendar', 'visible_text_verified': True,
+                  'main_document_text': label, 'captured_at': captured_at}
+                 for label, captured_at in zip(('朝 9:30', '昼 14:20'), timestamps)]
+    view = compact_native_document_evidence({
+        'result_kind': 'source_observations', 'observations': [], 'captured_documents': documents,
+    })
+
+    assert view['document_evidence_coverage']['captured_documents'] == 2
+    assert view['document_evidence_coverage']['shown_documents'] == 1
+    window = view['document_evidence'][0]['text_windows'][0]
+    assert window['json_pointer'] == f'/captured_documents/{expected_index}/main_document_text'
+    assert window['value'] == documents[expected_index]['main_document_text']
+
+
 def test_mail_projection_preserves_exact_body_evidence_and_retained_identity():
     from nullion.source_context_projection import compact_email_message
 
@@ -131,6 +236,24 @@ def test_mail_projection_preserves_exact_body_evidence_and_retained_identity():
     assert ['message', 'body_payload'] in omitted and ['message', 'links'] in omitted
     assert len(json.dumps(view, ensure_ascii=False)) <= 1500
     assert output['message']['body_payload'] == body
+
+
+@pytest.mark.parametrize('filler', ['日', '\n', '\x01', '"'])
+def test_mail_prefix_uses_available_serialized_space(filler):
+    from nullion.source_context_projection import compact_email_message
+
+    body = filler * 2000
+    output = {'id': 'mail-73', 'evidence_scope': {'kind': 'email_message'}, 'message': {'body': body}}
+    max_chars = 800
+    view, omitted = compact_email_message(output, max_chars=max_chars)
+    prefix = view['message']['body']
+
+    assert body.startswith(prefix) and prefix
+    assert len(json.dumps(view, ensure_ascii=False)) <= max_chars
+    view['message']['body'] = body[:len(prefix) + 1]
+    assert len(json.dumps(view, ensure_ascii=False)) > max_chars
+    assert ['message', 'body'] in omitted
+    assert output['message']['body'] == body
 
 
 @pytest.mark.parametrize('original_chars', [None, 4000])

@@ -8,6 +8,21 @@ import sqlite3
 logger = logging.getLogger(__name__)
 
 
+def model_history_user_message(event, *, approval_lookup):
+    """Project a completed scheduled approval as a receipt in model context."""
+    projection = event.get("approval_resume")
+    approval_id = projection.get("approval_id") if isinstance(projection, dict) else None
+    if isinstance(approval_id, str) and callable(approval_lookup):
+        from nullion.approval_resume import scheduled_approval_history_message
+
+        message = scheduled_approval_history_message(
+            approval_lookup(approval_id), conversation_id=str(event.get("conversation_id") or ""),
+        )
+        if message is not None:
+            return message
+    return event.get("user_message")
+
+
 def project_terminal_chat_turn(event, *, store=None):
     if (not isinstance(event, dict) or event.get('event_type') != 'conversation.chat_turn'
             or event.get('history_state') != 'terminal' or not event.get('turn_id')

@@ -122,6 +122,46 @@ def test_stale_lease_can_recover_and_old_owner_cannot_overwrite(db):
     state.save_result(db,fresh,'ok');state.release(db,'a',new_token)
     assert get_cron('a').last_result=='ok'
 
+
+def test_stale_web_lease_is_rechecked_after_publication_store_unlocks(db):
+    from nullion.delivery_outbox import DeliveryOutbox
+    from nullion.sqlite_connections import sqlite_connection
+
+    job = replace(due('stale-web'), delivery_channel='web', delivery_target='web:operator')
+    save_crons([job])
+    claimed, token = state.claim_scheduled(db, job, 1)
+    state.save_result(db, claimed, 'running')
+    with state.connection(db) as conn:
+        conn.execute("UPDATE cron_execution_leases SET expires_at='2000-01-01T00:00:00+00:00' WHERE token=?", (token,))
+
+    sidecar = db.with_name('runtime.web-cron-publication.db')
+    DeliveryOutbox(sidecar).enqueue('unrelated-publication', {
+        'status': 'pending', 'attempts': 0, 'retry_at': 0, 'cron_id': 'other-job',
+    })
+    with sqlite_connection(sidecar, timeout=0) as blocker:
+        blocker.execute('BEGIN EXCLUSIVE')
+        assert state.reclaim_stale_execution_leases(db) == set()
+        assert get_cron(job.id).last_result == 'running'
+        with sqlite_connection(db) as conn:
+            assert conn.execute('SELECT token FROM cron_execution_leases WHERE cron_id=?', (job.id,)).fetchone() == (token,)
+
+    assert state.reclaim_stale_execution_leases(db) == {job.id}
+    assert get_cron(job.id).last_result == 'error: execution_interrupted'
+
+
+def test_unreadable_web_publication_store_does_not_block_messaging_crons(db):
+    options = {'alert_delivery_mode': 'verified_matches_only'}
+    web = replace(due('web-alert'), delivery_channel='web', artifact_delivery_options=options)
+    telegram = replace(due('telegram-alert'), delivery_channel='telegram', artifact_delivery_options=options)
+    save_crons([web, telegram])
+    db.with_name('runtime.web-cron-publication.db').write_bytes(b'not a SQLite database')
+
+    assert state.claim_scheduled(db, web, 1) is None
+    claimed, token = state.claim_scheduled(db, telegram, 1)
+    assert claimed.id == telegram.id
+    state.release(db, telegram.id, token)
+
+
 def test_scheduled_and_manual_runs_share_the_execution_gate(db):
     save_crons([due('a')])
     with state.execution_lease(db,'a') as acquired:

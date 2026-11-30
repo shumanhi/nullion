@@ -36,7 +36,22 @@ def test_live_web_command_named_file_uses_shared_attachment_delivery(live_web):
         assert [(r[0],Decimal(r[1])) for r in rows[1:]]==[('North',Decimal(12)),('South',Decimal(19))],rows
         assert source.read_bytes()==downloaded
         links=page.locator('#messages a.artifact-link[download]')
-        expect(links).to_have_count(1);expect(links).to_be_visible()
+        try:
+            expect(links).to_have_count(1)
+            expect(links).to_be_visible()
+        except AssertionError:
+            evidence = Path(os.environ['NULLION_LIVE_EVIDENCE_DIR'])
+            page.screenshot(path=str(evidence / 'command-file-delivery.png'))
+            (evidence / 'command-file-delivery.json').write_text(json.dumps({
+                'conversation_id': conversation,
+                'turn_id': turn['turn_id'],
+                'errors': errors,
+                'message_state': page.locator('#messages .bubble').evaluate_all(
+                    "(nodes) => nodes.map(bubble => ({turnId: bubble.dataset.turnId, "
+                    "classes: bubble.className, artifactLinks: bubble.querySelectorAll('.artifact-link').length}))"
+                ),
+            }, default=str))
+            raise
         history=page.request.get(base+'/api/chat/history/'+conversation).json()['messages']
         attached=[a for row in history for a in (row.get('metadata') or {}).get('artifacts',[])
                   if (a.get('name') or Path(a.get('path','')).name)==filename]
@@ -79,14 +94,17 @@ def test_live_web_owned_scheduler_rename_and_cancel(live_web):
         deadline = time.monotonic() + 90
         deleted = False
         approved = False
+        approval_id = None
         chose_deletion = False
         while time.monotonic() < deadline:
             page.wait_for_timeout(200)
             approvals = [f for f in frames[before:] if f.get("type") == "approval_required"]
             if approvals and not approved:
                 approval = approvals[-1]
+                approval_id = approval["approval_id"]
                 # Approve only the deletion of the fixture this test owns.
-                approve_owned_cron_delete(page, approval, base, job["id"], deadline=deadline)
+                confirmation = approve_owned_cron_delete(page, approval, base, job["id"], conversation=conversation, deadline=deadline)
+                assert confirmation.get("text"), confirmation
                 approved = True
             terminals = [f for f in frames[before:] if f.get('type') == 'done']
             if terminals and not chose_deletion and not approved:
@@ -102,13 +120,15 @@ def test_live_web_owned_scheduler_rename_and_cancel(live_web):
                     page.locator('#user-input').press('Enter')
                     chose_deletion = True
                     deadline = time.monotonic() + 90
-            rows = catalogue._get_json(base + "/api/crons", timeout=15)
-            if not any(row["id"] == job["id"] for row in rows):
-                deleted = True
-                break
+            if approved or terminals:
+                rows = catalogue._get_json(base + "/api/crons", timeout=15)
+                if not any(row["id"] == job["id"] for row in rows):
+                    deleted = True
+                    break
         assert deleted, page.locator("#messages").inner_text()
         assert unrelated_jobs()==unrelated_before,'Cancellation changed an unrelated task'
-        assert not errors
+        assert not [error for error in errors if not approval_id
+                    or '(Service Unavailable)' not in error or '/api/approve/' + approval_id not in error]
         page.screenshot(path=str(out / "web.png"), full_page=False, timeout=10000)
         (out / "result.json").write_text(json.dumps({"status":"passed", "conversation_id":conversation,
             "owned_cron_id":job["id"], "rename_turn":turn, "numeric_choice":chose_deletion, "deleted":True}, indent=2))
@@ -310,27 +330,55 @@ def _owned_browser_jobs(database, conversation):
         try:
             job=json.loads(path.read_text())
             if (job.get('owner') or {}).get('conversation_id')==conversation:
-                jobs.append({'resource_id':path.parent.name,'worker_log_bytes':(path.parent/'worker.log').stat().st_size})
+                lease_name = Path(job.get('tab_lease_path') or '').name
+                lease_path = database.parent / 'browser-tab-leases' / lease_name
+                try:
+                    tab_count = len(json.loads(lease_path.read_text()).get('target_ids', [])) if lease_name else 0
+                except (OSError, ValueError):
+                    tab_count = 0
+                jobs.append({'resource_id':path.parent.name,'owned_tab_count':tab_count})
         except (OSError,ValueError):pass
     return jobs
 
 
 def test_live_web_stop_releases_owned_browser_and_next_lookup_completes(live_web):
     page, frames, errors, database, conversation, base = live_web
-    prompt = ('Use browser_run_task on https://books.toscrape.com/ to compare ten books across '
-              'three catalogue pages, recording displayed prices and stock. Return source-backed findings. '
-              'Do not create files or make purchases.')
+    arguments = {
+        'url': 'https://books.toscrape.com/',
+        'task': 'Click the visible Next control twice to visit three catalogue pages. '
+                'Record what each resulting page displays, then open a book from the last page and read its price. '
+                'Use only read-only navigation. Do not create files or make purchases.',
+        'execution_kind': 'adaptive_interaction',
+        'interaction_reason': 'Follow live pagination controls and observe the page after each interaction.',
+        'max_steps': 10,
+    }
+    followup = {**arguments, 'interaction_reason':
+                'The preflight observed the first page. The subsequent pages require the visible Next controls.'}
+    program = (
+        f"r = call_tool('browser_run_task', {arguments!r})\n"
+        "if r['output'].get('strategy', {}).get('kind') == 'native_read_preflight':\n"
+        f"    r = call_tool('browser_run_task', {followup!r})\n"
+        "r['output']"
+    )
+    prompt = ('Request only browser_run_task scope and run exactly this Code Mode program once. '
+              'The first call obtains native evidence. If it returns only the native preflight, '
+              'the program delegates the remaining interaction in the same request.\n' + program)
+    first_frame = len(frames)
     page.locator('#user-input').fill(prompt); page.locator('#user-input').press('Enter')
-    scratch = database.parent / 'browser-task-scratch'
     owned = None
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 120
     try:
         while time.monotonic() < deadline:
             page.wait_for_timeout(100)
             owned = next((job['resource_id'] for job in _owned_browser_jobs(database,conversation)
-                          if job['worker_log_bytes']>0),None)
+                          if job['owned_tab_count'] > 0),None)
             if owned: break
+            if any(frame.get('type') in {'done','error','approval_required'}
+                   for frame in frames[first_frame:]):
+                break
         assert owned, 'The real isolated browser worker never started for this Web request'
+        browser_turn = next(frame['turn_id'] for frame in frames[first_frame:]
+                            if frame.get('type') == '_submitted' and frame.get('text') == prompt)
         before = len(frames)
         page.locator('#user-input').fill('/stop'); page.locator('#user-input').press('Enter')
         deadline = time.monotonic() + 15
@@ -338,7 +386,8 @@ def test_live_web_stop_releases_owned_browser_and_next_lookup_completes(live_web
         while time.monotonic() < deadline:
             page.wait_for_timeout(100)
             stopped = next((frame for frame in frames[before:]
-                if frame.get('cancelled_turn_ids') and frame.get('type') in {'session_stopped','done'}), None)
+                if browser_turn in (frame.get('cancelled_turn_ids') or ())
+                and frame.get('type') in {'session_stopped','done'}), None)
             if stopped and not any(job['resource_id']==owned for job in _owned_browser_jobs(database,conversation)): break
         assert stopped and stopped.get('cancelled_turn_ids'), frames[before:]
         assert not any(job['resource_id']==owned for job in _owned_browser_jobs(database,conversation)), 'Cancelled browser still holds its source/session resources'

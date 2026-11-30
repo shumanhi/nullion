@@ -1319,9 +1319,11 @@ class CodexResponsesModelClient:
                 tool_blocks: list[dict[str, Any]] = []
                 completion: dict[str, Any] = {}
                 terminal_content: list[dict[str, Any]] | None = None
+                first_output_ms = None
                 # track in-progress function call by item index
                 fn_calls: dict[int, dict[str, Any]] = {}
                 client = self._http.get(lambda: _httpx.Client(timeout=remaining_budget(), limits=http_pool_limits()))
+                request_started = _time.monotonic()
                 with client.stream("POST", self._ENDPOINT, json=payload, headers=self._headers(), timeout=remaining_budget()) as resp:
                     if resp.status_code >= 400:
                         detail = resp.read().decode("utf-8", errors="replace")
@@ -1353,6 +1355,10 @@ class CodexResponsesModelClient:
                             continue
 
                         etype = ev.get("type", "")
+                        if (first_output_ms is None and etype in {
+                                "response.output_text.delta", "response.function_call_arguments.delta",
+                        } and isinstance(ev.get("delta"), str) and ev["delta"]):
+                            first_output_ms = round((_time.monotonic() - request_started) * 1000, 1)
                         if etype == "error":
                             completion = self._completion_metadata({"status": "failed", "error": ev})
                             break
@@ -1454,7 +1460,10 @@ class CodexResponsesModelClient:
                     block.setdefault("input_error", {"code": "incomplete_response",
                         "completion_reason": completion.get("reason")})
             stop_reason = "tool_use" if tool_blocks else "end_turn"
-            return {"stop_reason": stop_reason, "content": content_blocks, "completion": completion}
+            return {
+                "stop_reason": stop_reason, "content": content_blocks, "completion": completion,
+                **({"time_to_first_output_ms": first_output_ms} if first_output_ms is not None else {}),
+            }
 
         try:
             try:

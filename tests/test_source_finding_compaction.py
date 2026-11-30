@@ -39,6 +39,19 @@ def test_small_source_budget_keeps_facts_ahead_of_navigation_diagnostics():
     assert source==before
 
 
+def test_compacted_observations_keep_original_positions_after_omission():
+    source = source_bundle('records', count=3)
+    source['observations'][0]['quote'] = 'oversized ' * 900
+    source['observations'][1]['control_state'] = {'options': ['A', 'B']}
+    view = compact_source_observations(source, max_chars=2400)
+    for _ in range(3):
+        row = view['observations'][0]
+        assert row['native_observation_index'] == 1
+        assert row['value'] == source['observations'][1]['value']
+        assert row['control_state']['options_inspection_pointer'] == '/observations/1/control_state/options'
+        view = compact_source_observations(view, max_chars=2400)
+
+
 def program_output(*, arbitrary=False):
     sources=[source_bundle('vol'),source_bundle('宿泊')]
     value={'selected_a':sources[0],'selected_b':sources[1]}
@@ -102,3 +115,106 @@ def test_declared_sources_decoded_from_files_get_the_same_bounded_view():
     assert view['source_bundle_count']==2
     assert len(json.dumps(view,ensure_ascii=False))<=32000
     assert all(name+'-verified-0' in json.dumps(view,ensure_ascii=False) for name in ('vol','宿泊'))
+
+
+@pytest.mark.parametrize('budget', [8000, 2400, 80])
+def test_archived_findings_are_literal_or_remain_in_owned_receipt(budget):
+    from nullion.retained_work_context import _archive_source_findings, inspect_retained
+    from nullion.tools import ToolResult
+
+    original = program_output()
+    quote = original['value']['selected_b']['observations'][0]['quote']
+    receipt = ToolResult('owned-program', 'code_mode', 'completed', original)
+    output, omitted, pointers = _archive_source_findings(receipt, receipt.output, max_chars=budget)
+    assert omitted == [[]]
+    assert '/value/selected_b/observations' in pointers
+    assert '/native_observations/1/output/observations' in pointers
+    assert len(json.dumps(output, ensure_ascii=False)) <= budget
+    direct = ToolResult('owned-source', 'browser_run_task', 'completed', original['value']['selected_b'])
+    view, _, direct_pointers = _archive_source_findings(direct, direct.output, max_chars=budget)
+    assert direct_pointers == ['/observations']
+    if view is not None:
+        assert view['observations']
+        assert all(row['quote'] in {r['quote'] for r in direct.output['observations']} for row in view['observations'])
+    if budget == 8000:
+        assert quote in json.dumps(output, ensure_ascii=False)
+    window, = inspect_retained({'requests': [{'invocation_id': receipt.invocation_id,
+        'json_pointer': pointers[1] + '/0/quote'}]}, [receipt])['windows']
+    assert window['content'] == quote
+
+
+def test_omitting_an_oversized_finding_keeps_the_source_status_through_compaction():
+    source = source_bundle('vol', count=1)
+    source['report_status'] = 'completed'
+    source['observations'][0]['quote'] = 'Y' * 9000
+    for _ in range(2):
+        source = compact_source_observations(source, max_chars=2400)
+        assert source['report_status'] == 'blocked' and source['source_report_status'] == 'completed'
+        assert source['omitted_observation_count'] == 1 and source['observations'] == []
+
+
+def test_program_quote_references_require_an_exact_unique_completed_native_read():
+    from nullion.code_mode import _program_file_quote_references
+    from nullion.prompt_injection import model_security_envelope
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.tools import ToolResult
+
+    quotes = ('記録は08:30です。', 'Repeated in two files.', 'Repeated in this file.', 'Invented quote.',
+              'masked-fragment', '\\' * 1500)
+    source = {'result_kind': 'source_observations', 'observations': [{'quote': quote} for quote in quotes]}
+    files = [ToolResult('file-a', 'file_read', 'completed', {'content': '\n'.join(
+                (*quotes[:3], quotes[2], 'password=masked-fragment', quotes[5]))}),
+             ToolResult('file-b', 'file_read', 'completed', {'content': quotes[1]}),
+             ToolResult('file-c', 'file_read', 'failed', {'content': quotes[3]})]
+    ref, = _program_file_quote_references({'selected': source}, files)
+    assert ref['quote'] == quotes[0]
+    assert _resolve_excerpt_reference({'evidence_ref': ref['evidence_ref']}, files) == {
+        'invocation_id': 'file-a', 'json_pointer': '/content', 'value': quotes[0], 'offset': 0}
+    assert model_security_envelope('code_mode', {'native_evidence_refs': [ref]})['untrusted_tool_output'] is True
+
+
+def test_program_pdf_quote_references_independent_logical_extraction():
+    from nullion.code_mode import _program_file_quote_references
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.tools import ToolResult
+
+    quote = '項目-07-完了'
+    file = ToolResult('file-pdf', 'file_read', 'completed', {
+        'type': 'pdf', 'content': '項目-07-\n完了', 'logical_content': quote,
+    })
+    source = {'result_kind': 'source_observations', 'observations': [{'quote': quote}]}
+    ref, = _program_file_quote_references(source, [file])
+    assert _resolve_excerpt_reference({'evidence_ref': ref['evidence_ref']}, [file]) == {
+        'invocation_id': 'file-pdf', 'json_pointer': '/logical_content', 'value': quote, 'offset': 0,
+    }
+
+
+def test_pdf_quote_remains_ambiguous_across_physical_line_wraps():
+    from nullion.code_mode import _program_file_quote_references
+    from nullion.tools import ToolResult
+
+    quote = '項目-07-完了'
+    file = ToolResult('file-pdf', 'file_read', 'completed', {
+        'type': 'pdf', 'content': '項目-07-完了\n項目-07-\n完了',
+        'logical_content': '項目-07-完了\n項目-07-完了',
+    })
+    source = {'result_kind': 'source_observations', 'observations': [{'quote': quote}]}
+    assert _program_file_quote_references(source, [file]) == []
+
+
+def test_wrapped_pdf_model_payload_keeps_one_text_view_and_its_native_locator():
+    import json
+
+    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.tools import ToolResult
+
+    physical = '項目-07-\n完了'
+    logical = '項目-07-完了'
+    file = ToolResult('file-pdf', 'file_read', 'completed', {
+        'path': '/tmp/report.pdf', 'type': 'pdf', 'content': physical, 'logical_content': logical,
+    })
+    payload, _ = json.JSONDecoder().raw_decode(_tool_result_message_payload(file))
+    view = payload['output']
+    assert view['logical_content'] == logical
+    assert 'content' not in view and view['physical_text_pointer'] == '/content'
+    assert file.output['content'] == physical

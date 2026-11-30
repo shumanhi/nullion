@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from tests.browser_model_protocol import browser_schema_messages
 from tests.workflow_provider_protocol import workflow_provider_reply
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='container browser E2E')
@@ -19,11 +18,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
 ])
 @pytest.mark.parametrize('observed_snapshot',[False,True])
 def test_current_page_prerequisite_pauses_sdk_and_reaches_numbered_web_reply(tmp_path, monkeypatch, question, choices,observed_snapshot):
-    worker = os.environ.get('NULLION_BROWSER_USE_TEST_PYTHON')
-    if worker:
-        monkeypatch.setenv('NULLION_BROWSER_USE_PYTHON', worker)
-    else:
-        pytest.importorskip('browser_use')
+    pytest.importorskip('stagehand')
     from fastapi.testclient import TestClient
     from nullion import web_app
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -58,27 +53,20 @@ def test_current_page_prerequisite_pauses_sdk_and_reaches_numbered_web_reply(tmp
         def create(self, **kwargs):
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol is not None: return protocol
-            schemas = browser_schema_messages(kwargs)
-            if schemas:
+            names = {tool['name'] for tool in kwargs.get('tools', ())}
+            if 'record_browser_evidence' in names:
+                from tests.e2e.test_browser_evidence_repair_runtime import page_feedback
+
                 self.browser_calls += 1
                 assert self.browser_calls == 1, 'Required clarification must stop without another browser model pass'
-                captured = next(m['content'] for m in kwargs['messages']
-                    if isinstance(m.get('content'), str) and m['content'].startswith('Current captured page evidence'))
-                assert '10024 Martense Ave' in captured and '10024' in json.dumps(kwargs['messages'])
-                schema = json.loads(schemas[-1]['content'].split(': ', 1)[1])
-                # Source ids are supplied by the actual page capture, never synthesized by a mocked tool.
-                source = json.JSONDecoder().raw_decode(captured[captured.index('{'):])[0]
-                report = {'goal_status':'blocked', 'next_action':'user_input', 'observations':[],
-                    'blocker':'The suggested street does not establish the requested delivery area.',
-                    'user_input':{'reason':'constraint_mismatch', 'source_id':source['source_id'],
-                        'evidence_quote':'Choose an exact destination', 'question':question, 'options':choices}}
-                value = {'evaluation_previous_goal':'Captured required selection', 'memory':'Keep saved area',
-                         'next_goal':'Ask only for missing precision', 'action':[{'record_observations':report}]}
-                if 'thinking' in schema.get('properties', {}): value['thinking'] = 'Use the current captured prerequisite'
-                for key in ('current_plan_item','plan_update'):
-                    if key in schema.get('properties', {}): value[key] = None
-                return {'stop_reason':'tool_use', 'content':[{'type':'tool_use', 'id':'decision',
-                    'name':'browser_decision', 'input':value}]}
+                source = page_feedback(kwargs['messages'])
+                assert '10024 Martense Ave' in json.dumps(source, ensure_ascii=False)
+                report = {'goal_status': 'blocked', 'next_action': 'user_input', 'observations': [],
+                    'blocker': 'The suggested street does not establish the requested delivery area.',
+                    'user_input': {'reason': 'constraint_mismatch', 'source_id': source['source_id'],
+                        'evidence_quote': 'Choose an exact destination', 'question': question, 'options': choices}}
+                return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'decision',
+                    'name': 'record_browser_evidence', 'input': report}]}
             self.outer_calls += 1
             tools = {t['name'] for t in kwargs.get('tools', [])}
             if self.outer_calls == 1:

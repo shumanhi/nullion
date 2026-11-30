@@ -177,3 +177,109 @@ def test_scheduled_terminal_source_cleanup_does_not_ask_or_delete(tmp_path,monke
         assert not result.suspended_for_approval,result
         assert result.tool_results[-1].output['reason']=='runtime_source_retained'
         assert not runtime.store.list_approval_requests()
+
+
+@pytest.mark.parametrize('delivery_receipt', [True, False])
+def test_telegram_notice_keeps_its_subject_through_schedule_amendment_and_repeat_quote(tmp_path, monkeypatch, delivery_receipt):
+    import threading
+
+    from nullion import telegram_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.chat_operator import _remember_chat_turn
+    from nullion.config import load_settings
+    from nullion.messaging_adapters import PlatformDeliveryReceipt, record_platform_delivery_receipt
+    from nullion.tools import ToolRegistry
+    from datetime import datetime, UTC
+
+    runtime = isolate(tmp_path, monkeypatch)
+    runtime.active_tool_registry = ToolRegistry()
+    session = 'telegram:123'
+    unrelated = '別件の宝石店を調べて。'
+    runtime.process_conversation_message(conversation_id=session, chat_id='123', user_message=unrelated,
+        turn_id='unrelated-turn')
+    _remember_chat_turn(runtime, conversation_id=session, chat_id='123', user_message=unrelated,
+        assistant_reply='店はロサにあります。', conversation_turn_id='unrelated-turn')
+    notice = '光祭のチケット販売監視が終了しました。\n\n1. あと1時間\n2. あと2時間\n3. 停止'
+    if delivery_receipt:
+        assert record_platform_delivery_receipt(PlatformDeliveryReceipt(receipt_id='expiry', channel='telegram',
+            target_id='123', status='delivered', text_delivered=True, attachment_count=0, attachment_required=False,
+            unavailable_attachment_count=0, pending_attachment_count=0, request_id='tracker-expiry-notice',
+            message_id='42', created_at=datetime.now(UTC), delivered_text=notice))
+    first, amendment, point = '毎日一回、販売されるまで確認して。', 'やはり３か月。', 'これです。'
+    first_entered, first_release, revision_classified = threading.Event(), threading.Event(), threading.Event()
+    primary_payloads = {}
+
+    class Model:
+        def create(self, **kwargs):
+            messages = kwargs.get('messages') or ()
+            packet = json.dumps(messages, ensure_ascii=False)
+            system = str(kwargs.get('system') or '')
+            if 'allowed_target_indexes' in packet:
+                revision_classified.set()
+                return text(json.dumps({'relationship':'follow_up','effect':'revise','confidence':1,
+                                        'target_index':0,'target_is_explicit':True}))
+            if protocol := workflow_provider_reply(kwargs, completion=False):
+                return protocol
+            if not kwargs.get('tools'):
+                return text('{}')
+            for prompt in (point, amendment, first):
+                if prompt in packet:
+                    primary_payloads[prompt] = packet
+                    break
+            else:
+                return text('{}')
+            if prompt == first:
+                first_entered.set()
+                assert first_release.wait(6)
+                return text('最初の依頼を受け取りました。')
+            if prompt == amendment:
+                return text('光祭のチケットを毎日一回、３か月確認するご依頼です。')
+            return text('対象は光祭のチケットです。毎日一回、３か月の指定です。')
+
+    model = Model()
+    settings = load_settings(env={'NULLION_TELEGRAM_BOT_TOKEN':'123456:abcdefghijklmnopqrstuvwxyz',
+        'NULLION_TELEGRAM_OPERATOR_CHAT_ID':'123','NULLION_TELEGRAM_CHAT_ENABLED':'true'})
+    service = telegram_app.ChatOperatorService(runtime=runtime, settings=settings, bot_token=settings.telegram.bot_token,
+        operator_chat_id='123', model_client=model, agent_orchestrator=AgentOrchestrator(model_client=model))
+    replies = []
+
+    class Message:
+        def __init__(self, text, message_id, quote):
+            self.text, self.message_id = text, message_id
+            self.message_thread_id = 40
+            self.chat = SimpleNamespace(id=123, send_action=lambda **kwargs: asyncio.sleep(0))
+            self.reply_to_message = (SimpleNamespace(message_id=42, text=notice, caption=None,
+                message_thread_id=40, chat=self.chat,
+                from_user=SimpleNamespace(id=123456, is_bot=True, username='fixture')) if quote else None)
+
+        async def reply_text(self, value, **kwargs):
+            replies.append((self.message_id, value))
+            return SimpleNamespace(message_id=800+len(replies))
+
+    async def send(prompt, number, quote=False):
+        await service.on_message(SimpleNamespace(update_id=number, message=Message(prompt, number, quote)),
+                                 SimpleNamespace(bot=None))
+
+    async def scenario():
+        task = asyncio.create_task(send(first, 700, True))
+        try:
+            assert await asyncio.to_thread(first_entered.wait, 5)
+            edit = asyncio.create_task(send(amendment, 701))
+            assert await asyncio.to_thread(revision_classified.wait, 4)
+            first_release.set()
+            await asyncio.gather(task, edit)
+            await send(point, 702, True)
+        finally:
+            first_release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+    turns = {row['turn_id']:row for row in runtime.store.list_recent_conversation_events(
+        session, event_type='conversation.turn_recorded', limit=8)}
+    assert turns['telegram-update:700'].get('parent_turn_id') is None
+    assert turns['telegram-update:701']['parent_turn_id'] == 'telegram-update:700'
+    assert turns['telegram-update:702']['parent_turn_id'] == 'telegram-update:701'
+    assert 'reply_references' in primary_payloads[amendment] and '光祭' in primary_payloads[amendment]
+    assert '光祭' in primary_payloads[point] and amendment in primary_payloads[point] and first in primary_payloads[point]
+    assert any(number == 702 and '光祭' in message and '毎日一回' in message and '３か月' in message
+               for number, message in replies), replies

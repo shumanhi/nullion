@@ -35,9 +35,14 @@ class RuntimeDouble:
         actor: str,
         reason: str,
         decision_mode: str | None = None,
+        expected_approval=None,
+        reconsider_denied: bool = False,
     ):
         approval = self.store.get_approval_request(approval_id)
         assert approval is not None
+        assert expected_approval == approval
+        if approval.status is ApprovalStatus.DENIED:
+            assert reconsider_denied
         approved = replace(
             approval,
             status=ApprovalStatus.APPROVED,
@@ -216,7 +221,7 @@ def test_approved_request_is_idempotent_and_denied_request_requires_explicit_red
     second = approve_request_with_mode(runtime, approval.approval_id, mode="run", source="web")
 
     assert first.approval.approval_id == approval.approval_id
-    assert second.mode == "run"
+    assert second.mode == "always"
     assert runtime.store.list_boundary_permits() == []
     assert len(runtime.store.list_boundary_policy_rules()) == 1
 

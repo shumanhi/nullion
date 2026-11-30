@@ -28,7 +28,9 @@ def test_telegram_callback_keeps_native_web_final_through_projection_retry_and_p
     monkeypatch.setenv('NULLION_CODE_MODE','off')
     runtime,registry,workspace = terminal_runtime(tmp_path,monkeypatch)
     mirror = chat_store.ChatStore(tmp_path/'chat.db',key_path=tmp_path/'chat.key')
-    monkeypatch.setattr(chat_store,'get_chat_store',lambda:mirror)
+    # Substitute the store without binding a fake factory into modules
+    # that are imported lazily during approval handling.
+    monkeypatch.setattr(chat_store,'_store',mirror)
     conversation,source_turn = 'web:review','original-web-turn'
     prompt = '選択した一時ファイルを削除してください。' if snapshot else 'Remove the selected disposable file.'
     selected = workspace/'選択した一時ファイル.txt';selected.write_text('owned bytes')

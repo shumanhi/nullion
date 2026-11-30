@@ -5462,8 +5462,10 @@ def test_completion_review_artifact_evidence_extracts_xlsx_and_pdf_text(
 
 
 
-def test_agent_turn_graph_retries_one_model_timeout_before_completing() -> None:
+def test_agent_turn_graph_retries_one_model_timeout_before_completing(monkeypatch) -> None:
     from nullion.model_clients import ModelClientTimeoutError
+
+    monkeypatch.delenv("NULLION_AGENT_MODEL_TIMEOUT_SECONDS", raising=False)
 
     class Client:
         def __init__(self) -> None:
@@ -5491,7 +5493,7 @@ def test_agent_turn_graph_retries_one_model_timeout_before_completing() -> None:
 
     assert result.final_text == "Recovered."
     assert len(client.calls) == 2
-    assert client.calls[0]["timeout"] == 45.0
+    assert client.calls[0]["timeout"] == 60.0
     assert "text_delta_callback" not in client.calls[1]
 
 

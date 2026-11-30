@@ -133,7 +133,7 @@ def test_admin_private_host_permission_is_scoped_to_worker_without_mutating_poli
         with pytest.raises(BrowserPolicyViolation):active.check_url('https://denied.example.test/')
         return {'artifact_paths':[],'report_status':'partial'}
     async def inline(task,**kwargs):return received(task,**kwargs)
-    monkeypatch.setattr(adapter,'run_browser_task',inline)
+    monkeypatch.setattr('nullion.plugins.browser_plugin.stagehand_adapter.run_stagehand_task',inline)
     monkeypatch.setattr(worker,'run_isolated_browser_task',received)
     handle=browser_task_handler(lambda:object(),policy)
     result=handle(ToolInvocation('admin','browser_run_task','admin-fixture',{'task':'比較','url':'http://127.0.0.1/local'}))
@@ -404,7 +404,7 @@ os._exit(0)
     def launch(args, **kwargs):
         return original([sys.executable, str(program), *args[-2:], str(marker)], **kwargs)
     monkeypatch.setattr(worker.subprocess, 'Popen', launch)
-    monkeypatch.setenv('NULLION_BROWSER_USE_PYTHON', sys.executable)
+    monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', sys.executable)
     results = []
     failures = []
     def run():
@@ -463,8 +463,8 @@ def test_worker_cancellation_targets_only_its_owned_process_tree(monkeypatch):
 
 def test_installer_environment_is_discovered_per_lane_without_model_calls(tmp_path, monkeypatch):
     from nullion.plugins.browser_plugin.browser_use_adapter import browser_use_available, browser_use_python
-    from nullion.plugins.browser_plugin.browser_use_setup import worker_python
-    monkeypatch.delenv('NULLION_BROWSER_USE_PYTHON', raising=False)
+    from nullion.plugins.browser_plugin.stagehand_setup import worker_python
+    monkeypatch.delenv('NULLION_STAGEHAND_PYTHON', raising=False)
     monkeypatch.setenv('NULLION_HOME', str(tmp_path))
     installed = worker_python(tmp_path)
     installed.parent.mkdir(parents=True)
@@ -472,12 +472,12 @@ def test_installer_environment_is_discovered_per_lane_without_model_calls(tmp_pa
     installed.chmod(0o700)
     assert browser_use_python() == str(installed)
     assert browser_use_available()
-    monkeypatch.setenv('NULLION_BROWSER_USE_PYTHON', str(tmp_path / 'missing'))
+    monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', str(tmp_path / 'missing'))
     assert not browser_use_available(), 'An explicit broken override must not silently change environments'
 
 
 def test_setup_installs_only_worker_dependencies_and_validates_browser(tmp_path, monkeypatch):
-    from nullion.plugins.browser_plugin import browser_use_setup as setup
+    from nullion.plugins.browser_plugin import stagehand_setup as setup
     calls = []
     monkeypatch.setattr(setup.subprocess, 'run', lambda args, **kw: calls.append((args, kw)))
     result = setup.install_worker(tmp_path)
@@ -601,7 +601,7 @@ def test_on_demand_visual_inspection_cannot_write_or_attach_an_extra_file():
 
 
 @pytest.mark.parametrize('state',['completed','failed','choice','read'])
-def test_explicit_interaction_continues_after_successful_native_preflight_only(monkeypatch,state):
+def test_first_adaptive_call_returns_preflight_without_starting_worker(monkeypatch,state):
     from nullion.plugins.browser_plugin import browser_use_adapter as adapter
     from nullion.plugins.browser_plugin import browser_use_worker as worker
     from nullion.tools import ToolResult
@@ -623,9 +623,90 @@ def test_explicit_interaction_continues_after_successful_native_preflight_only(m
         'execution_kind':'read' if state=='read' else 'adaptive_interaction',
         'interaction_reason':'Use the observed form controls'})
     result=browser_task_handler(lambda:object(),BrowserPolicy(),read_preflight=read)(inv)
-    assert len(calls)==(1 if state=='completed' else 0)
-    if state=='completed':assert result.output['native_preflight']['adaptive_browser_started'] is True
-    else:assert result.output['strategy']['adaptive_browser_started'] is False
+    assert not calls
+    assert result.status == ('failed' if state == 'failed' else 'completed')
+    assert result.output['strategy']['adaptive_browser_started'] is False
+
+
+
+@pytest.mark.parametrize("change", [None, "excerpt", "quote", "request", "principal", "page", "mutation"])
+def test_native_browser_input_requires_current_page_evidence(change):
+    from dataclasses import replace
+    from nullion.plugins.browser_plugin.browser_reads import BrowserReadFirstPolicy
+    from nullion.tools import ToolResult
+
+    url = "https://example.test/"
+    evidence = "人数を選択してください"
+    invoke = ToolInvocation("choice", "browser_run_task", "operator", {
+        "task": "空き状況", "url": url, "execution_kind": "clarify",
+        "user_input": {"reason": "missing_parameter", "evidence_quote": evidence,
+                       "question": "何名ですか？", "options": ["2名", "3名"]},
+    }, flow_context={"request_id": "this-request"})
+    policy = BrowserReadFirstPolicy()
+    if change == "excerpt":
+        policy.remember_input_excerpt(replace(invoke, invocation_id="source", tool_name="browser_snapshot"), url, evidence)
+        assert not policy.read_result(invoke, url), "An excerpt cannot replace a complete native page read"
+    else:
+        policy.remember_result(invoke, ToolResult("source", "browser_read_pages", "completed", {
+            "pages": [{"page_url": url}],
+            "documents": [{"url": url, "text": evidence}],
+        }))
+    if change == "quote":
+        invoke.arguments["user_input"]["evidence_quote"] = "確認済み"
+    elif change == "request":
+        invoke = replace(invoke, flow_context={"request_id": "other-request"})
+    elif change == "principal":
+        invoke = replace(invoke, principal_id="other-principal")
+    elif change == "page":
+        invoke.arguments["url"] = url + "other"
+    elif change == "mutation":
+        policy.invalidate_reads(invoke)
+    handler = browser_task_handler(lambda: pytest.fail("Clarification must never load a browser model"),
+                                   BrowserPolicy(), read_policy=policy)
+    result = handler(invoke)
+    if change in (None, "excerpt"):
+        assert result.output["source_invocation_id"] == "source"
+        assert [option["number"] for option in result.output["recovery_options"]] == [1, 2]
+    else:
+        assert result.status == "failed"
+        assert result.output["reason"] == "browser_input_evidence_unverified"
+
+
+def test_same_request_does_not_reopen_worker_after_page_capture_stalls(monkeypatch):
+    from dataclasses import replace
+    from nullion.plugins.browser_plugin import browser_use_adapter as adapter, browser_use_worker
+    from nullion.plugins.browser_plugin.browser_reads import BrowserReadFirstPolicy
+
+    policy = BrowserReadFirstPolicy()
+    calls = []
+    def worker(task, **kwargs):
+        calls.append(task.url)
+        return {"report_status": "partial", "failure_reason": "browser_page_capture_stalled",
+                "observations": [{"value": "verified finding"}], "artifact_paths": []}
+    monkeypatch.setattr(adapter, "browser_use_python", lambda: "/worker")
+    monkeypatch.setattr(browser_use_worker, "run_isolated_browser_task", worker)
+    request = ToolInvocation("start", "browser_run_task", "operator", {
+        "task": "空き状況", "url": "https://example.test/a", "execution_kind": "adaptive_interaction",
+        "interaction_reason": "The captured control requires interaction.",
+    }, flow_context={"request_id": "req"})
+    handler = browser_task_handler(object, BrowserPolicy(), read_policy=policy)
+    assert handler(request).output["observations"] == [{"value": "verified finding"}]
+    duplicate = handler(replace(request, invocation_id="duplicate"))
+    assert duplicate.status == "failed" and duplicate.output["executed"] is False
+    assert calls == ["https://example.test/a"]
+    handler(replace(request, invocation_id="different-url", arguments={**request.arguments, "url": "https://example.test/b"}))
+    handler(replace(request, invocation_id="different-request", flow_context={"request_id": "other"}))
+    assert calls == ["https://example.test/a", "https://example.test/b", "https://example.test/a"]
+
+
+def test_browser_snapshot_model_view_keeps_bounded_instructions():
+    from nullion.agent_orchestrator import _compact_browser_snapshot_for_model_context
+
+    prerequisites = "空き時間を見るには人数を選択してください。"
+    snapshot = {"page_text_excerpt": prerequisites + "A" * 2500, "elements": []}
+    view = _compact_browser_snapshot_for_model_context({"snapshot": snapshot})
+    assert view["page_text_excerpt"].startswith(prerequisites)
+    assert len(view["page_text_excerpt"]) == 1800
 
 
 def test_partial_report_does_not_finish_with_a_pending_required_control(tmp_path,monkeypatch):
@@ -728,3 +809,25 @@ def test_implicit_repair_feedback_does_not_repeat_a_select_catalog():
     preview, = content["current_page"]["controls"]
     assert preview["selected_options"] == [{"text": "B", "selected": True}] and "options" not in preview
     assert result.include_extracted_content_only_once is True and "source_id=1" in result.long_term_memory
+
+
+def test_interaction_stall_resets_for_same_url_state_and_new_findings():
+    from nullion.plugins.browser_plugin.browser_use_adapter import _BrowserStepProgress
+
+    guard = _BrowserStepProgress()
+    page = {'url': 'https://example.test/details', 'text': '確認',
+            'controls': [{'role': 'option', 'selected': False}], 'viewport': [0, 0, 800, 600]}
+    action = [{'wait': {'seconds': 1}}]
+    assert not guard.stalled(page, action, 0)
+    assert not guard.stalled(page, action, 0)
+    page['controls'][0]['selected'] = True
+    assert not guard.stalled(page, action, 0)
+    assert not guard.stalled(page, action, 0)
+    page['viewport'] = [0, 100, 800, 600]
+    assert not guard.stalled(page, action, 0)
+    assert not guard.stalled(page, action, 0)
+    assert not guard.stalled(page, action, 1)
+    assert not guard.stalled(page, action, 1)
+    assert guard.stalled(page, action, 1)
+    nested_scroll = [{'scroll': {'down': True, 'index': 2}}]
+    assert all(not guard.stalled(page, nested_scroll, 1) for _ in range(4))

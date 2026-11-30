@@ -220,7 +220,11 @@ Use `cdp` only when you intentionally want to attach to an existing browser
 already running with remote debugging enabled. The default CDP endpoint is
 `http://127.0.0.1:9222`; this avoids `localhost` resolving to `::1` on macOS.
 
-Use `playwright` for a clean headless Chromium session.
+Use `playwright` for a clean headless Chromium session. To reuse an existing
+sign-in, open the configured managed browser from Nullion and sign in there.
+Its tabs share the managed session. The optional Stagehand worker uses that
+session in Auto or CDP mode. See the [browser guide](../src/nullion/plugins/browser_plugin/README.md)
+for setup and troubleshooting.
 
 If Open agent browser says it cannot connect to an existing browser on
 `http://127.0.0.1:9222`, either switch Browser mode to Auto visible browser or

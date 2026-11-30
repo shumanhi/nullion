@@ -1,7 +1,6 @@
-"""Actual SDK actions must expose extracted DOM values to the next model step."""
-from tests.browser_model_protocol import browser_schema_messages
+"""Retain verified Stagehand evidence when the report remains incomplete."""
 from tests.workflow_provider_protocol import workflow_provider_reply
-import json, os, threading, time
+import os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker browser boundary E2E")
@@ -12,8 +11,8 @@ def test_completed_sdk_history_is_auditable_after_step_limit(tmp_path, monkeypat
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    worker = os.environ.get("NULLION_BROWSER_USE_TEST_PYTHON", "/tmp/nullion-browser-sdk/bin/python")
-    if not __import__("pathlib").Path(worker).is_file(): pytest.skip("Installed SDK worker required")
+    pytest.importorskip('stagehand')
+    worker = sys.executable
     for key, value in {"NULLION_HOME":str(tmp_path), "NULLION_BROWSER_BLOCK_PRIVATE":"false", "NULLION_BROWSER_HEADLESS":"true", "NULLION_BROWSER_USE_SANDBOX":"false", "ANONYMIZED_TELEMETRY":"false"}.items(): monkeypatch.setenv(key, value)
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
     monkeypatch.delenv("NULLION_BROWSER_USE_CDP_URL", raising=False)
@@ -37,24 +36,18 @@ def test_completed_sdk_history_is_auditable_after_step_limit(tmp_path, monkeypat
             except Exception as exc:self.errors.append(repr(exc));raise
         def _create(self, **kwargs):
             self.calls += 1
-            schema_message = browser_schema_messages(kwargs)[0]['content']
-            schema = json.loads(schema_message.split(": ", 1)[1])
+            names = {tool["name"] for tool in kwargs["tools"]}
+            assert "record_browser_evidence" in names and self.calls <= 3
+            if self.calls == 3:
+                assert names == {"record_browser_evidence"}
+            observations = [{"label": "Unsupported price", "value": "$99", "quote": "Total $99",
+                "source_url": url, "semantic_role": "attribute"}]
             if self.calls == 1:
-                action = {"record_observations":{"goal_status":"partial", "next_action":"alternative_source", "observations":[
-                    {"label":"Item price", "value":"$37", "quote":"Total $37", "source_url":url,"semantic_role":"attribute"}],
-                    "unknowns":["An additional field was not displayed"], "blocker":None}}
-            else:
-                assert self.calls <= 3
-                # A valid schema with an unsupported quote must be rejected by
-                # the real evidence controller, retaining the earlier $37.
-                action = {"done":{"data":{"goal_status":"answered", "next_action":"report", "observations":[
-                    {"label":"Unsupported price", "value":"$99", "quote":"Total $99", "source_url":url,"semantic_role":"attribute"}],
-                    "unknowns":[], "blocker":None}, "success":True}}
-            value = {"evaluation_previous_goal":"Page read", "memory":"Retain the captured item", "next_goal":"Return findings", "action":[action]}
-            if "thinking" in schema.get("properties", {}): value["thinking"] = "Use captured fields"
-            for key in ("current_plan_item", "plan_update"):
-                if key in schema.get("properties", {}): value[key] = None
-            return {"stop_reason":"end_turn", "content":[{"type":"text", "text":json.dumps(value)}]}
+                observations.insert(0, {"label": "Item price", "value": "$37", "quote": "Total $37",
+                    "source_url": url, "semantic_role": "attribute"})
+            return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": str(self.calls),
+                "name": "record_browser_evidence", "input": {"goal_status": "partial", "next_action": "report",
+                    "observations": observations, "unknowns": ["An additional field was not displayed"]}}]}
     model = Model(); started = time.monotonic()
     try:
         result = run_isolated_browser_task(BrowserTask(task=prompt, url=url, max_steps=2), client=model, principal_id="web:sdk-fields", policy=BrowserPolicy(), timeout=0.02 if interrupt else 45, python=worker)
@@ -64,11 +57,11 @@ def test_completed_sdk_history_is_auditable_after_step_limit(tmp_path, monkeypat
             assert result["execution_audit"]["url_inventory_complete"] is False,result
             assert result["report_status"] in {"blocked","partial"},result
             return
-        assert 2 <= model.calls <= 3 and result["report_status"] == "partial",result
+        assert model.calls == 3 and result["report_status"] == "partial",result
         assert any(row["value"]=="$37" for row in result["observations"]),result
         assert all(row["value"]!="$99" for row in result["observations"]),result
-        assert result["blocker"] and result["rejected_observations"]>=1,result
-        assert result["execution_audit"]["complete"] is True,result
+        assert result["rejection_counts"]["quote_not_captured"] == 3,result
+        assert result["execution_audit"]["complete"] is False,result
         assert result["execution_audit"]["read_only_actions_only"] is True,result
         assert url in result["execution_audit"]["visited_urls"]
         assert time.monotonic()-started < 35

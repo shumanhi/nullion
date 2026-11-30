@@ -19,6 +19,17 @@ class ApprovalStatus(str, Enum):
     DENIED = "denied"
 
 
+class ApprovalDecisionBusy(ValueError):
+    """Storage did not commit a decision, so the same review can be retried."""
+
+    def __init__(self):
+        super().__init__("The decision could not be saved because storage is busy. Try the same decision again.")
+
+
+class ApprovalDecisionConflict(ValueError):
+    """The saved review differs from the one the operator chose."""
+
+
 @dataclass(slots=True)
 class ApprovalRequest:
     approval_id: str

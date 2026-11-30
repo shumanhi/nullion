@@ -3,13 +3,18 @@ from tests.workflow_provider_protocol import workflow_provider_reply, fixture_so
 import copy
 import json
 import os
+from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1', reason='Docker E2E only')
 
 
-@pytest.mark.parametrize('prompt', ['Send a screenshot of this page.', 'Envía una captura de esta página.', 'このページのスクリーンショットを送ってください。'])
-def test_browser_source_composition_knows_verified_deliverable_exists(tmp_path, monkeypatch, prompt):
+@pytest.mark.parametrize('prompt, readback', [
+    ('Send a screenshot of this page.', False),
+    ('Envía una captura de esta página.', True),
+    ('このページのスクリーンショットを送ってください。', False),
+])
+def test_browser_source_composition_knows_verified_deliverable_exists(tmp_path, monkeypatch, prompt, readback):
     from fastapi.testclient import TestClient
     from PIL import Image, ImageDraw
     from nullion import web_app, chat_store
@@ -17,7 +22,7 @@ def test_browser_source_composition_knows_verified_deliverable_exists(tmp_path, 
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.plugins.browser_plugin import register_browser_tools, browser_use_worker
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.tools import ToolRegistry
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
     from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END
     monkeypatch.setenv('HOME',str(tmp_path));monkeypatch.setenv('NULLION_HOME',str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE',str(tmp_path/'missing.env'))
@@ -71,19 +76,68 @@ def test_browser_source_composition_knows_verified_deliverable_exists(tmp_path, 
                     'points':[],'limitation_ids':[],'summary_point_indices':[]})
             if not names and system:return text('{}')
             self.phase+=1
-            if self.phase==1:return tool('request_tool_scope',{'capabilities':['web'],'tool_names':['browser_run_task'],
-                'required_tool_names':['browser_run_task'],'artifact_extensions':['.png'],
-                'source_artifact_delivery_requested':True,'source_artifact_request_evidence':prompt})
+            if self.phase==1:return tool('request_tool_scope', {
+                'capabilities': ['web', 'local_files'] if readback else ['web'],
+                'tool_names': ['browser_run_task', 'file_read'] if readback else ['browser_run_task'],
+                'required_tool_names': ['browser_run_task'], 'artifact_extensions': ['.png'],
+                'source_artifact_delivery_requested': True, 'source_artifact_request_evidence': prompt,
+                **({'required_outcomes': [{'id': 'capture', 'kind': 'artifact', 'description': prompt}]}
+                   if readback else {})})
             if self.phase==2: return tool('browser_run_task',{'task':prompt,'url':'https://example.com/'})
-            return text('Attached the screenshot of Fixture page.')
+            if readback and self.phase==3:
+                receipt = next(json.JSONDecoder().raw_decode(block['content'][0]['text'])[0]
+                               for message in kw['messages'] for block in message['content']
+                               if block.get('type') == 'tool_result' and block.get('tool_use_id') == 'browser_run_task')
+                self.capture_receipt = receipt['invocation_id']
+                self.capture_path = receipt['output']['artifact_paths'][0]
+                return tool('file_read', {'path': self.capture_path})
+            if readback and self.phase==4:
+                result = tool('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'capture', 'status': 'verified', 'evidence': [{
+                        'invocation_id': self.capture_receipt, 'json_pointer': '/artifact_paths/0',
+                        'value': self.capture_path}]}]})
+                result['content'][0]['id'] = 'capture-outcome'
+                return result
+            if readback:
+                self.last_prompt = [block.get('text', '')[:700]
+                                    for message in kw['messages'][-3:] for block in message['content']
+                                    if block.get('type') == 'text']
+            return text('Attached the screenshot of Fixture page.'
+                        + ('\nMEDIA:' + self.capture_path if readback else ''))
     model=Provider();runtime=bootstrap_persistent_runtime(tmp_path/'runtime.db');runtime.model_client=model
-    registry=ToolRegistry();register_browser_tools(registry,policy=BrowserPolicy(),model_client_getter=lambda:model)
+    registry=ToolRegistry(filesystem_allowed_roots=[tmp_path]);register_browser_tools(registry,policy=BrowserPolicy(),model_client_getter=lambda:model)
+    if readback:
+        def read_selected_file(invocation):
+            path = Path(invocation.arguments['path'])
+            assert path.read_bytes() == source.read_bytes()
+            return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {
+                'path': str(path), 'artifact_descriptors': [
+                {'path': str(path), 'extension': '.png', 'role': 'deliverable',
+                 'origin': 'existing_workspace_artifact'}]})
+        registry.register(ToolSpec('file_read', 'Inspect the selected file', ToolRiskLevel.LOW,
+                                   ToolSideEffectClass.READ, False, 5), read_selected_file)
     with TestClient(web_app.create_app(runtime,orchestrator=AgentOrchestrator(model_client=model),registry=registry)) as client:
         response=client.post('/api/chat',json={'text':prompt,'conversation_id':'web:receipt'})
         assert response.status_code==200,response.text
-        data=response.json();assert 'Attached the screenshot' in data['text'],data
+        data = response.json()
+        if readback and 'Attached the screenshot' not in data['text']:
+            for event in runtime.store.list_conversation_events('web:receipt'):
+                if event.get('event_type') == 'conversation.chat_turn':
+                    pytest.fail(json.dumps([(r['tool_name'],r['status'],{
+                        k:r.get('output',{}).get(k) for k in ('reason','request_outcomes','outcome_validation_errors','artifact_paths')
+                        if k in r.get('output',{})}) for r in event['tool_results']],ensure_ascii=False)
+                        + repr(getattr(model, 'last_prompt', ())))
+        assert 'Attached the screenshot' in data['text'],data
         assert len(data['artifacts'])==1 and not model.receipt_seen and not model.reviewed,data
         # Prepared receipt bytes, rather than an optional editor call, prove
         # this capture was delivered. The next assertion checks the real route.
         delivered=client.get(data['artifacts'][0]['url']);assert delivered.status_code==200
         assert delivered.content==source.read_bytes()
+        if readback:
+            turn = next(event for event in reversed(runtime.store.list_conversation_events('web:receipt'))
+                        if event['event_type'] == 'conversation.chat_turn')
+            assert any(row['tool_name'] == 'file_read' and row['status'] == 'completed'
+                       for row in turn['tool_results']), [
+                (row.get('tool_name'), row.get('status'), row.get('output', {}).get('reason'))
+                for row in turn['tool_results']]
+            assert turn['response_fulfilled'] is True, turn

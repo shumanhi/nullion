@@ -1436,6 +1436,16 @@ def test_model_probe_extracts_terminal_auth_details() -> None:
     assert details["terminal"] is True
 
 
+def test_model_error_details_preserve_http_status_from_response() -> None:
+    from types import SimpleNamespace
+    from nullion.health_probes import _model_probe_error_details
+
+    error = RuntimeError("The gateway returned an error.")
+    error.response = SimpleNamespace(status_code=504)
+
+    assert _model_probe_error_details(error)["http_status"] == 504
+
+
 def test_model_probe_uses_a_valid_bounded_completion_budget() -> None:
     from nullion.health_probes import make_model_api_probe
 

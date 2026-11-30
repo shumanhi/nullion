@@ -149,7 +149,7 @@ def test_live_stage_research_then_artifact_preserves_source_and_delivers_file(li
     from tests.e2e.test_live_stage_web_matrix import catalogue
     root = os.environ['NULLION_LIVE_STAGE_ARTIFACT_ROOT']
     response, turn, elapsed = _submit(live_web,
-        'Read https://example.com and verify its title and description. Then create a compact, standalone HTML '
+        'Read https://www.iana.org/about and verify its title and what IANA maintains. Then create a compact, standalone HTML '
         'report containing those verified facts and a link to that source. '
         'Save and attach the HTML file at '+root+'/source-report.html. No account access is needed.', timeout=240)
     results = turn.get('tool_results') or []
@@ -159,11 +159,11 @@ def test_live_stage_research_then_artifact_preserves_source_and_delivers_file(li
     assert len(artifacts) == 1 and catalogue._artifact_name(artifacts[0]).endswith('.html'), response
     data, _ = catalogue._artifact_bytes(live_web[5], artifacts[0], timeout=30)
     text = data.decode('utf-8').lower()
-    assert 'example domain' in text, text
+    assert 'iana' in text and 'registr' in text, text
     report = live_web[0].context.new_page()
     try:
         report.set_content(data.decode('utf-8'))
-        assert report.locator('a[href="https://example.com/"], a[href="https://example.com"]').count() >= 1
+        assert report.locator('a[href="https://www.iana.org/about"], a[href="https://www.iana.org/about/"]').count() >= 1
         report.screenshot(path=str(Path(os.environ['NULLION_LIVE_EVIDENCE_DIR'])/'source-report-rendered.png'))
     finally:
         report.close()

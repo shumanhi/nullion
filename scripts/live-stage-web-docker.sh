@@ -14,6 +14,7 @@ CONTAINER="nullion-live-web-$(date +%s)-$$"
 [[ "${NULLION_LIVE_STAGE_E2E:-}" == "1" ]] || { echo 'Set NULLION_LIVE_STAGE_E2E=1 to run live stage requests.' >&2; exit 2; }
 [[ "${STAGE_HOME}" == "${HOME}/.nullion-stage" ]] || { echo 'Native evidence reader requires the standard stage home.' >&2; exit 2; }
 mkdir -p "${OUTPUT}"
+printf '%s\n' "${BROWSER_SNAPSHOT}" > "${OUTPUT}/browser-config.sha256"
 TIMING_HISTORY="${SUITE_ROOT}/.e2e-artifacts/test-performance"
 mkdir -p "${TIMING_HISTORY}"
 TEST_REVISION="$(git -C "${SUITE_ROOT}" rev-parse HEAD 2>/dev/null || true)"

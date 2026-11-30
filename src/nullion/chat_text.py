@@ -9,10 +9,25 @@ from __future__ import annotations
 
 import re
 import json
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 
 WORKING_ACK_SUMMARY = "On it! Feel free to send other tasks — I can handle multiple at once."
 WORKING_ACK_TEXT = "⌛ " + WORKING_ACK_SUMMARY
+_PRESERVE_MARKDOWN_TABLES = ContextVar("preserve_markdown_tables", default=False)
+
+
+def preserve_markdown_tables(function):
+    """Keep authored tables on a surface with a native table renderer."""
+    @wraps(function)
+    def render(*args, **kwargs):
+        token = _PRESERVE_MARKDOWN_TABLES.set(True)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _PRESERVE_MARKDOWN_TABLES.reset(token)
+    return render
 
 
 @dataclass(frozen=True)
@@ -529,7 +544,7 @@ def structured_user_message(value: dict, *, diagnostics=None, preferences=None) 
 
 
 _ROLE_ICONS = {'email':'✉️', 'calendar':'📅', 'update':'🔔', 'report':'📊',
-               'success':'✅', 'warning':'⚠️', 'error':'⚠️', 'scheduled':'⏰'}
+               'success':'✅', 'warning':'⚠️', 'error':'❌', 'scheduled':'⏰', 'doctor':'🩺'}
 _ROLE_ICON_PREFIXES = tuple(icon + ' ' for icon in _ROLE_ICONS.values())
 
 
@@ -555,7 +570,9 @@ def apply_presentation_preferences(text: str, *, preferences=None, message_kind=
 
 def _apply_presentation_style(text: str, *, preferences=None, message_kind=None) -> str:
     from nullion.redaction import redact_text
-    text = make_markdown_tables_chat_readable(redact_text(text))
+    text = redact_text(text)
+    text = (_expand_compacted_table_lines(text) if _PRESERVE_MARKDOWN_TABLES.get()
+            else make_markdown_tables_chat_readable(text))
     prefs = _presentation_preferences(preferences)
     if getattr(prefs, 'markdown_style', 'light') == 'plain':
         def plain_prose(value):
@@ -576,6 +593,8 @@ def _apply_presentation_style(text: str, *, preferences=None, message_kind=None)
         heading = re.match(r'^(#{1,6}[ \t]+)', text)
         if heading:
             return text[:heading.end()] + prefix + text[heading.end():]
+        if _PRESERVE_MARKDOWN_TABLES.get() and text.lstrip().startswith('|'):
+            return prefix.rstrip() + '\n\n' + text
         return prefix + text
     return text
 
@@ -703,6 +722,14 @@ def _render_table_as_list(header: list[str], rows: list[list[str]]) -> list[str]
             for label, value in parts[1:]:
                 rendered.append(f"{label + ': ' if label else ''}{value}")
     return rendered
+
+
+def render_captured_data_table(headers: tuple[str, str], rows: list[tuple[str, str]]) -> str:
+    """Keep one canonical table until the platform selects a representation."""
+    def row_line(values: tuple[str, str]) -> str:
+        return "| " + " | ".join(value.replace("|", "｜") for value in values) + " |"
+
+    return "\n".join((row_line(headers), "| --- | --- |", *(row_line(row) for row in rows)))
 
 
 def make_markdown_tables_chat_readable(text: str) -> str:

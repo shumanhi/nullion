@@ -454,7 +454,8 @@ def _coalesce_inspection_windows(entries):
     return selected
 
 
-def retained_review_inspections(cache, *, results, references=None, max_chars=RETAINED_INSPECTION_CHAR_BUDGET):
+def retained_review_inspections(cache, *, results, references=None, max_chars=RETAINED_INSPECTION_CHAR_BUDGET,
+                                adjacent_starts=()):
     """Re-read same-request windows only while their complete source is unchanged.
 
     Callers scope this cache to their existing request/contract identity. Stored
@@ -499,8 +500,19 @@ def retained_review_inspections(cache, *, results, references=None, max_chars=RE
             share = remaining // (len(requests) - position)
             lengths[index] = min(requests[index]['length'], share)
             remaining -= lengths[index]
-        requests = [{**row, 'length': lengths[index]} for index, row in enumerate(requests)
-                    if lengths[index] > 0]
+        bounded = []
+        adjacent_starts = set(adjacent_starts)
+        for index, row in enumerate(requests):
+            length = lengths[index]
+            if not length:
+                continue
+            offset, end = row['offset'], row['offset'] + row['length']
+            if (row['invocation_id'], row['json_pointer'], end) in adjacent_starts:
+                # Keep the prior data alongside the fresh continuation when
+                # there is only room for a slice of the previous window.
+                offset = end - length
+            bounded.append({**row, 'offset': offset, 'length': length})
+        requests = bounded
     try:
         windows = inspect_review_evidence(requests, results=results, references={}, visible_ids=set(by_id),
             _char_budget=budget)
@@ -536,6 +548,13 @@ WORKFLOW_REASONING_INSTRUCTION = (
     "using permitted capabilities and preserve completed actions rather than repeating them. "
     "A clarification answer supplies a parameter for the whole selected request; it does not replace "
     "that request with only the latest parameter or only one deliverable. Finish all requested components. "
+    "For scoped tool work, declare required_outcomes with stable IDs using request_tool_scope. "
+    "For a requested prose summary or explanation, declare the source facts needed for it and write the "
+    "summary or explanation in the public answer. Presentation and wording belong in the answer. "
+    "Keep research-budget questions separate. Use the scope's request_outcomes state and "
+    "record outcome_updates from exact native output fields before finishing. Preserve all named subjects "
+    "through follow-ups. A pending exact action can cite its expected receipt so approval continuation "
+    "can resolve it without repeating the action. Do not add scope or bookkeeping calls to plain chat. "
     "When generating files with terminal_exec, declare output_paths for every intended deliverable and "
     "use its returned artifact receipts. A filename in stdout or a successful file read is not delivery. "
     "For an action needing confirmation, prepare its complete arguments through the native approval "
@@ -567,8 +586,8 @@ def deferred_execution_receipts(results):
                 or not isinstance(row.get('configuration'), dict)):
             continue
         from nullion.redaction import redact_value
-        current = redact_value({'invocation_id': result.invocation_id,
-            'tool_name': result.tool_name, **row})
+        current = redact_value({**row, 'invocation_id': result.invocation_id,
+            'tool_name': result.tool_name})
         identity = (row['owner'], row['handle'])
         if identity in indexes:
             receipts[indexes[identity]] = current

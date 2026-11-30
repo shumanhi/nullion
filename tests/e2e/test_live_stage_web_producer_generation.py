@@ -46,7 +46,7 @@ def test_live_web_primary_inventory_does_not_start_scheduled_work(live_web):
     assert not response['artifacts']
     assert any(row['tool_name'] == 'list_crons' and row['status'] == 'completed'
         for row in turn['tool_results']), turn
-    assert not any(row['tool_name'] in {'run_cron', 'create_cron', 'update_cron', 'delete_cron', 'toggle_cron'}
+    assert not any(row['tool_name'] in {'inspect_retained_evidence', 'run_cron', 'create_cron', 'update_cron', 'delete_cron', 'toggle_cron'}
         for row in turn['tool_results']), turn
     assert elapsed < 90000
     record_primary_boundary(live_web, 'primary-scheduler-inventory')

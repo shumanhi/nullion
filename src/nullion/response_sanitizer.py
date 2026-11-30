@@ -6337,6 +6337,31 @@ def _browser_quote_price_value(line: object) -> str | None:
     return f"${number:,.2f}"
 
 
+def _browser_verified_scoped_text_reply(extracted_text: str | None, results: list[ToolResult]) -> str | None:
+    """Display short text when a native read verified that exact results region."""
+    if (not isinstance(extracted_text, str) or not 0 < len(extracted_text.strip()) <= 500
+            or _browser_form_action_failed(results)):
+        return None
+    for result in reversed(results):
+        if result.tool_name != "browser_extract_text" or not _tool_result_completed(result):
+            continue
+        output = result.output if isinstance(result.output, dict) else {}
+        if output.get("text") != extracted_text:
+            continue
+        readiness = output.get("observation_readiness") or {}
+        record = output.get("record") or {}
+        url, selector = output.get("page_url"), output.get("selector")
+        if (output.get("result_kind") == "browser_rendered_text"
+                and isinstance(readiness, dict) and readiness.get("scope_verified") is True
+                and isinstance(url, str) and url.startswith(("https://", "http://")) and selector
+                and isinstance(record, dict) and record.get("url") == url
+                and record.get("selector") == selector and record.get("text") == extracted_text):
+            from nullion.redaction import redact_text
+
+            return redact_text(f"{extracted_text.strip()}\n\nSource: {url}")
+    return None
+
+
 def _browser_extract_reply_from_raw_text(
     extracted_text: str,
     results: list[ToolResult],
@@ -6345,6 +6370,8 @@ def _browser_extract_reply_from_raw_text(
 ) -> str:
     if _browser_extracted_text_looks_like_site_blocker(extracted_text):
         return _browser_unverified_search_result_blocker(results, user_message=user_message)
+    if verified := _browser_verified_scoped_text_reply(extracted_text, results):
+        return verified
     if _browser_extract_has_only_low_information_lines(extracted_text):
         return _browser_raw_extract_dump_replacement(
             results,
@@ -6434,6 +6461,8 @@ def _browser_raw_extract_dump_replacement(
         return verified_state_reply
     if _browser_extracted_text_looks_like_site_blocker(extracted_text):
         return _browser_unverified_search_result_blocker(results, user_message=user_message)
+    if verified := _browser_verified_scoped_text_reply(extracted_text, results):
+        return verified
     summary_lines = _browser_general_summary_lines(extracted_text)
     if summary_lines:
         lines = ["The page is open.", "", "I found:"]
@@ -8278,10 +8307,15 @@ def _account_read_reply_over_invalid_attachment_detour(text: str, results: list[
     subject = str(message.get("subject") or "").strip()
     if subject and subject.casefold() in str(text or "").casefold():
         return None
+    completed_attachment_ids = {result.invocation_id for result in results
+                                if result.status == "completed" and result.tool_name == "email_attachment_read"}
     for result in results[completed_email_read_index + 1 :]:
         if result.status == "completed" or result.tool_name != "email_attachment_read":
             continue
         output = result.output if isinstance(result.output, dict) else {}
+        if (output.get("requires_approval") is True or result.invocation_id in completed_attachment_ids
+                or completed_attachment_ids.intersection(result.recovered_by)):
+            continue
         attachment_id = str(output.get("attachment_id") or "").strip().casefold()
         message_id = str(output.get("message_id") or "").strip().casefold()
         if attachment_id in {"", "unknown"} or message_id in {"", "unknown"}:

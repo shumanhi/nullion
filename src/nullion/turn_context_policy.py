@@ -12,6 +12,7 @@ from typing import Iterable, Mapping
 from urllib.parse import urlparse
 
 from nullion import runtime_cache
+from nullion.request_outcomes import scope_properties as outcome_scope_properties
 from nullion.reasoning_guidance import CONTINUATION_ACTION_GUIDANCE, SCHEDULER_VERIFICATION_GUIDANCE
 from nullion.connector_prompt_context import (
     active_connector_provider_context_snapshot,
@@ -99,6 +100,7 @@ _OPEN_URL_SCOPE_TOOLS = frozenset(
     {
         "browser_open",
         "browser_navigate",
+        "browser_read_pages",
         "browser_run_task",
         "browser_extract_text",
         "browser_extract_detail",
@@ -148,7 +150,7 @@ _EMBEDDED_MEDIA_ARTIFACT_EXTENSION_ALIASES = {
 _EMBEDDED_MEDIA_ARTIFACT_EXTENSIONS = frozenset({".docx", ".html", ".pdf", ".pptx", ".xlsx"})
 _SCOPE_ACTION_REQUIRED_TOOL_CANDIDATES = frozenset(
     {
-        "create_live_tracker", "stop_live_tracker", "resume_live_tracker", "update_live_tracker",
+        "create_live_tracker", "stop_live_tracker", "resume_live_tracker", "update_live_tracker", "delete_live_tracker",
         "archive_create",
         "archive_extract",
         "create_cron",
@@ -181,6 +183,7 @@ _SCOPE_SOURCE_REQUIRED_TOOL_CANDIDATES = frozenset(
         "browser_extract_text",
         "browser_image_collect",
         "browser_navigate",
+        "browser_read_pages",
         "browser_run_task",
         "browser_open",
         "browser_run_js",
@@ -237,7 +240,7 @@ def tool_uses_external_observation(spec) -> bool:
 
 
 _SOURCE_MEDIA_TOOLS = frozenset({"audio_transcribe", "image_extract_text"})
-_LIVE_TRACKING_TOOLS = frozenset({"create_live_tracker", "list_live_trackers", "stop_live_tracker", "resume_live_tracker", "update_live_tracker"})
+_LIVE_TRACKING_TOOLS = frozenset({"create_live_tracker", "list_live_trackers", "stop_live_tracker", "resume_live_tracker", "update_live_tracker", "delete_live_tracker"})
 _SCHEDULER_READ_TOOLS = frozenset({"list_crons", "list_reminders"})
 
 
@@ -275,6 +278,15 @@ _REUSABLE_LOCAL_TOOLS = frozenset({"local_tool_search", "local_tool_read", "loca
 _SCOPE_REQUEST_TOOL_NAME = "request_tool_scope"
 _PLAIN_DIRECT_SAFE_READ_TOOLS = frozenset({"market_quote", "weather_forecast", "chat_history_search", "memory_search",
                                          "web_search", "browser_read_pages"})
+_RESEARCH_EFFORT_GUIDANCE = (
+    "Choose based on the work needed to answer the full request, including any linked request being continued. "
+    "Use standard for straightforward lookups, shortlists, and work a single source operation can finish. "
+    "Use extended for substantial comparisons or work that needs a series of dependent source operations "
+    "or separate live checks across multiple required targets. A follow-up that simply selects options can still "
+    "require that work. Use exhaustive only when the user requires comprehensive coverage. "
+    "Choose before the first source read. Scope widening does not reset spent work."
+)
+
 _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
     name=_SCOPE_REQUEST_TOOL_NAME,
     code_mode_allowed=False,
@@ -297,7 +309,10 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
         "unavailable source when no compatible provider or registered tool exists. "
         + CONTINUATION_ACTION_GUIDANCE + " " + SCHEDULER_VERIFICATION_GUIDANCE + " "
         "Use scheduler_* only for Nullion's own recurring jobs and "
-        "reminders. If the current turn asks to manually start, trigger, run now, rerun, or otherwise execute "
+        "reminders. If a plain scheduled-job inventory is the whole request, set scheduler_action=inspect, "
+        "direct_read_complete_request=true, and list_crons in both tool_names and required_tool_names. "
+        "Then call list_crons once with the default limit. "
+        "If the current turn asks to manually start, trigger, run now, rerun, or otherwise execute "
         "an existing scheduled task, request scheduler_run with scheduler_action=\"run\" and include run_cron "
         "when registered. If the current turn both locates/identifies an existing scheduled task and executes it, "
         "request scheduler_run, not scheduler_read. Declare the scheduler action for the entire current request "
@@ -309,8 +324,8 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
         "agent should choose exactly one eligible task from structured list_crons output. "
         "Use personal_tasks for the persistent personal task list. Include personal_task_save explicitly only "
         "for a user-authorized addition, edit, completion, archival, or restoration. "
-        "Use conversation_history for earlier workspace turns, document references, or durable memory. "
-        "Use memory_search for saved preferences/facts and request memory_save explicitly for an authorized durable memory write. "
+        "Use conversation_history for earlier workspace turns, document references, or saved context. "
+        "Use memory_search for saved preferences or temporary context and request memory_save explicitly for an authorized memory write. "
         "A memory_save persisted receipt is required before saying it is saved. "
         "Use local_tools to search, inspect, write and run durable Python tools in this workspace. "
         "Include local_tool_save explicitly in tool_names when creating or updating a helper is authorized; "
@@ -322,8 +337,10 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
         "that will be written into a local artifact such as CSV, HTML, PDF, DOCX, or XLSX. Use skill_pack only "
         "when detailed installed-pack reference docs are needed. Capabilities: web, "
         "scheduler_read, scheduler_run, scheduler_mutate, live_tracking, connector, skill_pack, conversation_history, personal_tasks, weather, "
-        "market_data, "
+        "market_data, settings, "
         "image_generation, local_files, local_shell, local_tools. "
+        "For current Nullion settings, request settings with settings_read. "
+        "For a requested settings change, explicitly select settings_update, which pauses for review. "
         "When scheduler_run should run exactly one eligible scheduled task chosen from structured list_crons output, "
         "set scheduler_selection_policy to delegate_one. "
         "When the turn needs a downloadable or attached file in a specific format, include artifact_extensions with the required "
@@ -359,6 +376,7 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                     "Tool families to expose for this same turn. connector exposes active connected-account "
                     "source metadata and safe structured read tools unless tool_names names exact structured "
                     "account tools; "
+                    "settings exposes the admin settings catalog; explicitly name settings_update to propose a change; "
                     "live_tracking exposes bounded frequent observation tools; scheduler_read/run/mutate exposes Nullion cron/reminder "
                     "tools only; personal_tasks exposes the durable task list; conversation_history exposes saved turns in the current chat; "
                 "web exposes public web/browser tools; browser is accepted as an alias for web; skill_pack exposes exact "
@@ -377,6 +395,7 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                         "scheduler_run",
                         "scheduler_mutate",
                         "live_tracking",
+                        "settings",
                         "connector",
                         "skill_pack",
                         "conversation_history",
@@ -390,11 +409,27 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                     ],
                 },
             },
+            "table_delivery": {
+                "type": "string",
+                "enum": ["inline", "automatic"],
+                "description": "Use inline only if the user explicitly wants the table in chat. Otherwise "
+                               "omit or use automatic. Requested file formats belong in the artifact scope.",
+            },
+            "inline_source_table": {
+                "type": "boolean",
+                "description": (
+                    "True only when the user asks for the full row collection from their linked source "
+                    "as an answer, with any requested enrichment. Leave unset for selected subsets, single facts, "
+                    "file deliverables, or actions. This identifies the result, not its transport format. "
+                    "Use table_delivery for an explicit inline preference."
+                ),
+            },
             "direct_read_complete_request": {
                 "type": "boolean",
                 "description": (
-                    "True only when a single weather_forecast or market_quote result is the entire requested "
-                    "answer. Keep false for a probe, monitoring setup, comparison, transformation, explanation, "
+                    "True only when a single unfiltered calendar_list for the requested date window, "
+                    "weather_forecast, market_quote, or list_crons result is the entire requested answer. "
+                    "Keep false for a probe, monitoring setup, comparison, transformation, explanation, "
                     "or any remaining action. Selecting a source tool does not by itself complete the request."
                 ),
             },
@@ -419,6 +454,17 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                     "or this turn is continuing a prior connected-source selection. Do not set true merely because "
                     "an account source might be useful."
                 ),
+            },
+            "source_choice_requested": {
+                "type": "boolean",
+                "description": "True when the user asks to choose the account source before any account read. "
+                               "Use metadata-only connector scope with no read tools and source_user_requested=false.",
+            },
+            "source_choice_evidence": {
+                "type": "string",
+                "description": "Required when source_choice_requested is true. Copy the shortest exact wording from "
+                               "the current user turn that asks to choose a source before reading. A request to read "
+                               "a named account function uses source_evidence instead.",
             },
             "source_evidence": {
                 "type": "string",
@@ -455,7 +501,7 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                         "list_crons",
                         "list_reminders",
                         "run_cron",
-                        "create_live_tracker", "list_live_trackers", "stop_live_tracker", "resume_live_tracker", "update_live_tracker",
+                        "create_live_tracker", "list_live_trackers", "stop_live_tracker", "resume_live_tracker", "update_live_tracker", "delete_live_tracker",
                         "create_cron",
                         "update_cron",
                         "delete_cron",
@@ -511,7 +557,10 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "type": "array",
                 "description": (
                     "Subset of tool_names whose successful current-turn result is essential before a final reply. "
-                    "Use this for an explicitly required public/account source or verification step. Artifact, "
+                    "Use this only for an operation the current request actually requires. Never make a "
+                    "contingency tool required just because it is available. For a supplied Code Mode program, "
+                    "select the native tools the program calls. Include terminal_exec only for requested shell "
+                    "execution or a necessary operation the selected native tools cannot perform. Artifact, "
                     "scheduler, connector-write, and other action tools are already treated as required when exact."
                 ),
                 "items": {"type": "string"},
@@ -606,9 +655,19 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "items": {"type": "string", "enum": sorted(_EMBEDDED_MEDIA_ARTIFACT_EXTENSIONS)},
             },
             "research_effort": {"type": "string", "enum": ["standard", "extended", "exhaustive"],
-                "description": "Research allowance for the original request. Use standard for a useful answer or shortlist, extended for a substantial comparison, and exhaustive only for explicitly comprehensive coverage. Choose before starting source reads; widening scope does not reset spent work."},
+                "description": _RESEARCH_EFFORT_GUIDANCE},
             "research_questions": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 1200},
                 "description": "Material facts required by the original request, in the user's language. Exclude optional background, media and invented extra requirements."},
+            **outcome_scope_properties(),
+            "evidence_policy": {
+                "type": "string",
+                "enum": ["retained", "mixed"],
+                "description": (
+                    "Resolve an undecided linked turn with retained observations selected by the runtime. "
+                    "Use retained to answer from those observations, or mixed to keep unchanged inputs and "
+                    "perform new checks. Omit when there are no selected observations or fresh evidence is required."
+                ),
+            },
             "research_refresh": {"type": "boolean", "description": "Discard same-request read snapshots only when a new observation is explicitly required. Does not reset the research allowance."},
             "tracking_mode": {"type":"string", "enum":["unspecified","live","recurring","clarify"],
                 "description":"Choose live for bounded urgent checks, recurring for continuing schedules. If intent or lifetime is uncertain, use clarify and ask numbered options before creating either."},
@@ -735,6 +794,9 @@ def _exact_scope_tools_for_capability(capability: str, tool_names: Iterable[str]
         capability_tools = _CONNECTOR_TYPED_TOOLS | _SKILL_PACK_TOOLS
     elif capability == "live_tracking":
         capability_tools = _LIVE_TRACKING_TOOLS
+    elif capability == "settings":
+        from nullion.admin_settings import SETTINGS_TOOLS
+        capability_tools = SETTINGS_TOOLS
     elif capability == "scheduler_read":
         capability_tools = _SCHEDULER_READ_TOOLS
     elif capability == "scheduler_run":
@@ -895,6 +957,7 @@ class TurnToolEvidence:
     current_user_message: str = ""
     linked_user_messages: tuple[str, ...] = ()
     retained_read_available: bool = False
+    submitted_user_message: str | None = None
 
     @property
     def artifact_requested(self) -> bool:
@@ -908,12 +971,17 @@ class TurnToolEvidence:
         return scope in set(self.prior_tool_scopes)
 
 
-def _source_quote_is_verified(evidence, quote, *, tool_names=(), registry=None):
+def _source_quote_is_verified(evidence, quote, *, tool_names=(), registry=None, submitted_only=False):
     normalized = " ".join(str(quote or "").split()).casefold()
     if not normalized:
         return False
-    if normalized in " ".join(evidence.current_user_message.split()).casefold():
+    current_message = evidence.current_user_message
+    if submitted_only and isinstance(evidence.submitted_user_message, str):
+        current_message = evidence.submitted_user_message
+    if normalized in " ".join(current_message.split()).casefold():
         return True
+    if submitted_only:
+        return False
     # Clarifications can retain their selected request's account source. This
     # selects capability visibility, never execution permission. Account writes
     # must still expose the native approval gate; unguarded writes cannot borrow
@@ -1897,12 +1965,18 @@ class ScopedTurnToolRegistry:
             # A prepared observation may use an installed dedicated read tool.
             # Keep exact selection available on clarification follow-ups too;
             # normal connector and boundary checks still apply in can_invoke_tool.
+            from nullion.live_tracking import observation_read_candidates, repeatable_observation_spec
+
             for name in exact_tool_names:
                 if name not in available:
                     continue
                 spec = self._delegate.get_spec(name)
-                if spec.side_effect_class is ToolSideEffectClass.READ and not spec.delegated_tools and spec.timeout_seconds <= 30:
+                if repeatable_observation_spec(spec):
                     requested.append(name)
+                # Use the selected adapter's own nearby reads. The scheduler
+                # itself grants neither source access nor additional writes.
+                requested.extend(candidate for candidate in observation_read_candidates(spec, self._delegate)
+                                 if candidate in available)
         requested.extend(name for name in exact_tool_names if name in _CONVERSATION_HISTORY_TOOLS and name in available)
         raw_connector_app_ids = arguments.get("connector_app_ids")
         requested_connector_app_ids = _unique_connector_app_ids(
@@ -2009,6 +2083,8 @@ class ScopedTurnToolRegistry:
                     requested.append("browser_screenshot")
             elif capability == "live_tracking":
                 requested.append("list_live_trackers")
+            elif capability == "settings":
+                requested.append("settings_read")
             elif capability == "scheduler_read":
                 requested.extend(sorted(_SCHEDULER_READ_TOOLS))
             elif capability == "scheduler_run":
@@ -2197,6 +2273,10 @@ class ScopedTurnToolRegistry:
                 or (
                     tool_name in explicit_required_tool_names
                     and (tool_name in _SCOPE_REQUIRED_TOOL_CANDIDATES
+                         or (tool_name == "list_crons"
+                             and arguments.get("direct_read_complete_request") is True
+                             and arguments.get("scheduler_action") == "inspect"
+                             and tool_name in available)
                          or (tool_name in available and (self._requires_required_scope(tool_name)
                              or (self._delegate.get_spec(tool_name).side_effect_class is ToolSideEffectClass.WRITE
                                  and not self._delegate.get_spec(tool_name).source_artifact_only
@@ -2211,6 +2291,7 @@ class ScopedTurnToolRegistry:
     def _required_web_entry_tool_for_scope(
         tool_names: Iterable[str],
         required_tool_names: Iterable[str],
+        selected_tool_names: Iterable[str] = (),
     ) -> tuple[str, ...]:
         """Require one callable public-web entry point when web scope is selected.
 
@@ -2225,17 +2306,28 @@ class ScopedTurnToolRegistry:
             for name in required_tool_names
             if str(name or "").strip()
         }
-        web_source_tools = {"web_fetch", "file_download", "browser_navigate", "browser_open", "browser_run_task"}
+        web_source_tools = {"web_fetch", "file_download", "browser_read_pages", "browser_navigate",
+                            "browser_open", "browser_run_task"}
         # A browser lifecycle action is not a research request. Selecting its
         # capability must not invent a navigation requirement.
         if required.intersection({"browser_close"}):
             return ()
         if required.intersection(web_source_tools):
             return ()
-        for candidate in ("web_fetch", "browser_navigate", "browser_open", "browser_run_task"):
+        selected = available.intersection(selected_tool_names)
+        selected_sources = selected.intersection(web_source_tools)
+        if selected_sources:
+            available = selected_sources
+        elif "browser_screenshot" in selected or selected.intersection(_BROWSER_INTERACTION_SCOPE_TOOLS):
+            # Session tools such as snapshots and DOM reads need an open page.
+            # A batch read does not provide the session those tools will use.
+            for candidate in ("browser_navigate", "browser_open"):
+                if candidate in available:
+                    return (candidate,)
+        for candidate in ("web_fetch", "browser_read_pages", "browser_navigate", "browser_open", "browser_run_task"):
             if candidate in available:
                 return (candidate,)
-        return ()
+        return ("file_download",) if "file_download" in selected_sources else ()
 
     def _safe_connector_read_tools_for_active_sources(
         self,
@@ -2252,6 +2344,38 @@ class ScopedTurnToolRegistry:
         )
 
     def apply_scope_request(self, invocation: ToolInvocation) -> tuple[ToolResult, "ScopedTurnToolRegistry"]:
+        from nullion.request_outcomes import update_only, update_receipt
+        args = invocation.arguments
+        if args.get("source_choice_requested") is True:
+            # This scope is a question for the user. Handle it before any
+            # planner defaults, scheduler effects, or artifact widening.
+            choice_scope_valid = (
+                set(args.get("capabilities") or ()) == {"connector"} and not _explicit_scope_tool_names(args)
+                and args.get("source_user_requested") is not True and not args.get("connector_app_ids")
+                and args.get("scheduler_action") in (None, "none")
+                and args.get("tracking_mode") in (None, "unspecified")
+            )
+            if not choice_scope_valid or not _source_quote_is_verified(
+                    self._evidence, args.get("source_choice_evidence"), submitted_only=True):
+                reason = "source_choice_evidence_required" if choice_scope_valid else "source_choice_scope_invalid"
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                    "reason": reason, "executed": False, "suppress_activity": True,
+                    "recovery": {"kind": "correct_arguments", "retry_tool_name": "request_tool_scope",
+                        "approval_bypass": False,
+                        "instruction": "If the user asked to choose before reading, request only connector metadata "
+                                       "and quote that wording in source_choice_evidence. If they already selected "
+                                       "a source, request its exact read tool with source_user_requested and "
+                                       "source_evidence. If ambiguous, use ordinary connector metadata discovery."},
+                }, error="A choice before reading needs a metadata-only scope and evidence from the current request."), self
+            providers = _active_connector_provider_context()
+            source_tools = self._safe_connector_read_tools_for_active_sources(providers)
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+                "scope_requested": True, "capabilities": ["connector"], "available_tools": [],
+                "available_sources": _connector_read_source_summaries(providers, available_tool_names=source_tools),
+                "source_choice_requested": True, "source_selection_required": True, "suppress_activity": True,
+            }), self
+        if update_only(args):
+            return update_receipt(invocation), self
         packaging = (invocation.flow_context or {}).get("artifact_packaging_request")
         prepare = getattr(self._delegate, "prepare_artifact_packaging", None)
         if isinstance(packaging, dict) and callable(prepare):
@@ -2437,6 +2561,14 @@ class ScopedTurnToolRegistry:
             scope_arguments,
             tool_names,
         )
+        selected_browser_tools = set(_explicit_scope_tool_names({"tool_names": scope_arguments.get("tool_names")})).intersection(
+            _BROWSER_INTERACTION_SCOPE_TOOLS)
+        if (selected_browser_tools == {"browser_read_pages"} and "browser_read_pages" in tool_names
+                and "browser_navigate" in required_tool_names):
+            # A batch read already navigates to its own URLs. Keep a separate
+            # navigation requirement when the plan actually selects that tool.
+            required_tool_names = tuple(dict.fromkeys(
+                "browser_read_pages" if name == "browser_navigate" else name for name in required_tool_names))
         embedded_media_extensions = _supported_scope_embedded_media_extensions(
             tool_names, embedded_media_extensions)
         raw_capabilities = invocation.arguments.get("capabilities")
@@ -2489,12 +2621,17 @@ class ScopedTurnToolRegistry:
             and self._evidence.has_prior_tool_scope("web")
         )
         lifecycle_only = set(scope_arguments.get("tool_names") or ()) == {"browser_close"}
-        if "web" in capabilities and not scheduler_mutation_scope and not contextual_capture and not lifecycle_only:
+        # Recovery exposes alternate tools without requiring the producer to
+        # invoke one after it can already explain a definitive failure.
+        recovering_tool = (invocation.flow_context or {}).get("_runtime_tool_recovery") is True
+        if ("web" in capabilities and not scheduler_mutation_scope and not contextual_capture
+                and not lifecycle_only and not recovering_tool):
             required_tool_names = tuple(
                 dict.fromkeys(
                     [
                         *required_tool_names,
-                        *self._required_web_entry_tool_for_scope(tool_names, required_tool_names),
+                        *self._required_web_entry_tool_for_scope(tool_names, required_tool_names,
+                            _explicit_scope_tool_names(scope_arguments)),
                     ]
                 )
             )
@@ -2901,6 +3038,15 @@ class ScopedTurnToolRegistry:
             skill_pack_action = "connector"
         elif "skill_pack" in capabilities:
             skill_pack_action = "reference"
+        evidence_policy = existing.evidence_policy
+        retained_context = (invocation.flow_context or {}).get("retained_read_context")
+        requested_policy = scope_arguments.get("evidence_policy")
+        if (evidence_policy == "fresh" and requested_policy in ("retained", "mixed")
+                and self._evidence.context_linked and self._evidence.retained_read_available
+                and isinstance(retained_context, Mapping)
+                and retained_context.get("evidence_policy") == "undecided"
+                and retained_context.get("records")):
+            evidence_policy = requested_policy
         widened = ScopedTurnToolRegistry(
             self._delegate,
             evidence=self._evidence,
@@ -2910,7 +3056,7 @@ class ScopedTurnToolRegistry:
                     "browser_capture_extent": scope_arguments.get("browser_capture_extent", existing.browser_capture_extent),
                     "browser_capture_request_evidence": scope_arguments.get("browser_capture_request_evidence", existing.browser_capture_request_evidence),
                 }, self._evidence.current_user_message),
-                evidence_policy=existing.evidence_policy,
+                evidence_policy=evidence_policy,
                 **_research_scope_values({
                     'research_effort': invocation.arguments.get('research_effort', existing.research_effort),
                     'research_questions': invocation.arguments.get('research_questions', existing.research_questions)}),
@@ -3075,11 +3221,17 @@ class ScopedTurnToolRegistry:
                     ),
                     "direct_read_complete_request": (
                         scope_arguments.get("direct_read_complete_request") is True
-                        and capabilities.issubset({"weather", "market_data"})
+                        and capabilities.issubset({"weather", "market_data", "connector", "scheduler", "scheduler_read"})
                         and widened.turn_tool_scope_decision.tracking_mode == "unspecified"
                         and len(callable_required_tool_names) == 1
-                        and set(callable_required_tool_names).issubset({"weather_forecast", "market_quote"})
+                        and set(callable_required_tool_names).issubset({"weather_forecast", "market_quote", "calendar_list", "list_crons"})
+                        and ("list_crons" not in callable_required_tool_names
+                             or widened.turn_tool_scope_decision.scheduler_action == "inspect")
                     ),
+                    **({"table_delivery": scope_arguments["table_delivery"]}
+                       if scope_arguments.get("table_delivery") in ("inline", "automatic") else {}),
+                    **({"inline_source_table": scope_arguments["inline_source_table"] is True}
+                       if "inline_source_table" in scope_arguments else {}),
                     "capabilities": sorted(capabilities),
                     "scheduler_action": scheduler_action,
                     "scheduler_effect_actions": list(widened.turn_tool_scope_decision.allowed_scheduler_actions),
@@ -3329,6 +3481,7 @@ def build_turn_tool_evidence(
         numbered_option_selected=bool(numbered_option_selected),
         prior_tool_scopes=normalized_prior_tool_scopes,
         current_user_message=str(user_message or ""),
+        submitted_user_message=getattr(getattr(conversation_result, "turn", None), "user_message", None),
         linked_user_messages=tuple(str(message) for message in linked_user_messages)
             if turn_is_context_linked(conversation_result) else (),
         retained_read_available=bool(retained_read_available and turn_is_context_linked(conversation_result)),
@@ -3357,6 +3510,7 @@ def _registry_has_scoped_special_tools(registry) -> bool:
             or tags.intersection(_SKILL_PACK_CAPABILITY_TAGS)
             or name in _LOCAL_SHELL_TOOLS
             or name in {"market_quote", "weather_forecast"}
+            or "settings" in tags
             or tags.intersection(_DIRECT_PUBLIC_READ_CAPABILITY_TAGS)
         ):
             return True
@@ -3375,6 +3529,7 @@ def _registry_has_scoped_special_tools(registry) -> bool:
             or tags.intersection(_SKILL_PACK_CAPABILITY_TAGS)
             or name in _LOCAL_SHELL_TOOLS
             or name in {"market_quote", "weather_forecast"}
+            or "settings" in tags
             or tags.intersection(_DIRECT_PUBLIC_READ_CAPABILITY_TAGS)
         ):
             return True
@@ -3432,7 +3587,7 @@ def _parse_turn_tool_scope_decision(text: str) -> TurnToolScopeDecision:
     if requested_outcome not in _REQUESTED_OUTCOMES:
         requested_outcome = "unspecified"
     evidence_policy = payload.get('evidence_policy', 'fresh')
-    if not isinstance(evidence_policy, str) or evidence_policy not in {'fresh', 'retained'}:
+    if not isinstance(evidence_policy, str) or evidence_policy not in {'fresh', 'retained', 'mixed'}:
         return TurnToolScopeDecision()
     web_action = str(payload.get("web_action") or "none").strip().lower()
     if web_action not in _WEB_ACTIONS:
@@ -3568,7 +3723,7 @@ def _tool_scope_decision_from_payload(payload: object) -> TurnToolScopeDecision 
     if requested_outcome not in _REQUESTED_OUTCOMES:
         return None
     evidence_policy = payload.get('evidence_policy', 'fresh')
-    if not isinstance(evidence_policy, str) or evidence_policy not in {'fresh', 'retained'}:
+    if not isinstance(evidence_policy, str) or evidence_policy not in {'fresh', 'retained', 'mixed'}:
         return None
     web_action = str(payload.get("web_action") or "none").strip().lower()
     scheduler_action = str(payload.get("scheduler_action") or "none").strip().lower()
@@ -4261,7 +4416,7 @@ def _validated_turn_tool_scope_decision(
         "browser_capture_extent": decision.browser_capture_extent,
         "browser_capture_request_evidence": decision.browser_capture_request_evidence,
     }, evidence.current_user_message))
-    if decision.evidence_policy == 'retained' and not evidence.context_linked:
+    if decision.evidence_policy in {'retained', 'mixed'} and not evidence.context_linked:
         decision = replace(decision, evidence_policy='fresh')
     normalized_current_user_message = " ".join(
         str(getattr(evidence, "current_user_message", "") or "").split()
@@ -4901,7 +5056,7 @@ def build_turn_tool_scope_decision(
         prompt["assistant_no_tool_draft"] = str(assistant_no_tool_draft or "")[:1600]
     system = (
         "Return only a JSON object matching this schema: "
-        '{"browser_capture_extent":"auto|viewport|full_page","browser_capture_request_evidence":"","requested_outcome":"unspecified|generated_media","evidence_policy":"fresh|retained","tracking_mode":"unspecified|live|recurring|clarify",'
+        '{"browser_capture_extent":"auto|viewport|full_page","browser_capture_request_evidence":"","requested_outcome":"unspecified|generated_media","evidence_policy":"fresh|retained|mixed","tracking_mode":"unspecified|live|recurring|clarify",'
         '"web_action":"none|open_url|live_research|browser_interaction",'
         '"research_effort":"standard|extended|exhaustive","research_questions":["material fact required by this request"],'
         '"scheduler_action":"none|inspect|run|mutate","scheduler_toggle_enabled":null,'
@@ -4913,8 +5068,7 @@ def build_turn_tool_scope_decision(
         '"requested_artifact_extensions":[".xlsx"],"source_artifact_delivery_requested":false,"source_artifact_request_evidence":"","excluded_artifact_extensions":[".json"],'
         '"required_embedded_media_extensions":[".xlsx"],'
         '"confidence":0.0}. '
-        'Choose standard effort for a useful answer or shortlist, extended for substantial comparisons, and exhaustive '
-        'only for comprehensive coverage required by the user. Questions contain only required facts, not optional enrichment. '
+        + _RESEARCH_EFFORT_GUIDANCE + ' Questions contain only required facts, not optional enrichment. '
         "Choose tracking_mode=live and create_live_tracker for condition-based observations within a user-selected finite window of any length; recurring and create_cron for recurring scheduled work. Use update_live_tracker to amend existing active timing. "
         "When temporary versus recurring intent or the tracking window is unclear, choose tracking_mode=clarify and ask numbered options before creating anything. "
         "Live trackers reuse prepared read-only probes independently of cron workers. "
@@ -4930,13 +5084,16 @@ def build_turn_tool_scope_decision(
         "Use evidence_policy=retained only when this linked turn asks to explain, transform or use already-observed facts "
         "without a new source check. Prior source receipts remain timestamped historical evidence, not current verification. "
         "Do not require another external read for that policy; local retained-evidence inspection and requested artifact creation "
-        "can still be used. Choose fresh for a current check, a new observation, or uncertain evidence needs. "
+        "can still be used. Use mixed when a linked amendment must preserve previously observed results and "
+        "add a new lookup or source. In mixed scope cite the selected parent receipts for retained facts and "
+        "current-turn receipts for any new facts. Choose fresh when the request needs a new check of everything. "
         "and always include it in requested_tool_names too. This includes explicitly requested read/source tools as well as write or "
         "delivery tools. A cross-domain request may require several independent read tools and several artifact tools. "
         "An existing file's extension identifies source material; it does not request generation or delivery. "
         "Finding, listing or inspecting an existing file must not make its producer a required tool. "
         "When the user explicitly requires a current public webpage or web source as part of the result, choose an exact registered "
-        "web source tool such as browser_navigate or web_fetch and include it in both requested_tool_names and required_tool_names. "
+        "web source reader such as browser_read_pages or web_fetch and include it in both requested_tool_names and required_tool_names. "
+        "Batch independent known pages in one browser_read_pages call. Select browser_navigate separately for an open page or a workflow that needs controls. "
         "When the turn explicitly requires live calendar, weather, or market data and the matching exact tool is available, include "
         "calendar_list, weather_forecast, or market_quote respectively in both lists. Do not mark optional or merely helpful tools as required. "
         "Tool visibility is not a completion requirement. For a collection overview, require the collection read that supplies the overview; "
@@ -4987,6 +5144,8 @@ def build_turn_tool_scope_decision(
         "by id, number, name, or linked task state. Set scheduler_selection_policy=delegate_one only when the user "
         "explicitly asks the agent to choose exactly one eligible scheduled task and run it. Otherwise use none. "
         "scheduler_action=inspect is only for reading or choosing among existing scheduled tasks; "
+        "When a plain inventory of scheduled tasks is the entire request, use scheduler_action=inspect, "
+        "required_tool_names=['list_crons'], and direct_read_complete_request=true in request_tool_scope. "
         "do not choose inspect when the user is asking to establish a new scheduled/recurring job, execute an existing scheduled task now, "
         "or make existing scheduled tasks/reminders end in a specific enabled/disabled/active/inactive state. "
         "A scheduler read/list result is not a valid final answer for a requested scheduler state change; choose mutate and include the registered mutation tool. "
@@ -5003,7 +5162,7 @@ def build_turn_tool_scope_decision(
         "and include the registered scheduler mutation tool that can perform the requested state change; do not leave the action as inspect. "
         "Do not choose scheduler just because a saved task could answer the domain. "
         "Use requested_tool_names=[\"chat_history_search\"] when the answer may be in saved workspace conversations or earlier document references that are not visible in the prompt context. "
-        "Use memory_search for durable facts and preferences. For an explicit request to remember a durable preference or fact, "
+        "Use memory_search for saved preferences and temporary context. For an explicit request to remember relevant context or a preference, "
         "request memory_save and require its persisted receipt before claiming it was saved. "
         "Use connector only when the user explicitly asks this turn to use a connected external API/account/source, "
         "or this turn is linked to prior connector source selection. Set connector_source_user_requested=true only in those cases. "

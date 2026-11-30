@@ -100,7 +100,10 @@ def run_startup_maintenance(checkpoint_path: str | Path) -> dict[str, object]:
                         (payload, now, item_key),
                     )
                 for item_key in doctor_deletes:
-                    conn.execute("DELETE FROM doctor_actions WHERE item_key = ?", (item_key,))
+                    conn.execute(
+                        "DELETE FROM doctor_actions WHERE collection = ? AND item_key = ?",
+                        ("doctor_actions", item_key),
+                    )
                 conn.execute(
                     "INSERT OR REPLACE INTO runtime_meta (key, value) VALUES (?, ?)",
                     (STARTUP_MAINTENANCE_MARKER, now),
@@ -296,7 +299,9 @@ def _malformed_doctor_action_keys(
 ) -> list[str]:
     if not _table_exists(conn, "doctor_actions"):
         return []
-    rows = conn.execute("SELECT item_key, payload FROM doctor_actions").fetchall()
+    rows = conn.execute(
+        "SELECT item_key, payload FROM doctor_actions WHERE collection = ?", ("doctor_actions",)
+    ).fetchall()
     malformed: list[str] = []
     for row in rows:
         result.doctor_rows_examined += 1
@@ -318,7 +323,9 @@ def _all_doctor_action_keys(
 ) -> list[str]:
     if not _table_exists(conn, "doctor_actions"):
         return []
-    rows = conn.execute("SELECT item_key FROM doctor_actions").fetchall()
+    rows = conn.execute(
+        "SELECT item_key FROM doctor_actions WHERE collection = ?", ("doctor_actions",)
+    ).fetchall()
     keys = [str(row["item_key"]) for row in rows]
     result.doctor_rows_examined = max(result.doctor_rows_examined, len(keys))
     result.doctor_rows_removed = len(keys)

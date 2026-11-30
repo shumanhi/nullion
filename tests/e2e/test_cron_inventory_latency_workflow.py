@@ -198,7 +198,7 @@ def test_inventory_revision_keeps_all_observed_names_without_detail_rereads(tmp_
     runtime=bootstrap_persistent_runtime(tmp_path/'runtime.db')
     monkeypatch.setattr(crons, '_RUNTIME_DB_PATH', runtime.checkpoint_path)
     class Provider:
-        revision=False; phase=0; rows=[]
+        revision=False; phase=0; tool_rounds=0; rows=[]
         def create(self, **kw):
             if 'semantic completion reviewer' in kw.get('system', ''):
                 packet = json.loads(kw['messages'][0]['content'][0]['text'])
@@ -220,9 +220,11 @@ def test_inventory_revision_keeps_all_observed_names_without_detail_rereads(tmp_
                 return {'stop_reason':'end_turn','content':[{'type':'text','text':'\n'.join(
                     str(i+1)+'. '+name+' — Annually, January 1' for i,name in enumerate(self.rows))}]}
             self.phase+=1
+            self.tool_rounds += bool(kw.get('tools'))
             if self.phase==1:
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'scope','name':'request_tool_scope',
-                    'input':{'capabilities':['scheduler_read'],'scheduler_action':'inspect','tool_names':['list_crons'], 'required_tool_names':['list_crons']}}]}
+                    'input':{'capabilities':['scheduler_read'],'scheduler_action':'inspect','tool_names':['list_crons'],
+                             'required_tool_names':['list_crons'], 'direct_read_complete_request':True}}]}
             if self.phase==2:
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'inventory','name':'list_crons','input':{}}]}
             return {'stop_reason':'end_turn','content':[{'type':'text','text':'Scheduled inventory:\n'+'\n'.join(self.rows)}]}
@@ -235,6 +237,7 @@ def test_inventory_revision_keeps_all_observed_names_without_detail_rereads(tmp_
                 'task':'Internal task details. '*100}).status_code==200
         first=client.post('/api/chat',json={'text':'番号付きの予定一覧を表示してください。','conversation_id':'web:inventory-revision'})
         assert first.status_code==200 and all(name in first.json()['text'] for name in model.rows)
+        assert model.tool_rounds == 2
         model.revision=True;elapsed=[]
         for _ in range(3):
             started=time.monotonic()

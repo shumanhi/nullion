@@ -40,7 +40,7 @@ def _signal_worker(process, *, force=False):
             logger.warning('Exited browser worker group cleanup denied pid=%s', process.pid)
 
 
-def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, python=None, progress_callback=None, browser_mode="configured", browser_connection=None):
+def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, python=None, progress_callback=None, browser_mode="configured", browser_connection=None, engine="stagehand"):
     token = secrets.token_urlsafe(32)
 
     class Handler(BaseHTTPRequestHandler):
@@ -111,19 +111,19 @@ def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, py
             from uuid import uuid4
             tab_lease_path = nullion_runtime_home() / 'browser-tab-leases' / (uuid4().hex + '.json')
             from nullion.tools import tool_execution_owner
-            job.write_text(json.dumps({'task': task.model_dump(), 'principal_id': principal_id, 'timeout': timeout, 'browser_mode': browser_mode, 'browser_connection': browser_connection,
+            job.write_text(json.dumps({'task': task.model_dump(), 'principal_id': principal_id, 'timeout': timeout, 'browser_mode': browser_mode, 'browser_connection': browser_connection, 'engine': engine,
                 'owner': tool_execution_owner(),
                 'fallback_site_packages': site.getsitepackages(), 'model': str(getattr(client, 'model', 'configured-model')), 'bridge_url': f'http://127.0.0.1:{bridge.server_port}/model', 'token': token,
                 'resource_lease': str(Path(scratch) / '.lease'),
                 'tab_lease_path': str(tab_lease_path),
                 'policy': {'allowed_domains': list(policy.allowed_domains), 'blocked_domains': list(policy.blocked_domains), 'block_private': policy.block_private}}, ensure_ascii=False))
             job.chmod(0o600)
-            env = {key: value for key, value in os.environ.items() if key in {'PATH', 'HOME', 'TMPDIR', 'DISPLAY', 'XAUTHORITY', 'PLAYWRIGHT_BROWSERS_PATH', 'NULLION_HOME', 'NULLION_DATA_DIR', 'NULLION_CHECKPOINT_PATH'} or key.startswith(('NULLION_BROWSER_', 'NULLION_WORKSPACE_'))}
+            env = {key: value for key, value in os.environ.items() if key in {'PATH', 'HOME', 'TMPDIR', 'DISPLAY', 'XAUTHORITY', 'PLAYWRIGHT_BROWSERS_PATH', 'NULLION_HOME', 'NULLION_DATA_DIR', 'NULLION_CHECKPOINT_PATH', 'NULLION_STAGEHAND_CDP_URL'} or key.startswith(('NULLION_BROWSER_', 'NULLION_WORKSPACE_'))}
             env.update(TMPDIR=str(sdk_temp), TEMP=str(sdk_temp), TMP=str(sdk_temp), PYTHONPATH=str(Path(__file__).resolve().parents[3]), ANONYMIZED_TELEMETRY='false', PYTHONUNBUFFERED='1')
-            env.pop('NULLION_BROWSER_USE_PYTHON', None)
+            env.pop('NULLION_STAGEHAND_PYTHON', None)
             try:
                 with (Path(scratch) / 'worker.log').open('wb') as log:
-                    process = subprocess.Popen([python or os.environ['NULLION_BROWSER_USE_PYTHON'], str(Path(__file__).resolve()), str(job), str(result_file)], env=env, stdout=log, stderr=log, start_new_session=True)
+                    process = subprocess.Popen([python or os.environ['NULLION_STAGEHAND_PYTHON'], str(Path(__file__).resolve()), str(job), str(result_file)], env=env, stdout=log, stderr=log, start_new_session=True)
                     from nullion.tools import tool_execution_cancelled
                     deadline = time.monotonic() + timeout + 25
                     published=None
@@ -157,7 +157,7 @@ def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, py
                         import errno
                         raise OSError(errno.ENOSPC, 'Browser storage is full')
                     raise RuntimeError('Isolated browser worker: ' + result['worker_error']['type'] + ': ' + result['worker_error']['message'])
-                logger.info('Browser Use worker report status=%s observations=%s rejected=%s elapsed_seconds=%s', result.get('report_status'), len(result.get('observations', [])), result.get('rejected_observations'), result.get('elapsed_seconds'))
+                logger.info('Adaptive browser worker report status=%s observations=%s rejected=%s elapsed_seconds=%s', result.get('report_status'), len(result.get('observations', [])), result.get('rejected_observations'), result.get('elapsed_seconds'))
                 return result
             finally:
                 if process is not None:
@@ -221,7 +221,12 @@ def _publish_worker_result(path,result):
 
 async def _worker(job,result_path=None):
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask, run_browser_task
+    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
+    if job.get("engine") == "browser_use":
+        # Baseline for the explicitly selected historical comparison only.
+        from nullion.plugins.browser_plugin.browser_use_adapter import run_browser_task
+    else:
+        from nullion.plugins.browser_plugin.stagehand_adapter import run_stagehand_task as run_browser_task
     policy = BrowserPolicy()
     policy.allowed_domains = frozenset(job['policy']['allowed_domains'])
     policy.blocked_domains = frozenset(job['policy']['blocked_domains'])

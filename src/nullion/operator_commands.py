@@ -57,7 +57,7 @@ from nullion.plugin_catalog import get_plugin_catalog_entry, list_plugin_catalog
 from nullion.skill_pack_catalog import get_skill_pack_catalog_entry, list_available_skill_packs
 from nullion.system_context import build_system_context_snapshot, format_system_context_for_prompt
 from nullion.tips import format_setup_tip
-from nullion.memory import UserMemoryEntry, memory_owner_for_web_admin
+from nullion.memory import UserMemoryEntry, effective_memory_kind, memory_entries_for_owner, memory_owner_for_web_admin
 from nullion.messaging_adapters import list_platform_delivery_receipts
 from nullion.session_stop import (
     SessionStopResult,
@@ -202,6 +202,13 @@ def is_operator_command_text(text: object) -> bool:
         return False
     head = command.split(maxsplit=1)[0]
     return normalize_operator_command_head(head) in _operator_command_heads()
+
+
+def is_operator_control_text(text: object) -> bool:
+    if not is_operator_command_text(text):
+        return False
+    head = normalize_operator_command_head(str(text).strip().split(maxsplit=1)[0])
+    return head not in {"/chat", "/planner"}
 
 
 def parse_planner_command(text: object) -> PlannerCommand:
@@ -1482,6 +1489,10 @@ def _render_approval(runtime: PersistentRuntime, token: str | None) -> str:
 
 
 
+class ApprovalCommandFailure(str):
+    """A user-visible decision error that does not authorize a continuation."""
+
+
 def _approve_request(runtime: PersistentRuntime, token: str | None) -> str:
     if token is None:
         return "Usage: /approve <n|approval_id>"
@@ -1504,7 +1515,9 @@ def _approve_request(runtime: PersistentRuntime, token: str | None) -> str:
                 auto_approve_run_boundaries=False,
             )
         except ValueError as exc:
-            return str(exc)
+            return ApprovalCommandFailure(str(exc))
+        if decision.mode != "run":
+            return ApprovalCommandFailure("This request already has an approval with a different scope.")
         updated = decision.approval
         return (
             f"Approved request {approval.approval_id}.\n"
@@ -1519,7 +1532,7 @@ def _approve_request(runtime: PersistentRuntime, token: str | None) -> str:
             source="operator command",
         )
     except ValueError as exc:
-        return str(exc)
+        return ApprovalCommandFailure(str(exc))
     updated = decision.approval
     granted = approval_tool_permissions(updated)
     return (
@@ -1540,7 +1553,7 @@ def _deny_request(runtime: PersistentRuntime, token: str | None) -> str:
     try:
         runtime.deny_approval_request(approval.approval_id, actor="operator")
     except ValueError as exc:
-        return str(exc)
+        return ApprovalCommandFailure(str(exc))
     return f"Denied request {approval.approval_id}."
 
 
@@ -1850,9 +1863,11 @@ def _memory_sort_key(entry: UserMemoryEntry) -> tuple[datetime, str]:
     return (timestamp, entry.entry_id)
 
 
-def _memory_entries_for_owner(runtime: PersistentRuntime, owner: str) -> list[UserMemoryEntry]:
+def _memory_entries_for_owner(
+    runtime: PersistentRuntime, owner: str, *, include_hidden: bool = False,
+) -> list[UserMemoryEntry]:
     return sorted(
-        [entry for entry in runtime.store.list_user_memory_entries() if entry.owner == owner],
+        memory_entries_for_owner(runtime.store, owner, include_hidden=include_hidden),
         key=_memory_sort_key,
         reverse=True,
     )
@@ -1866,8 +1881,9 @@ def _resolve_memory_token(
     if token is None:
         return None
     normalized_token = _normalize_mention_suffix(token)
-    direct = runtime.store.get_user_memory_entry(normalized_token)
-    if direct is not None and direct.owner == owner:
+    direct = next((entry for entry in _memory_entries_for_owner(runtime, owner, include_hidden=True)
+                   if entry.entry_id == normalized_token), None)
+    if direct is not None:
         return direct
     if normalized_token.isdigit():
         index = int(normalized_token)
@@ -1896,7 +1912,8 @@ def _format_memory_entry(entry: UserMemoryEntry, index: int) -> str:
     updated = _memory_timestamp(entry)
     from nullion.preferences import format_user_datetime
     suffix = f" • {format_user_datetime(updated, date_style='configured')}" if updated else ""
-    return _display_ref(f"{entry.key} — {value} [{entry.kind.value}]{suffix}", index)
+    kind = effective_memory_kind(entry, datetime.now(UTC))
+    return _display_ref(f"{entry.key} — {value} [{kind.value}]{suffix}", index)
 
 
 def _render_memory(runtime: PersistentRuntime, args: list[str], *, owner: str | None = None) -> str:
@@ -1931,7 +1948,7 @@ def _delete_memory(runtime: PersistentRuntime, args: list[str], *, owner: str | 
     if not args or len(args) > 2:
         return "Usage: /memory delete <n|entry_id|last-hour|24h|all>"
     token = _normalize_mention_suffix(" ".join(args))
-    entries = _memory_entries_for_owner(runtime, memory_owner)
+    entries = _memory_entries_for_owner(runtime, memory_owner, include_hidden=True)
     if not entries:
         return "🧠 Memory\n\nNo saved memory to delete."
 
@@ -2783,7 +2800,8 @@ def handle_operator_command(
         },
         config={"configurable": {"thread_id": f"operator-command:{head}"}},
     )
-    return str(final_state.get("response") or _UNKNOWN_COMMAND)
+    response = final_state.get("response") or _UNKNOWN_COMMAND
+    return response if isinstance(response, str) else str(response)
 
 
 __all__ = [

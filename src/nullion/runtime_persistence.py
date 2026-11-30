@@ -5,7 +5,8 @@ from __future__ import annotations
 from nullion.sqlite_connections import sqlite_connection
 
 from contextlib import closing, contextmanager
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 import json
 import errno
 import logging
@@ -28,7 +29,7 @@ from nullion.conversation_runtime import ConversationBranchStatus, ConversationT
 from nullion.events import Event
 from nullion.intent import IntentCapsule, IntentState
 from nullion.mini_agent_runs import MiniAgentRun, MiniAgentRunStatus
-from nullion.memory import UserMemoryEntry, UserMemoryKind
+from nullion.memory import UserMemoryEntry, UserMemoryKind, memory_has_expired
 from nullion.missions import (
     MissionChecklistItem,
     MissionContinuationPolicy,
@@ -87,6 +88,17 @@ except ImportError:  # pragma: no cover - POSIX fallback
 _RUNTIME_FILE_LOCK_OWNERS = threading.local()
 
 
+class RuntimeStoreBusy(sqlite3.OperationalError):
+    """The interprocess runtime lock outlived a bounded acquisition attempt."""
+
+    sqlite_errorcode = sqlite3.SQLITE_BUSY
+    sqlite_errorname = "SQLITE_BUSY"
+
+
+class ConversationEventConflict(RuntimeError):
+    """The durable predecessor of a conversation transition has changed."""
+
+
 @contextmanager
 def _runtime_store_file_lock(target: Path, *, timeout_seconds: float | None = None):
     target = Path(target).expanduser().resolve()
@@ -115,7 +127,7 @@ def _runtime_store_file_lock(target: Path, *, timeout_seconds: float | None = No
                         raise
                     remaining = deadline - perf_counter()
                     if remaining <= 0:
-                        raise sqlite3.OperationalError("database is locked") from exc
+                        raise RuntimeStoreBusy("database is locked") from exc
                     sleep(min(0.01, remaining))
         if fcntl is not None:
             acquire(lambda: fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | (fcntl.LOCK_NB if deadline is not None else 0)))
@@ -139,10 +151,10 @@ def _runtime_store_file_lock(target: Path, *, timeout_seconds: float | None = No
 
 
 @contextmanager
-def runtime_store_file_lock(path: str | Path):
+def runtime_store_file_lock(path: str | Path, *, timeout_seconds: float | None = None):
     """Share the runtime DB file lock with sidecar stores that write into it."""
 
-    with _runtime_store_file_lock(Path(path)):
+    with _runtime_store_file_lock(Path(path), timeout_seconds=timeout_seconds):
         yield
 
 
@@ -203,7 +215,9 @@ def _merge_list_records(current: list, previous: list) -> None:
 
 
 def _approval_merge_value(current: ApprovalRequest, previous: ApprovalRequest) -> ApprovalRequest:
-    if current.status is ApprovalStatus.PENDING and previous.status is not ApprovalStatus.PENDING:
+    if previous.status is not ApprovalStatus.PENDING and (
+        current.status is not previous.status or current.decided_at != previous.decided_at
+    ):
         return previous
     if current.decided_at is None and previous.decided_at is not None:
         return previous
@@ -219,6 +233,8 @@ def _revocable_record_merge_value(current, previous):
         return previous
     if current_revoked_at is not None and previous_revoked_at is not None and previous_revoked_at > current_revoked_at:
         return previous
+    if current_revoked_at == previous_revoked_at and isinstance(current, BoundaryPermit):
+        return previous if previous.uses_remaining < current.uses_remaining else current
     return current
 
 
@@ -259,6 +275,11 @@ def _mini_agent_run_merge_value(current: MiniAgentRun, previous: MiniAgentRun) -
     if previous.result_summary:
         return previous
     return current
+
+
+def _mission_checkpoint_time(record: MissionRecord) -> datetime:
+    stamp = record.updated_at or record.created_at or datetime.min
+    return stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp
 
 
 _RESOLVED_BUILDER_PROPOSAL_STATUSES = frozenset({"accepted", "rejected", "archived"})
@@ -329,14 +350,37 @@ def _merge_previous_checkpoint_records(store: RuntimeStore, previous: RuntimeSto
                 current[key] = _approval_merge_value(current[key], value)
             elif attr in {"permission_grants", "boundary_permits", "boundary_policy_rules"}:
                 current[key] = _revocable_record_merge_value(current[key], value)
+    for approval in previous.approval_requests.values():
+        if (approval.status is ApprovalStatus.PENDING
+                or not isinstance((approval.context or {}).get("research_budget"), dict)
+                or store.get_suspended_turn(approval.approval_id) is None):
+            continue
+        # The committed research decision also owns the exact multiplier or
+        # removal of its continuation. A stale pending snapshot owns neither.
+        saved = previous.get_suspended_turn(approval.approval_id)
+        if approval.status is ApprovalStatus.APPROVED and saved is not None:
+            store.add_suspended_turn(saved)
+        else:
+            store.remove_suspended_turn(approval.approval_id)
     for key, previous_run in getattr(previous, "mini_agent_runs", {}).items():
         current_run = store.mini_agent_runs.get(key)
         if current_run is None:
             store.mini_agent_runs[key] = previous_run
         else:
             store.mini_agent_runs[key] = _mini_agent_run_merge_value(current_run, previous_run)
-    for attr in ("events", "audit_records", "conversation_events"):
+    for key, previous_mission in previous.missions.items():
+        mission = store.missions.get(key)
+        if mission is None or _mission_checkpoint_time(previous_mission) > _mission_checkpoint_time(mission):
+            store.add_mission(previous_mission)
+    for attr in ("events", "audit_records", "conversation_events", "doctor_signals", "doctor_recommendations"):
         _merge_list_records(getattr(store, attr), getattr(previous, attr))
+    saved_pauses = {action["action_id"]: action for action in previous.doctor_actions
+                    if action["recommendation_code"] == "research_budget_paused"}
+    for index, action in enumerate(store.doctor_actions):
+        saved = saved_pauses.pop(action["action_id"], None)
+        if saved and str(saved["updated_at"]) > str(action["updated_at"]):
+            store.doctor_actions[index] = saved
+    store.doctor_actions.extend(saved_pauses.values())
     for key, previous_proposal in getattr(previous, "builder_proposals", {}).items():
         current_proposal = store.builder_proposals.get(key)
         if current_proposal is None:
@@ -1386,6 +1430,11 @@ def _serialize_user_memory_entry(entry: UserMemoryEntry) -> dict[str, object]:
         "use_count": int(getattr(entry, "use_count", 0) or 0),
         "use_score": float(getattr(entry, "use_score", 0.0) or 0.0),
         "last_used_at": _dt(getattr(entry, "last_used_at", None)),
+        "expires_at": _dt(entry.expires_at),
+        "calendar_provider": entry.calendar_provider,
+        "calendar_binding": entry.calendar_binding,
+        "calendar_start": _dt(entry.calendar_start),
+        "calendar_end": _dt(entry.calendar_end),
     }
 
 
@@ -1403,6 +1452,11 @@ def _deserialize_user_memory_entry(payload: dict[str, object]) -> UserMemoryEntr
         use_count=int(payload.get("use_count") or 0),
         use_score=float(payload.get("use_score") or 0.0),
         last_used_at=_parse_dt(payload.get("last_used_at")),
+        expires_at=_parse_dt(payload.get("expires_at")),
+        calendar_provider=payload.get("calendar_provider"),
+        calendar_binding=payload.get("calendar_binding"),
+        calendar_start=_parse_dt(payload.get("calendar_start")),
+        calendar_end=_parse_dt(payload.get("calendar_end")),
     )
 
 
@@ -1471,32 +1525,51 @@ def _mark_memory_snapshot_persisted(store: RuntimeStore, payload: dict[str, obje
 
 def save_user_memory_entry(entry: UserMemoryEntry, path: str | Path) -> Path:
     """Commit one encrypted memory entry without rewriting runtime/history data."""
+    return save_user_memory_entries([entry], path)
+
+
+def save_user_memory_entries(
+    entries: list[UserMemoryEntry], path: str | Path, *, preserve_newer: bool = False,
+) -> Path:
+    """Commit a scoped set of encrypted memory entries in one transaction."""
     target = Path(path).expanduser().resolve()
     if not _is_sqlite_runtime_path(target):
         raise ValueError("Scoped memory writes require a SQLite runtime store")
-    collection = {UserMemoryKind.FACT: 'user_facts', UserMemoryKind.PREFERENCE: 'preferences',
-                  UserMemoryKind.ENVIRONMENT_FACT: 'environment_facts'}[entry.kind]
+    collection_by_kind = {
+        UserMemoryKind.FACT: "user_facts",
+        UserMemoryKind.PREFERENCE: "preferences",
+        UserMemoryKind.ENVIRONMENT_FACT: "environment_facts",
+    }
+    pending = {entry.entry_id: entry for entry in entries}
     with _runtime_store_file_lock(target), sqlite_connection(str(target), timeout=2) as conn:
         conn.executescript(_sqlite_runtime_ddl())
-        conn.execute('BEGIN IMMEDIATE')
-        conn.execute('INSERT OR IGNORE INTO runtime_meta (key,value) VALUES (?,?)',
-                     ('format_version', str(RUNTIME_STORE_FORMAT_VERSION)))
-        matching_rows = []
-        for old_collection, item_key, raw in conn.execute('SELECT collection,item_key,payload FROM memory'):
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT OR IGNORE INTO runtime_meta (key,value) VALUES (?,?)",
+                     ("format_version", str(RUNTIME_STORE_FORMAT_VERSION)))
+        matching_rows: dict[str, list[tuple[str, str]]] = {}
+        for old_collection, item_key, raw in conn.execute("SELECT collection,item_key,payload FROM memory"):
             decoded = _decode_sqlite_runtime_payload(old_collection, target, raw)
-            if decoded.get('entry_id') == entry.entry_id:
-                if decoded.get('owner') != entry.owner:
-                    raise ValueError('Memory identity belongs to another owner')
-                matching_rows.append((old_collection, item_key))
-        for old_collection, item_key in matching_rows:
-            conn.execute('DELETE FROM memory WHERE collection=? AND item_key=?', (old_collection, item_key))
-        encoded = _encode_sqlite_runtime_payload(collection, target, _serialize_user_memory_entry(entry))
-        conn.execute('INSERT INTO memory (collection,item_key,payload,updated_at) VALUES (?,?,?,?)',
-                     (collection, 'encrypted:' + uuid4().hex, encoded, datetime.now(UTC).isoformat()))
-        conn.execute('INSERT OR REPLACE INTO runtime_meta (key,value) VALUES (?,?)', ('memory_revision', uuid4().hex))
+            entry = pending.get(decoded.get("entry_id"))
+            if entry is None:
+                continue
+            if decoded.get("owner") != entry.owner:
+                raise ValueError("Memory identity belongs to another owner")
+            if preserve_newer and entry.updated_at is not None:
+                old_version = _parse_dt(decoded.get("updated_at"))
+                if old_version and old_version > entry.updated_at:
+                    pending.pop(entry.entry_id, None)
+                    continue
+            matching_rows.setdefault(entry.entry_id, []).append((old_collection, item_key))
+        for entry in pending.values():
+            for old_collection, item_key in matching_rows.get(entry.entry_id, ()):
+                conn.execute("DELETE FROM memory WHERE collection=? AND item_key=?", (old_collection, item_key))
+            collection = collection_by_kind[entry.kind]
+            encoded = _encode_sqlite_runtime_payload(collection, target, _serialize_user_memory_entry(entry))
+            conn.execute("INSERT INTO memory (collection,item_key,payload,updated_at) VALUES (?,?,?,?)",
+                         (collection, "encrypted:" + uuid4().hex, encoded, datetime.now(UTC).isoformat()))
+        if pending:
+            conn.execute("INSERT OR REPLACE INTO runtime_meta (key,value) VALUES (?,?)", ("memory_revision", uuid4().hex))
     return target
-
-
 
 
 def _serialize_skill_execution_plan(capsule_id: str, plan: SkillExecutionPlan) -> dict[str, object]:
@@ -2102,6 +2175,9 @@ def _sqlite_collection_item_key(collection: str, index: int, item: object) -> st
     if collection in _ENCRYPTED_SQLITE_COLLECTIONS:
         return f"{index:012d}"
     if isinstance(item, dict):
+        authority_id = {"permission_grants": "grant_id", "boundary_permits": "permit_id"}.get(collection)
+        if authority_id is not None and (identity := item.get(authority_id)):
+            return str(identity)
         if collection == "task_frames" and isinstance(item.get("frame_id"), str) and item["frame_id"]:
             return item["frame_id"]
         if collection == "builder_route_observations":
@@ -2204,8 +2280,12 @@ def _save_runtime_store_sqlite(
                     "boundary_permits",
                     "boundary_policy_rules",
                     "mini_agent_runs",
+                    "missions",
                     "events",
                     "audit_records",
+                    "doctor_signals",
+                    "doctor_recommendations",
+                    "doctor_actions",
                     "conversation_events",
                     "builder_proposals",
                     "builder_route_observations",
@@ -2321,7 +2401,7 @@ def _save_runtime_store_sqlite(
     return target
 
 
-def _conversation_checkpoint_state_rows(store, conversation_id, conn):
+def _conversation_checkpoint_state_rows(store, conversation_id, conn, terminal_turn_ids=()):
     """Snapshot one current thread without scanning unrelated runtime history."""
     def persisted(collection, identity):
         table = _SQLITE_RUNTIME_TABLES[collection]
@@ -2359,12 +2439,41 @@ def _conversation_checkpoint_state_rows(store, conversation_id, conn):
         previous = persisted("task_frames", identity)
         if not previous or str(previous.get("updated_at") or "") <= str(payload.get("updated_at") or ""):
             closed_rows.append(("task_frames", payload))
+    rows = closed_rows
+    seen_turns = set()
+    seen_branches = set()
+
+    def append_turn_state(turn):
+        if turn is None or turn.conversation_id != conversation_id or turn.turn_id in seen_turns:
+            return
+        seen_turns.add(turn.turn_id)
+        payload = _serialize_conversation_turn(turn)
+        previous = persisted("conversation_turns", turn.turn_id)
+        if (previous and payload["status"] in {"accepted", "running", "in_progress"}
+                and previous.get("status") not in {"accepted", "running", "in_progress"}):
+            payload = previous
+        rows.append(("conversation_turns", payload))
+        if turn.branch_id in seen_branches:
+            return
+        seen_branches.add(turn.branch_id)
+        branch = store.get_conversation_branch(turn.branch_id)
+        if branch is not None and branch.conversation_id == conversation_id:
+            payload = _serialize_conversation_branch(branch)
+            previous = persisted("conversation_branches", turn.branch_id)
+            if previous and payload["status"] == "active" and previous.get("status") != "active":
+                payload = previous
+            rows.append(("conversation_branches", payload))
+
+    # A terminal reply may belong to a detached approval continuation while
+    # the active head points to a newer request.
+    for identity in terminal_turn_ids:
+        append_turn_state(store.get_conversation_turn(identity))
     head = store.get_conversation_head(conversation_id)
     if not head or not head.get("active_turn_id"):
-        return closed_rows
+        return rows
     current = store.get_conversation_turn(head["active_turn_id"])
     if current is None or current.conversation_id != conversation_id:
-        return closed_rows
+        return rows
     previous_head = persisted("conversation_heads", conversation_id)
     stale_head = False
     if previous_head and previous_head.get("active_turn_id") != current.turn_id:
@@ -2382,28 +2491,14 @@ def _conversation_checkpoint_state_rows(store, conversation_id, conn):
                     break
                 parent = ancestor.get("parent_turn_id")
                 ancestor = persisted("conversation_turns", parent) if parent else None
-    rows = closed_rows + ([] if stale_head else [("conversation_heads", _serialize_conversation_head(conversation_id, head))])
+    if not stale_head:
+        rows.append(("conversation_heads", _serialize_conversation_head(conversation_id, head)))
     seen = set()
-    branches = set()
     for _ in range(64):
         if current is None or current.turn_id in seen or current.conversation_id != conversation_id:
             break
         seen.add(current.turn_id)
-        payload = _serialize_conversation_turn(current)
-        previous = persisted("conversation_turns", current.turn_id)
-        if (previous and payload["status"] in {"accepted", "running", "in_progress"}
-                and previous.get("status") not in {"accepted", "running", "in_progress"}):
-            payload = previous
-        rows.append(("conversation_turns", payload))
-        if current.branch_id not in branches:
-            branches.add(current.branch_id)
-            branch = store.get_conversation_branch(current.branch_id)
-            if branch is not None and branch.conversation_id == conversation_id:
-                payload = _serialize_conversation_branch(branch)
-                previous = persisted("conversation_branches", current.branch_id)
-                if previous and payload["status"] == "active" and previous.get("status") != "active":
-                    payload = previous
-                rows.append(("conversation_branches", payload))
+        append_turn_state(current)
         current = store.get_conversation_turn(current.parent_turn_id) if current.parent_turn_id else None
     frame_id = store.active_task_frames.get(conversation_id)
     frame = store.task_frames.get(frame_id) if frame_id else None
@@ -2501,7 +2596,8 @@ def commit_runtime_reminder(path: str | Path, *, task_id: str,
 
 
 def checkpoint_pending_approvals(store: RuntimeStore, path: str | Path, approval_ids: Iterable[str],
-                                 *, timeout_seconds: float = 10) -> Path:
+                                 *, timeout_seconds: float = 10,
+                                 pause_records_by_approval: Mapping[str, Mapping[str, object]] | None = None) -> Path:
     """Commit exact pending approvals and continuations before notifying users.
 
     Never serialize unrelated history or resurrect an independently decided
@@ -2544,7 +2640,281 @@ def checkpoint_pending_approvals(store: RuntimeStore, path: str | Path, approval
                         continue
                 conn.execute(f"INSERT OR REPLACE INTO {table} (collection,item_key,payload,updated_at) VALUES (?,?,?,?)",
                              (collection, identity, _encode_sqlite_runtime_payload(collection, target, payload), now))
+            serializers = {"doctor_signals": _serialize_signal, "events": _serialize_event,
+                           "audit_records": _serialize_audit, "doctor_recommendations": dict, "doctor_actions": dict}
+            for collection, record in (pause_records_by_approval or {}).get(identity, {}).items():
+                payload = serializers[collection](record)
+                key = _sqlite_collection_item_key(collection, 0, payload)
+                if key == "000000000000":
+                    # Older Doctor signal/recommendation objects have no IDs.
+                    key = f"approval:{identity}"
+                table = _SQLITE_RUNTIME_TABLES[collection]
+                conn.execute(f"INSERT OR IGNORE INTO {table} (collection,item_key,payload,updated_at) VALUES (?,?,?,?)",
+                             (collection, key, _encode_sqlite_runtime_payload(collection, target, payload), now))
     return target
+
+
+def checkpoint_research_budget_pause(store, path, approval_id, doctor_records):
+    """Retry the identical pause once when an unrelated writer holds the lock."""
+    pause_records = {approval_id: doctor_records}
+    try:
+        return checkpoint_pending_approvals(store, path, [approval_id], pause_records_by_approval=pause_records)
+    except sqlite3.OperationalError as error:
+        primary_code = getattr(error, "sqlite_errorcode", 0) & 0xff
+        if primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+    # This path already consumed one bounded lock wait. The retry performs no
+    # model, tool, approval creation, or unrelated full snapshot work.
+    return checkpoint_pending_approvals(store, path, [approval_id], timeout_seconds=12,
+                                       pause_records_by_approval=pause_records)
+
+
+_APPROVAL_DECISION_FIRST_WAIT = 0.1
+_APPROVAL_DECISION_RETRY_WAIT = 10.0
+_APPROVAL_DECISION_COLLECTIONS = (
+    ("permission_grants", _serialize_permission_grant, _deserialize_permission_grant),
+    ("boundary_permits", _serialize_boundary_permit, _deserialize_boundary_permit),
+    ("boundary_policy_rules", _serialize_boundary_policy_rule, _deserialize_boundary_policy_rule),
+    ("missions", _serialize_mission, _deserialize_mission),
+)
+
+
+def checkpoint_ordinary_approval_decision(
+    store: RuntimeStore,
+    path: Path,
+    expected: ApprovalRequest,
+    decide: Callable[[RuntimeStore], ApprovalRequest],
+    *,
+    reconsider_denied: bool = False,
+) -> tuple[ApprovalRequest, bool]:
+    """Retry storage contention before publishing any approval or authority."""
+    from nullion.approvals import ApprovalDecisionBusy
+
+    for timeout in (_APPROVAL_DECISION_FIRST_WAIT, _APPROVAL_DECISION_RETRY_WAIT):
+        try:
+            return _commit_ordinary_approval_decision(
+                store, path, expected, decide, reconsider_denied=reconsider_denied, timeout=timeout)
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", None)
+            if not isinstance(code, int) or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            contention = error
+    logger.warning("Approval decision storage contention approval_id=%s lock=%s sqlite_code=%s",
+                   expected.approval_id, type(contention).__name__, getattr(contention, "sqlite_errorname", None))
+    raise ApprovalDecisionBusy() from contention
+
+
+def _commit_ordinary_approval_decision(store, path, expected, decide, *, reconsider_denied, timeout):
+    from nullion.approvals import ApprovalDecisionConflict
+
+    identity = expected.approval_id
+    deadline = perf_counter() + timeout
+    staged = RuntimeStore()
+    durable_collections = {}
+    changed = False
+    with _runtime_store_file_lock(path, timeout_seconds=max(0.0, deadline - perf_counter())):
+        with sqlite_connection(str(path), timeout=max(0.0, deadline - perf_counter())) as conn:
+            conn.executescript(_sqlite_runtime_ddl())
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT payload FROM approvals WHERE collection='approval_requests' AND item_key=?",
+                               (identity,)).fetchone()
+            if row is None and expected.status is not ApprovalStatus.PENDING:
+                raise KeyError(identity)
+            approval = _deserialize_approval(json.loads(row[0])) if row else expected
+            if (approval.requested_by, approval.action, approval.resource, approval.request_kind, approval.created_at) != (
+                expected.requested_by, expected.action, expected.resource, expected.request_kind, expected.created_at
+            ):
+                raise ApprovalDecisionConflict("This approval changed. Refresh the review and choose again.")
+            same_review = _encode_sqlite_runtime_payload("approval_requests", path, _serialize_approval(approval)) == (
+                _encode_sqlite_runtime_payload("approval_requests", path, _serialize_approval(expected)))
+            can_decide = approval.status is ApprovalStatus.PENDING or (
+                reconsider_denied and approval.status is ApprovalStatus.DENIED and same_review
+            )
+            if can_decide and not same_review:
+                raise ApprovalDecisionConflict("This approval changed. Refresh the review and choose again.")
+
+            initializing = conn.execute("SELECT 1 FROM runtime_meta WHERE key='format_version'").fetchone() is None
+            for collection, _, deserialize in _APPROVAL_DECISION_COLLECTIONS:
+                table = _SQLITE_RUNTIME_TABLES[collection]
+                durable = {}
+                records = getattr(staged, collection)
+                for old_key, payload in conn.execute(
+                    f"SELECT item_key,payload FROM {table} WHERE collection=? ORDER BY rowid", (collection,)
+                ):
+                    data = json.loads(payload)
+                    key = _sqlite_collection_item_key(collection, 0, data)
+                    saved = deserialize(data)
+                    durable[key] = (old_key, saved)
+                    records[key] = saved
+                if initializing:
+                    for key, value in getattr(store, collection).items():
+                        records.setdefault(key, value)
+                durable_collections[collection] = durable
+
+            staged.approval_requests.update(store.approval_requests)
+            for (payload,) in conn.execute(
+                "SELECT a.payload FROM approvals a WHERE a.collection='approval_requests' AND a.item_key IN ("
+                "SELECT json_extract(g.payload,'$.approval_id') FROM permission_grants g WHERE g.collection='permission_grants')"
+            ):
+                staged.add_approval_request(_deserialize_approval(json.loads(payload)))
+            staged.add_approval_request(approval)
+            suspended_table = _SQLITE_RUNTIME_TABLES["suspended_turns"]
+            saved_row = conn.execute(f"SELECT payload FROM {suspended_table} WHERE collection=? AND item_key=?",
+                                     ("suspended_turns", identity)).fetchone()
+            saved = _deserialize_suspended_turn(json.loads(saved_row[0])) if saved_row else None
+            local_turn = store.get_suspended_turn(identity)
+            if can_decide and saved is None and local_turn is not None:
+                # Deserializing gives the staged graph a detached resume token.
+                staged.add_suspended_turn(_deserialize_suspended_turn(
+                    json.loads(json.dumps(_serialize_suspended_turn(local_turn)))))
+            elif saved is not None:
+                staged.add_suspended_turn(_deserialize_suspended_turn(json.loads(saved_row[0])))
+
+            if can_decide:
+                if approval.status is ApprovalStatus.DENIED:
+                    staged.add_approval_request(replace(approval, status=ApprovalStatus.PENDING,
+                        decided_by=None, decided_at=None, decision_reason=None))
+                updated = decide(staged)
+                changed = updated.status is not ApprovalStatus.PENDING
+                if changed:
+                    approval = updated
+                    rows = {"approval_requests": [_serialize_approval(approval)],
+                            "events": [_serialize_event(event) for event in staged.events],
+                            "audit_records": [_serialize_audit(record) for record in staged.audit_records]}
+                    if (turn := staged.get_suspended_turn(identity)) is not None and turn != saved:
+                        rows["suspended_turns"] = [_serialize_suspended_turn(turn)]
+                    for collection, serialize, _ in _APPROVAL_DECISION_COLLECTIONS:
+                        durable = durable_collections[collection]
+                        table = _SQLITE_RUNTIME_TABLES[collection]
+                        for key, record in getattr(staged, collection).items():
+                            old_key, old_value = durable.get(key, (key, None))
+                            if record == old_value:
+                                continue
+                            if key != old_key:
+                                conn.execute(f"DELETE FROM {table} WHERE collection=? AND item_key=?", (collection, old_key))
+                            rows.setdefault(collection, []).append(serialize(record))
+                    now = datetime.now(UTC).isoformat()
+                    if initializing:
+                        conn.execute("INSERT INTO runtime_meta (key,value) VALUES ('format_version',?)",
+                                     (str(RUNTIME_STORE_FORMAT_VERSION),))
+                    for collection, records in rows.items():
+                        table = _SQLITE_RUNTIME_TABLES[collection]
+                        conn.executemany(
+                            f"INSERT OR REPLACE INTO {table} (collection,item_key,payload,updated_at) VALUES (?,?,?,?)",
+                            [(collection, _sqlite_collection_item_key(collection, index, record),
+                              _encode_sqlite_runtime_payload(collection, path, record), now)
+                             for index, record in enumerate(records)],
+                        )
+        # The policy and continuation are visible before the approved row.
+        for collection, _, _ in _APPROVAL_DECISION_COLLECTIONS:
+            records = getattr(staged, collection) if changed else {
+                key: value for key, (_, value) in durable_collections[collection].items()
+            }
+            live = getattr(store, collection)
+            for key, record in records.items():
+                current = live.get(key)
+                if collection == "missions":
+                    if current is None or _mission_checkpoint_time(record) >= _mission_checkpoint_time(current):
+                        live[key] = record
+                else:
+                    live[key] = _revocable_record_merge_value(current, record) if current is not None else record
+        for other_id in {grant.approval_id for grant in staged.permission_grants.values()} - {identity}:
+            if (other := staged.get_approval_request(other_id)) is not None:
+                current = store.get_approval_request(other_id)
+                store.add_approval_request(_approval_merge_value(current, other) if current is not None else other)
+        if changed or approval.status is not ApprovalStatus.PENDING:
+            if (turn := staged.get_suspended_turn(identity)) is not None:
+                store.add_suspended_turn(turn)
+            else:
+                store.remove_suspended_turn(identity)
+            store.events.extend(staged.events)
+            store.audit_records.extend(staged.audit_records)
+        store.add_approval_request(approval)
+    return approval, changed
+
+
+def checkpoint_research_budget_decision(
+    store: RuntimeStore,
+    path: Path,
+    approval_id: str,
+    decide: Callable[[RuntimeStore], ApprovalRequest],
+    *,
+    require_continuation: bool,
+    timeout_seconds: float = 10,
+) -> tuple[ApprovalRequest, SuspendedTurn | None]:
+    """Decide a research-only approval against its durable pending row."""
+    from nullion.agent_turn_limits import (
+        AGENT_TURN_LIMIT_EXTENSION_ACTION, AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND, has_research_budget_checkpoint,
+    )
+
+    deadline = perf_counter() + max(0., timeout_seconds)
+    retired_turn = None
+    staged = RuntimeStore()
+    with _runtime_store_file_lock(path, timeout_seconds=max(0., deadline - perf_counter())):
+        with sqlite_connection(str(path), timeout=max(0., deadline - perf_counter())) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            approval_row = conn.execute("SELECT payload FROM approvals WHERE collection=? AND item_key=?",
+                                        ("approval_requests", approval_id)).fetchone()
+            if approval_row is None:
+                raise KeyError(approval_id)
+            approval = _deserialize_approval(json.loads(approval_row[0]))
+            if (approval.request_kind != AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+                    or approval.action != AGENT_TURN_LIMIT_EXTENSION_ACTION
+                    or not isinstance((approval.context or {}).get("research_budget"), dict)):
+                raise ValueError("This approval has no saved research budget.")
+            staged.add_approval_request(approval)
+            suspended_table = _SQLITE_RUNTIME_TABLES["suspended_turns"]
+            saved_row = conn.execute(f"SELECT payload FROM {suspended_table} WHERE collection=? AND item_key=?",
+                                     ("suspended_turns", approval_id)).fetchone()
+            saved = _deserialize_suspended_turn(json.loads(saved_row[0])) if saved_row else None
+            if saved is not None:
+                if saved.conversation_id != approval.requested_by or not has_research_budget_checkpoint(saved):
+                    raise ValueError("This research approval has no matching saved request.")
+                staged.add_suspended_turn(saved)
+            marker = f";approval_id={approval_id};"
+            for (payload,) in conn.execute(
+                "SELECT payload FROM doctor_actions WHERE collection=? "
+                "AND instr(payload, ?) > 0",
+                ("doctor_actions", marker),
+            ):
+                record = json.loads(payload)
+                if record.get("recommendation_code") == "research_budget_paused" and marker in (record.get("source_reason") or ""):
+                    staged.add_doctor_action(record)
+            if approval.status is ApprovalStatus.PENDING:
+                if saved is None and require_continuation:
+                    raise ValueError("This research approval has no matching saved request.")
+                approval = decide(staged)
+                current = staged.get_suspended_turn(approval_id)
+                rows = {"approval_requests": [_serialize_approval(approval)],
+                        "doctor_actions": staged.list_doctor_actions(),
+                        "events": [_serialize_event(event) for event in staged.events],
+                        "audit_records": [_serialize_audit(record) for record in staged.audit_records]}
+                if current is not None:
+                    rows["suspended_turns"] = [_serialize_suspended_turn(current)]
+                else:
+                    conn.execute(f"DELETE FROM {suspended_table} WHERE collection=? AND item_key=?",
+                                 ("suspended_turns", approval_id))
+                    retired_turn = saved
+                now = datetime.now(UTC).isoformat()
+                for collection, records in rows.items():
+                    table = _SQLITE_RUNTIME_TABLES[collection]
+                    conn.executemany(
+                        f"INSERT OR REPLACE INTO {table} (collection,item_key,payload,updated_at) VALUES (?,?,?,?)",
+                        [(collection, _sqlite_collection_item_key(collection, index, record),
+                          _encode_sqlite_runtime_payload(collection, path, record), now)
+                         for index, record in enumerate(records)],
+                    )
+        store.add_approval_request(approval)
+        if (current := staged.get_suspended_turn(approval_id)) is not None:
+            store.add_suspended_turn(current)
+        else:
+            store.remove_suspended_turn(approval_id)
+        actions = {record["action_id"]: record for record in staged.list_doctor_actions()}
+        store.doctor_actions[:] = [actions.pop(record["action_id"], record) for record in store.doctor_actions]
+        store.doctor_actions.extend(actions.values())
+        store.events.extend(staged.events)
+        store.audit_records.extend(staged.audit_records)
+    return approval, retired_turn
 
 
 def checkpoint_runtime_events(store: RuntimeStore, path: str | Path, events: Iterable[Event],
@@ -2577,6 +2947,29 @@ def checkpoint_runtime_events(store: RuntimeStore, path: str | Path, events: Ite
     return target
 
 
+def _check_conversation_event_transition(expected, latest, *, allow_pending_previous):
+    if latest is not None and latest.get("event_id") == expected["event_id"]:
+        return
+    # A locally acknowledged predecessor can still be waiting for its optional
+    # receipt write. The transition may include that predecessor in its own
+    # transaction, provided no newer state or reset is already durable.
+    if allow_pending_previous and (
+        latest is None or str(latest.get("created_at") or "") < str(expected["created_at"])
+    ):
+        return
+    raise ConversationEventConflict
+
+
+def _check_conversation_source(expected, latest, active_turn=None):
+    if (latest is not None
+            and (latest.get("event_type") != "conversation.chat_turn" or latest.get("turn_id") != expected["turn_id"])
+            and str(latest.get("created_at") or "") >= str(expected["created_at"])):
+        raise ConversationEventConflict
+    if (active_turn is not None and active_turn.get("turn_id") != expected["turn_id"]
+            and str(active_turn.get("created_at") or "") > str(expected.get("started_at") or expected["created_at"])):
+        raise ConversationEventConflict
+
+
 def checkpoint_runtime_conversation_events(
     store: RuntimeStore,
     path: str | Path,
@@ -2585,16 +2978,50 @@ def checkpoint_runtime_conversation_events(
     timeout_seconds: float = 10,
     conversation_id: str | None = None,
     conversation_events: Iterable[dict[str, object]] | None = None,
+    expected_previous: dict[str, object] | None = None,
+    allow_pending_previous: bool = False,
+    expected_source: dict[str, object] | None = None,
+    new_event_only: bool = False,
 ) -> Path:
     target = Path(path)
-    if not _is_sqlite_runtime_path(target):
-        return save_runtime_store(store, target, merge_existing=True)
     started_at = perf_counter()
     deadline = started_at + max(0.0, timeout_seconds)
     target.parent.mkdir(parents=True, exist_ok=True)
     rows = (list(conversation_events) if conversation_events is not None else
         store.list_recent_conversation_events(conversation_id, limit=limit)
         if limit > 0 else store.list_conversation_events(conversation_id))
+    if expected_previous is not None:
+        if (len(rows) != 1 or not expected_previous.get("event_id")
+                or any(rows[0].get(key) != expected_previous.get(key)
+                       for key in ("conversation_id", "event_type"))):
+            raise ValueError("A conditional checkpoint requires one transition in the same event stream")
+        if allow_pending_previous:
+            rows.insert(0, expected_previous)
+    if not _is_sqlite_runtime_path(target):
+        if expected_previous is None and expected_source is None and not new_event_only:
+            return save_runtime_store(store, target, merge_existing=True)
+        with _runtime_store_file_lock(target, timeout_seconds=timeout_seconds):
+            durable = load_runtime_store(target)
+            conversation = str(rows[-1]["conversation_id"])
+            controls = ("conversation.session_reset", "conversation.session_stopped")
+            if expected_previous is not None:
+                events = durable.list_conversation_events(conversation, event_types=(
+                    str(expected_previous["event_type"]), *controls))
+                _check_conversation_event_transition(expected_previous, events[-1] if events else None,
+                    allow_pending_previous=allow_pending_previous)
+            if expected_source is not None:
+                events = durable.list_conversation_events(conversation, event_types=("conversation.chat_turn", *controls))
+                head = durable.get_conversation_head(conversation) or {}
+                turn = durable.get_conversation_turn(head.get("active_turn_id"))
+                _check_conversation_source(expected_source, events[-1] if events else None,
+                    _serialize_conversation_turn(turn) if turn else None)
+            if new_event_only and any(row.get("event_id") == rows[-1]["event_id"]
+                                      for row in durable.list_conversation_events(conversation,
+                                          event_types=(str(rows[-1]["event_type"]),))):
+                raise ConversationEventConflict
+            for row in rows:
+                durable.add_conversation_event(row)
+            return save_runtime_store(durable, target, merge_existing=True)
     now = datetime.now(UTC).isoformat()
     encoded_rows = [
         (
@@ -2611,10 +3038,49 @@ def checkpoint_runtime_conversation_events(
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(_sqlite_runtime_ddl())
         conn.execute("BEGIN IMMEDIATE")
+        if expected_previous is not None:
+            scope, event_type = (expected_previous["conversation_id"], expected_previous["event_type"])
+            predecessor = conn.execute(
+                """SELECT payload FROM conversation_events WHERE collection = 'conversation_events'
+                    AND json_extract(payload, '$.conversation_id') = ?
+                    AND json_extract(payload, '$.event_type') IN (
+                        ?, 'conversation.session_reset', 'conversation.session_stopped')
+                    ORDER BY json_extract(payload, '$.created_at') DESC, rowid DESC LIMIT 1""",
+                (scope, event_type),
+            ).fetchone()
+            _check_conversation_event_transition(expected_previous,
+                json.loads(predecessor[0]) if predecessor else None,
+                allow_pending_previous=allow_pending_previous)
+
+        if expected_source is not None:
+            source_conversation = rows[-1]["conversation_id"]
+            latest_source = conn.execute(
+                """SELECT payload FROM conversation_events WHERE collection = 'conversation_events'
+                    AND json_extract(payload, '$.conversation_id') = ?
+                    AND json_extract(payload, '$.event_type') IN (
+                        'conversation.chat_turn', 'conversation.session_reset', 'conversation.session_stopped')
+                    ORDER BY json_extract(payload, '$.created_at') DESC, rowid DESC LIMIT 1""",
+                (source_conversation,),
+            ).fetchone()
+            head = conn.execute(
+                "SELECT payload FROM conversation_events WHERE collection = 'conversation_heads' AND item_key = ?",
+                (source_conversation,),
+            ).fetchone()
+            turn = conn.execute(
+                "SELECT payload FROM conversation_events WHERE collection = 'conversation_turns' AND item_key = ?",
+                (json.loads(head[0]).get("active_turn_id"),),
+            ).fetchone() if head else None
+            _check_conversation_source(expected_source, json.loads(latest_source[0]) if latest_source else None,
+                json.loads(turn[0]) if turn else None)
+        if new_event_only and conn.execute(
+                "SELECT 1 FROM conversation_events WHERE collection = 'conversation_events' AND item_key = ?",
+                (rows[-1]["event_id"],)).fetchone():
+            raise ConversationEventConflict
         conn.execute(
             "INSERT OR REPLACE INTO runtime_meta (key, value) VALUES (?, ?)",
             ("format_version", str(RUNTIME_STORE_FORMAT_VERSION)),
         )
+        changed_event_keys = set()
         if encoded_rows:
             existing_rows = {
                 str(item_key): str(row_payload)
@@ -2630,6 +3096,7 @@ def checkpoint_runtime_conversation_events(
                 if existing_rows.get(item_key) != row_payload
             ]
             if changed_rows:
+                changed_event_keys = {row[1] for row in changed_rows}
                 conn.executemany(
                     """INSERT OR REPLACE INTO conversation_events
                         (collection, item_key, payload, updated_at)
@@ -2637,7 +3104,15 @@ def checkpoint_runtime_conversation_events(
                     changed_rows,
                 )
         if conversation_id:
-            for collection, payload in _conversation_checkpoint_state_rows(store, conversation_id, conn):
+            terminal_turn_ids = tuple(dict.fromkeys(
+                row["turn_id"] for index, row in enumerate(rows)
+                if row.get("conversation_id") == conversation_id and row.get("event_type") == "conversation.chat_turn"
+                and row.get("history_state") == "terminal" and isinstance(row.get("turn_id"), str)
+                and _sqlite_collection_item_key("conversation_events", index, row) in changed_event_keys
+            ))
+            for collection, payload in _conversation_checkpoint_state_rows(
+                store, conversation_id, conn, terminal_turn_ids,
+            ):
                 identity = _sqlite_collection_item_key(collection, 0, payload)
                 encoded = _encode_sqlite_runtime_payload(collection, target, payload)
                 table = _SQLITE_RUNTIME_TABLES[collection]
@@ -2753,6 +3228,7 @@ def _load_runtime_store_sqlite_collections(path: str | Path, collections: tuple[
 
 
 def build_runtime_store_payload(store: RuntimeStore) -> dict[str, object]:
+    now = datetime.now(UTC)
     return {
         "format_version": RUNTIME_STORE_FORMAT_VERSION,
         "capsules": [_serialize_capsule(c) for c in store.capsules.values()],
@@ -2776,9 +3252,11 @@ def build_runtime_store_payload(store: RuntimeStore) -> dict[str, object]:
         "builder_proposals": [_serialize_builder_proposal_record(r) for r in store.list_builder_proposals()],
         "builder_route_observations": store.list_builder_route_observations(),
         "skills": [_serialize_skill(skill) for skill in store.skills.values()],
-        "user_facts": [_serialize_user_memory_entry(entry) for entry in store.user_facts.values()],
+        "user_facts": [_serialize_user_memory_entry(entry) for entry in store.user_facts.values()
+                       if not memory_has_expired(entry, now)],
         "preferences": [_serialize_user_memory_entry(entry) for entry in store.preferences.values()],
-        "environment_facts": [_serialize_user_memory_entry(entry) for entry in store.environment_facts.values()],
+        "environment_facts": [_serialize_user_memory_entry(entry) for entry in store.environment_facts.values()
+                              if not memory_has_expired(entry, now)],
         "skill_execution_plans": [
             _serialize_skill_execution_plan(capsule_id, plan)
             for capsule_id, plan in store.list_skill_execution_plans().items()

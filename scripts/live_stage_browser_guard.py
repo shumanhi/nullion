@@ -10,6 +10,7 @@ import platform
 import socket
 import sys
 import subprocess
+import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -48,6 +49,20 @@ def validate_browser(config, *, system, owner=None, listening=False, allow_non_d
         raise ValueError('The stage browser endpoint does not match the selected desktop browser.')
 
 
+def _read_runtime_config(base_url, *, retry_transient=False):
+    retries = (0, 0.25, 0.75) if retry_transient else (0,)
+    for delay in retries:
+        if delay:
+            time.sleep(delay)
+        try:
+            with urlopen(base_url.rstrip('/') + '/api/config', timeout=5) as response:
+                return json.load(response)
+        except OSError as error:
+            status = getattr(error, 'code', None)
+            if delay == retries[-1] or (status is not None and status not in {502, 503, 504}):
+                raise
+
+
 def main():
     from dotenv import dotenv_values
     parser=argparse.ArgumentParser(description=__doc__)
@@ -58,8 +73,8 @@ def main():
     args=parser.parse_args()
     config={k:v for k,v in dotenv_values(args.stage_home/'.env').items() if k.startswith('NULLION_BROWSER_')}
     try:
-        with urlopen(args.base_url.rstrip('/')+'/api/config',timeout=5) as response:
-            config=effective_browser_config(config,json.load(response))
+        runtime_config = _read_runtime_config(args.base_url, retry_transient=args.action == 'verify-unchanged')
+        config = effective_browser_config(config, runtime_config)
     except (OSError,ValueError):
         if args.action!='verify-unchanged':raise
         print('Could not verify stage browser settings: the stage configuration check failed.',file=sys.stderr)

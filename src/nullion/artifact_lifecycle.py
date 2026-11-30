@@ -55,6 +55,9 @@ def delivery_manifest(results):
     return tuple(dict.fromkeys(selected)) if found else None
 
 
+_EXISTING_ARTIFACT_REFERENCE_TOOLS = frozenset({"file_read", "file_search", "chat_history_search"})
+
+
 def invalid_candidate_identities(results):
     invalid = set()
     for r in results or ():
@@ -63,7 +66,7 @@ def invalid_candidate_identities(results):
         # Later writes retire an earlier invalid version, including multi-file
         # terminal receipts. Reads do not create producer versions.
         if status == "completed":
-            invalid.difference_update(artifact_candidate_versions([r]))
+            invalid.difference_update(artifact_candidate_versions([r], include_existing_references=False))
         metadata = r.get("response_requirements") if isinstance(r, Mapping) else getattr(r, "response_requirements", None)
         validation = metadata.get("_native_artifact_validation") if isinstance(metadata, Mapping) else None
         invocation_id = r.get("invocation_id") if isinstance(r, Mapping) else getattr(r, "invocation_id", None)
@@ -73,12 +76,15 @@ def invalid_candidate_identities(results):
         path = output.get("path") or output.get("artifact_path")
         if not isinstance(path, str):
             continue
-        if status == "failed" and output.get("reason") in {"artifact_page_count_mismatch", "artifact_validation_failed"}:
+        tool = r.get("tool_name") if isinstance(r, Mapping) else getattr(r, "tool_name", None)
+        preserved_pdf = tool in {"pdf_create", "pdf_edit"} and output.get("previous_output_preserved") is True
+        if (status == "failed" and not preserved_pdf
+                and output.get("reason") in {"artifact_page_count_mismatch", "artifact_validation_failed"}):
             invalid.add(identity(path))
     return invalid
 
 
-def artifact_candidate_versions(results):
+def artifact_candidate_versions(results, *, include_existing_references=True):
     """Identify completed producer receipts without treating inspections as writes."""
     versions = {}
     for result in results or ():
@@ -92,14 +98,23 @@ def artifact_candidate_versions(results):
             continue
         descriptors = output.get("artifact_descriptors")
         if isinstance(descriptors, (list, tuple)):
-            paths = [row.get("path") for row in descriptors
-                     if isinstance(row, Mapping) and row.get("role") == "deliverable"]
+            tool = result.get("tool_name") if isinstance(result, Mapping) else getattr(result, "tool_name", None)
+            paths = [(row.get("path"), tool in _EXISTING_ARTIFACT_REFERENCE_TOOLS
+                      and row.get("origin") == "existing_workspace_artifact")
+                     for row in descriptors if isinstance(row, Mapping) and row.get("role") == "deliverable"]
         else:
             many = output.get("artifact_paths")
-            paths = [output.get("artifact_path"), *(many if isinstance(many, (list, tuple)) else ())]
-        for path in paths:
+            paths = [(path, False) for path in
+                     [output.get("artifact_path"), *(many if isinstance(many, (list, tuple)) else ())]]
+        for path, reference in paths:
             if isinstance(path, str) and path:
-                versions[identity(path)] = invocation_id
+                key = identity(path)
+                if not reference:
+                    versions[key] = invocation_id
+                elif include_existing_references:
+                    # Selection makes an existing file deliverable without
+                    # replacing the producer of the same underlying bytes.
+                    versions.setdefault(key, invocation_id)
     return versions
 
 
@@ -192,6 +207,47 @@ def manifest_delivery_paths(paths, results):
     return tuple(path for path in selected if identity(path) in eligible and current.get(identity(path)) is True)
 
 
+def equivalent_html_report(paths, results, preferred, *, registry, allowed_roots, role):
+    """Choose one current native output when a single HTML report has identical copies."""
+    from nullion.artifact_evidence import artifact_review_records, verified_html_delivery_variant
+    from nullion.artifact_validation import MAX_TEXT_ARTIFACT_BYTES
+    from nullion.artifacts import artifact_format_extension
+
+    results = tuple(results)
+    if delivery_manifest(results) is not None:
+        return None
+    candidates = {identity(path): path for path in filter_delivery_paths(paths, results)
+        if artifact_format_extension(path) == ".html"}
+    if len(candidates) < 2 or len({Path(path).parent for path in candidates}) != 1:
+        return None
+
+    def signatures():
+        return [(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+                for info in (Path(path).stat() for path in candidates)]
+
+    try:
+        before = signatures()
+    except OSError:
+        return None
+    sizes = {row[-1] for row in before}
+    if len(sizes) != 1 or not 0 < next(iter(sizes)) <= MAX_TEXT_ARTIFACT_BYTES:
+        return None
+    records, _ = artifact_review_records(candidates, results, registry=registry,
+        allowed_roots=allowed_roots, include_unselected=True)
+    if (len(records) != len(candidates)
+            or len({row.output["artifact_record_binding"]["sha256"] for row in records}) != 1):
+        return None
+    chosen = next((candidates[identity(path)] for path in preferred if identity(path) in candidates),
+                  next(reversed(candidates.values())))
+    variants = {"embedded"} if role == "embedded_html" else {"embedded", "self_contained"}
+    try:
+        if verified_html_delivery_variant(chosen) in variants and signatures() == before:
+            return chosen
+    except OSError:
+        pass
+    return None
+
+
 def select_delivery_paths(paths, results, reply, *, required_extensions=()):
     """Return (selected, ambiguous). Preserve explicit multi-file deliveries."""
     from nullion.artifacts import parse_media_directive_line, artifact_format_extension
@@ -200,7 +256,9 @@ def select_delivery_paths(paths, results, reply, *, required_extensions=()):
     # verification files. They never decide revision ordering within a format.
     formats = {artifact_format_extension("file" + str(extension).lower()) for extension in required_extensions}
     if formats:
-        candidates = [path for path in candidates if artifact_format_extension(path) in formats]
+        restored = restored_delivery_paths(results)
+        candidates = [path for path in candidates if artifact_format_extension(path) in formats
+                      or identity(path) in restored]
     # A typed runtime choice owns the current versions. Later narration may
     # mention only a bundle or accidentally name a discarded working copy;
     # neither changes that choice. New or revised candidates require a fresh

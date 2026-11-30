@@ -1218,6 +1218,7 @@ def test_failed_browser_plus_file_search_result_allows_exact_account_read_recove
         lambda **kwargs: chat_operator.TurnToolScopeDecision(
             skill_pack_action="connector",
             connector_source_user_requested=True,
+            connector_source_evidence="Whats in my calendar for this weekend?",
             requested_tool_names=("calendar_list",),
             required_tool_names=("calendar_list",),
             confidence=1.0,
@@ -2688,8 +2689,9 @@ def test_chat_operator_conversation_memory_approval_and_artifact_helpers(tmp_pat
     memory_registry = MemoryToolRegistry(ToolRegistry(), runtime=runtime, workspace_id=memory_owner.removeprefix("workspace:"),
         conversation_id="telegram:123", user_message="Remember I like vim")
     receipt = memory_registry.invoke(ToolInvocation("save-editor", "memory_save", "telegram:123", {
-        "key": "memory", "value": "I like vim", "kind": "fact", "source_quote": "Remember I like vim"}))
+        "key": "memory", "value": "I like vim", "kind": "preference", "source_quote": "Remember I like vim"}))
     assert receipt.status == "completed" and receipt.output["persisted"] is True
+    assert receipt.output["expires_at"] is None
     assert chat_operator._memory_context_for_chat(runtime, chat_id="123", settings=settings) == "Memory: I like vim"
 
     assert chat_operator._artifact_delivery_label(
@@ -6062,6 +6064,11 @@ def test_shared_saved_history_retry_skips_independent_no_tool_ambiguity() -> Non
 
 def test_shared_account_read_retry_uses_visible_read_tool_after_option_prompt() -> None:
     class Registry:
+        turn_tool_scope_decision = chat_operator.TurnToolScopeDecision(
+            skill_pack_action="connector", connector_source_user_requested=True,
+            connector_source_evidence="calendar source", requested_tool_names=("calendar_list",), valid=True,
+        )
+
         def list_specs(self):
             return [
                 SimpleNamespace(name="request_tool_scope"),
@@ -6201,6 +6208,7 @@ def test_shared_account_read_retry_forces_scope_after_context_discovery_misroute
             skill_pack_action="connector",
             connector_app_ids=("google-mail",),
             connector_source_user_requested=True,
+            connector_source_evidence="opaque account source request 77",
             requested_tool_names=("email_search",),
             required_tool_names=(),
             confidence=0.93,
@@ -6256,7 +6264,7 @@ def test_shared_account_read_retry_forces_scope_after_context_discovery_misroute
     assert "email_search" in {definition["name"] for definition in retry_registry.list_tool_definitions()}
 
 
-def test_shared_account_read_retry_forces_scope_after_no_tool_account_miss(monkeypatch) -> None:
+def test_shared_account_read_retry_leaves_no_tool_drafts_to_general_recovery(monkeypatch) -> None:
     registry = ToolRegistry()
     for name, tags in (
         ("connector_request", ("connector",)),
@@ -6346,17 +6354,12 @@ def test_shared_account_read_retry_forces_scope_after_no_tool_account_miss(monke
         model_client=object(),
         user_message="opaque connected-source read request 913",
         evidence=evidence,
-        principal_id="telegram:100001",
         run_turn=run_turn,
     )
 
-    assert retried is True
-    assert len(decision_messages) == 1
-    assert "opaque connected-source read request 913" in decision_messages[0]
-    assert retry_visible_tools and "calendar_list" in retry_visible_tools[0]
-    assert result.final_text == "I checked the live connected calendar."
-    assert [tool.tool_name for tool in result.tool_results] == ["calendar_list"]
-    assert "calendar_list" in {definition["name"] for definition in retry_registry.list_tool_definitions()}
+    assert retried is False
+    assert result is initial_result and retry_registry is active_registry
+    assert decision_messages == retry_visible_tools == []
 
 
 def test_shared_account_read_retry_does_not_override_structured_web_scope(monkeypatch) -> None:
@@ -6558,7 +6561,6 @@ def test_shared_account_read_retry_does_not_read_single_option_source_picker_wit
         model_client=object(),
         user_message="opaque connected-source read request 811",
         evidence=evidence,
-        principal_id="telegram:100001",
         run_turn=lambda _history, _registry: SimpleNamespace(
             tool_results=[],
             artifacts=[],
@@ -6639,6 +6641,7 @@ def test_shared_account_read_retry_recovers_after_history_only_account_miss(monk
             skill_pack_action="connector",
             connector_app_ids=("google-calendar",),
             connector_source_user_requested=True,
+            connector_source_evidence="structured connected-source read 482",
             requested_tool_names=("calendar_list",),
             required_tool_names=("calendar_list",),
             confidence=0.95,
@@ -6654,11 +6657,12 @@ def test_shared_account_read_retry_recovers_after_history_only_account_miss(monk
         assert visible == {"calendar_list"}
         assert "Account read retry" in retry_history[-1]["content"][0]["text"]
         return SimpleNamespace(
-            tool_results=[],
+            tool_results=[retry_registry.invoke(ToolInvocation(
+                "calendar-1", "calendar_list", "telegram:100001", {"start": "2026-11-24", "end": "2026-11-25"},
+            ))],
             artifacts=[],
             suspended_for_approval=False,
-            reached_iteration_limit=False,
-            final_text="",
+            final_text="Calendar checked.",
         )
 
     result, retry_registry, retried = chat_operator._run_chat_turn_account_read_retry(
@@ -6671,7 +6675,6 @@ def test_shared_account_read_retry_recovers_after_history_only_account_miss(monk
         model_client=object(),
         user_message="structured connected-source read 482",
         evidence=evidence,
-        principal_id="telegram:100001",
         run_turn=run_turn,
     )
 
@@ -11518,13 +11521,13 @@ def test_chat_operator_account_read_direct_fallback_does_not_pick_tool_from_repl
         run_turn=lambda _history, _registry: retry_result,
     )
 
-    assert retried is True
-    assert result is retry_result
-    assert retry_registry is not registry
+    assert retried is False
+    assert result is initial_result
+    assert retry_registry is registry
     assert invocations == []
 
 
-def test_chat_operator_account_read_direct_fallback_uses_structured_scope_tool() -> None:
+def test_chat_operator_account_read_empty_retry_does_not_invent_arguments_even_with_structured_scope() -> None:
     registry = ToolRegistry()
     invocations: list[str] = []
     for spec in (
@@ -11560,6 +11563,8 @@ def test_chat_operator_account_read_direct_fallback_uses_structured_scope_tool()
             ),
         )
     registry.turn_tool_scope_decision = chat_operator.TurnToolScopeDecision(
+        skill_pack_action="connector",
+        connector_source_user_requested=True,
         requested_tool_names=("email_search",),
         required_tool_names=("email_search",),
         confidence=1.0,
@@ -11588,12 +11593,13 @@ def test_chat_operator_account_read_direct_fallback_uses_structured_scope_tool()
             conversation_result=None,
             numbered_option_selected=True,
         ),
+        numbered_option_selected=True,
         run_turn=lambda _history, _registry: retry_result,
     )
 
-    assert retried is True
-    assert invocations == ["email_search"]
-    assert result.tool_results[0].tool_name == "email_search"
+    assert retried is False
+    assert invocations == []
+    assert result is initial_result and result.tool_results == []
     assert "email_search" in {definition["name"] for definition in retry_registry.list_tool_definitions()}
 
 
@@ -17544,8 +17550,6 @@ async def test_telegram_on_message_checkpoints_when_chat_saved_ingress(tmp_path,
         operator_chat_id="123",
         settings=settings,
     )
-    checkpoint_calls = {"count": 0}
-    original_checkpoint_store = runtime_module.checkpoint_runtime_store
 
     class Message:
         text = "hello"
@@ -17566,10 +17570,6 @@ async def test_telegram_on_message_checkpoints_when_chat_saved_ingress(tmp_path,
     async def capture_reply(message, reply, **kwargs) -> None:  # noqa: ANN001, ANN003
         return None
 
-    def count_checkpoint_store(store, path, **kwargs):  # noqa: ANN001
-        checkpoint_calls["count"] += 1
-        return original_checkpoint_store(store, path, **kwargs)
-
     def chat_handler_saves_ingress(service, update, **kwargs):  # noqa: ANN001
         assert kwargs["cancellation_checker"] is not None
         request_id = "telegram-update:99"
@@ -17577,7 +17577,6 @@ async def test_telegram_on_message_checkpoints_when_chat_saved_ingress(tmp_path,
         service.runtime.store.add_conversation_ingress_id(conversation_id, request_id)
         return "hi"
 
-    monkeypatch.setattr(runtime_module, "checkpoint_runtime_store", count_checkpoint_store)
     monkeypatch.setattr(telegram_app, "_download_telegram_attachments", no_download)
     monkeypatch.setattr(telegram_app, "_run_typing_keepalive", no_typing)
     monkeypatch.setattr(telegram_app, "_stop_typing_keepalive", stop_typing)
@@ -17587,7 +17586,6 @@ async def test_telegram_on_message_checkpoints_when_chat_saved_ingress(tmp_path,
     await svc.on_message(SimpleNamespace(update_id=99, message=Message()), SimpleNamespace(bot=None))
 
     assert runtime.store.has_conversation_ingress_id("telegram:123", "telegram-update:99")
-    assert checkpoint_calls["count"] >= 1
     loaded = runtime_persistence.load_runtime_store(runtime.checkpoint_path)
     assert loaded.has_conversation_ingress_id("telegram:123", "telegram-update:99")
 

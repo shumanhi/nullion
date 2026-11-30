@@ -77,3 +77,42 @@ def test_chunked_unicode_and_crlf_preserve_provider_reply(monkeypatch, reply):
     result = adapter().create(messages=[{'role':'user','content':reply}], tools=[], timeout=1)
     assert result['content'] == [{'type':'text','text':reply}]
     assert result['completion']['status'] == 'completed'
+
+
+@pytest.mark.parametrize('structured', [False, True])
+def test_first_output_timing_ignores_empty_and_lifecycle_events(monkeypatch, structured):
+    clock = [0.0]
+    monkeypatch.setattr(model_clients, '_time', SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class Completed(Response):
+        def iter_text(self):
+            events = [
+                (0.1, {'type': 'response.created'}),
+                (0.2, {'type': 'response.output_text.delta', 'delta': ''}),
+            ]
+            if structured:
+                events.extend([
+                    (0.3, {'type': 'response.output_item.added', 'output_index': 0,
+                           'item': {'type': 'function_call', 'name': 'present_research_answer', 'call_id': 'call-test'}}),
+                    (0.4, {'type': 'response.function_call_arguments.delta', 'output_index': 0,
+                           'delta': '{"reply":"確認しました"}'}),
+                ])
+            else:
+                events.extend([
+                    (0.4, {'type': 'response.output_text.delta', 'delta': '確認'}),
+                    (0.7, {'type': 'response.output_text.delta', 'delta': 'しました'}),
+                ])
+            for at, event in [
+                *events,
+                (0.9, {'type': 'response.completed', 'response': {'status': 'completed'}}),
+            ]:
+                clock[0] = at
+                yield 'data: ' + json.dumps(event) + '\n'
+
+    stream_client(monkeypatch, Completed, [])
+    result = adapter().create(messages=[{'role': 'user', 'content': '続けて'}], tools=[], timeout=1)
+    assert result['time_to_first_output_ms'] == 400.0
+    if structured:
+        assert result['content'][0]['input'] == {'reply': '確認しました'}
+    else:
+        assert result['content'] == [{'type': 'text', 'text': '確認しました'}]

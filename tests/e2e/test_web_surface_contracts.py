@@ -43,6 +43,64 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+@pytest.mark.parametrize("diagnostic_path", ["client_issue", "invalid_chat"])
+def test_web_chat_delivers_while_client_health_report_is_checkpointing(
+    tmp_path, monkeypatch, record_property, diagnostic_path,
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+    from nullion.web_app import create_app
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    monkeypatch.setenv("NULLION_MEMORY_ENABLED", "false")
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    reporting, release = threading.Event(), threading.Event()
+    report_health_issue = type(runtime).report_health_issue
+
+    def slow_report(self, **kwargs):
+        if self is runtime:
+            reporting.set()
+            assert release.wait(10), "Diagnostic checkpoint never released"
+        return report_health_issue(self, **kwargs)
+
+    monkeypatch.setattr(type(runtime), "report_health_issue", slow_report)
+
+    class Model:
+        def create(self, **kwargs):
+            if (protocol := workflow_provider_reply(kwargs, completion=True)) is not None:
+                return protocol
+            return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "確認しました。"}]}
+
+    app = create_app(runtime, AgentOrchestrator(model_client=Model()), ToolRegistry())
+    with _UvicornThread(app, _free_port()) as server, ThreadPoolExecutor(max_workers=1) as pool:
+        if diagnostic_path == "client_issue":
+            diagnostic = pool.submit(httpx.post, server.base_url + "/api/client-issue",
+                json={"issue_type": "stalled", "message": "Synthetic delayed health report."}, timeout=15)
+        else:
+            diagnostic = pool.submit(httpx.post, server.base_url + "/api/chat", content="{", timeout=15)
+        samples = []
+        try:
+            assert reporting.wait(3)
+            for index, text in enumerate(("こんにちは", "Bonjour", "Hola")):
+                started = time.monotonic()
+                response = httpx.post(server.base_url + "/api/chat",
+                    json={"text": text, "conversation_id": f"web:diagnostic-concurrency-{index}"}, timeout=3)
+                samples.append(time.monotonic() - started)
+                assert response.status_code == 200 and response.json()["text"] == "確認しました。"
+            assert not diagnostic.done()
+        finally:
+            release.set()
+        expected_status = 200 if diagnostic_path == "client_issue" else 400
+        assert diagnostic.result(timeout=10).status_code == expected_status
+    record_property("response_seconds", json.dumps(samples))
+    assert sum(samples) / len(samples) < 1.5, samples
+
+
 def _write_blank_pdf(path: Path) -> None:
     from pypdf import PdfWriter
 
@@ -198,10 +256,11 @@ def test_output_lists_links_and_literal_code_render_through_real_web_chat(tmp_pa
             expect(anchor).to_have_attribute('href','https://example.com')
             assert anchor.evaluate('e => getComputedStyle(e).color') in {'rgb(147, 197, 253)','rgb(196, 181, 253)'}
             assert code.evaluate('e => getComputedStyle(e.parentElement).whiteSpace')=='pre'
-            # The shared compact policy renders malformed tables as readable
-            # text on all surfaces; both cell values must survive that policy.
-            expect(bubble).to_contain_text('Time: 19:30')
-            expect(bubble).to_contain_text('未対応')
+            table = bubble.get_by_role('table')
+            expect(table.get_by_role('columnheader', name='Time', exact=True)).to_be_visible()
+            row = table.get_by_role('row').nth(1)
+            expect(row.get_by_role('cell').nth(1)).to_have_text('19:30')
+            expect(row.get_by_role('cell').nth(2)).to_have_text('未対応')
             assert bubble.evaluate('e => e.scrollWidth <= e.clientWidth')
             stored=[e for e in runtime.store.list_conversation_events(page.evaluate("localStorage.getItem('nullion_conv_id')")) if e.get('event_type')=='conversation.chat_turn']
             assert stored[-1]['assistant_reply']==bubble.get_attribute('data-raw-text')
@@ -2456,6 +2515,7 @@ def test_browser_planner_status_is_conversation_scoped_and_activity_is_group_sco
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    from nullion.chat_store import get_chat_store
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
     from nullion.web_app import create_app
@@ -2471,6 +2531,17 @@ def test_browser_planner_status_is_conversation_scoped_and_activity_is_group_sco
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     orchestrator = CapturingOrchestrator()
     app = create_app(runtime, orchestrator=orchestrator, registry=ToolRegistry(filesystem_allowed_roots=[tmp_path]))
+
+    history_started = threading.Event()
+    release_history = threading.Event()
+    history_route = re.compile(r"/api/chat/history/[^/?]+$")
+
+    @app.middleware("http")
+    async def delay_initial_history(request, call_next):
+        if request.method == "GET" and history_route.fullmatch(request.url.path):
+            history_started.set()
+            assert await asyncio.to_thread(release_history.wait, 15)
+        return await call_next(request)
 
     with _UvicornThread(app, _free_port()) as server:
         playwright, browser, page, errors = _open_page(server.base_url)
@@ -2573,6 +2644,36 @@ def test_browser_planner_status_is_conversation_scoped_and_activity_is_group_sco
             expect(formatted_card).not_to_contain_text("**")
             assert formatted_card.locator('script').count() == 0
 
+            # Release the real history response after live WebSocket status
+            # arrived. The transcript and both cards must render together.
+            assert history_started.is_set()
+            store = get_chat_store()
+            store.save_message(conversation_id, "bot", "Previously saved reply.")
+            store.save_message(conversation_id, "bot", "Already finished.",
+                               metadata={"runtime_turn_id": "turn-leak", "history_message_kind": "terminal_reply"})
+            release_history.set()
+            expect(page.locator("#messages")).to_contain_text("Previously saved reply.")
+            expect(page.locator("#messages")).to_contain_text("Already finished.")
+            expect(clean_card).to_have_count(0)
+            expect(live_card).to_contain_text("browser_extract_text")
+            expect(formatted_card).to_be_visible()
+
+            superseded_group = "grp-superseded"
+            page.evaluate(
+                """groupId => {
+                  const turnId = 'turn-superseded';
+                  const status = {
+                    group_id: groupId, turn_id: turnId, status_kind: 'task_summary',
+                    text: 'Planner: Scheduled task'
+                  };
+                  updateTaskStatusCard(status);
+                  discardSupersededTurn(turnId);
+                  updateTaskStatusCard(status);
+                }""",
+                superseded_group,
+            )
+            expect(page.locator(f'.task-status-bubble[data-task-group-id="{superseded_group}"]')).to_have_count(0)
+
             monkeypatch.setenv("NULLION_ACTIVITY_TRACE_ENABLED", "false")
             orchestrator.deliver_fn(
                 conversation_id,
@@ -2603,6 +2704,7 @@ def test_browser_planner_status_is_conversation_scoped_and_activity_is_group_sco
             expect(page.locator("#messages")).to_contain_text("Completed 0/2 task(s). 2 failed.", timeout=5000)
             assert not errors
         finally:
+            release_history.set()
             browser.close()
             playwright.stop()
 
@@ -6307,3 +6409,113 @@ def test_web_followup_is_not_replaced_by_connector_builder_suggestion(tmp_path, 
         finally:
             browser.close()
             playwright.stop()
+
+
+@pytest.mark.parametrize("prompt", [
+    "ファイル名のみ表示。参照資料の出力 .pdf は変更しない。",
+    "inventory.pdf のファイル名だけ表示。",
+])
+def test_http_chat_keeps_code_mode_file_lookup_as_text(tmp_path, monkeypatch, prompt):
+    from fastapi.testclient import TestClient
+    from nullion import platform_chat, web_app
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry, ToolResult
+
+    artifact_root = tmp_path / "artifacts"
+    artifact_root.mkdir()
+    fixture = artifact_root / "inventory.pdf"
+    _write_blank_pdf(fixture)
+    reply = "inventory.pdf"
+    results = [
+        ToolResult("scope", "request_tool_scope", "completed", {
+            "artifact_extensions": [],
+            "source_artifact_delivery_requested": False,
+        }),
+        ToolResult("search", "file_search", "completed", {"matches": [str(fixture)]}),
+        ToolResult("shell", "terminal_exec", "completed", {"stdout": str(fixture) + "\n"}),
+        ToolResult("code", "code_mode", "completed", {
+            "native_evidence_refs": ["shell"], "artifact_paths": [str(fixture)],
+        }),
+    ]
+    monkeypatch.setattr(platform_chat, "run_platform_chat_request",
+        lambda *_args, **_kwargs: platform_chat.PlatformChatResponse(text=reply, tool_results=results))
+
+    materialize = web_app.run_fetch_artifact_workflow
+    materialization_calls = []
+
+    def observe_materialization(*args, **kwargs):
+        materialization_calls.append(kwargs["requested_extension"])
+        return materialize(*args, **kwargs)
+
+    monkeypatch.setattr(web_app, "run_fetch_artifact_workflow", observe_materialization)
+    model = _UnexpectedPdfFormatModel()
+    app = web_app.create_app(bootstrap_persistent_runtime(tmp_path / "runtime.db"),
+        orchestrator=SimpleNamespace(model_client=model), registry=ToolRegistry())
+    with TestClient(app) as client:
+        response = client.post("/api/chat", json={"text": prompt, "conversation_id": "web:e2e"})
+    assert response.status_code == 200
+    assert response.json()["text"] == reply
+    assert response.json()["artifacts"] == []
+    assert materialization_calls == []
+    assert model.format_calls == 0
+    assert list(artifact_root.iterdir()) == [fixture]
+
+
+class _UnexpectedPdfFormatModel:
+    def __init__(self):
+        self.format_calls = 0
+
+    def create(self, **kwargs):
+        tools = {tool["name"] for tool in kwargs.get("tools", ())}
+        if "select_attachment_format" in tools:
+            self.format_calls += 1
+            return {"content": [{"type": "tool_use", "id": "format",
+                "name": "select_attachment_format", "input": {
+                    "extension": ".pdf", "output_kind": "attachment", "embedded_media_extensions": [],
+                }}]}
+        return {"content": []}
+
+
+def test_web_approval_resume_preserves_text_only_scope(tmp_path):
+    from fastapi.testclient import TestClient
+    from nullion import web_app
+    from nullion.approvals import create_approval_request
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.suspended_turns import SuspendedTurn
+    from nullion.tools import ToolRegistry, ToolResult
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    conversation_id = "web:approval-message-only"
+    prompt = "情報を画面に表示してください。"
+    reply = "在庫番号は51です。"
+    approval = create_approval_request(requested_by=conversation_id, action="use_tool", resource="file_search",
+                                       context={"delegated_resume": True})
+    runtime.store.add_approval_request(approval)
+    runtime.store.add_suspended_turn(SuspendedTurn(
+        approval_id=approval.approval_id, conversation_id=conversation_id, chat_id=conversation_id,
+        message=prompt, request_id=None, message_id=None, created_at=datetime.now(timezone.utc),
+        messages_snapshot=[{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+        pending_tool_calls=[],
+    ))
+    model = _UnexpectedPdfFormatModel()
+    resume_calls = []
+
+    def resume_turn(**kwargs):
+        resume_calls.append(kwargs["conversation_id"])
+        return SimpleNamespace(final_text=reply, artifacts=[], tool_results=[
+            ToolResult("scope", "request_tool_scope", "completed", {
+                "artifact_extensions": [], "source_artifact_delivery_requested": False,
+                "read_only_local_scope": False,
+            }),
+        ])
+
+    app = web_app.create_app(runtime, orchestrator=SimpleNamespace(model_client=model, resume_turn=resume_turn),
+                             registry=ToolRegistry())
+    with TestClient(app) as client:
+        response = client.post(f"/api/approve/{approval.approval_id}", json={"mode": "once"})
+    assert response.status_code == 200, response.text
+    assert response.json()["resume"]["text"] == reply
+    assert response.json()["resume"]["artifacts"] == []
+    assert resume_calls == [conversation_id]
+    assert model.format_calls == 0
+    assert runtime.store.get_suspended_turn(approval.approval_id) is None

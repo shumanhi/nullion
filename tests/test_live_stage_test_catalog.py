@@ -20,9 +20,9 @@ def policy():
 def test_complete_inventory_preserves_parameterized_cases_and_execution_types():
     result=catalog.build_catalog()
     summary=result['summary']
-    assert summary['expanded_cases']==304
-    assert sum(summary['categories'].values())==sum(summary['kinds'].values())==304
-    assert summary['kinds']==dict(live_workflow=281,saved_replay=14,
+    assert summary['expanded_cases']==307
+    assert sum(summary['categories'].values())==sum(summary['kinds'].values())==307
+    assert summary['kinds']==dict(live_workflow=284,saved_replay=14,
                                  local_harness=9,aggregate_entry_point=0)
     assert len({row['selector'] for row in result['tests']})==len(result['tests'])
     assert summary['api_scenarios']==75 and summary['web_catalogue_scenarios']==48
@@ -101,7 +101,7 @@ def test_all_consolidated_workflows_execute_the_extra_assertions_once():
 def test_category_and_smoke_queries_only_print_valid_reviewed_selectors(capsys):
     catalog.main(['--category','browser','--json'])
     data=json.loads(capsys.readouterr().out)
-    assert data['selected_cases']==25
+    assert data['selected_cases']==26
     assert all(row['category']=='browser' for row in data['tests'])
     catalog.main(['--set','smoke','--selectors'])
     selectors=capsys.readouterr().out.splitlines()

@@ -215,3 +215,136 @@ def test_shell_discovery_and_diagnostics_preserve_answer(tmp_path, monkeypatch, 
     assert [row["output"]["stdout"].splitlines() for row in native] == [sources, diagnostics]
     assert not turn.get("artifact_paths")
     assert model.chat_calls == 3
+
+
+@pytest.mark.parametrize('prompt', ['この端末は公開されている動作条件を満たしていますか？',
+    '¿Este equipo cumple los requisitos publicados?'])
+@pytest.mark.parametrize('mode', ['native', 'code_mode', 'failed_program'])
+def test_chat_verifies_local_observation_and_public_requirement_together(
+        tmp_path, monkeypatch, prompt, mode, record_property):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.approvals import create_permission_grant
+    from nullion.policy import OPERATOR_PERMISSION_PRINCIPAL
+    from nullion.tools import ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, create_core_tool_registry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate
+    from tests.e2e.test_research_document_recovery import evidence_packet
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    code_mode = mode != 'native'
+    monkeypatch.setenv('NULLION_TERMINAL_ENABLED', '1')
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on' if code_mode else 'off')
+    monkeypatch.setenv('NULLION_TASK_DECOMPOSITION_ENABLED', '0')
+    registry = create_core_tool_registry(workspace_root=tmp_path)
+    runtime.active_tool_registry = registry
+    runtime.store.add_permission_grant(create_permission_grant(approval_id='fixture-local-consent',
+        principal_id=OPERATOR_PERMISSION_PRINCIPAL, permission='tool:terminal_exec',
+        granted_by='fixture', granted_at=datetime.now(UTC)))
+
+    diagnostic_line = 'Fixture diagnostic row alpha'
+    local_data = 'Mémoire disponible : 24 Gio\n' + diagnostic_line + '\n'
+    source = 'https://manual.example.test/requirements'
+    requirement = 'Mémoire minimale : 16 Gio'
+    answer = '互換性あり。搭載メモリは24 GiB、公開条件は16 GiBです。'
+    profile = tmp_path / 'fixture-profile.txt'
+    profile.write_text(local_data, encoding='utf-8')
+    browser_reads = []
+
+    def fetch(invocation):
+        assert invocation.arguments == {'url': source}
+        browser_reads.append(invocation.invocation_id)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {
+            'result_kind': 'browser_page_collection', 'completed_pages': 1,
+            'pages': [{'requested_url': source, 'page_url': source, 'status': 'completed', 'read_kind': 'text'}],
+            'documents': [{'url': source, 'text': requirement}],
+        })
+
+    registry.register(ToolSpec('browser_read_pages', 'Read a public requirement', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 3, capability_tags=('web',),
+        input_schema={'type': 'object', 'properties': {'url': {'type': 'string'}}, 'required': ['url']}), fetch)
+
+    class Model:
+        calls = 0
+        error = None
+
+        def create(self, **kwargs):
+            if reply := workflow_provider_reply(kwargs, completion=False):
+                return reply
+            self.calls += 1
+            try:
+                return self.advance(kwargs)
+            except Exception as error:
+                if self.error is None:
+                    self.error = error
+                raise
+
+        def advance(self, kwargs):
+            if self.calls == 1:
+                return call('request_tool_scope', {'capabilities': ['local_shell', 'web'],
+                    'tool_names': ['terminal_exec', 'browser_read_pages'],
+                    'required_tool_names': ['terminal_exec', 'browser_read_pages'], 'required_outcomes': [
+                        {'id': 'installed', 'description': '搭載メモリ'},
+                        {'id': 'minimum', 'description': '公開動作条件'},
+                        {'id': 'compatibility', 'description': prompt, 'kind': 'computation'},
+                    ]})
+            if self.calls == 2:
+                command = {'command': shlex.join(['cat', str(profile)]), 'network_mode': 'none'}
+                if code_mode:
+                    program = (f'local = call_tool("terminal_exec", {command!r})\n'
+                               f'public = call_tool("browser_read_pages", {{"url": {source!r}}})\n')
+                    program += ('raise ValueError("fixture projection error")' if mode == 'failed_program'
+                                else '{"local":local,"public":public,"unused":"x" * 40000}')
+                    return call('code_mode', {'tool_names': ['terminal_exec', 'browser_read_pages'], 'code': program})
+                return call('terminal_exec', command)
+            if self.calls == 3 and not code_mode:
+                return call('browser_read_pages', {'url': source})
+            assert self.calls == (3 if code_mode else 4)
+            assert 'present_research_answer' in {tool['name'] for tool in kwargs['tools']}
+            packet = evidence_packet(kwargs['messages'])
+            receipt_name = 'code_mode-id' if code_mode else 'terminal_exec-id'
+            receipt = next(json.loads(block['content'][0]['text'])
+                for message in kwargs['messages'] if isinstance(message.get('content'), list)
+                for block in message['content'] if block.get('type') == 'tool_result'
+                and block.get('tool_use_id') == receipt_name)
+            reference_view = receipt['output'] if code_mode else receipt
+            local = next(record for record in reference_view['native_evidence_refs']
+                         if record.get('local_command_output') == local_data)
+            assert local['inspection_request']['json_pointer'] == '/stdout'
+            passage = next(row for record in packet for document in record.get('documents', ())
+                for row in document['text_windows'] if row['value'] == requirement)
+            local_ref, browser_ref = ({'evidence_ref': record['evidence_ref']} for record in (local, passage))
+            return call('present_research_answer', {'answer': answer, 'outcome_updates': [
+                {'id': 'installed', 'status': 'verified', 'evidence': [local_ref]},
+                {'id': 'minimum', 'status': 'verified', 'evidence': [browser_ref]},
+                {'id': 'compatibility', 'status': 'verified', 'evidence': [local_ref, browser_ref]},
+            ]})
+
+    conversation = 'web:combined-local-public'
+    model = Model()
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+        started = time.monotonic()
+        response = client.post('/api/chat', json={'text': prompt, 'conversation_id': conversation})
+        elapsed = time.monotonic() - started
+    if model.error:
+        raise model.error
+    assert response.status_code == 200 and response.json()['text'] == answer, response.text
+    assert diagnostic_line not in response.json()['text'] and not response.json().get('artifacts')
+    assert model.calls == (3 if code_mode else 4) and len(browser_reads) == 1
+    assert elapsed < 4, elapsed
+    record_property('combined_research_seconds', elapsed)
+    turn = next(event for event in reversed(runtime.store.list_conversation_events(conversation))
+        if event.get('event_type') == 'conversation.chat_turn')
+    assert turn['response_fulfilled'] is True
+    shell, = [result for result in turn['tool_results'] if result['tool_name'] == 'terminal_exec']
+    assert shell['status'] == 'completed' and shell['output']['stdout'] == local_data
+    if code_mode:
+        program, = [result for result in turn['tool_results'] if result['tool_name'] == 'code_mode']
+        assert program['status'] == ('failed' if mode == 'failed_program' else 'completed')
+    import sqlite3
+    with sqlite3.connect(runtime.checkpoint_path) as conn:
+        saved, = conn.execute('SELECT payload FROM workflow_checkpoints WHERE conversation_id=?', (conversation,)).fetchone()
+    outcomes = json.loads(saved)['outcomes']
+    assert {row['status'] for row in outcomes.values()} == {'verified'}
+    assert [row['invocation_id'] for row in outcomes['compatibility']['evidence']] == [shell['invocation_id'], browser_reads[0]]

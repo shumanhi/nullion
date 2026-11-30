@@ -261,6 +261,22 @@ def test_cron_agent_prompt_declares_file_text_silent_and_default_delivery_contra
     assert "without source evidence" in prompt
 
 
+def test_cron_delivery_keeps_format_controls_in_visible_content_only() -> None:
+    assert cron_delivery_text(" \u200b\u2060\ufeff\n") == ""
+    assert cron_delivery_text("👩\u200d💻 تم التحقق") == "👩\u200d💻 تم التحقق"
+    assert cron_delivery_text("MEDIA:/path/report.html") == "MEDIA:/path/report.html"
+
+
+def test_initial_and_recovered_cron_reports_use_the_saved_task_language() -> None:
+    from nullion.cron_delivery import _cron_final_repair_system_prompt
+
+    job = Job(name="Report", task="Rédige le bilan de la journée.")
+    for prompt in (cron_agent_prompt(job, label="Scheduled task"), _cron_final_repair_system_prompt()):
+        assert "language explicitly requested by the saved task" in prompt
+        assert "use the language of the saved task" in prompt
+        assert "attachment caption" in prompt
+
+
 def test_scheduled_task_delivery_text_uses_shared_visible_header() -> None:
     assert scheduled_task_delivery_text(Job(name="Morning brief"), "Done") == "⏰ **SCHEDULED TASK: Morning brief**\n\nDone"
     assert (
@@ -2347,6 +2363,59 @@ def test_cron_delivery_blocks_unrepaired_account_identifier_leak() -> None:
         cron_structured_result_block_reason(result_payload, artifacts=None, text=delivered_text)
         == "cron_run_raw_tool_payload"
     )
+    from nullion.cron_delivery import _attach_cron_execution_outcome
+    from nullion.cron_scheduler_state import execution_result_label
+    result_payload["cron_delivery_status"] = "sent"
+    _attach_cron_execution_outcome({"job": Job(task="Report verified deadlines.")}, result_payload, text=delivered_text)
+    assert result_payload["cron_failure_notice_sent"] is True
+    assert result_payload["execution_outcome"]["status"] == "failed"
+    assert result_payload["execution_outcome"]["delivery_succeeded"] is True
+    assert execution_result_label(result_payload) == "error: cron_run_raw_tool_payload"
+
+
+def test_cron_replaces_unsafe_caption_without_discarding_verified_attachment(tmp_path):
+    from nullion.cron_delivery import _cron_run_prepare_delivery_node
+    from nullion.report_completion import bind_report_outcome, partial_report_receipt
+
+    request = '期限の CSV を送ってください。'
+    path = tmp_path / 'report.csv'
+    path.write_text('deadline\n2028-04-09\n')
+    files = [str(path)]
+    internal_id = '19e4e04ed4b961f3'
+    result = {'text': f'Provider source Gmail id {internal_id}', 'cron_report_request': request,
+              'artifacts': files, 'artifact_delivery_satisfied': True, 'response_fulfilled': True,
+              'cron_report_content_receipt': bind_report_outcome(request, {'status': 'complete'}, files),
+              'tool_results': [{'tool_name': 'email_search', 'status': 'completed',
+                                'output': {'messages': [{'id': internal_id}]}}]}
+    callbacks = SimpleNamespace(silent_delivery_text=None, block_reason=cron_delivery_block_reason)
+    job = Job(task=request)
+    prepared = _cron_run_prepare_delivery_node({'job': job, 'result': result, 'callbacks': callbacks})
+    text, result = prepared['text'], prepared['result']
+    assert internal_id not in text and 'Report attached' in text and str(path) in text
+    assert prepared['block_reason'] is None and prepared['artifacts'] == files
+    assert result['cron_finalized_attachment_paths'] == tuple(files)
+    assert result['artifacts'] == files and result['cron_report_partial'] is True
+    assert result.get('cron_failure_notice') is not True
+    assert partial_report_receipt(request, result['cron_report_content_receipt'], files)
+    path.write_text('deadline\n2028-04-10\n')
+    assert cron_delivery_block_reason(result, text, files) is not None
+
+
+def test_matches_only_alert_suppresses_a_late_rejected_reply():
+    from nullion.cron_delivery import _cron_run_prepare_delivery_node
+
+    job = Job(task='報告が必要な場合だけ通知。', artifact_delivery_options={
+        'alert_delivery_mode': 'verified_matches_only'})
+    internal_id = '19e4e04ed4b961f3'
+    result = {'text': f'Provider source Gmail id {internal_id}', 'response_fulfilled': True,
+              'tool_results': [{'tool_name': 'email_search', 'status': 'completed',
+                                'output': {'messages': [{'id': internal_id}]}}]}
+    callbacks = SimpleNamespace(silent_delivery_text=None, block_reason=cron_delivery_block_reason)
+    prepared = _cron_run_prepare_delivery_node({'job': job, 'result': result, 'callbacks': callbacks})
+    assert prepared['text'] == '' and prepared['artifacts'] == []
+    assert prepared['result']['cron_alert_delivery_decision'] == 'silent'
+    assert prepared['result']['cron_alert_delivery_reason'] == 'insufficient_evidence'
+    assert prepared['result']['response_fulfilled'] is False
 
 
 def test_cron_delivery_blocks_model_repeated_connector_sanitizer_fallback() -> None:

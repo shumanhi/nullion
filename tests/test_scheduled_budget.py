@@ -85,6 +85,45 @@ def test_checkpoint_survives_restart_and_retains_actions_reads_and_browser_scope
     assert crons.get_cron(job.id).last_result == 'ok'
 
 
+def test_approved_delivery_keeps_its_acknowledgement_when_terminal_status_is_busy(tmp_path, monkeypatch):
+    import sqlite3
+    import time
+
+    from nullion.approval_resume import approval_resume_claimed
+    from nullion.cron_scheduler_state import leases, load_jobs
+    from nullion.runtime_checkpoints import wait_runtime_checkpoints
+
+    runtime, job, identity = saved(tmp_path, monkeypatch)
+    suspended = approve(runtime, identity)
+    calls = []
+    blocking = sqlite3.connect(runtime.checkpoint_path)
+
+    def run(current, continuation):
+        calls.append(current.id)
+        blocking.execute('BEGIN IMMEDIATE')
+        return {'cron_delivery_status': 'sent', 'execution_outcome': {'execution_succeeded': True}}
+
+    runtime.scheduled_budget_runner = run
+    try:
+        assert resume_scheduled_budget_approval(runtime, suspended) is None
+        assert calls == [job.id] and approval_resume_claimed(runtime, identity)
+        assert runtime.store.get_suspended_turn(identity) is None
+        assert resume_scheduled_budget_approval(runtime, suspended) is None
+        assert calls == [job.id]
+    finally:
+        blocking.rollback()
+        blocking.close()
+
+    deadline = time.monotonic() + 5
+    while load_jobs(runtime.checkpoint_path)[0].last_result != 'ok' or job.id in leases(runtime.checkpoint_path):
+        assert time.monotonic() < deadline
+        time.sleep(.03)
+    assert wait_runtime_checkpoints(runtime)
+    restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
+    assert restarted.store.get_suspended_turn(identity) is None
+    assert approval_resume_claimed(restarted, identity)
+
+
 @pytest.mark.parametrize('mutation', ['task', 'workspace', 'delivery', 'run', 'disabled', 'snapshot', 'evidence', 'budget', 'denied', 'deleted'])
 def test_changed_denied_or_superseded_checkpoint_never_executes(tmp_path, monkeypatch, mutation):
     runtime, job, ident = saved(tmp_path, monkeypatch)

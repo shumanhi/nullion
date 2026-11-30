@@ -55,6 +55,29 @@ def test_linked_file_retrieval_defaults_to_its_thread_without_changing_explicit_
     assert args.get('search_scope')==explicit
 
 
+@pytest.mark.parametrize(("linked", "selected", "prior_policy", "expected"), [
+    (True, True, "undecided", "mixed"),
+    (True, False, "undecided", "fresh"),
+    (False, True, "undecided", "fresh"),
+    (True, True, "fresh", "fresh"),
+])
+def test_scope_reuses_only_runtime_selected_parent_receipts(linked, selected, prior_policy, expected):
+    registry = ScopedTurnToolRegistry(
+        _registry(),
+        evidence=TurnToolEvidence(
+            context_linked=linked, retained_read_available=selected, current_user_message="続けてください",
+        ),
+        tool_scope_decision=TurnToolScopeDecision(valid=False),
+    )
+    provenance = {"evidence_policy": prior_policy, "records": {"continuation:parent:0": {}} if selected else {}}
+    result, widened = registry.apply_scope_request(ToolInvocation(
+        "scope", "request_tool_scope", "test", {"capabilities": [], "evidence_policy": "mixed"},
+        flow_context={"retained_read_context": provenance},
+    ))
+    assert result.status == "completed"
+    assert widened.turn_tool_scope_decision.evidence_policy == expected
+
+
 def _registry() -> ToolRegistry:
     registry = ToolRegistry()
     for spec in (
@@ -3785,6 +3808,46 @@ def test_request_tool_scope_web_capability_requires_callable_web_entry_tool() ->
         "file_write",
     }
     assert "browser_navigate" in widened.turn_tool_scope_decision.required_tool_names
+
+
+def test_web_scope_prefers_explicit_browser_entry_and_keeps_batch_default() -> None:
+    choose = ScopedTurnToolRegistry._required_web_entry_tool_for_scope
+    available = ("file_download", "browser_read_pages", "browser_navigate", "browser_snapshot", "browser_screenshot")
+    assert choose(available, (), ("browser_snapshot",)) == ("browser_navigate",)
+    assert choose(available, (), ("browser_screenshot",)) == ("browser_navigate",)
+    assert choose(available, ()) == ("browser_read_pages",)
+    assert choose(available, (), ("browser_navigate", "browser_extract_text")) == ("browser_navigate",)
+    assert choose(available, (), ("file_download",)) == ("file_download",)
+
+
+def test_web_recovery_exposes_optional_read_without_adding_a_requirement() -> None:
+    registry = _registry()
+    registry.register(_spec("browser_read_pages"),
+        lambda call: ToolResult(call.invocation_id, call.tool_name, "completed", {}))
+    scoped = ScopedTurnToolRegistry(
+        registry,
+        evidence=build_turn_tool_evidence(user_message="情報源を確認してください", conversation_result=None),
+        tool_scope_decision=TurnToolScopeDecision(
+            web_action="open_url",
+            requested_tool_names=("browser_navigate",),
+            required_tool_names=("browser_navigate",),
+            confidence=1,
+            valid=True,
+        ),
+    )
+    normal, _ = scoped.apply_scope_request(ToolInvocation(
+        "normal", "request_tool_scope", "web:1", {"capabilities": ["web"]},
+    ))
+    recovery, widened = scoped.apply_scope_request(ToolInvocation(
+        "recovery", "request_tool_scope", "web:1", {"capabilities": ["web"]},
+        flow_context={"_runtime_tool_recovery": True},
+    ))
+    assert recovery.status == "completed"
+    assert recovery.output["available_tools"] == normal.output["available_tools"]
+    assert "browser_read_pages" in recovery.output["available_tools"]
+    assert set(normal.output["required_tool_names"]) == {"browser_navigate", "browser_read_pages"}
+    assert recovery.output["required_tool_names"] == ["browser_navigate"]
+    assert widened.turn_tool_scope_decision.required_tool_names == ("browser_navigate",)
 
 
 def test_request_tool_scope_result_preserves_classifier_required_source_tools() -> None:

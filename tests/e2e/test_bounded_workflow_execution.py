@@ -328,8 +328,10 @@ def test_native_long_email_survives_adapter_and_per_result_compaction_without_re
                     'name': 'email_read', 'input': {'id': 'native-message'}}]}
             if self.rounds == 2:
                 assert INSPECT_TOOL in {t['name'] for t in kwargs['tools']}
-                packet = json.loads(kwargs['messages'][-1]['content'][0]['text'].split('\n', 1)[1])
-                identity = next(r['invocation_id'] for r in packet['records'] if r['tool_name'] == 'email_read')
+                receipt = next(block for message in kwargs['messages'] if isinstance(message.get('content'), list)
+                    for block in message['content'] if block.get('type') == 'tool_result'
+                    and block.get('tool_use_id') == 'read')
+                identity = json.JSONDecoder().raw_decode(receipt['content'][0]['text'])[0]['invocation_id']
                 return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'inspect', 'name': INSPECT_TOOL,
                     'input': {'requests': [{'invocation_id': identity, 'json_pointer': '/message/body',
                         'offset': len('Source context. ')*7000, 'length': 100}]}}]}

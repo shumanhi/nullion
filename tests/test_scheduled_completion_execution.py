@@ -125,7 +125,9 @@ def test_known_partial_file_cannot_trigger_completion_shortcut_before_it_changes
     # or a delivery receipt; malformed PDF/DOCX bytes still fail later gates.
 
 
-@pytest.mark.parametrize('change', [None, 'request', 'evidence', 'file', 'forged', 'delivery', 'approval'])
+@pytest.mark.parametrize('change', [None, 'request', 'evidence', 'file', 'forged', 'delivery', 'approval',
+                                    'missing_upload', 'remaining_work', 'invalid_execution_review',
+                                    'unconfirmed_upload', 'unconfirmed_upload_with_successful_tools'])
 def test_report_completion_authority_is_bound_to_current_sources_files_and_delivery(tmp_path, monkeypatch, change):
     from nullion.crons import CronJob
     from nullion.cron_delivery import (_VerifiedCronReportReview, _cron_report_review_evidence_binding,
@@ -139,6 +141,7 @@ def test_report_completion_authority_is_bound_to_current_sources_files_and_deliv
             ToolResult('source', 'opaque_read', 'completed', {'value': 7}),
             ToolResult('write', 'file_write', 'completed', {'path': str(path)})],
         'cron_report_content_receipt': bind_report_outcome(job.task, {'status': 'complete', 'remaining_work': []}, [str(path)])}
+    if change == 'unconfirmed_upload_with_successful_tools': result['tool_results'].pop(0)
     result['_verified_cron_report_review'] = _VerifiedCronReportReview(_cron_report_review_evidence_binding(job, result))
     if change == 'request': job.task = '別の依頼'
     if change == 'evidence': result['tool_results'][1].output['value'] = 8
@@ -146,6 +149,12 @@ def test_report_completion_authority_is_bound_to_current_sources_files_and_deliv
     if change == 'forged': result['_verified_cron_report_review'] = {'evidence_binding': result['_verified_cron_report_review'].evidence_binding}
     if change == 'delivery': result['cron_delivery_status'] = 'failed'; result['cron_delivery_failed'] = True
     if change == 'approval': result['suspended_for_approval'] = True
+    if change == 'remaining_work': result['cron_completion_required'] = True
+    if change == 'invalid_execution_review':
+        result.pop('_verified_cron_report_review')
+        result['tool_results'][-1].response_requirements = {'execution_review': {'version': 2}}
     _attach_cron_execution_outcome({'job': job, 'conversation_id': 'web:report'}, result,
-        delivered_artifacts=[str(path)])
+        delivered_artifacts=[] if change == 'missing_upload' else [str(path)],
+        exact_attachments_acknowledged=change not in {'unconfirmed_upload', 'unconfirmed_upload_with_successful_tools'})
     assert (result['execution_outcome']['status'] == 'succeeded') is (change is None), result['execution_outcome']
+    assert result['execution_outcome']['completion_verified'] is (change is None)

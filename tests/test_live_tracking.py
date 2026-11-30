@@ -187,6 +187,75 @@ def test_invalid_windows_and_cadence_are_rejected(fixture, field, value):
         create(fixture, **{field: value})
 
 
+def test_delete_removes_tracker_lifecycle_state_and_ignores_stale_workers(fixture):
+    store = fixture.store
+    now = utcnow()
+    job = create(fixture, now=now)
+    ident = job["id"]
+    expired = now + timedelta(seconds=91)
+    store.expire(expired)
+    notice = store.claim_notice(expired)
+    assert notice and notice["tracker_id"] == ident
+    renewed = store.restart(ident, job["workspace_id"], job["conversation_id"], 90, "retry-window", now=expired)
+    assert store.confirm_start_receipt(ident, renewed["expires_at"])
+    leased, token = store.claim(1, now=expired)
+    assert leased["id"] == ident
+    neighbor = create(fixture, now=expired, name="Keep watch", request_key="neighbor")
+
+    assert store.delete(ident, "workspace_other") is None
+    assert store.get(ident) is not None
+    assert store.delete(ident, job["workspace_id"], deletion_key="approved-call") == {"id": ident, "name": job["name"]}
+    assert store.delete(ident, job["workspace_id"]) is None
+    assert not store.finish(ident, token, Observation("matched", "Stale check"), now=expired)
+    store.finish_notice(notice, True, now=expired)
+
+    reopened = LiveTrackerStore(store.path)
+    assert reopened.get(ident) is None
+    assert reopened.delete(ident, job["workspace_id"], deletion_key="approved-call") == {"id": ident}
+    assert reopened.delete(ident, job["workspace_id"], deletion_key="another-call") is None
+    assert reopened.delete(ident, "workspace_other", deletion_key="approved-call") is None
+    assert reopened.get(neighbor["id"]) == neighbor
+    with reopened.connection() as db:
+        for table in ("live_tracker_choices", "live_tracker_restarts", "live_tracker_notifications"):
+            assert db.execute(f"SELECT 1 FROM {table} WHERE tracker_id=?", (ident,)).fetchone() is None
+    with pytest.raises(ValueError, match="was deleted"):
+        create(fixture, now=expired)
+    assert create(fixture, now=expired, request_key="new-request")["id"] != ident
+
+
+@pytest.mark.parametrize(("mode", "threshold"), [("allow_all", 4), ("risk_based", 6)])
+def test_chat_tracker_delete_always_requires_exact_consent_and_replays_receipt(fixture, mode, threshold):
+    from nullion.approval_decisions import approve_request_with_mode
+    from nullion.live_tracking_tools import register_live_tracker_tools
+    from nullion.policy import SentinelPolicy
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolExecutor, ToolInvocation
+
+    store = fixture.store
+    job = create(fixture)
+    fixture.registry.live_tracker_store_path = store.path
+    register_live_tracker_tools(fixture.registry)
+    policy = SentinelPolicy.from_values(mode=mode, risk_threshold=threshold)
+    executor = ToolExecutor(store=fixture.runtime.store, registry=fixture.registry, sentinel_policy=policy)
+    invocation = ToolInvocation("delete-exact", "delete_live_tracker", job["principal_id"], {"id": job["id"]})
+    pending = executor.invoke(invocation)
+    assert pending.status == "denied" and pending.output["reason"] == "approval_required"
+    assert store.get(job["id"]) is not None
+    approve_request_with_mode(fixture.runtime, pending.output["approval_id"], mode="once", source="test")
+    completed = executor.invoke(invocation)
+    assert completed.status == "completed"
+    assert store.get(job["id"]) is None
+    fixture.runtime.checkpoint(force=True)
+
+    reopened = bootstrap_persistent_runtime(fixture.runtime.checkpoint_path)
+    executor = ToolExecutor(store=reopened.store, registry=fixture.registry, sentinel_policy=policy)
+    replay = executor.invoke(invocation)
+    assert replay.status == "completed" and replay.output["action_receipt"]["object_id"] == job["id"]
+    assert replay.output["action_receipt"] == completed.output["action_receipt"]
+    stale = executor.invoke(ToolInvocation("new-invocation", invocation.tool_name, invocation.principal_id, invocation.arguments))
+    assert stale.status == "failed" and stale.output["reason"] == "live_tracker_not_found"
+
+
 def test_capacity_leases_survive_worker_restart_and_only_one_result_can_finish(fixture):
     a = create(fixture)
     create(fixture, request_key="b")
@@ -277,6 +346,72 @@ def test_failed_delivery_retries_same_notice_until_deadline_then_stops(fixture):
     again = fixture.store.claim_notice(now + timedelta(seconds=16))
     assert again["id"] == notice["id"]
     assert fixture.store.claim_notice(now + timedelta(seconds=61)) is None
+
+
+def test_delete_during_notification_readiness_drops_the_claimed_alert(fixture):
+    now = utcnow()
+    job = create(fixture, now=now)
+    leased, token = fixture.store.claim(1, now=now)
+    assert fixture.store.finish(leased["id"], token, Observation("matched", "Reading 23"), now)
+    notice = fixture.store.claim_notice(now)
+    sent = []
+
+    def readiness(tracker):
+        assert fixture.store.delete(tracker["id"], tracker["workspace_id"])
+        return True
+
+    engine = LiveTrackerEngine(fixture.store, registry=fixture.registry, runtime_store=fixture.runtime.store,
+        deliver=lambda *args: sent.append(args), ready_to_deliver=readiness)
+    engine._send(notice)
+    assert fixture.store.get(job["id"]) is None
+    assert sent == []
+
+
+def test_delete_serializes_with_already_started_alert_delivery(fixture):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    now = utcnow()
+    store = fixture.store
+    job = create(fixture, now=now)
+    _, token = store.claim(1, now=now)
+    assert store.finish(job["id"], token, Observation("matched", "Reading 23"), now)
+    notice = store.claim_notice(now)
+    entered = Event()
+    release = Event()
+    attempted = Event()
+    order = []
+
+    def deliver(*args):
+        entered.set()
+        assert release.wait(2)
+        order.append("sent")
+        return True
+
+    other_process_store = LiveTrackerStore(store.path)
+
+    def remove():
+        attempted.set()
+        deleted = other_process_store.delete(job["id"], job["workspace_id"])
+        order.append("deleted")
+        return deleted
+
+    engine = LiveTrackerEngine(store, registry=fixture.registry, runtime_store=fixture.runtime.store, deliver=deliver)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        sending = workers.submit(engine._send, notice)
+        assert entered.wait(2)
+        try:
+            deletion = workers.submit(remove)
+            assert attempted.wait(2)
+            with pytest.raises(TimeoutError):
+                deletion.result(timeout=0.05)
+        finally:
+            release.set()
+        sending.result(timeout=2)
+        assert deletion.result(timeout=2)["id"] == job["id"]
+
+    assert order == ["sent", "deleted"]
+    assert store.get(job["id"]) is None
 
 
 def test_engine_reuses_read_plan_without_agent_or_model_calls(fixture, monkeypatch):
@@ -1269,6 +1404,47 @@ def test_tracker_admission_checks_collection_coverage_before_semantic_evaluation
         assert job['observation_baseline_set'] is (history_mode == 'records')
 
 
+@pytest.mark.parametrize('mode', ['records', 'snapshot', 'current'])
+@pytest.mark.parametrize('batched', [False, True])
+def test_document_tracking_requires_an_observation_history_mode(mode, batched):
+    from nullion.live_tracking import LiveTrackerPlanError, validate_prepared_observations
+
+    url = 'https://example.test/結果'
+    step = {'tool_name': 'browser_read_pages' if batched else 'browser_extract_text', 'arguments': {}}
+    if batched:
+        output = {'result_kind': 'browser_page_collection',
+                  'pages': [{'status': 'completed', 'page_url': url}],
+                  'documents': [{'url': url, 'text': '合計 10', 'captured_at': 100.0,
+                                 'atomic_text_capture': True, 'truncated': False}]}
+    else:
+        output = {'result_kind': 'browser_rendered_text', 'page_url': url, 'text': '合計 10', 'length': 5}
+    prepared = {json.dumps(step, ensure_ascii=False, sort_keys=True, default=str): output}
+    matcher = {'kind': 'semantic', 'history_mode': mode, 'instruction': '変化を知らせて。'}
+    if mode == 'records':
+        with pytest.raises(LiveTrackerPlanError) as error:
+            validate_prepared_observations([step], matcher, prepared)
+        assert error.value.validation['code'] == 'document_history_mode_required'
+    else:
+        validate_prepared_observations([step], matcher, prepared)
+
+
+@pytest.mark.parametrize('readiness,valid', [('新しい記事', False), ('記事一覧', True)])
+def test_tracker_readiness_uses_the_collection_landmark(readiness, valid):
+    from nullion.live_tracking import LiveTrackerPlanError, validate_prepared_observations
+
+    step = {'tool_name': 'browser_extract_items', 'arguments': {'ready_text': readiness}}
+    output = {'result_kind': 'browser_item_collection',
+              'items': [{'title': '新しい記事', 'url': 'https://source.test/item'}],
+              'coverage': {'scope_found': True, 'truncated': False}, 'observation_readiness': {'verified': True}}
+    prepared = {json.dumps(step, ensure_ascii=False, sort_keys=True): output}
+    matcher = {'kind': 'semantic', 'instruction': '新着を通知する', 'history_mode': 'records'}
+    if valid:
+        validate_prepared_observations([step], matcher, prepared)
+    else:
+        with pytest.raises(LiveTrackerPlanError) as error:
+            validate_prepared_observations([step], matcher, prepared)
+        assert error.value.validation['code'] == 'record_dependent_readiness'
+
 def test_restart_saved_setup_is_bounded_scoped_atomic_and_idempotent(fixture):
     f = fixture
     now = utcnow()
@@ -1745,8 +1921,10 @@ def test_tracker_problem_resume_guidance_follows_saved_state(fixture, state):
         assert view['last_problem']['remedy'] == original['remedy']
 
 
-def test_session_bound_source_without_replay_recipe_is_rejected_before_creation(fixture):
+@pytest.mark.parametrize('legacy_ready', [True, False])
+def test_session_bound_source_without_replay_recipe_is_rejected_before_creation(fixture, legacy_ready):
     from dataclasses import replace
+    from nullion.live_tracking import observation_preparation
     from nullion.live_tracking_tools import register_live_tracker_tools
     f=fixture
     spec=f.registry.get_spec('sensor_read');handler=f.registry._handlers['sensor_read']
@@ -1754,9 +1932,79 @@ def test_session_bound_source_without_replay_recipe_is_rejected_before_creation(
     f.registry.register(replace(spec,observation_requires_setup=True),handler)
     register_live_tracker_tools(f.registry);f.registry.live_tracker_store_path=f.store.path
     step={'tool_name':'sensor_read','arguments':{}}
+    signature = json.dumps(step, sort_keys=True)
+    output = {'reading': 23, 'session_id': 'ephemeral'}
+    receipt = observation_preparation(step, output, None if legacy_ready else f.registry)
+    assert receipt['status'] == ('ready' if legacy_ready else 'needs_source_replay')
     result=f.registry.invoke(ToolInvocation('create-unsafe','create_live_tracker','web:alpha',{
         'name':'検証','duration_seconds':90,'interval_seconds':5,'probe':[step],'matcher':matcher()},
-        flow_context={'prepared_observations':{json.dumps(step,sort_keys=True):{'reading':23,'session_id':'ephemeral'}}}))
+        flow_context={'prepared_observations': {signature: output} if legacy_ready else {},
+                      'observation_preparations': {signature: receipt}}))
     assert result.status=='failed' and result.output['executed'] is False
     assert result.output['validation']['code']=='source_replay_required'
+    assert result.output['ready_prepared_probes'] == []
+    repair, = result.output['recovery']['argument_constraints']['repairable_preparations']
+    assert repair['status'] == 'needs_source_replay' and repair['probe'] == step
     assert f.store.list('workspace_admin')==[]
+
+
+def test_tracker_prepared_probe_ref_restores_same_request_native_binding(fixture):
+    from nullion.agent_orchestrator import _restore_live_observation_preparations
+    from nullion.live_tracking_tools import register_live_tracker_tools
+
+    f = fixture
+    register_live_tracker_tools(f.registry)
+    f.registry.live_tracker_store_path = f.store.path
+    step = {"tool_name": "sensor_read", "arguments": {}}
+    receipt = f.registry.invoke(ToolInvocation("saved-read", "sensor_read", "web:alpha", {}))
+    state = {"invocation_metadata": {"saved-read": {"observation_preparation": {
+        "status": "ready", "probe_ref": "saved-read", "probe": step,
+    }}}}
+    _restore_live_observation_preparations(state, [receipt], f.registry)
+    context = {key: state[key] for key in ("prepared_observations", "observation_preparations")}
+    args = {
+        "name": "温度を確認",
+        "duration_seconds": 90,
+        "interval_seconds": 5,
+        "probe": [{"probe_ref": "saved-read"}],
+        "matcher": matcher(),
+    }
+    created = f.registry.invoke(ToolInvocation("start", "create_live_tracker", "web:alpha", args,
+        flow_context=context))
+    assert created.status == "completed", created.error
+    assert f.store.get(created.output["id"])["probe"] == [step]
+    other = f.registry.invoke(ToolInvocation("foreign", "create_live_tracker", "web:other", args,
+        flow_context={"prepared_observations": {}, "observation_preparations": {}}))
+    assert other.status == "failed"
+    assert other.output["validation"]["code"] == "unknown_prepared_probe"
+    assert not other.output["executed"]
+
+
+def test_live_probe_preparation_guides_discovery_to_a_dedicated_read(fixture):
+    from nullion.live_tracking import observation_preparation
+    from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence
+
+    registry = fixture.registry
+    content = ToolSpec("native_rows", "レコードを読む", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 5,
+        observation_requires_setup=True)
+    discovery = ToolSpec("discover", "画面を開く", ToolRiskLevel.LOW, ToolSideEffectClass.WRITE, False, 20,
+        delegated_tools=("native_rows",))
+    navigation = ToolSpec("navigate", "画面を開く", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 10,
+        continuation_tools=("native_rows",))
+    for spec in (content, discovery, navigation):
+        registry.register(spec, lambda invocation: None)
+    for step, output in (
+        ({"tool_name": "discover", "arguments": {}}, {"result_kind": "source_observations"}),
+        ({"tool_name": "navigate", "arguments": {}}, {"result_kind": "browser_navigation"}),
+    ):
+        receipt = observation_preparation(step, output, registry)
+        assert receipt["status"] == "needs_dedicated_read"
+        assert receipt["source_read_tools"] == ["native_rows"]
+        assert "probe_ref" not in receipt
+    scoped = ScopedTurnToolRegistry(registry, evidence=TurnToolEvidence(current_user_message="更新を確認"))
+    _, selected = scoped.apply_scope_request(ToolInvocation("scope", "request_tool_scope", "web:alpha", {
+        "tracking_mode": "live", "tool_names": ["discover"],
+    }))
+    assert selected.can_invoke_tool("native_rows")
+    assert "native_rows" in selected.turn_tool_scope_decision.requested_tool_names
+    assert "sensor_read" not in selected.turn_tool_scope_decision.requested_tool_names

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from nullion.agent_turn_limits import (
+    AGENT_TURN_LIMIT_EXTENSION_MULTIPLIERS,
     AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
     is_agent_turn_limit_extension_request,
 )
@@ -22,6 +23,7 @@ class ApprovalDisplay:
     title: str
     copy: str
     is_web_request: bool = False
+    choices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +112,13 @@ def _conversation_source_label(conversation_id: object) -> str:
 
 def _string(value: object) -> str:
     return str(value or "").strip()
+
+
+def research_progress_text(research: dict) -> str:
+    findings = research.get("findings")
+    if not isinstance(findings, (list, tuple)):
+        return ""
+    return "\n".join(f"• {' '.join(fact.split())}" for fact in findings if isinstance(fact, str) and fact.strip())[:1800]
 
 
 def _context(approval: Any) -> dict[str, object]:
@@ -454,7 +463,32 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
     boundary_kind = _string(context.get("boundary_kind")).lower()
     side_effect = _string(context.get("tool_side_effect_class"))
     tool_name = _tool_name_for(approval, context)
+    from nullion.admin_settings import SETTINGS_REQUEST_KIND, settings_review_detail
+    if request_kind == SETTINGS_REQUEST_KIND:
+        return ApprovalDisplay(label="Update settings", title="Review settings change",
+            detail=settings_review_detail(approval), copy="Review the current and proposed values.",
+            is_web_request=False)
     if is_agent_turn_limit_extension_request(approval):
+        if isinstance(research := context.get('research_budget'), dict):
+            from nullion.chat_text import UserMessage, render_user_message
+            limits = research['limits']
+            remaining = research.get('remaining') or ()
+            findings = research_progress_text(research)
+            progress = f"Findings so far\n{findings}" if findings else "There are no verified findings to share yet."
+            descriptions = '\n'.join(f"• {str(item)[:160]}" for item in remaining[:3])
+            if len(remaining) > 3:
+                descriptions += f"\n• {len(remaining) - 3} more"
+            multipliers = AGENT_TURN_LIMIT_EXTENSION_MULTIPLIERS
+            allowance = (f"The current limits are {limits['model_calls']} model calls and "
+                         f"{limits['native_calls']} research tool calls.")
+            return ApprovalDisplay(label=AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
+                title="Doctor paused research",
+                copy="Nullion reached a call limit with work left to do. Continue from saved progress or stop and keep "
+                     "the findings so far. Each multiplier raises both call limits for this request. "
+                     "Calls already used count toward the new limits.",
+                detail=render_user_message(UserMessage(paragraphs=tuple(part for part in (
+                    progress, f"Remaining work\n{descriptions}" if descriptions else "", allowance) if part))),
+                choices=tuple(f"Continue at {multiplier}×" for multiplier in multipliers) + ("Stop with current results",))
         if context.get('execution_scope') == 'scheduled_run':
             from nullion.chat_text import UserMessage, render_user_message
             name = _string(context.get('scheduled_task_name')) or 'Scheduled task'
@@ -499,6 +533,26 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
             is_web_request=source_label == "Source: Web",
         )
     label = approval_label_for_tool(tool_name)
+    if tool_name == "delete_live_tracker":
+        from nullion.live_tracking import local_time
+
+        target = context.get("live_tracker_target")
+        arguments = context.get("tool_arguments")
+        tracker_id = _string(arguments.get("id")) if isinstance(arguments, dict) else ""
+        target = target if isinstance(target, dict) and target.get("id") == tracker_id else {}
+        name = _string(target.get("name"))
+        deadline = _string(target.get("expires_at"))
+        detail = [f"Live tracker: {name or 'Unknown'}", f"ID: {tracker_id or 'Unknown'}"]
+        if deadline:
+            detail.insert(1, f"Scheduled end: {local_time(deadline)}")
+        return ApprovalDisplay(
+            label="delete this live tracker",
+            detail="\n".join(detail),
+            title="Delete this live tracker?",
+            copy="Approve to permanently remove this tracker and stop future checks and alerts.",
+            is_web_request=False,
+            choices=("Delete", "Cancel"),
+        )
     if tool_name == "delete_cron":
         target = context.get("scheduler_target")
         target = target if isinstance(target, dict) else {}

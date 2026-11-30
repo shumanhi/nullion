@@ -32,6 +32,7 @@ from nullion.messaging_adapters import (
     retry_messaging_delivery_operation,
     sanitize_external_inline_markup,
     save_messaging_attachment,
+    save_messaging_chat_history,
     send_with_plain_text_fallback,
     split_reply_for_platform,
 )
@@ -52,7 +53,7 @@ from nullion.turn_relationship_evidence import has_structured_turn_relationship_
 from nullion.users import resolve_messaging_user
 
 
-from nullion.delivery_acknowledgement import UnconfirmedDelivery, deliver_attachment_batch
+from nullion.delivery_acknowledgement import UnconfirmedDelivery, deliver_attachment_batch, send_error_replay_safety
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_ENV_PATH = Path.home() / ".nullion" / ".env"
 _DEFAULT_CHECKPOINT_PATH = Path.home() / ".nullion" / "runtime.db"
 _NULLION_SLACK_TURN_SLOW_LOG_MS = "NULLION_SLACK_TURN_SLOW_LOG_MS"
+_SLACK_MARKDOWN_REJECTIONS = {"invalid_blocks", "invalid_blocks_format"}
 
 
 def _float_env_ms(name: str, *, default: float) -> float:
@@ -222,21 +224,22 @@ def _slack_response_ok(response: object) -> bool:
     return str(value).strip().lower() not in {"0", "false", "no"}
 
 
-async def _update_slack_message(client, *, channel: str, ts: str, text: str) -> bool:
+async def _update_slack_message(client, *, channel: str, ts: str, text: str | None, blocks=None) -> bool:
     if client is None:
         return False
     chat_update = getattr(client, "chat_update", None)
     if chat_update is None:
         return False
     try:
-        result = chat_update(channel=channel, ts=ts, text=text)
+        result = chat_update(channel=channel, ts=ts, text=text, **({"blocks": blocks} if blocks else {}))
         if asyncio.iscoroutine(result):
             result = await result
         return _slack_response_ok(result)
     except UnconfirmedDelivery:
         raise
     except Exception as exc:
-        from nullion.delivery_acknowledgement import send_error_replay_safety
+        if blocks and _slack_response_field(getattr(exc, "response", None), "error") in _SLACK_MARKDOWN_REJECTIONS:
+            return False
         if send_error_replay_safety(exc) == 'unknown':
             raise UnconfirmedDelivery() from exc
         logger.debug("Slack working message update failed", exc_info=True)
@@ -361,20 +364,23 @@ async def _deliver_slack_task_status(
     )
 
 
-async def _upload_slack_reply_files(client, *, channel: str, paths: tuple[Path, ...], initial_comment: str | None) -> bool:
+async def _upload_slack_reply_files(
+    client, *, channel: str, paths: tuple[Path, ...], initial_comment: str | None, thread_ts: str | None = None
+) -> bool:
     if client is None or not channel or not paths:
         return False
     upload_v2 = getattr(client, "files_upload_v2", None)
     upload_legacy = getattr(client, "files_upload", None)
     if upload_v2 is None and upload_legacy is None:
         return False
+    topic = {"thread_ts": thread_ts} if thread_ts else {}
     async def send_one(index, path):
         comment = initial_comment if index == 0 else None
         if upload_v2 is not None:
             return await retry_messaging_delivery_operation(lambda: upload_v2(channel=channel,
-                file=str(path), filename=path.name, title=path.name, initial_comment=comment), replay_safe=False)
+                file=str(path), filename=path.name, title=path.name, initial_comment=comment, **topic), replay_safe=False)
         return await retry_messaging_delivery_operation(lambda: upload_legacy(channels=channel,
-            file=str(path), filename=path.name, title=path.name, initial_comment=comment), replay_safe=False)
+            file=str(path), filename=path.name, title=path.name, initial_comment=comment, **topic), replay_safe=False)
     try:
         await deliver_attachment_batch(paths, send_one)
         return True
@@ -579,14 +585,17 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
         _log_turn_timing(turn_outcome)
         return
 
+    topic_id = _optional_event_text(event.get("thread_ts"))
+    topic = {"thread_ts": topic_id} if topic_id else {}
     ingress = MessagingIngress(
         channel="slack",
         user_id=user_id,
         text=text or "Please analyze the attached file(s).",
         attachments=attachments,
-        request_id=_optional_event_text(event.get("client_msg_id") or event.get("event_ts")),
-        message_id=_optional_event_text(event.get("event_ts")),
+        request_id=_optional_event_text(event.get("client_msg_id") or event.get("event_ts") or event.get("ts")),
+        message_id=_optional_event_text(event.get("ts") or event.get("event_ts")),
         delivery_target_id=_optional_event_text(event.get("channel")),
+        delivery_topic_id=topic_id,
     )
     if not require_authorized_ingress(ingress, settings):
         await say("Unauthorized messaging identity.")
@@ -634,7 +643,7 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
     guarded_say = gate.guard(say, withdraw=withdraw_sent)
     from nullion.request_progress import RequestProgressDelivery
     async def send_progress(text):
-        return await delivery_client.chat_postMessage(channel=working_channel, text=_format_slack_reply(text))
+        return await delivery_client.chat_postMessage(channel=working_channel, text=_format_slack_reply(text), **topic)
     async def edit_progress(sent, text):
         return await _update_slack_message(delivery_client, channel=working_channel,
             ts=_slack_response_field(sent, 'ts'), text=_format_slack_reply(text))
@@ -663,30 +672,96 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
         await progress_delivery.freeze()
         _mark_timing("handler_completed")
         if await turn_registration.is_superseded():
+            table_state = getattr(turn_result, "table_delivery_state", None)
+            if table_state is not None and table_state.extension is not None:
+                from nullion.table_delivery import settle_table_delivery
+
+                await asyncio.to_thread(settle_table_delivery, getattr(service, "runtime", None), table_state, None)
             if working_ts:
                 await _update_slack_message(client, channel=working_channel, ts=working_ts, text="Updated by your follow-up.")
             turn_outcome = "superseded"
             _log_turn_timing(turn_outcome)
             return
         principal_id = principal_id_for_messaging_identity("slack", user_id, settings)
-        reply_already_sent = bool(getattr(turn_result, "reply_already_sent", False))
+        artifact_paths = getattr(turn_result, "artifact_paths", ())
+        native_markdown = getattr(turn_result, "native_table_markdown", None) if not artifact_paths else None
+        table_state = getattr(turn_result, "table_delivery_state", None)
+        table_reply = bool(native_markdown) or table_state is not None
+        reply_already_sent = not table_reply and bool(getattr(turn_result, "reply_already_sent", False))
+        delivered_ts = None
+        native_sent = False
 
         async def _send_text(reply_source: str) -> bool:
+            nonlocal delivered_ts, native_sent
+            if native_markdown and callable(delivery_client.chat_postMessage):
+                blocks = [{"type": "markdown", "text": native_markdown}]
+                # Slack can build its accessibility text from the blocks when
+                # the plain transport fallback is a separate choice prompt.
+                accessible_text = _format_slack_reply(reply_source) if table_state is None else None
+                if working_ts:
+                    if await _update_slack_message(delivery_client, channel=working_channel, ts=working_ts,
+                            text=accessible_text, blocks=blocks):
+                        delivered_ts = working_ts
+                        native_sent = True
+                        return True
+                else:
+                    try:
+                        response = await delivery_client.chat_postMessage(channel=working_channel, text=accessible_text,
+                            blocks=blocks, unfurl_links=False, unfurl_media=False, **topic)
+                    except Exception as exc:
+                        if _slack_response_field(getattr(exc, "response", None), "error") not in _SLACK_MARKDOWN_REJECTIONS:
+                            raise
+                    else:
+                        if _slack_response_ok(response):
+                            delivered_ts = _slack_response_field(response, "ts")
+                            if delivered_ts is None:
+                                raise UnconfirmedDelivery()
+                            native_sent = True
+                            return True
+                        if _slack_response_field(response, "error") not in _SLACK_MARKDOWN_REJECTIONS:
+                            return False
+
+            text_accepted = True
+
+            async def publish(text):
+                nonlocal delivered_ts, text_accepted
+                response = await guarded_say(text, **topic)
+                text_accepted = _slack_response_ok(response)
+                if text_accepted and delivered_ts is None:
+                    delivered_ts = _slack_response_field(response, "ts")
+                return response
+
             chunks = _slack_reply_chunks(reply_source, limit=39000)
             first_formatted = chunks[0][0] if chunks else ""
-            if (
-                working_ts
-                and first_formatted
-                and await _update_slack_message(
-                    client,
+            if working_ts and first_formatted:
+                updated = await _update_slack_message(
+                    delivery_client,
                     channel=working_channel,
                     ts=working_ts,
                     text=first_formatted,
                 )
-            ):
-                chunks = chunks[1:]
+                if updated:
+                    delivered_ts = working_ts
+                    chunks = chunks[1:]
+                elif table_reply:
+                    return False
             for formatted_chunk, plain_chunk in chunks:
-                await _send_slack_callable_with_plain_fallback(guarded_say, formatted_text=formatted_chunk, plain_text=plain_chunk)
+                try:
+                    await _send_slack_callable_with_plain_fallback(
+                        publish, formatted_text=formatted_chunk, plain_text=plain_chunk
+                    )
+                except Exception as exc:
+                    if table_state is None or delivered_ts is None:
+                        raise
+                    if isinstance(exc, UnconfirmedDelivery):
+                        exc.message_ids = (delivered_ts, *exc.message_ids)
+                        raise
+                    status = "unknown" if send_error_replay_safety(exc) == "unknown" else "partial"
+                    raise UnconfirmedDelivery(status=status, message_ids=(delivered_ts,)) from exc
+                if not text_accepted:
+                    if table_state is not None and delivered_ts is not None:
+                        raise UnconfirmedDelivery(status="partial", message_ids=(delivered_ts,))
+                    return False
             return True
 
         result = await execute_platform_reply_delivery(
@@ -696,20 +771,29 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
             target_id=working_channel,
             principal_id=principal_id,
             delivery_contract=turn_result.delivery_contract,
-            artifact_paths=getattr(turn_result, 'artifact_paths', ()),
+            artifact_paths=artifact_paths,
             request_id=ingress.request_id,
             message_id=ingress.message_id,
+            delivered_message_id=(lambda: delivered_ts) if table_reply else None,
+            delivered_reply_text=(lambda: native_markdown if native_sent else None) if native_markdown else None,
             reply_already_sent=reply_already_sent,
             publication_gate=turn_registration.publication_gate,
             send_text=_send_text,
-            finalize_stream=text_streamer.finish,
+            finalize_stream=None if table_reply else text_streamer.finish,
             send_attachments=lambda initial_comment, paths: _upload_slack_reply_files(
                 delivery_client,
                 channel=working_channel,
                 paths=paths,
                 initial_comment=_format_slack_reply(initial_comment or "") or None,
+                thread_ts=topic_id,
             ),
         )
+        if table_state is not None and not native_sent:
+            from nullion.table_delivery import settle_table_delivery
+
+            await asyncio.to_thread(settle_table_delivery, getattr(service, "runtime", None), table_state, result.receipt)
+        if native_markdown:
+            await asyncio.to_thread(save_messaging_chat_history, ingress, result.receipt.delivered_text)
         if result.attachments_sent:
             if working_ts:
                 await _update_slack_message(

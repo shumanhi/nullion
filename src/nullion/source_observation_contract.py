@@ -7,6 +7,31 @@ import unicodedata
 from collections.abc import Mapping
 
 
+def with_source_observation_refs(result, output):
+    """Give whole displayed findings a native citation that survives projection."""
+    if (result.status != 'completed' or result.error or not isinstance(output, Mapping)
+            or output.get('result_kind') != 'source_observations'
+            or not isinstance(output.get('observations'), list)):
+        return output
+    from nullion.redaction import redact_value
+    from nullion.request_outcomes import _receipt, register_field_reference
+
+    receipt = None
+    observations = list(output['observations'])
+    for index, row in enumerate(observations[:40]):
+        if not isinstance(row, Mapping) or 'value' not in row:
+            continue
+        value = row['value']
+        if (not isinstance(value, (str, int, float, bool)) or isinstance(value, str)
+                and (not value.strip() or len(value) > 2000 or redact_value(value) != value)):
+            continue
+        if receipt is None:
+            receipt = _receipt(result)
+        if evidence_ref := register_field_reference(result, f'/observations/{index}/value', value, receipt=receipt):
+            observations[index] = {**row, 'evidence_ref': evidence_ref}
+    return {**output, 'observations': observations} if receipt is not None else output
+
+
 def compact_source_observations(output: object, *, max_chars: int = 12_000, retain_result_page: bool = False) -> dict | None:
     if not isinstance(output, Mapping) or output.get('result_kind') != 'source_observations':
         return None
@@ -32,7 +57,8 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
     if isinstance(output.get('performance'), Mapping):
         optional['performance'] = {key: output['performance'][key] for key in
             ('model_calls', 'capture_ms', 'model_ms', 'input_tokens', 'output_tokens', 'total_tokens',
-             'reasoning_tokens', 'usage_reported_calls') if type(output['performance'].get(key)) in (int, float)}
+             'reasoning_tokens', 'usage_reported_calls', 'planner_input_chars', 'evidence_input_chars',
+             'scoped_planner_calls', 'reused_captures') if type(output['performance'].get(key)) in (int, float)}
     captured = output.get('captured_documents')
     audit = output.get('execution_audit')
     if isinstance(audit, Mapping):
@@ -75,7 +101,11 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         identity = json.dumps(source, ensure_ascii=False, sort_keys=True, default=str)
         source_index = identities.get(identity, len(compact['sources']))
         new_source = identity not in identities
-        record = {key: item[key] for key in ('label', 'value', 'quote', 'control_state', 'covers_main_document', 'semantic_role', 'evidence_kind') if key in item}
+        record = {key: item[key] for key in ('label', 'value', 'quote', 'control_state', 'covers_main_document', 'semantic_role', 'evidence_kind', 'evidence_ref', 'attribute_name') if key in item}
+        native_index = item.get('native_observation_index')
+        if type(native_index) is not int or native_index < 0:
+            native_index = observation_index
+        record['native_observation_index'] = native_index
         control = record.get('control_state')
         if isinstance(control, Mapping) and isinstance(control.get('options'), list):
             # A select's entire option catalog is optional context, not the
@@ -86,13 +116,15 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
             control['option_count'] = len(options)
             control['selected_options'] = [option for option in options
                 if isinstance(option, Mapping) and option.get('selected') is True]
-            control['options_inspection_pointer'] = f'/observations/{observation_index}/control_state/options'
+            control['options_inspection_pointer'] = f'/observations/{native_index}/control_state/options'
             if str(control.get('tag') or '').upper() == 'SELECT':
                 control.pop('text', None)
                 control['text_omitted'] = True
             record['control_state'] = control
         if record.get('covers_main_document') is True and record.get('value') == record.get('quote') and isinstance(record.get('quote'), str):
             record['value'] = next((line.strip() for line in record['quote'].splitlines() if line.strip()), record['value'])
+            if record['value'] != item['value']:
+                record.pop('evidence_ref', None)
         record['source_index'] = source_index
         if new_source:
             compact['sources'].append(source)
@@ -112,6 +144,25 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         compact['omitted_observation_count'] = omitted
         compact['report_status'] = ('partial' if compact['observations']
             and output.get('report_status') != 'blocked' else 'blocked')
+    # `report_status` describes this bounded view. Preserve the source's own
+    # status if the view omits findings, including through another projection.
+    source_status = output.get('source_report_status', output.get('report_status'))
+    if source_status in ('completed', 'partial', 'blocked') and source_status != compact.get('report_status'):
+        compact['source_report_status'] = source_status
+    if not observations and not retain_result_page:
+        # Provide usable literal capture fields before optional diagnostics.
+        # Keep the blocked/partial state and original receipt available.
+        from nullion.source_context_projection import compact_native_document_evidence
+
+        room = max_chars - len(json.dumps(compact, ensure_ascii=False, default=str)) - 160
+        document_view = compact_native_document_evidence(output, max_chars=min(6500, max_chars // 2, room))
+        if document_view is None and isinstance(output.get('document_evidence'), list):
+            document_view = output
+        if document_view:
+            evidence = {key: document_view[key] for key in (
+                'document_evidence', 'document_evidence_coverage', 'document_evidence_guidance') if key in document_view}
+            if len(json.dumps(evidence, ensure_ascii=False, default=str)) <= room:
+                compact.update(evidence)
     for key, value in optional.items():
         if key == 'url_inventory_complete' and 'visited_urls' not in compact.get('execution_audit', {}):
             continue
@@ -217,7 +268,9 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
             if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars:
                 compact['validation_errors'].pop()
                 break
-    if retain_result_page and compact.get('report_status') == 'completed' and isinstance(captured, list):
+    if retain_result_page and isinstance(captured, list) and (
+            compact.get('report_status') == 'completed'
+            or (compact.get('report_status') == 'partial' and compact.get('execution_audit', {}).get('complete') is True)):
         # Keep one complete result page tied to an accepted quoted observation.
         # Intermediate pages, controls, screenshots and paths stay out of recall.
         quoted = {(row.get('source_url'), row.get('captured_at')) for row in observations
@@ -1411,6 +1464,10 @@ def source_continuation_state(tool_results, *, require_source_read=False, sessio
             if needs_ready_read or require_source_read:
                 if _continuation_has_source_read(output, session_id, pending):
                     pending = None
+            elif pending.get('reason') == 'browser_interaction_stalled':
+                if (_continuation_has_source_read(output, session_id, {**pending, 'source_readiness_required': True})
+                        or (not session_id and result.tool_name == 'web_fetch' and _completed_http_fallback_read(output))):
+                    pending = None
             elif pending.get('kind') == 'alternate_tool':
                 pending = None
         if output.get('result_kind') != 'source_observations':
@@ -1427,6 +1484,20 @@ def source_continuation_state(tool_results, *, require_source_read=False, sessio
               and output.get('page_url') and output.get('page_url') != pending.get('source_url')):
             pending = None
     return (pending, producer_index) if pending else (None, None)
+
+
+def _completed_http_fallback_read(output):
+    from urllib.parse import urlsplit
+
+    status = output.get('status_code')
+    text = output.get('text')
+    if type(status) is not int or not 200 <= status < 300 or not isinstance(text, str) or not text.strip():
+        return False
+    try:
+        url = urlsplit(str(output.get('url') or ''))
+    except ValueError:
+        return False
+    return url.scheme in {'http', 'https'} and bool(url.hostname)
 
 
 def retained_browser_handoff_documents(tool_results, producer_index, *, request_invocation_ids=()):

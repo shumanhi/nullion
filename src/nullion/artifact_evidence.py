@@ -9,6 +9,95 @@ from nullion.response_fulfillment_contract import artifact_paths_from_tool_resul
 from nullion.tools import ToolResult, ToolSideEffectClass
 
 
+def bundled_html_replacements(paths, *, html_transform=None) -> dict[str, set[str]]:
+    """Map each loose report to the ZIPs containing its exact page and dependencies."""
+    from posixpath import dirname, join, normpath
+    from stat import S_IFMT, S_IFREG
+    from zipfile import BadZipFile, ZipFile
+
+    from nullion.artifacts import artifact_format_extension
+    from nullion.messaging_adapters import _LinkedHtmlAssetParser
+    from urllib.parse import unquote, urlsplit
+    import re
+
+    html_files = [Path(path) for path in paths if artifact_format_extension(path) == ".html"]
+    bundles = [path for path in paths if artifact_format_extension(path) == ".zip"]
+    if not html_files or not bundles:
+        return {}
+
+    def regular_member(info):
+        name = info.filename
+        return (not name.startswith(("/", "../")) and normpath(name) == name
+                and S_IFMT(info.external_attr >> 16) in {0, S_IFREG} and not info.is_dir())
+
+    css_dependency = re.compile(r"(?:url\s*\(|@import\b)", re.IGNORECASE)
+
+    def dependencies_match(archive, member, path, content):
+        # Direct HTML references can be verified here. CSS imports and URLs
+        # are indirect dependencies, so keep the loose copy when present.
+        if css_dependency.search(content):
+            return False
+        parser = _LinkedHtmlAssetParser()
+        parser.feed(content)
+        remaining = 5 * 1024 * 1024
+        root = path.resolve().parent
+        for reference in dict.fromkeys(parser.references):
+            address = urlsplit(reference)
+            if address.scheme in {"http", "https", "data"} or reference.startswith("#"):
+                continue
+            local = Path(unquote(address.path))
+            target = (root / local).resolve()
+            if address.scheme or address.netloc or not address.path or local.is_absolute() or not target.is_relative_to(root):
+                return False
+            member_path = normpath(join(dirname(member), local.as_posix()))
+            try:
+                asset = archive.getinfo(member_path)
+            except KeyError:
+                return False
+            if (not regular_member(asset) or asset.file_size > remaining
+                    or asset.file_size != target.stat().st_size):
+                return False
+            payload = archive.read(asset)
+            if payload != target.read_bytes():
+                return False
+            if local.suffix.lower() == ".css":
+                stylesheet = payload.decode("utf-8")
+                if "\\" in stylesheet or css_dependency.search(stylesheet):
+                    return False
+            remaining -= asset.file_size
+        return True
+
+    replacements: dict[str, set[str]] = {}
+    for bundle in bundles:
+        facts = artifact_structure_evidence(Path(bundle))
+        if facts.get("inspection_complete") is not True:
+            continue
+        try:
+            with ZipFile(bundle) as archive:
+                for document in facts.get("portable_html_documents") or ():
+                    if document.get("portable") is not True or not document.get("linked_asset_members"):
+                        continue
+                    member = document["entry_member"]
+                    archive_member = archive.getinfo(member)
+                    if not regular_member(archive_member) or archive_member.file_size > 1024 * 1024:
+                        continue
+                    archived = archive.read(archive_member)
+                    content = archived.decode("utf-8")
+                    copies = (archived, html_transform(content).encode("utf-8")) if html_transform else (archived,)
+                    for path in html_files:
+                        if path.name != Path(member).name or path.stat().st_size > max(map(len, copies)):
+                            continue
+                        standalone = path.read_bytes()
+                        if standalone not in copies:
+                            continue
+                        if dependencies_match(archive, member, path, content):
+                            replacements.setdefault(str(path), set()).add(bundle)
+        except (OSError, ValueError, LookupError, RuntimeError, BadZipFile):
+            continue
+
+    return replacements
+
+
 def source_inventory_reference(output: object) -> dict[str, object] | None:
     """Keep a bounded typed source handle without copying its private rows."""
     source = output.get("source_inventory") if isinstance(output, dict) else None

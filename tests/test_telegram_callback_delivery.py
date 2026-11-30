@@ -8,6 +8,7 @@ from nullion.chat_operator import resume_approved_telegram_request
 from nullion.runtime import PersistentRuntime
 from nullion.runtime_store import RuntimeStore
 from nullion.suspended_turns import SuspendedTurn
+from nullion.table_delivery import TableDeliveryScope
 from nullion import telegram_app
 
 
@@ -41,6 +42,20 @@ class CaptionCallbackMessage(ReplyMessage):
 
     async def edit_caption(self, caption, **kwargs):
         self.caption_edits.append((caption, kwargs))
+
+
+def test_group_approval_table_choice_belongs_to_the_original_requester_and_topic():
+    chat = SimpleNamespace(id=-77)
+    original = SimpleNamespace(chat=chat, message_thread_id=18, message_id=123,
+        from_user=SimpleNamespace(id=42, is_bot=False))
+    card = SimpleNamespace(chat=chat, message_thread_id=18, reply_to_message=original)
+
+    assert telegram_app._approval_table_scope(card, "-77", "99", "telegram-message:-77:123") == (
+        TableDeliveryScope("telegram", "-77", "42", "18")
+    )
+    assert telegram_app._approval_table_scope(card, "-77", "99", "telegram-message:-77:456") is None
+    card.message_thread_id = 19
+    assert telegram_app._approval_table_scope(card, "-77", "99", "telegram-message:-77:123") is None
 
 
 @pytest.mark.asyncio

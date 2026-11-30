@@ -27,6 +27,11 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text, call
     from tests.workflow_provider_protocol import workflow_provider_reply
     runtime = isolate(tmp_path, monkeypatch)
+    slow_research_reply = surface == 'telegram' and tool_family == 'web_search'
+    if slow_research_reply:
+        from nullion import research_budget
+
+        monkeypatch.setattr(research_budget, '_MODEL_SLOW_WAIT_NOTICE_SECONDS', 2.5)
     save_preferences({'outbound_request_mode':'allow_all', 'emoji_level':'none', 'markdown_style':'plain'})
     monkeypatch.setenv('NULLION_ACTIVITY_TRACE_ENABLED','false')
     monkeypatch.setenv('NULLION_CHAT_STREAMING_ENABLED','false')
@@ -112,7 +117,7 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
             if surface in {'web','web_http'}:
                 assert release_final.wait(15), 'The browser never finished observing progress'
             else:
-                time.sleep(3.2)
+                time.sleep(4.7 if slow_research_reply else 3.2)
             return text('確認結果: Alpha, $17. https://example.test/option')
     model=Model();orchestrator=AgentOrchestrator(model_client=model)
     sent=[];edited=[];removed=[];typing=[]
@@ -260,6 +265,9 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
             assert wait_runtime_checkpoints(runtime, timeout=5)
         assert len(sent)==2 and expected_progress in sent[0] and '確認結果: Alpha' in sent[1],(sent,edited)
         assert removed and not any('Working on your request' in s for s in sent), (sent,removed)
+        if slow_research_reply:
+            assert any('Waiting for the model to respond' in value and '2 searches' in value
+                       for value in edited), edited
         if tool_family=='calendar_then_search':
             assert edited and '2 searches' in edited[-1], (sent,edited)
             assert 'Calendar checked' not in edited[-1], edited

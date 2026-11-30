@@ -328,6 +328,7 @@ def _make_langchain_tool_coroutine(
                     flow_context=dict(tool_flow_context) if tool_flow_context is not None else None,
                 )
                 prior = [*prior_tool_results, *emitted_results]
+                fallback_invocation = with_observed_artifact_reference_urls(fallback_invocation, prior, registry=tool_registry)
                 fallback_result = unconfirmed_write_retry(fallback_invocation, kwargs, prior) if code_mode_enabled() else None
                 if fallback_result is None:
                     fallback_result = artifact_media_plain_replacement_guard_result(fallback_invocation, prior,
@@ -488,10 +489,10 @@ async def _call_nullion_model(
                     'The research allowance was reached. Completed source evidence was retained; unresolved facts remain unverified.'}],
                     'stop_reason': 'end_turn'}
             options = dict(create_kwargs)
-            prepare_model_request(options)
+            model_attempt = prepare_model_request(options)
             timeout = _model_call_timeout_seconds()
-            if budget is not None and budget.active:
-                timeout = min(timeout, budget.writing_remaining() if budget.writing() else budget.remaining())
+            if model_attempt is not None and model_attempt.time_limit is not None:
+                timeout = min(timeout, model_attempt.time_limit)
             return await asyncio.wait_for(_call_create(create, options), timeout=max(.1, timeout))
         except Exception as exc:
             last_exc = exc

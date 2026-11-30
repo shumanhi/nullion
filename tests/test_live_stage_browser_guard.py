@@ -60,3 +60,19 @@ def test_guard_cli_distinguishes_unavailable_api_from_changed_settings(tmp_path,
         elif not matching:assert 'settings changed' in result.stderr
     finally:
         if available:server.shutdown();server.server_close()
+
+
+def test_postflight_browser_guard_retries_a_transient_read(monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from scripts import live_stage_browser_guard as guard
+
+    failures = iter([HTTPError("http://localhost/api/config", 503, "Busy", {}, None), None])
+    def read(url, *, timeout):
+        assert url == "http://localhost/api/config" and timeout == 5
+        if error := next(failures):
+            raise error
+        return BytesIO(b'{"browser_backend":"cdp"}')
+
+    monkeypatch.setattr(guard, "urlopen", read)
+    assert guard._read_runtime_config("http://localhost", retry_transient=True) == {"browser_backend": "cdp"}

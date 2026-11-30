@@ -186,18 +186,37 @@ def live_web(request):
                 browser.close()
 
 
-def approve_owned_cron_delete(page, approval, base, cron_id, *, deadline):
+def approve_owned_cron_delete(page, approval, base, cron_id, *, conversation, deadline):
     approval_id = approval["approval_id"]
-    response = page.request.get(f"{base}/api/status?full=1",
-                                timeout=max(1, int((deadline - time.monotonic()) * 1000)))
-    assert response.ok, response.status
-    record = next(record for record in response.json()["approvals"] if record["approval_id"] == approval_id)
-    assert (record["resource"], record["status"], record["context"]["scheduler_target"]["id"]) == (
-        "delete_cron", "pending", cron_id)
+    connection = os.environ.get("NULLION_LIVE_NATIVE_EVIDENCE_CONNECTION")
+    if connection:
+        from urllib.parse import urlencode
+        from urllib.request import Request, urlopen
+        from scripts.live_stage_http import read_json
+
+        settings = json.loads(Path(connection).read_text())
+        params = urlencode({"conversation_id": conversation, "approval_id": approval_id})
+        request = Request(f"http://host.docker.internal:{settings['port']}/scheduler-approval?{params}",
+            headers={"Authorization": "Bearer " + settings["token"]})
+        record = read_json(request, timeout=max(.1, deadline - time.monotonic()), opener=urlopen)
+        assert (record["resource"], record["status"], record["target_id"]) == ("delete_cron", "pending", cron_id)
+    else:
+        response = page.request.get(f"{base}/api/status?full=1",
+                                    timeout=max(1, int((deadline - time.monotonic()) * 1000)))
+        assert response.ok, response.status
+        record = next(record for record in response.json()["approvals"] if record["approval_id"] == approval_id)
+        assert (record["resource"], record["status"], record["context"]["scheduler_target"]["id"]) == (
+            "delete_cron", "pending", cron_id)
     card = page.locator("#messages .approval-bubble[data-approval-id=" + json.dumps(approval_id) + "]")
     action = card.get_by_role("button", name=re.compile(r"^(Delete|Allow once)$"))
-    with page.expect_response(lambda response: response.url == f"{base}/api/approve/{approval_id}"
-                              and response.request.method == "POST",
+    def terminal_decision(response):
+        if response.url != f"{base}/api/approve/{approval_id}" or response.request.method != "POST":
+            return False
+        attempts.append(response.status)
+        return response.status != 503 or len(attempts) > 1
+
+    attempts = []
+    with page.expect_response(terminal_decision,
                               timeout=max(1, int((deadline - time.monotonic()) * 1000))) as receipt:
         action.click()
     assert receipt.value.ok, receipt.value.status
@@ -328,9 +347,21 @@ def _submit(live_web, prompt, timeout=240, poll_full_status=False, audit_prompt=
         # The wire may include typed activity content that the UI renders in
         # a separate card. Compare the actual message with its durable receipt,
         # without parsing or stripping English activity labels from the wire.
-        history = catalogue._get_json(base + "/api/chat/history/" + conversation, timeout=15)
-        stored = [row for row in history.get("messages", []) if row.get("role") == "bot"
-            and row.get("metadata", {}).get("runtime_turn_id") == turn_id]
+        history_url = base + "/api/chat/history/" + conversation
+        saved_reply = str(turn.get("assistant_reply") or "").strip()
+        stored = [{"text": saved_reply}] if saved_reply and saved_reply == raw_text else []
+        if not stored and turn.get("evidence_kind") != "deferred_runtime_checkpoint":
+            from urllib.parse import urlencode
+
+            query = urlencode({"turn_ids": json.dumps([turn_id])})
+            history = catalogue._get_json(history_url + "?" + query, timeout=15)
+            stored = [row for row in history.get("terminal_replies", ()) if row.get("turn_id") == turn_id]
+        if not stored or raw_text != stored[-1]["text"].strip():
+            # Saved presentation preferences can differ from the native
+            # terminal projection. Fetch the rendered history in that case.
+            history = catalogue._get_json(history_url, timeout=15)
+            stored = [row for row in history.get("messages", []) if row.get("role") == "bot"
+                and row.get("metadata", {}).get("runtime_turn_id") == turn_id]
         assert stored and raw_text == stored[-1]["text"].strip(), (
             "Rendered reply differs from its stored message", bubble.inner_text(), stored)
         assert bubble.inner_text().strip(), "Stored reply has no visible message"
@@ -339,6 +370,51 @@ def _submit(live_web, prompt, timeout=240, poll_full_status=False, audit_prompt=
     assert not errors, errors
     response = {"text": reply, "artifacts": terminal.get("artifacts", [])}
     return response, turn, terminal_elapsed_ms
+
+
+def _submit_with_durable_tool_turn(live_web, prompt, **kwargs):
+    response,turn,elapsed=_submit(live_web, prompt, **kwargs)
+    if turn.get('evidence_kind')=='deferred_runtime_checkpoint':
+        # UI delivery precedes the secondary audit flush. Wait for its exact
+        # turn receipt without resending the request or changing UI latency.
+        page,_,_,database,conversation,_=live_web
+        deadline=time.monotonic()+60
+        while time.monotonic()<deadline:
+            saved=next((row for row in _turns(database,conversation) if row.get('turn_id')==turn['turn_id']),None)
+            if saved:
+                return response,{**saved,'delivered_reply':turn.get('delivered_reply',saved.get('assistant_reply'))},elapsed
+            page.wait_for_timeout(250)
+        pytest.fail('The visible result has no durable tool receipt after 60 seconds')
+    return response,turn,elapsed
+
+
+def _completed_browser_report(report):
+    if report.get("result_kind") == "source_observations":
+        return (report.get("execution_audit", {}).get("complete") is True
+                and bool(report.get("observations") or report.get("blocker")))
+    if report.get("result_kind") != "browser_page_collection":
+        return False
+    opened = {page.get("page_url") for page in report.get("pages", [])
+              if isinstance(page, dict) and page.get("status") == "completed" and page.get("page_url")}
+    return any(document.get("url") in opened and isinstance(document.get("text"), str) and document["text"].strip()
+               for document in report.get("documents", []) if isinstance(document, dict))
+
+
+def _visible_captured_travel_blocker(reply, results):
+    from nullion.source_observation_contract import has_captured_blocker_evidence
+
+    visible = " ".join(reply.split()).casefold()
+    for result in results:
+        report = result.get("output")
+        if result.get("status") != "completed" or not isinstance(report, dict) or report.get("report_status") != "blocked":
+            continue
+        for observation in report.get("observations", []):
+            if not has_captured_blocker_evidence({**report, "observations": [observation]}):
+                continue
+            value = " ".join(observation["value"].split())
+            if len(value) >= 16 and value.casefold() in visible:
+                return True
+    return False
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -356,14 +432,18 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
     if name == "browser_rental_live_records":
         # Fixed June dates become ambiguous after the original incident. Keep
         # the real rental boundary, with explicit future dates and times.
-        from datetime import date, timedelta
-        pickup=date.today()+timedelta(days=14)
-        returned=pickup+timedelta(days=6)
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+        local_today = datetime.now(ZoneInfo("America/New_York")).date()
+        pickup = local_today + timedelta(days=(5 - local_today.weekday()) % 7 + 7)
+        returned = pickup + timedelta(days=6)
         scenario=replace(scenario,prompt=(
             f"Find an Enterprise rental car in downtown Providence, Rhode Island, USA, pickup "
             f"{pickup.isoformat()} at 12:30 PM and return {returned.isoformat()} at 12:30 PM. "
             "One driver aged 39; compare economy or compact cars. Give actual available options "
             "and displayed total USD prices, or identify the specific live-search blocker. "
+            "Start at the official Downtown Providence branch page "
+            "https://www.enterprise.com/en/car-rental-locations/us/ri/downtown-providence-48m9.html. "
             "Read-only: do not book, sign in, or submit personal information."))
     if name == "calendar":
         # A broad calendar request may legitimately ask for a date window.
@@ -470,14 +550,25 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
                 if pending:page.wait_for_timeout(250)
             assert not pending,('The visible answer has no durable runtime audit after 60 seconds',pending)
         results = [result for turn in turns for result in turn.get("tool_results", [])]
+        if name == 'browser_filter_followup':
+            # A live business may reject these exact hours. Require a verified
+            # quote or a source-backed blocker on each turn.
+            assert len(turns) == 2 and all(turn.get('response_fulfilled') is True
+                or _visible_captured_travel_blocker(
+                    turn.get('delivered_reply') or turn.get('assistant_reply') or '', turn.get('tool_results') or ())
+                for turn in turns), [
+                {'turn_id': turn.get('turn_id'), 'fulfilled': turn.get('response_fulfilled'),
+                 'reply': turn.get('assistant_reply')} for turn in turns]
         if name in {'browser_rental_live_records','browser_flight_live_records'}:
-            # Require completion plus a real source read; a navigation or
-            # price-like word alone cannot establish the requested lookup.
-            assert turns[-1].get('response_fulfilled') is True,turns[-1]
+            # Both prompts allow a specific blocker, with evidence from the site.
+            completed_lookup = turns[-1].get("response_fulfilled") is True
+            observed_blocker = _visible_captured_travel_blocker(response["text"], results)
+            assert completed_lookup or observed_blocker, turns[-1]
             assert any(row['status']=='completed' and row['tool_name'] in {
                 'browser_run_task','browser_read_pages','browser_extract_text','browser_extract_items',
                 'browser_extract_detail','browser_run_js','web_fetch'} for row in results),results
-            proof['lookup_request_completed']=True
+            proof['lookup_request_completed'] = completed_lookup
+            proof['visible_source_blocker'] = observed_blocker
         if name == "scheduler_inventory_read_only":
             inventories = [row["output"] for row in results if row["tool_name"] == "list_crons"
                            and row["status"] == "completed"]
@@ -534,12 +625,8 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
             and isinstance(result.get("output"),dict)]
         if browser_reports and set(contract.required_tool_any).intersection({
                 "browser_navigate","browser_extract_text","browser_extract_items","web_fetch"}):
-            # The real delegated browser is an equivalent source boundary,
-            # provided its typed, audited observations actually exist.
-            assert all(report.get("result_kind")=="source_observations"
-                and report.get("execution_audit",{}).get("complete") is True
-                and (report.get("observations") or report.get("blocker"))
-                for report in browser_reports),browser_reports
+            # Either runner can produce evidence. Navigation alone cannot.
+            assert any(_completed_browser_report(report) for report in browser_reports), browser_reports
             contract=replace(contract,required_tool_any=tuple(dict.fromkeys(
                 (*contract.required_tool_any,"browser_run_task"))))
         if contract.require_loaded_browser_capture:
@@ -588,6 +675,9 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
             reviews = catalogue._conversation_event_payloads(database, conversation, event_type="conversation.completion_review")
             if name=="browser_followup_account_scope_guard":
                 from tests.e2e.live_public_followup_assertions import assert_public_followup_outcome
+                assert len(turns) == 2 and all(turn.get('response_fulfilled') is True for turn in turns), [
+                    {'turn_id': turn.get('turn_id'), 'fulfilled': turn.get('response_fulfilled'),
+                     'reply': turn.get('assistant_reply')} for turn in turns]
                 proof['public_followup_boundary']=assert_public_followup_outcome(
                     response=response,turns=turns,reviews=reviews)
             else:

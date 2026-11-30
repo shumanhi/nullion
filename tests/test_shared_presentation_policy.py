@@ -64,6 +64,15 @@ def test_table_structure_is_shared_and_idempotent_before_storage_or_transport(he
         assert value in canonical and value in visible
 
 
+def test_web_preserves_tables_and_other_renderers_keep_wrapped_rows():
+    from nullion.web_app import _web_sanitize_delivery_reply
+
+    authored = "| 施設 | 距離 |\n| --- | --- |\n| 公園 | 3 km |"
+    assert _web_sanitize_delivery_reply(user_message="一覧を表示", reply=authored) == authored
+    assert _web_sanitize_delivery_reply(user_message="一覧を表示", reply=authored.replace("\n", " ")) == authored
+    assert render_user_message(authored) == "- 公園: 3 km"
+
+
 def test_invalid_preference_values_fall_back_consistently_in_prompt_and_renderer():
     prefs=SimpleNamespace(emoji_level=[],markdown_style='unknown',response_structure=None)
     assert presentation_policy(prefs).emoji_level=='none'

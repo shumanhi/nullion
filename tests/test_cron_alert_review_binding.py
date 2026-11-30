@@ -27,6 +27,51 @@ def test_valid_bound_alert_needs_no_second_model_decision():
     assert result['response_fulfilled'] is True and not result.get('cron_report_failed')
 
 
+@pytest.mark.parametrize('change', [None, 'output', 'retained', 'unverified', 'account', 'script', 'secret'])
+def test_alert_classifier_sees_selected_current_source_field(change):
+    import json
+    from nullion.request_outcomes import apply_scope
+
+    job, result = fixture()
+    result.pop('_verified_cron_alert_decision')
+    key = 'Ouverture prioritaire'
+    field = ' ' + 'Préambule ' * 65 + key + ' — fermeture confirmée'
+    if change == 'secret':
+        field += ' refresh_token=fixture-secret-value'
+    tool = {'account': 'email_read', 'script': 'browser_run_js'}.get(change, 'browser_extract_text')
+    source = ToolResult('browser', tool, 'completed',
+                        {'text': field, 'result_kind': 'browser_rendered_text', 'rendered_text_verified': True})
+    result['tool_results'] = [source]
+    evidence = {'invocation_id': 'browser', 'json_pointer': '/text', 'value': field}
+    if change == 'secret':
+        evidence.update(offset=field.index('fixture-secret-value'), value='fixture-secret-value')
+    outcomes = apply_scope({}, {'required_outcomes': [{'id': 'availability', 'description': 'Vérifier le tarif'}],
+        'outcome_updates': [{'id': 'availability', 'status': 'verified',
+            'evidence': [evidence]}]}, [source])
+    if change == 'output':
+        source.output['text'] = 'Changed after original capture'
+    elif change == 'retained':
+        source.response_requirements = {'_retained_observation': True}
+    elif change == 'unverified':
+        outcomes['availability']['status'] = 'pending'
+
+    class Provider:
+        def create(self, **kwargs):
+            prompt = kwargs['messages'][0]['content'][0]['text']
+            selected = prompt.split('Exact source fields selected during this run', 1)[1]
+            selected = selected.split('\n', 1)[1].split('\n\nVerified compact tool evidence', 1)[0]
+            rows = json.loads(selected)
+            assert bool(rows) is (change is None)
+            if rows:
+                assert rows[0]['value'] == field
+            return {'content': [{'type': 'text', 'text': json.dumps({
+                'decision': 'silent', 'reason': 'no_verified_match' if rows else 'insufficient_evidence',
+            })}]}
+
+    _apply_cron_alert_delivery_policy(job, result, model_client=Provider(), workflow_checkpoint={'outcomes': outcomes})
+    assert result['response_fulfilled'] is (change is None)
+
+
 def test_silent_unverified_check_is_not_successful_just_because_it_retained_text():
     from nullion.cron_delivery import _attach_cron_execution_outcome
     job, result = fixture()

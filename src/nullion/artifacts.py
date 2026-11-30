@@ -129,7 +129,8 @@ def history_artifact_reference_paths(tool_results) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
-def register_selected_existing_source_artifacts(*, reply: str, user_message: str, tool_results, artifact_roots, source_scope_decision=None) -> list[str]:
+def register_selected_existing_source_artifacts(*, reply: str, user_message: str, tool_results, artifact_roots,
+                                                source_scope_decision=None, verified_history_path=None) -> list[str]:
     """Verify and expose inspected workspace files selected by a source-delivery plan."""
     from nullion.tools import normalize_tool_status
     def field(result, name, default=None):
@@ -146,7 +147,8 @@ def register_selected_existing_source_artifacts(*, reply: str, user_message: str
                        "required_tool_names": getattr(source_scope_decision, "required_tool_names", ())})
     user_text = " ".join(str(user_message or "").split())
     current_scopes = scopes[-1:]
-    if current_scopes and current_scopes[-1].get('source_artifact_delivery_requested') is False:
+    if (verified_history_path is None and current_scopes
+            and current_scopes[-1].get('source_artifact_delivery_requested') is False):
         return []
     declared_delivery = any(scope.get("source_artifact_delivery_requested") is True
                and (quote := " ".join(str(scope.get("source_artifact_request_evidence") or "").split()))
@@ -159,13 +161,15 @@ def register_selected_existing_source_artifacts(*, reply: str, user_message: str
     if any(producers.intersection(scope.get("required_tool_names", scope.get("requested_required_tool_names", ())) or ()) for scope in scopes):
         return []
     selected = tuple(dict.fromkeys(media_candidate_paths_from_text(reply)))
+    if verified_history_path is not None and selected != (Path(verified_history_path),):
+        return []
     reads = [item for item in results if field(item, "tool_name") == "file_read"
              and normalize_tool_status(field(item, "status")) == "completed"]
     histories = [item for item in results if field(item, "tool_name") == "chat_history_search"
                  and normalize_tool_status(field(item, "status")) == "completed"]
     searches = [item for item in results if field(item, "tool_name") == "file_search"
                 and normalize_tool_status(field(item, "status")) == "completed"]
-    if declared_delivery:
+    if declared_delivery and verified_history_path is None:
         # An exact filename in the authorized request plus one native lookup
         # identity selects an existing file. It needs no rewrite, content read,
         # or model-generated MEDIA directive. Ambiguous identities stay pending.
@@ -211,7 +215,9 @@ def register_selected_existing_source_artifacts(*, reply: str, user_message: str
                     same_path = isinstance(value, dict) and value.get("path") and Path(str(value["path"])).expanduser().resolve() == Path(descriptor.path)
                 except (OSError, RuntimeError, ValueError):
                     same_path = False
-                reconciled.append(payload if same_path else value)
+                # An explicit selection promotes a reference to deliverable.
+                # Existing deliverable descriptors still belong to their producers.
+                reconciled.append(payload if same_path and value.get("role") != "deliverable" else value)
             if reconciled != descriptors:
                 if isinstance(result, dict):
                     result["output"] = {**data, "artifact_descriptors": reconciled}
@@ -994,6 +1000,16 @@ def _media_directive_path_text(value: str) -> str:
         if len(value)>=2 and value.startswith(start) and value.endswith(end):
             return value.strip('`') if start=='`' else value[1:-1]
     return value
+
+
+def literal_attachment_text(text: str) -> str:
+    """Render source-owned labels without turning them into attachments."""
+    for prefix in _ATTACHMENT_DIRECTIVE_PREFIXES:
+        text = text.replace(prefix, prefix[:-1] + "：")
+    for word in _ATTACHMENT_DIRECTIVE_WORDS:
+        if text.startswith(word + " "):
+            text = word + "：" + text[len(word) + 1:]
+    return text
 
 
 def parse_media_directive_line(raw_line: str) -> MediaDirective | None:

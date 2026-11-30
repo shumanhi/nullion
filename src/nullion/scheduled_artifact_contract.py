@@ -81,6 +81,20 @@ def scoped_deliverables(state):
     return ()
 
 
+def single_html_report_role(state):
+    flow = state.get("tool_flow_context") or {}
+    if not flow.get("scheduled_task_run"):
+        return None
+    slots = scoped_deliverables(state)
+    if not slots:
+        return "file" if flow.get("scheduled_single_html_report") else None
+    if len(slots) == 1:
+        slot = slots[0]
+        if slot["required"] and slot["extension"] == ".html" and slot["role"] in {"file", "embedded_html"}:
+            return slot["role"]
+    return None
+
+
 def source_image_paths(paths, results, registry):
     """Only admitted, completed source producers can establish source identity."""
     from nullion.artifact_lifecycle import artifact_candidate_versions, identity

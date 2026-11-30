@@ -621,6 +621,8 @@ class RuntimeStore:
         *,
         limit: int | None = None,
     ) -> list[dict[str, str]]:
+        from nullion.chat_history_projection import model_history_user_message
+
         chat_turns: list[dict[str, str]] = []
         events = (
             self.list_recent_conversation_events_after_reset(
@@ -637,7 +639,7 @@ class RuntimeStore:
                 continue
             if event.get("event_type") != "conversation.chat_turn":
                 continue
-            user_message = event.get("user_message")
+            user_message = model_history_user_message(event, approval_lookup=self.get_approval_request)
             assistant_reply = event.get("assistant_reply")
             if not isinstance(user_message, str) or not isinstance(assistant_reply, str):
                 continue

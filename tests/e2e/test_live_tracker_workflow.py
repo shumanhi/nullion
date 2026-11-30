@@ -751,6 +751,175 @@ def test_telegram_handler_creates_tracker_and_background_transport_delivers_once
         assert f.model.agent_calls == calls
 
 
+@pytest.mark.parametrize('recover_source', [True, False])
+def test_telegram_calendar_followup_requires_replayable_track_source(live_fixture, monkeypatch, recover_source):
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    from nullion import telegram_app, turn_context_policy, web_app
+    from nullion.config import load_settings
+    from nullion.plugins.browser_plugin import register_browser_tools
+    from nullion.tools import ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.turn_dispatch_graph import AsyncTurnDispatchTracker
+
+    f = live_fixture
+    calendar_checks, wire, alerts, offers = [], [], [], []
+    state = SimpleNamespace(second_turn=False, track='未定', loads=0)
+    request = '30分間、列車の番線が出たら教えて。5分ごとに確認して。'
+    followup = 'カレンダーを見て'
+    providers = [{'provider_id': 'custom_connector_provider', 'display_name': 'Fixture calendar',
+                  'active_app_ids': ['google-calendar'], 'structured_tools': ['calendar_list']}]
+    monkeypatch.setattr(turn_context_policy, '_active_connector_provider_context', lambda: providers)
+    monkeypatch.setattr(turn_context_policy, 'cached_active_connector_app_id_providers', lambda **_: providers)
+
+    class StationPage(BaseHTTPRequestHandler):
+        def do_GET(self):
+            state.loads += 1
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(f'<main id="departures">列車 148 · {state.track}</main>'.encode())
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), StationPage)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{server.server_port}/departures/148'
+
+    def calendar(invocation):
+        calendar_checks.append(invocation.principal_id)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
+                          {'events': [{'summary': '列車 148', 'description': url}]})
+
+    f.registry.register(ToolSpec('calendar_list', 'Fixture calendar', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 2, capability_tags=('calendar', 'connector', 'account_read'),
+        input_schema={'type': 'object', 'properties': {'start': {'type': 'string'}, 'end': {'type': 'string'}}}), calendar)
+    monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
+    register_browser_tools(f.registry)
+    tools = ['calendar_list', 'browser_navigate', 'browser_extract_text', 'create_live_tracker']
+    missing = {'selector': 'main:has-text("列車")', 'ready_selector': '#departures', 'include_links': False}
+    repaired = {**missing, 'selector': '#departures'}
+    steps = iter(('calendar', 'navigate', 'read_missing', 'create_missing', 'after_missing', 'create', 'done'))
+
+    def create(arguments):
+        return use('create_live_tracker', {'name': '列車 148', 'interval_seconds': 300, 'duration_seconds': 1800,
+            'probe': [{'tool_name': 'browser_extract_text', 'arguments': arguments}],
+            'matcher': {'kind': 'structured', 'summary': '列車 148 · 7番線', 'conditions': [
+                {'step': 0, 'pointer': '/text', 'op': 'equals', 'value': '列車 148 · 7番線', 'label': '番線'}]}})
+
+    def model(**kwargs):
+        system = str(kwargs.get('system', ''))
+        if 'relationship must be one of' in system and state.second_turn:
+            return text(json.dumps({'relationship': 'follow_up', 'effect': 'continue', 'target_index': 0,
+                                    'target_is_explicit': True, 'confidence': 1}))
+        protocol = workflow_provider_reply(kwargs, completion=True)
+        if protocol is not None:
+            return protocol
+        names = {item['name'] for item in kwargs.get('tools', [])}
+        if not names:
+            return text('{}')
+        if not state.second_turn:
+            return text('どの列車ですか？')
+        if 'calendar_list' not in names or 'create_live_tracker' not in names:
+            return use('request_tool_scope', {'capabilities': ['connector', 'web', 'live_tracking'],
+                'tracking_mode': 'live', 'source_user_requested': True, 'source_evidence': followup,
+                'connector_app_ids': ['google-calendar'], 'tool_names': tools,
+                'required_tool_names': ['create_live_tracker']})
+        blocks = [block for message in kwargs['messages'] for block in message.get('content', [])
+                  if isinstance(block, dict) and block.get('type') == 'tool_result']
+        latest = blocks[-1]['content'][0]['text'] if blocks else ''
+        action = next(steps, 'done') if recover_source or 'source_replay_required' not in latest else 'after_missing'
+        if action == 'calendar':
+            return use('calendar_list', {'start': '2026-11-24', 'end': '2026-11-25'})
+        if action == 'navigate':
+            assert url in latest
+            return use('browser_navigate', {'url': url})
+        if action == 'read_missing':
+            return use('browser_extract_text', missing)
+        if action == 'create_missing':
+            assert 'needs_source_replay' in latest and '未定' in latest
+            return create(missing)
+        if action == 'after_missing':
+            output = json.loads(latest)['output']
+            offers.append(output)
+            return use('browser_extract_text', repaired) if recover_source else create(missing)
+        if action == 'create':
+            state.track = '7番線'
+            return create(repaired)
+        return text(fixture_action_acknowledgement(kwargs) or '番線を確認します。')
+
+    f.model.create = model
+    token = '123456:abcdefghijklmnopqrstuvwxyz'
+    monkeypatch.setenv('NULLION_TELEGRAM_BOT_TOKEN', token)
+    settings = load_settings(env={'NULLION_TELEGRAM_BOT_TOKEN': token,
+        'NULLION_TELEGRAM_OPERATOR_CHAT_ID': '202', 'NULLION_TELEGRAM_CHAT_ENABLED': 'true'})
+    service = telegram_app.ChatOperatorService(runtime=f.runtime, settings=settings, bot_token=token,
+        operator_chat_id='202', model_client=f.model, agent_orchestrator=f.orchestrator)
+    service._turn_dispatch_tracker = AsyncTurnDispatchTracker()
+
+    class Sent:
+        message_id = 990
+
+        async def edit_text(self, value, **_):
+            wire.append(value)
+            return self
+
+        async def delete(self):
+            pass
+
+    async def send(message_id, prompt):
+        async def reply_text(value, **_):
+            wire.append(value)
+            return Sent()
+
+        message = SimpleNamespace(text=prompt, message_id=message_id, caption=None, reply_to_message=None,
+            reply_text=reply_text, from_user=SimpleNamespace(id=202, first_name='Example', last_name='', username='example'),
+            chat=SimpleNamespace(id=202, send_action=lambda **_: asyncio.sleep(0)))
+        await service.on_message(SimpleNamespace(update_id=message_id, message=message), SimpleNamespace(bot=None))
+
+    async def deliver(_token, target, value, **_):
+        alerts.append((target, value))
+        return True
+
+    monkeypatch.setattr('nullion.telegram_entrypoint._send_operator_telegram_delivery', deliver)
+    try:
+        with TestClient(web_app.create_app(f.runtime, f.orchestrator, f.registry)) as client:
+            asyncio.run(send(81, request))
+            assert any('どの列車' in row for row in wire), wire
+            state.second_turn = True
+            asyncio.run(send(82, followup))
+            jobs = client.get('/api/live-trackers').json()['trackers']
+            turn = next(event for event in f.runtime.store.list_conversation_events('telegram:202')
+                        if event.get('event_type') == 'conversation.chat_turn' and event.get('user_message') == followup)
+            assert len(calendar_checks) == 1 and offers, (wire, turn)
+            assert offers[0]['validation']['code'] == 'source_replay_required'
+            assert all(row['tool_name'] != 'browser_extract_text' for row in offers[0]['ready_prepared_probes'])
+            assert offers[0]['recovery']['argument_constraints']['repairable_preparations'][0]['status'] == 'needs_source_replay'
+            reads = [row['output'] for row in turn['tool_results'] if row['tool_name'] == 'browser_extract_text']
+            assert reads[0]['text'] == '列車 148 · 未定' and 'observation_setup' not in reads[0]
+            if recover_source:
+                assert len(jobs) == 1, (wire, turn['tool_results'])
+                assert reads[1]['record'] == {'url': url, 'text': '列車 148 · 未定', 'selector': '#departures'}
+                job, = jobs
+                assert job['interval_seconds'] == 300 and any('Live tracker' in row for row in wire), wire
+                store = client.app.state.live_tracker_store
+                wait_for(lambda: store.get(job['id'])['notification_status'] == 'sent')
+                saved = store.get(job['id'])
+                assert saved['state'] == 'matched' and saved['checks'] == 1
+                assert saved['probe_contexts'][0]['observation_setup'][0]['arguments']['url'] == url
+                assert state.loads >= 2 and len(alerts) == 1 and '7番線' in alerts[0][1]
+            else:
+                assert jobs == [] and alerts == []
+                assert any('could not be verified for automatic checks' in row and 'No new alert was created' in row
+                           for row in wire), (wire, turn)
+    finally:
+        f.registry.run_cleanup_hooks()
+        server.shutdown()
+        server.server_close()
+
+
 def test_model_repairs_invalid_prepared_condition_before_any_tracker_is_started(
     live_fixture,
 ):
@@ -1152,6 +1321,219 @@ def test_expiry_choice_ignores_unrelated_and_other_chat_numbers(live_fixture):
         history.save_message(chat,"bot","別の質問です。\n1. 赤\n2. 青")
         assert expiry_choice_reply(f.runtime,prompt="1",conversation_id=chat,principal_id=chat) is None
         assert store.get(job["id"])["state"] == "expired"
+
+
+def _make_deletion_tracker(app, fixture, name, conversation):
+    from datetime import timedelta
+    from nullion.live_tracking import utcnow
+
+    now = utcnow()
+    return app.state.live_tracker_store.create(name=name, principal_id=conversation,
+        conversation_id=conversation, workspace_id="workspace_admin",
+        probe=[{"tool_name": "observation_read", "arguments": {"url": fixture.url}}],
+        matcher={"kind": "structured", "conditions": [
+            {"step": 0, "pointer": "/available", "op": "equals", "value": True}]},
+        interval_seconds=5, expires_at=now + timedelta(minutes=5), request_key=name, now=now)
+
+
+def test_browser_confirms_and_deletes_only_the_selected_live_tracker(live_fixture):
+    from nullion.web_app import create_app
+    from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page
+    from playwright.sync_api import expect
+
+    f = live_fixture
+    app = create_app(f.runtime, f.orchestrator, f.registry)
+    with _UvicornThread(app, _free_port()) as server:
+        app.state.live_tracker_engine.stop()
+        tracker = _make_deletion_tracker(app, f, "Réservation", "web:operator")
+        other = _make_deletion_tracker(app, f, "Autre suivi", "web:operator")
+        playwright, browser, page, errors = _open_page(server.base_url)
+        try:
+            page.locator("#settings-btn").click()
+            page.locator(".settings-nav").get_by_role("button", name="Crons").click()
+            rows = page.locator("#live-trackers-list")
+            selected = rows.locator(f'[data-live-tracker-id="{tracker["id"]}"]')
+            selected.get_by_role("button", name="Delete").click()
+            expect(page.locator("#confirm-message")).to_contain_text(tracker["name"])
+            page.locator("#confirm-cancel").click()
+            expect(selected).to_be_visible()
+            assert app.state.live_tracker_store.get(tracker["id"]) is not None
+            selected.get_by_role("button", name="Delete").click()
+            with page.expect_response(lambda r: r.request.method == "DELETE" and r.url.endswith(tracker["id"])) as deleted:
+                page.locator("#confirm-ok").click()
+            assert deleted.value.status == 200
+            expect(selected).to_have_count(0)
+            expect(rows.get_by_text(other["name"])).to_be_visible()
+            assert app.state.live_tracker_store.get(tracker["id"]) is None
+            assert app.state.live_tracker_store.get(other["id"]) is not None
+            assert not errors, errors
+        finally:
+            browser.close()
+            playwright.stop()
+
+
+@pytest.mark.parametrize(("surface", "decision"), [
+    ("web", "approve"), ("web", "reject"), ("web-ui", "approve"), ("telegram", "approve"),
+])
+def test_chat_delete_requires_confirming_the_exact_named_tracker(live_fixture, monkeypatch, surface, decision):
+    from contextlib import ExitStack
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.web_app import create_app
+
+    f = live_fixture
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    conversation = "telegram:202" if surface == "telegram" else "web:tracker-delete"
+    prompt = "「公演のお知らせ」の監視を完全に消して。"
+
+    class DeleteModel:
+        def create(self, **kwargs):
+            reply = workflow_provider_reply(kwargs)
+            if reply is not None:
+                return reply
+            names = {tool["name"] for tool in (kwargs.get("tools") or [])}
+            if acknowledgement := fixture_action_acknowledgement(kwargs):
+                return text(acknowledgement)
+            if "delete_live_tracker" not in names:
+                return use("request_tool_scope", {"capabilities": ["live_tracking"],
+                    "tool_names": ["list_live_trackers", "delete_live_tracker"],
+                    "required_tool_names": ["delete_live_tracker"]})
+            if "live_tracker_list" not in json.dumps(kwargs["messages"]):
+                return use("list_live_trackers", {"query": tracker["name"]})
+            return use("delete_live_tracker", {"id": tracker["id"]})
+
+    model = DeleteModel()
+    orchestrator = AgentOrchestrator(model_client=model)
+    app = create_app(f.runtime, orchestrator, f.registry)
+    with ExitStack() as sessions:
+        if surface == "web-ui":
+            from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page
+            from playwright.sync_api import expect
+
+            server = sessions.enter_context(_UvicornThread(app, _free_port()))
+        else:
+            client = sessions.enter_context(TestClient(app))
+        app.state.live_tracker_engine.stop()
+        tracker = _make_deletion_tracker(app, f, "公演のお知らせ", conversation)
+        neighbor = _make_deletion_tracker(app, f, "別の公演", conversation)
+        if surface == "web-ui":
+            playwright, browser, page, errors = _open_page(server.base_url)
+            sessions.callback(playwright.stop)
+            sessions.callback(browser.close)
+            composer = page.locator("#user-input")
+            composer.fill(prompt)
+            composer.press("Enter")
+            card = page.locator(".approval-bubble")
+            expect(card).to_contain_text(tracker["name"])
+            expect(card.locator(".approval-actions button")).to_have_text(["1. Delete", "2. Cancel"])
+            assert app.state.live_tracker_store.get(tracker["id"])
+            composer.fill("1")
+            composer.press("Enter")
+            expect(page.locator("#messages")).to_contain_text("Deleted live tracker")
+            assert app.state.live_tracker_store.get(tracker["id"]) is None
+            assert app.state.live_tracker_store.get(neighbor["id"])
+            assert not errors, errors
+            return
+
+        if surface == "telegram":
+            import asyncio
+            from nullion import telegram_app
+            from nullion.config import load_settings
+
+            settings = load_settings(env={"NULLION_TELEGRAM_BOT_TOKEN": "888:abcdefghijklmnopqrstuvwxyz",
+                "NULLION_TELEGRAM_OPERATOR_CHAT_ID": "202", "NULLION_TELEGRAM_CHAT_ENABLED": "true"})
+            service = telegram_app.ChatOperatorService(runtime=f.runtime, settings=settings,
+                bot_token=settings.telegram.bot_token, operator_chat_id="202",
+                model_client=model, agent_orchestrator=orchestrator)
+            wire = []
+            cards = []
+
+            class Message:
+                chat_id = 202
+                chat = SimpleNamespace(id=202)
+                from_user = SimpleNamespace(id=202)
+                message_id = 301
+                text = prompt
+                caption = None
+                reply_to_message = None
+
+                async def reply_text(self, value, **kwargs):
+                    wire.append(value)
+                    if markup := kwargs.get("reply_markup"):
+                        cards.append((value, [button for row in markup.inline_keyboard for button in row]))
+                    return SimpleNamespace(message_id=400 + len(wire), delete=self.delete, edit_text=self.edit_text)
+
+                async def edit_text(self, value, **kwargs):
+                    wire.append(value)
+
+                async def delete(self):
+                    pass
+
+                async def answer(self, **kwargs):
+                    pass
+
+            message = Message()
+            context = SimpleNamespace(bot=SimpleNamespace(id=888))
+            asyncio.run(service.on_message(SimpleNamespace(update_id=301, message=message), context))
+            detail, buttons = cards[-1]
+            assert tracker["name"] in detail and "1. Delete" in detail and "2. Cancel" in detail
+            assert [button.text for button in buttons] == ["Delete", "Cancel"]
+            assert app.state.live_tracker_store.get(tracker["id"])
+            callback = SimpleNamespace(message=message, from_user=message.from_user,
+                data=buttons[0].callback_data, answer=message.answer)
+            asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=callback), context))
+            assert any("Deleted live tracker" in value for value in wire), wire
+            assert app.state.live_tracker_store.get(tracker["id"]) is None
+            assert app.state.live_tracker_store.get(neighbor["id"])
+            return
+
+        response = client.post("/api/chat", json={"text": prompt, "conversation_id": conversation})
+        card = response.json()
+        assert response.status_code == 200 and card["type"] == "approval_required", card
+        assert tracker["name"] in card["tool_detail"]
+        assert card["display_choices"] == ["Delete", "Cancel"]
+        store = app.state.live_tracker_store
+        assert store.get(tracker["id"])
+        for broad_mode in ("always", "run"):
+            rejected = client.post(f"/api/approve/{card['approval_id']}", json={"mode": broad_mode})
+            assert rejected.status_code >= 400, rejected.text
+            assert store.get(tracker["id"])
+        result = client.post(f"/api/{decision}/{card['approval_id']}", json={"mode": "once"})
+        assert result.status_code == 200 and result.json()["ok"], result.text
+        assert (store.get(tracker["id"]) is None) == (decision == "approve"), result.text
+        assert store.get(neighbor["id"])
+        if decision == "approve":
+            from nullion.tools import ToolExecutor, ToolInvocation
+
+            assert "Deleted live tracker" in json.dumps(result.json())
+            approval = f.runtime.store.get_approval_request(card["approval_id"])
+            followup = ToolExecutor(store=f.runtime.store, registry=f.registry).invoke(
+                ToolInvocation("different-invocation", "delete_live_tracker", approval.requested_by, {"id": tracker["id"]}))
+            assert followup.status == "failed" and followup.output["reason"] == "live_tracker_not_found", followup
+
+
+def test_live_tracker_stop_returns_not_found_if_delete_wins(live_fixture, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion.live_tracking import LiveTrackerStore
+    from nullion.web_app import create_app
+
+    f = live_fixture
+    app = create_app(f.runtime, f.orchestrator, f.registry)
+    with TestClient(app) as client:
+        app.state.live_tracker_engine.stop()
+        tracker = _make_deletion_tracker(app, f, "Suivi terminé", "web:operator")
+        store = app.state.live_tracker_store
+        concurrent_store = LiveTrackerStore(store.path)
+        stop = store.stop
+
+        def concurrent_delete(ident, workspace):
+            assert concurrent_store.delete(ident, workspace)
+            return stop(ident, workspace)
+
+        monkeypatch.setattr(store, "stop", concurrent_delete)
+        response = client.post(f"/api/live-trackers/{tracker['id']}/stop")
+        assert response.status_code == 404
+        assert client.get("/api/live-trackers").json()["trackers"] == []
 
 
 def test_browser_receives_expiry_and_extends_same_tracker(live_fixture):

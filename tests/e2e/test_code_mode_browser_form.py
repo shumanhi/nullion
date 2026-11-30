@@ -10,8 +10,8 @@ import pytest
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker E2E')
 
 
-@pytest.mark.parametrize('landing', [False, True])
-def test_native_form_interactions_compose_without_booking_or_extra_model_turns(tmp_path,monkeypatch,landing):
+@pytest.mark.parametrize('landing,dense', [(False, False), (True, False), (False, True)])
+def test_native_form_interactions_compose_without_booking_or_extra_model_turns(tmp_path,monkeypatch,landing,dense):
     from fastapi.testclient import TestClient
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.plugins.browser_plugin import register_browser_tools
@@ -28,6 +28,8 @@ def test_native_form_interactions_compose_without_booking_or_extra_model_turns(t
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS','true')
     monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE','false')
     posts=[]
+    nav = (b'<nav>' + b''.join(f'<a href="/{index}"> Rubrique {index} </a>'.encode()
+                              for index in range(150)) + b'</nav>') if dense else b''
     class Site(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200);self.send_header('Content-Type','text/html');self.end_headers()
@@ -42,9 +44,9 @@ def test_native_form_interactions_compose_without_booking_or_extra_model_turns(t
                     b'</body></html>'
                 )
                 return
-            self.wfile.write(b'''<html><body><form onsubmit="event.preventDefault(); document.querySelector('#results').textContent='Available for '+document.querySelector('#party').value+' on '+document.querySelector('#date').value+' at 6:00 PM';">
+            self.wfile.write(b'<html><body>' + nav + b'''<main><form onsubmit="event.preventDefault(); document.querySelector('#results').textContent='Available for '+document.querySelector('#party').value+' on '+document.querySelector('#date').value+' at 6:00 PM';">
             <label>Party<input id="party" name="party"></label><label>Date<input id="date" name="date"></label>
-            <button id="search">Find availability</button></form><main id="results"></main></body></html>''')
+            <button id="search">Find availability</button></form><div id="results"></div></main></body></html>''')
         def do_POST(self):
             posts.append(self.path);self.send_response(500);self.end_headers()
         def log_message(self,*args):pass
@@ -57,6 +59,10 @@ def test_native_form_interactions_compose_without_booking_or_extra_model_turns(t
         + ("snapshot = call_tool('browser_snapshot', {'session_id':session})['output']['snapshot']\n"
             "destination = [e['href'] for e in snapshot['elements'] if e.get('tag') == 'a'][0]\n"
             "call_tool('browser_navigate', {'url':destination,'session_id':session})\n" if landing else "")
+        + ("form = call_tool('browser_snapshot', {'session_id':session, 'max_elements': 12})['output']['snapshot']\n"
+            "fields = {e.get('name'): e for e in form['elements'] if e.get('in_primary_form')}\n"
+            "assert 'party' in fields and 'date' in fields\n"
+            "assert fields['party']['element_id'] and fields['date']['element_id']\n" if dense else "")
         + "call_tool('browser_type_field', {'selector':'#party','text':'2','session_id':session})\n"
         "call_tool('browser_type_field', {'selector':'#date','text':'2026-11-15','session_id':session})\n"
         "call_tool('browser_click', {'selector':'#search','session_id':session})\n"
@@ -102,8 +108,9 @@ def test_native_form_interactions_compose_without_booking_or_extra_model_turns(t
             from nullion.conversation_history_tools import _recent_browser_snapshot
             capture = _recent_browser_snapshot(runtime.store, 'web:code-ui', 'workspace_admin', 60, now=time.time())
             assert '6:00 PM' in capture['page']['text'] and capture['page']['source_url'].startswith(url)
-            assert len(program['output']['operations'])==(7 if landing else 5)
-            assert [r['tool_name'] for r in program['output']['reads']]==(['browser_navigate','browser_snapshot','browser_navigate','browser_extract_text'] if landing else ['browser_navigate','browser_extract_text'])
+            assert len(program['output']['operations'])==(7 if landing else 6 if dense else 5)
+            assert [r['tool_name'] for r in program['output']['reads']]==(['browser_navigate','browser_snapshot','browser_navigate','browser_extract_text'] if landing
+                else ['browser_navigate','browser_snapshot','browser_extract_text'] if dense else ['browser_navigate','browser_extract_text'])
             assert sum(r['operation_kind']=='ui_interaction' for r in program['output']['operations'])==3
             assert model.phase==3 and time.monotonic()-started<5
             assert not posts
@@ -272,8 +279,9 @@ def test_destination_controls_distinguish_link_page_from_open_form(tmp_path,monk
                 "landing=call_tool('browser_extract_detail',{'session_id':sid})['output']\n"
                 "assert landing['page_controls']['form_count']==0, 'No form is open yet'\n"
                 "assert landing['page_controls']['editable_control_count']==0, 'No editable controls yet'\n"
-                "call_tool('browser_click_element',{'session_id':sid,'text':'意見フォーム','role':'link'})\n"
-                "form=call_tool('browser_snapshot',{'session_id':sid})['output']\n"
+                "form=call_tool('browser_click_element',{'session_id':sid,'name':'意見フォーム','role':'link',"
+                "'observe_after':{'ready_any':[{'ready_url':'/feedback'}]}})['output']\n"
+                "assert form['observation_readiness']['matched_condition']['ready_url']=='/feedback'\n"
                 "checked=call_tool('browser_assert_page_state',{'session_id':sid,'selector':'form','required':['Order','Message']})['output']\n"
                 "assert checked['result']['page_controls']['form_count']==1, 'Actual form required'\n"
                 "assert checked['result']['page_controls']['editable_control_count']==2, 'Actual fields required'\nform"})
@@ -296,7 +304,9 @@ def test_destination_controls_distinguish_link_page_from_open_form(tmp_path,monk
                 assert response.status_code==200 and not model.errors,response.text
                 turn=next(e for e in reversed(runtime.store.list_conversation_events(cid)) if e.get('event_type')=='conversation.chat_turn')
                 assert turn['response_fulfilled'] is True,turn
-                snapshot=next(r['output']['snapshot'] for r in turn['tool_results'] if r['tool_name']=='browser_snapshot' and r['status']=='completed' and isinstance(r.get('output',{}).get('snapshot'),dict))
+                click=next(r for r in turn['tool_results'] if r['tool_name']=='browser_click_element' and r['status']=='completed')
+                snapshot=click['output']['snapshot']
+                assert click['output']['observation_readiness']['matched_condition']=={'ready_url':'/feedback'}
                 assert snapshot['url']==url+'feedback'
                 fields=[e for e in snapshot['elements'] if e.get('name') in {'order','message'}]
                 assert {e['name'] for e in fields}=={'order','message'} and all(e.get('value')=='' for e in fields)

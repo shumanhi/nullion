@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 import pytest
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit, catalogue
+from tests.e2e.test_live_stage_web_matrix import live_web, _submit, _turns
 
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_LIVE_STAGE_E2E')!='1'
     or not os.environ.get('NULLION_LIVE_BOUNDED_COMPARISON_SOURCE'),reason='Authorized controlled stage source required')
@@ -21,6 +21,16 @@ def test_live_scoped_recommendation_resolves_real_contenders_without_exhaustive_
     assert 'Other relevant sources remain unchecked' not in response['text']
     # The producer owns completion. Verify its native records and published
     # answer instead of requiring the retired secondary grading event.
+    if turn.get('evidence_kind') == 'deferred_runtime_checkpoint':
+        import time
+
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            saved = next((row for row in _turns(database, conversation) if row['turn_id'] == turn['turn_id']), None)
+            if saved is not None:
+                turn = saved
+                break
+            page.wait_for_timeout(250)
     assert turn.get('response_fulfilled') is True,turn
     reads=[row for result in turn.get('tool_results',[]) if result.get('status')=='completed'
         and result.get('tool_name')=='browser_read_pages'
@@ -33,7 +43,8 @@ def test_live_scoped_recommendation_resolves_real_contenders_without_exhaustive_
     for result in turn.get('tool_results',[]):
         if result.get('status')!='completed':continue
         output=result.get('output',{})
-        records=[output.get('record',{}),*[row.get('record',{}) for row in output.get('details',[])]]
+        records=[output.get('record',{}), *output.get('documents', []),
+                 *[row.get('record',{}) for row in output.get('details',[])]]
         for record in records:
             if str(record.get('url','')).rstrip('/')==origin+'/comparison':
                 discovered.update(link['url'] for link in record.get('links',[]) if link.get('url'))

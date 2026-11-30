@@ -92,7 +92,8 @@ def test_linked_page_and_image_are_packaged_then_delivered_once(tmp_path,monkeyp
             if self.phase==5+offset:
                 blocks=[b for m in kw['messages'] for b in m.get('content',[]) if isinstance(b,dict)]
                 assert any(b.get('type')=='tool_result' and b.get('tool_use_id')=='select_artifact_delivery'+str(4+offset) for b in blocks)
-                return tool('request_tool_scope',{'capabilities':['local_files'],'tool_names':['archive_create'],'required_tool_names':['archive_create'],'artifact_extensions':['.zip',*(['.csv'] if mixed_formats else [])],'excluded_artifact_extensions':['.html']})
+                return tool('request_tool_scope',{'capabilities':['local_files'],'tool_names':['archive_create'],'required_tool_names':['archive_create'],'artifact_extensions':['.zip'],'excluded_artifact_extensions':['.html',*(['.csv'] if mixed_formats else [])],
+                    'required_outcomes':[{'id':'archive_duplicate','description':'Paquete listo','kind':'artifact'}]})
             if self.phase==6+offset:return tool('archive_create',{'output_path':str(output),'source_paths':[str(package)]})
             assert self.phase==7+offset,'Completed page or image was unnecessarily regenerated'
             return text('The portable page is attached.\nMEDIA:'+str(output)+('\nMEDIA:'+str(csv) if mixed_formats else ''))
@@ -116,6 +117,12 @@ def test_linked_page_and_image_are_packaged_then_delivered_once(tmp_path,monkeyp
         linked=writes[0].output
         assert linked['delivery_packaging']['dependencies_complete'] is True
         assert linked['linked_image_assets'][0]['path']==str(image)
+        terminal = next(row for row in reversed(runtime.store.list_conversation_events("web:portable-page"))
+                        if row.get("event_type") == "conversation.chat_turn")
+        assert terminal["response_fulfilled"] is True
+        assert not any(row.get("id") == "archive_duplicate"
+                       for call in terminal["tool_results"]
+                       for row in (call.get("output", {}).get("request_outcomes") or {}).get("outcomes", []))
         history=client.get('/api/chat/history/web:portable-page').json()
         assert 'working.html' not in json.dumps(history.get('terminal_replies'))
 

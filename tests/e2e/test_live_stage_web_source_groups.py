@@ -54,7 +54,11 @@ def test_live_browser_groups_subject_fields_and_delivers_only_specific_limitatio
         bubbles = page.locator('#messages .msg.bot .bubble')
         assert bubbles.last.is_visible()
         assert '**' not in bubbles.last.inner_text()
-        assert bubbles.last.locator('li').count() >= 2
+        if kind == 'products':
+            for subject, price, stock in (('Maple Lamp', '$34', '4'), ('Birch Lamp', '$48', '7')):
+                group = bubbles.last.locator('tr, li, p').filter(has_text=subject).filter(has_text=price)
+                assert any(re.search(rf'(?<![\d$]){stock}(?![\d.])', entry.inner_text())
+                           for entry in group.all()), bubbles.last.inner_text()
     finally:
         (out/'result.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2))
         page.screenshot(path=str(out/'web.png'), timeout=10000)

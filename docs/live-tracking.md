@@ -124,7 +124,9 @@ change recurring-job concurrency.
 To stop through chat, name the tracker or reply to its confirmation. If several
 trackers could match, choose the one intended before stopping it. `/stop` stops
 active conversation work; use a tracker Stop control or an explicit tracker
-cancellation to end a persistent watch.
+cancellation to end a persistent watch. To permanently remove a tracker, ask
+to delete it and review the exact tracker in the approval. Use Stop if you
+want to resume it later.
 
 The Web service owns the live worker and must remain running, including for
 trackers created through Telegram, Slack, or Discord. Jobs and deadlines are
@@ -179,8 +181,9 @@ the failure reason. Evidence is never silently truncated to produce a match.
 A cron configured to alert only on matches continues to use the recurring
 scheduler. Its Doctor monitoring is separate from live-tracker error handling.
 Under Crons, configure Doctor monitoring and the streak threshold (default 12).
-Doctor distinguishes successfully completed no-match checks from failed checks,
-and sends one notice for a continuing streak rather than a daily digest.
+Doctor distinguishes successfully completed no-match checks from failed checks.
+Successful no-match streak notices require an explicit opt-in for that job.
+Failure and recovery notices report the latest known state.
 
 Semantic checks use the configured model with a 2,048-token output budget
 (including reasoning) and a 30-second request budget. Explicit medium/high

@@ -52,3 +52,34 @@ def test_unknown_source_ownership_stops_before_claim_or_execution(tmp_path):
     assert resume_approved_telegram_request(runtime,approval_id=approval.approval_id,chat_id='operator',agent_orchestrator=Runner()) is None
     assert not approval_resume_claimed(runtime,approval.approval_id)
     assert runtime.store.get_suspended_turn(approval.approval_id) is not None
+
+
+@pytest.mark.parametrize("research", [True, False])
+@pytest.mark.parametrize("ingress", ["matched", "conflicting", "ambiguous"])
+def test_legacy_budget_pause_requires_unambiguous_saved_ingress(tmp_path, research, ingress):
+    from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_ACTION, AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+    from nullion.approvals import create_approval_request
+    from nullion.chat_operator import _approval_resume_source
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.suspended_turns import SuspendedTurn
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    source = "telegram:77"
+    runtime.process_conversation_message(conversation_id=source, chat_id="77", user_message="資料A",
+        request_id="source-request", message_id="source-message", turn_id="original", checkpoint=False)
+    runtime.process_conversation_message(conversation_id=source, chat_id="77", user_message="別件",
+        request_id="neighbor-request", message_id="neighbor-message", turn_id="unrelated", checkpoint=False)
+    if ingress == "ambiguous":
+        runtime.process_conversation_message(conversation_id=source, chat_id="77", user_message="他の資料",
+            request_id="source-request", message_id="source-message", turn_id="duplicate", checkpoint=False)
+    approval = create_approval_request(source, AGENT_TURN_LIMIT_EXTENSION_ACTION, source,
+        request_kind=AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND)
+    suspended = SuspendedTurn(approval.approval_id, source, "77", "/chat 資料A", "source-request",
+        "neighbor-message" if ingress == "conflicting" else "source-message", datetime.now(UTC),
+        resume_token={"conversation_turn_id": "unrelated", "research_execution": {"version": 1}} if research else None)
+    found = _approval_resume_source(runtime, approval, suspended)
+    if ingress == "matched":
+        assert (found.turn_id, found.kind, found.original_turn_resolved) == ("original", "native_ingress", True)
+    else:
+        assert (found.turn_id, found.kind, found.original_turn_resolved) == (
+            "approval-resume:" + approval.approval_id, "approval_continuation", False)

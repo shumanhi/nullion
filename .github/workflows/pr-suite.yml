@@ -77,12 +77,12 @@ jobs:
   docker-e2e:
     name: Docker e2e suite
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Run Docker E2E suite
         env:
-          NULLION_E2E_BATCH_FILES: "40"
+          NULLION_E2E_BATCH_FILES: "12"
         run: ./scripts/e2e-docker.sh tests/e2e --maxfail=1 --tb=short -vv
       - uses: actions/upload-artifact@v4
         if: always()

@@ -12,6 +12,7 @@ _CRON_CONTEXT_KEYS = (
     "id",
     "name",
     "display_name",
+    "creator_relation",
     "enabled",
     "schedule_description",
     "next_run_description",
@@ -100,7 +101,7 @@ def compact_list_crons_output_for_context(
                 "executed", "terminal_user_action_required", "connection_state", "failure_scope", "source_urls"):
         if key in output:
             compact[key] = output[key]
-    for key in ("offset", "limit", "matched_count", "inventory_version", "has_more", "next_offset", "inventory_scope"):
+    for key in ("offset", "limit", "matched_count", "inventory_version", "has_more", "next_offset", "inventory_scope", "creator_attribution"):
         if key in output:
             compact[key] = output[key]
     if isinstance(output.get("query"), str):
@@ -117,7 +118,7 @@ def compact_list_crons_output_for_context(
         index_chars = 0
         for row in compact_rows:
             entry = {key: row[key] for key in ("selection_index", "id", "name", "enabled",
-                "schedule_description", "next_run_description", "has_task") if key in row}
+                "schedule_description", "next_run_description", "has_task", "creator_relation") if key in row}
             size = len(json.dumps(entry, ensure_ascii=False))
             if index_chars + size > 24000:
                 break
@@ -134,14 +135,15 @@ def compact_list_crons_output_for_context(
             "Inspect retained detail only when those omitted fields are needed."
         )
         compact["omitted_cron_count"] = omitted_count
-        # This history view may prioritize a referenced row out of order. Its
-        # sample cannot advance the source cursor past unseen records. Re-read
-        # that exact page to enumerate it; retain the original boundary too.
+        # A complete identity index covers the current source page even when
+        # its detailed rows are sampled. Only an incomplete index must keep
+        # the cursor on the current page.
         if "offset" in output:
             compact["source_page_next_offset"] = output.get("next_offset")
-            compact["has_more"] = True
-            compact["next_offset"] = output["offset"]
             compact["context_sample_only"] = True
+            if not compact["inventory_index_complete"]:
+                compact["has_more"] = True
+                compact["next_offset"] = output["offset"]
     if matched_rows:
         compact["matched_crons"] = matched_rows[:3]
         compact["matched_cron_count"] = len(matched_rows)

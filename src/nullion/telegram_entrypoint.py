@@ -1232,23 +1232,6 @@ async def _send_operator_telegram_delivery(
         return False
 
 
-def _try_notify_recovery(service) -> None:
-    """Send a 'back online' notification to the operator chat after a service rebuild."""
-    try:
-        chat_id = getattr(service, "operator_chat_id", None)
-        bot_token = getattr(service, "bot_token", None)
-        if not chat_id or not bot_token:
-            return
-        asyncio.run(
-            _send_operator_telegram_message(bot_token, chat_id, "🟢 Nullion is back online.")
-        )
-    except RuntimeError:
-        # asyncio.run() raises RuntimeError if there's already a running loop — skip silently
-        logger.debug("Skipped recovery notification (event loop conflict)", exc_info=True)
-    except Exception:
-        logger.warning("Could not send recovery notification", exc_info=True)
-
-
 def _complete_gateway_restart_marker(service) -> None:
     try:
         from nullion.gateway_notifications import complete_gateway_restart_if_needed
@@ -1396,13 +1379,11 @@ def main(
                 try:
                     service = service_builder(checkpoint_path=checkpoint, env_path=env_path)
                     consecutive_failures = 0
-                    backoff = max(polling_retry_delay_seconds, 1.0)
                     logger.info(
-                        "Service rebuilt successfully after %d consecutive failures (checkpoint=%s)",
+                        "Rebuilt Telegram service after %d consecutive failures; polling will retry (checkpoint=%s)",
                         prev_failures,
                         checkpoint,
                     )
-                    _try_notify_recovery(service)
                 except Exception:
                     logger.exception(
                         "Service rebuild failed; continuing with exponential backoff "

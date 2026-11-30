@@ -39,7 +39,14 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 
-from nullion.memory import UserMemoryEntry, UserMemoryKind
+from nullion.memory import (
+    UserMemoryEntry,
+    UserMemoryKind,
+    _SECRET_OR_TOKEN_RE,
+    effective_memory_kind,
+    memory_has_expired,
+    temporary_memory_expiry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -219,7 +226,7 @@ Rules:
 _TURN_MEMORY_SYSTEM_PROMPT = """\
 You are the Builder memory manager for Nullion.
 
-Manage durable memory for exactly one workspace. You will receive:
+Manage memory for exactly one workspace. You will receive:
 - the current workspace memory entries
 - one completed user/assistant turn
 - compact structured tool-result metadata
@@ -238,17 +245,22 @@ Return ONLY valid JSON:
 }
 
 Rules:
-- Keep only stable, reusable facts that should help future turns in this workspace.
+- Keep only user facts, preferences, and temporary context that will help future turns in this workspace.
 - Preserve important existing memory unless it is superseded, redundant, or too specific.
 - Prefer fewer entries. Follow the supplied per-category limits.
 - Use kind "preference" for long-term memory, "environment_fact" for mid-term memory, and "fact" for short-term memory.
 - Existing memory includes use_count, use_score, and last_used_at; preserve repeatedly recalled memory unless it is superseded.
 - Each value must be 160 characters or less.
 - Use kind "preference", "fact", or "environment_fact".
-- Set content_type to "durable_memory" only for entries that belong in long-term, mid-term, or short-term memory.
+- Use durable_memory for lasting preferences, including consent and safety preferences.
+- Use temporary_memory for context stated by the user that has future value for a limited period.
+  Use kind fact when useful for up to a week, such as a selected document, an upcoming deadline, or a decision for this week.
+  Use kind environment_fact when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
+  Include source_quote as exact text from the user message and copy the value verbatim from within that quote.
+  Do not use temporary_memory for a one-off answer, unselected option, or tool or assistant output.
 - Set content_type to "task_observation" for transient task status, one-off command outputs, generated artifact/report findings, delivery/output quality, raw logs, or conversation history.
 - Set content_type to "secret_or_token" for secrets or tokens.
-- Entries whose content_type is not "durable_memory" will be discarded.
+- Only durable_memory and temporary_memory entries will be stored.
 - Do not save product bug reports or regression guardrails about how tools should format, retry, attach, filter, search, route, or display results. Those are task_observation unless the user states a personal style, safety, or consent preference.
 - Do not add facts not supported by the provided turn or existing memory.
 - Do not rely on English trigger words; judge memory only from the full turn evidence.
@@ -256,7 +268,7 @@ Rules:
 """
 
 _EXPLICIT_TURN_MEMORY_SYSTEM_PROMPT = """\
-You extract explicit durable memory from exactly one completed user/assistant turn.
+You extract reusable memory from exactly one completed user/assistant turn.
 
 Return ONLY valid JSON:
 {
@@ -273,16 +285,21 @@ Return ONLY valid JSON:
 
 Rules:
 - Use only the current turn evidence. Do not preserve or rewrite old memory here.
-- Include durable user facts, preferences, and workspace context that should help later turns.
+- Include durable preferences and time-limited context the user states that should help later turns.
 - Explicit user requests about future assistant style, such as response tone, emoji use, formatting,
   structure, length, urgency markers, or scan-friendly layout, are durable preferences.
 - Use kind "preference" for long-term user preferences, "environment_fact" for mid-term workspace/environment context, and "fact" for short-term context.
-- Set content_type to "durable_memory" only for entries that belong in long-term, mid-term, or short-term memory.
+- Use durable_memory for lasting preferences, including consent and safety preferences.
+- Use temporary_memory for context stated by the user that has future value for a limited period.
+  Use kind fact when useful for up to a week, such as a selected document, an upcoming deadline, or a decision for this week.
+  Use kind environment_fact when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
+  Include source_quote as exact text from the user message and copy the value verbatim from within that quote.
+  Do not use temporary_memory for a one-off answer, unselected option, or tool or assistant output.
 - Set content_type to "task_observation" for transient task status, generated IDs, one-off command outputs, generated artifact/report findings, delivery/output quality, raw logs, or conversation history.
 - Set content_type to "secret_or_token" for secrets or tokens.
-- Entries whose content_type is not "durable_memory" will be discarded.
+- Only durable_memory and temporary_memory entries will be stored.
 - Do not rely on English trigger words. Judge the turn from its meaning and the assistant acknowledgment.
-- If no durable memory was explicitly stated or confirmed, return {"entries": []}.
+- If no reusable memory is supported by this turn, return {"entries": []}.
 """
 
 
@@ -352,7 +369,7 @@ def capture_turn_memory_claims(
             max_tokens=500,
         )
         policy = MemoryPolicy(long_term_limit=4, mid_term_limit=4, short_term_limit=4)
-        parsed_entries = _parse_turn_memory_entries(_extract_text(response), policy=policy)[:4]
+        parsed_entries = _parse_turn_memory_entries(_extract_text(response), policy=policy, user_message=user_message)[:4]
         if not parsed_entries:
             return BuilderMemoryResult(skipped="empty")
         existing = _entries_for_owner(store, owner)
@@ -508,7 +525,9 @@ def _memory_write_node(state: _BuilderMemoryState) -> dict[str, object]:
     owner = str(state.get("owner") or "").strip()
     existing = list(state.get("existing") or [])
     policy = memory_policy_from_env()
-    parsed_entries = _parse_turn_memory_entries(state.get("raw_json") or "", policy=policy)
+    parsed_entries = _parse_turn_memory_entries(
+        state.get("raw_json") or "", policy=policy, user_message=state.get("user_message") or "",
+    )
     if existing and not parsed_entries:
         if smart_cleanup_enabled():
             result = smart_cleanup_owner_memory(store, owner, policy=policy)
@@ -525,7 +544,8 @@ def _memory_write_node(state: _BuilderMemoryState) -> dict[str, object]:
                  if entry.source == "explicit_memory_tool" and entry.kind is UserMemoryKind.PREFERENCE}
     replacement_entries = [entry for entry in replacement_entries if entry.entry_id not in protected]
     replacement_entries.extend(protected.values())
-    removed = _replace_owner_memory(store, owner, replacement_entries)
+    durable_rewrite = any(not item.get("temporary") for item in parsed_entries)
+    removed = _replace_owner_memory(store, owner, replacement_entries) if durable_rewrite else 0
     for entry in replacement_entries:
         store.add_user_memory_entry(entry)
     cleanup_removed = 0
@@ -575,7 +595,7 @@ def _compact_memory_inner(runtime, model_client) -> int:
 
     written = 0
     for owner, owner_entries in entries_by_owner.items():
-        owner_entries = _entries_for_owner(store, owner)
+        owner_entries = [entry for entry in _entries_for_owner(store, owner) if entry.expires_at is None]
         if len(owner_entries) < COMPACTION_THRESHOLD:
             logger.debug(
                 "builder_memory: skipping compaction for %s — %d entries < threshold %d",
@@ -745,10 +765,11 @@ def memory_pressure_for_owner(
 ) -> dict[str, object]:
     policy = policy or memory_policy_from_env()
     entries = _entries_for_owner(store, owner)
+    now = datetime.now(UTC)
     buckets: list[dict[str, object]] = []
     full_buckets: list[dict[str, object]] = []
     for kind in (UserMemoryKind.PREFERENCE, UserMemoryKind.ENVIRONMENT_FACT, UserMemoryKind.FACT):
-        count = sum(1 for entry in entries if _memory_kind_value(entry.kind) == kind.value)
+        count = sum(1 for entry in entries if effective_memory_kind(entry, now) is kind)
         limit = policy.limit_for_kind(kind)
         bucket = {
             "kind": kind.value,
@@ -781,8 +802,9 @@ def smart_cleanup_owner_memory(
     policy = policy or memory_policy_from_env()
     entries = _entries_for_owner(store, owner)
     removed = 0
+    now = datetime.now(UTC)
     for kind in (UserMemoryKind.PREFERENCE, UserMemoryKind.ENVIRONMENT_FACT, UserMemoryKind.FACT):
-        candidates = [entry for entry in entries if _memory_kind_value(entry.kind) == kind.value]
+        candidates = [entry for entry in entries if effective_memory_kind(entry, now) is kind]
         limit = policy.limit_for_kind(kind)
         if not candidates or len(candidates) < limit:
             continue
@@ -808,9 +830,10 @@ def smart_cleanup_owner_memory(
 
 def _owner_memory_exceeds_limit(store, owner: str, *, policy: MemoryPolicy) -> bool:
     entries = _entries_for_owner(store, owner)
+    now = datetime.now(UTC)
     for kind in (UserMemoryKind.PREFERENCE, UserMemoryKind.ENVIRONMENT_FACT, UserMemoryKind.FACT):
         limit = policy.limit_for_kind(kind)
-        count = sum(1 for entry in entries if _memory_kind_value(entry.kind) == kind.value)
+        count = sum(1 for entry in entries if effective_memory_kind(entry, now) is kind)
         if count > limit:
             return True
     return False
@@ -858,6 +881,7 @@ def _memory_limit_from_env(
 
 def _memory_payload(entries: list[UserMemoryEntry], *, policy: MemoryPolicy | None = None) -> list[dict[str, str]]:
     policy = policy or memory_policy_from_env()
+    durable_entries = [entry for entry in entries if entry.expires_at is None]
     payload = [
         {
             "key": entry.key,
@@ -867,7 +891,7 @@ def _memory_payload(entries: list[UserMemoryEntry], *, policy: MemoryPolicy | No
             "use_score": f"{float(getattr(entry, 'use_score', 0.0) or 0.0):.2f}",
             "last_used_at": _dt_for_payload(getattr(entry, "last_used_at", None)),
         }
-        for entry in select_memory_entries_for_prompt(entries, policy=policy, limit_multiplier=2)
+        for entry in select_memory_entries_for_prompt(durable_entries, policy=policy, limit_multiplier=2)
     ]
     text = json.dumps(payload, ensure_ascii=True, sort_keys=True)
     if len(text) <= MAX_MEMORY_CONTEXT_CHARS:
@@ -891,7 +915,9 @@ def select_memory_entries_for_prompt(
     query: str | None = None,
 ) -> list[UserMemoryEntry]:
     policy = policy or memory_policy_from_env()
-    relevance = _memory_query_scores(entries, query)
+    now = datetime.now(UTC)
+    active = [entry for entry in entries if not memory_has_expired(entry, now)]
+    relevance = _memory_query_scores(active, query)
     selected: list[UserMemoryEntry] = []
     for kind in (UserMemoryKind.PREFERENCE, UserMemoryKind.ENVIRONMENT_FACT, UserMemoryKind.FACT):
         limit = max(0, policy.limit_for_kind(kind) * max(1, limit_multiplier))
@@ -899,8 +925,12 @@ def select_memory_entries_for_prompt(
             continue
         candidates = [
             entry
-            for entry in entries
-            if _memory_kind_value(entry.kind) == kind.value and is_durable_memory_entry(entry)
+            for entry in active
+            if effective_memory_kind(entry, now) is kind
+            and (
+                (entry.expires_at is not None and (not query or relevance.get(entry.entry_id, 0.0) > 0))
+                or (entry.expires_at is None and is_durable_memory_entry(entry))
+            )
         ]
         selected.extend(sorted(candidates, key=lambda entry: (relevance.get(entry.entry_id, 0.0), _memory_survival_sort_key(entry)), reverse=True)[:limit])
     if query:
@@ -920,13 +950,18 @@ def _memory_query_scores(entries: list[UserMemoryEntry], query: str | None) -> d
     query_tokens = tokens(str(query or ""))
     if not query_tokens:
         return {}
-    documents = {entry.entry_id: tokens(f"{entry.key} {entry.value}") for entry in entries}
+    documents = {
+        entry.entry_id: tokens(entry.value if entry.calendar_provider else f"{entry.key} {entry.value}")
+        for entry in entries
+    }
     counts = {token: sum(token in document for document in documents.values()) for token in query_tokens}
     return {identity: sum(math.log1p(len(documents) / (1 + counts[token])) for token in query_tokens & document)
             for identity, document in documents.items()}
 
 
 def is_durable_memory_entry(entry: UserMemoryEntry) -> bool:
+    if entry.expires_at is not None:
+        return False
     if entry.source == "explicit_memory_tool" and entry.kind is UserMemoryKind.PREFERENCE:
         return True
     return _is_structurally_durable_memory(
@@ -976,6 +1011,8 @@ def reinforce_memory_entries(store, entries: list[UserMemoryEntry]) -> int:
     now = datetime.now(UTC)
     written = 0
     for entry in entries:
+        if entry.expires_at is not None:
+            continue
         next_score = min(
             MAX_MEMORY_USE_SCORE,
             float(getattr(entry, "use_score", 0.0) or 0.0) + MEMORY_RECALL_SCORE_INCREMENT,
@@ -1048,7 +1085,9 @@ def _tool_result_payload(tool_results: list[Any]) -> list[dict[str, str]]:
     return payload
 
 
-def _parse_turn_memory_entries(raw: str, *, policy: MemoryPolicy | None = None) -> list[dict[str, object]]:
+def _parse_turn_memory_entries(
+    raw: str, *, policy: MemoryPolicy | None = None, user_message: str = "",
+) -> list[dict[str, object]]:
     policy = policy or memory_policy_from_env()
     data = _parse_json_object(raw)
     entries = data.get("entries") if isinstance(data, dict) else None
@@ -1064,8 +1103,6 @@ def _parse_turn_memory_entries(raw: str, *, policy: MemoryPolicy | None = None) 
         value = _trim_text(str(item.get("value") or "").strip(), MAX_MEMORY_VALUE_CHARS)
         if not value or key in seen_keys:
             continue
-        if not _is_structurally_durable_memory(key, value):
-            continue
         try:
             confidence = float(item.get("confidence", 1.0))
         except (TypeError, ValueError):
@@ -1077,11 +1114,22 @@ def _parse_turn_memory_entries(raw: str, *, policy: MemoryPolicy | None = None) 
         except ValueError:
             kind = UserMemoryKind.FACT
         content_type = str(item.get("content_type") or "").strip().lower()
-        if content_type and content_type != "durable_memory":
+        if content_type == "temporary_memory":
+            quote = " ".join(str(item.get("source_quote") or "").split())
+            if (
+                kind is UserMemoryKind.PREFERENCE or not quote or not re.search(r"\w", quote)
+                or quote not in " ".join(user_message.split()) or value not in quote
+                or _SECRET_OR_TOKEN_RE.search(f"{key} {quote}")
+            ):
+                continue
+        elif content_type not in {"", "durable_memory"} or not _is_structurally_durable_memory(key, value):
             continue
         if per_kind_seen[kind] >= policy.limit_for_kind(kind):
             continue
-        normalized.append({"key": key, "value": value, "kind": kind})
+        entry = {"key": key, "value": value, "kind": kind}
+        if content_type == "temporary_memory":
+            entry["temporary"] = True
+        normalized.append(entry)
         seen_keys.add(key)
         per_kind_seen[kind] += 1
         if len(normalized) >= policy.total_limit:
@@ -1199,13 +1247,6 @@ def _created_at_for_key(entries: list[UserMemoryEntry], key: str, fallback: date
     return fallback
 
 
-def _entry_for_key(entries: list[UserMemoryEntry], key: str) -> UserMemoryEntry | None:
-    for entry in entries:
-        if entry.key == key:
-            return entry
-    return None
-
-
 def _replacement_memory_entry(
     *,
     owner: str,
@@ -1214,16 +1255,22 @@ def _replacement_memory_entry(
     now: datetime,
 ) -> UserMemoryEntry:
     key = _normalize_memory_key(str(item["key"]))
-    previous = _entry_for_key(existing, key)
-    if previous and previous.source == "explicit_memory_tool" and previous.kind is UserMemoryKind.PREFERENCE:
-        return previous
+    kind = item["kind"]
+    temporary = item.get("temporary") is True
+    key_scope = f"{owner}:temporary" if temporary else owner
+    entry_id = f"{key_scope}:{key}"
+    previous = next((entry for entry in existing if entry.entry_id == entry_id), None)
+    if previous and previous.kind is UserMemoryKind.PREFERENCE:
+        if previous.source == "explicit_memory_tool" or kind is not UserMemoryKind.PREFERENCE:
+            return previous
     return UserMemoryEntry(
-        entry_id=f"{owner}:{key}",
+        entry_id=entry_id,
         owner=owner,
-        kind=item["kind"],
+        kind=kind,
         key=key,
         value=str(item["value"]),
-        source="builder_memory:durable",
+        source="builder_memory:temporary" if temporary else "builder_memory:durable",
+        expires_at=temporary_memory_expiry(kind, now) if temporary else None,
         created_at=previous.created_at if previous and previous.created_at is not None else now,
         updated_at=now,
         use_count=int(getattr(previous, "use_count", 0) or 0) if previous else 0,
@@ -1237,7 +1284,7 @@ def _replace_owner_memory(store, owner: str, replacements: list[UserMemoryEntry]
     existing = _entries_for_owner(store, owner)
     removed = 0
     for entry in existing:
-        if entry.entry_id in replacement_ids:
+        if entry.entry_id in replacement_ids or entry.expires_at is not None:
             continue
         if _memory_kind_value(entry.kind) == UserMemoryKind.PREFERENCE.value:
             continue

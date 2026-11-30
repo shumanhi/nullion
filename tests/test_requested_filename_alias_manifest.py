@@ -34,3 +34,28 @@ def test_alias_does_not_revive_unselected_draft(monkeypatch,tmp_path):
     monkeypatch.setattr(chat_operator,'artifact_path_for_generated_workspace_file',lambda **kw: tmp_path/(kw['stem']+kw['suffix']))
     new,paths=chat_operator._materialize_requested_filename_aliases(principal_id='web:alias',prompt='final.csv',artifact_paths=[str(source)],tool_results=[result])
     assert not new and not paths and not (tmp_path/'final.csv').exists()
+
+
+@pytest.mark.parametrize('existing_names', [(), ('poster.pdf',), ('poster.pdf', 'memo.pdf')])
+def test_last_mile_alias_does_not_clobber_or_duplicate_distinct_requested_files(monkeypatch, tmp_path, existing_names):
+    fallback = tmp_path / 'fallback.pdf'
+    fallback.write_bytes(b'one-page image fallback')
+    outputs = [tmp_path / name for name in existing_names]
+    for path in outputs:
+        path.write_bytes(path.name.encode())
+    results = [ToolResult(path.name, 'pdf_create', 'completed', {'artifact_path': str(path)})
+               for path in outputs]
+    results.append(ToolResult('fallback', 'pdf_create', 'completed', {
+        'artifact_path': str(fallback), 'last_mile_materialized': True}))
+    monkeypatch.setattr(chat_operator, 'artifact_path_for_generated_workspace_file',
+                        lambda **kw: tmp_path / (kw['stem'] + kw['suffix']))
+    aliases, paths = chat_operator._materialize_requested_filename_aliases(
+        principal_id='web:alias', prompt='Adjunta poster.pdf y memo.pdf.',
+        artifact_paths=[str(path) for path in (*outputs, fallback)], tool_results=results)
+    for path in outputs:
+        assert path.read_bytes() == path.name.encode()
+    if len(outputs) == 1:
+        assert len(aliases) == len(paths) == 1
+        assert (tmp_path / 'memo.pdf').read_bytes() == fallback.read_bytes()
+    else:
+        assert not aliases and not paths
