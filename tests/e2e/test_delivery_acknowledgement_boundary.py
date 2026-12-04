@@ -129,13 +129,61 @@ def test_all_artifact_formats_survive_delayed_ack_without_reupload(tmp_path, mon
     assert receipt['status'] == 'succeeded' and receipt['attachment_count'] == 1 and receipt['message_id'] == '101'
 
 
-@pytest.mark.parametrize('mode', ['unknown','unknown_notice','multi_unknown','multi_rejected','connect','rate','rejected','delayed'])
+def test_long_scheduled_preview_uses_one_text_message_without_link_preview(tmp_path, monkeypatch):
+    from urllib.parse import parse_qs
+
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
+
+    _, paths = prepared(tmp_path, monkeypatch)
+    wire = TelegramWire()
+    send_text = []
+    handle = wire.handle
+
+    async def capture(request):
+        if request.url.path.endswith('/sendMessage'):
+            send_text.append(parse_qs((await request.aread()).decode()))
+        return await handle(request)
+
+    wire.handle = capture
+    install_wire(monkeypatch, wire)
+    draft = "承認する下書き " * 150 + "\nhttps://www.google.com/travel/flights"
+    assert asyncio.run(_send_operator_telegram_delivery(TOKEN, '77',
+        draft + '\nMEDIA:' + str(paths[0]), principal_id='telegram:77', suppress_link_preview=True))
+    fields, = send_text
+    assert json.loads(fields['link_preview_options'][0])['is_disabled'] is True
+    assert len(wire.accepted) == 1 and b'name="caption"' not in wire.accepted[0]
+    assert wire.texts[0].count('承認する下書き') == 150
+
+
+def test_telegram_keeps_caption_receipt_if_route_is_revoked_before_file(tmp_path, monkeypatch):
+    from nullion.delivery_acknowledgement import DeliveryRevoked, delivery_boundary_check
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
+
+    _, paths = prepared(tmp_path, monkeypatch)
+    wire = TelegramWire()
+    install_wire(monkeypatch, wire)
+    preview = '承認する下書き ' * 150
+    token = delivery_boundary_check.set(lambda: 'stopped_by_user' if wire.texts else None)
+    try:
+        with pytest.raises(DeliveryRevoked) as rejected:
+            asyncio.run(_send_operator_telegram_delivery(TOKEN, '77',
+                f'{preview}\nMEDIA:{paths[0]}', principal_id='telegram:77'))
+    finally:
+        delivery_boundary_check.reset(token)
+    assert len(wire.texts) == 1 and not wire.attempts
+    assert rejected.value.confirmed_text and rejected.value.message_ids == ('201',)
+    assert rejected.value.unsent == (str(paths[0]),) and not rejected.value.uncertain
+
+
+@pytest.mark.parametrize('mode', ['unknown','unknown_notice','multi_unknown','multi_rejected','connect','rate','rejected','delayed',
+                                  'multi_revoked', 'multi_stopped'])
 def test_real_cron_graph_keeps_transport_outcome_separate_from_execution(tmp_path, monkeypatch, mode):
     from nullion.cron_delivery import run_cron_delivery_workflow, CronRunDeliveryCallbacks
     from nullion.crons import CronJob
     from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     from nullion.messaging_adapters import list_platform_delivery_receipts
     from nullion.events import make_event
+    from nullion.tracker_status import tracker_statuses
     runtime, paths = prepared(tmp_path, monkeypatch, count=3 if mode.startswith('multi') else 1)
     wire = TelegramWire(mode); install_wire(monkeypatch, wire)
     job = CronJob(id='transport-fixture', name='確認', task='確認結果を添付。',schedule='* * * * *',
@@ -149,11 +197,15 @@ def test_real_cron_graph_keeps_transport_outcome_separate_from_execution(tmp_pat
         effective_channel=lambda j:j.delivery_channel,delivery_target=lambda j,c:j.delivery_target,
         run_agent_turn=lambda j,c:{'text':'検証した値は7です。\n'+'\n'.join('MEDIA:'+str(p) for p in paths),'artifacts':[str(p) for p in paths],
             'response_fulfilled':True,'artifact_delivery_required':True,'artifact_delivery_satisfied':True},
+        health_store_path=runtime.checkpoint_path,
         record_event=record,block_reason=lambda result,text,artifacts:None,save_web_delivery=lambda *a:None,
+        load_current_job=lambda _: None if mode == 'multi_revoked' and wire.accepted else job,
         send_platform_delivery=lambda j,c,t,text:asyncio.run(_send_operator_telegram_delivery(
-            TOKEN,t,text,principal_id='telegram:'+t))))
+            TOKEN,t,text,principal_id='telegram:'+t))),
+        cancellation_checker=lambda: mode == 'multi_stopped' and bool(wire.accepted))
     receipts = list_platform_delivery_receipts()
     events = [e.event_type for e in runtime.store.list_events()]
+    facts = tracker_statuses(runtime.checkpoint_path, [job])[job.id]
     if mode in {'unknown','unknown_notice','multi_unknown','multi_rejected'}:
         status = 'partial' if mode=='multi_rejected' else 'unknown'
         assert result['cron_delivery_status'] == status and result['response_fulfilled'] is False, (result,len(wire.attempts),wire.texts,wire.errors)
@@ -165,9 +217,21 @@ def test_real_cron_graph_keeps_transport_outcome_separate_from_execution(tmp_pat
         assert receipt['attachment_count'] == int(mode.startswith('multi'))
         assert bool(receipt['delivery_progress']['unsent_artifacts']) is mode.startswith('multi')
         assert result['execution_outcome']['delivery_succeeded'] is False
+        assert facts['consecutive_failures'] == 0
+        assert facts['last_delivery_succeeded'] is (mode != 'unknown_notice')
     elif mode == 'rejected':
         assert result['cron_delivery_status'] == 'failed' and not wire.accepted and len(wire.attempts)==1
         assert 'cron.delivery.failed' in events
+    elif mode in {'multi_revoked', 'multi_stopped'}:
+        assert len(wire.attempts) == len(wire.accepted) == 1 and not wire.texts
+        assert paths[0].read_bytes() in wire.accepted[0]
+        assert result['cron_delivery_status'] == 'partial' and result['cron_user_output_delivered']
+        assert result['reason'] == ('stopped_by_user' if mode == 'multi_stopped' else 'cron_delivery_binding_changed')
+        progress = result['cron_delivery_progress']
+        assert progress['confirmed_artifacts'] == [str(paths[0])]
+        assert progress['message_ids'] == ['101'] and not progress['uncertain_artifacts']
+        assert progress['unsent_artifacts'] == [str(path) for path in paths[1:]]
+        assert 'cron.delivery.sent' not in events and 'cron.delivery.retry' not in events
     else:
         assert result['cron_delivery_status'] == 'sent' and len(wire.accepted)==1 and not wire.texts
         assert len(wire.attempts)==(2 if mode in {'connect','rate'} else 1)
@@ -219,20 +283,72 @@ def test_sqlite_outbox_restart_never_resends_unknown_or_inflight_file(tmp_path,m
     assert not second._outbox.due()
 
 
-@pytest.mark.parametrize('surface',['scheduled','operator'])
-def test_long_caption_is_not_repeated_when_file_acknowledgement_is_lost(tmp_path,monkeypatch,surface):
+@pytest.mark.parametrize('surface,mode',[('scheduled','unknown'),('scheduled','rejected'),('operator','unknown')])
+def test_long_caption_is_not_repeated_when_file_acknowledgement_is_lost(tmp_path,monkeypatch,surface,mode):
     from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     from nullion.telegram_app import _send_operator_telegram_message
     from nullion.messaging_adapters import list_platform_delivery_receipts
     runtime,paths=prepared(tmp_path,monkeypatch)
-    wire=TelegramWire('unknown');install_wire(monkeypatch,wire)
+    wire=TelegramWire(mode);install_wire(monkeypatch,wire)
     caption='確認済みの記録。'*160
     sender=_send_operator_telegram_delivery if surface=='scheduled' else _send_operator_telegram_message
-    with pytest.raises(UnconfirmedDelivery):
+    with pytest.raises(UnconfirmedDelivery) as failure:
         asyncio.run(sender(TOKEN,'77',caption+'\nMEDIA:'+str(paths[0]),principal_id='telegram:77'))
     assert len(wire.attempts)==1 and wire.texts==[caption]
     receipt=list_platform_delivery_receipts()[0]
-    assert receipt['status']=='unknown' and receipt['text_delivered'] is True and receipt['attachment_count']==0
+    assert failure.value.confirmed_text is True
+    assert receipt['status']==('partial' if mode == 'rejected' else 'unknown') and receipt['text_delivered'] is True and receipt['attachment_count']==0
+
+
+@pytest.mark.parametrize('mode', ['rejected', 'unknown'])
+def test_scheduled_telegram_preserves_prefix_acknowledgement_on_second_chunk_failure(tmp_path, monkeypatch, mode):
+    from nullion.cron_delivery import CronRunDeliveryCallbacks, run_cron_delivery_workflow
+    from nullion.crons import CronJob
+    from nullion.messaging_adapters import list_platform_delivery_receipts
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
+
+    prepared(tmp_path, monkeypatch)
+    wire = TelegramWire()
+    handle = wire.handle
+    attempts = []
+
+    async def fail_second_text(request):
+        if request.url.path.endswith('/sendMessage'):
+            attempts.append(await request.aread())
+            if len(attempts) == 2:
+                if mode == 'rejected':
+                    return httpx.Response(400, json={'ok': False, 'error_code': 400, 'description': 'Rejected chunk'})
+                await handle(request)
+                raise httpx.ReadTimeout('Accepted chunk lost its acknowledgement', request=request)
+        return await handle(request)
+
+    wire.handle = fail_second_text
+    install_wire(monkeypatch, wire)
+    text = '\n'.join(f'確認済みの記録 {i} ' * 35 for i in range(30))
+    job = CronJob(id='partial-message', name='確認', task='確認済みの記録を送信',
+        schedule='* * * * *', delivery_channel='telegram', delivery_target='77')
+    events, cleared, visible = [], [], []
+    result = run_cron_delivery_workflow(job, label='Scheduled task', callbacks=CronRunDeliveryCallbacks(
+        effective_channel=lambda j: j.delivery_channel, delivery_target=lambda j, channel: j.delivery_target,
+        run_agent_turn=lambda *_: {'text': text, 'response_fulfilled': True},
+        record_event=lambda event, *_, **kw: events.append(event), block_reason=lambda *_: None,
+        save_web_delivery=lambda *_: None, clear_background_delivery=cleared.append,
+        record_chat_turn=lambda _job, _conversation, _channel, _target, message: visible.append(message),
+        send_platform_delivery=lambda _job, _channel, target, message: asyncio.run(
+            _send_operator_telegram_delivery(TOKEN, target, message, principal_id='telegram:' + target))))
+    status = 'partial' if mode == 'rejected' else 'unknown'
+    receipt = next(row for row in list_platform_delivery_receipts() if row['status'] == status)
+    assert len(attempts) == 3 and len(set(attempts)) == 3
+    assert len(wire.texts) == (2 if mode == 'rejected' else 3)
+    assert 'Only part of the message' in wire.texts[-1] and visible == [wire.texts[-1]]
+    assert result['cron_delivery_status'] == status and result['response_fulfilled'] is False
+    assert result['execution_outcome']['delivery_succeeded'] is False
+    assert result['cron_delivery_progress']['confirmed_text'] is False
+    assert receipt['delivery_progress']['partial_text'] is True
+    assert receipt['delivery_progress']['any_output_confirmed'] is True
+    assert receipt['delivery_progress']['message_ids'] == ['201']
+    assert receipt['delivered_text'] is None and cleared == ['telegram:77']
+    assert 'cron.delivery.' + status in events and 'cron.delivery.retry' not in events
 
 
 @pytest.mark.parametrize('surface',['scheduled','operator'])

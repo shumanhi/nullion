@@ -40,6 +40,7 @@ def fixture(tmp_path, monkeypatch):
     class Model:
         phase = 'create'
         invoked = False
+        use_code_mode = False
         authorization = 'authorized'
         guard_packets = []
         calls = []
@@ -67,9 +68,16 @@ def fixture(tmp_path, monkeypatch):
                 return text('{}')
             action = {'create': 'create_cron', 'cancel': 'delete_cron', 'pause': 'toggle_cron'}[self.phase]
             if not self.invoked:
-                if action not in names:
+                if self.phase == 'cancel' and self.use_code_mode:
+                    program = next((tool for tool in kw.get('tools', []) if tool['name'] == 'code_mode'), {})
+                    scoped_names = program.get('input_schema', {}).get('properties', {}).get('tool_names', {}).get('items', {}).get('enum', [])
+                    if action in scoped_names:
+                        self.invoked = True
+                        arguments = {'id': crons.list_crons()[0].id}
+                        return use('code_mode', {'tool_names': [action], 'code': f'call_tool({action!r}, {arguments!r})'})
+                if action not in names or (self.phase == 'cancel' and self.use_code_mode):
                     return use('request_tool_scope', {'capabilities': ['scheduler_mutate'], 'tool_names': [action],
-                        'required_tool_names': [action], 'scheduler_action': 'mutate'})
+                        'required_tool_names': [action], 'scheduler_action': 'mutate', 'artifact_extensions': []})
                 self.invoked = True
                 if action == 'create_cron':
                     return use(action, {'name': 'Sensor watcher', 'schedule': '0 12 * * *',
@@ -236,3 +244,60 @@ def test_browser_cancellation_card_uses_shared_title_and_approval_deletes_exact_
             assert not errors
         finally:
             browser.close(); playwright.stop()
+
+
+def test_saved_delete_confirmation_does_not_wait_for_full_snapshot(tmp_path, monkeypatch):
+    import threading
+    from fastapi.testclient import TestClient
+    from nullion import crons
+    from nullion.code_mode_sessions import checkpoint_reference
+    from nullion.runtime_checkpoints import wait_runtime_checkpoints
+    from nullion.runtime_persistence import load_runtime_store
+    from nullion.web_app import create_app
+
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
+    f = fixture(tmp_path, monkeypatch)
+    conversation = 'web:saved-delete-confirmation'
+    with TestClient(create_app(f.runtime, f.orchestrator, f.registry)) as client:
+        created = client.post('/api/chat', json={'text': 'Create a paused sensor watcher every day at noon.',
+            'conversation_id': conversation})
+        assert created.status_code == 200, created.text
+        job = crons.list_crons()[0]
+        monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+        f.model.phase, f.model.invoked, f.model.use_code_mode = 'cancel', False, True
+        pending_reply = client.post('/api/chat', json={'text': 'Cancélalo', 'conversation_id': conversation})
+        assert pending_reply.status_code == 200, pending_reply.text
+        approval = next(row for row in f.runtime.store.list_approval_requests() if row.status.value == 'pending')
+        suspended = f.runtime.store.get_suspended_turn(approval.approval_id)
+        assert checkpoint_reference(suspended.pending_tool_calls)
+
+        assert wait_runtime_checkpoints(f.runtime)
+        runtime_type = type(f.runtime)
+        checkpoint = runtime_type.checkpoint
+        release_snapshot = threading.Event()
+        post_delete_foreground = []
+
+        def observe_checkpoint(runtime, *args, **kwargs):
+            if runtime is f.runtime and crons.get_cron(job.id, refresh_next_runs=False) is None:
+                if threading.current_thread().name == 'runtime-checkpoint':
+                    assert release_snapshot.wait(10)
+                else:
+                    post_delete_foreground.append(threading.current_thread().name)
+            return checkpoint(runtime, *args, **kwargs)
+
+        monkeypatch.setattr(runtime_type, 'checkpoint', observe_checkpoint)
+        try:
+            approved = client.post('/api/approve/' + approval.approval_id, json={'mode': 'once'})
+            assert approved.status_code == 200, approved.text
+            assert 'Sensor watcher' in approved.json()['resume']['text']
+            assert not post_delete_foreground
+            assert crons.get_cron(job.id) is None
+            stored = load_runtime_store(tmp_path / 'runtime.db')
+            receipts = [row for event in stored.list_recent_conversation_events(conversation, limit=20)
+                        for row in event.get('tool_results', [])
+                        if row['tool_name'] == 'delete_cron' and row['status'] == 'completed']
+            assert len(receipts) == 1
+            assert receipts[0]['output']['action_receipt']['object_id'] == job.id
+        finally:
+            release_snapshot.set()
+            assert wait_runtime_checkpoints(f.runtime)

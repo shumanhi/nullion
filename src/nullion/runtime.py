@@ -61,7 +61,7 @@ from nullion.assistant import (
     render_assistant_turn_for_telegram as render_assistant_turn_snapshot_for_telegram,
     render_tool_result_for_telegram as render_tool_result_for_telegram_read_model,
 )
-from nullion.audit import make_audit_record
+from nullion.audit import AuditRecord, make_audit_record
 from nullion.builder import (
     BuilderDecision,
     BuilderDecisionType,
@@ -87,7 +87,7 @@ from nullion.progress import (
     render_progress_update_for_telegram as render_progress_update_for_telegram_read_model,
     should_emit_nudge,
 )
-from nullion.events import make_event
+from nullion.events import Event, make_event
 from nullion.health import HealthIssueType, make_health_alert
 from nullion.intent import add_mini_agent, remove_mini_agent
 from nullion.live_information import classify_live_information_route, route_required_plugins
@@ -255,6 +255,8 @@ class ConversationMessageResult:
     disposition_reason: str | None = None
     active_task_frame_id: str | None = None
     task_frame_continuation: TaskFrameContinuationDecision | None = None
+    admission_events: tuple[Event, ...] = ()
+    admission_audit_records: tuple[AuditRecord, ...] = ()
 
 
 @dataclass(slots=True)
@@ -673,7 +675,9 @@ class PersistentRuntime:
         reason: str | None = None,
     ) -> ApprovalRequest:
         from nullion.approval_resume import release_denied_approval_browser
-        from nullion.agent_turn_limits import finish_research_budget_notice
+        from nullion.agent_turn_limits import (
+            finish_research_budget_notice, hard_limit_checkpoint_matches, release_denied_hard_limit_session,
+        )
 
         if self._uses_exact_research_decision(approval_id):
             def stop(store: RuntimeStore) -> ApprovalRequest:
@@ -699,16 +703,28 @@ class PersistentRuntime:
             expected = self.store.get_approval_request(approval_id)
             if expected is None:
                 raise KeyError(approval_id)
+            retired_hard_limit = None
             def deny_pending(store: RuntimeStore) -> ApprovalRequest:
-                return deny_approval_request(store, approval_id, actor=actor, reason=reason)
+                nonlocal retired_hard_limit
+                approval = deny_approval_request(store, approval_id, actor=actor, reason=reason)
+                turn = store.get_suspended_turn(approval_id)
+                if hard_limit_checkpoint_matches(approval, turn):
+                    retired_hard_limit = turn
+                    store.remove_suspended_turn(approval_id)
+                return approval
             approval, _ = checkpoint_ordinary_approval_decision(
                 self.store, self.checkpoint_path, expected, deny_pending)
             if approval.status is not ApprovalStatus.DENIED:
                 raise ApprovalDecisionConflict("This request was already approved.")
             release_denied_approval_browser(self.store, approval_id, self.active_tool_registry)
+            release_denied_hard_limit_session(self.store, approval, retired_hard_limit)
             return approval
         approval = deny_approval_request(self.store, approval_id, actor=actor, reason=reason)
         release_denied_approval_browser(self.store, approval_id, self.active_tool_registry)
+        turn = self.store.get_suspended_turn(approval_id)
+        if hard_limit_checkpoint_matches(approval, turn):
+            self.store.remove_suspended_turn(approval_id)
+            release_denied_hard_limit_session(self.store, approval, turn)
         finish_research_budget_notice(self.store, approval, stopped=True, registry=self.active_tool_registry)
         self.checkpoint()
         return approval
@@ -2470,13 +2486,18 @@ def _approval_decision_transition_node(state: _ApprovalDecisionState) -> dict[st
         updated = replace(updated, context={**(updated.context or {}), "settings_approved_by": settings_approver})
     from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
     if updated.status is ApprovalStatus.APPROVED and updated.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND:
-        from nullion.agent_turn_limits import (finish_research_budget_notice, has_research_budget_checkpoint,
+        from nullion.agent_turn_limits import (finish_research_budget_notice, hard_limit_checkpoint_matches,
+            has_research_budget_checkpoint, is_bound_hard_limit,
             max_iterations_from_resume_token, multiplier_for_limit_extension_mode, set_agent_turn_limit_resume_multiplier)
         suspended = state["store"].get_suspended_turn(updated.approval_id)
         multiplier = multiplier_for_limit_extension_mode(state.get("decision_mode"))
         is_research = isinstance((updated.context or {}).get("research_budget"), dict)
         if is_research and (multiplier is None or not has_research_budget_checkpoint(suspended)):
             raise ValueError("A saved research checkpoint and a budget choice are required.")
+        if is_bound_hard_limit(updated, suspended) and (
+                multiplier is None or not hard_limit_checkpoint_matches(updated, suspended)
+                or state.get("permissions") or state.get("boundary_kind") is not None):
+            raise ValueError("A matching saved request and a budget choice are required.")
         if suspended is not None and multiplier is not None:
             budget = set_agent_turn_limit_resume_multiplier(suspended, multiplier)
             state["store"].add_suspended_turn(suspended)
@@ -3860,6 +3881,16 @@ def process_conversation_message(
     conversation_id = conversation_id or _next_runtime_id("conv")
     received_at = received_at or datetime.now(UTC)
     turn_id = turn_id or _next_runtime_id("turn")
+    admission_events: list[Event] = []
+    admission_audit_records: list[AuditRecord] = []
+
+    def record_admission(event_type: str, payload: dict[str, object]) -> None:
+        event = make_event(event_type=event_type, actor="runtime", payload=payload)
+        audit = make_audit_record(action=event_type, actor="runtime", details=payload)
+        store.add_event(event)
+        store.add_audit_record(audit)
+        admission_events.append(event)
+        admission_audit_records.append(audit)
 
     active_branch, active_turn_id = _resolve_active_conversation_branch(store, conversation_id)
     normalized_dispatch_disposition = _normalize_dispatch_disposition(dispatch_disposition)
@@ -3912,11 +3943,13 @@ def process_conversation_message(
         dispatch_parent_turn=dispatch_parent_turn,
         dispatch_parent_branch=dispatch_parent_branch,
     )
-    active_task_frame = _active_frame_for_linked_branch(
-        store,
-        conversation_id=conversation_id,
-        branch=context_branch,
-    )
+    active_task_frame = None
+    if disposition is not ConversationTurnDisposition.BACKGROUND_FOLLOW_UP:
+        active_task_frame = _active_frame_for_linked_branch(
+            store,
+            conversation_id=conversation_id,
+            branch=context_branch,
+        )
     should_continue = disposition is ConversationTurnDisposition.CONTINUE and context_branch is not None
     task_frame_branch_continuous = (
         context_branch is not None
@@ -3952,7 +3985,8 @@ def process_conversation_message(
             status=ConversationBranchStatus.ACTIVE,
             created_from_turn_id=turn_id,
         )
-        parent_turn_id = None
+        parent_turn_id = (context_turn_id if disposition is ConversationTurnDisposition.BACKGROUND_FOLLOW_UP
+                          and context_branch is not None else None)
 
         branch_to_supersede = context_branch
         if disposition in {ConversationTurnDisposition.INTERRUPT, ConversationTurnDisposition.REVISE} and branch_to_supersede is not None:
@@ -3972,20 +4006,7 @@ def process_conversation_message(
                 "replacement_branch_id": resolved_branch_id,
                 "disposition": disposition.value,
             }
-            store.add_event(
-                make_event(
-                    event_type="conversation.branch_superseded",
-                    actor="runtime",
-                    payload=superseded_payload,
-                )
-            )
-            store.add_audit_record(
-                make_audit_record(
-                    action="conversation.branch_superseded",
-                    actor="runtime",
-                    details=superseded_payload,
-                )
-            )
+            record_admission("conversation.branch_superseded", superseded_payload)
             _append_conversation_event_log(
                 store,
                 conversation_id=conversation_id,
@@ -4051,20 +4072,7 @@ def process_conversation_message(
     message_received_payload = {
         key: value for key, value in message_received_payload.items() if value is not None
     }
-    store.add_event(
-        make_event(
-            event_type="conversation.message_received",
-            actor="runtime",
-            payload=message_received_payload,
-        )
-    )
-    store.add_audit_record(
-        make_audit_record(
-            action="conversation.message_received",
-            actor="runtime",
-            details=message_received_payload,
-        )
-    )
+    record_admission("conversation.message_received", message_received_payload)
     _append_conversation_event_log(
         store,
         conversation_id=conversation_id,
@@ -4091,20 +4099,7 @@ def process_conversation_message(
             "disposition_reason": disposition_reason,
             **dispatch_event_fields,
         }
-        store.add_event(
-            make_event(
-                event_type="conversation.branch_created",
-                actor="runtime",
-                payload=branch_created_payload,
-            )
-        )
-        store.add_audit_record(
-            make_audit_record(
-                action="conversation.branch_created",
-                actor="runtime",
-                details=branch_created_payload,
-            )
-        )
+        record_admission("conversation.branch_created", branch_created_payload)
         _append_conversation_event_log(
             store,
             conversation_id=conversation_id,
@@ -4159,20 +4154,7 @@ def process_conversation_message(
         **dispatch_event_fields,
     }
     payload = {key: value for key, value in payload.items() if value is not None}
-    store.add_event(
-        make_event(
-            event_type="conversation.turn_recorded",
-            actor="runtime",
-            payload=payload,
-        )
-    )
-    store.add_audit_record(
-        make_audit_record(
-            action="conversation.turn_recorded",
-            actor="runtime",
-            details=payload,
-        )
-    )
+    record_admission("conversation.turn_recorded", payload)
     _append_conversation_event_log(
         store,
         conversation_id=conversation_id,
@@ -4194,6 +4176,8 @@ def process_conversation_message(
         disposition_reason=disposition_reason,
         active_task_frame_id=resolved_active_task_frame_id,
         task_frame_continuation=task_frame_continuation,
+        admission_events=tuple(admission_events),
+        admission_audit_records=tuple(admission_audit_records),
     )
 
 

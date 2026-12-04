@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +35,7 @@ from nullion.memory import UserMemoryKind
 from nullion.reminders import reminder_chat_context
 from nullion.runtime_persistence import load_runtime_store, save_runtime_store
 from nullion.runtime_store import RuntimeStore
+from nullion.sqlite_connections import sqlite_connection
 from nullion.tools import (
     ToolInvocation,
     _build_create_cron_handler,
@@ -1010,6 +1013,71 @@ def test_telegram_recovery_restores_good_backup_instead_of_empty_runtime(tmp_pat
     assert [record.action for record in runtime.store.list_audit_records()] == ["good.backup.state"]
     loaded = load_runtime_store(checkpoint)
     assert [record.action for record in loaded.list_audit_records()] == ["good.backup.state"]
+
+
+@pytest.mark.parametrize("database_alias", [False, True])
+def test_telegram_recovery_holds_cron_writes_through_auxiliary_restore(
+    monkeypatch, tmp_path, database_alias,
+) -> None:
+    checkpoint = tmp_path / "runtime.db"
+    if database_alias:
+        try:
+            checkpoint.symlink_to(tmp_path / "physical.db")
+        except OSError as exc:
+            pytest.skip(f"Symlinks unavailable: {exc}")
+    monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", checkpoint)
+    save_runtime_store(RuntimeStore(), checkpoint)
+    checkpoint.with_name("runtime.db.bak").write_bytes(checkpoint.read_bytes())
+    checkpoint.write_text("not sqlite", encoding="utf-8")
+    restoring_auxiliary = threading.Event()
+    allow_recovery = threading.Event()
+    write_connected = threading.Event()
+    restore_auxiliary = telegram_entrypoint.restore_sqlite_auxiliary_rows_from_candidates
+    cron_connection = crons.sqlite_connection
+
+    def pause_auxiliary_restore(*args):
+        restoring_auxiliary.set()
+        assert allow_recovery.wait(5)
+        return restore_auxiliary(*args)
+
+    @contextmanager
+    def observe_cron_connection(*args, **kwargs):
+        write_connected.set()
+        with cron_connection(*args, **kwargs) as connection:
+            yield connection
+
+    monkeypatch.setattr(telegram_entrypoint, "restore_sqlite_auxiliary_rows_from_candidates", pause_auxiliary_restore)
+    monkeypatch.setattr(crons, "sqlite_connection", observe_cron_connection)
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        recovery = worker.submit(
+            telegram_entrypoint._recover_runtime_from_corrupt_checkpoint, checkpoint, ValueError("Invalid runtime"),
+        )
+        try:
+            assert restoring_auxiliary.wait(3)
+            write = worker.submit(crons.add_cron, "Planification", "0 * * * *", "Vérifier.", False)
+            assert not write_connected.wait(0.15), "Cron writes reached SQLite before auxiliary recovery finished"
+        finally:
+            allow_recovery.set()
+        recovery.result(timeout=4)
+        saved_job = write.result(timeout=4)
+    assert crons.get_cron(saved_job.id) is not None
+    assert checkpoint.is_symlink() == database_alias
+
+
+def test_telegram_recovery_does_not_quarantine_locked_sqlite(monkeypatch, tmp_path) -> None:
+    checkpoint = tmp_path / "runtime.db"
+    save_runtime_store(RuntimeStore(), checkpoint)
+
+    def short_connection(path, *, timeout):
+        return sqlite_connection(path, timeout=0.05)
+
+    monkeypatch.setattr(telegram_entrypoint, "sqlite_connection", short_connection)
+    with sqlite_connection(checkpoint) as connection:
+        connection.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError) as busy:
+            telegram_entrypoint._recover_runtime_from_corrupt_checkpoint(checkpoint, ValueError("Load failed"))
+        assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    assert checkpoint.exists() and not list(tmp_path.glob("runtime.db.corrupt-*"))
 
 
 def test_telegram_recovery_without_good_backup_starts_empty_runtime(tmp_path) -> None:

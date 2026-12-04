@@ -7,6 +7,48 @@ from nullion.retained_work_context import producer_context, inspect_retained, IN
 from nullion.tools import ToolResult
 
 
+@pytest.mark.parametrize('intervening_status,requirements,output', [
+    ('completed', {'_retained_observation': {'parent_turn_id': 'earlier-turn'}}, {'text': 'Earlier evidence'}),
+    ('completed', {'_native_reused_observation': {'original_invocation_id': 'first-read'}}, {'text': 'Same evidence'}),
+    ('failed', {}, {'executed': False, 'reason': 'invalid_tool_arguments'}),
+])
+def test_interleaved_repeated_inspections_require_fresh_work_to_reset(intervening_status, requirements, output):
+    from nullion.retained_work_context import repeated_inspection_rounds
+
+    results = [ToolResult(f'inspection-{index}', INSPECT_TOOL, 'completed', {
+        'windows': [{'invocation_id': 'first-read'}], 'new_window_chars': characters,
+    }) for index, characters in enumerate((150, 0, 150, 0))]
+    results.insert(2, ToolResult('scope', 'request_tool_scope', 'completed', {}))
+    metadata = {result.invocation_id: {'model_iteration': index} for index, result in enumerate(results)}
+
+    sources = {'browser_read_pages'}
+    assert repeated_inspection_rounds(results, metadata, skip_scope_receipts=True) == 1
+    assert repeated_inspection_rounds(results, metadata, skip_scope_receipts=True,
+                                      interleaved_source_names=sources) == 2
+
+    results[3:3] = [ToolResult('unchanged-read', 'browser_read_pages', intervening_status, output,
+                              response_requirements=requirements),
+                    ToolResult('program', 'code_mode', 'completed', {
+                        'operations': [{'invocation_id': 'unchanged-read', 'operation_kind': 'read'}],
+                    })]
+    assert repeated_inspection_rounds(results, metadata, skip_scope_receipts=True,
+                                      interleaved_source_names=sources) == 2
+
+    productive = [result for result in results
+                  if result.tool_name != INSPECT_TOOL or result.output['new_window_chars']]
+    assert repeated_inspection_rounds(productive, metadata, productive_only=True, skip_scope_receipts=True,
+                                      interleaved_source_names=sources) == 2
+
+    fresh = ToolResult('second-read', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'documents': [{'url': 'https://example.org/current', 'text': 'Fresh evidence'}],
+    })
+    assert repeated_inspection_rounds([*results, fresh], metadata, skip_scope_receipts=True,
+                                      interleaved_source_names=sources) == 0
+    assert repeated_inspection_rounds([*productive, fresh], metadata, productive_only=True, skip_scope_receipts=True,
+                                      interleaved_source_names=sources) == 0
+
+
 def history(count=96):
     results, messages, metadata = [], [], {}
     for index in range(count):
@@ -107,6 +149,431 @@ def test_local_command_stdout_is_citable_without_reexecuting_or_exposing_failed_
     window, = inspect_retained({'requests': [entry['inspection_request']]}, results,
                               source_completed=source_completed)['windows']
     assert window['evidence_blocks'][0]['evidence_ref'] == entry['evidence_ref']
+
+
+def test_compact_inspection_only_cites_the_exact_excerpt_it_displays():
+    from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.retained_work_context import research_document_context
+
+    text = "Original heading. " + "Visible terms. " * 80 + "Final detail."
+    source = ToolResult("web", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "documents": [{"url": "https://example.test/event", "text": text}],
+    })
+
+    def source_completed(result):
+        return result is source
+
+    inspection = inspect_retained({"requests": [{"invocation_id": "web", "json_pointer": "/documents/0/text",
+                                                "offset": 5, "length": 1300}]}, [source],
+                                  source_completed=source_completed)
+    results = [source, ToolResult("inspection", INSPECT_TOOL, "completed", inspection)]
+    projected = research_document_context(results, source_completed, include_inspected_text=True)
+    content = projected["content"][0]["text"]
+    packet = content.split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, 1)[0]
+    view, = json.loads(packet)[0]["inspected_evidence_blocks"]
+    ref = _resolve_excerpt_reference({"evidence_ref": view["evidence_ref"]}, [source])
+    assert ref["value"] == view["text"] and ref["offset"] == 5 and len(view["text"]) < len(text) - 5
+
+
+def test_text_handoff_declines_to_replace_structured_source_evidence():
+    from nullion.retained_work_context import research_document_context
+
+    text = ToolResult("text", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "documents": [{"url": "https://example.test/one", "text": "A current description."}],
+    })
+    details = ToolResult("details", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "details": [{"url": "https://example.test/two", "price": "19.50 EUR"}],
+    })
+    assert research_document_context([text, details], lambda _: True)
+    assert research_document_context([text, details], lambda _: True, include_inspected_text=True) is None
+
+
+def test_detail_handoff_requires_presentable_fields_and_current_completed_pages():
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.retained_work_context import research_document_context
+
+    url = "https://example.test/two"
+    text = "開館時間の記録。" * 80
+    current = ToolResult("details", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "read_kind": "detail", "page_url": url}],
+        "details": [{"source_page_url": url, "details": text}],
+        "source_record_collections": [{"path": ["details"], "identity_fields": ["source_page_url"],
+                                       "context_fields": ["details"], "cardinality": "many"}],
+    })
+
+    def project(**kwargs):
+        return research_document_context([current], lambda _: True, include_inspected_text=True, **kwargs)
+
+    message = project()
+    entry, = json.loads(message["content"][0]["text"].splitlines()[-2])
+    record, = entry["detail_records"]
+    field = record["fields"]["details"]
+    proof = _resolve_excerpt_reference({"evidence_ref": field["evidence_ref"]}, [current])
+    assert proof["json_pointer"] == "/details/0/details" and proof["offset"] == 0
+    assert proof["value"] == field["value"] == text[:480]
+    assert field["available_chars"] == len(text)
+    assert field["inspection_request"]["json_pointer"] == proof["json_pointer"]
+    assert project(max_chars=1500) is None
+    for marker in ("_retained_observation", "_native_reused_observation"):
+        current.response_requirements[marker] = True
+        assert project() is None
+        del current.response_requirements[marker]
+    current.output["pages"].append({"status": "failed", "read_kind": "detail",
+                                    "requested_url": "https://example.test/unread"})
+    assert project() is None
+
+
+def test_compact_research_keeps_fresh_inspection_or_defers_to_protocol_view():
+    from nullion.retained_work_context import research_document_context
+
+    url = 'https://example.test/evidence'
+    body = '\n'.join(f'Mätvärde {index:04d} är en del av källan.' for index in range(700))
+    source = ToolResult('native-page', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'status': 'completed', 'read_kind': 'text', 'page_url': url}],
+        'documents': [{'url': url, 'text': body}],
+    })
+    def source_completed(result):
+        return result.invocation_id == source.invocation_id
+
+    for length in (1300, 9000):
+        output = inspect_retained({'requests': [{'invocation_id': source.invocation_id,
+            'json_pointer': '/documents/0/text', 'offset': 9000, 'length': length}]}, [source],
+            source_completed=source_completed)
+        inspection = ToolResult('latest-inspection', INSPECT_TOOL, 'completed', output)
+        diagnostics = {}
+        projection = research_document_context([source, inspection], source_completed, max_chars=8700,
+            include_inspected_text=True, fresh_inspections={inspection.invocation_id}, diagnostics=diagnostics)
+        if length == 9000:
+            assert projection is None and diagnostics['packet_status'] == 'fresh_inspection_exceeds_packet'
+        diagnostics = {}
+        projection = research_document_context([source, inspection], source_completed, max_chars=8700,
+            include_inspected_text=True, fresh_inspections={inspection.invocation_id}, diagnostics=diagnostics,
+            fresh_window_headroom=16_000)
+        assert projection is not None, diagnostics
+        assert bool(diagnostics.get('fresh_window_extra_chars')) == (length == 9000)
+        packet = json.loads(projection['content'][0]['text'].splitlines()[-2])
+        window, = packet[0]['current_inspected_windows']
+        assert window['content'] == body[9000:9000 + length]
+        assert window['evidence_blocks'] == output['windows'][0]['evidence_blocks']
+        assert packet[-1]['documents'][0]['source_url'] == url
+
+
+def test_compact_current_inspections_exclude_parent_and_non_source_windows():
+    from nullion.retained_work_context import research_document_context
+
+    def capture(identity, text, requirements=None):
+        url = f'https://example.test/{identity}'
+        return ToolResult(identity, 'browser_read_pages', 'completed', {
+            'result_kind': 'browser_page_collection',
+            'pages': [{'status': 'completed', 'read_kind': 'text', 'page_url': url}],
+            'documents': [{'url': url, 'text': text}],
+        }, response_requirements=requirements)
+
+    current = capture('current', 'Mätning från aktuell källa.')
+    parent = capture('parent', 'Mätning från tidigare körning.', {'_retained_observation': {'parent_turn_id': 'old'}})
+    internal = ToolResult('internal', 'request_tool_scope', 'completed', {'note': 'Intern körningsinformation.'})
+    sources = [current, parent, internal]
+
+    def source_completed(result):
+        return result.tool_name == 'browser_read_pages'
+
+    windows = inspect_retained({'requests': [
+        {'invocation_id': row.invocation_id, 'json_pointer': pointer} for row, pointer in (
+            (current, '/documents/0/text'), (parent, '/documents/0/text'), (parent, '/documents/0'),
+            (internal, '/note'),
+        )]}, sources, source_completed=source_completed)
+    assert any(window.get('evidence_fields') for window in windows['windows']
+               if window['invocation_id'] == parent.invocation_id)
+    inspection = ToolResult('latest-inspection', INSPECT_TOOL, 'completed', windows)
+    for packet_sources, allow_parent in (([current, internal], False), (sources, True)):
+        projection = research_document_context([*packet_sources, inspection], source_completed, max_chars=8700,
+            include_inspected_text=True, fresh_inspections={inspection.invocation_id},
+            allow_parent_observations=allow_parent)
+        packet = json.loads(projection['content'][0]['text'].splitlines()[-2])
+        assert [w['invocation_id'] for w in packet[0]['current_inspected_windows']] == ['current']
+        assert 'Intern körningsinformation.' not in json.dumps(packet, ensure_ascii=False)
+        if not allow_parent:
+            assert 'Mätning från tidigare körning.' not in json.dumps(packet, ensure_ascii=False)
+
+
+def test_reused_browser_rows_cite_and_count_only_the_original_capture():
+    from nullion.request_outcomes import _evidence
+    from nullion.retained_work_context import research_document_context
+
+    def capture(identity, documents, **extra):
+        return ToolResult(identity, 'browser_read_pages', 'completed', {
+            'result_kind': 'browser_page_collection', 'documents': documents, **extra,
+        })
+
+    old_text = '測定値は10です。追加の記録があります。'
+    old_doc = {'url': 'https://example.test/first', 'text': old_text}
+    new_doc = {'url': 'https://example.test/second', 'text': '測定値は20です。'}
+    first = capture('first', [old_doc])
+    reused_doc = {**old_doc, 'reused_from': {'invocation_id': 'first', 'document_index': 0}}
+    mixed = capture('mixed', [new_doc, reused_doc], reused_pages=1)
+    reused = capture('reused', [reused_doc], reused_pages=1)
+    reused.response_requirements = {'_native_reused_observation': {'same_request': True}}
+    results = [first, mixed, reused]
+
+    for identity, index in (('mixed', 1), ('reused', 0)):
+        with pytest.raises(ValueError, match='original same-request receipt'):
+            _evidence([{'invocation_id': identity, 'json_pointer': f'/documents/{index}/text',
+                        'value': old_text}], 'verified', results)
+    proof, = _evidence([{'invocation_id': 'first', 'json_pointer': '/documents/0/text',
+                        'value': old_text}], 'verified', results)
+    assert proof['invocation_id'] == 'first'
+
+    def inspect(identity, pointer, length, available):
+        return inspect_retained({'requests': [{'invocation_id': identity, 'json_pointer': pointer,
+                                                'length': length}]}, available,
+                               source_completed=lambda row: row.tool_name == 'browser_read_pages')
+
+    original_excerpt = ToolResult('first-inspect', INSPECT_TOOL, 'completed',
+        inspect('first', '/documents/0/text', 6, results))
+    repeat = inspect('mixed', '/documents/1/text', 6, [*results, original_excerpt])
+    assert repeat['new_window_chars'] == 0
+    extended = ToolResult('mixed-inspect', INSPECT_TOOL, 'completed',
+        inspect('mixed', '/documents/1/text', 100, [*results, original_excerpt]))
+    assert extended.output['new_window_chars'] == len(old_text) - 6
+    assert not extended.output['windows'][0].get('evidence_blocks')
+    packet = research_document_context([*results, extended], lambda row: row.tool_name == 'browser_read_pages',
+        include_inspected_text=True, fresh_inspections={extended.invocation_id})
+    projected = json.loads(packet['content'][0]['text'].splitlines()[-2])
+    assert not any(view.get('current_inspected_windows') for view in projected)
+
+
+
+@pytest.mark.parametrize('mode', ['current', 'retained', 'truncated', 'preview'])
+def test_complete_text_reference_binds_only_the_displayed_native_scope(mode):
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.retained_work_context import research_document_context
+
+    url = 'https://example.test/プログラム'
+    text = '入場料 24 ユーロ。\n' + '同意条件と会場案内。' * (400 if mode == 'preview' else 18)
+    truncated = mode == 'truncated'
+    receipt = ToolResult('program', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'status': 'completed', 'page_url': url, 'read_kind': 'text'}],
+        'documents': [{'url': url, 'atomic_text_capture': True, 'selector': '#schedule', 'text': text,
+                       'truncated': truncated, 'text_length': len(text) + int(truncated)}],
+    })
+    if mode == 'retained':
+        receipt.response_requirements = {'_retained_observation': {'parent_turn_id': 'earlier'}}
+    packet = research_document_context([receipt], lambda _: True, max_chars=4000)
+    document = json.loads(packet['content'][0]['text'].splitlines()[-2])[0]['documents'][0]
+    reference = document.get('complete_text_evidence_ref')
+    if mode != 'current':
+        assert reference is None
+        return
+
+    assert document['rendered_text']['selector'] == '#schedule'
+    proof = {'evidence_ref': reference}
+    assert _resolve_excerpt_reference(proof, [receipt]) == {
+        'invocation_id': 'program', 'json_pointer': '/documents/0/truncated', 'value': False, 'reviewed_scope': True}
+    assert _resolve_excerpt_reference({**proof, 'quote': '24 ユーロ'}, [receipt]) == {
+        'invocation_id': 'program', 'json_pointer': '/documents/0/text',
+        'offset': text.index('24 ユーロ'), 'value': '24 ユーロ'}
+    with pytest.raises(ValueError, match='quote does not occur in the reviewed text'):
+        _resolve_excerpt_reference({**proof, 'quote': '25 ユーロ'}, [receipt])
+    with pytest.raises(ValueError, match='exact text quote must occur once'):
+        _resolve_excerpt_reference({**proof, 'quote': '会場案内'}, [receipt])
+    receipt.output['documents'][0]['text'] += '追加の案内。'
+    with pytest.raises(ValueError, match='displayed for this request'):
+        _resolve_excerpt_reference(proof, [receipt])
+
+
+
+def test_complete_review_of_two_pages_fits_the_existing_document_packet_budget():
+    from nullion.retained_work_context import research_document_context
+
+    urls = ['https://example.test/north', 'https://example.test/south']
+    texts = ['Prix, disponibilité et conditions.\n' * 44, 'Prix, disponibilité et conditions.\n' * 47]
+    receipt = ToolResult('batch', 'browser_run_task', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'status': 'completed', 'page_url': url, 'read_kind': 'text'} for url in urls],
+        'documents': [{'url': url, 'atomic_text_capture': True, 'selector': None, 'text': body,
+                       'truncated': False, 'text_length': len(body)} for url, body in zip(urls, texts, strict=True)],
+    })
+    for compact in (False, True):
+        packet = research_document_context([receipt], lambda _: True, max_chars=8700, include_inspected_text=compact)
+        content = packet['content'][0]['text']
+        documents = json.loads(content.splitlines()[-2])[0]['documents']
+        assert len(content) <= 8700
+        assert len(documents) == 2
+        assert all(doc.get('complete_text_evidence_ref') for doc in documents)
+
+
+@pytest.mark.parametrize('extra_pointer', ['/documents/0', '/documents/0/text'])
+def test_complete_document_review_combines_native_text_and_fresh_inspection(extra_pointer):
+    from nullion.retained_work_context import research_document_context
+
+    url = 'https://example.test/展覧会'
+    text = '開催中。入場料は24ユーロ。' * 160
+    source = ToolResult('page', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'status': 'completed', 'page_url': url, 'read_kind': 'text'}],
+        'documents': [{'url': url, 'atomic_text_capture': True, 'selector': '#event',
+                       'text': text, 'truncated': False, 'text_length': len(text)}],
+    })
+    arguments = {'requests': [
+        {'invocation_id': 'page', 'json_pointer': '/documents/0/text', 'length': len(text)},
+        {'invocation_id': 'page', 'json_pointer': extra_pointer, 'length': 20},
+    ]}
+
+    def is_source(row):
+        return row.tool_name == 'browser_read_pages'
+
+    without_inspection = research_document_context([source], is_source, max_chars=8700,
+                                                 include_inspected_text=True)
+    baseline_views = json.loads(without_inspection['content'][0]['text'].splitlines()[-2])
+    assert 'complete_text_evidence_ref' not in baseline_views[0]['documents'][0]
+
+    inspection = ToolResult('inspection', INSPECT_TOOL, 'completed',
+                            inspect_retained(arguments, [source],
+                                             max_chars=len(text) if extra_pointer.endswith('/text') else None,
+                                             source_completed=is_source))
+    packet = research_document_context([source, inspection], is_source,
+        max_chars=8700, include_inspected_text=True, fresh_inspections={'inspection'})
+    views = json.loads(packet['content'][0]['text'].splitlines()[-2])
+    assert any(view.get('current_inspected_windows') for view in views)
+    document = next(doc for view in views for doc in view.get('documents', ()))
+    assert document['complete_text_evidence_ref']
+
+
+def test_detail_handoff_keeps_all_sources_and_exact_conflicting_price_candidates():
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.retained_work_context import research_document_context
+
+    urls = [f"https://example.test/exhibition/{i}" for i in range(3)]
+    prices = ["€14.80", "€31.00"]
+    result = ToolResult("details", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "read_kind": "detail", "page_url": url} for url in urls],
+        "details": [{"source_page_url": url, "title": f"展覧会 {i}",
+                     "details": "開館時間の記録。" * 240, "observed_text": "展示の説明。" * 280,
+                     "record": {"price_candidates": prices, "price_conflict": True,
+                                "price_observations": [{"value": price} for price in prices]}}
+                    for i, url in enumerate(urls)],
+        "source_record_collections": [{"path": ["details"], "identity_fields": ["source_page_url"],
+                                       "context_fields": ["title", "observed_text", "details"],
+                                       "cardinality": "many"}],
+    })
+    message = research_document_context([result], lambda _: True, max_chars=8700, include_inspected_text=True)
+    entry, = json.loads(message["content"][0]["text"].splitlines()[-2])
+    records = entry["detail_records"]
+    assert [row["source_url"] for row in records] == urls
+    for index, row in enumerate(records):
+        assert "price" not in row["fields"] and row["price_conflict"] is True
+        assert "price_observations" in row["additional_record_fields"]
+        assert row["record_inspection_request"]["json_pointer"] == f"/details/{index}/record"
+        assert [field["value"] for field in row["price_candidates"]] == prices
+        proofs = [_resolve_excerpt_reference({"evidence_ref": field["evidence_ref"]}, [result])
+                  for field in row["price_candidates"]]
+        assert [ref["json_pointer"] for ref in proofs] == [
+            f"/details/{index}/record/price_candidates/{i}" for i in range(len(prices))]
+        assert [ref["value"] for ref in proofs] == prices
+
+
+@pytest.mark.parametrize("wide", [False, True], ids=["documents", "mixed-eight-sources"])
+def test_compact_handoff_shares_document_budget_across_retained_and_current_batches(wide):
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.retained_work_context import research_document_context
+
+    def browser_batch(identity, count, *, retained=False):
+        urls = [f"https://{identity}.test/exhibition/{i}" for i in range(count)]
+        return ToolResult(identity, "browser_read_pages", "completed", {
+            "result_kind": "browser_page_collection",
+            "pages": [{"status": "completed", "read_kind": "text", "page_url": url} for url in urls],
+            "documents": [{"url": url, "document_title": f"展覧会 {i}", "text": "開館時間の記録。" * 390,
+                           "links": [{"url": f"{url}/item/{k}/" + "details-and-operating-hours/" * 3,
+                                      "text": f"当日の展示内容 {k} " + "開催日と入場方法。" * 10,
+                                      "heading_link": True} for k in range(36)]}
+                          for i, url in enumerate(urls)],
+        }, response_requirements={"_retained_observation": True} if retained else None)
+
+    retained = browser_batch("archive", 3 if wide else 2, retained=True)
+    current = browser_batch("current", 3)
+    if wide:
+        urls = [f"https://current.test/detail/{index}" for index in range(2)]
+        current.output["details"] = [{"source_page_url": url, "title": f"展覧会 {index}", "price": "19.50 EUR",
+            "details": "説明と開館情報。" * 240, "observed_text": "会場の正式情報。" * 240}
+            for index, url in enumerate(urls)]
+        current.output["pages"].extend({"status": "completed", "read_kind": "detail", "page_url": url}
+                                       for url in urls)
+        current.output["source_record_collections"] = [{"path": ["details"],
+            "identity_fields": ["source_page_url"], "cardinality": "many",
+            "context_fields": ["title", "price", "details", "observed_text"]}]
+    link_only = retained.output["documents"][-1]
+    del link_only["text"]
+    results = [retained, current]
+    source_completed = lambda row: row.tool_name == "browser_read_pages"
+    observed_fact = "最終入場時間は19時。"
+    location = "/documents/0/text"
+    offset = len(current.output["documents"][0]["text"])
+    current.output["documents"][0]["text"] += observed_fact
+    inspection = inspect_retained({"requests": [{"invocation_id": current.invocation_id, "json_pointer": location,
+        "offset": offset, "length": len(observed_fact)}]}, results, source_completed=source_completed)
+    results.append(ToolResult("inspection", INSPECT_TOOL, "completed", inspection))
+    display = research_document_context(results, source_completed, max_chars=8700, include_inspected_text=True)
+    text = display["content"][0]["text"]
+    views = json.loads(text.splitlines()[-2])
+    exact, = [entry for view in views for entry in view.get("inspected_evidence_blocks", ())]
+    proof = _resolve_excerpt_reference({"evidence_ref": exact["evidence_ref"]}, results)
+    assert proof["json_pointer"] == location and proof["offset"] == offset and proof["value"] == observed_fact
+    assert len(text) <= 8700 and sum(len(view.get("documents", ())) for view in views) == 5 + wide
+    if wide:
+        details = [row for view in views for row in view.get("detail_records", ())]
+        assert [row["source_url"] for row in details] == urls
+        assert all(row["fields"]["price"]["value"] == "19.50 EUR" for row in details)
+    for view in views:
+        for row in view.get("documents", ()):
+            if row["source_url"] == link_only["url"]:
+                assert row["links"] and row["links"][0]["evidence_ref"]
+            else:
+                excerpt = row["text_windows"][0]
+                proof = _resolve_excerpt_reference({"evidence_ref": excerpt["evidence_ref"]}, results)
+                assert proof["value"] == excerpt["value"] and proof["json_pointer"] == row["text_pointer"]
+                assert "json_pointer" not in excerpt
+            if view["invocation_id"] == "archive":
+                assert "opened_source_evidence_ref" not in row
+            else:
+                proof = _resolve_excerpt_reference({"evidence_ref": row["opened_source_evidence_ref"]}, results)
+                assert proof["value"] == row["source_url"] and proof["invocation_id"] == "current"
+
+
+def test_compact_handoff_requires_visible_content_when_all_text_is_redacted():
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.retained_work_context import research_document_context
+
+    url = "https://example.test/exhibition"
+    linked = "https://example.test/ticket"
+    synthetic = "sk-" + "z" * 60
+    output = {"result_kind": "browser_page_collection",
+              "pages": [{"status": "completed", "read_kind": "text", "page_url": url}],
+              "documents": [{"url": url, "text": synthetic}]}
+    result = ToolResult("redacted-doc", "browser_read_pages", "completed", output)
+    diagnostics = {}
+    assert research_document_context([result], lambda _: True,
+                                     include_inspected_text=True, diagnostics=diagnostics) is None
+    assert diagnostics["packet_status"] == "incomplete_projection"
+    assert diagnostics["projected_document_count"] == 0
+    output["documents"][0]["links"] = [{"url": linked, "text": "予約ページ"}]
+    # Use a new receipt for the changed produced content.
+    result = ToolResult("link-doc", "browser_read_pages", "completed", output)
+    message = research_document_context([result], lambda _: True, include_inspected_text=True)
+    content = message["content"][0]["text"]
+    assert synthetic not in content
+    entry, = json.loads(content.split("\n")[-2])
+    row, = entry["documents"]
+    assert not row["text_windows"]
+    proof = _resolve_excerpt_reference({"evidence_ref": row["links"][0]["evidence_ref"]}, [result])
+    assert proof["json_pointer"] == "/documents/0/links/0/url" and proof["value"] == linked
 
 
 def test_continuation_exposes_older_evidence_instead_of_repeating_source_io():

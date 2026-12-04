@@ -14,6 +14,11 @@ pytestmark = pytest.mark.skipif(
 
 def _assert_origin(live_web, followup, origin):
     _, _, _, database, cid, _ = live_web
+    for row in followup['tool_results']:
+        retained = (row.get('response_requirements') or {}).get('_retained_observation') or {}
+        if (row['status'] == 'completed' and retained.get('original_invocation_id') == origin
+                and retained.get('parent_turn_id') == followup.get('parent_turn_id')):
+            return
     recalled = [r["output"] for r in followup["tool_results"] if r["tool_name"] == "chat_history_search"
                 and r["output"].get("result_kind") == "retained_browser_snapshot"]
     deadline = monotonic() + 8
@@ -137,6 +142,7 @@ def test_adaptive_capture_followup_on_stage(live_web, record_property):
     assert japanese_counts, source["output"]
     reply, followup, elapsed = _submit(live_web, "¿Y el japonés? Usa la captura anterior.", timeout=45)
     _assert_origin(live_web, followup, source["invocation_id"])
+    assert followup.get('response_fulfilled') is True, reply
     assert not any(t["tool_name"].startswith(("browser_", "web_")) and not t["invocation_id"].startswith("continuation:")
                    for t in followup["tool_results"])
     match = re.search(number_pattern, reply["text"])

@@ -7,6 +7,55 @@ import pytest
 from nullion.tools import ToolResult
 
 
+def test_native_detail_packet_preserves_exact_same_page_label_and_ignores_other_links():
+    from nullion.request_outcomes import _resolve_excerpt_reference
+    from nullion.retained_work_context import _compact_browser_details
+
+    url = "https://example.test/angebote/1"
+    label = "Eintritt ab 17,90 €"
+    result = ToolResult("capture", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "page_url": url, "read_kind": "detail"}],
+        "details": [{"source_page_url": url, "title": "Ausstellung",
+                     "details": "Öffnungszeiten · " * 100,
+                     "record": {"links": [{"url": "https://example.test/angebote/2", "text": "20 €"},
+                                          {"url": url, "text": label}, {"url": url, "text": label}]}}],
+        "source_record_collections": [{"path": ["details"], "identity_fields": ["source_page_url"],
+                                      "cardinality": "many", "context_fields": ["title", "details"]}],
+    })
+    packet = _compact_browser_details(result, max_chars=1100, can_inspect=True, short_excerpts=True)
+    [record] = packet["detail_records"]
+    [shown] = record["same_page_labels"]
+    assert shown["value"] == label and "20 €" not in json.dumps(packet, ensure_ascii=False)
+    proof = _resolve_excerpt_reference({"evidence_ref": shown["evidence_ref"]}, (result,))
+    assert proof["json_pointer"] == "/details/0/record/links/1/text"
+    assert record["fields"]["details"]["inspection_request"]["json_pointer"] == "/details/0/details"
+
+
+def test_detail_packet_shortens_excerpts_to_fit_the_full_message():
+    from nullion.retained_work_context import _compact_browser_details, research_document_context
+
+    urls = [f"https://example.test/exposition/{index}" for index in range(5)]
+    result = ToolResult("capture", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "page_url": url, "read_kind": "detail"} for url in urls],
+        "details": [{"source_page_url": url, "title": "Exposition", "details": "Horaires et accès. " * 70,
+                     "record": {"links": [{"url": url, "text": "Entrée à partir de 19 €"}]}} for url in urls],
+        "source_record_collections": [{"path": ["details"], "identity_fields": ["source_page_url"],
+                                       "cardinality": "many", "context_fields": ["title", "details"]}],
+    })
+    full = _compact_browser_details(result, max_chars=7800)
+    budget = len(json.dumps(full, ensure_ascii=False, separators=(",", ":"))) + 1050
+    message = research_document_context([result], lambda row: row.status == "completed", max_chars=budget,
+                                        include_inspected_text=True, can_inspect=True)
+    packet = message["content"][0]["text"]
+    assert len(packet) <= budget
+    [entry] = json.loads(packet.splitlines()[-2])
+    assert [row["source_url"] for row in entry["detail_records"]] == urls
+    assert all(row["same_page_labels"] for row in entry["detail_records"])
+    assert max(len(row["fields"]["details"]["value"]) for row in entry["detail_records"]) < 480
+
+
 @pytest.mark.parametrize('label', ['候補', 'Opción', 'اختيار'])
 def test_batch_discovery_and_observations_match_individual_reads(label):
     from nullion.search_coverage import discovery_ledger

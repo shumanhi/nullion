@@ -71,7 +71,7 @@ def test_report_reviewer_outage_does_not_repeat_on_runtime_caption_normalization
             self.producer+=1
             visible='\n'.join(block.get('text','') for row in kw['messages']
                 for block in row.get('content',[]) if isinstance(block,dict))
-            assert report_presentation_instructions() in visible
+            assert report_presentation_instructions(artifact_summary=True) in visible
             assert '"delivery_role": "artifact_summary"' in visible
             if self.producer==1:return tool_response('record_read',{})
             if self.producer==2:return tool_response('file_write',{'path':str(path),'content':html})

@@ -136,7 +136,7 @@ def test_cron_edits_preserve_inventory_order(isolated):
 
 
 def test_backup_during_writer_rollback_contains_only_committed_rows(tmp_path):
-    from nullion.runtime_persistence import _snapshot_runtime_sqlite, _backup_path_for
+    from nullion.runtime_database_backup import backup_runtime_database, backup_path_for
     database=tmp_path/'runtime.db'
     with sqlite3.connect(database) as conn:
         conn.execute('CREATE TABLE fixture(value TEXT)')
@@ -148,15 +148,15 @@ def test_backup_during_writer_rollback_contains_only_committed_rows(tmp_path):
             conn.execute('UPDATE fixture SET value=?',('new'*4000,));ready.set()
             time.sleep(.15);conn.rollback()
     thread=threading.Thread(target=writer);thread.start();assert ready.wait(2)
-    _snapshot_runtime_sqlite(database)
+    backup_runtime_database(database)
     thread.join(2);assert not thread.is_alive()
-    with sqlite3.connect(_backup_path_for(database,0)) as conn:
+    with sqlite3.connect(backup_path_for(database,0)) as conn:
         assert conn.execute('SELECT DISTINCT substr(value,1,3) FROM fixture').fetchall()==[('old',)]
         assert conn.execute('PRAGMA quick_check').fetchone()==('ok',)
 
 
 def test_backup_closes_handles_before_atomic_publish(tmp_path,monkeypatch):
-    from nullion.runtime_persistence import _snapshot_runtime_sqlite
+    from nullion.runtime_database_backup import backup_runtime_database
     database=tmp_path/'runtime.db'
     initial=sqlite3.connect(database);initial.execute('CREATE TABLE fixture(value TEXT)');initial.commit();initial.close()
     connect=sqlite3.connect;replace_path=Path.replace;open_handles=set()
@@ -170,8 +170,28 @@ def test_backup_closes_handles_before_atomic_publish(tmp_path,monkeypatch):
         assert not open_handles,'Publishing an open SQLite file fails on Windows'
         return replace_path(path,target)
     monkeypatch.setattr(sqlite3,'connect',tracked_connect);monkeypatch.setattr(Path,'replace',publish)
-    _snapshot_runtime_sqlite(database)
+    backup_runtime_database(database)
     assert not open_handles
+
+
+def test_update_backup_stays_beside_configured_checkpoint_symlink(tmp_path):
+    from nullion.runtime_database_backup import backup_runtime_database
+    from nullion.runtime_persistence import list_runtime_store_backups
+
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    database = storage / "data"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE fixture (value TEXT)")
+    checkpoint = tmp_path / "runtime.db"
+    try:
+        checkpoint.symlink_to(database)
+    except OSError:
+        pytest.skip("Checkpoint symlinks are unavailable")
+
+    assert backup_runtime_database(checkpoint) == tmp_path / "runtime.db.bak"
+    assert [row["restore_id"] for row in list_runtime_store_backups(checkpoint)] == ["0"]
+    assert not (storage / "data.bak").exists()
 
 
 @pytest.mark.parametrize('failure',['missing','invalid','swap'])
@@ -234,7 +254,7 @@ def test_tracker_reconciles_lost_lease_without_reclassifying_active_job(isolated
         start_check(isolated/'runtime.db',job,'owned',now=datetime.now(UTC)-timedelta(days=3))
         assert tracker_statuses(isolated/'runtime.db',[job])[job.id]['state']=='running'
     facts=tracker_statuses(isolated/'runtime.db',[job])[job.id]
-    assert facts['state']=='interrupted' and facts['consecutive_failures']==1
+    assert facts['state']=='interrupted' and facts['consecutive_failures']==0
     assert facts['incomplete_checks_24h']==1
     with sqlite3.connect(isolated/'runtime.db') as conn:
         assert conn.execute("SELECT status FROM cron_tracker_runs WHERE run_id='owned'").fetchone()==('interrupted',)
@@ -433,7 +453,8 @@ def test_legacy_orphan_is_terminalized_after_grace(isolated):
     first=tracker_statuses(isolated/'runtime.db',[job])[job.id]
     second=tracker_statuses(isolated/'runtime.db',[job])[job.id]
     assert first['state']==second['state']=='interrupted'
-    assert first['consecutive_failures']==second['consecutive_failures']==1
+    assert first['consecutive_failures']==second['consecutive_failures']==0
+    assert first['incomplete_checks_24h']==second['incomplete_checks_24h']==1
 
 
 @pytest.mark.parametrize("answer", [

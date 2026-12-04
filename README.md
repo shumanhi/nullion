@@ -146,8 +146,8 @@ itself grant account-level messaging access.
 
 ## Updates and help
 
-See [release highlights](docs/releases/v0.12.0.md) for browser, report, and
-scheduled-work improvements in v0.12.0.
+See [release highlights](docs/releases/v0.12.1.md) for more reliable research,
+scheduled reports, and chat delivery in v0.12.1.
 
 Update an installed copy to the latest release:
 

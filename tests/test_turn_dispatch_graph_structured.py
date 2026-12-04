@@ -85,7 +85,21 @@ def test_turn_dispatch_waits_only_on_model_structured_follow_up():
     assert decision.reason == "model_structured_follow_up"
     request_payload = json.loads(model.calls[0]["messages"][0]["content"][0]["text"])
     assert request_payload["active_requests"][0]["user_request"] == "https://example.com を .pdf で保存"
-    assert request_payload["allowed_effects"] == ["continue", "revise", "interrupt"]
+    assert request_payload["allowed_effects"] == ["continue", "revise", "interrupt", "background_follow_up"]
+
+
+def test_new_related_result_keeps_typed_parent_without_continuing_its_goal():
+    model = StructuredDispatchModel(relationship="follow_up", effect="background_follow_up")
+    decision = route_turn_dispatch_with_context(
+        "同じような別の展示も探して。",
+        active_turn_ids=("turn-1",),
+        active_turn_texts=("この展示はまだ開催されていますか？",),
+        model_client=model,
+    )
+    assert decision.disposition.value == "background_follow_up"
+    assert decision.dependency_turn_ids == ("turn-1",)
+    assert decision.reason == "model_structured_background_follow_up"
+    assert len(model.calls) == 1
 
 
 def test_turn_dispatch_does_not_attach_generic_compact_reply_without_structured_evidence():

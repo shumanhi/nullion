@@ -149,3 +149,27 @@ def test_browser_continuation_preserves_exact_action_url_across_bounded_context(
     for view in (history, code_mode["observations"][0]["output"]):
         assert view["completion_scope"] == "tool_step"
         assert view["strategy"]["continuation"]["native_step"] == action
+
+
+
+def test_large_single_listing_item_history_keeps_exact_live_page_and_record_indexes():
+    from nullion.source_context_projection import compact_native_page_history
+
+    home = 'https://example.test/'
+    items = [{'title': f'Update {i}', 'url': f'{home}story/{i}', 'source_page_url': home, 'source_index': i,
+              'compact_text': 'Additional content ' * 800} for i in range(20)]
+    output = {'result_kind': 'browser_page_collection', 'pages': [{'page_url': home, 'requested_url': home,
+        'read_kind': 'items', 'status': 'completed', 'atomic_item_capture': True, 'listing_candidate_capture': True}],
+        'items': items, 'documents': [], 'details': [], 'source_record_collections': [
+            {'path': ['items'], 'identity_fields': ['source_page_url', 'source_index']}]}
+    compact = compact_native_page_history(output, max_chars=1100)
+    assert compact['pages'] == [{**output['pages'][0], 'item_count': len(compact['items'])}]
+    assert 3 <= len(compact['items']) < len(items)
+    for row, original in zip(compact['items'], items):
+        assert row == {key: original[key] for key in ('title', 'url', 'source_page_url', 'source_index')}
+    assert compact['history_projection']['complete'] is False
+    output['verified_pages'] = [{'source_url': home, 'observed_records': []}]
+    assert compact_native_page_history(output, max_chars=1100) is None
+    del output['verified_pages']
+    output['pages'][0]['listing_candidate_capture'] = False
+    assert compact_native_page_history(output, max_chars=1100) is None

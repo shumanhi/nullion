@@ -23,7 +23,10 @@ def history(store, *, conversation='telegram:202', workspace='workspace_admin', 
 def jobs(monkeypatch):
     records = {'watch-a': SimpleNamespace(name='Sensor watcher', workspace_id='workspace_admin'),
                'other': SimpleNamespace(name='Other watcher', workspace_id='workspace_other')}
-    monkeypatch.setattr('nullion.crons.get_cron', records.get)
+    def get_cron(ident, *, refresh_next_runs):
+        assert refresh_next_runs is False
+        return records.get(ident)
+    monkeypatch.setattr('nullion.crons.get_cron', get_cron)
     return records
 
 
@@ -99,6 +102,23 @@ def test_guard_failure_has_action_appropriate_fallback_and_no_recovery_widening(
     assert _maybe_widen_scope_after_repeated_tool_failure({}, result=denied, tool_registry=object(),
         tool_results=[denied], tool_recovery_scopes_attempted=[]) is None
     assert scheduler_deletion_failure_reply([denied, ToolResult('ok', 'toggle_cron', 'completed', {})]) is None
+
+
+def test_exact_approval_still_requires_a_current_owned_target(jobs):
+    def classify(**kwargs):
+        pytest.fail("An exact approved continuation must not reclassify consent")
+
+    for target in ("watch-a", "other", "missing"):
+        result = scheduler_deletion_guard_result(
+            ToolInvocation("approved", "delete_cron", "telegram:202", {"id": target}),
+            user_message="1",
+            model_client=SimpleNamespace(create=classify),
+            exact_approval_resume=True,
+        )
+        if target == "watch-a":
+            assert result is None
+        else:
+            assert result.output["reason"] == "scheduler_delete_target_unverified"
 
 
 def test_missing_model_and_store_errors_return_named_safe_failure(jobs):

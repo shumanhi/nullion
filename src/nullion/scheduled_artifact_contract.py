@@ -81,6 +81,12 @@ def scoped_deliverables(state):
     return ()
 
 
+def sourced_scheduled_report(state):
+    flow = state.get("tool_flow_context") or {}
+    target = flow.get("artifact_focus_min_source_results")
+    return flow.get("scheduled_task_run") is True and type(target) is int and target > 0
+
+
 def single_html_report_role(state):
     flow = state.get("tool_flow_context") or {}
     if not flow.get("scheduled_task_run"):

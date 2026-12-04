@@ -81,10 +81,14 @@ def test_native_image_code_mode_delivers_original_png_without_browser_navigation
                 response['content'][0]['id']='image-program-'+str(self.phase)
                 return response
             if self.phase == 1:
-                return call("request_tool_scope", {"capabilities": ["local_files", *(['image_generation'] if provider_failure else [])],
+                scope = {"capabilities": ["local_files", *(['image_generation'] if provider_failure else [])],
                     "tool_names": ["image_render", *(['image_generate'] if provider_failure else []), *(['a9'] if action_pending else [])],
                     "required_tool_names": ["image_generate" if provider_failure else "image_render", *(['a9'] if action_pending else [])],
-                    "artifact_extensions": [".png"]})
+                    "artifact_extensions": [".png"]}
+                if not provider_failure and not action_pending:
+                    scope["required_outcomes"] = [{"id": "image", "kind": "artifact",
+                        "description": "Deliver the rendered PNG"}]
+                return call("request_tool_scope", scope)
             if provider_failure and self.phase == 2:
                 return program({'tool_names':['image_generate'],'code':"call_tool('image_generate', {})"})
             if self.phase == 2 + int(provider_failure):
@@ -94,6 +98,14 @@ def test_native_image_code_mode_delivers_original_png_without_browser_navigation
                 return program({"tool_names": ["image_render"], "code":
                     "call_tool('image_render', " + json.dumps({"card_pages": [page], "output_path": str(self.path)}) + ")"})
             assert self.phase == 3 + int(provider_failure), "No repeated screenshot/inspection/authoring rounds"
+            ready = [block['text'] for message in kw['messages'] for block in message.get('content', [])
+                if isinstance(block, dict) and block.get('type') == 'text'
+                and block['text'].startswith('Runtime attachment candidate (current producer receipt):')]
+            if not provider_failure and not action_pending:
+                receipt, = ready
+                assert '"artifact_outcome_id": "image"' in receipt and self.path.name in receipt
+            else:
+                assert not ready
             assert any(b.get("type") == "image" for m in kw["messages"] for b in m.get("content", []) if isinstance(b, dict))
             return text(self.caption + "\n\nMEDIA:" + str(self.path))
     model = Model()
@@ -177,6 +189,179 @@ def test_native_image_code_mode_delivers_original_png_without_browser_navigation
                     assert 'image_render' in repaired[0]['output']['required_tool_names']
     assert sum(samples) / len(samples) < 6 and max(samples) < 9, samples
     record_property(surface + "_mean_seconds", sum(samples) / len(samples))
+
+
+def test_verified_png_closes_unused_text_writer_through_web(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.image_render import build_handler, input_schema
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, _build_file_write_handler
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text, call
+    from tests.workflow_provider_protocol import is_tool_scope_request, workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv("NULLION_CHAT_STARTUP_WARMUP", "0")
+    monkeypatch.setenv("NULLION_BUILDER_ENABLED", "0")
+    _chromium(monkeypatch)
+    conversation = "web:verified-visual"
+    root = artifact_root_for_principal(conversation)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "visual.png"
+    registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
+    native_render = build_handler(tmp_path, [tmp_path])
+    receipts = []
+
+    def render(invocation):
+        result = native_render(invocation)
+        receipts.append(result)
+        return result
+
+    registry.register(ToolSpec("image_render", "Render a PNG", ToolRiskLevel.MEDIUM,
+        ToolSideEffectClass.WRITE, False, 30, input_schema=input_schema(),
+        capability_tags=("local_files",), produced_artifact_extensions=(".png",)), render)
+    registry.register(ToolSpec("file_write", "Write text files", ToolRiskLevel.MEDIUM,
+        ToolSideEffectClass.WRITE, False, 20, produced_artifact_extensions=(".txt",)),
+        _build_file_write_handler(tmp_path, allowed_roots=[tmp_path]))
+
+    class Model:
+        phase = 0
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs):
+                return protocol
+            if is_tool_scope_request(kwargs):
+                return text('{"capabilities":[],"confidence":1}')
+            self.phase += 1
+            names = ["image_render", "file_write"]
+            if self.phase == 1:
+                return call("request_tool_scope", {"capabilities": ["local_files"], "tool_names": names,
+                    "required_tool_names": names, "artifact_extensions": [".png"], "required_outcomes": [
+                        {"id": "visual", "kind": "artifact", "description": "画像を一枚添付する"}]})
+            if self.phase == 2:
+                return call("image_render", {"output_path": str(path), "card_pages": [
+                    {"title": "週末", "cards": [{"heading": "予定", "text": "十時"}]}]})
+            if self.phase == 3:
+                saved, = receipts
+                reply = call("request_tool_scope", {"capabilities": [], "outcome_updates": [{
+                    "id": "visual", "status": "verified", "evidence": [{
+                        "invocation_id": saved.invocation_id, "json_pointer": "/artifact_path", "value": str(path)}]}]})
+                reply["content"][0]["id"] = "close-visual-proof"
+                return reply
+            if self.phase == 4 and kwargs.get("tools"):
+                return call("file_write", {"path": str(root / "sidecar.txt"), "content": "Unrequested"})
+            return text("画像を添付しました。")
+
+    model = Model()
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+        response = client.post("/api/chat", json={"text": "この予定を一枚の画像にして。", "conversation_id": conversation})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        artifact, = result["artifacts"]
+        download = client.get(artifact["url"])
+        assert download.status_code == 200 and download.content == path.read_bytes()
+        assert download.content.startswith(b"\x89PNG\r\n\x1a\n")
+    turns = runtime.store.list_recent_conversation_events(conversation, event_type="conversation.chat_turn")
+    turn = turns[-1]
+    assert turn["response_fulfilled"] is True, turn
+    results = turn["tool_results"]
+    assert not any(row["tool_name"] == "file_write" for row in results), results
+    assert any(row["output"].get("retired_auxiliary_artifact_tools") == ["file_write"] for row in results), results
+    assert not (root / "sidecar.txt").exists()
+    assert model.phase == 4
+
+
+@pytest.mark.parametrize("replace_after_write,reject_citation,require_csv,produce_files",
+    [(False, False, True, True), (True, False, True, True), (False, True, True, True),
+     (True, False, False, True), (False, False, False, True), (False, False, True, False)])
+def test_caption_timeout_delivers_completed_subset_of_requested_files(
+    tmp_path, monkeypatch, replace_after_write, reject_citation, require_csv, produce_files,
+):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, _build_file_write_handler
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text, call
+    from tests.workflow_provider_protocol import is_tool_scope_request, workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv("NULLION_CHAT_STARTUP_WARMUP", "0")
+    monkeypatch.setenv("NULLION_BUILDER_ENABLED", "0")
+    conversation = "web:partial-file-timeout"
+    root = artifact_root_for_principal(conversation)
+    root.mkdir(parents=True, exist_ok=True)
+    completed = {"result.txt": "確定したテキスト 37", "result.md": "# 確定した概要 42"}
+    extensions = [".txt", ".md", *([".csv"] if require_csv else [])]
+    registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
+    registry.register(ToolSpec("file_write", "Write files", ToolRiskLevel.MEDIUM, ToolSideEffectClass.WRITE,
+        False, 20, produced_artifact_extensions=tuple(extensions)),
+        _build_file_write_handler(tmp_path, allowed_roots=[tmp_path]))
+
+    class Model:
+        phase = 0
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs):
+                return protocol
+            if is_tool_scope_request(kwargs):
+                return text('{"capabilities":[],"confidence":1}')
+            self.phase += 1
+            if self.phase == 1:
+                return call("request_tool_scope", {"capabilities": ["local_files"], "tool_names": ["file_write"],
+                    "required_tool_names": ["file_write"], "artifact_extensions": extensions, "required_outcomes": [
+                        {"id": key, "kind": "artifact", "description": key}
+                        for key in ["text", "markdown", *(["table"] if require_csv else [])]]})
+            if self.phase == 2 and produce_files:
+                files = {**completed, "internal.json": '{"working":true}'}
+                blocks = []
+                for index, (name, content) in enumerate(files.items()):
+                    block = call("file_write", {"path": str(root / name), "content": content})["content"][0]
+                    blocks.append({**block, "id": f"write-{index}"})
+                return {"stop_reason": "tool_use", "content": blocks}
+            if reject_citation and self.phase == 3:
+                receipt = call("request_tool_scope", {"capabilities": [], "outcome_updates": [{
+                    "id": "text", "status": "verified", "evidence": [{"invocation_id": "non-native",
+                        "json_pointer": "/artifact_path", "value": str(root / "result.txt")}]}]})
+                receipt["content"][0]["id"] = "bad-citation"
+                return receipt
+            if replace_after_write and self.phase == 3:
+                (root / "result.md").write_text("# 置き換えられたバージョン")
+            raise TimeoutError("scripted model timeout after native writes")
+
+    model = Model()
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+        prompt = "結果をTXT、Markdown、CSVの3形式で添付してください。" if require_csv else "結果をTXTとMarkdownで添付してください。"
+        reply = client.post("/api/chat", json={"text": prompt, "conversation_id": conversation})
+        assert reply.status_code == 200, reply.text
+        data = reply.json()
+        expected = ({"result.txt"} if replace_after_write else set(completed)) if produce_files else set()
+        assert {row["name"] for row in data["artifacts"]} == expected, data
+        incomplete = not produce_files or require_csv or replace_after_write
+        if incomplete:
+            assert "timed out" in data["text"], data
+        for row in data["artifacts"]:
+            download = client.get(row["url"])
+            assert download.status_code == 200 and download.content == completed[row["name"]].encode()
+            assert row["url"].startswith("/api/artifacts/verified-")
+        if produce_files:
+            if incomplete:
+                assert "remaining files" in data["text"], data
+            text_attachment = next(row for row in data["artifacts"] if row["name"] == "result.txt")
+            (root / "result.txt").write_text("レスポンス送信後に変更")
+            assert client.get(text_attachment["url"]).status_code == 404
+    turn = runtime.store.list_recent_conversation_events(conversation, event_type="conversation.chat_turn")[-1]
+    if incomplete:
+        assert turn["response_fulfilled"] is False
+    writes = [r for r in turn["tool_results"] if r["tool_name"] == "file_write" and r["status"] == "completed"]
+    assert len(writes) == (3 if produce_files else 0)
+    assert not (root / "result.csv").exists()
+    rejected = any(r["output"].get("outcome_validation_errors") for r in turn["tool_results"]
+                   if r["tool_name"] == "request_tool_scope")
+    assert rejected is reject_citation
 
 
 def test_image_layout_contrast_bounds_and_scale_match_rendered_pixels(tmp_path, monkeypatch):

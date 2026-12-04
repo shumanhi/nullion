@@ -74,3 +74,29 @@ def search_batch(invocation, single_search):
             failure_scope='tool' if any(row.get('failure_scope') == 'tool' for row in outcomes) else 'invocation')
     return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed' if completed else 'failed', output,
         None if completed else 'The requested searches could not be completed.')
+
+
+def query_diagnostics(output):
+    """Return bounded provider failure diagnostics without queries or provider messages."""
+    if not isinstance(output, dict) or output.get('result_kind') != 'public_search_results':
+        return []
+    rows = output.get('query_outcomes')
+    if not isinstance(rows, list):
+        return []
+    reasons = {'web_search_failed', 'no_usable_search_results', 'source_timeout', 'request_cancelled'}
+    errors = []
+    for row in rows[:6]:
+        if not isinstance(row, dict) or row.get('status') == 'completed':
+            continue
+        index = row.get('query_index')
+        if type(index) is not int or not 0 <= index < 6:
+            continue
+        item = {'query_index': index}
+        if isinstance(reason := row.get('reason'), str) and reason in reasons:
+            item['reason'] = reason
+        if type(code := row.get('status_code')) is int and 100 <= code <= 599:
+            item['status_code'] = code
+        if row.get('failure_scope') in ('invocation', 'tool'):
+            item['failure_scope'] = row['failure_scope']
+        errors.append(item)
+    return errors

@@ -12,7 +12,7 @@ import pytest
 from tests.e2e.test_live_stage_web_matrix import live_web, _submit, _turns, catalogue
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get('NULLION_LIVE_STAGE_E2E') != '1' or not os.environ.get('NULLION_LIVE_CRON_REPLAY_FILE'),
+    os.environ.get('NULLION_LIVE_STAGE_E2E') != '1',
     reason='Explicit stage-only saved-task replay required')
 
 
@@ -33,10 +33,27 @@ def _transport_caption_and_paths(reply):
     return caption, paths
 
 
-@pytest.mark.parametrize('kind', ['email', 'imax', 'events', 'social'])
+@pytest.mark.parametrize('kind', ['email', 'imax', 'events', 'social', 'source-handoff'])
 def test_live_saved_cron_finishes_remaining_work_and_persists_evidence(live_web, kind, request):
     page, frames, errors, database, conversation, base = live_web
-    source = json.loads(Path(os.environ['NULLION_LIVE_CRON_REPLAY_FILE']).read_text())[kind]
+    if kind == 'source-handoff':
+        source = {
+            'schedule': '0 0 1 1 *',
+            'task': ('Use browser_read_pages to read these two public sources in one batch: '
+                     'https://www.iana.org/help/example-domains and https://www.rfc-editor.org/rfc/rfc6761.html . '
+                     'Explain what IANA and RFC 6761 say about reserved example domains. '
+                     'Write one self-contained HTML report with a main heading, one section per source, '
+                     'one concrete finding and an exact source link per section. Attach the HTML report.'),
+            'artifact_delivery_options': {'requires_attachment_delivery': True, 'required_artifact_extensions': ['.html'],
+                                          'artifact_deliverables': [{'role': 'file', 'extension': '.html', 'required': True}],
+                                          'required_artifact_content_tokens': ['IANA', 'RFC 6761'],
+                                          'artifact_focus_min_source_results': 2, 'doctor_monitoring_enabled': False},
+        }
+    else:
+        replay_file = os.environ.get('NULLION_LIVE_CRON_REPLAY_FILE')
+        if not replay_file:
+            pytest.skip('Explicit captured saved task required')
+        source = json.loads(Path(replay_file).read_text())[kind]
     name = 'Scheduled replay ' + kind + ' ' + uuid4().hex[:8]
     response = page.request.post(base + '/api/crons', data={
         'name': name, 'schedule': source['schedule'], 'schedule_timezone': source.get('schedule_timezone'), 'enabled': False,
@@ -46,6 +63,8 @@ def test_live_saved_cron_finishes_remaining_work_and_persists_evidence(live_web,
     job = response.json()['job']
     request.node._nullion_saved_background_execution = {'cron_id': job['id'], 'terminal': False}
     assert job['schedule'] == source['schedule']
+    if kind == 'source-handoff':
+        assert job['artifact_delivery_options']['artifact_focus_min_source_results'] == 2
     if source.get('schedule_timezone'):
         assert job['schedule_timezone'] == source['schedule_timezone'], job
     output = Path(os.environ['NULLION_LIVE_EVIDENCE_DIR']) / ('saved-cron-' + kind)
@@ -98,6 +117,12 @@ def test_live_saved_cron_finishes_remaining_work_and_persists_evidence(live_web,
             assert not terminal.get('alert_delivery_decision'), terminal
             assert all(row['status'] == 'completed' for row in terminal['tool_results']), terminal
         tools = terminal['tool_results']
+        if kind == 'source-handoff':
+            assert any(row['tool_name'] == 'browser_read_pages' and row['status'] == 'completed' for row in tools), tools
+            model_rounds = [row for row in rows if row['event_type'] == 'conversation.model_timing'
+                            and row.get('cron_run_id') == terminal['cron_run_id']]
+            assert any(row.get('scheduled_artifact_handoff_reason') == 'scheduled_artifact_source_target'
+                       for row in model_rounds), model_rounds
         if kind == 'email':
             assert any(row['tool_name'] == 'calendar_list' and row['status'] == 'completed' for row in tools), terminal
             assert any(row['tool_name'] == 'email_read' and row['status'] == 'completed' for row in tools), terminal

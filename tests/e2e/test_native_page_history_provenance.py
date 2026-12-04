@@ -82,13 +82,20 @@ def test_large_native_page_read_retains_facts_without_research_replay(tmp_path,m
                             {'invocation_id':read['invocation_id'],'json_pointer':'/documents/0/truncated',
                              'value':False}]}]})
             if read_kind=='detail':
-                payload = next(json.JSONDecoder().raw_decode(block['content'][0]['text'])[0]
-                    for message in reversed(kw['messages']) for block in message.get('content', [])
-                    if isinstance(block, dict) and block.get('tool_use_id')=='browser_read_pages-id')
-                return call('present_research_answer', {'answer':heading+'\n'+url,'outcome_updates':[
-                    {'id':'selected','status':'verified','evidence':[{
-                        'invocation_id':payload['invocation_id'],'json_pointer':'/details/0/title','value':heading,
-                    }]},
+                blocks = [block for message in kw['messages'] for block in message.get('content', [])]
+                packet = next(block['text'] for block in blocks
+                    if block.get('text', '').startswith('Retained native document evidence'))
+                assert all(block.get('type') != 'tool_result' for block in blocks)
+                records = [record for view in json.loads(packet.splitlines()[-2])
+                           for record in view.get('detail_records', ())]
+                assert [record['source_url'] for record in records] == [base + path for path in paths]
+                assert all(record['fields']['title']['value'] == heading for record in records)
+                selected = records[0]
+                citation = selected['opened_source_evidence_ref']
+                return call('present_research_answer', {'answer': f'{heading}\n[[{citation}]]', 'outcome_updates': [
+                    {'id': 'selected', 'status': 'verified',
+                     'evidence': [{'evidence_ref': selected['fields']['title']['evidence_ref']}]},
+                    {'id': 'source', 'status': 'verified', 'evidence': [{'evidence_ref': citation}]},
                 ]})
             return text('照明 37 / Lámpara 37 — 988\n'+url)
     model=Model();registry=ToolRegistry();register_browser_tools(registry,model_client_getter=lambda:model)
@@ -202,7 +209,7 @@ def test_code_mode_scoped_read_remains_visible_through_citation_repair(tmp_path,
                 assert reference['observed_text'] == observed
                 self.saw_native_reference = True
                 self.evidence = {'evidence_ref': 'E0000000000000000' if invalid_citation else reference['evidence_ref']}
-            assert self.phase == 3 or (invalid_citation and self.phase == 4)
+            assert self.phase == 3
             return call('present_research_answer', {'answer': observed, 'outcome_updates': [
                 {'id': 'seats', 'status': 'verified', 'evidence': [self.evidence]}]})
 
@@ -219,7 +226,14 @@ def test_code_mode_scoped_read_remains_visible_through_citation_repair(tmp_path,
             assert turn['response_fulfilled'] is not invalid_citation
             assert sum(r['tool_name'] == read_tool for r in turn['tool_results']) == 1
             assert hits == ['/show'] and model.saw_native_reference
-            assert model.phase == (4 if invalid_citation else 3)
+            assert model.phase == 3
+            rejections = runtime.store.list_recent_conversation_events(
+                conversation, event_type='conversation.research_citation_rejected')
+            if invalid_citation:
+                [rejection] = rejections
+                assert rejection['resolution'] == 'published_grounded_partial'
+            else:
+                assert not rejections
     finally:
         registry.run_cleanup_hooks()
         site.shutdown()

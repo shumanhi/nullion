@@ -184,7 +184,7 @@ def selected_request_context(store, turn, workspace_id):
 
     approval_lookup = getattr(store, 'get_approval_request', None)
     selected, seen, identity, truncated = [], set(), parent, False
-    reference_only = disposition == 'interrupt'
+    reference_only = disposition in {'interrupt', 'background_follow_up'}
     original = getattr(turn, 'user_message', None) if reference_only else None
     text_truncated, remaining = False, 12000
     for _ in range(8):
@@ -217,7 +217,7 @@ def selected_request_context(store, turn, workspace_id):
         relationship = getattr(ancestor,'disposition',None)
         if relationship not in {'continue','revise','background_follow_up','interrupt'}:
             break
-        if relationship == 'interrupt':
+        if relationship in {'interrupt', 'background_follow_up'}:
             reference_only = True
         identity = ancestor.parent_turn_id
         if not identity:

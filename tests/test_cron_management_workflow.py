@@ -11,7 +11,8 @@ import pytest
 
 from nullion import crons
 from nullion.crons import CronJob, CronScheduler, add_cron, get_cron, list_crons, load_crons, remove_cron, save_crons, toggle_cron, update_cron
-from nullion.runtime_persistence import restore_sqlite_auxiliary_rows_from_candidates, save_runtime_store
+from nullion.runtime_database_backup import backup_runtime_database
+from nullion.runtime_persistence import restore_runtime_store_backup, restore_sqlite_auxiliary_rows_from_candidates, save_runtime_store
 from nullion.runtime_store import RuntimeStore
 
 
@@ -309,6 +310,22 @@ def test_implicit_empty_cron_save_is_blocked_but_remove_can_clear_last_job(cron_
     assert load_crons() == []
 
 
+def test_cron_delete_tool_leaves_unrelated_future_schedule_intact(cron_db_path):
+    from nullion.tools import ToolInvocation, _build_delete_cron_handler
+
+    target = add_cron("Remove", "0 0 * * *", "Remove only this job")
+    keep = add_cron("Keep", "*/5 * * * *", "Keep this job")
+    keep.next_run = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    save_crons([keep])
+    delete = _build_delete_cron_handler()
+    result = delete(ToolInvocation("delete-fixture", "delete_cron", "web:operator", {"id": target.id}))
+    assert result.status == "completed", result
+    assert get_cron(target.id, refresh_next_runs=False) is None
+    retained = get_cron(keep.id, refresh_next_runs=False)
+    assert retained.next_run == keep.next_run
+    assert retained._persisted_updated_at == keep._persisted_updated_at
+
+
 def test_deleted_cron_is_not_resurrected_by_stale_save(cron_db_path) -> None:
     keep = CronJob(
         id="keep-cron",
@@ -327,7 +344,13 @@ def test_deleted_cron_is_not_resurrected_by_stale_save(cron_db_path) -> None:
     save_crons([keep, deleted])
     stale_snapshot = load_crons()
 
+    keep_row = "SELECT payload, updated_at FROM reminders_crons WHERE collection='cron_jobs' AND item_key='keep-cron'"
+    with sqlite3.connect(cron_db_path) as conn:
+        before = conn.execute(keep_row).fetchone()
     assert remove_cron("deleted-cron") is True
+    assert remove_cron("deleted-cron") is False
+    with sqlite3.connect(cron_db_path) as conn:
+        assert conn.execute(keep_row).fetchone() == before
     with pytest.raises(RuntimeError):
         save_crons(stale_snapshot)
 
@@ -358,6 +381,19 @@ def test_stale_cron_save_does_not_revert_newer_same_id_update(cron_db_path) -> N
     assert updated is not None
     assert updated.task == "new task"
     assert updated.enabled is False
+
+
+def test_stale_cron_save_does_not_restore_job_absent_from_restored_database(cron_db_path) -> None:
+    save_runtime_store(RuntimeStore(), cron_db_path)
+    backup_runtime_database(cron_db_path)
+    job = add_cron("Planification", "0 * * * *", "確認してください。", enabled=False)
+    stale_job = get_cron(job.id)
+
+    restore_runtime_store_backup(cron_db_path)
+
+    with pytest.raises(RuntimeError, match="changed during this update"):
+        save_crons([stale_job])
+    assert get_cron(job.id) is None
 
 
 def test_cron_crud_persists_workspace_and_delivery_metadata(cron_db_path) -> None:

@@ -21,10 +21,11 @@ class CodeModeSessionMissing(ValueError):
 
 
 class SessionJournal:
-    def __init__(self, state):
+    def __init__(self, state, *, sqlite_timeout: float = 10):
         self.owner = [state.get('principal_id', ''), state.get('conversation_id', ''), hashlib.sha256(state.get('user_message', '').encode()).hexdigest()]
         store = state.get('runtime_store')
         self.store = store
+        self.sqlite_timeout = sqlite_timeout
         if store is not None:
             if not hasattr(store, '_code_mode_sessions'):
                 store._code_mode_sessions = {}
@@ -43,7 +44,7 @@ class SessionJournal:
     def _connection(self):
         from nullion.sqlite_connections import sqlite_connection
         migrated = list(self.memory.items())
-        with sqlite_connection(str(self.path), timeout=10) as conn:
+        with sqlite_connection(str(self.path), timeout=self.sqlite_timeout) as conn:
             self._table(conn)
             for identity, record in migrated:
                 # Existing durable claims win, including another worker's

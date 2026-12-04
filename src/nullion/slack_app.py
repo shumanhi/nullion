@@ -19,6 +19,7 @@ from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_fa
 from nullion.events import make_event
 from nullion.latency_phases import record_surface_latency_timing
 from nullion.messaging_adapters import (
+    VerifiedUploadChanged,
     DeliveryContract,
     MessagingAdapterConfigurationError,
     MessagingAdapterDependencyError,
@@ -53,7 +54,10 @@ from nullion.turn_relationship_evidence import has_structured_turn_relationship_
 from nullion.users import resolve_messaging_user
 
 
-from nullion.delivery_acknowledgement import UnconfirmedDelivery, deliver_attachment_batch, send_error_replay_safety
+from nullion.delivery_acknowledgement import (
+    UnconfirmedDelivery, check_delivery_boundary, deliver_attachment_batch,
+    delivery_boundary_check, send_error_replay_safety,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -400,6 +404,7 @@ async def send_slack_platform_delivery(
     principal_id: str | None = None,
     message_only: bool = False,
     exact_artifact_paths: tuple[str, ...] | None = None,
+    verified_artifact_digests: dict[str, str] | None = None,
 ) -> bool:
     """Send a platform delivery to Slack, uploading any MEDIA artifacts."""
     if not bot_token or not channel:
@@ -408,6 +413,14 @@ async def send_slack_platform_delivery(
         from slack_sdk.web.async_client import AsyncWebClient
 
         client = AsyncWebClient(token=bot_token)
+        if delivery_boundary_check.get() is not None and hasattr(client, 'files_completeUploadExternal'):
+            complete_upload = client.files_completeUploadExternal
+
+            async def complete_scheduled_upload(**options):
+                check_delivery_boundary()
+                return await complete_upload(**options)
+
+            client.files_completeUploadExternal = complete_scheduled_upload
 
         async def _send_text(reply_text: str) -> bool:
             await _post_slack_message_with_plain_fallback(
@@ -425,6 +438,7 @@ async def send_slack_platform_delivery(
             principal_id=principal_id,
             delivery_contract=DeliveryContract.message_only() if message_only else None,
             exact_artifact_paths=exact_artifact_paths,
+            verified_artifact_digests=verified_artifact_digests,
             send_text=_send_text,
             send_attachments=lambda initial_comment, paths: _upload_slack_reply_files(
                 client,
@@ -433,10 +447,8 @@ async def send_slack_platform_delivery(
                 initial_comment=_format_slack_reply(initial_comment or "") or None,
             ),
         )
-        if result.unconfirmed is not None:
-            raise result.unconfirmed
-        return result.ok
-    except UnconfirmedDelivery:
+        return result.require_delivery_acknowledgement()
+    except (UnconfirmedDelivery, VerifiedUploadChanged):
         raise
     except Exception:
         logger.warning("Slack platform delivery failed", exc_info=True)
@@ -687,9 +699,19 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
         native_markdown = getattr(turn_result, "native_table_markdown", None) if not artifact_paths else None
         table_state = getattr(turn_result, "table_delivery_state", None)
         table_reply = bool(native_markdown) or table_state is not None
-        reply_already_sent = not table_reply and bool(getattr(turn_result, "reply_already_sent", False))
+        hard_limit_card = getattr(turn_result, "hard_limit_control", None)
+        reply_already_sent = not (table_reply or hard_limit_card) and bool(getattr(turn_result, "reply_already_sent", False))
         delivered_ts = None
         native_sent = False
+
+        async def _send_control(text: str) -> str | None:
+            response = await guarded_say(_format_slack_reply(text), **topic)
+            if not _slack_response_ok(response):
+                return None
+            control_id = _slack_response_field(response, "ts")
+            if not control_id:
+                raise UnconfirmedDelivery()
+            return control_id
 
         async def _send_text(reply_source: str) -> bool:
             nonlocal delivered_ts, native_sent
@@ -765,7 +787,7 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
             return True
 
         result = await execute_platform_reply_delivery(
-            turn_result.reply,
+            turn_result.reply_without_hard_limit_control if hard_limit_card else turn_result.reply,
             channel="slack",
             tool_results=getattr(turn_result, "tool_results", ()),
             target_id=working_channel,
@@ -776,10 +798,13 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
             message_id=ingress.message_id,
             delivered_message_id=(lambda: delivered_ts) if table_reply else None,
             delivered_reply_text=(lambda: native_markdown if native_sent else None) if native_markdown else None,
+            hard_limit_control=hard_limit_card,
+            delivery_topic_id=ingress.delivery_topic_id,
+            send_control=_send_control if hard_limit_card else None,
             reply_already_sent=reply_already_sent,
             publication_gate=turn_registration.publication_gate,
             send_text=_send_text,
-            finalize_stream=None if table_reply else text_streamer.finish,
+            finalize_stream=None if table_reply or hard_limit_card else text_streamer.finish,
             send_attachments=lambda initial_comment, paths: _upload_slack_reply_files(
                 delivery_client,
                 channel=working_channel,

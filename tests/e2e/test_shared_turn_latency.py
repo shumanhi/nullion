@@ -13,11 +13,12 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1', reason='Docker E2E')
 
 
-def test_telegram_completion_persists_incremental_turns_while_snapshots_coalesce(tmp_path, monkeypatch, record_property):
+def test_telegram_plain_turns_persist_without_full_snapshot_even_under_lock(tmp_path, monkeypatch, record_property):
     from telegram import Bot, Chat, Message, Update, User
     from nullion import telegram_app, runtime_checkpoints
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.config import load_settings
+    from nullion.runtime import bootstrap_persistent_runtime
     from nullion.runtime_persistence import runtime_store_file_lock, load_runtime_store
     from nullion.telegram_transport import build_telegram_bot
     from nullion.tools import ToolRegistry
@@ -25,6 +26,7 @@ def test_telegram_completion_persists_incremental_turns_while_snapshots_coalesce
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text
     from tests.workflow_provider_protocol import workflow_provider_reply
     runtime = isolate(tmp_path, monkeypatch); runtime.active_tool_registry = ToolRegistry()
+    stale_writer = bootstrap_persistent_runtime(runtime.checkpoint_path)
     wire = TelegramWire(); original = wire.handle
     async def handle(request):
         if request.url.path.endswith('/sendChatAction'):
@@ -55,27 +57,71 @@ def test_telegram_completion_persists_incremental_turns_while_snapshots_coalesce
                 await asyncio.wait_for(service.on_message(Update(update_id=index,message=message),SimpleNamespace(bot=bot)),3)
                 samples.append(time.monotonic()-started)
                 assert not release.is_set() and len(wire.texts)==index
-            assert id(runtime) in runtime_checkpoints._CHECKPOINT_INFLIGHT
+            assert id(runtime) not in runtime_checkpoints._CHECKPOINT_INFLIGHT
     try:
         asyncio.run(run())
         assert sum(samples)/len(samples)<1 and max(samples)<1.5, samples
     finally:
         release.set(); owner.join(2)
-        deadline=time.monotonic()+8
-        while id(runtime) in runtime_checkpoints._CHECKPOINT_INFLIGHT and time.monotonic()<deadline:
-            time.sleep(.02)
+        assert runtime_checkpoints.wait_runtime_checkpoints(runtime, timeout=5)
     assert id(runtime) not in runtime_checkpoints._CHECKPOINT_INFLIGHT
-    deadline=time.monotonic()+5
-    while True:
-        restored=load_runtime_store(runtime.checkpoint_path)
-        turns=restored.list_recent_conversation_events('telegram:77',event_type='conversation.chat_turn')
-        if len(turns)==3: break
-        assert time.monotonic()<deadline, turns
-        time.sleep(.05)
+    stale_writer.checkpoint(force=True)
+    restored=load_runtime_store(runtime.checkpoint_path)
+    turns=restored.list_recent_conversation_events('telegram:77',event_type='conversation.chat_turn')
+    assert len(turns)==3
+    turn_ids={turn['turn_id'] for turn in turns}
+    assert turn_ids <= restored.conversation_turns.keys()
+    assert restored.get_conversation_head('telegram:77')['active_turn_id'] == turns[-1]['turn_id']
+    assert {row.payload['turn_id'] for row in restored.events
+            if row.event_type=='conversation.message_received'} == turn_ids
+    assert {row.details['turn_id'] for row in restored.audit_records
+            if row.action=='conversation.turn_recorded'} == turn_ids
     assert wire.texts == ['確認しました。']*3
     assert len(restored.list_conversation_ingress_ids('telegram:77'))==3
     record_property('mean_complete_handler_seconds',sum(samples)/len(samples))
     record_property('max_complete_handler_seconds',max(samples))
+
+
+def test_independent_reply_persists_clearing_a_previous_task_frame(tmp_path, monkeypatch):
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.conversation_runtime import ConversationBranch, ConversationBranchStatus
+    from nullion.platform_chat import PlatformChatRequest, run_platform_chat_request
+    from nullion.runtime_checkpoints import checkpoint_request_completion, wait_runtime_checkpoints
+    from nullion.runtime_persistence import load_runtime_store
+    from nullion.tools import ToolRegistry
+    from nullion.turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
+    from tests.e2e.test_checkpoint_and_stop_latency import frame, seed
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    runtime.active_tool_registry = ToolRegistry()
+    conversation_id = "web:fixture"
+    active = frame(conversation_id)
+    seed(runtime, active)
+    runtime.store.add_conversation_branch(ConversationBranch(
+        active.branch_id, conversation_id, ConversationBranchStatus.ACTIVE, active.source_turn_id,
+    ))
+    runtime.checkpoint(force=True)
+
+    class Provider:
+        def create(self, **kwargs):
+            return workflow_provider_reply(kwargs, completion=True) or text("確認しました。")
+
+    model = Provider()
+    response = run_platform_chat_request(runtime, PlatformChatRequest(
+        platform="web", conversation_id=conversation_id, text="別の話です。",
+        model_client=model, agent_orchestrator=AgentOrchestrator(model_client=model),
+        turn_dispatch_decision=TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL),
+    ))
+    assert response.text == "確認しました。"
+    assert runtime.store.get_active_task_frame_id(conversation_id) is None
+    assert not response.conversation_checkpoint_only
+    checkpoint_request_completion(
+        runtime, conversation_id=conversation_id, conversation_only=response.conversation_checkpoint_only,
+    )
+    assert wait_runtime_checkpoints(runtime, timeout=5)
+    assert load_runtime_store(runtime.checkpoint_path).get_active_task_frame_id(conversation_id) is None
 
 
 def test_initial_context_is_compact_and_keeps_user_context_on_real_web_api(tmp_path, monkeypatch, record_property):

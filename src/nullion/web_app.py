@@ -21,7 +21,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 import html as html_lib
 import inspect
 import json
@@ -163,6 +163,7 @@ from nullion.memory import (
 )
 from nullion.mini_agent_routing import should_keep_dag_plan_in_direct_turn, should_route_without_mini_agents
 from nullion.messaging_adapters import (
+    VerifiedUploadChanged,
     delivery_contract_for_turn,
     list_platform_delivery_receipts,
     messaging_file_allowed_roots,
@@ -9093,13 +9094,13 @@ function approvalActionsHtml(approvalId, toolName, detail, sessionAllowLabel = '
   const isWeb = approvalWebScopeFromContract(toolName, detail, forceWeb, requestKind);
   const host = approvalTargetHost(detail);
   if (approvalIsAgentTurnLimitExtension(toolName, requestKind)) {
-    const research = budgetKind === 'research';
-    const label = (number, fallback) => research ? `${number}. ${escHtml(displayChoices[number - 1] || fallback)}` : fallback;
+    const numbered = budgetKind === 'research' || displayChoices.length === 4;
+    const label = (number, fallback) => numbered ? `${number}. ${escHtml(displayChoices[number - 1] || fallback)}` : fallback;
     return `<div class="approval-actions">
-      <button class="card-btn primary" ${research ? 'data-budget-choice="1"' : ''} onclick="approveRequest('${approvalId}', this, 'limit_2x')">${label(1, research ? '2×' : '2x')}</button>
-      <button class="card-btn secondary" ${research ? 'data-budget-choice="2"' : ''} onclick="approveRequest('${approvalId}', this, 'limit_5x')">${label(2, research ? '5×' : '5x')}</button>
-      <button class="card-btn secondary" ${research ? 'data-budget-choice="3"' : ''} onclick="approveRequest('${approvalId}', this, 'limit_10x')">${label(3, research ? '10×' : '10x')}</button>
-      <button class="card-btn reject" ${research ? 'data-budget-choice="4"' : ''} onclick="rejectRequest('${approvalId}', this)">${label(4, research ? 'Stop' : 'Deny')}</button>
+      <button class="card-btn primary" ${numbered ? 'data-budget-choice="1"' : ''} onclick="approveRequest('${approvalId}', this, 'limit_2x')">${label(1, '2x')}</button>
+      <button class="card-btn secondary" ${numbered ? 'data-budget-choice="2"' : ''} onclick="approveRequest('${approvalId}', this, 'limit_5x')">${label(2, '5x')}</button>
+      <button class="card-btn secondary" ${numbered ? 'data-budget-choice="3"' : ''} onclick="approveRequest('${approvalId}', this, 'limit_10x')">${label(3, '10x')}</button>
+      <button class="card-btn reject" ${numbered ? 'data-budget-choice="4"' : ''} onclick="rejectRequest('${approvalId}', this)">${label(4, 'Stop')}</button>
     </div>`;
   }
   if (String(requestKind || '').trim() === 'terminal_destructive_action') {
@@ -20069,6 +20070,10 @@ def _web_artifact_delivery_notice(
     *,
     tool_results: list[ToolResult] | tuple[ToolResult, ...] | None = None,
 ) -> str:
+    from nullion.artifact_lifecycle import partial_artifact_delivery
+
+    if artifact_payloads and partial_artifact_delivery(tool_results or ()):
+        return _strip_web_media_directive_lines(text)
     email_notice = _web_completed_email_attachment_notice(tool_results, artifact_payloads)
     if email_notice is not None:
         return email_notice
@@ -20541,14 +20546,16 @@ def _store_web_agent_turn_limit_extension_approval(
     tool_results: list[ToolResult],
     required_attachment_extensions: tuple[str, ...] = (),
     conversation_turn_id: str | None = None,
+    limit_result=None,
+    principal_id: str | None = None,
 ) -> str | None:
     store = getattr(runtime, "store", None)
     if store is None:
         return None
     try:
-        from nullion.agent_turn_limits import store_budget_approval
+        from nullion.agent_turn_limits import store_hard_limit_approval
         resume_state = {"conversation_turn_id": conversation_turn_id} if conversation_turn_id else {}
-        return store_budget_approval(runtime, conversation_id=conversation_id,
+        return store_hard_limit_approval(runtime, result=limit_result, principal_id=principal_id, conversation_id=conversation_id,
             message=f'/chat {user_text}', request_id=request_id, message_id=request_id,
             messages_snapshot=messages_snapshot, current_max_iterations=current_max_iterations,
             tool_result_count=len(tool_results), requested_extensions=required_attachment_extensions,
@@ -21077,7 +21084,7 @@ def _web_cron_artifact_binding(artifact_id: str) -> tuple[str, str] | None:
     prefix, _, encoded = artifact_id.partition("-")
     digest, _, descriptor_id = encoded.partition("-")
     if (
-        prefix != "cron" or len(digest) != 64 or len(descriptor_id) != 24
+        prefix not in {"cron", "verified"} or len(digest) != 64 or len(descriptor_id) != 24
         or any(ch not in "0123456789abcdef" for ch in digest + descriptor_id)
     ):
         return None
@@ -21612,7 +21619,9 @@ def create_app(runtime, orchestrator, registry):
     globals()["Request"] = Request
     globals()["WebSocket"] = WebSocket
 
-    app = FastAPI(title="Nulliøn Web UI")
+    # Keep request logging on the existing app/server loggers. Native FastAPI
+    # logs can break requests with a newer transitive OpenTelemetry API.
+    app = FastAPI(title="Nulliøn Web UI", telemetry={"logs": False})
     async def _drain_runtime_checkpoints():
         from nullion.runtime_checkpoints import wait_runtime_checkpoints
         await asyncio.to_thread(wait_runtime_checkpoints, runtime, timeout=5)
@@ -21897,15 +21906,20 @@ def create_app(runtime, orchestrator, registry):
             if str(path or "").strip()
         ]
         tool_results = list(getattr(result, "tool_results", ()) or ())
-        from nullion.artifact_lifecycle import delivery_manifest
+        from nullion.artifact_lifecycle import delivery_manifest, identity, selected_artifact_digests
         terminal_manifest = delivery_manifest(tool_results)
         if terminal_manifest is not None:
             # The shared runtime already selected and reviewed these exact
-            # versions. A second format/materialization pass can resurrect a
-            # packaged source or rejected draft and also adds a model call.
-            return _web_artifact_descriptors(
-                runtime, list(terminal_manifest), principal_id=conversation_id,
-            )
+            # versions. Use the digest-bound route for sealed files.
+            payloads = _web_artifact_descriptors(runtime, list(terminal_manifest), principal_id=conversation_id)
+            digests = selected_artifact_digests(tool_results)
+            for payload in payloads:
+                if (digest := digests.get(identity(payload["path"]))):
+                    url = f"/api/artifacts/verified-{digest}-{payload['id']}"
+                    payload["url"] = url
+                    if "preview_url" in payload:
+                        payload["preview_url"] = url + "/preview"
+            return payloads
         if artifact_paths:
             artifact_paths = filter_source_artifact_paths(artifact_paths, tool_results)
         if reply_artifact_paths:
@@ -22247,13 +22261,18 @@ def create_app(runtime, orchestrator, registry):
         checkpoint_signature = _checkpoint_file_signature(path)
         if checkpoint_signature is None:
             return False
-        dashboard_signature = _checkpoint_dashboard_signature(path)
         with runtime_store_sync_lock:
             if active_runtime_turns > 0:
                 return False
             if _orchestrator_has_active_background_tasks():
                 return False
             if checkpoint_signature == status_checkpoint_file_signature:
+                return False
+        # Active turns already own the in-memory snapshot. A status poll
+        # should not query the checkpoint that those turns are writing.
+        dashboard_signature = _checkpoint_dashboard_signature(path)
+        with runtime_store_sync_lock:
+            if active_runtime_turns > 0 or checkpoint_signature == status_checkpoint_file_signature:
                 return False
             if dashboard_signature is not None and status_checkpoint_dashboard_signature is not None and dashboard_signature == status_checkpoint_dashboard_signature:
                 status_checkpoint_file_signature = checkpoint_signature
@@ -22504,7 +22523,9 @@ def create_app(runtime, orchestrator, registry):
         return effective_cron_delivery_channel(job, settings=settings)
 
     from nullion.tracker_status import health_store_path
+    from nullion.cron_scheduler_state import load_job as load_scheduled_cron_job
     tracker_health_path = health_store_path(runtime)
+    load_current_cron_job = partial(load_scheduled_cron_job, tracker_health_path) if tracker_health_path is not None else None
     cron_background_deliveries = CronBackgroundDeliveryTracker()
     def _record_cron_delivery_event(event_type: str, job, channel: str, target: str, conv_id: str, **extra: Any) -> None:
         try:
@@ -22544,7 +22565,9 @@ def create_app(runtime, orchestrator, registry):
             except BaseException as exc:
                 errors.append(exc)
 
-        thread = threading.Thread(target=_runner, name="nullion-cron-platform-delivery", daemon=True)
+        from contextvars import copy_context
+
+        thread = threading.Thread(target=copy_context().run, args=(_runner,), name="nullion-cron-platform-delivery", daemon=True)
         thread.start()
         thread.join()
         if errors:
@@ -22559,6 +22582,7 @@ def create_app(runtime, orchestrator, registry):
         run_label: str = "Scheduled task",
         message_only: bool = False,
         exact_artifact_paths: tuple[str, ...] | None = None,
+        verified_artifact_digests: dict[str, str] | None = None,
     ) -> bool:
         target = str(target or "").strip() or _cron_delivery_target(job, "telegram")
         if not target:
@@ -22581,9 +22605,11 @@ def create_app(runtime, orchestrator, registry):
                     suppress_link_preview=True,
                     **({"message_only": True} if message_only else {}),
                     **({"exact_artifact_paths": exact_artifact_paths} if exact_artifact_paths is not None else {}),
+                    **({"verified_artifact_digests": verified_artifact_digests}
+                        if verified_artifact_digests is not None else {}),
                 )
             )
-        except UnconfirmedDelivery:
+        except (UnconfirmedDelivery, VerifiedUploadChanged):
             raise
         except Exception:
             logger.warning("Cron Telegram delivery failed [%s]", getattr(job, "id", ""), exc_info=True)
@@ -22623,10 +22649,11 @@ def create_app(runtime, orchestrator, registry):
         run_label: str = "Scheduled task",
         message_only: bool = False,
         exact_artifact_paths: tuple[str, ...] | None = None,
+        verified_artifact_digests: dict[str, str] | None = None,
     ) -> bool:
         if channel == "telegram":
             sent = _send_cron_telegram_delivery(job, text, target=target, run_label=run_label, message_only=message_only,
-                                               exact_artifact_paths=exact_artifact_paths)
+                exact_artifact_paths=exact_artifact_paths, verified_artifact_digests=verified_artifact_digests)
             return sent
         target = str(target or "").strip() or _cron_delivery_target(job, channel)
         if not target:
@@ -22637,6 +22664,8 @@ def create_app(runtime, orchestrator, registry):
             settings = load_settings()
             message = scheduled_task_delivery_text(job, text, run_label=run_label)
             delivery_options = {"exact_artifact_paths": exact_artifact_paths} if exact_artifact_paths is not None else {}
+            if verified_artifact_digests is not None:
+                delivery_options["verified_artifact_digests"] = verified_artifact_digests
             if channel == "slack":
                 from nullion.slack_app import send_slack_platform_delivery
 
@@ -22665,7 +22694,7 @@ def create_app(runtime, orchestrator, registry):
                     **({"message_only": True} if message_only else {}),
                     **delivery_options,
                 ))
-        except UnconfirmedDelivery:
+        except (UnconfirmedDelivery, VerifiedUploadChanged):
             raise
         except Exception:
             logger.warning("Cron %s delivery failed [%s]", channel, getattr(job, "id", ""), exc_info=True)
@@ -22888,6 +22917,7 @@ def create_app(runtime, orchestrator, registry):
                 record_chat_turn=_record_cron_delivery_chat_turn,
                 health_store_path=tracker_health_path,
                 publish_web_delivery=_publish_cron_web_delivery,
+                load_current_job=load_current_cron_job,
             )
         if budget_resume is not None:
             from nullion.scheduled_budget import run_scheduled_continuation
@@ -23113,6 +23143,7 @@ def create_app(runtime, orchestrator, registry):
                         record_chat_turn=_record_cron_delivery_chat_turn,
                         health_store_path=tracker_health_path,
                         publish_web_delivery=_publish_cron_web_delivery,
+                        load_current_job=load_current_cron_job,
                     ),
                     origin_conversation_id=(
                         principal_id
@@ -23348,9 +23379,18 @@ def create_app(runtime, orchestrator, registry):
     # ── Cron REST endpoints ────────────────────────────────────────────────────
 
     app.state.cron_scheduler = _cron_scheduler
+    cron_mutation_lock = asyncio.Lock()
+
+    async def run_cron_mutation(operation, *args, **kwargs):
+        from starlette.concurrency import run_in_threadpool
+
+        # Order Web edits through the end of their native write, leaving the
+        # event loop free while a checkpoint or another process owns the lock.
+        async with cron_mutation_lock:
+            return await run_in_threadpool(operation, *args, **kwargs)
 
     @app.get("/api/cron-scheduler")
-    async def cron_scheduler_settings():
+    def cron_scheduler_settings():
         return JSONResponse(_cron_scheduler.snapshot())
 
     @app.put("/api/cron-scheduler")
@@ -23359,8 +23399,11 @@ def create_app(runtime, orchestrator, registry):
             body = await request.json()
             if set(body) != {"max_parallel_jobs"}:
                 raise ValueError("Provide max_parallel_jobs only")
-            _cron_scheduler.set_max_parallel_jobs(body["max_parallel_jobs"])
-            return JSONResponse(_cron_scheduler.snapshot())
+            def set_parallelism():
+                _cron_scheduler.set_max_parallel_jobs(body["max_parallel_jobs"])
+                return _cron_scheduler.snapshot()
+
+            return JSONResponse(await run_cron_mutation(set_parallelism))
         except (ValueError,TypeError) as exc:
             return JSONResponse({"ok":False,"error":str(exc)},status_code=400)
 
@@ -23411,7 +23454,8 @@ def create_app(runtime, orchestrator, registry):
                 return JSONResponse({"ok": False, "error": "name, schedule and task are required"}, status_code=400)
             from nullion.crons import add_cron
             from nullion.users import user_id_for_authenticated_principal
-            job = add_cron(
+            job = await run_cron_mutation(
+                add_cron,
                 name=name,
                 schedule=schedule,
                 task=task,
@@ -23442,13 +23486,16 @@ def create_app(runtime, orchestrator, registry):
                 return JSONResponse({"ok": False, "error": "tracker_status_notifications must be a boolean"}, status_code=400)
             if set(body.keys()) <= {"enabled"} and "enabled" in body:
                 from nullion.crons import toggle_cron
-                job = toggle_cron(cron_id, bool(body.get("enabled")))
+                job = await run_cron_mutation(toggle_cron, cron_id, bool(body.get("enabled")))
                 if job is None:
                     return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
                 return JSONResponse({"ok": True, "job": job.to_dict()})
             from nullion.crons import update_cron
-            job = update_cron(cron_id, **{k: v for k, v in body.items()
-                                          if k in {"name", "schedule", "task", "enabled", "workspace_id", "delivery_channel", "delivery_target", "html_image_delivery_mode", "artifact_delivery_options", "execution_window", "schedule_timezone"}})
+            changes = {key: value for key, value in body.items()
+                       if key in {"name", "schedule", "task", "enabled", "workspace_id",
+                                  "delivery_channel", "delivery_target", "html_image_delivery_mode",
+                                  "artifact_delivery_options", "execution_window", "schedule_timezone"}}
+            job = await run_cron_mutation(update_cron, cron_id, **changes)
             if job is None:
                 return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
             return JSONResponse({"ok": True, "job": job.to_dict()})
@@ -23460,7 +23507,7 @@ def create_app(runtime, orchestrator, registry):
     @app.delete("/api/crons/{cron_id}")
     async def delete_cron_endpoint(cron_id: str):
         from nullion.crons import remove_cron
-        removed = remove_cron(cron_id)
+        removed = await run_cron_mutation(remove_cron, cron_id)
         if not removed:
             return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
         return JSONResponse({"ok": True})
@@ -29227,8 +29274,11 @@ def _web_approval_required_payload(
                         from nullion.runtime_persistence import checkpoint_pending_approvals
                         try:
                             checkpoint_pending_approvals(store, runtime.checkpoint_path, [approval_id], timeout_seconds=0.1)
-                        finally:
+                        except Exception:
+                            # Retry only when the targeted write did not finish.
+                            # A full snapshot here competes with the user's approval.
                             _schedule_web_checkpoint(runtime)
+                            raise
                     else:
                         checkpoint = getattr(runtime, "checkpoint", None)
                         if callable(checkpoint):
@@ -31125,6 +31175,8 @@ def _remember_web_chat_turn(
     tool_results: list[ToolResult] | tuple[ToolResult, ...] | None = None,
     artifact_payloads: list[dict[str, object]] | tuple[dict[str, object], ...] | None = None,
     approval_resume_projection: Mapping[str, object] | None = None,
+    response_fulfilled: bool | None = None,
+    schedule_checkpoint: bool = True,
 ) -> None:
     store = getattr(runtime, "store", None)
     if store is None:
@@ -31185,6 +31237,7 @@ def _remember_web_chat_turn(
         "assistant_reply": assistant_reply,
         "tool_results": compact_tool_results,
         **({"artifacts": deliverable_artifacts} if deliverable_artifacts else {}),
+        **({"response_fulfilled": response_fulfilled} if isinstance(response_fulfilled, bool) else {}),
     }
     if approval_resume_projection is not None:
         turn = store.get_conversation_turn(conversation_turn_id)
@@ -31201,7 +31254,7 @@ def _remember_web_chat_turn(
         get_chat_store().import_runtime_chat_turns([event])
     except Exception:
         logger.debug("Unable to persist web chat turn to chat history", exc_info=True)
-    if _feature_enabled("NULLION_WEB_CHAT_TURN_CHECKPOINT_ENABLED"):
+    if schedule_checkpoint and _feature_enabled("NULLION_WEB_CHAT_TURN_CHECKPOINT_ENABLED"):
         _schedule_web_checkpoint(runtime, force=True)
 
 
@@ -32347,14 +32400,17 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
 
     resume_max_iterations = max_iterations_from_resume_token(getattr(suspended_turn, "resume_token", None))
     from nullion.agent_turn_limits import (
-        attach_research_budget_approval, has_research_budget_checkpoint, restore_research_budget_approval,
+        attach_research_budget_approval, has_research_budget_checkpoint, is_bound_hard_limit,
+        restore_hard_limit_approval, restore_research_budget_approval,
     )
 
     source_anchor = budget_source or _approval_resume_source(runtime, approval, suspended_turn)
     source_turn_id = source_anchor.turn_id if source_anchor and source_anchor.original_turn_resolved else None
     resume_principal = conversation_id
+    execution_text = user_text
     resume_options = {}
     resumed_research = has_research_budget_checkpoint(suspended_turn)
+    resumed_bound_hard_limit = is_bound_hard_limit(approval, suspended_turn)
     if resumed_research:
         if source_anchor is None:
             return {"type": "message", "text": "The saved research could not resume."}
@@ -32366,13 +32422,22 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
         except (ValueError, TypeError, KeyError):
             return {"type": "message", "text": "The saved research could not resume."}
         resume_options = {"previous_result": previous, "tool_flow_context": {"allow_research_budget_pause": True}}
+    elif resumed_bound_hard_limit:
+        if source_anchor is None or not callable(getattr(turn_orchestrator, "resume_turn", None)):
+            return {"type": "message", "text": "The saved request could not resume."}
+        try:
+            previous, registry, resume_principal, execution_text = restore_hard_limit_approval(
+                runtime, suspended_turn, registry)
+        except (ValueError, TypeError, KeyError):
+            return {"type": "message", "text": "The saved request could not resume."}
+        resume_options = {"previous_result": previous, "tool_flow_context": {"allow_research_budget_pause": True}}
     with reminder_chat_context(conversation_id):
         resume_turn = getattr(turn_orchestrator, "resume_turn", None)
         if callable(resume_turn):
             result = resume_turn(
                 conversation_id=conversation_id,
                 principal_id=resume_principal,
-                user_message=user_text,
+                user_message=execution_text,
                 messages_snapshot=suspended_turn.messages_snapshot or [],
                 **({"suspended_tool_calls": list(suspended_turn.pending_tool_calls or [])} if continue_read else {}),
                 tool_registry=registry,
@@ -32409,12 +32474,35 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
     recovered_send = recover_approved_scheduled_email(runtime, suspended_turn, result, tool_registry=registry)
     if recovered_send is not None and callbacks:
         callbacks["tool_result_callback"](recovered_send)
+    # The exact deletion and its one-time claim have already committed. Save
+    # the chat receipt before scheduling the full runtime snapshot.
+    delete_confirmation_only = False
+    if (saved_program and approval.resource == "delete_cron" and recovered_send is None and not suspended_again
+            and not getattr(result, "reached_iteration_limit", False)
+            and not getattr(result, "artifacts", None) and not getattr(result, "required_artifact_extensions", None)
+            and scope_declares_message_only(tool_results)
+            and all(entry.tool_name in {"code_mode", "delete_cron", "list_crons", "request_tool_scope"}
+                    for entry in tool_results)):
+        completed_deletes = [entry for entry in tool_results
+                             if entry.tool_name == "delete_cron" and entry.status == "completed" and not entry.error]
+        if len(completed_deletes) == 1:
+            deleted = completed_deletes[0]
+            context = approval.context or {}
+            arguments = context.get("tool_arguments")
+            receipt = deleted.output.get("action_receipt") if isinstance(deleted.output, dict) else None
+            delete_confirmation_only = (
+                deleted.invocation_id == context.get("approval_invocation_id")
+                and isinstance(arguments, dict) and isinstance(receipt, dict)
+                and receipt.get("type") == "action_receipt" and receipt.get("action") == "deleted"
+                and receipt.get("object_type") == "cron" and receipt.get("object_id") == arguments.get("id")
+            )
     report_saving()
     store.remove_suspended_turn(approval_id)
-    try:
-        runtime.checkpoint()
-    except Exception:
-        logger.debug("Unable to checkpoint after resuming web approval", exc_info=True)
+    if not delete_confirmation_only:
+        try:
+            runtime.checkpoint()
+        except Exception:
+            logger.debug("Unable to checkpoint after resuming web approval", exc_info=True)
 
     if recovered_send is not None:
         receipt = scheduled_email_confirmation_receipt(
@@ -32459,6 +32547,8 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
             current_max_iterations=resume_max_iterations or default_agent_turn_max_iterations(),
             tool_results=list(getattr(result, "tool_results", []) or []),
             conversation_turn_id=source_turn_id,
+            limit_result=result,
+            principal_id=resume_principal,
         )
         payload = _web_agent_turn_limit_approval_payload(runtime, approval_id=new_approval_id)
         if payload is not None:
@@ -32467,7 +32557,7 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
 
     saved_scope = suspended_research_scope(suspended_turn.pending_tool_calls) if continue_read else None
     saved_decision = saved_scope.get("scope") if saved_scope is not None else None
-    if resumed_research:
+    if resumed_research or resumed_bound_hard_limit:
         declared_extensions = tuple(result.required_artifact_extensions) or tuple(previous.required_artifact_extensions)
     elif (
         isinstance(saved_decision, dict)
@@ -32539,8 +32629,12 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
         tool_results=tool_results,
         source="agent",
     )
+    from nullion.chat_operator import _deferred_run_cron_receipt_reply, _manual_cron_has_independent_outcomes
+
     completed_run_cron_reply = _web_completed_run_cron_receipt_reply(tool_results)
-    if completed_run_cron_reply:
+    mixed_manual_cron = (_manual_cron_has_independent_outcomes(result.response_presentation)
+                        and _deferred_run_cron_receipt_reply(tool_results))
+    if completed_run_cron_reply and not mixed_manual_cron:
         final_text = completed_run_cron_reply
     filtered_artifact_paths = _web_filter_artifact_paths_to_reply_paths(
         runtime,
@@ -32600,14 +32694,18 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
         tool_results=tool_results,
         artifact_payloads=artifacts,
         approval_resume_projection=approval_resume_projection,
+        response_fulfilled=getattr(result, "response_fulfilled", None),
+        schedule_checkpoint=not delete_confirmation_only,
     )
-    if budget_source is not None:
+    if budget_source is not None or delete_confirmation_only:
         from nullion.runtime_checkpoints import checkpoint_request_completion
 
         try:
             checkpoint_request_completion(runtime, conversation_id=conversation_id)
         except Exception:
-            logger.warning("Unable to persist web budget continuation %s", approval_id, exc_info=True)
+            logger.warning("Unable to persist web approval continuation %s", approval_id, exc_info=True)
+            if delete_confirmation_only:
+                _schedule_web_checkpoint(runtime)
     _remember_web_explicit_memory(runtime, user_message=user_text)
     payload = {
         "type": "message",

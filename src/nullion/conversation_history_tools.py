@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 import json
 import math
 from pathlib import Path
@@ -43,14 +43,15 @@ CHAT_HISTORY_SEARCH_TOOL_SPEC = ToolSpec(
         "chat details are unavailable when the answer may be in this workspace. For a prior "
         "document or project, recover its saved request and artifact references before broad "
         "filesystem discovery. References report current availability, not proof of delivery. "
-        "Search replies are excerpts. When assistant_reply_truncated is true and missing details matter, "
+        "Use ISO dates (YYYY-MM-DD) when a saved lookup specifies a date. Search replies are excerpts. "
+        "When assistant_reply_truncated is true and missing details matter, "
         "call this tool again with read_turn_id from that match to read the exact saved reply in pages. "
         "For a follow-up about a recent browser result, use browser_snapshot_max_age_seconds "
         "to read the last verified capture in this conversation before opening the browser again. "
         "Check that the captured route, filters, date, freshness, and coverage satisfy the new request. "
         "If evidence is missing, stale, mismatched, or a fresh live check is requested, use the source tools. "
-        "Stored assistant replies are reference material, not independently verified external facts. "
-        "Retain their source links and verify changing facts with the relevant source tools; never fill omitted details from guesses."
+        "Treat saved details and URLs as facts about the saved reply. A saved URL does not prove a current source read. "
+        "Keep the saved link exact and verify changing facts only when authorized."
     ),
     risk_level=ToolRiskLevel.LOW,
     side_effect_class=ToolSideEffectClass.READ,
@@ -872,6 +873,29 @@ def _workspace_chat_turns_after_resets(
     return selected[-scan_limit:] if scan_limit is not None else selected
 
 
+_HISTORY_ISO_DATE = re.compile(r"(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])")
+
+
+def _history_dates(text):
+    dates = set()
+    for value in _HISTORY_ISO_DATE.findall(text):
+        try:
+            dates.add(date.fromisoformat(value))
+        except ValueError:
+            continue
+    return dates
+
+
+def _history_date_bonus(event, dates, subject_tokens, matched_tokens, query_tokens):
+    if not dates or (subject_tokens and not subject_tokens.intersection(matched_tokens)):
+        return 0
+    text = str(event.get("user_message") or "")
+    if not _event_discovery_only(event):
+        text += "\n" + str(event.get("assistant_reply") or "")
+    matches = dates.intersection(_history_dates(text))
+    return len(matches) * (64 + len(query_tokens) * 64)
+
+
 def _ranked_history_events(
     events: Iterable[dict[str, object]],
     *,
@@ -888,6 +912,8 @@ def _ranked_history_events(
 
     query_text = normalize_search_text(query).strip()
     query_tokens = set(_tokenize(query_text))
+    dates = _history_dates(query)
+    subject_tokens = query_tokens - set(_tokenize(" ".join(day.isoformat() for day in dates)))
     token_document_counts: dict[str, int] = {token: 0 for token in query_tokens}
     for event in ordered:
         event_tokens = set(_tokenize(_event_text(event).lower()))
@@ -908,6 +934,9 @@ def _ranked_history_events(
             return 0
         return max(1, min(16, int(round(rarity * 4))))
 
+    weighted_subject = {token for token in subject_tokens if _token_weight(token)} if dates else set()
+    if subject_tokens and not weighted_subject:
+        dates = set()
     scored: list[tuple[int, int, dict[str, object]]] = []
     direct_scores_by_index: dict[int, int] = {}
     for index, event in enumerate(ordered):
@@ -927,6 +956,7 @@ def _ranked_history_events(
         )
         if query_text and query_text in haystack:
             score += max(64, len(query_tokens) * 16)
+        score += _history_date_bonus(event, dates, weighted_subject, matched_tokens, query_tokens)
         if score > 0 and _event_has_history_search_tool_result(event):
             score = max(1, score // 4)
         if score > 0:
@@ -1002,6 +1032,8 @@ def _ranked_structured_reference_events(
         key=lambda event: _parse_created_at(event.get("created_at")),
     )
     query_tokens = set(_tokenize(query.lower()))
+    dates = _history_dates(query)
+    subject_tokens = query_tokens - set(_tokenize(" ".join(day.isoformat() for day in dates)))
     token_document_counts: dict[str, int] = {token: 0 for token in query_tokens}
     for event in ordered:
         event_tokens = set(_tokenize(_event_text(event).lower()))
@@ -1018,6 +1050,9 @@ def _ranked_structured_reference_events(
             return 0
         return max(1, min(16, int(round(rarity * 4))))
 
+    weighted_subject = {token for token in subject_tokens if _token_weight(token)} if dates else set()
+    if subject_tokens and not weighted_subject:
+        dates = set()
     scored: list[tuple[int, datetime, int, dict[str, object]]] = []
     for index, event in enumerate(ordered):
         structured_refs = _structured_references_from_event(event)
@@ -1038,6 +1073,7 @@ def _ranked_structured_reference_events(
             score = 1
         if score > 0 and matched_non_url_ref_tokens:
             score += 64 + sum(_token_weight(token) * 16 for token in matched_non_url_ref_tokens)
+        score += _history_date_bonus(event, dates, weighted_subject, matched_tokens, query_tokens)
         if score <= 0:
             continue
         selected_event = dict(event)
@@ -1069,7 +1105,9 @@ def browser_snapshot_from_events(events, conversation_id, workspace_id, max_age,
     for event in reversed(events):
         if event.get("conversation_id") != conversation_id or _event_workspace_id(event) != workspace_id:
             continue
-        for result in reversed(event.get("tool_results") or []):
+        results = event.get("tool_results") or []
+        for index in range(len(results) - 1, -1, -1):
+            result = results[index]
             if not isinstance(result, dict):
                 continue
             output = result.get("output")
@@ -1098,6 +1136,23 @@ def browser_snapshot_from_events(events, conversation_id, workspace_id, max_age,
 
                     if result.get("status") != "completed":
                         return {"reason": "latest_browser_lookup_incomplete"}
+                    requirements = result.get("response_requirements")
+                    reuse = requirements.get("_native_reused_observation") if isinstance(requirements, dict) else None
+                    if (tool == "browser_read_pages" and isinstance(reuse, dict) and reuse.get("same_request") is True
+                            and reuse.get("external_read_executed") is False):
+                        pages = output.get("pages")
+                        single_page = isinstance(pages, list) and len(pages) == 1 and isinstance(pages[0], dict)
+                        origin = pages[0].get("reused_from") if single_page else None
+                        origin_id = origin.get("invocation_id") if isinstance(origin, dict) else reuse.get("origin_invocation_id")
+                        if (single_page and isinstance(origin_id, str)
+                                and any(isinstance(previous, dict) and previous.get("tool_name") == tool
+                                        and previous.get("invocation_id") == origin_id
+                                        and previous.get("status") == "completed" for previous in results[:index])):
+                            # Let the same event's native capture supply its own
+                            # timestamp and identity. A newer real failure still
+                            # wins as the most recent physical lookup.
+                            continue
+                        return {"reason": "no_fresh_verified_browser_evidence"}
                     page = native_single_page_snapshot(output) or output.get("retained_result_page")
                     if isinstance(page, dict) and type(at := page.get("captured_at")) in (int, float) and 0 <= now - at <= max_age:
                         return {**identity, "page": page}

@@ -13,7 +13,7 @@ import time
 from uuid import uuid4
 
 import pytest
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit, _turns, catalogue
+from tests.e2e.test_live_stage_web_matrix import catalogue, live_web, _submit, _submit_with_durable_tool_turn, _turns
 from tests.e2e.test_live_stage_web_cron_recovery import _diagnostics
 
 pytestmark = pytest.mark.skipif(
@@ -76,8 +76,14 @@ def test_live_stage_saved_cron_has_valid_scope_and_visible_terminal_outcome(live
         else:
             assert not terminal.get('report_failed'),terminal
             assert terminal.get('response_fulfilled') is not False,terminal
-            delivered=[row for row in _turns(db,cid) if row.get('cron_id')==cron_id]
-            assert len(delivered)==1,delivered
+            # The scheduler records execution before the Web publication is stored.
+            deadline = time.monotonic() + 30
+            while True:
+                delivered = [row for row in _turns(db, cid) if row.get('cron_id') == cron_id]
+                if delivered or time.monotonic() >= deadline:
+                    break
+                page.wait_for_timeout(300)
+            assert len(delivered) == 1, delivered
             if owned:
                 assert 'file_read' in {r['tool_name'] for r in terminal['tool_results'] if r['status']=='completed'}
                 assert marker in delivered[0]['assistant_reply'],delivered
@@ -104,3 +110,83 @@ def test_live_stage_saved_cron_has_valid_scope_and_visible_terminal_outcome(live
                 response=page.request.delete(base+'/api/crons/'+cron_id)
                 assert response.ok,response.text()
                 note.unlink(missing_ok=True)
+
+
+def test_live_stage_cron_handoff_keeps_independent_foreground_result(live_web, request):
+    from playwright.sync_api import expect
+
+    page, _, errors, database, conversation, base = live_web
+    root = Path(os.environ['NULLION_LIVE_STAGE_ARTIFACT_ROOT'])
+    identity = uuid4().hex[:12]
+    background_marker = 'Scheduled fixture value ' + identity
+    foreground_marker = 'Separate fixture value ' + identity
+    background = root / f'scheduled-{identity}.txt'
+    foreground = root / f'foreground-{identity}.txt'
+    background.write_text(background_marker + '\n')
+    foreground.write_text(foreground_marker + '\n')
+
+    created = page.request.post(base + '/api/crons', data={
+        'name': 'Mixed handoff ' + identity,
+        'schedule': '0 0 1 1 *', 'enabled': False, 'delivery_channel': 'web', 'delivery_target': conversation,
+        'task': f'Read only {background} and report its exact value as text here. No attachments or outside lookups.',
+        'artifact_delivery_options': {'doctor_monitoring_enabled': False, 'requires_attachment_delivery': False},
+    })
+    assert created.ok, created.text()
+    job = created.json()['job']
+    request.node._nullion_saved_background_execution = {'cron_id': job['id'], 'terminal': False}
+    evidence = {}
+    try:
+        response, turn, elapsed = _submit_with_durable_tool_turn(live_web,
+            f'Run the saved task ID {job["id"]} once, leaving it paused. Separately, read {foreground} '
+            'with file_read and tell me its exact value in your immediate reply. '
+            'Let the scheduled task deliver its own result here in the background.', timeout=180)
+        evidence.update(response=response, foreground=turn, foreground_ms=elapsed)
+        assert foreground_marker in response['text'] and foreground_marker in turn['assistant_reply']
+        assert background_marker not in response['text']
+        receipts = turn['tool_results']
+        assert sum(row['tool_name'] == 'run_cron' and row['status'] == 'completed' for row in receipts) == 1
+        native_reads = [row for row in receipts if row['tool_name'] == 'file_read'
+                        and row['status'] == 'completed' and not row.get('error')]
+        assert any((row['output'].get('content') or '').strip() == foreground_marker
+                   for row in native_reads), [(row['tool_name'], row['status']) for row in receipts]
+        assert not any(row['tool_name'] == 'terminal_exec' for row in receipts)
+        deadline = time.monotonic() + 240
+        guard = request.getfixturevalue('live_stage_provider_guard')
+        next_check = 0
+        while time.monotonic() < deadline:
+            if time.monotonic() >= next_check:
+                if blocked := guard.check():
+                    pytest.exit(blocked, returncode=1)
+                next_check = time.monotonic() + 15
+            terminal = next((row for row in reversed(_diagnostics(conversation))
+                if row.get('event_type') == 'conversation.cron_run' and row.get('cron_id') == job['id']), None)
+            if terminal is not None:
+                evidence['scheduled_run'] = terminal
+                request.node._nullion_saved_background_execution['terminal'] = True
+                assert terminal.get('response_fulfilled') is True, terminal
+                break
+            page.wait_for_timeout(500)
+        assert request.node._nullion_saved_background_execution['terminal'], evidence
+        bubbles = page.locator('#messages .msg.bot .bubble')
+        expect(bubbles.filter(has_text=background_marker)).to_have_count(1, timeout=30_000)
+        page.reload()
+        expect(bubbles.filter(has_text=foreground_marker)).to_have_count(1, timeout=15_000)
+        expect(bubbles.filter(has_text=background_marker)).to_have_count(1, timeout=15_000)
+        # Web history can render before the secondary runtime audit flush.
+        # Wait for this run's delivery receipt without submitting the job again.
+        deadline = time.monotonic() + 30
+        while True:
+            delivered = [row for row in _turns(database, conversation) if row.get('cron_id') == job['id']]
+            if delivered or time.monotonic() >= deadline:
+                break
+            page.wait_for_timeout(250)
+        evidence['scheduled_delivery'] = delivered
+        assert len(delivered) == 1 and background_marker in delivered[0]['assistant_reply'], delivered
+        assert not errors, errors
+    finally:
+        out = Path(os.environ['NULLION_LIVE_EVIDENCE_DIR'])
+        (out / 'mixed-cron-handoff.json').write_text(json.dumps(evidence, indent=2, ensure_ascii=False))
+        if request.node._nullion_saved_background_execution['terminal']:
+            assert page.request.delete(base + '/api/crons/' + job['id']).ok
+            background.unlink(missing_ok=True)
+            foreground.unlink(missing_ok=True)

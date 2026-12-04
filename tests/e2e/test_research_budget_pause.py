@@ -409,7 +409,8 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                     if kwargs.get("reply_markup"):
                         markup.append(kwargs["reply_markup"])
                     sent = SimpleNamespace(message_id=800 + len(sent_messages), text=value, chat=self.chat,
-                        from_user=SimpleNamespace(id=888, is_bot=True), reply_markup=kwargs.get("reply_markup"))
+                        from_user=SimpleNamespace(id=888, is_bot=True), reply_markup=kwargs.get("reply_markup"),
+                        reply_parameters=kwargs.get("reply_parameters"))
                     sent_messages.append(sent)
                     if table_mode == "superseded" and "The results table has 24 rows" in value:
                         runtime.process_conversation_message(conversation_id="telegram:77", chat_id="77",
@@ -478,6 +479,7 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
             assert model.phase == (7 if choice else 4)
         elif surface == "telegram":
             card = Message()
+            card.message_id = 800
             card.from_user = SimpleNamespace(id=888, is_bot=True)
             card.reply_markup = markup[-1]
             assert [button.text for row in card.reply_markup.inline_keyboard for button in row] == choices
@@ -487,6 +489,23 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
 
                 tap = SimpleNamespace(message=card, from_user=first_message.from_user, answer=answer_callback,
                     data=card.reply_markup.inline_keyboard[0][0].callback_data)
+                if table_mode == "button":
+                    other_chat = Message()
+                    other_chat.chat = SimpleNamespace(id=88, send_action=lambda **kw: asyncio.sleep(0))
+                    alerts = []
+
+                    async def other_chat_notice(value, **kwargs):
+                        alerts.append(value)
+
+                    forwarded_tap = SimpleNamespace(message=other_chat, from_user=first_message.from_user,
+                        answer=other_chat_notice, data=tap.data)
+                    before = len(delivered)
+                    asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=forwarded_tap, update_id=705),
+                        SimpleNamespace(bot=bot)))
+                    assert alerts == ["Resume this research from its original Telegram chat."]
+                    assert len(delivered) == before
+                    assert runtime.store.get_suspended_turn(approval_id) is not None
+                    assert runtime.store.get_approval_request(approval_id).status.value == "pending"
                 asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=tap, update_id=703),
                     SimpleNamespace(bot=bot)))
             else:
@@ -497,6 +516,10 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                 asyncio.run(service.on_message(SimpleNamespace(message=reply, update_id=703), SimpleNamespace(bot=bot)))
             if model.error:
                 raise model.error
+            resume_reply = sent_messages[-1]
+            assert resume_reply.reply_parameters.message_id == first_message.message_id
+            assert resume_reply.reply_parameters.allow_sending_without_reply is True
+            assert all("`" not in message for message in delivered if "Doctor approved" in message)
             assert set(reads) == {"a", "b"} and model.phase == 7
             terminal = next(row for row in runtime.store.list_conversation_events("telegram:77",
                 event_types=("conversation.chat_turn",)) if row.get("history_state") == "terminal"

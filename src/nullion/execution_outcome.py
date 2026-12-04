@@ -108,6 +108,7 @@ def build_execution_outcome(
     delivery_status: str | None = None,
     fulfillment_satisfied: bool | None = True,
     partial_fulfillment: bool = False,
+    partial_reconnect_action: str | None = None,
     missing_requirements: Iterable[str] | None = None,
     cancelled: bool = False,
     suspended_for_approval: bool = False,
@@ -119,6 +120,8 @@ def build_execution_outcome(
     failed_tools: list[str] = []
     evidence: list[str] = []
     needs_user_action_reason = ""
+    independent_user_action_reason = ""
+    account_reconnect_seen = False
     first_failure_reason = str(reason or "").strip()
     completed_tools = 0
     failed_or_denied_tools = 0
@@ -144,6 +147,10 @@ def build_execution_outcome(
             user_action_reason = _user_action_reason_from_output(output)
             if user_action_reason and not verified_complete and causal:
                 needs_user_action_reason = needs_user_action_reason or user_action_reason
+                if account_reconnect_required(output):
+                    account_reconnect_seen = True
+                else:
+                    independent_user_action_reason = independent_user_action_reason or user_action_reason
                 first_failure_reason = first_failure_reason or user_action_reason
         if status == "completed":
             completed_tools += 1
@@ -165,6 +172,7 @@ def build_execution_outcome(
             if isinstance(output, dict) and output.get("reason") == "missing_dependency":
                 package = str(output.get("package") or output.get("dependency") or "dependency").strip()
                 needs_user_action_reason = f"missing dependency: {package}"
+                independent_user_action_reason = needs_user_action_reason
     created = _unique_paths(artifacts_created or ())
     delivered = _unique_paths(artifacts_delivered or ())
     if created:
@@ -207,7 +215,14 @@ def build_execution_outcome(
             delivery_status=normalized_delivery,
         )
 
-    if needs_user_action_reason:
+    confirmed_partial_reconnect = (
+        partial_reconnect_action if partial_fulfillment and has_visible_output
+        and not independent_user_action_reason and normalized_delivery in {"sent", "saved"} else None
+    )
+    if needs_user_action_reason and not confirmed_partial_reconnect:
+        if (partial_fulfillment and independent_user_action_reason
+                and (account_reconnect_seen or partial_reconnect_action)):
+            needs_user_action_reason = independent_user_action_reason
         return _outcome(
             ExecutionStatus.NEEDS_USER_ACTION,
             requested_outcome=requested_outcome,
@@ -270,7 +285,7 @@ def build_execution_outcome(
             tools_used=tools_used, failed_tools=failed_tools, artifacts_created=created,
             artifacts_delivered=delivered, evidence=evidence, missing_requirements=missing,
             failure_reason=first_failure_reason or _missing_reason(missing) or "required work remains incomplete",
-            next_action="Review the partial report and complete its remaining checks.",
+            next_action=confirmed_partial_reconnect or "Review the partial report and complete its remaining checks.",
             delivery_status=normalized_delivery,
         )
 
@@ -419,15 +434,18 @@ def _tool_error(result: object) -> str:
     return str(getattr(result, "error", "") or "").strip()
 
 
+def account_reconnect_required(output: dict[object, object]) -> bool:
+    return output.get("connection_state") == "pending_or_failed" or bool(
+        output.get("terminal_user_action_required")
+        and str(output.get("reason") or "").strip() == "account_connection_reconnect_required"
+    )
+
+
 def _user_action_reason_from_output(output: dict[object, object]) -> str:
-    if output.get("connection_state") == "pending_or_failed":
+    if account_reconnect_required(output):
         app_id = str(output.get("connector_app_id") or output.get("app") or "connector").strip()
         return f"{app_id} connection is pending or failed"
     if output.get("terminal_user_action_required"):
-        reason = str(output.get("reason") or "").strip()
-        if reason == "account_connection_reconnect_required":
-            app_id = str(output.get("connector_app_id") or output.get("app") or "connector").strip()
-            return f"{app_id} connection is pending or failed"
         result_text = str(output.get("result_text") or output.get("next_step") or "").strip()
         if result_text:
             return result_text
@@ -469,5 +487,6 @@ __all__ = [
     "ExecutionOutcomeEvaluation",
     "ExecutionStatus",
     "TERMINAL_EXECUTION_STATUSES",
+    "account_reconnect_required",
     "build_execution_outcome",
 ]

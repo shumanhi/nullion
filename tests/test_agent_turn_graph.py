@@ -5619,3 +5619,167 @@ def test_agent_turn_graph_keeps_task_open_after_two_model_timeouts() -> None:
     assert "timed out twice" not in result.final_text.lower()
     assert result.model_timed_out is True
     assert result.response_fulfilled is False
+
+
+@pytest.mark.parametrize("case", [
+    "captured", "navigation_only", "missing_target", "partial_batch", "reused_document", "empty_document",
+    "links_only", "missing_explicit_content", "redirect", "pending_action", "missing_source_image",
+])
+def test_scheduled_artifact_handoff_uses_native_document_capture(case):
+    from nullion.agent_orchestrator import _scheduled_artifact_recovery_update
+    from nullion.research_budget import research_context
+
+    urls = ["https://example.org/a", "https://example.org/b"]
+    pages = [{"status": "completed", "read_kind": "text", "page_url": url} for url in urls]
+    documents = [{"url": url, "text": f"観測値 {index}"} for index, url in enumerate(urls)]
+    if case == "navigation_only":
+        documents = []
+    if case == "reused_document":
+        documents[1]["reused_from"] = "earlier-run"
+    if case in {"empty_document", "links_only", "missing_explicit_content"}:
+        documents[1]["text"] = ""
+    if case in {"links_only", "missing_explicit_content"}:
+        documents[1]["links"] = [{"url": urls[0], "text": "関連資料"}]
+    if case == "missing_explicit_content":
+        pages.append({"status": "completed", "read_kind": "text", "page_url": "https://example.org/c"})
+        documents.append({"url": "https://example.org/c", "text": "別の観測値"})
+    if case == "redirect":
+        pages[1]["requested_url"] = urls[1]
+        pages[1]["page_url"] = documents[1]["url"] = "https://example.org/redirected"
+    if case == "missing_target":
+        pages[1]["page_url"] = documents[1]["url"] = "https://example.org/c"
+    if case == "partial_batch":
+        pages.append({"status": "failed", "read_kind": "text",
+                      "requested_url": "https://example.org/c", "error": "Unavailable"})
+    registry = ToolRegistry()
+    registry.register(ToolSpec("browser_read_pages", "Read sources", ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=("web",)), lambda _: None)
+    registry.register(ToolSpec("file_write", "Write HTML", ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=(".html",)), lambda _: None)
+    result = ToolResult("batch", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection", "pages": pages, "documents": documents,
+        "source_record_collections": [{"path": ["documents"], "identity_fields": ["url"]}],
+    })
+    state = {
+        "tool_registry": registry,
+        "tool_results": [result],
+        "iterations": 2,
+        "tool_flow_context": {
+            "scheduled_task_run": True,
+            "scheduled_task_request": " ".join(urls) + " を参照して報告書を作成。",
+            "required_artifact_extensions": [".html"],
+            "artifact_focus_min_source_results": 2,
+        },
+    }
+    if case == "pending_action":
+        state["tool_flow_context"]["planned_action_tool_names"] = ["email_send"]
+    if case == "missing_source_image":
+        state["tool_flow_context"]["scheduled_artifact_deliverables"] = [
+            {"role": "file", "extension": ".html", "required": True},
+            {"role": "source_image", "extension": ".png", "required": True},
+        ]
+    with research_context() as budget:
+        budget.activate()
+        budget.register_sources(registry)
+        handoff = _scheduled_artifact_recovery_update(state, after_source_target=True)
+        if case in {"captured", "redirect"}:
+            assert handoff is not None
+            assert budget.reason == "scheduled_artifact_source_target"
+            assert {spec.name for spec in handoff["tool_registry"].list_specs()} == {"file_write"}
+        else:
+            assert handoff is None
+            assert budget.reason is None
+
+
+def test_native_scheduled_recovery_writes_only_missing_format_to_new_filename(tmp_path, monkeypatch):
+    from nullion.agent_orchestrator import _NativeScheduledArtifactRecoveryRegistry
+    from nullion.tools import ToolInvocation, _build_file_write_handler
+    from nullion.workspace_storage import workspace_storage_roots_for_principal
+
+    monkeypatch.setenv('NULLION_HOME', str(tmp_path))
+    root = workspace_storage_roots_for_principal('member').artifacts
+    registry = ToolRegistry(filesystem_allowed_roots=(root,))
+    attempted = []
+    writer = _build_file_write_handler(allowed_roots=(root,))
+
+    def write(invocation):
+        attempted.append(invocation)
+        if collision == Path(invocation.arguments['path']):
+            collision.write_text('other writer')
+        return writer(invocation)
+
+    registry.register(ToolSpec('file_write', 'Write file', ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+        False, 5, produced_artifact_extensions=('.csv', '.html')), write)
+    registry.register(ToolSpec('document_create', 'Render a document', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=('.html', '.docx')),
+        lambda _: pytest.fail('Unrestricted writer must not run during recovery'))
+    sent = root / 'ready.html'
+    sent.write_text('retained')
+    alias = root / 'alias.csv'
+    alias.symlink_to(sent)
+    hardlink = root / 'hardlink.csv'
+    hardlink.hardlink_to(sent)
+    existing = root / 'existing.csv'
+    existing.write_text('previous report')
+    collision = root / 'collision.csv'
+
+    recovery = _NativeScheduledArtifactRecoveryRegistry(registry,
+        [{'role': 'file', 'extension': '.csv', 'required': True}], [str(sent)])
+    for path in (sent, alias, hardlink, existing, root / 'extra.html', tmp_path / 'outside.csv', Path('relative.csv')):
+        result = recovery.invoke(ToolInvocation('write', 'file_write', 'member', {'path': str(path), 'content': 'data'}))
+        assert result.output['executed'] is False
+    assert not attempted
+    assert recovery.invoke(ToolInvocation('render', 'document_create', 'member', {
+        'output_path': str(root / 'fresh.html')})).output['reason'] == 'completion_recovery_tool_not_selected'
+    result = recovery.invoke(ToolInvocation('race', 'file_write', 'member', {
+        'path': str(collision), 'content': 'data'}))
+    assert result.output['executed'] is False
+    assert collision.read_text() == 'other writer'
+    result = recovery.invoke(ToolInvocation('fresh', 'file_write', 'member', {
+        'path': '/workspace/artifacts/report.csv', 'content': 'value\n47\n'}))
+    assert result.status == 'completed', result
+    assert (root / 'report.csv').read_text() == 'value\n47\n'
+    assert existing.read_text() == 'previous report'
+    assert sent.read_text() == 'retained'
+
+
+@pytest.mark.parametrize(("role", "extension", "planned_writer", "expected"), [
+    ("file", ".html", None, True),
+    ("embedded_html", ".html", None, True),
+    ("linked_html", ".html", None, False),
+    ("derived_image", ".svg", None, False),
+    ("file", ".html", "document_create", False),
+])
+def test_python_recovery_with_retained_artifact_admits_only_supported_remaining_work(
+        tmp_path, role, extension, planned_writer, expected):
+    from nullion.agent_orchestrator import _scheduled_artifact_recovery_update
+    from nullion.research_budget import research_context
+
+    registry = ToolRegistry()
+    for name, formats in (("file_write", (".html", ".svg", ".txt")), ("document_create", (".html",))):
+        registry.register(ToolSpec(name, "Write report", ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+            False, 5, produced_artifact_extensions=formats), lambda _: None)
+    path = tmp_path / "summary.txt"
+    path.write_text("retained report")
+    state = {
+        "tool_registry": registry,
+        "tool_results": [
+            ToolResult("evidence", "terminal_exec", "completed", {"exit_code": 0, "stdout": "観測値 47"}),
+            ToolResult("output", "file_write", "completed", {"artifact_path": str(path)}),
+        ],
+        "artifacts": [str(path)],
+        "tool_flow_context": {
+            "scheduled_task_run": True,
+            "scheduled_artifact_deliverables": [
+                {"role": "file", "extension": ".txt", "required": True},
+                {"role": role, "extension": extension, "required": True},
+            ],
+            "planned_action_tool_names": [planned_writer] if planned_writer else [],
+        },
+    }
+    with research_context() as budget:
+        budget.activate()
+        handoff = _scheduled_artifact_recovery_update(state, after_python_failure=True)
+    assert (handoff is not None) == expected
+    if handoff:
+        assert {spec.name for spec in handoff["tool_registry"].list_specs()} == {"file_write"}

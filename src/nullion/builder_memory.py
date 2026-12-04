@@ -459,6 +459,14 @@ def record_turn_memory_capture_event(
         event["error"] = str(error)
     try:
         store.add_conversation_event(event)
+        from nullion.runtime import PersistentRuntime
+        if (isinstance(runtime, PersistentRuntime)
+                and runtime.checkpoint_path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}
+                and not store._dirty_memory_entry_ids):
+            from nullion.runtime_receipts import checkpoint_runtime_receipts
+
+            checkpoint_runtime_receipts(runtime, conversation_events=(event,))
+            return
         checkpoint = getattr(runtime, "checkpoint", None)
         if callable(checkpoint):
             checkpoint()

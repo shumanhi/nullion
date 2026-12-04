@@ -24,6 +24,16 @@ class Sources(BaseHTTPRequestHandler):
                 'document.querySelector("#results").innerHTML="<h1>Controlled results</h1><p>Total votes: "+d.votes+"</p><p>Updated: "+d.clock+"</p>";},300);</script>')
         elif path == '/public-fact/':
             body='<main><h1>Recorded sample facts</h1><p>Published sample description. No traffic statistics are supplied.</p></main>'
+        elif path == '/native-form/':
+            body = (
+                '<main><h1>Fictional availability</h1><label>人数<select name="size">'
+                '<option value="1">1</option><option value="2">2</option></select></label>'
+                '<section id="results" hidden><p><span class="slot"></span></p></section></main>'
+                '<script>document.querySelector("select").addEventListener("change", event => {'
+                'const size = event.target.value; setTimeout(() => {'
+                'document.querySelector(".slot").textContent = size + "名 19:30";'
+                'document.querySelector("#results").hidden = false;}, 150);});</script>'
+            )
         elif path == '/cart/':
             body = ('<main style="background:#17324d;color:white;padding:40px;font:20px sans-serif">'
                 '<h1>Controlled sample cart</h1><p>Disposable test fixture. No purchases are possible.</p>'

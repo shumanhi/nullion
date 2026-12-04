@@ -102,6 +102,8 @@ def test_unverified_or_delivery_failed_never_count_as_success(tmp_path):
     ({'response_presentation':{'outcome_review_status':'unavailable','outcome_review_timeout':False}}, 'review_unavailable'),
     ({'reason':'cron_run_model_timeout'}, 'model_timeout'),
     ({'model_timed_out':True}, 'model_timeout'),
+    ({'cron_artifact_failure_stage': 'file_not_created', 'cron_failure_notice': True}, 'file_not_created'),
+    ({'cron_artifact_failure_stage': 'file_not_verified', 'cron_failure_notice': True}, 'file_not_verified'),
     ({}, 'source_unverified'),
     ({'cron_delivery_failed':True, 'response_presentation':{'outcome_review_status':'unavailable'}}, 'delivery_failed'),
 ])
@@ -112,9 +114,34 @@ def test_failure_cause_preserves_review_outage_and_actual_delivery_receipt(tmp_p
         'execution_outcome':{'execution_succeeded':False,'delivery_succeeded':issue!='delivery_failed'}, **extra},
         now=NOW+timedelta(seconds=1))
     status=tracker_statuses(db,[j],now=NOW+timedelta(seconds=2))[j.id]
-    assert status['last_issue']==issue and status['consecutive_failures']==1
+    assert status['last_issue']==issue and status['consecutive_failures']==int(issue=='delivery_failed')
     assert status['last_delivery_succeeded'] is (issue!='delivery_failed')
     assert status['last_success_at'] is None
+
+
+def test_late_failure_notice_settles_older_unknown_delivery_without_overwriting_newer_check(tmp_path):
+    db = tmp_path / 'runtime.db'
+    j = job()
+    failure = {'cron_delivery_status': 'failed', 'cron_delivery_failed': True,
+               'response_fulfilled': False, 'reason': 'cron_run_model_timeout'}
+    start_check(db, j, 'older', now=NOW)
+    finish_check(db, j, 'older', {**failure, 'cron_failure_notice_pending': True},
+                 now=NOW + timedelta(seconds=1))
+    check(db, j, 'no_match', NOW + timedelta(seconds=2), identity='newer')
+
+    finish_check(db, j, 'older', {**failure, 'cron_failure_notice_sent': True},
+                 now=NOW + timedelta(seconds=8), settle_failure_notice=True)
+    finish_check(db, j, 'older', failure, now=NOW + timedelta(seconds=9), settle_failure_notice=True)
+
+    from nullion.tracker_status import _db
+    with _db(db, write=False) as conn:
+        row = conn.execute("SELECT status FROM cron_tracker_runs WHERE run_id='older'").fetchone()
+    assert row['status'] == 'incomplete_with_output'
+    status = tracker_statuses(db, [j], now=NOW + timedelta(seconds=10))[j.id]
+    assert status['last_outcome'] == 'no_match'
+    assert status['last_issue'] is None
+    assert status['consecutive_failures'] == 0
+    assert status['incomplete_checks_24h'] == 1
 
 
 
@@ -291,4 +318,50 @@ def test_helper_diagnostics_do_not_hide_an_actual_execution_failure(tmp_path,hel
         'execution_outcome':{'execution_succeeded':False,'delivery_succeeded':True}},
         now=NOW+timedelta(seconds=1))
     state=tracker_statuses(path,[current],now=NOW+timedelta(seconds=2),reconcile=False)[current.id]
-    assert state['consecutive_failures']==1 and state['last_success_at'] is None
+    assert state['last_outcome'] == 'incomplete' and state['last_delivery_succeeded'] is True
+    assert state['consecutive_failures'] == 0 and state['last_success_at'] is None
+
+
+@pytest.mark.parametrize('visible', [
+    {'cron_delivery_status': 'sent', 'cron_failure_notice_sent': True, 'cron_report_failed': True},
+    {'cron_delivery_status': 'failed', 'cron_delivery_failed': True, 'cron_user_output_delivered': True},
+    {'cron_delivery_status': 'partial', 'cron_delivery_progress': {'confirmed_text': True}},
+    {'cron_delivery_status': 'partial', 'cron_delivery_progress': {'any_output_confirmed': True}},
+    {'cron_delivery_status': 'partial', 'cron_delivery_progress': {'confirmed_artifacts': ['/report.html']}},
+    {'cron_delivery_status': 'unknown'},
+])
+def test_output_or_unconfirmed_delivery_breaks_no_output_streak(tmp_path, visible):
+    db = tmp_path / 'runtime.db'
+    scheduled = job()
+    for index, result_payload in enumerate((
+            {'cron_delivery_failed': True}, {'cron_delivery_failed': True}, visible, {'cron_delivery_failed': True})):
+        started = NOW + timedelta(seconds=index * 3)
+        identity = str(index)
+        start_check(db, scheduled, identity, now=started)
+        finish_check(db, scheduled, identity, {'response_fulfilled': False, **result_payload},
+                     now=started + timedelta(seconds=1))
+    status = tracker_statuses(db, [scheduled], now=NOW+timedelta(seconds=15))[scheduled.id]
+    assert status['incomplete_checks_24h'] == 4
+    assert status['consecutive_failures'] == 1
+    assert status['last_success_at'] is None
+
+
+def test_legacy_mixed_failure_history_cannot_trigger_no_output_alert(tmp_path):
+    import json
+    from nullion.tracker_status import _scope
+
+    db = tmp_path / 'runtime.db'
+    scheduled = job()
+    start_check(db, scheduled, 'old', now=NOW)
+    scope = _scope(scheduled)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE cron_tracker_runs SET status='incomplete', finished_at=? WHERE run_id='old'",
+                     ((NOW + timedelta(seconds=1)).isoformat(),))
+        conn.execute('INSERT OR REPLACE INTO cron_tracker_state VALUES (?,?)',
+                     (scope, json.dumps({'consecutive_failures': 3, 'failure_since': NOW.isoformat(),
+                                         'outcome': 'incomplete', 'last_delivery_succeeded': True})))
+    later = NOW + timedelta(seconds=5)
+    assert tracker_statuses(db, [scheduled], now=later)[scheduled.id]['consecutive_failures'] == 0
+    start_check(db, scheduled, 'new', now=later)
+    finish_check(db, scheduled, 'new', {'cron_delivery_failed': True}, now=later + timedelta(seconds=1))
+    assert tracker_statuses(db, [scheduled], now=later + timedelta(seconds=2))[scheduled.id]['consecutive_failures'] == 1

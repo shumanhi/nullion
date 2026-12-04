@@ -455,6 +455,7 @@ async def run_stagehand_task(task, *, client, principal_id, policy, timeout=600,
                              browser_mode="configured", tab_lease_path=None, browser_connection=None):
     from playwright.async_api import Error as PlaywrightError, async_playwright
     from stagehand import Stagehand, local_browser
+    from stagehand.cdp_client import CDPConnectionClosedError
     from .browser_config import nullion_runtime_home
     from .browser_tab_lease import BrowserTabLease
     from .browser_use_adapter import (BrowserControlSelection, BrowserPageRead, BrowserReport, PageEvidence, _browser_task_connection, _browser_task_objective,
@@ -484,8 +485,16 @@ async def run_stagehand_task(task, *, client, principal_id, policy, timeout=600,
     model = StagehandModel(client, BrowserReport, BrowserPageRead, BrowserControlSelection, progress)
     cleanup = None
     profile_lease_key = endpoint or "stagehand-profile:" + principal_id
+    deadline = asyncio.timeout(timeout)
+    attaching = False
+
+    def attach_handoff():
+        return {**_same_browser_control_handoff(task, "same_session_startup_handoff", started),
+                "backend": "stagehand", "failure_reason": "stagehand_attach_failed",
+                "performance": model.performance}
+
     try:
-        async with asyncio.timeout(timeout):
+        async with deadline:
             with cdp_resource_lease(profile_lease_key):
                 if endpoint:
                     from .backends.auto_backend import reopen_configured_desktop_browser
@@ -502,15 +511,39 @@ async def run_stagehand_task(task, *, client, principal_id, policy, timeout=600,
                 async with async_playwright() as playwright, _tab_context(playwright, endpoint, principal_id, home) as (context, cdp):
                     lease = BrowserTabLease(cdp, tab_lease_path)
                     try:
+                        attach_started = time.monotonic()
+                        attaching = True
                         try:
-                            attached = await asyncio.wait_for(local_browser.connect(cdp_url=cdp), 12)
-                        except Exception:
-                            if endpoint and preserve:
-                                return {**_same_browser_control_handoff(task, "same_session_startup_handoff", started),
-                                        "backend": "stagehand", "failure_reason": "stagehand_attach_failed"}
+                            for attempt in (1, 2):
+                                if tool_execution_cancelled():
+                                    raise InterruptedError("The adaptive browser step was cancelled.")
+                                model.performance["attach_attempts"] = attempt
+                                try:
+                                    attached = await asyncio.wait_for(local_browser.connect(cdp_url=cdp), 12)
+                                    break
+                                except (ConnectionError, CDPConnectionClosedError):
+                                    # A dropped transport can reopen. A timed-out registration may
+                                    # still be queued in the extension, so use the native handoff.
+                                    if not (endpoint and preserve) or attempt == 2:
+                                        raise
+                        except InterruptedError:
                             raise
+                        except Exception as failure:
+                            if tool_execution_cancelled():
+                                raise InterruptedError("The adaptive browser step was cancelled.") from failure
+                            logger.debug("Stagehand attachment failed (%s)", type(failure).__name__)
+                            if endpoint and preserve:
+                                return attach_handoff()
+                            raise
+                        finally:
+                            model.performance["attach_ms"] = round((time.monotonic() - attach_started) * 1000)
+                        attaching = False
                         try:
+                            if tool_execution_cancelled():
+                                raise InterruptedError("The adaptive browser step was cancelled.")
                             sdk = await Stagehand.create(browser=attached, model=model.generate, cache=False)
+                            if tool_execution_cancelled():
+                                raise InterruptedError("The adaptive browser step was cancelled.")
                             native = await context.new_page()
                             tab_session = await context.new_cdp_session(native)
                             try:
@@ -718,12 +751,20 @@ async def run_stagehand_task(task, *, client, principal_id, policy, timeout=600,
                     finally:
                         cleanup = await lease.cleanup()
     except (TimeoutError, InterruptedError) as stopped:
+        if (isinstance(stopped, TimeoutError) and deadline.expired() and attaching
+                and endpoint and preserve and not tool_execution_cancelled()):
+            return attach_handoff()
         error = str(stopped) or "The adaptive browser step ran out of time."
     except Exception as failure:
         # SDK exceptions can include the complete model input and page contents.
         logger.debug("Stagehand step interrupted (%s)", type(failure).__name__)
         error = "The adaptive browser controller stopped before completing this step."
+    cancelled = error is not None and tool_execution_cancelled()
+    if cancelled:
+        error = "The adaptive browser step was cancelled."
     result = evidence.result(error=error, elapsed=time.monotonic() - started, steps=steps, done=done)
+    if cancelled:
+        result.pop("continuation", None)
     result.update(backend="stagehand", performance=model.performance)
     if evidence.pages:
         result["page_url"] = evidence.pages[-1]["url"]

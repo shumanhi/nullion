@@ -662,7 +662,8 @@ async def _reply_text_in_chunks(
             lambda chunk=chunk, index=index: reply_text(
                 chunk,
                 do_quote=do_quote if index == 0 else False,
-                **safe_kwargs,
+                **({key: value for key, value in safe_kwargs.items() if key != "reply_parameters"}
+                   if index else safe_kwargs),
             ),
             replay_safe=False,
             retry_policy=telegram_send_error_replay_safety,
@@ -724,6 +725,7 @@ async def _reply_text_in_chunks_with_plain_fallback(
             chunk_kwargs = {**_without_parse_mode(kwargs), **formatting}
             if index:
                 chunk_kwargs.pop("reply_markup", None)
+                chunk_kwargs.pop("reply_parameters", None)
             try:
                 sent_message = await retry_messaging_delivery_operation(
                     lambda: reply_text(chunk_text, do_quote=do_quote if index == 0 else False, **chunk_kwargs),
@@ -2054,6 +2056,7 @@ async def _deliver_reply(
     turn_id: str | None = None,
     phase: str = "primary",
     quote_reply: bool | None = None,
+    reply_to_message_id: int | None = None,
     publication_gate: TurnPublicationGate | None = None,
     receipt_callback=None,
 ) -> None:
@@ -2074,7 +2077,7 @@ async def _deliver_reply(
                     delivery_contract=delivery_contract, artifact_paths=artifact_paths,
                     tool_results=tool_results,
                     request_id=request_id, turn_id=turn_id, phase=phase, quote_reply=quote_reply,
-                    receipt_callback=receipt_callback)
+                    reply_to_message_id=reply_to_message_id, receipt_callback=receipt_callback)
         except _SupersededTelegramDelivery:
             await guarded.discard()
         return
@@ -2138,6 +2141,12 @@ async def _deliver_reply(
     caption = delivery.text
     attachment_paths = delivery.attachments
     do_quote = _should_quote_reply(_message_text_or_caption(message)) if quote_reply is None else bool(quote_reply)
+    reply_anchor = {}
+    if reply_to_message_id is not None:
+        from telegram import ReplyParameters
+
+        reply_anchor = {"reply_parameters": ReplyParameters(reply_to_message_id, allow_sending_without_reply=True)}
+        do_quote = False
     _mark_timing("prepared")
     if attachment_paths:
         _mark_timing("delivery_attachment_mode")
@@ -2150,14 +2159,16 @@ async def _deliver_reply(
                 caption,
                 do_quote=do_quote,
                 **text_kwargs,
+                **reply_anchor,
             )
             do_quote = False
+            reply_anchor = {}
         try:
             _mark_timing("upload_attachments")
             first_sent_message = None
             async def send_one(index, attachment_path):
                 nonlocal first_sent_message
-                attachment_kwargs = caption_kwargs if index == 0 else {}
+                attachment_kwargs = {**caption_kwargs, **reply_anchor} if index == 0 else {}
                 if index == 0 and decision_card is not None and decision_card.reply_markup is not None:
                     attachment_kwargs = {**attachment_kwargs, "reply_markup": decision_card.reply_markup}
                 sent = await _reply_document_attachment(message, attachment_path,
@@ -2229,6 +2240,7 @@ async def _deliver_reply(
                 do_quote=do_quote,
                 acknowledgements=acknowledgements,
                 **reply_kwargs,
+                **reply_anchor,
             )
         except UnconfirmedDelivery as exc:
             confirmed_prefix = bool(acknowledgements.parts)
@@ -4020,16 +4032,16 @@ def _approval_decision_messages(approval, action: str) -> tuple[str, str]:
     display = approval_display_from_request(approval)
     detail = _approval_detail(display.label, display.detail, getattr(approval, "approval_id", ""))
     emoji = _approval_decision_emoji(display.title)
-    detail_suffix = _approval_decision_detail_suffix(detail)
     multiplier = multiplier_for_limit_extension_action(action)
     if isinstance(research := (getattr(approval, "context", None) or {}).get("research_budget"), dict):
         if multiplier is not None:
             text = f"Doctor approved {multiplier}× research budget"
-            return text, f"✅ {text}. Continuing…{detail_suffix}"
+            return text, f"✅ {text}. Continuing…\n\n{display.detail}"
         if action in {"deny", "reject"}:
             text = "Research stopped."
             findings = research_progress_text(research)
             return text, f"{text}\n\n{findings}" if findings else text
+    detail_suffix = _approval_decision_detail_suffix(detail)
     if getattr(approval, "request_kind", None) == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND and multiplier is not None:
         context = getattr(approval, "context", None)
         if isinstance(context, dict) and context.get("approved_multiplier") in (2, 5, 10):
@@ -4078,9 +4090,11 @@ def _approval_resume_fallback_reply(approval, reply: str) -> str:
 async def _deliver_approval_resume_reply(
     runtime, message, reply: str, *, principal_id: str | None, request_id: str,
     chat_id: str | None, actor_id: str | None, table_source: ApprovedTurnTableSource | None,
+    reply_to_message_id: int | None = None,
 ) -> None:
     delivery = {"principal_id": principal_id, "request_id": request_id,
-                "phase": "telegram_callback_resume", "quote_reply": False}
+                "phase": "telegram_callback_resume", "quote_reply": False,
+                "reply_to_message_id": reply_to_message_id}
     if table_source is not None and chat_id and actor_id:
         from nullion.messaging_turn_graph import platform_conversation_id, project_table_reply
 
@@ -4156,7 +4170,15 @@ def _execute_decision_action(
                 "⏳ That approval is no longer active. Please rerun the request if you still want Nullion to continue.",
             )
         from nullion.approval_resume import approval_resume_claimed
+        from nullion.agent_turn_limits import is_bound_hard_limit
 
+        if is_bound_hard_limit(approval, None) and approval.requested_by != f"telegram:{chat_id}":
+            return ("Already handled", "This budget approval belongs to a different conversation.")
+        context = approval.context or {}
+        if isinstance(context.get("research_budget"), dict):
+            origin = context.get("conversation_id")
+            if isinstance(origin, str) and origin.startswith("telegram:") and origin != f"telegram:{chat_id}":
+                raise ApprovalDecisionConflict("Resume this research from its original Telegram chat.")
         if approval.status is ApprovalStatus.APPROVED and approval_resume_claimed(service.runtime, record_id):
             return ("Already handled", "This approval is already being handled or has finished. I won’t run the action again.")
         if getattr(approval, "request_kind", None) == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND:
@@ -5589,8 +5611,18 @@ class ChatOperatorService:
         text_streamer = None
         suppress_primary_reply_delivery = False
         ingress_checkpoint_deferred = False
+        conversation_checkpoint_only = False
         history_save_task = None
         planner_activity_notice_text: str | None = None
+
+        async def checkpoint_delivery_ingress() -> None:
+            await asyncio.to_thread(
+                checkpoint_request_completion,
+                self.runtime,
+                conversation_id=conversation_id,
+                conversation_only=conversation_checkpoint_only,
+            )
+            _cache_runtime_checkpoint_signature(self.runtime)
 
         try:
             async with turn_registration:
@@ -5720,6 +5752,7 @@ class ChatOperatorService:
                     _mark_timing("handler_completed")
                     if isinstance(reply, PlatformChatResponse):
                         reply_already_sent = reply.reply_already_sent
+                        conversation_checkpoint_only = reply.conversation_checkpoint_only
                         table_delivery_state = reply.table_delivery_state
                         reply_tool_results = tuple(reply.tool_results)
                         reply_artifact_paths = tuple(
@@ -5847,9 +5880,7 @@ class ChatOperatorService:
                 if text_streamer is not None:
                     await text_streamer.discard()
                 if ingress_checkpoint_deferred:
-                    await asyncio.to_thread(
-                        checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                    _cache_runtime_checkpoint_signature(self.runtime)
+                    await checkpoint_delivery_ingress()
                 turn_outcome = "superseded_by_revision"
                 _log_turn_timing(turn_outcome)
                 return
@@ -5952,9 +5983,7 @@ class ChatOperatorService:
                 if activity_finish_task is not None:
                     await activity_finish_task
                 if ingress_checkpoint_deferred:
-                    await asyncio.to_thread(
-                        checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                    _cache_runtime_checkpoint_signature(self.runtime)
+                    await checkpoint_delivery_ingress()
                 turn_outcome = "suppressed_by_planner_ack"
                 _log_turn_timing(turn_outcome)
                 return
@@ -5988,9 +6017,7 @@ class ChatOperatorService:
                         if activity_finish_task is not None:
                             await activity_finish_task
                         if ingress_checkpoint_deferred:
-                            await asyncio.to_thread(
-                                checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                            _cache_runtime_checkpoint_signature(self.runtime)
+                            await checkpoint_delivery_ingress()
                         turn_outcome = "delivery_unknown"
                         _mark_timing("delivery_complete")
                         _log_turn_timing(turn_outcome)
@@ -6029,9 +6056,7 @@ class ChatOperatorService:
                         await activity_finish_task
                         _mark_timing("status_cleanup_complete")
                     if ingress_checkpoint_deferred:
-                        await asyncio.to_thread(
-                            checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                        _cache_runtime_checkpoint_signature(self.runtime)
+                        await checkpoint_delivery_ingress()
                     turn_outcome = "streamed_reply"
                     _mark_timing("delivery_complete")
                     _log_turn_timing(turn_outcome)
@@ -6063,9 +6088,7 @@ class ChatOperatorService:
                     text,
                 )
                 if ingress_checkpoint_deferred:
-                    await asyncio.to_thread(
-                        checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                    _cache_runtime_checkpoint_signature(self.runtime)
+                    await checkpoint_delivery_ingress()
                 turn_outcome = "reply_dropped_missing_message"
                 _log_turn_timing(turn_outcome)
                 return
@@ -6143,9 +6166,7 @@ class ChatOperatorService:
                 typing_keepalive_task = None
                 await progress_delivery.finish()
                 if ingress_checkpoint_deferred:
-                    await asyncio.to_thread(
-                        checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                    _cache_runtime_checkpoint_signature(self.runtime)
+                    await checkpoint_delivery_ingress()
                 if activity_finish_task is not None:
                     # A normal reply can finish while the activity card still
                     # shows the last running phase (for example a long
@@ -6155,9 +6176,7 @@ class ChatOperatorService:
             except Exception:
                 if ingress_checkpoint_deferred:
                     try:
-                        await asyncio.to_thread(
-                            checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                        _cache_runtime_checkpoint_signature(self.runtime)
+                        await checkpoint_delivery_ingress()
                     except Exception:
                         logger.debug("Failed to persist deferred Telegram ingress checkpoint", exc_info=True)
                 chat = getattr(message, "chat", None)
@@ -6351,7 +6370,12 @@ class ChatOperatorService:
                 "extend_limit_10x",
             }
             try:
-                await _deliver_callback_action_result(message, acknowledgement, reply)
+                # A detached approval attachment has its review text in a
+                # separate message. Editing its caption must not repeat that card.
+                callback_reply = reply
+                if kind == "approval" and getattr(message, "document", None) and not getattr(message, "caption", None):
+                    callback_reply = acknowledgement
+                await _deliver_callback_action_result(message, acknowledgement, callback_reply)
             except Exception:
                 if not should_resume_approval:
                     raise
@@ -6371,6 +6395,16 @@ class ChatOperatorService:
             if should_resume_approval:
                 approval = self.runtime.store.get_approval_request(record_id)
                 resume_delivery_channel = _resume_delivery_channel_for_approval(self.runtime, approval)
+                original_reply_id = None
+                if (resume_delivery_channel == "telegram" and chat_id_text
+                        and isinstance((getattr(approval, "context", None) or {}).get("research_budget"), dict)):
+                    suspended = self.runtime.store.get_suspended_turn(record_id)
+                    source_id = getattr(suspended, "message_id", None)
+                    prefix = f"telegram-message:{chat_id_text}:"
+                    if isinstance(source_id, str) and source_id.startswith(prefix):
+                        native_id = source_id.removeprefix(prefix)
+                        if native_id.isascii() and native_id.isdecimal() and int(native_id) > 0:
+                            original_reply_id = int(native_id)
                 resumed_principal_id = (
                     approval.requested_by
                     if approval is not None
@@ -6465,6 +6499,7 @@ class ChatOperatorService:
                             chat_id=chat_id_text,
                             actor_id=from_user_id_text,
                             table_source=table_sources[0] if table_sources else None,
+                            reply_to_message_id=original_reply_id,
                         )
                     else:
                         logger.info(

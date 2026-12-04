@@ -158,7 +158,8 @@ def _model_turn_disposition(
         "Classify whether the current user message should link to one active or recent request "
         "or run as a separate request. Return only JSON with keys relationship, effect, confidence, "
         "target_index, target_is_explicit, and plausible_target_indexes. "
-        "relationship must be one of: follow_up, separate, ambiguous. effect must be one of: continue, revise, interrupt. "
+        "relationship must be one of: follow_up, separate, ambiguous. "
+        "effect must be one of: continue, revise, interrupt, background_follow_up. "
         "For follow_up, target_index must be the index of exactly one active_requests item. "
         "For separate, target_index must be null. "
         "target_is_explicit must be true only when the current_message itself semantically identifies, "
@@ -175,7 +176,10 @@ def _model_turn_disposition(
         "to a recently completed request. Never guess a target for a revision or cancellation. "
         "Use continue when the active request should still produce its own result, revise when the current "
         "message changes the active request's requested output or parameters, and interrupt when the active "
-        "request should be replaced. "
+        "request should be replaced. Use background_follow_up for a new result that uses the earlier request or "
+        "answer as reference. The new result has its own goal and should not carry over unfinished requirements. "
+        "For example, asking for alternatives after checking one option is a new result; answering a clarification "
+        "or supplying a missing detail for that same option is continuation. "
         "Use semantic understanding across languages. Do not split the current user message into multiple tasks."
     )
     if target_context_selected:
@@ -186,7 +190,7 @@ def _model_turn_disposition(
             "active_requests": active_payload,
             "current_message": current_text,
             "allowed_relationships": ["follow_up", "separate", "ambiguous"],
-            "allowed_effects": ["continue", "revise", "interrupt"],
+            "allowed_effects": ["continue", "revise", "interrupt", "background_follow_up"],
             "allowed_target_indexes": [item["index"] for item in active_payload],
             "target_context_selected": target_context_selected,
         },
@@ -207,7 +211,7 @@ def _model_turn_disposition(
     relationship = str(payload.get("relationship") or "").strip().lower()
     raw_effect = payload.get("effect")
     clarification_effect = (ConversationTurnDisposition(raw_effect)
-        if isinstance(raw_effect, str) and raw_effect in {"continue", "revise", "interrupt"}
+        if isinstance(raw_effect, str) and raw_effect in {"continue", "revise", "interrupt", "background_follow_up"}
         else ConversationTurnDisposition.CONTINUE)
     try:
         confidence = float(payload.get("confidence", 0))
@@ -245,7 +249,7 @@ def _model_turn_disposition(
         if target_index not in allowed_target_indexes:
             return None
         effect = str(payload.get("effect") or "continue").strip().lower()
-        if effect not in {"continue", "revise", "interrupt"}:
+        if effect not in {"continue", "revise", "interrupt", "background_follow_up"}:
             return None
         if effect == "revise":
             return _StructuredTurnDisposition(
@@ -258,6 +262,13 @@ def _model_turn_disposition(
             return _StructuredTurnDisposition(
                 ConversationTurnDisposition.INTERRUPT,
                 "model_structured_interrupt",
+                target_index,
+                target_is_explicit,
+            )
+        if effect == "background_follow_up":
+            return _StructuredTurnDisposition(
+                ConversationTurnDisposition.BACKGROUND_FOLLOW_UP,
+                "model_structured_background_follow_up",
                 target_index,
                 target_is_explicit,
             )

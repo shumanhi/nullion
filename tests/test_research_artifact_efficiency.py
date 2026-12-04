@@ -133,3 +133,32 @@ def test_live_assertion_reads_exact_host_owned_page_identity(pointer, column):
         "native_observations": [{"tool_name": "browser_read_pages", "status": "completed", "output": {
             "collection_views": [{"json_pointer": pointer, "columns": [column], "rows": [[source]]}]}}]}}
     assert _completed_native_source_urls([observed]) == [source]
+
+
+def test_recommendation_live_assertion_requires_exact_opened_capture():
+    from tests.e2e.test_live_stage_code_mode import _assert_fresh_recommendation_destinations
+
+    exact = 'https://source.test/current?selection=37'
+    base = exact.split('?')[0]
+    blocked = 'https://source.test/challenge'
+    signed = 'https://source.test/download?signature=1234'
+    compacted = 'https://source.test/listing?venue=27'
+    unrelated = 'https://source.test/other?venue=28'
+    parent = {'turn_id': 'parent'}
+    turn = {'parent_turn_id': 'parent', 'response_fulfilled': True, 'tool_results': [
+        {'invocation_id': 'native', 'tool_name': 'browser_read_pages', 'status': 'completed', 'output': {
+            'result_kind': 'browser_page_collection', 'documents': [
+                {'url': exact, 'text': 'Verificado'}, {'url': signed, 'text': 'Privado'}]}},
+        {'invocation_id': 'partial', 'tool_name': 'browser_read_pages', 'status': 'completed', 'output': {
+            'result_kind': 'source_identity_inventory', 'source_identity_url_paths': [base, compacted.split('?')[0]]}},
+        {'invocation_id': 'blocked', 'tool_name': 'browser_run_task', 'status': 'completed', 'output': {
+            'goal_status': 'blocked', 'result_kind': 'source_observations',
+            'observations': [{'source_url': blocked}]}},
+    ]}
+    observations = [{'url': compacted, 'observation_invocation_ids': ['partial']},
+                    {'url': unrelated, 'observation_invocation_ids': ['another-run']}]
+    for url in (base, blocked, signed, compacted.split('?')[0], unrelated):
+        with pytest.raises(AssertionError):
+            _assert_fresh_recommendation_destinations({'text': f'[Fuente]({url})'}, parent, turn, observations)
+    assert _assert_fresh_recommendation_destinations({'text': f'[Fuente]({exact})'}, parent, turn) == {exact}
+    assert _assert_fresh_recommendation_destinations({'text': f'[Fuente]({compacted})'}, parent, turn, observations) == {compacted}

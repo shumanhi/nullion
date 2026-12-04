@@ -151,6 +151,37 @@ def test_native_document_view_keeps_exact_text_and_links_under_a_shared_budget()
     assert compact_native_document_evidence({**original, 'items': [{'title': 'Existing structured row'}]}) is None
 
 
+def test_rendered_text_locator_distinguishes_full_capture_from_record_excerpt():
+    from nullion.source_context_projection import (
+        compact_native_document_evidence, compact_native_page_history, native_single_page_snapshot,
+    )
+
+    body = '公式記録。' * 750
+    for selector, total in ((None, len(body)), ('#results', len(body) + 400)):
+        document = {'url': 'https://example.test/record', 'text': body, 'observed_text': '概要', 'links': [],
+                    'selector': selector, 'atomic_text_capture': True, 'text_length': total,
+                    'truncated': total > len(body), 'captured_at': 100.0}
+        output = {'result_kind': 'browser_page_collection', 'documents': [document],
+                  'pages': [{'page_url': document['url'], 'status': 'completed', 'read_kind': 'text'}],
+                  'source_record_collections': [{'path': ['documents']}]}
+        view = compact_native_document_evidence(output, max_chars=2300)
+        row, = view['document_evidence']
+        assert row['text_pointer'] == '/documents/0/observed_text'
+        assert row['rendered_text'] == {'json_pointer': '/documents/0/text', 'selector': selector or 'body',
+                                        'captured_chars': len(body), 'total_chars': total}
+        history = compact_native_page_history(output, max_chars=1600)
+        record, = history['documents']
+        assert record['truncated'] is (total > len(body))
+        assert record['history_projection']['text_truncated'] is True
+        assert (native_single_page_snapshot(output) is not None) is (total == len(body))
+        # Supply the native timestamp too so only content completeness gates the saved preview.
+        record['captured_at'] = document['captured_at']
+        assert native_single_page_snapshot(history) is None
+        assert native_single_page_snapshot({**output, 'documents': [
+            {**document, 'reused_from': {'invocation_id': 'original', 'document_index': 0}},
+        ]}) is None
+
+
 def test_native_document_projection_reaches_past_navigation_into_middle_and_tail():
     from nullion.source_context_projection import compact_native_document_evidence
 

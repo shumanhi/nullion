@@ -8,7 +8,9 @@ from uuid import uuid4
 
 import pytest
 
-from tests.e2e.test_live_stage_web_matrix import approve_owned_cron_delete, catalogue, live_web, _submit
+from tests.e2e.test_live_stage_web_matrix import (
+    approve_owned_cron_delete, catalogue, live_web, _submit, _submit_with_durable_tool_turn,
+)
 from tests.e2e.live_primary_assertions import record_primary_boundary
 from tests.e2e.live_web_artifact_assertions import raster_web
 
@@ -72,6 +74,11 @@ def test_live_web_owned_scheduler_rename_and_cancel(live_web):
         "delivery_channel": "web", "delivery_target": conversation,
     }, timeout=30)
     job = created["job"]
+    def scheduler_inventory():
+        response = page.request.get(base + '/api/crons', timeout=30000)
+        assert response.ok, response.status
+        return response.json()
+
     out = Path(os.environ.get("NULLION_LIVE_EVIDENCE_DIR", "/tmp/live-web-evidence")) / "scheduler_followup"
     out.mkdir(parents=True, exist_ok=True)
     try:
@@ -80,13 +87,13 @@ def test_live_web_owned_scheduler_rename_and_cancel(live_web):
             'Mantén su horario y no la ejecutes ni la actives. '
             'Si después necesitas una aclaración para cancelarla, ofrece 1. Eliminarla permanentemente, '
             '2. Mantenerla pausada. Espera mi elección antes de eliminarla.')
-        rows = catalogue._get_json(base + "/api/crons", timeout=30)
+        rows = scheduler_inventory()
         changed = next(row for row in rows if row["id"] == job["id"])
         assert changed["name"] == marker + " revisado" and not changed["enabled"], changed
         # The referent is the task just changed, without restating its ID.
         def unrelated_jobs():
             return {row['id']:{key:row.get(key) for key in ('name','task','schedule','enabled','schedule_timezone')}
-                for row in catalogue._get_json(base+'/api/crons',timeout=15) if row['id']!=job['id']}
+                for row in scheduler_inventory() if row['id'] != job['id']}
         unrelated_before=unrelated_jobs()
         before = len(frames)
         page.locator("#user-input").fill("Cancel it.")
@@ -103,6 +110,9 @@ def test_live_web_owned_scheduler_rename_and_cancel(live_web):
                 approval = approvals[-1]
                 approval_id = approval["approval_id"]
                 # Approve only the deletion of the fixture this test owns.
+                # The next window is for delivery after approval, including a
+                # native retry. Waiting for the card used the previous window.
+                deadline = time.monotonic() + 90
                 confirmation = approve_owned_cron_delete(page, approval, base, job["id"], conversation=conversation, deadline=deadline)
                 assert confirmation.get("text"), confirmation
                 approved = True
@@ -112,7 +122,7 @@ def test_live_web_owned_scheduler_rename_and_cancel(live_web):
                                  if f.get('type') == 'chunk' and f.get('turn_id') == terminals[-1].get('turn_id'))
                 # Cancelling an already-paused task can validly require a
                 # deletion choice. Its referent must still be this exact job.
-                rows = catalogue._get_json(base + '/api/crons', timeout=15)
+                rows = scheduler_inventory()
                 if any(row['id'] == job['id'] for row in rows):
                     assert '1.' in chunks and '2.' in chunks, chunks
                     before = len(frames)
@@ -121,7 +131,7 @@ def test_live_web_owned_scheduler_rename_and_cancel(live_web):
                     chose_deletion = True
                     deadline = time.monotonic() + 90
             if approved or terminals:
-                rows = catalogue._get_json(base + "/api/crons", timeout=15)
+                rows = scheduler_inventory()
                 if not any(row["id"] == job["id"] for row in rows):
                     deleted = True
                     break
@@ -133,7 +143,7 @@ def test_live_web_owned_scheduler_rename_and_cancel(live_web):
         (out / "result.json").write_text(json.dumps({"status":"passed", "conversation_id":conversation,
             "owned_cron_id":job["id"], "rename_turn":turn, "numeric_choice":chose_deletion, "deleted":True}, indent=2))
     finally:
-        rows = catalogue._get_json(base + "/api/crons", timeout=30)
+        rows = scheduler_inventory()
         if any(row["id"] == job["id"] for row in rows):
             catalogue._delete_json(base + "/api/crons/" + job["id"], timeout=30)
 
@@ -176,7 +186,8 @@ def test_live_web_plain_turn_latency_across_languages(live_web):
 def test_live_web_conceptual_question_does_not_end_with_shell_receipt(live_web):
     response, turn, elapsed = _submit(live_web,
         "What are the privacy concerns with connecting Gemini to Gmail? Explain what data is shared, "
-        "account permissions, and ways to reduce exposure. Do not access my mailbox or change settings.")
+        "account permissions, and ways to reduce exposure. Do not access my mailbox or change settings.",
+        require_native_receipt=True)
     assert len(response["text"]) > 200, response
     assert not response["artifacts"]
     names = {result["tool_name"] for result in turn.get("tool_results", [])}
@@ -409,7 +420,7 @@ def test_live_web_stop_releases_owned_browser_and_next_lookup_completes(live_web
 
 
 def test_live_web_single_page_sdk_lookup_returns_verified_values(live_web):
-    result,turn,_=_submit(live_web,
+    result,turn,_=_submit_with_durable_tool_turn(live_web,
         'Use browser_run_task to read the displayed price and copies in stock at '
         'https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html. '
         'Return the two values and source URL only. No files.', timeout=360)
@@ -419,7 +430,7 @@ def test_live_web_single_page_sdk_lookup_returns_verified_values(live_web):
 
 
 def test_live_web_email_pagination_follows_exact_continuation_without_query_partitioning(live_web):
-    result,turn,_=_submit(live_web,
+    result,turn,_=_submit_with_durable_tool_turn(live_web,
         'Read only the first two pages of my connected inbox using email_search with query in:inbox '
         'and limit 2. For page two use the exact next_page_request arguments returned by page one. '
         'Summarize only those four message headers, newest first; explicitly limit the summary to these two pages. '

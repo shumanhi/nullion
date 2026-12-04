@@ -2299,3 +2299,73 @@ def test_archive_output_uses_shared_generated_file_policy(tmp_path,monkeypatch,s
     assert result.output['artifact_path']==str(expected)
     assert expected.is_file()
     if location=='new_upload': assert not output.exists()
+
+
+def test_file_search_ranks_exact_extensions_by_birth_time_without_a_modification_fallback(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    older = tmp_path / "a.pdf"
+    newer = tmp_path / "z.PDF"
+    unknown = tmp_path / "n.pdf"
+    for path in (older, newer, unknown, tmp_path / "image.jpg", tmp_path / "pdf.backup"):
+        path.touch()
+    original_stat = Path.stat
+    birth_times = {older: 100, newer: 200, unknown: None}
+
+    class FileStat:
+        def __init__(self, path, value):
+            self.value = value
+            self.st_birthtime = birth_times[path]
+
+        def __getattr__(self, name):
+            return getattr(self.value, name)
+
+    def fake_stat(path, *args, **kwargs):
+        value = original_stat(path, *args, **kwargs)
+        return FileStat(path, value) if path in birth_times else value
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    handler = _build_file_search_handler(workspace_root=tmp_path, include_principal_workspace=False)
+    args = {"extension": ".pDf", "sort_by": "created_at", "limit": 1}
+    result = handler(ToolInvocation("rank", "file_search", "operator", args))
+    assert result.status == "completed" and result.output["matches"] == [str(newer)]
+    assert result.output["match_details"][0]["created_at"] == "1970-01-01T00:03:20+00:00"
+    assert result.output["ranking_coverage"] == {
+        "complete": False, "eligible_count": 2, "missing_timestamp_count": 1,
+        "unranked_matches": [str(unknown)]}
+
+    birth_times[unknown] = 150
+    result = handler(ToolInvocation("complete", "file_search", "operator", args))
+    assert result.output["matches"] == [str(newer)]
+    assert result.output["ranking_coverage"] == {
+        "complete": True, "eligible_count": 3, "missing_timestamp_count": 0}
+
+    from nullion.filesystem_evidence import complete_filename_absence
+    birth_times.update({path: None for path in birth_times})
+    unknown_dates = handler(ToolInvocation("unknown", "file_search", "operator", args))
+    assert unknown_dates.output["matches"] == [] and not complete_filename_absence(unknown_dates.output)
+    assert unknown_dates.output["ranking_coverage"]["missing_timestamp_count"] == 3
+    from nullion.response_sanitizer import _file_search_payload_summary
+
+    fallback = _file_search_payload_summary([unknown_dates])
+    assert "matching files with unavailable timestamps" in fallback and "couldn’t verify" in fallback
+
+    monkeypatch.setenv("NULLION_FILE_SEARCH_MAX_ENTRIES", "2")
+    result = handler(ToolInvocation("partial", "file_search", "operator", args))
+    assert result.output["truncated"] and not result.output["ranking_coverage"]["complete"]
+
+
+
+def test_ranked_file_search_returns_ranked_candidates_before_its_deadline(tmp_path, monkeypatch):
+    from nullion import tools
+
+    first = tmp_path / "a.pdf"
+    first.touch()
+    (tmp_path / "b.pdf").touch()
+    remaining = iter((1, 1, .1))
+    monkeypatch.setattr(tools, "tool_execution_remaining_seconds", lambda: next(remaining, .1))
+    handler = _build_file_search_handler(workspace_root=tmp_path, include_principal_workspace=False)
+    result = handler(ToolInvocation("deadline", "file_search", "operator",
+                                    {"extension": "pdf", "sort_by": "modified_at", "limit": 1}))
+    assert result.status == "completed" and result.output["matches"] == [str(first)]
+    assert result.output["truncated"] and not result.output["ranking_coverage"]["complete"]

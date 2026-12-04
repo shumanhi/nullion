@@ -16,7 +16,7 @@ from typing import Callable
 from cryptography.fernet import Fernet, InvalidToken
 from nullion.chat_store import BackgroundPublicationReceipt, _default_key_path, get_chat_store
 from nullion.cron_checkpoint_journal import commit_delivered_checkpoints
-from nullion.cron_delivery import record_cron_delivery_chat_turn, scheduled_task_delivery_text
+from nullion.cron_delivery import cron_delivery_job_matches, record_cron_delivery_chat_turn, scheduled_task_delivery_text
 from nullion.cron_scheduler_state import execution_lease, execution_result_label, load_job, save_result
 from nullion.crons import CronJob
 from nullion.delivery_outbox import DeliveryOutbox
@@ -32,18 +32,23 @@ _RETRY_SECONDS = 1.0
 _RESULT_FIELDS = frozenset({
     "execution_outcome", "response_fulfilled", "response_presentation",
     "cron_report_failed", "cron_report_partial", "cron_run_failed", "cron_delivery_failed",
+    "cron_artifact_failure_stage", "cron_failure_notice",
     "cron_source_verification_required", "cron_source_verification_satisfied", "cron_delivery_status",
     "cron_delivery_mode", "cron_alert_delivery_mode", "cron_alert_delivery_reason",
     "cron_alert_delivery_decision", "cron_pending_file_updates", "reason",
     "reached_iteration_limit", "cron_delivery_partial_success",
 })
-_JOB_BINDING = ("task", "workspace_id", "delivery_channel", "delivery_target")
 _CHANGED_REPORT = "cron_report_changed_before_web_publication"
 _CHANGED_ROUTE = "cron_changed_before_web_publication"
+_FAILURE_NOTICE_SUFFIX = "-notice"
 
 
 def _path(runtime_path: Path) -> Path:
     return runtime_path.with_name(f"{runtime_path.stem}.web-cron-publication.db")
+
+
+def web_cron_failure_notice_id(run_id: str) -> str:
+    return f"{run_id}{_FAILURE_NOTICE_SUFFIX}"
 
 
 def web_cron_publication_pending(
@@ -57,8 +62,8 @@ def web_cron_publication_pending(
     clauses = ["json_extract(payload,'$.status')='pending'"]
     values = []
     if run_id is not None:
-        clauses.append("group_id=?")
-        values.append(run_id)
+        clauses.append("group_id IN (?,?)")
+        values.extend((run_id, web_cron_failure_notice_id(run_id)))
     if job_id is not None:
         clauses.append("json_extract(payload,'$.cron_id')=?")
         values.append(job_id)
@@ -135,13 +140,30 @@ class WebCronPublication:
         context_text: str, artifacts: list[dict], result: dict, *, run_id: str, run_label: str,
         notice_only: bool = False,
     ) -> str:
+        approval_status_id = result.get('cron_continuation_approval_id') if notice_only else None
+        if approval_status_id is not None:
+            from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_ACTION, AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+            from nullion.approval_resume import approval_resume_claimed
+
+            if not isinstance(approval_status_id, str):
+                return 'failed'
+            approval = self.runtime.store.get_approval_request(approval_status_id)
+            if (artifacts or result.get('reason') != 'scheduled_continuation_not_started'
+                    or conversation_id != target or not conversation_id.startswith('web:') or approval is None
+                    or approval.requested_by != conversation_id or approval.status.value != 'approved'
+                    or approval.action != AGENT_TURN_LIMIT_EXTENSION_ACTION
+                    or approval.request_kind != AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+                    or approval.context.get('cron_id') != job.id
+                    or run_id != f'scheduled-continuation-{approval_status_id}'
+                    or not approval_resume_claimed(self.runtime, approval_status_id)):
+                return 'failed'
         with self.outbox.claim(run_id) as acquired:
             if not acquired:
                 return "deferred"
             record = self.outbox.get(run_id)
             if record is None:
                 selected = {}
-                verified = (result.get("cron_report_content_receipt") or {}).get("files")
+                verified = None if notice_only else (result.get("cron_report_content_receipt") or {}).get("files")
                 for artifact in artifacts:
                     path = Path(artifact["path"])
                     try:
@@ -163,12 +185,16 @@ class WebCronPublication:
                     "browser_choices": browser_recovery_receipts(result.get("tool_results")),
                     "created_at": datetime.now(UTC).isoformat(), "run_label": run_label, "notice_only": notice_only,
                 }
+                if approval_status_id is not None:
+                    payload['approval_status'] = True
+                elif notice_only:
+                    payload["parent_run_id"] = run_id.removesuffix(_FAILURE_NOTICE_SUFFIX)
                 encrypted = self._cipher().encrypt(json.dumps(payload).encode()).decode("ascii")
-                self.outbox.enqueue(run_id, {
-                    "status": "pending", "attempts": 0, "retry_at": 0, "prepared": encrypted,
-                    "cron_id": job.id, "run_stamp": job.last_run,
-                    "holds_match_admission": not notice_only and result.get("cron_alert_delivery_mode") == "verified_matches_only",
-                })
+                pending = {"status": "pending", "attempts": 0, "retry_at": 0, "prepared": encrypted}
+                if approval_status_id is None:
+                    pending.update(cron_id=job.id, run_stamp=job.last_run,
+                        holds_match_admission=not notice_only and result.get("cron_alert_delivery_mode") == "verified_matches_only")
+                self.outbox.enqueue(run_id, pending)
             elif record["status"] == "published":
                 return "saved"
             elif record["status"] != "pending":
@@ -201,6 +227,9 @@ class WebCronPublication:
                     logger.warning("Could not read a saved scheduled Web publication", exc_info=True)
                     continue
                 try:
+                    if payload.get('approval_status') is True:
+                        self._settle(run_id, payload, recovered=True)
+                        continue
                     with execution_lease(self.health_path, job.id, timeout_seconds=0.1) as owned:
                         if not owned:
                             self._retry(run_id)
@@ -252,11 +281,9 @@ class WebCronPublication:
             failure_reason = ""
             if receipt is None:
                 job = CronJob.from_dict(payload["job"])
-                if recovered and self.health_path is not None:
+                if recovered and self.health_path is not None and payload.get('approval_status') is not True:
                     current = self._current_job(job)
-                    if current is None or current.enabled != job.enabled or any(
-                        getattr(current, key) != getattr(job, key) for key in _JOB_BINDING
-                    ):
+                    if not cron_delivery_job_matches(job, current):
                         self._complete(run_id, None, payload, failure_reason=_CHANGED_ROUTE)
                         return "failed_published"
                 artifacts = self._verified_artifacts(payload)
@@ -303,6 +330,13 @@ class WebCronPublication:
 
         message_id = receipt.message_id if receipt is not None else None
         if payload["notice_only"]:
+            if self.health_path is not None and payload.get('approval_status') is not True:
+                job = CronJob.from_dict(payload["job"])
+                parent_run_id = payload.get("parent_run_id") or run_id.removesuffix(_FAILURE_NOTICE_SUFFIX)
+                result = {**payload["result"], "cron_failure_notice_sent": receipt is not None}
+                finish_check(self.health_path, job, parent_run_id, result,
+                             settle_failure_notice=True, timeout_seconds=0.1)
+                save_result(self.health_path, job, execution_result_label(result), timeout_seconds=0.1)
             self.outbox.put(run_id, {"status": "failed_terminal" if failure_reason else "published",
                                      "message_id": message_id})
             return
@@ -311,6 +345,7 @@ class WebCronPublication:
         failure = bool(failure_reason)
         if failure:
             result.update(cron_delivery_status="failed", cron_delivery_failed=True, cron_run_failed=True,
+                          cron_user_output_delivered=receipt is not None,
                           response_fulfilled=False, reason=failure_reason)
             result.pop("execution_outcome", None)
         event_type = "cron.delivery.failed" if failure else "cron.delivery.saved"
@@ -347,9 +382,7 @@ class WebCronPublication:
         if self.health_path is not None:
             if not failure and result.get("cron_pending_file_updates"):
                 current = self._current_job(job)
-                if current and current.last_run == job.last_run and all(
-                    getattr(job, key) == getattr(current, key) for key in _JOB_BINDING
-                ):
+                if cron_delivery_job_matches(job, current) and current.last_run == job.last_run:
                     commit_delivered_checkpoints(result)
             finish_check(self.health_path, job, run_id, result, timeout_seconds=0.1)
             save_result(self.health_path, job, execution_result_label(result), timeout_seconds=0.1)

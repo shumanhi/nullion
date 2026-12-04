@@ -102,6 +102,9 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         source_index = identities.get(identity, len(compact['sources']))
         new_source = identity not in identities
         record = {key: item[key] for key in ('label', 'value', 'quote', 'control_state', 'covers_main_document', 'semantic_role', 'evidence_kind', 'evidence_ref', 'attribute_name') if key in item}
+        stdout_owner = item.get('stdout_invocation_id')
+        if isinstance(stdout_owner, str) and 0 < len(stdout_owner) <= 128:
+            record['stdout_invocation_id'] = stdout_owner
         native_index = item.get('native_observation_index')
         if type(native_index) is not int or native_index < 0:
             native_index = observation_index

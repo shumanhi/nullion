@@ -1,12 +1,15 @@
 """Stagehand through the real adaptive browser tool and Chromium."""
 from __future__ import annotations
 
+import asyncio
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +19,10 @@ pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason
 @pytest.mark.parametrize("isolated,scenario", [
     (False, "result"), (True, "result"), (False, "unchanged"), (False, "followup"),
     (True, "scoped"), (False, "expand"), (False, "client_menu"),
+    (False, "attach_retry"), (False, "attach_exhausted"), (False, "attach_invalid"),
+    (False, "attach_deadline"), (False, "attach_timeout"), (False, "attach_cancelled"),
+    (False, "attach_cancelled_after_connect"),
+    (False, "attach_cancelled_disconnect_error"),
 ])
 def test_stagehand_results_are_captured_through_browser_run_task(tmp_path, monkeypatch, isolated, scenario):
     from nullion.plugins.browser_plugin import register_browser_tools
@@ -118,11 +125,73 @@ def test_stagehand_results_are_captured_through_browser_run_task(tmp_path, monke
                 value = {key: [{field: values[field] for field in schema["required"]}]}
             return {"content": [{"type": "tool_use", "id": str(len(history)), "name": name, "input": value}]}
 
+    attach_recovery = scenario.startswith("attach_")
+    sessions = ExitStack()
     try:
         monkeypatch.setenv("NULLION_HOME", str(tmp_path / "state"))
         monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path / "workspaces"))
-        monkeypatch.setenv("NULLION_BROWSER_BACKEND", "playwright")
-        monkeypatch.setenv("NULLION_BROWSER_HEADLESS", "true")
+        if attach_recovery:
+            from playwright.sync_api import sync_playwright
+            from stagehand import local_browser
+            from nullion import tools
+            from nullion.plugins.browser_plugin import browser_use_adapter
+            from nullion.plugins.browser_plugin.stagehand_setup import browser_launch_flags, prepare_extension
+            from tests.e2e.test_web_surface_contracts import _free_port
+
+            home = tmp_path / "state"
+            prepare_extension(home)
+            port = _free_port()
+            endpoint = f"http://127.0.0.1:{port}"
+            playwright = sessions.enter_context(sync_playwright())
+            browser = playwright.chromium.launch_persistent_context(
+                str(tmp_path / "existing-profile"), headless=True, channel="chromium",
+                args=[f"--remote-debugging-port={port}", *browser_launch_flags(home)],
+                ignore_default_args=["--disable-extensions"],
+            )
+            sessions.callback(browser.close)
+            user_tab = browser.pages[0]
+            user_tab.goto("data:text/html,<title>Existing tab</title>")
+            browser.add_cookies([{"name": "session", "value": "existing", "url": url}])
+            monkeypatch.setenv("NULLION_BROWSER_BACKEND", "cdp")
+            monkeypatch.setenv("NULLION_BROWSER_CDP_URL", endpoint)
+            connect = local_browser.connect
+            endpoints = []
+            cancelled = threading.Event()
+            if scenario == "attach_deadline":
+                monkeypatch.setattr(browser_use_adapter, "tool_execution_remaining_seconds", lambda: 28)
+            cancellation_cases = {"attach_cancelled", "attach_cancelled_after_connect", "attach_cancelled_disconnect_error"}
+            if scenario in cancellation_cases:
+                monkeypatch.setattr(tools, "tool_execution_cancelled", cancelled.is_set)
+
+            async def failed_disconnect():
+                raise RuntimeError("Extension did not acknowledge detach")
+
+            async def connect_with_failure(*, cdp_url):
+                endpoints.append(cdp_url)
+                if scenario == "attach_invalid":
+                    raise ValueError("Invalid connection configuration")
+                if scenario == "attach_timeout":
+                    raise TimeoutError("Client registration did not finish")
+                if scenario == "attach_cancelled":
+                    cancelled.set()
+                    raise TimeoutError("The request was cancelled during the failed connection")
+                if scenario == "attach_cancelled_disconnect_error":
+                    cancelled.set()
+                    return SimpleNamespace(disconnect=failed_disconnect)
+                if scenario == "attach_cancelled_after_connect":
+                    attached = await connect(cdp_url=cdp_url)
+                    cancelled.set()
+                    return attached
+                if scenario == "attach_deadline" and len(endpoints) == 2:
+                    await asyncio.Event().wait()
+                if len(endpoints) == 1 or scenario == "attach_exhausted":
+                    raise ConnectionError("Browser transport dropped during attachment")
+                return await connect(cdp_url=cdp_url)
+
+            monkeypatch.setattr(local_browser, "connect", connect_with_failure)
+        else:
+            monkeypatch.setenv("NULLION_BROWSER_BACKEND", "playwright")
+            monkeypatch.setenv("NULLION_BROWSER_HEADLESS", "true")
         if isolated:
             monkeypatch.setenv("NULLION_STAGEHAND_PYTHON", sys.executable)
         registry = ToolRegistry()
@@ -140,6 +209,25 @@ def test_stagehand_results_are_captured_through_browser_run_task(tmp_path, monke
         result = handler(invocation)
         assert result.status == "completed", result
         assert result.output["backend"] == "stagehand"
+        if attach_recovery:
+            attempts = 1 if scenario in {"attach_invalid", "attach_timeout"} or scenario in cancellation_cases else 2
+            assert result.output["performance"]["attach_attempts"] == attempts
+            assert endpoints == [endpoint] * attempts
+            assert user_tab.title() == "Existing tab"
+            assert any(c["name"] == "session" and c["value"] == "existing" for c in browser.cookies(url))
+            if scenario != "attach_retry":
+                assert result.output["report_status"] == "blocked"
+                if cancelled.is_set():
+                    assert "cancelled" in result.output["blocker"]
+                    assert not result.output.get("continuation")
+                else:
+                    assert result.output["failure_reason"] == "stagehand_attach_failed"
+                    assert result.output["continuation"]["preserve_session"] is True
+                    assert result.output["continuation"]["source_readiness_required"] is True
+                assert not history
+                assert "/tarif" not in requests
+                return
+            assert requests.count("/tarif") == 1
         if unchanged:
             assert result.output["report_status"] == "blocked", result
             assert result.output["performance"]["reused_captures"] == 1
@@ -154,7 +242,9 @@ def test_stagehand_results_are_captured_through_browser_run_task(tmp_path, monke
         if scoped:
             assert result.output["performance"]["scoped_planner_calls"] == 1
             assert requests.count("/tarif") == 1
-        assert len(history) == {"result": 2, "unchanged": 3, "followup": 4, "scoped": 2, "expand": 3, "client_menu": 3}[scenario]
+        assert len(history) == {"result": 2, "unchanged": 3, "followup": 4, "scoped": 2, "expand": 3,
+                                "client_menu": 3, "attach_retry": 2}[scenario]
     finally:
+        sessions.close()
         server.shutdown()
         server.server_close()

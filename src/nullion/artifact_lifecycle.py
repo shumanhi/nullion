@@ -248,7 +248,7 @@ def equivalent_html_report(paths, results, preferred, *, registry, allowed_roots
     return None
 
 
-def select_delivery_paths(paths, results, reply, *, required_extensions=()):
+def select_delivery_paths(paths, results, reply, *, required_extensions=(), allow_partial=False):
     """Return (selected, ambiguous). Preserve explicit multi-file deliveries."""
     from nullion.artifacts import parse_media_directive_line, artifact_format_extension
     candidates = filter_delivery_paths(paths, results)
@@ -300,12 +300,24 @@ def select_delivery_paths(paths, results, reply, *, required_extensions=()):
         if (set(by_format) == formats and len(by_format) == len(candidates)
                 and all(identity(path) in produced for path in candidates)):
             return candidates, False
+    if allow_partial and len(formats) > 1 and len(candidates) > 1:
+        produced = artifact_candidate_versions(results, include_existing_references=False)
+        by_format = {}
+        for path in candidates:
+            by_format.setdefault(artifact_format_extension(path), []).append(path)
+        # Each singleton format has an independent, unambiguous native file.
+        # Leave competing versions for a later selection.
+        verified = [group[0] for fmt, group in by_format.items() if fmt in formats and len(group) == 1
+                    and identity(group[0]) in produced]
+        if verified:
+            return verified, False
     return ([], True) if len(candidates) > 1 else (candidates, False)
 
 
 
 def record_delivery_manifest(results, selected_paths, *, review_status=None, candidate_paths=None, failure_message=None,
-                             review_error=None, selection_diagnostic=None, restored_format_paths=None, required_extensions=None):
+                             review_error=None, selection_diagnostic=None, restored_format_paths=None, required_extensions=None,
+                             verified_digests=None):
     """Persist a scoped final decision; sibling tasks keep their own outputs."""
     from nullion.artifacts import artifact_paths_from_output_descriptors, output_has_artifact_descriptors
     results = list(results or ())
@@ -349,6 +361,12 @@ def record_delivery_manifest(results, selected_paths, *, review_status=None, can
                 "candidate_versions": artifact_candidate_versions(results),
                 "candidate_paths": list(dict.fromkeys(covered)), "review_status": status,
                 "failure_message": failure_message or (prior.get("failure_message") if not selected_paths else None)}
+            digests = verified_digests
+            if digests is None and set(prior.get("selected_paths", ())) == set(selected_paths):
+                digests = prior.get("verified_digests")
+            if digests:
+                output["artifact_delivery_manifest"]["verified_digests"] = {
+                    path: digest for path, digest in digests.items() if identity(path) in selected_ids}
             required = required_extensions
             if required is None and set(prior.get("selected_paths", ())) == set(selected_paths):
                 required = prior.get("required_artifact_extensions")
@@ -418,6 +436,27 @@ def adopt_requested_filename_aliases(results, aliases):
         # One new scoped decision follows the aliases without rewriting history.
         list(active.values())[-1][1].output["artifact_delivery_manifest"] = adopted
 
+
+def partial_artifact_delivery(results):
+    """Keep the shared partial caption for the current native selection."""
+    selected = delivery_manifest(results)
+    if not selected:
+        return False
+    manifests = list(_manifests(results))
+    return bool(manifests and manifests[-1].get("review_status") == "partial"
+                and manifest_delivery_paths(selected, results))
+
+
+
+def selected_artifact_digests(results):
+    """Return sealed bytes for the current native selection."""
+    results = tuple(results or ())
+    manifests = list(_manifests(results))
+    digests = (manifests[-1].get("verified_digests") or {}) if manifests else {}
+    if not digests:
+        return {}
+    allowed = {identity(path) for path in manifest_delivery_paths(delivery_manifest(results), results)}
+    return {path: digest for path, digest in digests.items() if path in allowed}
 
 def artifact_review_unavailable(results) -> bool:
     """Read diagnostic state without selecting public content."""

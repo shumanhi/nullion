@@ -10,6 +10,150 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Docker E2E')
 
 
+@pytest.mark.parametrize('execution', ['off', 'on'], ids=['direct', 'code-mode'])
+def test_overlapping_page_batches_reuse_only_verified_current_captures(tmp_path, monkeypatch, execution, record_property):
+    from collections import Counter
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import sync_playwright
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.conversation_history_tools import _chat_history_search_result
+    from nullion.plugins.browser_plugin import register_browser_tools
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.search_coverage import observed_source_urls
+    from nullion.tools import ToolInvocation, ToolRegistry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
+    from tests.e2e.test_web_surface_contracts import _free_port
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    port = _free_port()
+    monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'cdp')
+    monkeypatch.setenv('NULLION_BROWSER_CDP_URL', f'http://127.0.0.1:{port}')
+    monkeypatch.setenv('NULLION_CODE_MODE', execution)
+    visits = Counter()
+    lock = threading.Lock()
+
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/favicon.ico':
+                self.send_response(204)
+                self.end_headers()
+                return
+            with lock:
+                visits[self.path] += 1
+                count = visits[self.path]
+            time.sleep(.2)
+            ident = 'missing' if self.path == '/b' and count == 1 else 'report'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(f'<main id="{ident}"><h1>検査結果 {self.path}</h1><p>測定値 {count}</p></main>'.encode())
+
+        def log_message(self, *args):
+            pass
+
+    site = ThreadingHTTPServer(('127.0.0.1', 0), Site)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    base = f'http://page-reuse.test:{site.server_port}'
+    page_a = {'url': f'{base}/a', 'read_kind': 'text', 'max_text_chars': 1000}
+    page_b = {'url': f'{base}/b', 'read_kind': 'text', 'selector': '#report'}
+    page_c = {'url': f'{base}/c', 'read_kind': 'text'}
+    bigger_a = {**page_a, 'max_text_chars': 7000}
+    narrower_a = {**page_a, 'selector': '#report'}
+
+    class Model:
+        step = 0
+
+        def create(self, **kwargs):
+            if reply := workflow_provider_reply(kwargs, completion=True):
+                return reply
+            self.step += 1
+            scope = {'capabilities': ['web'], 'tool_names': ['browser_read_pages'],
+                     'required_tool_names': ['browser_read_pages']}
+            if self.step in {1, 6}:
+                return call('request_tool_scope', {**scope, **({'research_refresh': True} if self.step == 6 else {})})
+            batches = {2: [page_a, page_b], 3: [page_b, bigger_a, page_c],
+                       4: [page_c, page_a, page_b, narrower_a], 5: [page_b, page_c], 7: [page_a], 8: [page_a]}
+            if self.step in batches:
+                args = {'pages': batches[self.step], 'independent_pages': True}
+                if execution == 'on':
+                    reply = call('code_mode', {'tool_names': ['browser_read_pages'],
+                        'code': f"call_tool('browser_read_pages', {args!r})"})
+                else:
+                    reply = call('browser_read_pages', args)
+                reply['content'][0]['id'] = f'browser-batch-{self.step}'
+                return reply
+            assert self.step == 9
+            assert '測定値 3' in json.dumps(kwargs['messages'], ensure_ascii=False)
+            return text(f'検査結果の測定値は3です。 [検査結果]({base}/a)')
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch_persistent_context(str(tmp_path/'profile'), headless=True, args=[
+                f'--remote-debugging-port={port}', '--host-resolver-rules=MAP page-reuse.test 127.0.0.1',
+                '--no-proxy-server'])
+            try:
+                model = Model()
+                registry = ToolRegistry()
+                register_browser_tools(registry, policy=BrowserPolicy(), model_client_getter=lambda: model)
+                with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+                    started = time.monotonic()
+                    response = client.post('/api/chat', json={'text': '検査結果を照合してください。',
+                                           'conversation_id': 'web:reused-page-batches'})
+                    elapsed = time.monotonic() - started
+                events = runtime.store.list_conversation_events('web:reused-page-batches')
+                turn, = [event for event in events if event['event_type'] == 'conversation.chat_turn']
+                assert response.status_code == 200 and '検査結果' in response.json()['text'], (
+                    response.text, model.step, visits, [(row['tool_name'], row['status'], row['output'].get('reason'),
+                    row['output'].get('validation_errors')) for row in turn['tool_results']])
+                receipts = [row for row in turn['tool_results'] if row['tool_name'] == 'browser_read_pages']
+                assert turn['response_fulfilled'] is True
+                first, overlap, changed, all_reused, refresh, last_reused = receipts
+                assert [row['status'] for row in first['output']['pages']] == ['completed', 'failed']
+                assert [row.get('reused_from', {}).get('invocation_id') for row in overlap['output']['pages']] == [
+                    None, first['invocation_id'], None]
+                assert observed_source_urls(overlap['output']) == (f'{base}/b', f'{base}/c')
+                assert [row.get('reused_from', {}).get('invocation_id') for row in changed['output']['pages']] == [
+                    overlap['invocation_id'], first['invocation_id'], overlap['invocation_id'], None]
+                assert observed_source_urls(all_reused['output']) == ()
+                assert all_reused['response_requirements']['_native_reused_observation']['external_read_executed'] is False
+                assert all('reused_from' not in row for row in refresh['output']['pages'])
+                assert last_reused['output']['pages'][0]['reused_from']['invocation_id'] == refresh['invocation_id']
+                recalled = _chat_history_search_result(runtime=runtime, conversation_id='web:reused-page-batches',
+                    invocation=ToolInvocation('recall', 'chat_history_search', 'web:reused-page-batches',
+                                              {'browser_snapshot_max_age_seconds': 60}))
+                assert recalled.output['source_invocation_id'] == refresh['invocation_id']
+                assert '測定値 3' in recalled.output['page']['text']
+                budget, = [event['usage'] for event in events if event['event_type'] == 'conversation.research_budget']
+                assert budget['research_cache_hits'] == 7 and budget['research_native_calls'] == 6
+                assert visits == {'/a': 3, '/b': 2, '/c': 1}
+                record_property('overlapping_page_batches_elapsed_seconds', elapsed)
+                assert elapsed < 8, elapsed
+            finally:
+                browser.close()
+    finally:
+        site.shutdown()
+        site.server_close()
+
+
+def test_text_only_browser_capture_keeps_title_and_scoped_heading_coverage():
+    from playwright.sync_api import sync_playwright
+    from nullion.plugins.browser_plugin.browser_reads import text_links_script
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.set_content('<title>予約案内</title><h1>別の範囲</h1><main><p>本文</p><h2 hidden>非表示</h2></main>')
+        capture = page.evaluate(text_links_script('main', capture_text=True, include_links=False))
+        browser.close()
+    assert capture['text'] == '本文' and capture['document_title'] == '予約案内'
+    assert capture['headings'] == []
+    assert capture['heading_coverage'] == {
+        'scope_found': True, 'observed_count': 0, 'returned_count': 0, 'truncated': False}
+    assert 'links' not in capture
+
+
 @pytest.mark.parametrize('partial,read_kind', [(False,'items'),(True,'items'),(False,'text'),(False,'detail'),(False,'detail_fallback'),
     pytest.param(False, 'bound_detail', id='bound-detail'), pytest.param(False, 'bound_text', id='bound-text')])
 @pytest.mark.parametrize('split_plan', [False, True, 'dependent'])

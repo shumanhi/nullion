@@ -292,3 +292,93 @@ def test_browser_handoff_keeps_completed_native_read_from_this_request():
     documents = retained_browser_handoff_documents(results, 2, request_invocation_ids={"preflight", "handoff"})
     assert documents == {"1.0": {"url": url, "host": "fixture.example",
         "text": "Yesterday's order section and this cart subtotal."}}
+
+
+@pytest.mark.parametrize("scheduled_producer", [False, True])
+def test_only_dispatch_owner_tracks_schedule_and_delivery_receipts(scheduled_producer):
+    scope = ToolResult('scope', 'request_tool_scope', 'completed', {})
+    metadata = {scope.invocation_id: {'arguments': {'required_outcomes': [
+        {'id': 'report', 'kind': 'artifact', 'description': 'レポート'},
+        {'id': 'delivery', 'kind': 'scheduled_delivery', 'description': '配信'},
+        {'id': 'paused', 'kind': 'schedule_disabled', 'description': '無効のまま'},
+    ]}}}
+    workflow = WorkflowCheckpoint('workflow', 'chat', 'goal')
+    workflow.observe([scope], metadata, registry())
+    assert set(workflow.outcomes) == {'report', 'delivery', 'paused'}
+
+    # Include the restored state that was persisted before the ownership fix.
+    revision = workflow.revision
+    workflow.observe([scope], metadata, registry(), scheduled_producer=scheduled_producer)
+    if scheduled_producer:
+        assert set(workflow.outcomes) == {'report'}
+        assert workflow.revision > revision
+    else:
+        assert set(workflow.outcomes) == {'report', 'delivery', 'paused'}
+
+
+@pytest.mark.parametrize("case", ["standalone", "missing_slot", "same_file", "other_file", "second_output", "rejected_scope"])
+def test_revision_aliases_keep_one_saved_report_outcome(tmp_path, case):
+    tools = registry()
+    tools.register(ToolSpec('file_write', 'Write report', ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+        False, 5, produced_artifact_extensions=('.html',)), lambda _: None)
+    report = tmp_path / 'report.html'
+    report.write_text('<html><body>記録 47</body></html>')
+    original = ToolResult('scope-1', 'request_tool_scope', 'completed', {})
+    revised = ToolResult('scope-2', 'request_tool_scope', 'completed', {
+        'artifact_deliverables': [{'role': 'file', 'extension': '.html', 'required': True}],
+    } if case != 'missing_slot' else {})
+    selected = ToolResult('scope-3', 'request_tool_scope', 'completed', {})
+    produced = ToolResult('write', 'file_write', 'completed', {
+        'artifact_path': str(report), 'artifact_paths': [str(report)],
+    })
+    metadata = {
+        original.invocation_id: {'arguments': {'required_outcomes': [
+            {'id': 'report', 'kind': 'artifact', 'description': 'レポート'},
+            {'id': 'count', 'kind': 'fact', 'description': '件数'}]}},
+        revised.invocation_id: {'arguments': {'required_outcomes': [
+            {'id': 'revision', 'kind': 'artifact', 'description': '更新後のレポート'}]}},
+        selected.invocation_id: {'arguments': {'outcome_updates': [{
+            'id': 'revision', 'status': 'verified', 'evidence': [
+                {'invocation_id': produced.invocation_id, 'json_pointer': '/artifact_path', 'value': str(report)}]}]}},
+    }
+    receipts = [original, produced, revised]
+    if case in {'other_file', 'second_output'}:
+        other = tmp_path / 'independent.html'
+        other.write_text('<html><body>その他</body></html>')
+        written = ToolResult('other', 'file_write', 'completed', {
+            'artifact_path': str(other), 'artifact_paths': [str(other)]})
+        if case == 'second_output':
+            bound = ToolResult('bound', 'request_tool_scope', 'completed', {})
+            metadata[bound.invocation_id] = {'arguments': {'outcome_updates': [{
+                'id': 'report', 'status': 'verified', 'evidence': [{'invocation_id': produced.invocation_id,
+                    'json_pointer': '/artifact_path', 'value': str(report)}]}]}}
+            receipts = [original, produced, bound, written, revised]
+        else:
+            receipts.append(written)
+        metadata[selected.invocation_id]['arguments']['outcome_updates'][0]['evidence'][0].update(
+            invocation_id='other', value=str(other))
+    if case == 'rejected_scope':
+        metadata[revised.invocation_id]['arguments']['required_outcomes'].append(
+            {'id': 'count', 'kind': 'fact', 'description': '異なる件数'})
+    checkpoint = WorkflowCheckpoint('workflow', 'chat', 'goal')
+    checkpoint.observe([*receipts, selected], metadata, tools,
+                       single_report_role=None if case == 'standalone' else 'file')
+    if case in {'same_file', 'other_file', 'rejected_scope'}:
+        assert set(checkpoint.outcomes) == {'report', 'count'}
+        if case != 'rejected_scope':
+            assert revised.output['report_outcome_aliases'] == {'revision': 'report'}
+        else:
+            assert not revised.output.get('report_outcome_aliases')
+        if case == 'same_file':
+            assert checkpoint.outcomes['report']['status'] == 'verified'
+            assert not selected.output.get('outcome_validation_errors')
+        else:
+            assert checkpoint.outcomes['report']['status'] == 'pending'
+            assert selected.output.get('outcome_validation_errors')
+    else:
+        assert set(checkpoint.outcomes) == {'report', 'revision', 'count'}
+        assert checkpoint.outcomes['revision']['status'] == 'verified'
+        if case == 'second_output':
+            assert checkpoint.outcomes['report']['status'] == 'verified'
+            assert not revised.output.get('report_outcome_aliases')
+        assert not selected.output.get('outcome_validation_errors')

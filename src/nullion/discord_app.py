@@ -20,6 +20,7 @@ from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_fa
 from nullion.events import make_event
 from nullion.latency_phases import record_surface_latency_timing
 from nullion.messaging_adapters import (
+    VerifiedUploadChanged,
     DeliveryContract,
     MessagingAdapterConfigurationError,
     MessagingAdapterDependencyError,
@@ -103,7 +104,7 @@ def _discord_reply_context(message, *, channel_id: str | None, bot_user_id: obje
     own_bot_id = _optional_message_text(bot_user_id)
     if (own_bot_id and getattr(author, "bot", False) is True
             and _optional_message_text(getattr(author, "id", None)) == own_bot_id):
-        context.update(reply_to_from_bot=True, reply_to_own_bot=True)
+        context.update(reply_to_from_bot=True, reply_to_own_bot=True, reply_to_channel_id=channel_id)
     return context
 
 
@@ -438,10 +439,12 @@ async def send_discord_platform_delivery(
     principal_id: str | None = None,
     message_only: bool = False,
     exact_artifact_paths: tuple[str, ...] | None = None,
+    verified_artifact_digests: dict[str, str] | None = None,
 ) -> bool:
     """Send a platform delivery to Discord over REST, uploading MEDIA artifacts."""
     if not bot_token or not channel_id:
         return False
+    result = None
     try:
         import httpx
 
@@ -499,17 +502,18 @@ async def send_discord_platform_delivery(
                 principal_id=principal_id,
                 delivery_contract=DeliveryContract.message_only() if message_only else None,
                 exact_artifact_paths=exact_artifact_paths,
+                verified_artifact_digests=verified_artifact_digests,
                 send_text=_send_text,
                 send_attachments=_send_attachments,
             )
-            if result.unconfirmed is not None:
-                raise result.unconfirmed
-            return result.ok
-    except UnconfirmedDelivery:
-        raise
-    except Exception:
-        logger.warning("Discord platform delivery failed", exc_info=True)
-        return False
+    except Exception as exc:
+        if result is None:
+            if isinstance(exc, (UnconfirmedDelivery, VerifiedUploadChanged)):
+                raise
+            logger.warning("Discord platform delivery failed", exc_info=True)
+            return False
+        logger.debug("Discord client cleanup failed after the delivery result was recorded", exc_info=True)
+    return result.require_delivery_acknowledgement()
 
 
 async def _download_discord_attachments(
@@ -730,20 +734,29 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         principal_id = principal_id_for_messaging_identity("discord", user_id, settings)
         reply_already_sent = bool(getattr(turn_result, "reply_already_sent", False))
         table_state = getattr(turn_result, "table_delivery_state", None)
+        hard_limit_card = getattr(turn_result, "hard_limit_control", None)
         final_channel = delivery_channel
         outbound_message_id = None
         delivery_options = {}
-        if table_state is not None:
+        if table_state is not None or hard_limit_card:
             await text_streamer.supersede()
 
-            async def send_table_message(*args, **kwargs):
+        if table_state is not None:
+            async def send_with_receipt(*args, **kwargs):
                 nonlocal outbound_message_id
                 sent = await delivery_channel.send(*args, **kwargs)
                 outbound_message_id = _optional_message_text(getattr(sent, "id", None)) or outbound_message_id
                 return sent
 
-            final_channel = SimpleNamespace(send=send_table_message)
+            final_channel = SimpleNamespace(send=send_with_receipt)
             delivery_options["delivered_message_id"] = lambda: outbound_message_id
+
+        async def _send_control(text: str) -> str:
+            sent = await delivery_channel.send(sanitize_external_inline_markup(text))
+            control_id = _optional_message_text(getattr(sent, "id", None))
+            if not control_id:
+                raise UnconfirmedDelivery()
+            return control_id
 
         async def _send_text(reply_text: str) -> bool:
             try:
@@ -759,7 +772,7 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
             return True
 
         delivery = await execute_platform_reply_delivery(
-            reply,
+            turn_result.reply_without_hard_limit_control if hard_limit_card else reply,
             channel="discord",
             tool_results=getattr(turn_result, "tool_results", ()),
             target_id=ingress.delivery_target_id,
@@ -768,10 +781,13 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
             artifact_paths=getattr(turn_result, 'artifact_paths', ()),
             request_id=ingress.request_id,
             message_id=ingress.message_id,
-            reply_already_sent=reply_already_sent and table_state is None,
+            hard_limit_control=hard_limit_card,
+            send_control=_send_control if hard_limit_card else None,
+            attachment_caption_limit=1900 if hard_limit_card else None,
+            reply_already_sent=reply_already_sent and table_state is None and not hard_limit_card,
             publication_gate=turn_registration.publication_gate,
             send_text=_send_text,
-            finalize_stream=text_streamer.finish if table_state is None else None,
+            finalize_stream=text_streamer.finish if table_state is None and not hard_limit_card else None,
             send_attachments=lambda initial_text, paths: _send_discord_reply_files(
                 final_channel,
                 text=initial_text,

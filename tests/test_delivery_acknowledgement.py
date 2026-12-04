@@ -100,3 +100,21 @@ def test_invalid_adapter_retry_policy_cannot_authorize_replay():
     async def send():raise TimeoutError('Lost acknowledgement')
     with pytest.raises(UnconfirmedDelivery):
         asyncio.run(retry_messaging_delivery_operation(send,replay_safe=False,retry_policy=lambda exc:'invalid'))
+
+
+def test_bound_cron_upload_requires_transport_to_accept_verified_digests():
+    from nullion.cron_delivery import _call_platform_delivery
+
+    calls = []
+
+    def legacy_delivery(job, channel, target, text, *, exact_artifact_paths=None):
+        calls.append(exact_artifact_paths)
+        return True
+
+    path = "/fixture/report.html"
+    args = (legacy_delivery, None, "telegram", "42", "Scheduled report")
+    assert not _call_platform_delivery(
+        *args, exact_artifact_paths=(path,), verified_artifact_digests={path: "bound-digest"})
+    assert calls == []
+    assert _call_platform_delivery(*args, exact_artifact_paths=(path,))
+    assert calls == [(path,)]

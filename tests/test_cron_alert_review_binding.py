@@ -82,6 +82,33 @@ def test_silent_unverified_check_is_not_successful_just_because_it_retained_text
     assert result['execution_outcome']['execution_succeeded'] is False
 
 
+def test_alert_pagination_cannot_borrow_another_tools_displayed_scope(monkeypatch):
+    import json
+
+    from nullion.workflow_reasoning import cursor_page_evidence
+
+    job, result = fixture()
+    result.pop('_verified_cron_alert_decision')
+    page = cursor_page_evidence(scope={'query':'fixtures'}, cursor=None, next_cursor=None, result_count=0)
+    output = {'query':'fixtures','source_pagination':page,'results':[]}
+    result['tool_results'] = [ToolResult('admitted','admitted_listing','completed',output),
+        ToolResult('omitted','omitted_listing','completed',output)]
+    monkeypatch.setattr('nullion.cron_delivery._cron_final_repair_tool_evidence',
+        lambda *args, **kwargs: json.dumps([{'tool_name':'admitted_listing','invocation_id':'admitted',
+                                            'output_summary':output}]))
+
+    class Provider:
+        def create(self, **kwargs):
+            prompt = kwargs['messages'][0]['content'][0]['text']
+            scopes = json.loads(prompt.split('Native listing coverage for this run (scope only):\n')[1])['scopes']
+            assert [row['invocation_id'] for row in scopes] == ['admitted']
+            return {'content':[{'type':'text','text':json.dumps({
+                'decision':'silent','reason':'insufficient_evidence'})}]}
+
+    _apply_cron_alert_delivery_policy(job, result, model_client=Provider())
+    assert result['cron_alert_delivery_reason'] == 'insufficient_evidence'
+
+
 def test_unknown_producer_completion_is_not_promoted_by_successful_text_delivery():
     from nullion.cron_delivery import _attach_cron_execution_outcome
     job, result = fixture()

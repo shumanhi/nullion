@@ -890,6 +890,30 @@ def test_local_path_detail_scope_requires_typed_local_capability(capabilities,fl
     assert result.output['include_local_path_details'] is allowed
 
 
+@pytest.mark.parametrize('extra', [{}, {'tool_names': [], 'required_tool_names': [], 'required_outcomes': [
+    {'id': 'registros', 'kind': 'fact', 'description': 'Datos del registro'}]}], ids=['minimal', 'explicit-empty-tools'])
+@pytest.mark.parametrize("effort", ["standard", "extended"])
+def test_outcome_only_scope_reuses_native_read_selection_and_skips_packaging(monkeypatch, effort, extra) -> None:
+    base = _registry()
+    preparer_calls = []
+    monkeypatch.setattr(base, "prepare_artifact_packaging",
+                        lambda contract: preparer_calls.append(contract) or base, raising=False)
+    scoped = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(current_user_message="確認。"),
+        tool_scope_decision=TurnToolScopeDecision(valid=True, research_effort="standard",
+            requested_tool_names=("file_read",), required_tool_names=("file_read",)))
+    call = ToolInvocation("citation-repair", "request_tool_scope", "telegram:1",
+        {"capabilities": [], "research_effort": effort,
+         "outcome_updates": [{"id": "registros", "status": "pending"}], **extra},
+        flow_context={"artifact_packaging_request": {"selection": "fixture"}})
+    receipt, widened = scoped.apply_scope_request(call)
+    assert receipt.status == "completed"
+    assert widened.turn_tool_scope_decision.required_tool_names == ("file_read",)
+    assert (widened is scoped) is (effort == "standard")
+    assert (receipt.output.get("scope_changed") is False) is (effort == "standard")
+    assert len(preparer_calls) == (0 if effort == "standard" else 1)
+    assert widened.turn_tool_scope_decision.research_effort == effort
+
+
 def test_scheduler_run_exact_scope_keeps_list_crons_dependency() -> None:
     scoped = scoped_turn_tool_registry(
         _registry(),
@@ -912,6 +936,29 @@ def test_scheduler_run_exact_scope_keeps_list_crons_dependency() -> None:
     names = {definition["name"] for definition in widened.list_tool_definitions()}
     assert {"request_tool_scope", "list_crons", "run_cron"} <= names
     assert "delete_cron" not in names
+
+
+@pytest.mark.parametrize("native_read", [True, False])
+def test_scheduler_run_keeps_only_the_selected_independent_local_read(native_read) -> None:
+    scoped = scoped_turn_tool_registry(
+        _registry(),
+        evidence=build_turn_tool_evidence(user_message="確認。", conversation_result=None),
+        model_client=None,
+        user_message="確認。",
+    )
+    required_tools = ["run_cron", *(["file_read"] if native_read else [])]
+    result, widened = scoped.apply_scope_request(ToolInvocation(
+        "run-with-local-scope", "request_tool_scope", "telegram:1",
+        {"capabilities": ["scheduler_run", "local_files"],
+         "tool_names": required_tools, "required_tool_names": required_tools},
+    ))
+    assert result.status == "completed"
+    assert set(result.output["required_tool_names"]) == set(required_tools)
+    names = {definition["name"] for definition in widened.list_tool_definitions()}
+    assert set(required_tools) <= names
+    assert ("file_read" in names) is native_read
+    assert not names.intersection({"file_search", "file_write", "delete_cron"})
+    assert ("terminal_exec" not in names) is native_read
 
 
 def test_scheduler_action_run_upgrades_read_scope_to_run_tools() -> None:

@@ -255,7 +255,12 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
                 message, = published
                 assert "report file changed" in message["text"] and message["is_error"]
                 assert not message.get("artifacts")
-                assert crons.get_cron(job_id).last_result.startswith("error:")
+                job = crons.get_cron(job_id)
+                assert job.last_result.startswith("error:")
+                from nullion.tracker_status import tracker_statuses
+                facts = tracker_statuses(runtime.checkpoint_path, [job])[job_id]
+                assert facts["last_delivery_succeeded"] is True
+                assert facts["consecutive_failures"] == 0
             else:
                 assert not published
                 assert not client.get("/api/chat/history/web:other").json()["messages"]

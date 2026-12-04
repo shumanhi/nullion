@@ -52,7 +52,7 @@ def setup_runtime(tmp_path, monkeypatch):
     return bootstrap_persistent_runtime(checkpoint)
 
 
-def telegram_boundary(monkeypatch):
+def telegram_boundary(monkeypatch, *, before_document=None):
     from nullion import telegram_app
     deliveries = []
     class Bot:
@@ -63,16 +63,19 @@ def telegram_boundary(monkeypatch):
             deliveries.append({'text': text, 'chat_id': chat_id})
             return SimpleNamespace(message_id=len(deliveries))
         async def send_document(self, chat_id, document, caption=None, **kwargs):
+            if before_document is not None:
+                before_document()
             deliveries.append({'bytes': document.read(), 'path': document.name, 'caption': caption, 'chat_id': chat_id})
             return SimpleNamespace(message_id=len(deliveries))
     import telegram as telegram_sdk
     monkeypatch.setattr(telegram_sdk, 'Bot', Bot)
-    def send(job, channel, target, text, *, exact_artifact_paths=None):
+    def send(job, channel, target, text, *, exact_artifact_paths=None, verified_artifact_digests=None):
         assert channel == 'telegram'
         if exact_artifact_paths is not None:
             from nullion.telegram_entrypoint import _send_operator_telegram_delivery
             return asyncio.run(_send_operator_telegram_delivery('synthetic-token', target, text,
-                principal_id='telegram:'+target, exact_artifact_paths=exact_artifact_paths))
+                principal_id='telegram:'+target, exact_artifact_paths=exact_artifact_paths,
+                verified_artifact_digests=verified_artifact_digests))
         return asyncio.run(telegram_app._send_operator_telegram_message('synthetic-token', target, text,
                            principal_id='telegram:'+target))
     return deliveries, send
@@ -183,7 +186,7 @@ def test_scheduled_manifest_owns_the_exact_telegram_uploads(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize('mode', ['unsafe', 'structured_block', 'partial', 'matches_only',
-    'changed_at_send', 'changed_alert_at_send'])
+    'changed_at_send', 'changed_alert_at_send', 'missing_with_old_receipt', 'redacted_with_old_receipt'])
 def test_scheduled_telegram_replaces_unsafe_caption_and_preserves_verified_file(tmp_path, monkeypatch, mode):
     from nullion import cron_delivery
     from nullion.artifact_lifecycle import record_delivery_manifest
@@ -228,6 +231,14 @@ def test_scheduled_telegram_replaces_unsafe_caption_and_preserves_verified_file(
     if mode == 'changed_alert_at_send':
         producer.update(text='Verified deadline on April 9.', response_fulfilled=True,
             cron_alert_delivery_decision='send', response_presentation={'scheduled_report_files_verified': True})
+    if mode == 'missing_with_old_receipt':
+        job.artifact_delivery_options['required_artifact_extensions'] = ['.csv']
+        producer.update(artifacts=[], artifact_delivery_satisfied=False, tool_results=[],
+            cron_finalized_attachment_paths=files, cron_verified_attachment_caption_replaced=True,
+            response_presentation={'scheduled_report_files_verified': True})
+    if mode == 'redacted_with_old_receipt':
+        producer.update(artifacts=[], artifact_delivery_required=False, artifact_delivery_satisfied=False,
+            response_fulfilled=True, tool_results=[outputs[1]])
 
     result = run_cron_delivery_workflow(job, label='Scheduled task', callbacks=CronRunDeliveryCallbacks(
         effective_channel=lambda job: job.delivery_channel, delivery_target=lambda job, channel: job.delivery_target,
@@ -237,6 +248,18 @@ def test_scheduled_telegram_replaces_unsafe_caption_and_preserves_verified_file(
     if mode in {'matches_only', 'changed_alert_at_send'}:
         assert not deliveries and result['cron_delivery_status'] == 'silent'
         assert result['execution_outcome']['status'] == 'failed'
+    elif mode == 'missing_with_old_receipt':
+        notice, = deliveries
+        assert 'could not create the required report file' in notice['text']
+        assert result['reason'] == 'cron_required_artifact_missing'
+        assert result['execution_outcome']['status'] == 'failed'
+        assert result['execution_outcome']['artifacts_delivered'] == []
+    elif mode == 'redacted_with_old_receipt':
+        notice, = deliveries
+        assert 'account message identifiers' in notice['text'] and internal_id not in notice['text']
+        assert result['reason'] == 'cron_run_raw_tool_payload'
+        assert result['cron_finalized_attachment_paths'] == ()
+        assert result['execution_outcome']['artifacts_delivered'] == []
     elif mode == 'changed_at_send':
         notice, = deliveries
         assert 'changed after verification' in notice['text']
@@ -254,7 +277,8 @@ def test_scheduled_telegram_replaces_unsafe_caption_and_preserves_verified_file(
         assert result['execution_outcome']['artifacts_delivered'] == files
 
 
-def run_scheduled(job, client, runtime, registry, send, *, agent_conversation_id=None, record_chat_turn=None):
+def run_scheduled(job, client, runtime, registry, send, *, agent_conversation_id=None, record_chat_turn=None,
+                  notify_approval_required=None):
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.cron_delivery import run_single_agent_cron_turn, run_cron_delivery_workflow, CronRunDeliveryCallbacks, cron_delivery_block_reason
     from nullion.events import make_event
@@ -268,6 +292,7 @@ def run_scheduled(job, client, runtime, registry, send, *, agent_conversation_id
             delivery_conversation_id=delivery_conversation_id),
         record_event=record, block_reason=cron_delivery_block_reason,
         save_web_delivery=lambda *args: None, send_platform_delivery=send,record_chat_turn=record_chat_turn,
+        notify_approval_required=notify_approval_required,
     ), agent_conversation_id=agent_conversation_id)
 
 
@@ -349,7 +374,7 @@ def test_scheduled_html_copies_yield_one_verified_telegram_attachment(tmp_path, 
     assert client.selections == int(different)
     uploads = [delivery for delivery in deliveries if "bytes" in delivery]
     assert len(uploads) == 1
-    assert uploads[0]["bytes"] == Path(uploads[0]["path"]).read_bytes()
+    assert uploads[0]["bytes"] == Path(result["execution_outcome"]["artifacts_delivered"][0]).read_bytes()
     assert ("料金 43 円" if different else "料金 42 円").encode() in uploads[0]["bytes"]
     assert "料金のレポート" in "\n".join(item.get("caption", "") or item.get("text", "") for item in deliveries)
     assert len([row for row in result["tool_results"] if row.tool_name == "file_write" and row.status == "completed"]) == 2
@@ -405,14 +430,17 @@ def test_web_scheduler_records_delivery_only_after_actual_chat_storage(tmp_path,
             assert str(crons.get_cron(ident).last_result).startswith('error:')
 
 
-@pytest.mark.parametrize("terminal_timeout", [False, True])
-def test_failed_web_cron_notice_withholds_completed_artifact(tmp_path, monkeypatch, terminal_timeout):
+@pytest.mark.parametrize("status", ["unverified", "timeout", "partial", "stale-success-summary"])
+def test_web_cron_publishes_only_verified_file_outcomes(tmp_path, monkeypatch, status):
     from fastapi.testclient import TestClient
     from cron_scheduler_helpers import finish_scheduler
     from nullion import config, cron_delivery, crons, web_app
     from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifact_lifecycle import record_delivery_manifest
     from nullion.artifacts import artifact_root_for_principal
     from nullion.config import NullionSettings
+    from nullion.execution_outcome import prepare_answer
+    from nullion.report_completion import bind_report_outcome
     from nullion.tools import ToolRegistry, ToolResult
 
     runtime = setup_runtime(tmp_path, monkeypatch)
@@ -420,17 +448,29 @@ def test_failed_web_cron_notice_withholds_completed_artifact(tmp_path, monkeypat
     root = artifact_root_for_principal(conversation_id)
     root.mkdir(parents=True, exist_ok=True)
     artifact = root / "withheld-report.html"
-    artifact.write_text("<!doctype html><html><body>Unreviewed draft data</body></html>", encoding="utf-8")
+    artifact.write_text("<!doctype html><html><body>有効なデータ 47</body></html>", encoding="utf-8")
+    task = "確認済みのレポートを表示してください。"
 
     def incomplete_producer(*args, **kwargs):
-        return {
+        output = {
             "text": "生成中のレポート",
             "response_fulfilled": False,
             "artifacts": [str(artifact)],
             "tool_results": [ToolResult("draft-write", "file_write", "completed",
                                         {"artifact_path": str(artifact)})],
-            **({"cron_run_failed": True, "reason": "cron_run_model_timeout"} if terminal_timeout else {}),
+            **({"cron_run_failed": True, "reason": "cron_run_model_timeout"} if status == "timeout" else {}),
         }
+        if status in ("partial", "stale-success-summary"):
+            record_delivery_manifest(output["tool_results"], output["artifacts"], review_status="completed")
+            output.update(text="レポートは完了し、添付されました。",
+                cron_report_request=task, cron_report_partial=True,
+                artifact_delivery_required=True, artifact_delivery_satisfied=True,
+                cron_report_content_receipt=bind_report_outcome(task,
+                    {"status": "unknown", "remaining_work": ["追加の測定値を確認する"]}, output["artifacts"]))
+        if status == "stale-success-summary":
+            output.update(model_response_failed=True, prepared_answer=prepare_answer(
+                task, output["text"], output["tool_results"], output["artifacts"], complete=True))
+        return output
 
     settings = NullionSettings(doctor_enabled=False)
     monkeypatch.setattr(cron_delivery, "run_single_agent_cron_turn", incomplete_producer)
@@ -442,7 +482,7 @@ def test_failed_web_cron_notice_withholds_completed_artifact(tmp_path, monkeypat
                              registry=ToolRegistry(filesystem_allowed_roots=(tmp_path,)))
     with TestClient(app) as client:
         created = client.post("/api/crons", json={"name": "確認", "schedule": "* * * * *",
-            "task": "確認済みのレポートを表示してください。", "enabled": True,
+            "task": task, "enabled": True,
             "delivery_channel": "web", "delivery_target": conversation_id})
         assert created.status_code == 200, created.text
         job_id = created.json()["job"]["id"]
@@ -455,10 +495,19 @@ def test_failed_web_cron_notice_withholds_completed_artifact(tmp_path, monkeypat
         history = client.get(f"/api/chat/history/{conversation_id}").json()
         notices = [row for row in history["messages"] if row["role"] == "bot"]
         assert len(notices) == 1, history
-        assert ("timed out" if terminal_timeout else "report") in notices[0]["text"].lower(), notices
+        if status in ("partial", "stale-success-summary"):
+            notice = notices[0]
+            assert "Partial report attached" in notice["text"], notice
+            assert "レポートは完了し、添付されました。" not in notice["text"]
+            delivered, = notice["artifacts"]
+            content = client.get(delivered["url"])
+            assert content.status_code == 200 and "有効なデータ 47" in content.text
+            assert crons.get_cron(job_id).last_result == "partial_success"
+            return
+        assert ("timed out" if status == "timeout" else "report") in notices[0]["text"].lower(), notices
         assert not notices[0].get("artifacts")
         assert str(artifact) not in json.dumps(notices[0])
-        assert "Unreviewed draft data" not in notices[0]["text"]
+        assert "有効なデータ 47" not in notices[0]["text"]
         assert artifact.is_file()
         assert str(crons.get_cron(job_id).last_result).startswith("error:")
 
@@ -519,12 +568,17 @@ def test_web_scheduler_telegram_delivery_is_saved_in_actual_chat_history(tmp_pat
 
 
 @pytest.mark.parametrize('instructions', ['AAA の価格とニュースを .html に保存', 'احفظ سعر AAA وأخباره في .html'])
-def test_scheduled_file_report_keeps_research_tools_until_sources_are_complete(tmp_path, monkeypatch, instructions, sourced_report_model_reply):
+@pytest.mark.parametrize('invalid_followup,producer', [
+    (False, 'file_write'), (True, 'file_write'), (False, 'document_create'),
+])
+def test_scheduled_file_report_keeps_research_tools_until_sources_are_complete(
+        tmp_path, monkeypatch, instructions, sourced_report_model_reply, invalid_followup, producer):
     from nullion import crons
     from nullion.artifacts import artifact_root_for_principal
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
     from nullion.tools import (ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass,
-                              register_market_quote_tool, register_web_fetch_tool, _build_file_write_handler)
+                              register_market_quote_tool, register_web_fetch_tool,
+                              _build_document_create_handler, _build_file_write_handler)
     runtime = setup_runtime(tmp_path, monkeypatch)
     for kind in (BoundaryKind.OUTBOUND_NETWORK, BoundaryKind.FILESYSTEM_ACCESS):
         runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
@@ -533,15 +587,20 @@ def test_scheduled_file_report_keeps_research_tools_until_sources_are_complete(t
     runtime.checkpoint(force=True)
     deliveries, send = telegram_boundary(monkeypatch)
     registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
-    register_market_quote_tool(registry, quote_fetcher=lambda symbol, timeout: {'symbol': symbol, 'price': 20})
+    quotes = []
+    def quote(symbol, timeout):
+        quotes.append(symbol)
+        return {'symbol': symbol, 'price': 20}
+    register_market_quote_tool(registry, quote_fetcher=quote)
     reads = []
     def fetch(url, timeout):
         reads.append(url)
         return {'url': url, 'title': '新製品', 'text': 'AAA announced a new product on 2028-04-02.', 'status_code': 200}
     register_web_fetch_tool(registry, fetch)
-    registry.register(ToolSpec(name='file_write', description='Write report bytes', risk_level=ToolRiskLevel.MEDIUM,
-        side_effect_class=ToolSideEffectClass.WRITE, requires_approval=False, timeout_seconds=20),
-        _build_file_write_handler(allowed_roots=(tmp_path,)))
+    builder = _build_document_create_handler if producer == 'document_create' else _build_file_write_handler
+    registry.register(ToolSpec(name=producer, description='Write report bytes', risk_level=ToolRiskLevel.MEDIUM,
+        side_effect_class=ToolSideEffectClass.WRITE, requires_approval=False, timeout_seconds=20,
+        produced_artifact_extensions=('.html',)), builder(allowed_roots=(tmp_path,)))
     # This fixture drives each run explicitly. Keep automatic timers from
     # executing the same job at a minute boundary while the suite is running.
     job = crons.add_cron('例', '* * * * *', instructions, enabled=False, delivery_channel='telegram', delivery_target='2222',
@@ -555,13 +614,13 @@ def test_scheduled_file_report_keeps_research_tools_until_sources_are_complete(t
             protocol_reply = workflow_provider_reply(kwargs, completion=True)
             if protocol_reply is not None: return protocol_reply
             review = sourced_report_model_reply(kwargs, source_tools=['market_quote', 'web_fetch'],
-                producer_tool='file_write', expected_tokens=['AAA 20', 'new product announced 2028-04-02'])
+                producer_tool=producer, expected_tokens=['AAA 20', 'new product announced 2028-04-02'])
             if review is not None:
                 return review
             names = {tool['name'] for tool in kwargs.get('tools', [])}
             if not names:
                 payload = json.loads(kwargs['messages'][0]['content'][0]['text'])
-                assert payload['existing_html'] == html
+                assert 'AAA 20: new product announced 2028-04-02.' in payload['existing_html']
                 return text_response(json.dumps({'requirements_satisfied': True, 'html': ''}))
             self.calls += 1
             if self.calls == 1:
@@ -571,16 +630,28 @@ def test_scheduled_file_report_keeps_research_tools_until_sources_are_complete(t
                     time.sleep(0.25)
                     raise TimeoutError('Forced file production before the news source could be read')
                 return tool_response('web_fetch', {'url': 'https://example.org/news/aaa'})
-            if self.calls == 3:
+            if self.calls == 3 and invalid_followup:
+                response = tool_response('market_quote', {'symbols': ['!']})
+                response['content'][0]['id'] = 'invalid-followup-quote'
+                return response
+            if self.calls == 3 + invalid_followup:
                 if kwargs.get('timeout', 0) < 120:
                     raise TimeoutError('The report needs its file-generation budget while research tools remain visible')
                 assert reads == ['https://example.org/news/aaa']
-                assert 'new product' in json.dumps(kwargs['messages'])
-                return tool_response('file_write', {'path': str(path), 'content': html})
+                history = json.dumps(kwargs['messages'])
+                assert 'new product' in history
+                if invalid_followup:
+                    assert 'correct_arguments' in history
+                if producer == 'document_create':
+                    return tool_response(producer, {'output_path': str(path), 'title': 'AAA report', 'sections': [{
+                        'heading': 'Source', 'body': 'AAA 20: new product announced 2028-04-02. https://example.org/news/aaa',
+                    }]})
+                return tool_response(producer, {'path': str(path), 'content': html})
             return text_response('Report attached.\nMEDIA:'+str(path))
     elapsed = []
     for _ in range(3):
         reads.clear()
+        quotes.clear()
         client = Client()
         delivery_start = len(deliveries)
         started = time.monotonic()
@@ -589,13 +660,21 @@ def test_scheduled_file_report_keeps_research_tools_until_sources_are_complete(t
         assert reads == ['https://example.org/news/aaa']
         assert result['artifact_delivery_satisfied'] is True, result
         assert result['execution_outcome']['execution_succeeded'] is True, result
-        assert client.calls <= 4
+        assert client.calls <= 4 + invalid_followup
+        assert quotes == ['AAA']
+        if invalid_followup:
+            failure, = [receipt for receipt in result['tool_results']
+                        if receipt.tool_name == 'market_quote' and receipt.status == 'failed']
+            assert failure.output['validation']['code'] == 'missing_symbols'
+            assert failure.output['executed'] is False
         sent = deliveries[delivery_start:]
         assert len(sent) == 1, [{key: value for key, value in item.items() if key != 'bytes'} for item in sent]
     assert len(deliveries) == 3 and all(item['bytes'] == path.read_bytes() for item in deliveries)
     assert all(b'AAA 20: new product announced 2028-04-02.' in item['bytes'] for item in deliveries)
     assert sum(elapsed)/len(elapsed) < 2.5 and max(elapsed) < 3.5, elapsed
     assert 'AAA 20: new product announced 2028-04-02.' in path.read_text()
+    if producer == 'document_create':
+        assert all(b'<a href="https://example.org/news/aaa">' in item['bytes'] for item in deliveries)
     assert any(event.event_type == 'tool.invocation.completed' and event.payload.get('tool_name') == 'web_fetch'
                for event in runtime.store.list_events())
 
@@ -651,7 +730,7 @@ def test_completed_report_delivers_without_extra_model_review(tmp_path, monkeypa
         assert result['artifact_delivery_satisfied'] is True
     assert client.reviews == 0
     assert len(deliveries) == repeats
-    assert all(item['bytes'] == Path(item['path']).read_bytes() for item in deliveries)
+    assert all(item['bytes'] == path.read_bytes() for item in deliveries)
     assert all(b'<body>AAA 20</body>' in item['bytes'] for item in deliveries)
     if review_failure == 'model-response':
         assert 'report attached' in deliveries[0]['caption'].lower()
@@ -839,31 +918,204 @@ def test_scheduled_code_mode_reuses_account_receipt_and_delivers_report(
     record_property('scheduled_receipt_reuse_seconds', elapsed)
 
 
+@pytest.mark.parametrize('writer', ['ready', 'unavailable', 'echo', 'echo-missing-file'])
+def test_private_scheduled_citation_failure_delivers_safe_report(tmp_path, monkeypatch, writer):
+    from nullion import crons, preferences
+    from nullion.model_clients import ModelClientTimeoutError
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.tools import (ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass,
+                               ToolSpec, register_email_plugin)
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
+    pref_path = tmp_path / 'prefs.json'
+    pref_path.write_text(json.dumps({'emoji_level': 'expressive'}))
+    monkeypatch.setattr(preferences, '_PREFS_PATH', pref_path)
+    for kind in (BoundaryKind.OUTBOUND_NETWORK, BoundaryKind.ACCOUNT_ACCESS):
+        runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+            rule_id='citation-fixture-' + kind.value, principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+            kind=kind, mode=PolicyMode.ALLOW, selector='*', created_by='fixture', created_at=datetime.now(UTC)))
+    runtime.checkpoint(force=True)
+    query = 'after:2028/04/01 {renewal invoice amount}'
+    finding = 'Le renouvellement est dû le 9 avril.'
+    action = 'Rappel ajouté au calendrier.'
+    missing_file = writer == 'echo-missing-file'
+    calls = []
+    registry = ToolRegistry()
+
+    def search(expression, limit):
+        calls.append('read')
+        assert expression == query
+        return [{'id': 'fake-mail-id', 'subject': 'Renouvellement du bail', 'snippet': finding}]
+
+    def create_reminder(invocation):
+        calls.append('write')
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {
+            'action_receipt': {'type': 'action_receipt', 'action': 'created',
+                               'object_type': 'calendar_event', 'summary': action}})
+
+    register_email_plugin(registry, email_searcher=search)
+    registry.register(ToolSpec('calendar_create', 'Create the reminder', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, capability_tags=('calendar',),
+        replay_safe_after_completion=True), create_reminder)
+    job = crons.add_cron('Échéances', '* * * * *', 'Vérifie les échéances, ajoute le rappel et cite la source.',
+        enabled=False, delivery_channel='telegram', delivery_target='2222',
+        artifact_delivery_options={'alert_delivery_mode': 'report_each_run', **({
+            'requires_attachment_delivery': True, 'required_artifact_extensions': ['.html'],
+            'artifact_deliverables': [{'role': 'file', 'extension': '.html', 'required': True}],
+        } if missing_file else {})})
+    deliveries, send = telegram_boundary(monkeypatch)
+
+    class Client:
+        step = 0
+        partial_writes = 0
+
+        def create(self, **kwargs):
+            if response := workflow_provider_reply(kwargs):
+                return response
+            system = kwargs['system']
+            if system.startswith('You repair scheduled-task final answers'):
+                self.partial_writes += 1
+                assert 'Use relevant emoji accents on headings' in system
+                assert 'preferred language' in system
+                if writer == 'unavailable':
+                    raise ModelClientTimeoutError('fixture writer unavailable')
+                return text_response(json.dumps({'report': '✉️ ' + (query if writer.startswith('echo') else finding),
+                    'requirements_satisfied': False,
+                    'delivery_decision': 'send', 'source_state': 'available', 'evidence_refs': ['e0']}))
+            self.step += 1
+            if self.step == 1:
+                return tool_response('request_tool_scope', {'capabilities': ['email', 'calendar'],
+                    'tool_names': ['email_search', 'calendar_create'], 'required_tool_names': ['email_search'],
+                    'research_effort': 'standard', 'required_outcomes': [
+                        {'id': 'link', 'kind': 'source_link', 'description': 'Endereço original da fonte'}]})
+            if self.step == 2:
+                return tool_response('email_search', {'query': query})
+            if self.step == 3:
+                return tool_response('calendar_create', {'summary': 'Renouvellement',
+                    'start': '2028-04-09T12:00:00Z', 'end': '2028-04-09T12:30:00Z'})
+            if missing_file and self.step > 4:
+                return text_response('Le fichier demandé reste à préparer.')
+            if self.step < 8:
+                updates = [{'id': 'link', 'status': 'verified', 'evidence': [{
+                    'invocation_id': 'unopened-source', 'json_pointer': '/url',
+                    'value': 'https://example.test/unopened'}]}] if missing_file else []
+                return tool_response('present_research_answer', {
+                    'answer': query, 'outcome_updates': updates})
+            pytest.fail('The scheduled run should stop after preparing its partial report')
+
+    client = Client()
+    result = run_scheduled(job, client, runtime, registry, send)
+    assert calls == ['read', 'write'] and client.partial_writes == 1, result
+    assert result['response_fulfilled'] is False
+    delivered, = deliveries
+    reply = delivered['text']
+    assert reply.count(action) == 1
+    assert query not in reply and 'Endereço original da fonte' not in reply
+    assert (finding in reply and '✉️' in reply) is (writer == 'ready')
+    assert ('report file' if missing_file else 'incomplete') in reply.lower()
+
+
 @pytest.mark.parametrize('mode,prompt', [
     ('partial', '確認できた予定と日付を報告。'),
+    ('hard-budget', 'AAA の価格を確認し、確認日を予定に追加して報告。'),
     ('structured', 'Informe o preço confirmado.'),
+    ('scope-stall', '記録に含まれる確認済みの金額と日付を報告。'),
+    ('scope-stall-complete', 'Relevez le montant et la date confirmés.'),
+    ('scope-stall-invalid', 'Bevestig de datum en het bedrag.'),
+    ('scope-stall-remaining', 'Rapporte la fecha y el importe confirmados.'),
+    ('scope-stall-empty', 'Indique la fecha y el importe del registro.'),
+    ('scope-stall-empty-page', 'Prüfe alle Datensätze und berichte Datum und Betrag.'),
+    ('scope-stall-action', 'Añada la fecha y revise los registros restantes.'),
+    ('scope-stall-action-only', 'Añada la fecha y compruebe el registro.'),
+    ('empty-account', '該当する受信メールがあれば報告。'),
     ('failed', 'Informa de los plazos verificados.'),
 ])
 def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monkeypatch, mode, prompt):
     from nullion import crons
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
-    from nullion.tools import ToolRegistry, register_market_quote_tool, register_web_fetch_tool
+    from nullion.tools import (ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass,
+        _build_file_read_handler, register_email_plugin, register_market_quote_tool, register_web_fetch_tool, ToolResult)
     from cron_scheduler_helpers import finish_scheduler
 
     runtime = setup_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    if mode == 'hard-budget':
+        monkeypatch.setenv('NULLION_CRON_AGENT_MAX_ITERATIONS', '1')
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
         rule_id='crash-source', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
         kind=BoundaryKind.OUTBOUND_NETWORK, mode=PolicyMode.ALLOW, selector='*',
         created_by='fixture', created_at=datetime.now(UTC)))
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        rule_id='crash-account-source', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+        kind=BoundaryKind.ACCOUNT_ACCESS, mode=PolicyMode.ALLOW, selector='*',
+        created_by='fixture', created_at=datetime.now(UTC)))
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        rule_id='crash-filesystem', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+        kind=BoundaryKind.FILESYSTEM_ACCESS, mode=PolicyMode.ALLOW, selector='*',
+        created_by='fixture', created_at=datetime.now(UTC)))
     runtime.checkpoint(force=True)
     reads = []
-    registry = ToolRegistry()
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
     captured = 'AAA was quoted at 37.' if mode == 'structured' else 'The renewal deadline is 2028-04-09.'
     source, capability, inputs, read_key = (
-        ('market_quote', 'market_data', {'symbols': ['AAA']}, 'AAA') if mode == 'structured'
+        ('market_quote', 'market_data', {'symbols': ['AAA']}, 'AAA') if mode in {'structured', 'hard-budget'}
         else ('web_fetch', 'web', {'url': 'https://example.test/renewal'}, 'https://example.test/renewal')
     )
+
+    scope_stall = mode.startswith('scope-stall')
+    scope_complete = mode == 'scope-stall-complete'
+    hard_budget = mode == 'hard-budget'
+    has_unfinished_page = mode == 'scope-stall-empty-page'
+    with_action = hard_budget or mode in {'scope-stall-action', 'scope-stall-action-only'}
+    empty_source = mode in {'scope-stall-empty', 'scope-stall-action-only'}
+    completed_action = 'Calendar event created: Renewal deadline.'
+    scope_claims_complete = mode in {'scope-stall-complete', 'scope-stall-invalid', 'scope-stall-remaining'}
+    if scope_stall:
+        fixture = tmp_path / 'observations.json'
+        fixture.write_text('' if empty_source
+                           else json.dumps({'records': [{'amount': 137, 'date': '2028-04-09'}]}))
+        captured = '確認済みの金額は137、日付は2028-04-09です。'
+        source, capability, inputs, read_key = 'file_read', 'local_files', {'path': str(fixture)}, fixture.name
+        empty_page = tmp_path / 'empty-page.txt'
+        if has_unfinished_page:
+            empty_page.write_text('')
+        reader = _build_file_read_handler(tmp_path, allowed_roots=(tmp_path,))
+        def read(invocation):
+            path = Path(invocation.arguments['path'])
+            reads.append(path.name)
+            result = reader(invocation)
+            if has_unfinished_page:
+                from nullion.workflow_reasoning import cursor_page_evidence
+                is_empty = path == empty_page
+                result.output['source_pagination'] = cursor_page_evidence(
+                    scope={'fixture': path.name}, cursor=None, next_cursor='second-page' if is_empty else None,
+                    result_count=0 if is_empty else 1)
+                if is_empty:
+                    result.output['next_page_request'] = {'path': str(path), 'page_token': 'second-page'}
+            elif with_action:
+                from nullion.workflow_reasoning import cursor_page_evidence
+                result.output['source_pagination'] = cursor_page_evidence(
+                    scope={'test': 'saved-source'}, cursor=None, next_cursor='second-page', result_count=1)
+                result.output['next_page_request'] = {'path': str(fixture), 'page_token': 'second-page'}
+            return result
+        registry.register(ToolSpec('file_read', 'Read source file', ToolRiskLevel.LOW,
+            ToolSideEffectClass.READ, False, 2, capability_tags=('local_files',)), read)
+
+    if with_action:
+        registry.register(ToolSpec('record_fixture_event', 'Create calendar event', ToolRiskLevel.LOW,
+            ToolSideEffectClass.ACCOUNT_WRITE, False, 2, capability_tags=('local_files',)),
+            lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
+                {'action_receipt': {'type': 'action_receipt', 'action': 'created', 'object_type': 'calendar_event',
+                                    'object_id': 'calendar-fixture', 'summary': completed_action}}))
+
+    if mode == 'empty-account':
+        source, capability, inputs, read_key = 'email_search', 'email', {'query': 'renewal'}, 'renewal'
+        captured = '該当メールは0件でした。'
+
+    def search(query, limit):
+        reads.append(query)
+        return []
 
     def fetch(url, timeout):
         reads.append(url)
@@ -873,6 +1125,7 @@ def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monke
         reads.append(symbol)
         return {'symbol': symbol, 'price': 37, 'change_percent': 2}
 
+    register_email_plugin(registry, email_searcher=search)
     register_web_fetch_tool(registry, fetch)
     register_market_quote_tool(registry, quote_fetcher=quote)
     deliveries, send = telegram_boundary(monkeypatch)
@@ -889,17 +1142,60 @@ def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monke
                 return protocol
             if not kwargs.get('tools'):
                 self.writer_calls += 1
-                assert mode != 'failed'
+                assert mode != 'failed' and not empty_source
                 evidence = kwargs['messages'][0]['content'][0]['text']
-                assert ('37' if mode == 'structured' else captured) in evidence
-                return text_response(json.dumps({'requirements_satisfied': False, 'source_state': 'available',
-                    'evidence_refs': ['e0'], 'report': captured}))
+                expected = {'structured': '37', 'empty-account': 'result_count', 'scope-stall': '137'}
+                assert ('137' if scope_stall else expected.get(mode, captured)) in evidence
+                decision = {'requirements_satisfied': scope_claims_complete,
+                    'source_state': 'empty' if mode == 'empty-account' else 'available',
+                    'evidence_refs': ['e0'], 'report': captured}
+                if has_unfinished_page:
+                    assert 'Pending facts:' not in evidence
+                if scope_claims_complete:
+                    assert 'Pending facts:' in evidence
+                    invocation_id = evidence.split('"invocation_id": "', 1)[1].split('"', 1)[0]
+                    decision['outcome_updates'] = [{'id': 'coverage', 'status': 'verified', 'evidence': [
+                        {'invocation_id': invocation_id, 'json_pointer': '/content',
+                         'text_match': 'unique_substring', 'value': value}
+                        for value in ('2028-04-09', '999' if mode == 'scope-stall-invalid' else '137')]}]
+                    if mode == 'scope-stall-remaining':
+                        decision['remaining_work'] = ['Confirmar si el importe sigue vigente.']
+                return text_response(json.dumps(decision))
             self.execution_calls += 1
             if self.execution_calls == 1:
+                outcomes = [{'id': 'coverage', 'description': prompt}]
+                if hard_budget:
+                    outcomes.append({'id': 'record_date', 'kind': 'action', 'description': '確認日を予定に追加。'})
                 return tool_response('request_tool_scope', {'capabilities': [capability],
+                    'tool_names': [source, 'record_fixture_event'] if with_action else [source],
+                    'required_tool_names': [source],
+                    **({'research_effort': 'standard', 'research_questions': [prompt]} if scope_stall else {}),
+                    'required_outcomes': outcomes})
+            if scope_stall:
+                if self.execution_calls == 2:
+                    tools = [source, 'record_fixture_event'] if with_action else [source]
+                    code = f"r = call_tool({source!r}, {inputs!r})\nr['status']"
+                    if has_unfinished_page:
+                        code += f"\ncall_tool({source!r}, {{'path': {str(empty_page)!r}}})"
+                    if with_action:
+                        code += "\ncall_tool('record_fixture_event', {})"
+                    return tool_response('code_mode', {'tool_names': tools, 'code': code})
+                if 'Tool discovery is paused for this response.' in json.dumps(kwargs['messages']):
+                    assert all(tool['name'] != 'request_tool_scope' for tool in kwargs['tools'])
+                    self.scope_correction_seen = True
+                    if with_action or has_unfinished_page:
+                        assert 'Pending native pages:' in json.dumps(kwargs['messages'])
+                        assert 'do not restart completed listings or repeat any completed action' in json.dumps(kwargs['messages'])
+                assert self.execution_calls <= 7
+                response = tool_response('request_tool_scope', {'capabilities': [capability],
                     'tool_names': [source], 'required_tool_names': [source],
-                    'required_outcomes': [{'id': 'coverage', 'description': prompt}]})
+                    'research_effort': 'standard', 'research_questions': [prompt]})
+                response['content'][0]['id'] = f'scope-{self.execution_calls}'
+                return response
             assert self.execution_calls == 2
+            if mode == 'hard-budget':
+                return tool_response('code_mode', {'tool_names': [source],
+                    'code': f"call_tool({source!r}, {inputs!r})['status']"})
             prefix = f"call_tool({source!r}, {inputs!r})\n" if mode != 'failed' else ''
             return tool_response('code_mode', {'tool_names': [source], 'code': prefix + "huge='x'*100_000_000"})
 
@@ -913,14 +1209,62 @@ def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monke
     scheduler._tick()
     finish_scheduler(scheduler)
     result, = results
-    assert client.execution_calls == 2 and result['response_fulfilled'] is False
-    assert any(row.tool_name == 'code_mode' and row.output.get('reason') == 'code_mode_resource_limit'
-               for row in result['tool_results'])
+    assert result['response_fulfilled'] is scope_complete
+    if scope_stall:
+        assert getattr(client, 'scope_correction_seen', False) and client.execution_calls <= 7, [
+            (row.tool_name, row.status, row.output.get('reason'), str(row.error)[:150])
+            for row in result['tool_results']]
+        assert result['response_presentation']['terminal_recovery_code'] == 'scope_selection_stalled'
+        assert sum(row.tool_name == 'file_read' and row.status == 'completed' for row in result['tool_results']) == (
+            2 if has_unfinished_page else 1)
+        from nullion.runtime_persistence import load_runtime_store
+        persisted = load_runtime_store(runtime.checkpoint_path)
+        terminal, = [row for row in persisted.list_recent_conversation_events('telegram:2222', limit=200)
+            if row.get('event_type') == 'conversation.cron_run' and row.get('cron_id') == job.id]
+        assert terminal['remaining_work'] == ([] if scope_complete else [prompt.rstrip('. ')])
+    elif mode == 'hard-budget':
+        assert client.execution_calls == 2
+        assert any(row.tool_name == 'market_quote' and row.status == 'completed' for row in result['tool_results'])
+    else:
+        assert client.execution_calls == 2
+        assert any(row.tool_name == 'code_mode' and row.output.get('reason') == 'code_mode_resource_limit'
+                   for row in result['tool_results'])
     message, = deliveries
     assert result['cron_delivery_status'] == 'sent'
-    if mode != 'failed':
+    if mode == 'scope-stall-empty':
+        assert reads == [read_key] and client.writer_calls == 0
+        assert 'Tool selection kept returning' in message['text']
+        assert result['execution_outcome']['status'] == 'failed'
+        assert result['cron_failure_notice_sent'] is True
+    elif mode == 'scope-stall-action-only':
+        assert reads == [read_key] and client.writer_calls == 0
+        assert message['text'].count(completed_action) == 1 and captured not in message['text']
+        assert result['execution_outcome']['status'] == 'partially_succeeded'
+    elif mode == 'hard-budget':
+        assert reads == ['AAA']
+        assert client.writer_calls == 0, (result.get('reached_iteration_limit'),
+            result.get('cron_source_action_contract'), result.get('response_presentation'))
+        assert 'AAA' in message['text'] and '37' in message['text']
+        assert 'Some checks remain incomplete.' in message['text'] and completed_action not in message['text']
+        assert all(row.tool_name != 'record_fixture_event' for row in result['tool_results'])
+        assert result['execution_outcome']['status'] == 'partially_succeeded'
+        assert crons.get_cron(job.id).last_result == 'partial_success'
+    elif scope_complete:
         assert reads == [read_key] and client.writer_calls == 1
-        assert captured in message['text'] and 'unconfirmed' in message['text']
+        assert captured in message['text'] and 'unconfirmed' not in message['text']
+        assert result['execution_outcome']['status'] == 'succeeded'
+        outcomes = result['response_presentation']['request_outcomes']
+        assert outcomes['satisfied'] is True
+        assert {row['value'] for row in outcomes['outcomes'][0]['evidence']} == {'137', '2028-04-09'}
+    elif mode != 'failed':
+        assert reads == ([read_key, empty_page.name] if has_unfinished_page else [read_key])
+        assert client.writer_calls == 1 and captured in message['text']
+        if with_action:
+            assert message['text'].count(completed_action) == 1
+        if with_action or has_unfinished_page:
+            assert 'Additional source result pages remain unchecked.' in message['text']
+        else:
+            assert 'Some checks remain incomplete.' in message['text']
         assert result['execution_outcome']['status'] == 'partially_succeeded'
         assert crons.get_cron(job.id).last_result == 'partial_success'
     else:
@@ -932,6 +1276,7 @@ def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monke
 
 @pytest.mark.parametrize('mode,prompt', [
     ('verified', '検証した値の要約と HTML を添付。'),
+    ('cleanup-busy', '予定を一件登録し、検証結果の HTML を添付。'),
     ('artifact-only', 'HTML を添付。'),
     ('summary-timeout', 'Özet ve HTML dosyası gönder.'),
     ('summary-incomplete', 'Rapporteer de bevestigde waarde samen met het HTML-bestand.'),
@@ -939,8 +1284,10 @@ def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monke
     ('changed', 'Fournis un résumé et joins le rapport HTML.'),
     ('changed-timeout', 'Voeg het rapport en een samenvatting toe.'),
 ])
-def test_verified_scheduled_file_ends_execution_before_final_summary(tmp_path, monkeypatch, record_property, mode, prompt):
-    from nullion import crons
+def test_verified_scheduled_file_ends_execution_before_final_summary(tmp_path, monkeypatch, record_property, caplog, mode, prompt):
+    from contextlib import closing
+
+    from nullion import code_mode, crons
     from nullion.artifacts import artifact_root_for_principal
     from nullion.cron_delivery import _responsive_html_with_delivery_guard
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
@@ -953,7 +1300,8 @@ def test_verified_scheduled_file_ends_execution_before_final_summary(tmp_path, m
         kind=BoundaryKind.FILESYSTEM_ACCESS, mode=PolicyMode.ALLOW, selector='*',
         created_by='fixture', created_at=datetime.now(UTC)))
     registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
-    reads, writes = [], []
+    reads, writes, calendar_events, contested_sessions = [], [], [], []
+    cleanup_busy = mode == 'cleanup-busy'
     path = artifact_root_for_principal('telegram:2222') / 'verified.html'
     html = _responsive_html_with_delivery_guard('<!doctype html><html><body><h1>Value</h1><p>37</p></body></html>')
 
@@ -971,6 +1319,33 @@ def test_verified_scheduled_file_ends_execution_before_final_summary(tmp_path, m
     registry.register(ToolSpec('file_write', 'Save report', ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
         False, 5, capability_tags=('local_files',), produced_artifact_extensions=('.html',),
         input_schema={'type': 'object'}), write)
+    if cleanup_busy:
+        def create_event(invocation):
+            calendar_events.append(invocation.invocation_id)
+            return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {
+                'action_receipt': {'type': 'action_receipt', 'action': 'created', 'object_type': 'calendar_event',
+                                   'object_id': 'fixture-event', 'summary': '予定を一件登録しました。'}})
+
+        registry.register(ToolSpec('record_fixture_event', 'Create calendar event', ToolRiskLevel.LOW,
+            ToolSideEffectClass.ACCOUNT_WRITE, False, 5, capability_tags=('local_files',),
+            input_schema={'type': 'object'}), create_event)
+
+        finish_request = code_mode.finish_request
+        def finish_with_competing_writer(state):
+            identity = state.get('code_mode_session_id')
+            if not identity:
+                return finish_request(state)
+            assert len(calendar_events) == 1 and path.read_text() == html
+            contested_sessions.append(identity)
+            with closing(sqlite3.connect(runtime.checkpoint_path)) as writer:
+                writer.execute('BEGIN IMMEDIATE')
+                return finish_request(state)
+
+        monkeypatch.setattr(code_mode, 'finish_request', finish_with_competing_writer)
+    execution_tools = ['report_value', 'file_write']
+    if cleanup_busy:
+        execution_tools.append('record_fixture_event')
+
     deliveries, send = telegram_boundary(monkeypatch)
     job = crons.add_cron('Report', '* * * * *', prompt, enabled=False,
         delivery_channel='telegram', delivery_target='2222', artifact_delivery_options={
@@ -988,13 +1363,15 @@ def test_verified_scheduled_file_ends_execution_before_final_summary(tmp_path, m
                 if mode != 'artifact-only':
                     required.insert(0, {'id': 'value', 'description': 'Value'})
                 return tool_response('request_tool_scope', {
-                    'capabilities': ['web', 'local_files'], 'tool_names': ['report_value', 'file_write'],
-                    'required_tool_names': ['report_value', 'file_write'], 'artifact_extensions': ['.html'],
+                    'capabilities': ['web', 'local_files'], 'tool_names': execution_tools,
+                    'required_tool_names': execution_tools, 'artifact_extensions': ['.html'],
                     'required_outcomes': required})
             if self.calls == 2:
-                return tool_response('code_mode', {'tool_names': ['report_value', 'file_write'],
-                    'code': "call_tool('report_value', {})\n" +
-                        f"call_tool('file_write', {{'path':{str(path)!r},'content':{html!r}}})"})
+                program = "call_tool('report_value', {})\n"
+                if cleanup_busy:
+                    program += "call_tool('record_fixture_event', {})\n"
+                program += f"call_tool('file_write', {{'path':{str(path)!r},'content':{html!r}}})"
+                return tool_response('code_mode', {'tool_names': execution_tools, 'code': program})
             if self.calls == 3 or mode == 'pending' and self.calls == 4:
                 assert kwargs.get('tools')
                 facts = {'id': 'value', 'status': 'verified', 'evidence': [
@@ -1027,6 +1404,10 @@ def test_verified_scheduled_file_ends_execution_before_final_summary(tmp_path, m
     assert len(reads) == len(writes) == 1
     assert elapsed < 4, elapsed
     record_property('verified_scheduled_report_seconds', elapsed)
+    if cleanup_busy:
+        assert len(calendar_events) == len(contested_sessions) == 1
+        assert 'SQLITE_BUSY' in caplog.text
+        assert result['cron_delivery_status'] == 'sent'
     if mode.startswith('changed'):
         assert all('bytes' not in item for item in deliveries)
         assert result['cron_report_failed'] and result['response_fulfilled'] is False
@@ -1196,10 +1577,17 @@ def test_legacy_html_job_recovers_after_source_success_or_reports_failure_withou
         receipts = [json.loads(line) for line in (tmp_path/'data'/'delivery_receipts.jsonl').read_text().splitlines()]
         assert receipts[-1]['status'] == 'succeeded' and receipts[-1]['attachment_count'] == 1
     else:
-        assert stored.last_result == 'error: cron_required_artifact_missing'
+        assert stored.last_result == 'partial_success', (deliveries, {
+            key: result.get(key) for key in ('text', 'reason', 'response_presentation', 'cron_failure_notice',
+                'model_timed_out', 'raw_tool_payload_blocked', 'cron_report_partial', 'cron_report_failed')})
         assert 'bytes' not in deliveries[0]
-        assert 'could not verify all required files for delivery' in deliveries[0]['text']
-        assert result['execution_outcome']['execution_succeeded'] is False
+        assert 'could not create the required report file' in deliveries[0]['text']
+        assert 'AAA' in deliveries[0]['text'] and 'BBB' in deliveries[0]['text']
+        assert result['execution_outcome']['status'] == 'partially_succeeded'
+        assert result['response_fulfilled'] is False and result['artifact_delivery_satisfied'] is False
+        assert result['execution_outcome']['delivery_succeeded'] is True
+        assert not result['execution_outcome']['artifacts_delivered']
+        assert 'could not create the required report file' in result['execution_outcome']['missing_requirements'][0]
     assert result['cron_delivery_status'] == 'sent'
 
 
@@ -1289,6 +1677,81 @@ def test_email_report_after_43_source_calls_preserves_last_read_and_delivers_sum
     assert results[0]['execution_outcome']['execution_succeeded'] is True
     completed = [event for event in runtime.store.list_events() if event.event_type == 'tool.invocation.completed']
     assert sum(event.payload.get('tool_name') == 'email_read' for event in completed) == 28
+
+
+def test_scheduled_email_keeps_approval_path_after_research_closes(tmp_path, monkeypatch):
+    from nullion import crons
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.research_budget import current_budget
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, register_email_plugin
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
+    monkeypatch.setenv('NULLION_RESEARCH_WRITING_SECONDS', '60')
+    for kind in (BoundaryKind.OUTBOUND_NETWORK, BoundaryKind.ACCOUNT_ACCESS):
+        runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+            rule_id='scheduled-action-' + kind.value, principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+            kind=kind, mode=PolicyMode.ALLOW, selector='*', created_by='fixture', created_at=datetime.now(UTC)))
+    runtime.checkpoint(force=True)
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry()
+    budgets = []
+
+    def read_fares(invocation):
+        budget, = budgets
+        budget.finish_research('native_call_limit')
+        budget.writing_started -= 45
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
+                          {'results': [{'title': '経路 A — 318 USD', 'url': 'https://example.test/fares'}]})
+
+    registry.register(ToolSpec('web_search', 'Read available fares', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=('web',)), read_fares)
+    register_email_plugin(registry, email_searcher=lambda *args: [],
+        email_sender=lambda *args: pytest.fail('An unapproved scheduled email was sent'))
+    job = crons.add_cron('予約情報', '* * * * *',
+        '料金を確認し、確認済みの結果を HTML メールで guest@example.test に送ってください。',
+        enabled=False, delivery_channel='telegram', delivery_target='2222')
+    html = '<html><body><h1>確認済みの料金</h1><p>経路 A — 318 USD</p></body></html>'
+
+    class Client:
+        rounds = 0
+
+        def create(self, **kwargs):
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.rounds += 1
+            if self.rounds == 1:
+                return tool_response('request_tool_scope', {'capabilities': ['web', 'connector'],
+                    'tool_names': ['web_search', 'email_send'], 'research_effort': 'standard',
+                    'required_outcomes': [{'id': 'deliver', 'kind': 'action', 'description': '料金レポートを送信'}]})
+            if self.rounds == 2:
+                budgets.append(current_budget())
+                return tool_response('web_search', {'query': '経路 A'})
+            tools = {tool['name'] for tool in kwargs.get('tools', ())}
+            if self.rounds == 3:
+                assert 'email_send' in tools
+                assert 'web_search' not in tools
+                return tool_response('email_send', {'to': ['guest@example.test'],
+                    'subject': '料金レポート', 'body': '経路 A — 318 USD', 'html_body': html})
+            return text_response('料金レポートの承認が必要です。')
+
+    from nullion.config import NullionSettings, TelegramSettings
+    from nullion.workspace_notifications import broadcast_pending_approval
+
+    settings = NullionSettings(telegram=TelegramSettings(bot_token='123456:synthetic', operator_chat_id='2222'))
+
+    def notify_approval(job, channel, target, result):
+        broadcast_pending_approval(runtime, result['approval_id'], settings=settings, include_origin=True)
+
+    client = Client()
+    result = run_scheduled(job, client, runtime, registry, send, notify_approval_required=notify_approval)
+    email, = [row for row in result['tool_results'] if row.tool_name == 'email_send']
+    assert email.output['reason'] == 'approval_required'
+    approval = runtime.store.get_approval_request(result['approval_id'])
+    assert approval.status.value == 'pending' and approval.context['tool_arguments']['html_body'] == html
+    preview = Path(approval.context['html_preview_path']).read_bytes()
+    upload, = [row for row in deliveries if 'bytes' in row]
+    assert upload['bytes'] == preview and '318 USD' in preview.decode()
 
 
 @pytest.mark.parametrize('instructions', [
@@ -1437,17 +1900,24 @@ def test_scheduled_monitor_recovers_sources_without_internal_docs_and_respects_s
                for event in restored.list_events())
 
 
-@pytest.mark.parametrize('prompt', ['Run this saved report.', '保存済みのレポートを実行して。', 'Ejecuta este informe guardado.'])
-@pytest.mark.parametrize('declared_outcomes', [False, True])
-def test_manual_report_start_receipt_survives_extra_foreground_source_requirements(tmp_path, monkeypatch, prompt, declared_outcomes):
+@pytest.mark.parametrize(('prompt', 'quote_request'), [
+    ('Run this saved report.', 'Give me the BBB quote.'),
+    ('保存済みのレポートを実行して。', 'BBBの株価も教えて。'),
+    ('Ejecuta este informe guardado.', 'Dime también el precio de BBB.'),
+])
+@pytest.mark.parametrize('foreground_mode', ['implicit', 'declared', 'mixed', 'mixed-local',
+                                             'mixed-first', 'mixed-after'])
+def test_manual_report_start_receipt_survives_extra_foreground_source_requirements(tmp_path, monkeypatch, prompt, quote_request, foreground_mode):
     from fastapi.testclient import TestClient
     from nullion import crons, config, web_app
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.config import NullionSettings
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
-    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, register_market_quote_tool
+    from nullion.tools import (ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass,
+        _build_file_read_handler, register_market_quote_tool)
     runtime = setup_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv('NULLION_MEMORY_ENABLED', '0')
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
     monkeypatch.setenv('NULLION_ENV_FILE', str(tmp_path/'home'/'.env'))
     from nullion import preferences
     monkeypatch.setattr(preferences, '_PREFS_PATH', tmp_path/'home'/'preferences.json')
@@ -1461,7 +1931,37 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
         kind=BoundaryKind.OUTBOUND_NETWORK, mode=PolicyMode.ALLOW, selector='*',
         created_by='fixture-user', created_at=datetime.now(UTC)))
     registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
-    register_market_quote_tool(registry, quote_fetcher=lambda symbol, timeout: {'symbol': symbol, 'price': 20})
+    register_market_quote_tool(registry, quote_fetcher=lambda symbol, timeout: {
+        'symbol': symbol, 'price': 37 if symbol == 'BBB' else 20})
+    local_read = foreground_mode == 'mixed-local'
+    mixed = foreground_mode in {'mixed', 'mixed-local', 'mixed-first', 'mixed-after'}
+    separated = foreground_mode in {'mixed-first', 'mixed-after'}
+    foreground_tool = 'file_read' if local_read else 'market_quote'
+    foreground_value = 'fixture-local-680' if local_read else '37 USD'
+    foreground_arguments = {'symbols': ['BBB']}
+    capabilities = ['scheduler_run']
+    required_tools = ['run_cron']
+    if local_read:
+        fixture = tmp_path / 'foreground.txt'
+        fixture.write_text(foreground_value + '\n')
+        runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+            rule_id='manual-history-filesystem', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+            kind=BoundaryKind.FILESYSTEM_ACCESS, mode=PolicyMode.ALLOW, selector='*',
+            created_by='fixture-user', created_at=datetime.now(UTC)))
+        registry.register(ToolSpec('file_read', 'Read a fixture', ToolRiskLevel.LOW,
+            ToolSideEffectClass.READ, False, 5, capability_tags=('local_files',)),
+            _build_file_read_handler(tmp_path, allowed_roots=(tmp_path,)))
+        registry.register(ToolSpec('terminal_exec', 'Shell', ToolRiskLevel.HIGH,
+            ToolSideEffectClass.DANGEROUS_EXEC, True, 5), lambda _: pytest.fail('Native file read was replaced by shell.'))
+        foreground_arguments = {'path': str(fixture)}
+        capabilities.append('local_files')
+        required_tools.append(foreground_tool)
+        prompt = f'{prompt} {fixture}'
+    elif mixed:
+        capabilities.append('market_data')
+        prompt = f'{prompt} {quote_request}'
+    requested_tools = list(dict.fromkeys(['email_read', 'email_search', *required_tools,
+        *([foreground_tool] if mixed else [])]))
     def unused_account_adapter(invocation):
         raise AssertionError('The foreground dispatch must not execute background source reads')
     for name in ('email_read', 'email_search'):
@@ -1472,8 +1972,7 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
         ident = ''
         scoped = False
         dispatched = False
-        closed = False
-        dispatch_message = ''
+        foreground_started = False
         calls = []
         def create(self, **kwargs):
             protocol_reply = workflow_provider_reply(kwargs, completion=True)
@@ -1482,7 +1981,7 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
             system = str(kwargs.get('system') or '')
             messages = json.dumps(kwargs.get('messages', []), ensure_ascii=False)
             self.calls.append({'names': sorted(names), 'dispatched': self.dispatched,
-                'closed': self.closed, 'task_in_messages': task in messages})
+                'task_in_messages': task in messages})
             if 'select_attachment_format' in names:
                 return tool_response('select_attachment_format', {'extension': None, 'confidence': 1})
             if not names and 'web_action' in system and 'scheduler_action' in system:
@@ -1490,8 +1989,8 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
                     'scheduler_selection_policy': 'user_selected', 'skill_pack_action': 'connector',
                     'connector_app_ids': ['google-mail'], 'connector_source_user_requested': True,
                     'connector_source_evidence': f'{prompt} id={self.ident}',
-                    'requested_tool_names': ['email_read', 'email_search', 'run_cron'],
-                    'required_tool_names': ['run_cron'], 'confidence': 1}))
+                    'requested_tool_names': requested_tools,
+                    'required_tool_names': required_tools, 'confidence': 1}))
             if not names:
                 return text_response('{}')
             if self.dispatched and 'market_quote' in names and 'run_cron' not in names:
@@ -1500,32 +1999,35 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
                 return text_response('AAA السعر 20 USD.')
             if 'request_tool_scope' in names and not self.scoped:
                 self.scoped = True
-                return tool_response('request_tool_scope', {'capabilities': ['scheduler_run'],
-                    'tool_names': ['email_read', 'email_search', 'run_cron'], 'required_tool_names': ['run_cron'],
+                return tool_response('request_tool_scope', {'capabilities': capabilities,
+                    'tool_names': requested_tools, 'required_tool_names': required_tools,
                     'scheduler_action': 'run', 'scheduler_selection_policy': 'user_selected',
-                    **({'required_outcomes': [{'id': 'dispatch', 'description': '保存済みレポートの実行開始',
-                        'kind': 'action'}]} if declared_outcomes else {})})
+                    **({'required_outcomes': [
+                        {'id': 'dispatch', 'description': '保存済みレポートの実行開始', 'kind': 'action'},
+                        {'id': 'delivery', 'description': 'Entrega programada', 'kind': 'scheduled_delivery'},
+                        {'id': 'unchanged', 'description': '無効のままにする', 'kind': 'schedule_disabled'},
+                    ]} if foreground_mode == 'declared' else {})})
+            if 'run_cron' in names and separated and not self.foreground_started:
+                if (foreground_mode == 'mixed-after') is self.dispatched:
+                    self.foreground_started = True
+                    assert foreground_tool in names
+                    return tool_response(foreground_tool, foreground_arguments)
             if 'run_cron' in names and not self.dispatched:
                 self.dispatched = True
-                return tool_response('run_cron', {'id': self.ident})
-            if declared_outcomes and self.dispatched and not self.closed:
-                receipts = []
-                for message in kwargs['messages']:
-                    for block in message.get('content', []) if isinstance(message.get('content'), list) else []:
-                        if isinstance(block, dict) and block.get('type') == 'tool_result':
-                            for row in block.get('content') or []:
-                                if isinstance(row, dict) and row.get('type') == 'text':
-                                    receipts.append(json.JSONDecoder().raw_decode(row['text'])[0])
-                receipt = next(r for r in receipts if r.get('output', {}).get('id') == self.ident
-                    and r['output'].get('action_receipt'))
-                self.closed = True
-                self.dispatch_message = receipt['output']['message']
-                update = tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
-                    {'id': 'dispatch', 'status': 'verified', 'evidence': [{'invocation_id': receipt['invocation_id'],
-                        'json_pointer': '/action_receipt/type', 'value': 'action_receipt'}]}]})
-                update['content'][0]['id'] += '-closed'
-                return update
-            return text_response(self.dispatch_message or 'Started the saved report. The result will arrive here.')
+                dispatch = tool_response('run_cron', {'id': self.ident})
+                if mixed and not separated:
+                    assert foreground_tool in names
+                    if local_read:
+                        assert 'terminal_exec' not in names
+                    dispatch['content'].extend(tool_response(foreground_tool, foreground_arguments)['content'])
+                return dispatch
+            if mixed and 'run_cron' in names:
+                if local_read:
+                    assert foreground_value in messages
+                    return text_response(f'{foreground_value}. بدأ التقرير المحفوظ.')
+                assert 'BBB' in messages and '37' in messages
+                return text_response('BBB السعر 37 USD. بدأ التقرير المحفوظ.')
+            raise AssertionError('Foreground request continued after the scheduler accepted the saved report')
     model = Client()
     class ObservedOrchestrator(AgentOrchestrator):
         def __init__(self, **kwargs):
@@ -1552,21 +2054,33 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
         foreground = next(row for row in turns if row.get('turn_id') == 'manual-start')
         receipt = next(row['output'] for row in foreground['tool_results'] if row['tool_name'] == 'run_cron')
         assert receipt['delivery_status'] == 'deferred'
-        assert receipt['message'] in json.dumps(body, ensure_ascii=False)
-        assert foreground['assistant_reply'] == receipt['message']
+        assert (foreground_value if mixed else receipt['message']) in json.dumps(body, ensure_ascii=False)
+        if mixed:
+            assert foreground_value in foreground['assistant_reply']
+            assert foreground['manual_cron_independent_outcomes'] is True
+            source = next(row for row in foreground['tool_results'] if row['tool_name'] == foreground_tool)
+            assert source['status'] == 'completed'
+            if local_read:
+                assert source['output']['content'].strip() == foreground_value
+        else:
+            assert foreground['assistant_reply'] == receipt['message']
         scope = next(row['output'] for row in foreground['tool_results'] if row['tool_name'] == 'request_tool_scope')
-        assert set(scope['requested_required_tool_names']) == {'run_cron'}
+        assert set(scope['requested_required_tool_names']) == set(required_tools)
+        if mixed:
+            assert not (scope.get('request_outcomes') or {}).get('outcomes')
         dispatched = next(result for result in orchestrator.results
                           if any(tool.tool_name == 'run_cron' for tool in result.tool_results))
         if dispatched.response_fulfilled is not True:
             from pathlib import Path
             from dataclasses import asdict
             Path('/outputs/request-outcome-contract/scheduler-outcome-failure.json').write_text(json.dumps({
-                'closed': model.closed, 'calls': model.calls,
+                'calls': model.calls,
                 'results': [asdict(row) for row in dispatched.tool_results],
                 'metadata': dispatched.invocation_metadata}, ensure_ascii=False, indent=2, default=str))
         assert dispatched.response_fulfilled is True
-        assert model.closed is declared_outcomes
+        expected_last = foreground_tool if mixed and foreground_mode != 'mixed-first' else 'run_cron'
+        assert dispatched.tool_results[-1].tool_name == expected_last
+        assert foreground['artifact_paths'] == []
         deadline = time.monotonic()+5
         while time.monotonic() < deadline:
             turns = runtime.store.list_recent_conversation_events('web:receipt-history', event_type='conversation.chat_turn', limit=20)
@@ -1582,7 +2096,9 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
         web_app._RUNTIME_HISTORY_SYNC_MTIMES[cache_key] = runtime.checkpoint_path.stat().st_mtime
         web_app._RUNTIME_HISTORY_SYNC_CHECKED_AT[cache_key] = time.monotonic()
         history = client.get('/api/chat/history/web%3Areceipt-history?sync_runtime=1').json()
-        if not any(row['role'] == 'bot' and row['text'] == receipt['message'] for row in history['messages']):
+        def is_foreground_reply(row):
+            return row['role'] == 'bot' and (foreground_value in row['text'] if mixed else row['text'] == receipt['message'])
+        if not any(map(is_foreground_reply, history['messages'])):
             import sqlite3
             from pathlib import Path
             from nullion.chat_store import get_chat_store
@@ -1592,12 +2108,13 @@ def test_manual_report_start_receipt_survives_extra_foreground_source_requiremen
                 'receipt': receipt, 'memory_turns': turns, 'durable': durable, 'history': history,
                 'history_path': str(get_chat_store()._path), 'runtime_path': str(runtime.checkpoint_path)},
                 ensure_ascii=False, indent=2))
-        assert any(row['role'] == 'bot' and row['text'] == receipt['message'] for row in history['messages']), history
+        assert any(map(is_foreground_reply, history['messages'])), history
         assert crons.get_cron(model.ident).enabled is False
 
 
 @pytest.mark.parametrize('instructions', ['Report the complete quote list and source timestamps.', 'すべての銘柄価格と取得時刻を報告。', 'Informa todos los precios y sus horas de origen.'])
-def test_model_timeout_report_retains_all_completed_quote_rows(tmp_path, monkeypatch, instructions):
+@pytest.mark.parametrize('writer_recovers', [True, False], ids=['writer-recovers', 'writer-also-times-out'])
+def test_model_timeout_report_retains_all_completed_quote_rows(tmp_path, monkeypatch, instructions, writer_recovers):
     from nullion import crons
     from nullion.model_clients import ModelClientTimeoutError
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
@@ -1635,6 +2152,8 @@ def test_model_timeout_report_retains_all_completed_quote_rows(tmp_path, monkeyp
                 quotes = rows[0]['source_records']
                 assert {row['symbol'] for row in quotes if row.get('symbol')} == set(symbols)
                 assert all(row['regular_market_time'] == '2026-10-05T19:23:00Z' for row in quotes if row.get('symbol'))
+                if not writer_recovers:
+                    raise ModelClientTimeoutError('Simulated fallback writer timeout')
                 return text_response(json.dumps({'requirements_satisfied': True, 'source_state': 'available',
                     'evidence_refs': ['e0'], 'delivery_decision': 'send', 'delivery_reason': 'report',
                     'report': '\n'.join(f'{symbol}: 20 USD as of 2026-10-05T19:23:00Z' for symbol in symbols)}))
@@ -1652,8 +2171,19 @@ def test_model_timeout_report_retains_all_completed_quote_rows(tmp_path, monkeyp
         result = run_scheduled(job, Client(), runtime, registry, send)
         elapsed.append(time.monotonic()-start)
         assert sorted(reads) == symbols
-        assert result['execution_outcome']['execution_succeeded'] is True, result
-        assert all(symbol+': 20 USD' in deliveries[-1]['text'] for symbol in symbols)
+        message = deliveries[-1]['text']
+        if writer_recovers:
+            assert result['execution_outcome']['execution_succeeded'] is True, result
+            assert all(symbol+': 20 USD' in message for symbol in symbols)
+        else:
+            assert not result.get('cron_report_failed')
+            assert result['response_fulfilled'] is False
+            assert result['execution_outcome']['status'] == 'partially_succeeded'
+            assert result['cron_agent_final_repair_failure'] == 'model_timeout'
+            assert result['cron_agent_final_repair_attempts'] == 2
+            assert all(symbol+': $20.00' in message for symbol in symbols), message
+            assert message.count('2026-10-05T19:23:00Z') == len(symbols), message
+            assert 'Some checks remain incomplete.' in message, message
     assert len(deliveries) == 3
     assert sum(elapsed)/len(elapsed) < 2.5 and max(elapsed) < 3.5, elapsed
 
@@ -1714,7 +2244,7 @@ def test_html_producer_preserves_annual_ranges_without_review_or_regeneration(tm
     assert client.reviews == 0 and client.calls == 3
     assert len(deliveries) == 1
     uploaded = deliveries[0]['bytes']
-    assert uploaded == Path(deliveries[0]['path']).read_bytes()
+    assert uploaded == path.read_bytes()
     assert 'AAA 20; annual range 10–50; 2026-10-05T20:00:00Z; news unavailable'.encode() in uploaded
     assert 'range 19–21'.encode() not in uploaded
     assert any(event.event_type == 'tool.invocation.completed' and event.payload.get('tool_name') == 'market_quote'
@@ -1844,7 +2374,8 @@ def test_past_and_already_reported_events_do_not_become_upcoming_in_recovery(tmp
 
 
 @pytest.mark.parametrize('manual', [False, True])
-def test_verified_no_match_has_a_real_web_receipt_only_for_manual_run(tmp_path, monkeypatch, manual):
+@pytest.mark.parametrize('outcome', ['unverified', 'no_match', 'reconnect'])
+def test_silent_alert_has_a_truthful_web_receipt_only_for_manual_run(tmp_path, monkeypatch, manual, outcome):
     from fastapi.testclient import TestClient
     from nullion import crons, config, web_app, chat_store
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -1852,7 +2383,7 @@ def test_verified_no_match_has_a_real_web_receipt_only_for_manual_run(tmp_path, 
     from nullion.cron_delivery import (CronRunDeliveryCallbacks, run_cron_delivery_workflow,
         run_single_agent_cron_turn, cron_delivery_block_reason, manual_cron_silent_delivery_text)
     from nullion.events import make_event
-    from nullion.tools import ToolRegistry, register_calendar_plugin
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, register_calendar_plugin
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
     runtime=setup_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv('NULLION_MEMORY_ENABLED', '0')
@@ -1867,7 +2398,18 @@ def test_verified_no_match_has_a_real_web_receipt_only_for_manual_run(tmp_path, 
     def lookup(start,end,limit):
         calls.append((start,end,limit))
         return []
-    register_calendar_plugin(registry,calendar_lister=lookup)
+    verified = outcome == 'no_match'
+    if outcome == 'reconnect':
+        def reconnect(invocation):
+            lookup(*(invocation.arguments[k] for k in ('start','end','max')))
+            return ToolResult(invocation.invocation_id, 'calendar_list', 'failed', {
+                'terminal_user_action_required':True, 'connection_state':'unavailable',
+                'result_text':'Reconnect your calendar connection to finish this check.'})
+        registry.register(ToolSpec('calendar_list','Read calendar events',ToolRiskLevel.LOW,
+            ToolSideEffectClass.READ,False,5),reconnect)
+    else:
+        register_calendar_plugin(registry,calendar_lister=lookup)
+    draft = '未確認の支払通知。'
     class Model:
         reads=0
         def create(self, **kwargs):
@@ -1877,12 +2419,13 @@ def test_verified_no_match_has_a_real_web_receipt_only_for_manual_run(tmp_path, 
                 self.reads+=1
                 if self.reads==1: return tool_response('calendar_list', {
                     'start':'2028-11-10T00:00:00Z','end':'2028-11-11T00:00:00Z','max':20})
-                return text_response('新しい一致はありません。')
+                return text_response('新しい一致はありません。' if verified else draft)
             if 'requirements_satisfied' in str(kwargs.get('system', '')):
-                return text_response(json.dumps({'requirements_satisfied':True,'source_state':'empty',
+                return text_response(json.dumps({'requirements_satisfied':verified,'source_state':'empty',
                     'evidence_refs':['e0'], 'delivery_decision':'silent',
                     'delivery_reason':'no_verified_match','report':''}))
-            return text_response(json.dumps({'decision':'silent','reason':'no_verified_match'}))
+            return text_response(json.dumps({'decision':'silent',
+                'reason':'no_verified_match' if verified else 'insufficient_evidence'}))
     model=Model(); settings=NullionSettings(doctor_enabled=False)
     monkeypatch.setattr(config, 'load_settings', lambda *a,**k: settings)
     monkeypatch.setattr(web_app, 'load_settings', lambda *a,**k: settings)
@@ -1911,12 +2454,18 @@ def test_verified_no_match_has_a_real_web_receipt_only_for_manual_run(tmp_path, 
                 send_platform_delivery=lambda *args:False,
                 silent_delivery_text=manual_cron_silent_delivery_text if manual else None))
         assert calls==[('2028-11-10T00:00:00Z','2028-11-11T00:00:00Z',20)]
-        assert result['response_fulfilled'] is True and not result.get('cron_report_failed'), result
+        assert result['response_fulfilled'] is verified, result
+        assert bool(result.get('cron_report_failed')) is not verified
         assert result['cron_alert_delivery_decision']=='silent'
         assert result['cron_delivery_status']==('saved' if manual else 'silent'), result
         assert bool(saved) is manual
         history=client.get('/api/chat/history/web%3Aquiet-receipt').json()
-        assert any('There was nothing new to report.' in row['text'] for row in history['messages']) is manual
+        messages = [row['text'] for row in history['messages']]
+        assert all(draft not in message for message in messages), messages
+        assert any('There was nothing new to report.' in message for message in messages) is (manual and verified)
+        assert any('could not verify whether the saved alert conditions were met' in message
+                   for message in messages) is (manual and outcome == 'unverified')
+        assert any('Reconnect your calendar connection' in message for message in messages) is (manual and outcome == 'reconnect')
         events=[event.event_type for event in runtime.store.list_events() if event.payload.get('cron_id')==job.id]
         assert ('cron.delivery.saved' in events) is manual
         assert ('cron.delivery.silent' in events) is not manual
@@ -2250,13 +2799,13 @@ def test_web_saved_alert_persists_only_the_bound_public_delivery(tmp_path, monke
         assert len(reads) == 1
 
 
-@pytest.mark.parametrize('recovery_succeeds', [True, False, 'delayed'])
+@pytest.mark.parametrize('recovery_succeeds', [True, False, 'delayed', 'repeated-read', 'source-target'])
 def test_legacy_multi_file_scope_survives_writer_timeout_without_text_repair(tmp_path, monkeypatch, recovery_succeeds):
     from nullion import agent_orchestrator, crons
     from nullion.artifacts import artifact_root_for_principal
     from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
-    from nullion.tools import (ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass,
-                               register_market_quote_tool, _build_file_write_handler)
+    from nullion.tools import (ToolRegistry, ToolResult, ToolSpec, ToolRiskLevel, ToolSideEffectClass,
+                               register_market_quote_tool, _build_file_read_handler, _build_file_write_handler)
 
     runtime = setup_runtime(tmp_path, monkeypatch)
     clock_offset = 0
@@ -2272,15 +2821,44 @@ def test_legacy_multi_file_scope_survives_writer_timeout_without_text_repair(tmp
     deliveries, send = telegram_boundary(monkeypatch)
     registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
     def fetch_quote(symbol, timeout):
+        if symbol == 'BBB':
+            calls.append('source_failed')
+            raise OSError('Upstream quote service unavailable')
         calls.append('source_read')
         return {'symbol': symbol, 'price': 20}
     register_market_quote_tool(registry, quote_fetcher=fetch_quote)
+    write_receipts = []
+    write_file = _build_file_write_handler(allowed_roots=(tmp_path,))
+
+    def record_write(invocation):
+        result = write_file(invocation)
+        write_receipts.append(result)
+        return result
+
     registry.register(ToolSpec('file_write', 'Write a requested report', ToolRiskLevel.LOW,
         ToolSideEffectClass.WRITE, False, 20, capability_tags=('local_files',), produced_artifact_extensions=('.html', '.csv')),
-        _build_file_write_handler(allowed_roots=(tmp_path,)))
+        record_write)
     job = crons.add_cron('多形式レポート', '* * * * *', '価格を確認し、HTML と CSV の両方を添付してください。',
                         delivery_channel='telegram', delivery_target='2222')
     assert not job.artifact_delivery_options
+    reference_receipts = []
+    if recovery_succeeds == 'source-target':
+        job.artifact_delivery_options['artifact_focus_min_source_results'] = 2
+        job.artifact_delivery_options['artifact_deliverables'] = [
+            {'role': 'file', 'extension': ext, 'required': True} for ext in ('.html', '.csv')]
+        reference = tmp_path / 'reference.txt'
+        reference.write_text('REFERENCE 37', encoding='utf-8')
+        (tmp_path / 'blocked.txt').touch()
+        read_reference = _build_file_read_handler(allowed_roots=(tmp_path,))
+        def guarded_reference(invocation):
+            if invocation.arguments['path'] != str(reference):
+                return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {'goal_status': 'blocked'})
+            result = read_reference(invocation)
+            reference_receipts.append(result)
+            return result
+        registry.register(ToolSpec('file_read', 'Read the report input', ToolRiskLevel.LOW,
+            ToolSideEffectClass.READ, False, 5, capability_tags=('local_files',)),
+            guarded_reference)
     path = artifact_root_for_principal('telegram:2222') / 'report.html'
     table = path.with_suffix('.csv')
 
@@ -2305,35 +2883,87 @@ def test_legacy_multi_file_scope_survives_writer_timeout_without_text_repair(tmp
             if 'Finish only the missing scheduled files' in str(kwargs.get('messages')):
                 offered = {tool['name'] for tool in kwargs['tools']}
                 calls.append('recovery')
-                assert 'file_write' in offered
+                if recovery_succeeds == 'source-target' and getattr(self, 'recovery_rounds', 0) == 3:
+                    assert offered == {'request_tool_scope'}
+                    calls.append('evidence_only_correction')
+                    model_context = str(kwargs['messages'])
+                    assert 'report padding ' * 50 not in model_context
+                    assert all(receipt.invocation_id in model_context for receipt in write_receipts)
+                    assert '/artifact_path' in model_context
+                else:
+                    assert 'file_write' in offered
                 assert 'market_quote' not in offered
-                assert 'request_tool_scope' not in offered
+                assert ('request_tool_scope' in offered) == (recovery_succeeds == 'source-target')
                 if not recovery_succeeds:
                     raise TimeoutError('Writer could not recover the CSV')
                 if recovery_succeeds == 'delayed':
                     assert kwargs['timeout'] >= 120
                 self.recovery_rounds = getattr(self, 'recovery_rounds', 0) + 1
+                if recovery_succeeds == 'source-target' and self.recovery_rounds == 1:
+                    assert calls.count('source_read') == 2
+                    assert 'REFERENCE 37' in str(kwargs['messages'])
+                    response = tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [{
+                        'id': 'reference', 'status': 'verified', 'evidence': [{
+                            'invocation_id': reference_receipts[0].invocation_id,
+                            'json_pointer': '/content', 'value': 'REFERENCE 37'}]}]})
+                    response['content'] += tool_response('file_write', {'path': str(path),
+                        'content': '<html><body>AAA: 20<br>CCC: 20<br>REFERENCE 37<!--'
+                                   + 'report padding ' * 1800 + '--></body></html>'})['content']
+                    return response
                 if self.recovery_rounds == 1:
                     if recovery_succeeds == 'delayed':
                         clock_offset += 46
                     return tool_response('request_tool_scope', {
                         'capabilities': ['market_data'], 'tool_names': ['market_quote'],
                         'required_tool_names': [], 'research_effort': 'standard'})
+                if self.recovery_rounds > 2 and recovery_succeeds == 'source-target':
+                    assert len(write_receipts) == 2
+                    assert 'reference' not in next(tool for tool in kwargs['tools'] if tool['name'] == 'request_tool_scope'
+                        )['input_schema']['properties']['outcome_updates']['items']['properties']['id']['enum']
+                    pending_ids = ('report_html', 'report_csv') if self.recovery_rounds == 3 else ('report_csv',)
+                    receipts = dict(zip(('report_html', 'report_csv'), write_receipts, strict=True))
+                    return tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                        {'id': outcome_id, 'status': 'verified', 'evidence': [{
+                            'invocation_id': receipts[outcome_id].invocation_id, 'json_pointer': '/artifact_path',
+                            'value': (str(tmp_path / 'wrong.csv') if outcome_id == 'report_csv'
+                                      and self.recovery_rounds == 3 else receipts[outcome_id].output['artifact_path'])}]}
+                        for outcome_id in pending_ids]})
                 if self.recovery_rounds > 2:
                     return text_response(f'検証済みの価格レポートです。\nMEDIA:{path}\nMEDIA:{table}')
                 reply = tool_response('file_write', {'path': str(table), 'content': 'symbol,price\nAAA,20\n'})
                 reply['content'][0]['id'] = 'file-write-csv'
                 return reply
             if self.rounds == 1:
+                requested = ['market_quote', 'file_write']
+                if recovery_succeeds == 'source-target':
+                    requested.append('file_read')
                 return tool_response('request_tool_scope', {
-                    'capabilities': ['market_data', 'local_files'], 'tool_names': ['market_quote', 'file_write'],
-                    'required_tool_names': ['market_quote', 'file_write'], 'artifact_extensions': ['.html', '.csv'],
+                    'capabilities': ['market_data', 'local_files'], 'tool_names': requested,
+                    'required_tool_names': requested, 'artifact_extensions': ['.html', '.csv'],
                     'artifact_deliverables': [{'role': 'file', 'extension': ext} for ext in ('.html', '.csv')],
+                    **({'embedded_media_artifact_extensions': ['.html'], 'required_outcomes': [
+                        {'id': 'reference', 'description': '参照ファイルの値', 'kind': 'fact'},
+                        {'id': 'report_html', 'description': 'HTML レポート', 'kind': 'artifact'},
+                        {'id': 'report_csv', 'description': 'CSV レポート', 'kind': 'artifact'},
+                        {'id': 'outer_delivery', 'description': '配信する', 'kind': 'scheduled_delivery'}]}
+                       if recovery_succeeds == 'source-target' else {}),
                     'research_effort': 'standard', 'research_questions': ['確認済みの価格']})
             if self.rounds == 2:
                 return tool_response('market_quote', {'symbols': ['AAA']})
             if self.rounds == 3:
+                if recovery_succeeds == 'source-target':
+                    return tool_response('market_quote', {'symbols': ['BBB']})
                 return tool_response('file_write', {'path': str(path), 'content': '<html><body>AAA: 20</body></html>'})
+            if recovery_succeeds == 'source-target' and self.rounds == 4:
+                return tool_response('market_quote', {'symbols': ['CCC']})
+            if recovery_succeeds == 'source-target' and self.rounds == 5:
+                return tool_response('file_read', {'path': str(tmp_path / 'blocked.txt')})
+            if recovery_succeeds == 'source-target' and self.rounds == 6:
+                return tool_response('file_read', {'path': str(reference)})
+            if recovery_succeeds == 'repeated-read' and self.rounds in (4, 5):
+                reply = tool_response('market_quote', {'symbols': ['BBB']})
+                reply['content'][0]['id'] = f'failed-quote-{self.rounds}'
+                return reply
             raise TimeoutError('Writer could not finish the CSV')
 
     result = run_scheduled(job, Client(), runtime, registry, send)
@@ -2342,14 +2972,36 @@ def test_legacy_multi_file_scope_survives_writer_timeout_without_text_repair(tmp
     assert 'text_composer' not in calls, (receipts, result.get('reason'))
     assert result['artifact_delivery_required'] is True
     assert set(result['required_artifact_extensions']) == {'.html', '.csv'}
-    assert calls.count('source_read') == 1, (calls, receipts)
+    assert calls.count('source_read') == (2 if recovery_succeeds == 'source-target' else 1), (calls, receipts)
     assert 'recovery' in calls, (calls, receipts, result.get('response_presentation'))
+    if recovery_succeeds == 'repeated-read':
+        assert calls.count('source_failed') == 2, (calls, receipts)
+    if recovery_succeeds == 'source-target':
+        assert calls.count('source_failed') == 1, (calls, receipts)
+        assert calls.count('evidence_only_correction') == 1 and len(write_receipts) == 2
+        initial_scope = next(row for row in result['tool_results'] if row.tool_name == 'request_tool_scope')
+        assert initial_scope.output['embedded_media_artifact_extensions'] == []
+        assert any(row.tool_name == 'request_tool_scope' and row.status == 'completed'
+                   and row.output.get('scope_changed') is False
+                   and any(outcome['id'] == 'reference' and outcome['status'] == 'verified'
+                           for outcome in row.output['request_outcomes']['outcomes'])
+                   for row in result['tool_results']), receipts
+        assert any(row.tool_name == 'request_tool_scope' and row.status == 'completed'
+                   and row.output.get('scope_changed') is False
+                   and {outcome['id'] for outcome in row.output['request_outcomes']['outcomes']
+                        if outcome['status'] == 'verified'} == {'reference', 'report_html', 'report_csv'}
+                   for row in result['tool_results']), receipts
+        assert any(row.tool_name == 'file_read' and row.status == 'completed'
+                   and row.output.get('goal_status') == 'blocked' for row in result['tool_results'])
     attachments = {Path(delivery['path']).name: delivery['bytes'] for delivery in deliveries if 'path' in delivery}
     if recovery_succeeds:
         assert result['artifact_delivery_satisfied'] is True, (receipts, result.get('execution_outcome'), deliveries)
         assert result['execution_outcome']['status'] == 'succeeded', result['execution_outcome']
         assert attachments == {path.name: path.read_bytes(), table.name: b'symbol,price\nAAA,20\n'}
-        assert any(row[3] == 'scheduled_recovery_scope_fixed' for row in receipts)
+        if recovery_succeeds == 'source-target':
+            assert b'CCC: 20' in attachments[path.name] and b'REFERENCE 37' in attachments[path.name]
+        if recovery_succeeds != 'source-target':
+            assert any(row[3] == 'scheduled_recovery_scope_fixed' for row in receipts)
     else:
         assert result['artifact_delivery_satisfied'] is False
         assert result['execution_outcome']['status'] == 'partially_succeeded'
@@ -2357,7 +3009,11 @@ def test_legacy_multi_file_scope_survives_writer_timeout_without_text_repair(tmp
         assert any('some required files are still missing' in str(delivery) for delivery in deliveries)
 
 
-@pytest.mark.parametrize("receipt_mode", ["complete", "narrowed", "changed"])
+@pytest.mark.parametrize("receipt_mode", [
+    "complete", "completed-summary", "partial-summary", "narrowed", "changed", "timeout", "iteration-limit",
+    "partial-summary-missing-file", "account-unavailable", "changed-before-upload",
+    "changed-before-snapshot", "changed-during-upload",
+])
 def test_scheduled_typed_roles_validate_actual_uploads(tmp_path, monkeypatch, receipt_mode):
     from base64 import b64encode
     from zipfile import ZipFile
@@ -2427,7 +3083,8 @@ def test_scheduled_typed_roles_validate_actual_uploads(tmp_path, monkeypatch, re
     bare_producer = {**producer, 'artifacts': bare_selection, 'tool_results': bare_receipts}
     assert cron_artifact_validation_block_reason(bare_producer,
         '\n'.join('MEDIA:' + path for path in bare_selection)) == 'cron_required_artifact_missing'
-    if receipt_mode != "complete":
+    complete = receipt_mode in {"complete", "completed-summary"}
+    if not complete:
         state_file = root / "checkpoint.json"
         state_file.write_text('{"fixture": true}')
         results.append(receipt('file_write', [state_file]))
@@ -2436,26 +3093,83 @@ def test_scheduled_typed_roles_validate_actual_uploads(tmp_path, monkeypatch, re
             cron_report_partial=True, cron_report_request=job.task,
             cron_report_content_receipt=bind_report_outcome(job.task, {'status': 'unknown'}, candidates))
         record_delivery_manifest(results, candidates, review_status='completed')
+        if receipt_mode in {"timeout", "iteration-limit"}:
+            producer["model_timed_out" if receipt_mode == "timeout" else "reached_iteration_limit"] = True
+        if receipt_mode in {"partial-summary", "partial-summary-missing-file"}:
+            from nullion.execution_outcome import prepare_answer
+
+            summary = '確定値は47です。比較値は未確認です。'
+            missing_file = receipt_mode == "partial-summary-missing-file"
+            if missing_file:
+                job.artifact_delivery_options["artifact_deliverables"].append(
+                    {"role": "file", "extension": ".csv", "required": True})
+            producer.update(text=summary, model_response_failed=True, artifact_delivery_satisfied=not missing_file,
+                prepared_answer=prepare_answer(job.task, summary, results, candidates,
+                    remaining_work=('比較値は未確認',)))
+        if receipt_mode == "account-unavailable":
+            results.append(ToolResult('account', 'email_search', 'failed',
+                {'connection_state': 'missing_credential', 'connector_app_id': 'email'}))
         if receipt_mode == "changed":
             Image.new('RGB', (4, 3), 'green').save(derived)
     else:
         record_delivery_manifest(results, selected, review_status='completed')
+        if receipt_mode == "completed-summary":
+            from nullion.execution_outcome import prepare_answer
+            summary = '資料を確認しました。確定値は47です。'
+            producer.update(text=summary, model_response_failed=True,
+                prepared_answer=prepare_answer(job.task, summary, results, selected, complete=True))
 
-    deliveries, send = telegram_boundary(monkeypatch)
+    original_derived_bytes = derived.read_bytes()
+    if receipt_mode in {"changed-before-upload", "changed-before-snapshot"}:
+        from nullion import cron_delivery
+        verify = cron_delivery._verified_cron_delivery_state
+
+        def replace_before_upload(state, result, paths):
+            assert report_receipt_matches(job.task, result['cron_report_content_receipt'], list(paths))
+            if receipt_mode == "changed-before-snapshot":
+                verified = verify(state, result, paths)
+                assert verified is state
+                Image.new('RGB', (4, 3), 'green').save(derived)
+                return verified
+            Image.new('RGB', (4, 3), 'green').save(derived)
+            return verify(state, result, paths)
+
+        monkeypatch.setattr(cron_delivery, '_verified_cron_delivery_state', replace_before_upload)
+    deliveries, send = telegram_boundary(monkeypatch,
+        before_document=(lambda: Image.new('RGB', (4, 3), 'green').save(derived))
+            if receipt_mode == "changed-during-upload" else None)
     outcome = run_cron_delivery_workflow(job, label='Manual scheduled task run', callbacks=CronRunDeliveryCallbacks(
         effective_channel=lambda job: job.delivery_channel, delivery_target=lambda job, channel: job.delivery_target,
         run_agent_turn=lambda *args, **kwargs: producer, record_event=lambda *args, **kwargs: None,
         block_reason=cron_delivery_block_reason, save_web_delivery=lambda *args: None, send_platform_delivery=send))
     uploads = {Path(row['path']).name: row['bytes'] for row in deliveries if 'path' in row}
-    if receipt_mode == "changed":
+    if receipt_mode in {"changed", "changed-before-upload", "changed-before-snapshot"}:
         assert not uploads
         assert outcome['response_fulfilled'] is False
+        if receipt_mode != "changed":
+            assert 'changed after verification' in deliveries[0]['text']
         return
     assert outcome['cron_delivery_status'] == 'sent', (outcome.get('reason'), deliveries)
-    assert uploads == {path.name: path.read_bytes() for path in (embedded, bundle, source, derived)}
-    if receipt_mode == "narrowed":
+    expected_uploads = {path.name: path.read_bytes() for path in (embedded, bundle, source, derived)}
+    if receipt_mode == "changed-during-upload":
+        assert derived.read_bytes() != original_derived_bytes
+        expected_uploads[derived.name] = original_derived_bytes
+        assert all(not Path(row['path']).exists() for row in deliveries if 'path' in row)
+    assert uploads == expected_uploads
+    if receipt_mode == "account-unavailable":
+        assert any("Reconnect" in (row.get('caption') or '') for row in deliveries)
+    if receipt_mode in {"completed-summary", "partial-summary", "partial-summary-missing-file"}:
+        assert any(summary in (row.get('caption') or '') for row in deliveries)
+    if receipt_mode == "partial-summary-missing-file":
+        assert any("some required files are still missing" in (row.get('caption') or '') for row in deliveries)
+    if not complete:
         assert outcome['execution_outcome']['status'] == 'partially_succeeded'
-        assert report_receipt_matches(job.task, outcome['cron_report_content_receipt'], selected)
+        if receipt_mode == "changed-during-upload":
+            from hashlib import sha256
+            assert outcome['cron_report_content_receipt']['files'] == {
+                str(path.resolve()): sha256(uploads[path.name]).hexdigest() for path in map(Path, selected)}
+        else:
+            assert report_receipt_matches(job.task, outcome['cron_report_content_receipt'], selected)
         assert set(outcome['execution_outcome']['artifacts_delivered']) == set(selected)
 
 
@@ -2543,3 +3257,1190 @@ def test_scheduled_html_bundle_does_not_send_working_copy_or_caption_image(tmp_p
     }
     if selection != "legacy":
         assert not next(row for row in uploads if Path(row["path"]).name == illustration.name)["caption"]
+
+
+@pytest.mark.parametrize('mode', [
+    'exact-json-field', 'exact-file-quote', 'unsupported-file-quote', 'mixed-outcomes', 'mixed-writer-timeout',
+])
+def test_normal_scheduled_report_composer_binds_pending_fact_from_native_read(tmp_path, monkeypatch, mode):
+    from nullion import crons
+    from nullion.model_clients import ModelClientTimeoutError
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.tools import (ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _build_file_read_handler, register_web_fetch_tool)
+    from tests.report_presentation_fixture import report_fixture
+
+    mixed = mode.startswith('mixed-')
+    direct = mode == 'exact-json-field'
+    writer_timeout = mode == 'mixed-writer-timeout'
+    bound_fact = mode not in {'unsupported-file-quote', 'mixed-writer-timeout'}
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        rule_id='compact-fixture-read', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+        kind=BoundaryKind.FILESYSTEM_ACCESS, mode=PolicyMode.ALLOW, selector='*',
+        created_by='fixture', created_at=datetime.now(UTC)))
+    message, _, source = report_fixture()
+    fixture = tmp_path / 'registros.json'
+    fixture.write_text(json.dumps(source))
+    task = f'Informe los diez hallazgos verificados en {fixture}.'
+    if mixed:
+        task += ' Verifique si falta registrar el recordatorio y explique cualquier fecha pendiente.'
+    job = crons.CronJob('compact-facts', 'Informe', '* * * * *', task,
+                        enabled=False, delivery_channel='telegram', delivery_target='2222',
+                        artifact_delivery_options={'requires_attachment_delivery': False})
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    native_read = _build_file_read_handler(tmp_path, allowed_roots=(tmp_path,))
+    reads = []
+
+    def read(invocation):
+        result = native_read(invocation)
+        reads.append(result)
+        return result
+
+    registry.register(ToolSpec('file_read', 'Read requested fixture', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=('local_files',)), read)
+    def unexpected_web_fetch(url, timeout):
+        pytest.fail('The local fixture report must use only the saved file.')
+
+    register_web_fetch_tool(registry, unexpected_web_fetch)
+    def unexpected_write(invocation):
+        pytest.fail('A report-only repair must never execute a write.')
+
+    registry.register(ToolSpec('register_reminder', 'Register a missing reminder', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, capability_tags=('local_files',)), unexpected_write)
+    deliveries, send = telegram_boundary(monkeypatch)
+
+    def unsupported_updates():
+        return [{'id': key, 'status': 'verified', 'evidence': [{
+            'invocation_id': reads[0].invocation_id, 'json_pointer': '/content/records', 'value': []}]}
+            for key in (('findings', 'unread_date', 'write') if mixed else ('findings',))]
+
+    class Model:
+        steps = 0
+        composers = 0
+        offered_binding = False
+
+        def create(self, **kwargs):
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            system = str(kwargs.get('system', ''))
+            evidence_repair = system.startswith('Bind only pending scheduled-report facts')
+            if not kwargs.get('tools') and (evidence_repair or 'requirements_satisfied' in system):
+                self.composers += 1
+                evidence = kwargs['messages'][0]['content'][0]['text']
+                self.offered_binding = evidence_repair or 'Pending facts:' in evidence
+                read_result, = reads
+                assert read_result.invocation_id in evidence
+                updates = [{'id': 'findings', 'status': 'verified', 'evidence': [
+                    {'invocation_id': read_result.invocation_id, 'json_pointer': '/content',
+                     'text_match': 'unique_substring', 'value': json.dumps(row)} for row in source['records']]}]
+                if mixed:
+                    assert evidence_repair
+                    assert set(json.loads(evidence)['pending_facts']) == {'findings', 'unread_date'}
+                    if writer_timeout:
+                        raise ModelClientTimeoutError('Evidence repair timed out')
+                    return text_response(json.dumps({
+                        'outcome_updates': [*updates, *unsupported_updates()[1:]],
+                        'report': 'He creado el recordatorio.',
+                    }))
+                assert not evidence_repair
+                if not bound_fact:
+                    updates[0]['evidence'][-1]['value'] = 'Esta cita no aparece.'
+                return text_response(json.dumps({'requirements_satisfied': True, 'source_state': 'available',
+                    'evidence_refs': ['e0'], 'report_message': message,
+                    **({'outcome_updates': updates} if self.offered_binding else {})}))
+            self.steps += 1
+            if self.steps == 1:
+                outcomes = [{'id': 'findings', 'description': 'Hallazgos del archivo', 'kind': 'fact'}]
+                if mixed:
+                    outcomes.extend([
+                        {'id': 'unread_date', 'description': 'Fecha pendiente', 'kind': 'fact'},
+                        {'id': 'write', 'description': 'Registrar el recordatorio si falta', 'kind': 'action'},
+                    ])
+                return tool_response('request_tool_scope', {'capabilities': ['local_files'], 'tool_names': ['file_read'],
+                    'required_tool_names': ['file_read'], 'research_effort': 'standard',
+                    'required_outcomes': outcomes})
+            if self.steps == 2:
+                return tool_response('code_mode', {'tool_names': ['file_read'],
+                    'code': f"call_tool('file_read', {{'path': {str(fixture)!r}}})"})
+            if direct and self.steps == 3:
+                return tool_response('request_tool_scope', {'capabilities': [], 'research_effort': 'standard',
+                    'outcome_updates': [{'id': 'findings', 'status': 'verified', 'evidence': [{
+                        'invocation_id': reads[0].invocation_id, 'json_pointer': '/content/records',
+                        'value': source['records']}]}]})
+            if self.steps in {3, 5}:
+                reply = tool_response('request_tool_scope', {'capabilities': [], 'research_effort': 'standard',
+                    'outcome_updates': unsupported_updates()})
+                reply['content'][0]['id'] = f'invalid-fixture-fact-{self.steps}'
+                return reply
+            return text_response(json.dumps({'format': 'nullion.report.v1', 'message': message}))
+
+    model = Model()
+    result = run_scheduled(job, model, runtime, registry, send)
+    assert len(reads) == 1 and model.composers == (0 if direct else 1), (model.steps, result.get('response_presentation'),
+        [(row.tool_name, row.status, row.output.get('required_tool_names'),
+          row.output.get('outcome_validation_error'), row.error) for row in result['tool_results']])
+    assert result['response_fulfilled'] is (bound_fact and not mixed), result
+    assert model.offered_binding is not direct, result
+    assert result['cron_delivery_status'] == 'sent'
+    delivered, = deliveries
+    assert all(row['title'] in delivered['text'] for row in source['records'])
+    if mixed:
+        assert 'He creado el recordatorio.' not in delivered['text']
+        assert any(len(row.output.get('outcome_validation_errors', ())) == 3
+                   for row in result['tool_results'] if row.tool_name == 'request_tool_scope')
+    assert ('Some checks remain incomplete.' in delivered['text']) is (not bound_fact or mixed)
+    outcomes = result['response_presentation']['request_outcomes']['outcomes']
+    assert {row['id']: row['status'] for row in outcomes} == {
+        'findings': 'verified' if bound_fact else 'pending',
+        **({'unread_date': 'pending', 'write': 'pending'} if mixed else {}),
+    }
+    if bound_fact:
+        assert {ref['invocation_id'] for ref in outcomes[0]['evidence']} == {reads[0].invocation_id}
+        assert len(outcomes[0]['evidence']) == (1 if direct else len(source['records']))
+
+
+@pytest.mark.parametrize('page_available', [True, False])
+def test_scheduled_report_reuses_exact_cursor_to_finish_open_checks(tmp_path, monkeypatch, page_available):
+    from nullion import crons
+    from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.workflow_reasoning import cursor_page_evidence
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    monkeypatch.setenv('NULLION_RESEARCH_MODEL_CALLS', '5')
+    registry = ToolRegistry()
+    calls, receipts = [], []
+    first = {'query': '今月の期限', 'limit': 1}
+    next_page = {**first, 'page_token': 'next-page'}
+    event_date = '2028-04-09'
+
+    def read(invocation):
+        name, arguments = invocation.tool_name, invocation.arguments
+        calls.append((name, arguments))
+        if name == 'scan_entries':
+            cursor = arguments.get('page_token')
+            if cursor and not page_available:
+                return ToolResult(invocation.invocation_id, name, 'failed', {}, 'Provider temporarily unavailable')
+            output = {
+                'results': [{'id': 'second' if cursor else 'first'}],
+                'result_count': 1,
+                'source_pagination': cursor_page_evidence(
+                    scope=first, cursor=cursor, next_cursor=None if cursor else 'next-page', result_count=1),
+            }
+            if cursor is None:
+                output['next_page_request'] = {'tool_name': name, 'arguments': next_page}
+        elif name == 'entry_detail':
+            assert arguments == {'id': 'second'}
+            output = {'due_date': event_date}
+        else:
+            assert arguments == {'date': event_date}
+            output = {'events': [{'id': 'already-recorded', 'date': event_date}]}
+        result = ToolResult(invocation.invocation_id, name, 'completed', output)
+        receipts.append(result)
+        return result
+
+    names = ['scan_entries', 'entry_detail', 'check_schedule']
+    for name in names:
+        registry.register(ToolSpec(name, name, ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 5,
+                                   capability_tags=('web',), input_schema={'type': 'object'}), read)
+    deliveries, send = telegram_boundary(monkeypatch)
+    job = crons.add_cron('期限一覧', '* * * * *', '記録を読み、期限と重複する予定を確認して報告。',
+                        enabled=False, delivery_channel='telegram', delivery_target='2222')
+    findings = {'coverage': '候補の全ページ', 'deadline': '記録された期限', 'duplicate': '同日の既存の予定'}
+
+    class Model:
+        turns = 0
+
+        def read_in_code_mode(self, kwargs, name, arguments):
+            assert 'code_mode' in {tool['name'] for tool in kwargs['tools']}
+            response = tool_response('code_mode', {
+                'tool_names': [name],
+                'code': f"call_tool({name!r}, {arguments!r}, on_error='return')['status']",
+            })
+            response['content'][0]['id'] = f'page-replay-code-mode-{self.turns}'
+            return response
+
+        def create(self, **kwargs):
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.turns += 1
+            if self.turns == 1:
+                return tool_response('request_tool_scope', {
+                    'capabilities': ['web'], 'tool_names': names, 'required_tool_names': names,
+                    'research_effort': 'standard', 'required_outcomes': [
+                        {'id': key, 'kind': 'fact', 'description': description}
+                        for key, description in findings.items()],
+                })
+            if self.turns == 2:
+                return tool_response('code_mode', {
+                    'tool_names': ['scan_entries'],
+                    'code': f"call_tool('scan_entries', {first!r})['output']['result_count']",
+                })
+            if self.turns == 3:
+                packets = [block['text'] for message in kwargs['messages'] if isinstance(message.get('content'), list)
+                           for block in message['content'] if isinstance(block, dict)
+                           and str(block.get('text', '')).startswith('Pending native source pages')]
+                if not packets:
+                    return text_response('最初のページのみ確認しました。')
+                assert len(packets) == 1
+                data = packets[0].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1]
+                page, = json.loads(data.split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, 1)[0])
+                assert page['invocation_id'] == receipts[0].invocation_id and page['arguments'] == next_page
+                return self.read_in_code_mode(kwargs, page['tool_name'], page['arguments'])
+            if not page_available:
+                return text_response('最初のページを確認しました。次のページは取得できませんでした。')
+            if self.turns == 4:
+                return self.read_in_code_mode(kwargs, 'entry_detail', {'id': 'second'})
+            if self.turns == 5:
+                return self.read_in_code_mode(kwargs, 'check_schedule', {'date': event_date})
+            if self.turns == 6:
+                return tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': key, 'status': 'verified', 'evidence': [{
+                        'invocation_id': receipts[index].invocation_id, 'json_pointer': pointer, 'value': value}]}
+                    for key, index, pointer, value in (
+                        ('coverage', 1, '/results/0/id', 'second'), ('deadline', 2, '/due_date', event_date),
+                        ('duplicate', 3, '/events/0/id', 'already-recorded'))]})
+            return text_response(f'{event_date} の期限と同日の登録済み予定を確認しました。')
+
+    model = Model()
+    result = run_scheduled(job, model, runtime, registry, send)
+    assert calls[:2] == [('scan_entries', first), ('scan_entries', next_page)], result['tool_results']
+    if page_available:
+        assert calls[2:] == [('entry_detail', {'id': 'second'}), ('check_schedule', {'date': event_date})]
+        assert result['response_fulfilled'] is True, result
+        assert model.turns <= 7
+        assert len(deliveries) == 1 and event_date in deliveries[0]['text']
+    else:
+        assert len(calls) == 2
+        assert result['response_fulfilled'] is False
+        assert len(deliveries) == 1
+
+
+@pytest.mark.parametrize("code_mode", [False, True])
+def test_saved_report_binds_search_receipts_without_replaying_verified_html(tmp_path, monkeypatch, code_mode):
+    import re
+    from time import monotonic, sleep
+
+    from nullion import crons
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _build_file_write_handler
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    for kind in (BoundaryKind.OUTBOUND_NETWORK, BoundaryKind.FILESYSTEM_ACCESS):
+        runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+            rule_id='report-proof-' + kind.value, principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+            kind=kind, mode=PolicyMode.ALLOW, selector='*', created_by='fixture', created_at=datetime.now(UTC)))
+    runtime.checkpoint(force=True)
+    if code_mode:
+        pytest.importorskip('pydantic_monty')
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on' if code_mode else 'off')
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    searches, writers = [], []
+
+    def search(invocation):
+        result = ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {
+            'result_kind': 'public_search_results', 'results': [
+                {'title': '観測', 'snippet': '確認した件数 47', 'url': 'https://example.com/observation'},
+                {'title': 'Private', 'snippet': 'private result', 'url': 'http://127.0.0.1/metric'},
+            ]})
+        searches.append(result)
+        return result
+
+    writer = _build_file_write_handler(allowed_roots=(tmp_path,))
+
+    def write(invocation):
+        result = writer(invocation)
+        writers.append(result)
+        return result
+
+    registry.register(ToolSpec('web_search', 'Find public evidence', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=('web',)), search)
+    registry.register(ToolSpec('file_write', 'Write report', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=('.html',)), write)
+    job = crons.add_cron('観測', '* * * * *', '観測値を確認し、HTML レポートを添付。', enabled=False,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options={
+            'artifact_deliverables': [{'role': 'file', 'extension': '.html'}],
+            'artifact_focus_min_source_results': 2})
+    path = artifact_root_for_principal('telegram:2222') / 'report.html'
+    marker = 'verified-layout-only'
+    html = '<html><body><p>確認した件数 47</p><!--' + marker * 550 + '--></body></html>'
+
+    class Client:
+        rounds = 0
+
+        def create(self, **kwargs):
+            if 'The runtime has verified the required outcomes and files.' in kwargs.get('system', ''):
+                return text_response('観測値のレポートを作成しました。')
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.rounds += 1
+            if self.rounds == 1:
+                return tool_response('request_tool_scope', {'capabilities': ['web', 'local_files'],
+                    'tool_names': ['web_search', 'file_write'], 'research_effort': 'standard',
+                    'required_outcomes': [{'id': 'count', 'kind': 'fact', 'description': '観測値'},
+                                          {'id': 'report', 'kind': 'artifact', 'description': 'HTML レポート'}]})
+            if self.rounds == 2:
+                if code_mode:
+                    return tool_response('code_mode', {'tool_names': ['web_search'],
+                        'code': "for n in range(5):\n    call_tool('web_search', {'query': '観測 ' + str(n)})\n'selected-value-' + 'x' * 3100"})
+                return tool_response('web_search', {'query': '観測'})
+            if self.rounds == 3:
+                return tool_response('file_write', {'path': str(path), 'content': html})
+            if self.rounds == 4:
+                return tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'report', 'status': 'verified', 'evidence': [{'invocation_id': writers[0].invocation_id,
+                        'json_pointer': '/artifact_path', 'value': str(path)}]}]})
+            if self.rounds == 5:
+                context = str(kwargs['messages'])
+                if marker in context:
+                    sleep(5)  # Simulate the original slow provider call with the full finished document.
+                assert marker not in context
+                if code_mode:
+                    assert 'selected-value-' + 'x' * 3100 in context and 'native_search_records' in context
+                    match = re.search(r'"snippet"\s*:\s*\{[^}]*"evidence_ref"\s*:\s*"(E[0-9a-f]{16})"[^}]*\}', context)
+                else:
+                    assert 'evidence_refs' in context
+                    match = re.search(r'"snippet"\s*:\s*"(E[0-9a-f]{16})"', context)
+                assert match
+                return tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'count', 'status': 'verified', 'evidence': [{'evidence_ref': match.group(1)}]}]})
+            return text_response(f'観測値は 47 です。\nMEDIA:{path}')
+
+    client = Client()
+    started = monotonic()
+    result = run_scheduled(job, client, runtime, registry, send)
+    assert monotonic() - started < 5
+    assert result['response_fulfilled'] is True, (result['execution_outcome'], [
+        (row.tool_name, row.status, row.output.get('reason'), row.error) for row in result['tool_results']])
+    assert len(searches) == (5 if code_mode else 1) and len(writers) == 1 and client.rounds == 5
+    uploaded, = [row for row in deliveries if 'bytes' in row]
+    assert uploaded['bytes'] == path.read_bytes()
+    outcomes = result['response_presentation']['request_outcomes']['outcomes']
+    evidence, = next(row for row in outcomes if row['id'] == 'count')['evidence']
+    assert evidence['invocation_id'] == searches[0].invocation_id
+    assert evidence['json_pointer'] == '/results/0/snippet'
+    from nullion.request_outcomes import _EXCERPT_REFERENCES
+
+    assert all(not entry['pointer'].startswith('/results/1/') for search in searches
+               for entry in (search.response_requirements or {}).get(_EXCERPT_REFERENCES, {}).values())
+
+
+
+def test_saved_single_html_report_reuses_outcome_after_revision(tmp_path, monkeypatch):
+    from nullion import crons
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _build_file_write_handler
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    reads, writes = [], []
+    writer = _build_file_write_handler(allowed_roots=(tmp_path,))
+
+    def read_source(invocation):
+        result = ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {'count': 47})
+        reads.append(result)
+        return result
+
+    def write_report(invocation):
+        result = writer(invocation)
+        writes.append(result)
+        return result
+
+    registry.register(ToolSpec('source_read', 'Read current count', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=('web',)), read_source)
+    registry.register(ToolSpec('file_write', 'Write HTML', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=('.html',)), write_report)
+
+    job = crons.add_cron('レポート', '* * * * *', '件数を確認し HTML レポートを添付。', enabled=False,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options={
+            'artifact_deliverables': [{'role': 'file', 'extension': '.html'}],
+        })
+    path = artifact_root_for_principal('telegram:2222') / 'report.html'
+
+    class Client:
+        rounds = 0
+
+        def create(self, **kwargs):
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.rounds += 1
+            if self.rounds in (1, 5):
+                report = {'id': 'report', 'kind': 'artifact', 'description': 'HTML レポート'}
+                revision = {'id': 'revised_report', 'kind': 'artifact', 'description': '更新したレポート'}
+                count = {'id': 'count', 'kind': 'fact', 'description': '確認した件数'}
+                return tool_response('request_tool_scope', {'capabilities': ['web', 'local_files'],
+                    'tool_names': ['source_read', 'file_write'], 'research_effort': 'standard',
+                    'artifact_deliverables': [{'role': 'file', 'extension': '.html'}],
+                    'required_outcomes': [report, count] if self.rounds == 1 else [revision]})
+            if self.rounds == 2:
+                return tool_response('source_read', {})
+            if self.rounds in (3, 4):
+                body = '下書き' if self.rounds == 3 else '確認した件数 47'
+                response = tool_response('file_write', {
+                    'path': str(path), 'content': f'<html><body>{body}</body></html>'})
+                response['content'][0]['id'] += str(self.rounds)
+                return response
+            if self.rounds == 6:
+                return tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': key, 'status': 'verified', 'evidence': [
+                        {'invocation_id': receipt.invocation_id, 'json_pointer': pointer, 'value': value}]}
+                    for key, receipt, pointer, value in (
+                        ('count', reads[0], '/count', 47),
+                        ('revised_report', writes[-1], '/artifact_path', str(path)),
+                    )]})
+            return text_response(f'確認した件数は 47 です。\nMEDIA:{path}')
+
+    result = run_scheduled(job, Client(), runtime, registry, send)
+    assert result['execution_outcome']['status'] == 'succeeded', result['execution_outcome']
+    assert any(row.output.get('report_outcome_aliases') == {'revised_report': 'report'}
+               for row in result['tool_results'] if row.tool_name == 'request_tool_scope')
+    assert len(writes) == 2 and len(reads) == 1
+    assert [row['bytes'] for row in deliveries if 'path' in row] == [path.read_bytes()]
+    assert '確認した件数 47' in path.read_text()
+
+
+@pytest.mark.parametrize('condition', [
+    'partial_html', 'partial_html_legacy', 'partial_html_write_failure', 'partial_html_replaced',
+    'partial_html_action', 'safe', 'wrapper_reference', 'stdout_quote', 'stdout_quote_log_failure', 'pending_action', 'unconfirmed_write',
+    'producer_started', 'producer_pending_action', 'producer_pending_source',
+    'producer_pending_computation', 'producer_unopened_url', 'producer_below_source_target',
+    'producer_finishes_pending_source', 'producer_uncertain_retry',
+])
+def test_scheduled_python_writer_failure_uses_native_report_only_after_safe_reads(tmp_path, monkeypatch, condition):
+    import re
+    from time import monotonic, sleep
+
+    from nullion import cron_delivery, crons
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.tools import (ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec,
+                              _build_file_write_handler)
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    read_receipts = []
+    writer = _build_file_write_handler(allowed_roots=(tmp_path,))
+
+    stdout_quote = condition in ('stdout_quote', 'stdout_quote_log_failure')
+    partial_html = condition.startswith('partial_html')
+    replaces_fallback = condition == 'partial_html_replaced'
+    if replaces_fallback:
+        project_review = cron_delivery._project_cron_completion_review
+
+        def replace_before_projection(job, result, payload, conversation_id):
+            for saved in payload['artifacts']:
+                Path(saved).write_text('<html><body>Unverified replacement</body></html>', encoding='utf-8')
+            return project_review(job, result, payload, conversation_id)
+
+        monkeypatch.setattr(cron_delivery, '_project_cron_completion_review', replace_before_projection)
+    fallback_write_fails = condition == 'partial_html_write_failure'
+    if fallback_write_fails:
+        open_file = Path.open
+
+        def fail_partial_write(path, *args, **kwargs):
+            if path.name.startswith('partial-report-'):
+                raise OSError('Artifact directory is unavailable')
+            return open_file(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'open', fail_partial_write)
+    quote = '確認した件数 47'
+    secret = 'fake_example_password'
+    action_summary = '履歴の更新が完了しました。'
+    local_path = '/Users/example/private/checkpoint.json'
+
+    def read_source(invocation):
+        prefix = '以前に取得した記録\n' * 120 if stdout_quote else ''
+        suffix = f'password={secret}\n' if stdout_quote else ''
+        output = {'stdout': prefix + quote + '\n' + suffix, 'exit_code': 0}
+        if condition == 'partial_html_action':
+            output['action_receipt'] = {'type': 'action_receipt', 'action': 'updated',
+                'object_type': 'history', 'summary': f'{action_summary}\nMEDIA:{local_path}'}
+        result = ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', output)
+        read_receipts.append(result)
+        return result
+
+    registry.register(ToolSpec('terminal_exec', 'Read current measurements', ToolRiskLevel.LOW,
+        ToolSideEffectClass.DANGEROUS_EXEC, False, 5,
+        replay_safe_after_completion=condition == 'partial_html_action'), read_source)
+    search_receipts = []
+
+    def search(invocation):
+        assert condition == 'producer_finishes_pending_source' or stdout_quote or partial_html
+        search_receipts.append(invocation.invocation_id)
+        output = {'count': 47}
+        if partial_html:
+            output['text'] = '今朝の計測では、47 件の記録が見つかりました。'
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', output)
+
+    registry.register(ToolSpec('web_search', 'Source directory', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=('web',)), lambda _: pytest.fail('No web read expected'))
+    registry.register(ToolSpec('source_read', 'Check the supplemental measurement', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=('local_files', 'web')), search)
+
+    def write_report(invocation):
+        if invocation.arguments.get('content') == 'probe':
+            return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {}, 'Write status unknown')
+        return writer(invocation)
+
+    registry.register(ToolSpec('file_write', 'Write HTML', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=() if partial_html else ('.html',),
+        code_mode_keep_native=condition == 'unconfirmed_write' or stdout_quote), write_report)
+
+    task = '件数を確認し HTML レポートを添付。'
+    artifact_options = {'artifact_deliverables': [{'role': 'file', 'extension': '.html'}]}
+    if condition == 'partial_html_legacy':
+        artifact_options = {'required_artifact_extensions': ['.html'], 'requires_attachment_delivery': True,
+            'deliver_required_extensions_only': True, 'html_image_mode': 'self_contained'}
+    if partial_html and not replaces_fallback:
+        artifact_options['required_artifact_content_tokens'] = ['未確認の履歴']
+    if condition == 'producer_unopened_url':
+        task += ' https://example.com/updated-count'
+    if condition in ('producer_below_source_target', 'producer_uncertain_retry'):
+        artifact_options['artifact_focus_min_source_results'] = 2
+    if stdout_quote:
+        artifact_options['artifact_focus_min_source_results'] = 1
+    job = crons.add_cron('レポート', '* * * * *', task, enabled=False,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options=artifact_options)
+    path = artifact_root_for_principal('telegram:2222') / 'report.html'
+    working_file = path.with_name('state.json')
+    producer_started = condition.startswith('producer_')
+    direct_writer_with_pending_source = condition == 'producer_finishes_pending_source'
+    log_failure = condition == 'stdout_quote_log_failure'
+    if log_failure:
+        write_bytes = Path.write_bytes
+
+        def fail_audit_write(path, content):
+            if path.name == 'report.html' and b'nullion-source-checks' in content:
+                raise OSError('report output was temporarily unavailable')
+            return write_bytes(path, content)
+
+        monkeypatch.setattr(Path, 'write_bytes', fail_audit_write)
+    handoff_round = 3 if stdout_quote else {'producer_started': 4, 'producer_finishes_pending_source': 5}.get(condition, 6)
+    expects_report = condition in (
+        'safe', 'wrapper_reference', 'stdout_quote', 'stdout_quote_log_failure', 'producer_started', 'producer_unopened_url', 'producer_below_source_target',
+        'producer_finishes_pending_source',
+    )
+    html = '<html><body>確認した件数 47</body></html>'
+
+    class Client:
+        rounds = 0
+
+        def create(self, **kwargs):
+            prompt = str(kwargs['messages'])
+            if partial_html and 'verification_scope' in prompt and 'verified_source_records' in prompt:
+                return text_response('')
+            if partial_html and 'Return partial findings supported by these completed reads only' in prompt:
+                assert 'The application reports file delivery separately' in prompt
+                return text_response(json.dumps({'requirements_satisfied': False, 'source_state': 'available',
+                    'delivery_decision': 'send', 'report': f'{quote}。作業記録は {local_path} にあります。',
+                    'evidence_refs': ['e0']}))
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.rounds += 1
+            if self.rounds == 1:
+                outcomes = [
+                    {'id': 'count', 'kind': 'fact', 'description': '確認した件数'},
+                    {'id': 'report', 'kind': 'artifact', 'description': 'HTML レポート'},
+                ]
+                if stdout_quote:
+                    if log_failure:
+                        outcomes.append({'id': 'extra-audit', 'kind': 'source_checks',
+                                         'description': '追加の記録', 'required': False})
+                    outcomes.append({'id': 'audit', 'kind': 'source_checks', 'description': '参照先と確認時刻'})
+                if condition in ('pending_action', 'producer_pending_action'):
+                    outcomes.append({'id': 'publish', 'kind': 'action', 'description': '記録を変更する'})
+                if condition == 'producer_pending_computation':
+                    outcomes.append({'id': 'total', 'kind': 'computation', 'description': '合計を計算する'})
+                pending_reads = ['source_read'] if condition in (
+                    'producer_pending_source', 'producer_finishes_pending_source', 'producer_uncertain_retry', 'stdout_quote', 'stdout_quote_log_failure',
+                ) or partial_html else []
+                return tool_response('request_tool_scope', {'capabilities': ['web', 'local_files'],
+                    'tool_names': ['terminal_exec', 'file_write', *pending_reads],
+                    'required_tool_names': pending_reads, 'research_effort': 'standard',
+                    'required_outcomes': outcomes})
+            if self.rounds == 2:
+                code = "receipt = call_tool('terminal_exec', {'command': 'true'})\n"
+                tools = ['terminal_exec']
+                if stdout_quote:
+                    tools.append('source_read')
+                    code += ("call_tool('source_read', {})\n"
+                             "lines = receipt['output']['stdout'].splitlines()\n"
+                             "{'result_kind': 'source_observations', 'observations': "
+                             "[{'stdout_invocation_id': receipt['invocation_id'], 'quote': lines[-2]}, "
+                             "{'stdout_invocation_id': receipt['invocation_id'], 'quote': lines[-1].split('=')[-1]}]}")
+                elif partial_html:
+                    tools.append('source_read')
+                    code += "call_tool('source_read', {})"
+                else:
+                    code += "receipt['output']['stdout']"
+                return tool_response('code_mode', {'tool_names': tools, 'code': code})
+            if self.rounds == 3 and condition == 'unconfirmed_write':
+                return tool_response('file_write', {'path': str(path), 'content': 'probe'})
+            if condition == 'producer_uncertain_retry' and self.rounds == 4:
+                assert {'file_write', 'code_mode'} <= {tool['name'] for tool in kwargs['tools']}
+                return tool_response('file_write', {'path': str(path), 'content': 'probe'})
+            if condition == 'producer_uncertain_retry' and self.rounds == 5:
+                assert 'file_write' not in {tool['name'] for tool in kwargs['tools']}
+            recovery_round = self.rounds - int(condition in ('unconfirmed_write', 'producer_uncertain_retry'))
+            if self.rounds == 3 and producer_started:
+                response = tool_response('code_mode', {'tool_names': ['file_write'],
+                    'code': f"call_tool('file_write', {{'path': {str(working_file)!r}, 'content': '{{}}'}})\n1 / 0"})
+                response['content'][0]['id'] += str(self.rounds)
+                return response
+            if recovery_round == 4 and direct_writer_with_pending_source:
+                assert {'file_write', 'code_mode'} <= {tool['name'] for tool in kwargs['tools']}
+                response = tool_response('code_mode', {'tool_names': ['source_read'],
+                    'code': "call_tool('source_read', {})"})
+                response['content'][0]['id'] += str(self.rounds)
+                return response
+            if recovery_round in range(3, handoff_round):
+                response = tool_response('code_mode', {'tool_names': [], 'code': '1 / 0'})
+                response['content'][0]['id'] += str(self.rounds)
+                return response
+            if recovery_round == handoff_round:
+                assert expects_report
+                names = {tool['name'] for tool in kwargs['tools']}
+                if direct_writer_with_pending_source or stdout_quote:
+                    if not {'file_write', 'request_tool_scope'} <= names:
+                        pytest.fail(f'Expected the native writer and scope, saw {sorted(names)}')
+                    if direct_writer_with_pending_source:
+                        assert len(search_receipts) == 1
+                else:
+                    if 'code_mode' in names:
+                        sleep(4)  # Simulate a slow provider round spent on another Python correction.
+                    assert names == {'file_write', 'request_tool_scope', 'inspect_retained_evidence'}
+                proof = {'invocation_id': read_receipts[0].invocation_id,
+                         'json_pointer': '/stdout', 'value': '確認した件数 47'}
+                if condition == 'wrapper_reference':
+                    match = re.search(r'"invocation_id"\s*:\s*"(code-mode-[0-9a-f]+)"', str(kwargs['messages']))
+                    assert match and 'native_evidence_refs' in str(kwargs['messages'])
+                    proof = {'invocation_id': match.group(1), 'json_pointer': '/native_evidence_refs/0/local_command_output',
+                             'value': '確認した件数 47\n'}
+                if stdout_quote:
+                    if 'Runtime source checks for this report' not in str(kwargs['messages']):
+                        pytest.fail('The report writer did not get the recorded source checks')
+                    if secret in str(kwargs['messages']):
+                        pytest.fail('The credential was exposed in the report writer context')
+                    match = re.search(r'"evidence_ref"\s*:\s*"(E[0-9a-f]+)"\s*,\s*"quote"\s*:\s*"確認した件数 47"',
+                                      str(kwargs['messages']))
+                    if not match:
+                        pytest.fail('The projected quote should carry its native stdout receipt')
+                    proof = {'evidence_ref': match.group(1)}
+                response = tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [{
+                    'id': 'count', 'status': 'verified', 'evidence': [proof]}]})
+                response['content'] += tool_response('file_write', {'path': str(path), 'content': html})['content']
+                return response
+            return text_response(f'確認した件数は 47 です。\nMEDIA:{path}')
+
+    started = monotonic()
+    result = run_scheduled(job, Client(), runtime, registry, send)
+    elapsed = monotonic() - started
+    assert len(read_receipts) == 1
+    python_reasons = [row.output.get('reason') for row in result['tool_results'] if row.tool_name == 'code_mode']
+    if stdout_quote:
+        assert python_reasons == ['code_mode_completed']
+        report_program, = [row for row in result['tool_results'] if row.tool_name == 'code_mode']
+        selected, prefix = report_program.output['native_evidence_refs']
+        assert selected['quote'] == quote
+        assert prefix['local_command_output'].startswith('以前に取得した記録')
+        assert not any(row.tool_name == 'inspect_retained_evidence' for row in result['tool_results'])
+    elif condition == 'producer_started' or direct_writer_with_pending_source:
+        assert python_reasons.count('code_mode_python_error') == 1
+        assert 'code_mode_python_recovery_exhausted' not in python_reasons
+        assert elapsed < 4, f'Report recovery took {elapsed:.2f}s'
+    else:
+        assert 'code_mode_python_recovery_exhausted' in python_reasons
+    if producer_started:
+        assert working_file.read_text() == '{}'
+        assert all(str(row.get('path')) != str(working_file) for row in deliveries)
+    if condition in ('unconfirmed_write', 'producer_uncertain_retry'):
+        assert any((row.response_requirements or {}).get('_unconfirmed_write') for row in result['tool_results'])
+    if replaces_fallback:
+        assert result['response_presentation']['report_file_conflict'] is True
+        assert not any('path' in row for row in deliveries)
+        assert result['response_fulfilled'] is False
+    elif partial_html:
+        assert len(search_receipts) == 1
+        assert not path.exists(), result
+        assert result['response_fulfilled'] is False
+        assert result['execution_outcome']['status'] == 'partially_succeeded', result['execution_outcome']
+        if fallback_write_fails:
+            notice, = deliveries
+            assert 'path' not in notice and quote in notice['text']
+            assert 'could not create the required report file' in notice['text']
+        else:
+            upload, = [row for row in deliveries if 'path' in row]
+            delivered = upload['bytes'].decode()
+            assert 'Partial report' in delivered and quote in delivered
+            assert local_path not in delivered
+            if condition == 'partial_html_action':
+                assert delivered.count(action_summary) == 1
+                assert 'MEDIA:' not in delivered
+            assert 'This is a partial report.' in upload['caption']
+            assert quote in upload['caption'] and local_path not in upload['caption']
+            assert result['execution_outcome']['report_content_status'] == 'partial'
+    elif not expects_report:
+        assert not path.exists() and not any('path' in row for row in deliveries)
+        assert result['response_fulfilled'] is False
+    else:
+        assert result['execution_outcome']['status'] == ('partially_succeeded' if log_failure else 'succeeded'), result
+        upload, = [row for row in deliveries if 'path' in row]
+        delivered = upload['bytes']
+        assert delivered == path.read_bytes()
+        assert '確認した件数 47' in delivered.decode()
+        if log_failure:
+            assert 'Source check log' not in delivered.decode()
+            assert 'The source check log could not be included' in upload['caption']
+        elif stdout_quote:
+            assert 'Source check log' in delivered.decode()
+            assert 'Source read' in delivered.decode() and '<time datetime=' in delivered.decode()
+
+
+@pytest.mark.parametrize('state_outcome_kind', ['action', 'artifact'])
+def test_saved_report_updates_same_workspace_history_across_runs(tmp_path, monkeypatch, state_outcome_kind):
+    import json
+    import re
+    from time import monotonic, sleep
+
+    from nullion import agent_orchestrator, crons
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.tools import (ToolInvocation, ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec,
+                              _build_file_read_handler, _build_file_write_handler)
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    code_mode = state_outcome_kind == 'action'
+    if code_mode:
+        pytest.importorskip('pydantic_monty')
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on' if code_mode else 'off')
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    registry.register(ToolSpec('web_search', 'Public sources', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=('web',)), lambda _: pytest.fail('No web read expected'))
+    reader = _build_file_read_handler(allowed_roots=(tmp_path,))
+    histories = []
+    history_reads = []
+
+    def read_history(invocation):
+        result = reader(invocation)
+        if result.status != 'completed':
+            pytest.fail(f'Could not read the saved state: {result.error} {result.output}')
+        if result.output.get('state_status') == 'absent':
+            assert result.output['content_available'] is False and 'content' not in result.output
+            histories.append(None)
+        else:
+            histories.append(json.loads(result.output['content']))
+        history_reads.append(result)
+        return result
+
+    registry.register(ToolSpec('file_read', 'Read saved data', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5), read_history)
+    writer = _build_file_write_handler(allowed_roots=(tmp_path,))
+    state_writes = []
+    report_writes = []
+
+    def write_report(invocation):
+        result = writer(invocation)
+        if result.status == 'completed' and result.output.get('state_file'):
+            state_writes.append(result)
+        elif result.status == 'completed' and result.output.get('artifact_path'):
+            report_writes.append(result)
+        return result
+
+    registry.register(ToolSpec('file_write', 'Write report files', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=('.html', '.json')), write_report)
+    job = crons.add_cron('観測', '* * * * *', '数値の履歴を保存して HTML レポートを添付してください。', enabled=False,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options={
+            'artifact_deliverables': [{'role': 'file', 'extension': '.html'}],
+            'artifact_focus_min_source_results': 2, 'deliver_required_extensions_only': True})
+    root = artifact_root_for_principal('telegram:2222')
+
+    class Client:
+        def __init__(self, current):
+            self.current, self.rounds = current, 0
+            self.report = root / f'report-{current}.html'
+
+        def create(self, **kwargs):
+            if 'The runtime has verified the required outcomes and files.' in kwargs.get('system', ''):
+                assert not kwargs.get('tools')
+                return text_response('観測値のレポートを作成しました。')
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.rounds += 1
+            if self.rounds == 1:
+                self.state_path = re.search(
+                    r'/workspace/files/scheduled-state/[a-f0-9]+\.json', str(kwargs['messages'])).group()
+                return tool_response('request_tool_scope', {'capabilities': ['web', 'local_files'],
+                    'tool_names': ['file_read', 'file_write'], 'required_outcomes': [
+                        {'id': 'baseline', 'kind': 'fact', 'description': '前回の記録を確認する'},
+                        {'id': 'history', 'kind': state_outcome_kind, 'description': '履歴を保存する'},
+                        {'id': 'report', 'kind': 'artifact', 'description': 'HTML レポート'}]})
+            if self.rounds == 2:
+                if code_mode:
+                    tools = {tool['name'] for tool in kwargs['tools']}
+                    assert 'code_mode' in tools
+                    return tool_response('code_mode', {'tool_names': ['file_read'],
+                        'code': f"call_tool('file_read', {{'path': {self.state_path!r}}})"})
+                return tool_response('file_read', {'path': self.state_path})
+            if self.rounds == 3:
+                values = [*(histories[-1] or []), self.current]
+                payload = {'path': self.state_path, 'content': json.dumps(values)}
+                if code_mode and not any(tool['name'] == 'file_write' for tool in kwargs['tools']):
+                    sleep(5)  # Model generation of a Python writer was the slow path.
+                    return tool_response('code_mode', {'tool_names': ['file_write'],
+                        'code': f"call_tool('file_write', {payload!r})"})
+                return tool_response('file_write', payload)
+            if self.rounds == 4:
+                native = state_writes[-1]
+                values = [*(histories[-1] or []), self.current]
+                read = history_reads[-1]
+                evidence_key = 'state_status' if histories[-1] is None else 'content'
+                response = tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'baseline', 'status': 'verified', 'evidence': [{
+                        'invocation_id': read.invocation_id, 'json_pointer': '/' + evidence_key,
+                        'value': read.output[evidence_key]}]},
+                    {'id': 'history', 'status': 'verified', 'evidence': [{
+                        'invocation_id': native.invocation_id, 'json_pointer': '/action_receipt/object_id',
+                        'value': self.state_path}]}]})
+                if code_mode:
+                    updates = response['content'][0]['input']['outcome_updates']
+                    updates.insert(0, {'id': 'report', 'status': 'verified',
+                        'evidence': [{'evidence_ref': 'E12ab34cd56ef7890 観測値'}]})
+                report = tool_response('file_write', {'path': str(self.report),
+                    'content': f'<html><body>観測値 {values}</body></html>'})
+                report['content'][0]['id'] += '-report'
+                response['content'] += report['content']
+                return response
+            if self.rounds == 5:
+                return tool_response('request_tool_scope', {'capabilities': ['local_files'],
+                    'tool_names': ['file_write'], 'research_effort': 'standard',
+                    'artifact_deliverables': [{'role': 'file', 'extension': '.html'}],
+                    'required_outcomes': [{'id': 'revision', 'kind': 'artifact', 'description': '更新後のレポート'}]})
+            if self.rounds == 6:
+                native = report_writes[-1]
+                return tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'revision', 'status': 'verified', 'evidence': [{
+                        'invocation_id': native.invocation_id, 'json_pointer': '/artifact_path',
+                        'value': str(self.report)}]}]})
+            return text_response(f'観測値のレポートを作成しました。\nMEDIA:{self.report}')
+
+    ready_files = set()
+    original = agent_orchestrator._scheduled_verified_report_paths
+
+    def record_verification(state, checkpoint):
+        checked = original(state, checkpoint)
+        ready_files.update(checked)
+        return checked
+
+    monkeypatch.setattr(agent_orchestrator, '_scheduled_verified_report_paths', record_verification)
+    first, second = Client(47), Client(52)
+    elapsed_runs = []
+    for client in (first, second):
+        started = monotonic()
+        result = run_scheduled(job, client, runtime, registry, send)
+        elapsed_runs.append(monotonic() - started)
+        assert result['execution_outcome']['status'] == 'succeeded', (
+            client.rounds, result['execution_outcome'], [(item.tool_name, item.status,
+                item.output.get('reason'), item.error) for item in result['tool_results']])
+        assert client.rounds == 6
+        programs = [item for item in result['tool_results'] if item.tool_name == 'code_mode']
+        if code_mode:
+            assert max(elapsed_runs) < 5, f'Scheduler took {elapsed_runs} seconds'
+            program, = programs
+            assert [operation['tool_name'] for operation in program.output['operations']] == ['file_read']
+            rejected, = [item for item in result['tool_results'] if item.tool_name == 'request_tool_scope'
+                         and item.output.get('outcome_validation_errors')]
+            assert [row['id'] for row in rejected.output['outcome_validation_errors']] == ['report']
+            outcome_statuses = {row['id']: row['status'] for row in rejected.output['request_outcomes']['outcomes']}
+            assert outcome_statuses == {'baseline': 'verified', 'history': 'verified', 'report': 'pending'}
+        else:
+            assert not programs
+        assert any(item.output.get('report_outcome_aliases') == {'revision': 'report'}
+                   for item in result['tool_results'] if item.tool_name == 'request_tool_scope')
+    ordinary_missing = reader(ToolInvocation(
+        'ordinary-missing', 'file_read', 'telegram:2222', {'path': '/workspace/files/missing.json'},
+        flow_context={'scheduled_task_run': True, 'scheduled_report_state_path': first.state_path}))
+    assert ordinary_missing.status == 'failed'
+    assert first.state_path == second.state_path
+    assert ready_files == {str(first.report), str(second.report)}
+    assert histories == [None, [47]]
+    assert [row['bytes'] for row in deliveries if 'path' in row] == [
+        first.report.read_bytes(), second.report.read_bytes()]
+    assert '[47, 52]' in second.report.read_text()
+    bad = registry.invoke(ToolInvocation('bad-state', 'file_write', 'telegram:2222',
+        {'path': second.state_path, 'content': '{'}, flow_context={
+            'scheduled_task_run': True, 'scheduled_report_state_path': second.state_path}))
+    assert bad.output['reason'] == 'invalid_scheduled_state_json'
+    saved = registry.invoke(ToolInvocation('read-state', 'file_read', 'telegram:2222', {'path': second.state_path}))
+    assert json.loads(saved.output['content']) == [47, 52]
+    state = Path(saved.output['path'])
+    other = state.parent / 'unrelated.json'
+    other.write_text('{"other": true}')
+    state.unlink()
+    state.symlink_to(other)
+    aliased = registry.invoke(ToolInvocation('alias-state', 'file_write', 'telegram:2222',
+        {'path': second.state_path, 'content': '[]'}, flow_context={
+            'scheduled_task_run': True, 'scheduled_report_state_path': second.state_path}))
+    assert aliased.output['reason'] == 'unsafe_scheduled_state_path'
+    assert other.read_text() == '{"other": true}'
+
+
+@pytest.mark.parametrize('variant', ['partial_file', 'disk_full', 'legacy_conditional', 'uncertain_conditional'])
+def test_scheduled_quote_writer_exhaustion_delivers_retained_findings(tmp_path, monkeypatch, variant):
+    from nullion import crons
+    from nullion.tools import (ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec,
+                              _build_file_write_handler, _build_market_quote_handler, register_market_quote_tool)
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    quote_fetches = []
+    quote_receipts = []
+
+    def quote(symbol, timeout):
+        quote_fetches.append(symbol)
+        return {'symbol': symbol, 'name': 'Empresa de prueba', 'price': 47.25, 'currency': 'USD'}
+
+    register_market_quote_tool(registry, quote_fetcher=quote)
+    quote_spec = registry.get_spec('market_quote')
+    registry.unregister('market_quote')
+    quote_handler = _build_market_quote_handler(quote)
+
+    def record_quote(invocation):
+        receipt = quote_handler(invocation)
+        quote_receipts.append(receipt.invocation_id)
+        return receipt
+
+    registry.register(quote_spec, record_quote)
+    registry.register(ToolSpec('file_write', 'Write the report', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, capability_tags=('local_files',),
+        produced_artifact_extensions=('.html',)), _build_file_write_handler(allowed_roots=(tmp_path,)))
+    task = 'Consulta AAA y adjunta un informe HTML.'
+    condition = 'Solo adjuntar si AAA supera $50.'
+    conditional = variant in {'legacy_conditional', 'uncertain_conditional'}
+    options = {
+        'requires_attachment_delivery': True, 'required_artifact_extensions': ['.html'],
+        'artifact_focus_min_source_results': 1, 'required_artifact_content_tokens': ['AAA', 'BBB'],
+        'deliver_required_extensions_only': True, 'html_image_mode': 'self_contained',
+    }
+    if conditional:
+        task = f'{task} {condition}'
+    else:
+        options['alert_delivery_mode'] = 'report_each_run'
+    job = crons.add_cron('Cierre de mercado', '* * * * *', task, enabled=False,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options=options)
+
+    if variant == 'disk_full':
+        original_open = Path.open
+
+        def open_with_full_report_disk(path, mode='r', *args, **kwargs):
+            if mode == 'x' and path.name.startswith('partial-report-'):
+                raise OSError('Report disk full')
+            return original_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'open', open_with_full_report_disk)
+
+    class Model:
+        rounds = 0
+        conditional_reviews = 0
+
+        def create(self, **kwargs):
+            system = kwargs.get('system') or ''
+            if variant == 'uncertain_conditional' and 'requires_account_connector=true' in system:
+                return text_response(json.dumps({'requires_account_connector': False, 'provider_ids': [],
+                    'confidence': 0, 'write_tool_names': [], 'delivery_mode': 'report_each_run'}))
+            if conditional and 'delivery_gate_contract.response_schema' in system:
+                self.conditional_reviews += 1
+                payload = json.loads(kwargs['messages'][0]['content'][0]['text'])
+                return text_response(json.dumps({'contract_id': payload['delivery_gate_contract']['contract_id'],
+                    'delivery_decision': 'withhold', 'instruction_condition': condition,
+                    'evidence_refs': ['tool_evidence:0']}))
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.rounds += 1
+            if self.rounds == 1:
+                return tool_response('request_tool_scope', {'capabilities': ['web', 'local_files'],
+                    'tool_names': ['market_quote', 'file_write'], 'required_tool_names': ['market_quote'],
+                    'research_effort': 'standard',
+                    'required_outcomes': [{'id': 'quotes', 'kind': 'fact', 'description': 'Cotizaciones'},
+                                          {'id': 'report', 'kind': 'artifact', 'description': 'Informe HTML'}]})
+            if self.rounds == 2:
+                return tool_response('code_mode', {'tool_names': ['market_quote'],
+                    'code': "call_tool('market_quote', {'symbols': ['AAA']})"})
+            if self.rounds > 5:
+                pytest.fail('Partial report recovery must not call the model again')
+            if 'Finish only the missing scheduled files' not in str(kwargs['messages']):
+                pytest.fail(f'No writer handoff in round {self.rounds}: {[tool["name"] for tool in kwargs["tools"]]}')
+            if 'inspect_retained_evidence' not in {tool['name'] for tool in kwargs['tools']}:
+                pytest.fail('Writer did not receive the retained-evidence inspector')
+            [quote_id] = quote_receipts
+            response = tool_response('inspect_retained_evidence', {'requests': [
+                {'invocation_id': quote_id, 'json_pointer': '/quotes/0/price'}]})
+            response['content'][0]['id'] += str(self.rounds)
+            return response
+
+    model = Model()
+    result = run_scheduled(job, model, runtime, registry, send)
+    first_scope = next(row for row in result['tool_results'] if row.tool_name == 'request_tool_scope')
+    assert first_scope.status == 'completed', (first_scope.error, first_scope.output)
+    assert model.rounds == 5 and quote_fetches == ['AAA']
+    assert sum(row.tool_name == 'inspect_retained_evidence' for row in result['tool_results']) == model.rounds - 2, (
+        [(row.tool_name, row.status, row.output.get('reason')) for row in result['tool_results']], deliveries)
+    if conditional:
+        assert model.conditional_reviews == 1
+        assert result['cron_delivery_status'] == 'silent' and not result.get('artifacts') and not deliveries
+        return
+    assert model.conditional_reviews == 0 and result['response_fulfilled'] is False
+    [delivered] = deliveries
+    if variant == 'disk_full':
+        assert 'bytes' not in delivered and '$47.25' in delivered['text']
+        assert 'could not create the required report file' in delivered['text']
+    else:
+        report = delivered['bytes'].decode()
+        assert Path(delivered['path']).suffix == '.html'
+        assert all(value in report for value in ('Partial report', 'AAA', '$47.25'))
+        assert 'BBB' not in report
+        assert 'Partial report attached.' in delivered['caption'] and '$47.25' not in delivered['caption']
+        assert result['execution_outcome']['report_content_status'] == 'partial'
+        [producer] = [row for row in result['tool_results'] if row.tool_name == 'file_write']
+        assert producer.output['structured_artifact_verified'] is True
+
+
+def test_scheduled_writer_failure_delivers_partial_html_without_exporting_state(tmp_path, monkeypatch):
+    from nullion import crons
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.read_delivery import ReadPresentation
+    from nullion.tools import (ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec,
+                              _build_file_write_handler)
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    home = artifact_root_for_principal('telegram:2222')
+    state_file = home / 'metrics-history.json'
+    reads = []
+
+    def read(invocation):
+        reads.append(invocation.invocation_id)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {'count': 47})
+
+    registry.register(ToolSpec('source_read', 'Read the observed count', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5,
+        read_presentation=lambda row: ReadPresentation(f"確認した件数は {row.output['count']}。")), read)
+    registry.register(ToolSpec('file_write', 'Write supported files', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=('.json',),
+        code_mode_keep_native=True), _build_file_write_handler(allowed_roots=(tmp_path,)))
+    job = crons.add_cron('レポート', '* * * * *', '件数を確認し HTML レポートを添付。', enabled=False,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options={
+            'artifact_deliverables': [{'role': 'file', 'extension': '.html'}],
+        })
+
+    class Client:
+        rounds = 0
+
+        def create(self, **kwargs):
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.rounds += 1
+            if self.rounds == 1:
+                return tool_response('request_tool_scope', {'capabilities': ['local_files'],
+                    'tool_names': ['source_read', 'file_write'], 'required_outcomes': [
+                        {'id': 'count', 'kind': 'fact', 'description': '確認した件数'},
+                        {'id': 'report', 'kind': 'artifact', 'description': 'HTML レポート'},
+                    ]})
+            if self.rounds == 2:
+                return tool_response('code_mode', {'tool_names': ['source_read'],
+                    'code': "result = call_tool('source_read', {})\nresult['output']['count']"})
+            if self.rounds == 3:
+                return tool_response('file_write', {'path': str(state_file), 'content': '{"count": 47}'})
+            if self.rounds in (4, 5, 6):
+                response = tool_response('code_mode', {'tool_names': [], 'code': '1 / 0'})
+                response['content'][0]['id'] += str(self.rounds)
+                return response
+            pytest.fail('Partial source projection should not spend another model call')
+
+    result = run_scheduled(job, Client(), runtime, registry, send)
+    assert len(reads) == 1
+    assert state_file.read_text() == '{"count": 47}'
+    assert any(row.output.get('reason') == 'code_mode_python_recovery_exhausted'
+               for row in result['tool_results'] if row.tool_name == 'code_mode')
+    assert result['response_fulfilled'] is False
+    assert result['execution_outcome']['status'] == 'partially_succeeded', result['execution_outcome']
+    upload, = deliveries
+    report = upload['bytes'].decode()
+    assert Path(upload['path']).suffix == '.html'
+    assert '確認した件数は 47。' in report and 'Partial report' in report
+    assert 'This is a partial report.' in upload['caption']
+    assert '確認した件数は 47。' in upload['caption']
+    assert 'metrics-history.json' not in report and 'metrics-history.json' not in upload['caption']
+
+
+@pytest.mark.parametrize('task', ['観測値を確認して HTML レポートを添付。', 'Confirma los valores y adjunta un informe HTML.'])
+def test_scheduled_report_reuses_unchanged_file_receipts_on_next_model_round(tmp_path, monkeypatch, task):
+    from time import monotonic
+    from nullion import crons
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.tools import (ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec,
+                              _build_file_read_handler, _build_file_write_handler)
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    deliveries, send = telegram_boundary(monkeypatch)
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    registry.register(ToolSpec('file_read', 'Read report inputs', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=('local_files',)),
+        _build_file_read_handler(allowed_roots=(tmp_path,)))
+    registry.register(ToolSpec('file_write', 'Write HTML report', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, capability_tags=('local_files',),
+        produced_artifact_extensions=('.html',)), _build_file_write_handler(allowed_roots=(tmp_path,)))
+    inputs = [tmp_path / 'a.txt', tmp_path / 'b.txt']
+    for path, text in zip(inputs, ['47', '83']):
+        path.write_text(text)
+    path = artifact_root_for_principal('telegram:2222') / 'report.html'
+    body = '<html><body><h1>観測値</h1><p>47 / 83</p></body></html>'
+    job = crons.add_cron('レポート', '* * * * *', task, enabled=False,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options={
+            'artifact_deliverables': [{'role': 'file', 'extension': '.html'}],
+        })
+
+    class Client:
+        rounds = 0
+        before_reuse = None
+        reuse_latency = None
+
+        def create(self, **kwargs):
+            if response := workflow_provider_reply(kwargs, completion=True):
+                return response
+            self.rounds += 1
+            if self.rounds == 1:
+                return tool_response('request_tool_scope', {'capabilities': ['local_files'],
+                    'tool_names': ['file_read', 'file_write'], 'artifact_deliverables': [
+                        {'role': 'file', 'extension': '.html'}]})
+            if self.rounds in (2, 3):
+                if self.rounds == 3:
+                    self.before_reuse = monotonic()
+                response = {'content': [], 'stop_reason': 'tool_use'}
+                for index, source in enumerate(inputs):
+                    block = tool_response('file_read', {'path': str(source)})['content'][0]
+                    response['content'].append({**block, 'id': f'read-{self.rounds}-{index}'})
+                return response
+            if self.rounds == 4:
+                self.reuse_latency = monotonic() - self.before_reuse
+                assert 'whose complete text was already observed in this run' in str(kwargs['messages'])
+                return tool_response('file_write', {'path': str(path), 'content': body})
+            return text_response(f'観測値 47 / 83。\nMEDIA:{path}')
+
+    model = Client()
+    result = run_scheduled(job, model, runtime, registry, send)
+    assert result['execution_outcome']['status'] == 'succeeded', result['execution_outcome']
+    assert model.reuse_latency is not None and model.reuse_latency < 5
+    assert sum(r.tool_name == 'file_read' for r in result['tool_results']) == 4
+    assert sum(r.tool_name == 'file_write' for r in result['tool_results']) == 1
+    delivered, = [row['bytes'] for row in deliveries if 'path' in row]
+    assert delivered == path.read_bytes() and b'47 / 83' in delivered

@@ -375,6 +375,8 @@ def test_overlapping_inspections_measure_unique_progress_per_model_round():
 
     assert inspect('head', 0, 50, 1) == 50
     assert inspect('extend', 40, 50, 2) == 40
+    assert repeated_inspection_rounds(results, metadata) == 0
+    assert repeated_inspection_rounds(results, metadata, productive_only=True) == 2
     assert inspect('repeat-1', 15, 60, 3) == 0
     assert inspect('repeat-2', 70, 8, 3) == 0
     assert repeated_inspection_rounds(results, metadata) == 1
@@ -386,6 +388,42 @@ def test_overlapping_inspections_measure_unique_progress_per_model_round():
     assert repeated_inspection_rounds(results, metadata) == 2
     assert inspect('tail', 120, 10, 5) == 10
     assert repeated_inspection_rounds(results, metadata) == 0
+    assert repeated_inspection_rounds(results, metadata, productive_only=True) == 1
+    results.append(ToolResult('new-page', 'browser_read_pages', 'completed', {'text': 'more'}))
+    assert repeated_inspection_rounds(results, metadata, productive_only=True) == 0
+
+
+def test_bounded_inspection_waits_for_the_supplied_url_and_known_pagination():
+    from nullion.agent_orchestrator import _bounded_inspection_targets_read
+
+    requested = "https://example.test/original"
+    redirected = "https://example.test/current"
+    read = ToolResult("page", "browser_read_pages", "completed", {"result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "read_kind": "text", "page_url": redirected,
+                   "requested_url": requested}]})
+    assert _bounded_inspection_targets_read(f"確認。 {requested}", [read])
+    assert not _bounded_inspection_targets_read("確認。 https://example.test/other", [read])
+
+    next_page = ToolResult("listing", "web_fetch", "completed", {"source_pagination": {
+        "type": "cursor_page", "scope_id": "fixture", "result_count": 1,
+        "cursor": None, "next_cursor": "page-two"}})
+    assert not _bounded_inspection_targets_read(f"確認。 {requested}", [read, next_page])
+
+
+@pytest.mark.parametrize("inherited", ["_retained_observation", "_native_reused_observation"])
+def test_inherited_receipt_cannot_satisfy_a_required_current_reader(inherited):
+    from nullion.agent_orchestrator import _bounded_inspection_targets_read, _current_completed_receipts
+    from nullion.tools import completed_runtime_tool_names
+
+    target = "https://example.test/record"
+    previous = ToolResult("prior", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "read_kind": "text", "page_url": target}],
+    }, response_requirements={inherited: True})
+    current = ToolResult("current", "web_fetch", "completed", {"url": target, "text": "公開資料"})
+    assert not _bounded_inspection_targets_read(f"確認。 {target}", [previous], allow_multiple=True)
+    fresh = _current_completed_receipts([previous, current])
+    assert completed_runtime_tool_names(fresh) == {"web_fetch"}
 
 
 def test_empty_owned_windows_do_not_disguise_repeated_inspections():
@@ -538,3 +576,36 @@ def test_archived_history_and_retained_windows_share_the_model_view_budget():
     tail = inspect_retained({'requests': [{'invocation_id': 'owned-39', 'json_pointer': '/body',
         'offset': 5000, 'length': 8}]}, results)
     assert tail['windows'][0]['content'] == 'EXACT=39'
+
+
+def test_parent_detail_redaction_keeps_the_next_safe_excerpt_and_checks_inspector_availability():
+    from nullion.retained_work_context import research_document_context
+
+    source_url = "https://example.test/older-capture"
+    fake_token = "sk-" + "x" * 24
+    safe_description = "入場時に確認した案内。" * 50
+    old = ToolResult("older-capture", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"status": "completed", "read_kind": "detail", "page_url": source_url}],
+        "details": [{"source_page_url": source_url, "title": "以前の展示",
+                     "observed_text": fake_token + " 受付で確認。" * 50,
+                     "description": safe_description, "details": "旧展示の備考。" * 50}],
+        "source_record_collections": [{"path": ["details"], "identity_fields": ["source_page_url"],
+            "cardinality": "many", "context_fields": ["title", "observed_text", "description", "details"]}],
+    }, response_requirements={"_retained_observation": {
+        "parent_turn_id": "parent", "original_invocation_id": "initial", "observed_at": "2026-01-02T00:00:00Z",
+    }})
+
+    options = {"max_chars": 8700, "include_inspected_text": True, "allow_parent_observations": True}
+    assert research_document_context([old], lambda _: True, **options) is None
+    packet = research_document_context([old], lambda _: True, can_inspect=True, **options)
+    body = packet["content"][0]["text"]
+    assert fake_token not in body
+    [view] = json.loads(body.splitlines()[-2])
+    [detail] = view["detail_records"]
+    assert detail["fields"]["description"]["value"] == safe_description[:160]
+    assert detail["additional_detail_fields"] == ["details"]
+    request = detail["detail_inspection_request"]
+    assert request["invocation_id"] == old.invocation_id
+    assert request["json_pointer"] == "/details/0"
+    assert request["offset"] == 0 and request["length"] > 0

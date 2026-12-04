@@ -679,7 +679,10 @@ def test_document_create_can_write_self_contained_html_output(tmp_path) -> None:
             {
                 "output_path": str(output_path),
                 "title": "Museum report",
-                "paragraphs": ["Source URL: https://museum.example/item"],
+                "paragraphs": ["Source URL: https://museum.example/item?a=1&b=2."],
+                "sections": [{"heading": "Sources", "body": "<script>literal</script>",
+                              "bullets": ["(https://museum.example/archive)", "See https://example.org/It_(novel)."]}],
+                "tables": [{"headers": ["Source"], "rows": [["https://museum.example/catalog;"]]}],
                 "image_paths": [str(image_path)],
             },
         )
@@ -689,7 +692,11 @@ def test_document_create_can_write_self_contained_html_output(tmp_path) -> None:
     assert result.output["html_image_mode"] == "self_contained"
     content = output_path.read_text(encoding="utf-8")
     assert "Museum report" in content
-    assert "https://museum.example/item" in content
+    assert '<a href="https://museum.example/item?a=1&amp;b=2">https://museum.example/item?a=1&amp;b=2</a>.' in content
+    assert '(<a href="https://museum.example/archive">https://museum.example/archive</a>)' in content
+    assert '<a href="https://example.org/It_(novel)">https://example.org/It_(novel)</a>.' in content
+    assert '<td><a href="https://museum.example/catalog;">' in content
+    assert "&lt;script&gt;literal&lt;/script&gt;" in content and "<script>" not in content
     assert "data:image/png;base64," in content
 
 

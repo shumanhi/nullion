@@ -50,9 +50,9 @@ def rendered_control_rows_script(selector, row_selector):
 
 
 def text_links_script(selector=None, *, capture_text=False, include_links=True, capture_sections=False,
-                      ready_selector=None, ready_text=None):
+                      ready_selector=None, ready_text=None, listing_candidates=False):
     return """() => {
-        const {selector, captureText, includeLinks, captureSections, readySelector, readyText} = OPTIONS;
+        const {selector, captureText, includeLinks, captureSections, readySelector, readyText, listingCandidates} = OPTIONS;
         const root = selector ? document.querySelector(selector) : document.body;
         if (!root) return {document_title:document.title, links:[], headings:[], link_coverage:{scope_found:false}};
         const captured = {url:location.href};
@@ -63,12 +63,15 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
                 : (document.body?.innerText || '').toLowerCase().includes(readyText.toLowerCase());
         }
         if (captureText) captured.text = root.innerText;
+        const headings = [...(root.matches('h1,h2,h3') ? [root] : []), ...root.querySelectorAll('h1,h2,h3')]
+            .filter(node => node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
+        captured.document_title = document.title;
+        captured.headings = headings.slice(0,24).map(node => ({level:Number(node.tagName.slice(1)),text:(node.innerText || '').trim().slice(0,1000)}));
+        captured.heading_coverage = {scope_found:true,observed_count:headings.length,returned_count:Math.min(24,headings.length),truncated:headings.length>24};
         if (!includeLinks) return captured;
         const anchors = [...(root.matches('a[href]') ? [root] : []), ...root.querySelectorAll('a[href]')]
             .filter(node => node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden'
                 && ['http:', 'https:'].includes(node.protocol));
-        const headings = [...(root.matches('h1,h2,h3') ? [root] : []), ...root.querySelectorAll('h1,h2,h3')]
-            .filter(node => node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
         const normalize = value => ' ' + value.normalize('NFKC').toLowerCase()
             .replace(/[^\\p{L}\\p{M}\\p{N}]+/gu, ' ').trim() + ' ';
         const title = normalize(document.title);
@@ -99,20 +102,95 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
                 return {title:title.length <= 4096 ? title : '', detail};
             }).filter(row => row.title);
         }
-        return {...captured, document_title:document.title,
+        const eligible = new Set(listingCandidates ? anchors.filter(node =>
+            (selector || node.closest('main,[role="main"],article,[role="article"]'))
+            && !node.hasAttribute('download')
+            && !node.closest('nav,aside,footer,[role="navigation"],[role="dialog"],[hidden],[inert],[aria-hidden="true" i]')
+            && (!node.checkVisibility || node.checkVisibility({opacityProperty:true,visibilityProperty:true})))
+            : []);
+        const orderedAnchors = listingCandidates
+            ? [...eligible, ...anchors.filter(node => !eligible.has(node))]
+            : anchors;
+        return {...captured,
             ...(section_records.length ? {section_records, section_coverage:{
                 observed_count:ranked[0].length, returned_count:section_records.length,
                 truncated:ranked[0].length !== section_records.length || (ranked[1]?.length || 0) >= 3
             }} : {}),
             primary_heading:matchingHeadings.length === 1 ? matchingHeadings[0] : null,
-            headings:headings.slice(0,24).map(node => ({level:Number(node.tagName.slice(1)),text:(node.innerText || '').trim().slice(0,1000)})),
-            heading_coverage:{scope_found:true,observed_count:headings.length,returned_count:Math.min(24,headings.length),truncated:headings.length>24},
-            links:anchors.slice(0,200).map(node => ({text:(node.innerText || node.getAttribute('aria-label') || '').trim().slice(0,500), url:node.href,
+            links:orderedAnchors.slice(0,200).map(node => ({
+                text:(node.innerText || node.getAttribute('aria-label') || '').trim().slice(0,500), url:node.href,
+                ...(eligible.has(node) ? {listing_candidate:true} : {}),
                 ...(node.closest('h1,h2,h3,[role="heading"]') || node.querySelector('h1,h2,h3,[role="heading"]')
                     ? {heading_link:true} : {})})),
             link_coverage:{scope_found:true, observed_count:anchors.length, returned_count:Math.min(200,anchors.length), truncated:anchors.length>200}};
     }""".replace('OPTIONS', json.dumps(dict(selector=selector, captureText=capture_text, includeLinks=include_links, captureSections=capture_sections,
-                                           readySelector=ready_selector, readyText=ready_text)))
+                                           readySelector=ready_selector, readyText=ready_text, listingCandidates=listing_candidates)))
+
+
+def listing_snapshot_script(selector: str | None, limit: int) -> str:
+    """Extract the page's visible linked content headings in publisher order."""
+    return Template(r"""() => {
+        const {selector, limit} = $options;
+        const root = selector ? document.querySelector(selector) :
+            document.querySelector('main,[role="main"]') || document.body;
+        if (!root) return null;
+        const visible = node => !node.closest('[hidden],[inert],[aria-hidden="true" i]')
+            && (node.checkVisibility
+                ? node.checkVisibility({opacityProperty: true, visibilityProperty: true})
+                : node.getClientRects().length && getComputedStyle(node).visibility === 'visible');
+        const headings = root.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]');
+        const page = new URL(location.href);
+        page.hash = '';
+        const articles = new Map();
+        const groups = new Map();
+        const leads = new Map();
+        for (const heading of headings) {
+            const article = heading.closest('article,[role="article"]');
+            if (!visible(heading) || heading.closest('nav,aside,footer,[role="navigation"],[role="dialog"]')
+                    || (!article && (root === document.body || heading.closest('header')))) continue;
+            const title = heading.innerText.replace(/\s+/g, ' ').trim();
+            if (!title || title.length > 240) continue;
+            const anchors = heading.closest('a[href]')
+                ? [heading.closest('a[href]')] : [...heading.querySelectorAll('a[href]')];
+            const links = new Set();
+            for (const anchor of anchors) {
+                if (!visible(anchor) || anchor.hasAttribute('download')
+                        || !['http:', 'https:'].includes(anchor.protocol)) continue;
+                const link = new URL(anchor.href);
+                if (link.username || link.password || link.href.length > 1500
+                        || link.host !== page.host) continue;
+                const destination = new URL(link);
+                destination.hash = '';
+                if (destination.href !== page.href) links.add(link.href);
+            }
+            if (links.size !== 1) continue;
+            const [url] = links;
+            const destination = new URL(url);
+            destination.hash = '';
+            const group = heading.closest('li,[role="listitem"]')?.parentElement ||
+                heading.closest('a[href]')?.parentElement || heading.parentElement;
+            if (group && root.contains(group)) {
+                if (!groups.has(group)) groups.set(group, new Map());
+                const rows = groups.get(group);
+                if (!rows.has(destination.href)) rows.set(destination.href, {text: title, url, heading_link: true});
+            }
+            if (article && root.contains(article)) {
+                if (!articles.has(destination.href)) articles.set(destination.href, {text: title, url, heading_link: true});
+            } else if (!articles.size && root !== document.body && heading.matches('h1,[role="heading"][aria-level="1"]')
+                    && anchors.length === 1 && [...anchors[0].querySelectorAll('time[datetime]')]
+                        .some(time => /^\d{4}-\d{2}-\d{2}(?:[Tt ]|$$)/.test(time.dateTime)
+                            && Number.isFinite(Date.parse(time.dateTime)) && visible(time))) {
+                // A linked, dated lead story can precede the article cards.
+                leads.set(destination.href, {text: title, url, heading_link: true});
+            }
+        }
+        const articleList = articles.size >= 2 && leads.size === 1
+            ? new Map([...leads, ...articles]) : articles;
+        const needed = Math.max(2, limit);
+        const best = articleList.size >= needed ? articleList : [...groups.values()].reduce(
+            (largest, group) => group.size > largest.size ? group : largest, articleList);
+        return {url: location.href, links: [...best.values()].slice(0, limit), observed_count: best.size};
+    }""").substitute(options=json.dumps({"selector": selector, "limit": limit}))
 
 
 def observed_link_script(text: str) -> str:
@@ -165,11 +243,14 @@ class LinkSourceRecords(VerifyPageRecords):
         description="Observed region on the source page containing the useful overview rows.")
 
 
-def verified_items_script(extraction, *, selector, verification):
+def verified_items_script(extraction, *, selector, verification, check_context=True):
     """Read request context and its records in the same DOM evaluation."""
     from nullion.plugins.browser_plugin.browser_tools import _PRIVATE_CONTROL_SELECTOR
 
-    plan = json.dumps({**verification.model_dump(), "scope_selector": selector})
+    plan = verification.model_dump()
+    if not check_context:
+        plan["context"] = []
+    plan = json.dumps({**plan, "scope_selector": selector, "baseline": not check_context})
     return Template(r"""() => {
         const plan = $plan;
         const visible = node => node.checkVisibility
@@ -203,19 +284,21 @@ def verified_items_script(extraction, *, selector, verification):
             context.push(value);
         }
         const rows = new Set();
+        const rowLimit = plan.baseline ? 31 : 30;
         for (const scope of document.querySelectorAll(plan.scope_selector)) {
             if (!visible(scope)) continue;
             for (const row of scope.querySelectorAll(plan.row_selector)) {
                 if (visible(row)) rows.add(row);
-                if (rows.size >= 30) break;
+                if (rows.size >= rowLimit) break;
             }
-            if (rows.size >= 30) break;
+            if (rows.size >= rowLimit) break;
         }
         const limits = {title: 180, price_text: 48, compact_text: 250};
-        const records = [...rows].map(row => Object.fromEntries(
+        const records = [...rows].slice(0, 30).map(row => Object.fromEntries(
             Object.entries(plan.fields).map(([name, selector]) => [name, valueAt(row, selector, limits[name])])
         ));
-        return {...$extraction, url:location.href, verified_context: context, verified_records: records};
+        return {...$extraction, url:location.href, verified_context: context, verified_records: records,
+                ...(plan.baseline ? {verified_records_truncated: rows.size > 30} : {})};
     }""").substitute(plan=plan, extraction="(" + extraction + ")",
         private_controls=json.dumps(_PRIVATE_CONTROL_SELECTOR))
 
@@ -230,7 +313,15 @@ class PageRead(BaseModel):
     retain_link_source: LinkSourceRecords | None = Field(default=None,
         description="Verify useful overview facts on the source page before following the link. "
                     "They remain available even if the destination cannot be read.")
-    read_kind: Literal["items", "detail", "text"] = "items"
+    read_kind: Literal["items", "detail", "text", "listing"] = Field(default="items",
+        description="Use listing only for one explicit URL when a short ordered snapshot of linked titles and URLs "
+                    "is the entire requested deliverable. The runtime can deliver the rows directly. Use text, "
+                    "items or detail for interpretation, filters, completeness, summaries or destination checks.")
+    listing_outcome_ids: list[str] = Field(default_factory=list, max_length=14,
+        description="For a listing read, copy the declared outcome IDs that require exactly the listing titles, "
+                    "listed URLs or source page. This lets the runtime bind the capture and finish. Include all "
+                    "pending required listing outcomes and omit this field when none were declared. "
+                    "If there is a separate listed_link outcome for each item, give their IDs in display order.")
     selector: str | None = Field(default=None, min_length=1, max_length=1000)
     section_heading: str | None = Field(default=None, min_length=1, max_length=500)
     ready_selector: str | None = Field(default=None, min_length=1, max_length=500)
@@ -249,6 +340,32 @@ class PageReadBatch(BaseModel):
     pages: list[PageRead] = Field(min_length=1, max_length=6)
     independent_pages: StrictBool = False
     session_id: str | None = None
+
+
+def page_read_batch_schema():
+    """Expose the browser's mutually exclusive read shapes to tool callers."""
+    schema = PageReadBatch.model_json_schema()
+    pages = schema["properties"]["pages"]
+    normal_kind = {"enum": ["items", "detail", "text"]}
+    direct = {"properties": {"read_kind": normal_kind, "follow_link_text": {"type": "null"},
+                             "retain_link_source": {"type": "null"}}}
+    explicit_url = {"required": ["url"], "properties": {"url": {"type": "string", "minLength": 1}}}
+    pages["anyOf"] = [
+        {"title": "Read one page or the current tab", "maxItems": 1, "items": direct},
+        {"title": "Read independent URLs", "minItems": 2, "items": {"allOf": [direct, explicit_url]}},
+        {"title": "Follow one observed link", "maxItems": 1, "items": {
+            "required": ["url", "follow_link_text"],
+            "properties": {"url": explicit_url["properties"]["url"], "follow_link_text": {"type": "string"},
+                           "read_kind": normal_kind},
+        }},
+        {"title": "Capture linked titles from one explicit listing URL", "maxItems": 1, "items": {
+            "required": ["url", "read_kind"],
+            "properties": {"url": explicit_url["properties"]["url"], "read_kind": {"const": "listing"},
+                           "max_items": {"maximum": 12}, "follow_link_text": {"type": "null"},
+                           "retain_link_source": {"type": "null"}, "section_heading": {"type": "null"}},
+        }},
+    ]
+    return schema
 
 
 def can_batch_read_plan(owner, arguments, principal_id):
@@ -462,7 +579,9 @@ def browser_task_read_preflight(owner, invocation):
             {"reason":"invalid_tool_arguments","executed":False})
     readiness = {name: invocation.arguments[name] for name in ("ready_text", "ready_selector")
                  if invocation.arguments.get(name)}
-    if adaptive and not readiness and owner._read_first_policy.contains(invocation, url):
+    interaction_reason = invocation.arguments.get('interaction_reason')
+    if (adaptive and isinstance(interaction_reason, str) and interaction_reason.strip()
+            and not readiness and owner._read_first_policy.contains(invocation, url)):
         return None
     read = replace(invocation, tool_name="browser_read_pages", arguments={
         "pages": [{"url": source, "read_kind": "text", **(readiness if source == url else {})} for source in urls],
@@ -481,6 +600,10 @@ def browser_task_read_preflight(owner, invocation):
     if result is None:
         result = owner.browser_read_pages(read)
     source_invocation_id = result.invocation_id
+    if reused:
+        result.response_requirements = {**(result.response_requirements or {}),
+            "_native_reused_observation": {"same_request": True, "external_read_executed": False,
+                "source_invocation_id": source_invocation_id}}
     result.invocation_id = invocation.invocation_id
     # Failed reads are evidence too: after inspecting a native failure the
     # primary may choose another controller. Pending consent/cancellation must
@@ -509,8 +632,8 @@ def browser_task_read_preflight(owner, invocation):
         "Only a text read ran. If the plan needs page controls, use native_step with known ready_text or "
         "ready_selector, then click the matching element_id. Resolve an invalid URL first. Choose relevant "
         "observed links and read their exact URLs with browser_read_pages before delegating a worker. "
-        "Use clarify for quoted missing input, or adaptive_interaction without a readiness argument when "
-        "you have observed a remaining interaction that native controls cannot resolve."
+        "Use clarify for quoted missing input. Use adaptive_interaction only when a necessary interaction "
+        "cannot be done with native controls, and supply interaction_reason describing that observed need."
     )
     result.output.update(completion_scope="tool_step", strategy={
         "kind": "native_read_preflight", "adaptive_browser_started": False,
@@ -574,6 +697,96 @@ def observed_interaction_url(url, *, request, results):
     return False
 
 
+def reusable_text_pages(owner, invocation, receipts):
+    """Select compatible completed text captures from the current browser session."""
+    from collections import Counter
+    from copy import deepcopy
+    from nullion.plugins.browser_plugin.browser_policy import _is_private_host
+    from nullion.search_coverage import public_source_url
+    from nullion.source_context_projection import empty_atomic_text_capture
+    from nullion.tools import ReadBatchReuse
+
+    context = invocation.flow_context or {}
+    if any(context.get(key) for key in ("scheduled_task_run", "prepare_live_observation", "_listing_candidate_capture")):
+        return None
+    if context.get("flow_kind") == "live_tracker":
+        return None
+    try:
+        batch = PageReadBatch.model_validate(invocation.arguments)
+    except ValueError:
+        return None
+    if not batch.independent_pages and len(batch.pages) > 1:
+        return None
+
+    def allowed(url):
+        parsed = public_source_url(url)
+        return (parsed is not None and not _is_private_host(parsed.hostname)
+                and owner._policy.is_allowed(url))
+
+    snapshot_options = {"selector", "max_text_chars"}
+    if any(page.read_kind != "text" or not allowed(page.url)
+            or page.model_dump(exclude={"url", "read_kind"}, exclude_defaults=True, exclude_none=True).keys()
+               - snapshot_options for page in batch.pages):
+        return None
+
+    session_id = owner._session_id(invocation)
+    pages = {}
+    seen = set()
+    # Only native receipts from the same request and browser session reach here.
+    for receipt in reversed(tuple(receipts)):
+        output = receipt.output
+        requirements = receipt.response_requirements or {}
+        if (output.get("result_kind") not in {"browser_page_collection", "user_choice_required"}
+                or output.get("session_id") != session_id
+                or any(requirements.get(key) for key in ("_native_reused_observation", "_native_scheduled_source_artifact"))):
+            continue
+        attempts = []
+        for page_index, captured in enumerate(output.get("pages", ())):
+            constraints = (requirements.get("_native_page_read_constraints") or {}).get(
+                str(page_index), captured.get("read_constraints", {}))
+            if captured.get("read_kind") == "text" and not captured.get("reused_from"):
+                identity = (captured.get("requested_url"), constraints.get("selector"))
+                attempts.append((page_index, captured, constraints, identity))
+        concurrent = Counter(identity for _, _, _, identity in attempts) if output.get("parallel_limit") == 2 else {}
+        for page_index, captured, constraints, identity in reversed(attempts):
+            if identity in seen:
+                continue
+            seen.add(identity)
+            # Ordered rows are in attempt order. For concurrent duplicates,
+            # there is no reliable ordering between a success and a failure.
+            if (concurrent.get(identity, 0) > 1 or captured.get("status") != "completed" or captured.get("followed_link")
+                    or (captured.get("readiness") or {}).get("condition_verified")
+                    or constraints.keys() - snapshot_options
+                    or not allowed(captured.get("page_url"))):
+                continue
+            document_matches = [(i, doc) for i, doc in enumerate(output.get("documents", ()))
+                                if doc.get("url") == captured["page_url"]
+                                and doc.get("captured_at") == captured.get("captured_at")]
+            if len(document_matches) != 1:
+                continue
+            doc_index, document = document_matches[0]
+            text, length = document.get("text"), document.get("text_length")
+            if (not isinstance(text, str) or (not text.strip() and not empty_atomic_text_capture(document))
+                    or type(length) is not int or length < len(text)
+                    or document.get("truncated") is not (length > len(text))
+                    or document.get("detail_extraction") or document.get("listing_snapshot_status")
+                    or document.get("listing_candidate_capture")):
+                continue
+            for index, request in enumerate(batch.pages):
+                if (index in pages or request.url != captured.get("requested_url")
+                        or request.selector != document.get("selector")
+                        or min(length, request.max_text_chars) > len(text)):
+                    continue
+                original = {"invocation_id": receipt.invocation_id, "page_index": page_index,
+                            "document_index": doc_index}
+                pages[index] = {**deepcopy(captured), "reused_from": original,
+                    "data": {**deepcopy(document), "reused_from": original, "text": text[:request.max_text_chars],
+                             "truncated": length > request.max_text_chars}}
+        if len(pages) == len(batch.pages):
+            break
+    return ReadBatchReuse(session_id, pages) if pages else None
+
+
 def read_pages(owner, invocation):
     from nullion.plugins.browser_plugin.browser_tools import (
         _run, _ok, _fail, _browser_failure_output, _browser_extract_items_script,
@@ -587,6 +800,14 @@ def read_pages(owner, invocation):
         # Validate the entire batch before opening any tab. URLs and source text
         # are opaque references; no website or natural-language intent routing.
         for page in batch.pages:
+            if page.listing_outcome_ids and (page.read_kind != "listing"
+                    or len(set(page.listing_outcome_ids)) != len(page.listing_outcome_ids)
+                    or any(not value or len(value) > 120 for value in page.listing_outcome_ids)):
+                raise ValueError("Listing outcome IDs must be distinct existing outcomes of a listing read.")
+            if page.read_kind == "listing" and (len(batch.pages) != 1 or not page.url
+                    or page.follow_link_text or page.section_heading
+                    or ("max_items" in page.model_fields_set and page.max_items > 12)):
+                raise ValueError("A listing snapshot requires one explicit page URL and up to 12 linked titles.")
             if page.expected_heading is not None and (page.read_kind != "detail" or not page.expected_heading.strip()):
                 raise ValueError("Expected heading requires a detail read and a visible heading label.")
             if page.follow_link_text and (not page.url or len(batch.pages) != 1):
@@ -606,6 +827,11 @@ def read_pages(owner, invocation):
     except Exception as error:
         return _fail(invocation, str(error), {"reason": "invalid_tool_arguments"})
     parent_session = owner._session_id(invocation)
+    reuse = invocation.read_batch_reuse
+    if reuse is not None and reuse.session_id != parent_session:
+        return _fail(invocation, "The selected browser session changed. Read the pages in the current session.",
+                     {"reason": "source_context_unverified", "executed": False})
+    reused_pages = reuse.pages if reuse is not None else {}
     owner._remember_session(invocation, parent_session, active=any(page.url is None for page in batch.pages))
     started = time.monotonic()
     completed_reads = set()
@@ -683,9 +909,37 @@ def read_pages(owner, invocation):
                     current_url = await owner._backend.run_js(session, "() => location.href")
                     owner._policy.check_url(current_url,
                         allow_private_host=_principal_allows_private_host_navigation(invocation.principal_id))
-                    if request.read_kind == "items":
+                    listing_attempted = request.read_kind == "listing"
+                    if listing_attempted:
+                        requested_count = "max_items" in request.model_fields_set
+                        limit = request.max_items if requested_count else 6
+                        script = listing_snapshot_script(request.selector, limit)
+                        minimum = max(2, limit if requested_count else 3)
+                        deadline = time.monotonic() + 1.2
+                        while True:
+                            capture = await owner._backend.run_js(session, script)
+                            same_page = isinstance(capture, dict) and capture.get("url") == current_url
+                            if same_page and capture.get("observed_count", 0) >= minimum:
+                                break
+                            if not same_page or time.monotonic() >= deadline:
+                                request = request.model_copy(update={"read_kind": "text"})
+                                break
+                            # Layout and entrance transitions can briefly hide already loaded rows.
+                            await asyncio.sleep(.15)
+                    if request.read_kind == "listing":
+                        from nullion.redaction import redact_text
+
+                        links = [{**row, "text": redact_text(row["text"])} for row in capture["links"]]
+                        data = {"url": current_url, "links": links, "listing_snapshot": {
+                            "count": len(links), "requested_count": limit if requested_count else None,
+                            "outcome_ids": request.listing_outcome_ids}}
+                    elif request.read_kind == "items":
+                        candidate_capture = ((invocation.flow_context or {}).get("_listing_candidate_capture") is True
+                            and len(batch.pages) == 1 and not (request.verify_records or request.follow_link_text
+                                or request.selector or request.section_heading or request.ready_selector or request.ready_text))
                         script = _browser_extract_items_script(max_items=request.max_items,
-                            selector=request.selector, section_heading=request.section_heading)
+                            selector=request.selector, section_heading=request.section_heading,
+                            listing_candidates=candidate_capture)
                         if request.verify_records:
                             script = verified_items_script(script, selector=request.selector, verification=request.verify_records)
                         data = await owner._backend.run_js(session, script)
@@ -698,6 +952,8 @@ def read_pages(owner, invocation):
                             return {"status": "failed", "page_url": current_url, "requested_url": request.url,
                                 "failure_reason": "source_scope_missing", "coverage": data.get("coverage"),
                                 "read_kind": request.read_kind}
+                        if candidate_capture and data.get("url") == current_url:
+                            data["listing_candidate_capture"] = True
                     elif request.read_kind == "detail":
                         script = _browser_extract_detail_script(selector=request.selector,
                             expected_heading=request.expected_heading, match_document_title=True)
@@ -729,10 +985,12 @@ def read_pages(owner, invocation):
                     else:
                         guarded = bool((invocation.flow_context or {}).get("_native_preflight_readiness")
                                        and (request.ready_selector or request.ready_text))
+                        candidate_capture = bool((invocation.flow_context or {}).get("_listing_candidate_capture"))
                         links = await owner._backend.run_js(session, text_links_script(request.selector, capture_text=True,
                             capture_sections=True,
                             ready_selector=request.ready_selector if guarded else None,
-                            ready_text=request.ready_text if guarded else None))
+                            ready_text=request.ready_text if guarded else None,
+                            listing_candidates=listing_attempted or candidate_capture))
                         atomic_text = isinstance(links, dict) and isinstance(links.get("text"), str)
                         if guarded and (not atomic_text or links.get("readiness_matched") is not True
                                         or links.get("url") != current_url):
@@ -751,6 +1009,8 @@ def read_pages(owner, invocation):
                                if atomic_text and links.get("url") else {})}
                         if isinstance(links, dict):
                             data.update(links)
+                            if candidate_capture and atomic_text and links.get("url") == current_url:
+                                data["listing_candidate_capture"] = True
                             if not guarded and (heading := links.get("primary_heading")):
                                 detail = None
                                 try:
@@ -764,6 +1024,22 @@ def read_pages(owner, invocation):
                                     data["observed_text"] = detail.get("observed_text")
                                     if record.get("price"):
                                         data["observed_price"] = record["price"]
+                    if listing_attempted and request.read_kind != "listing":
+                        data["listing_snapshot_status"] = "unverified"
+                        if data.get("atomic_text_capture") is True and data.get("url") == current_url:
+                            if isinstance(capture, dict) and capture.get("url") == current_url:
+                                links = data["links"]
+                                anchors_by_url = {}
+                                for row in links:
+                                    anchors_by_url.setdefault(row["url"], row)
+                                for heading in capture.get("links", ()):
+                                    if anchor := anchors_by_url.get(heading["url"]):
+                                        anchor["listing_heading"] = heading["text"]
+                                    else:
+                                        links.append({**heading, "listing_heading": heading["text"]})
+                            data["listing_selection"] = {"limit": limit,
+                                "requested_count": limit if requested_count else None,
+                                "outcome_ids": request.listing_outcome_ids}
                     if sections := data.get("section_records"):
                         from nullion.redaction import redact_text
 
@@ -781,8 +1057,9 @@ def read_pages(owner, invocation):
                     observed_url = data.get("url") or await owner._backend.run_js(session, "() => location.href")
                     owner._policy.check_url(observed_url,
                         allow_private_host=_principal_allows_private_host_navigation(invocation.principal_id))
-                    completed_reads.add({"items": "browser_extract_items", "detail": "browser_extract_detail",
-                                         "text": "browser_extract_text"}[request.read_kind])
+                    if request.read_kind != "listing":
+                        completed_reads.add({"items": "browser_extract_items", "detail": "browser_extract_detail",
+                                             "text": "browser_extract_text"}[request.read_kind])
                     result = {"status": "completed", "requested_url": request.url, "page_url": observed_url,
                         "read_kind": request.read_kind, "captured_at": data.get("captured_at", time.time()),
                         "readiness": {"selector": request.ready_selector,
@@ -793,6 +1070,8 @@ def read_pages(owner, invocation):
                             **({"heading": request.expected_heading} if request.read_kind == "detail"
                                and request.expected_heading else {})},
                         "data": data}
+                    if request.read_kind == "listing":
+                        result["atomic_listing_capture"] = True
                     if followed_link:
                         result["followed_link"] = followed_link
                     if request.verify_records:
@@ -817,12 +1096,13 @@ def read_pages(owner, invocation):
                             pass
                         else:
                             owner._forget_session(session)
-        tasks = [asyncio.create_task(read(index, page)) for index, page in enumerate(batch.pages)]
+        tasks = {index: asyncio.create_task(read(index, page)) for index, page in enumerate(batch.pages)
+                 if index not in reused_pages}
         remaining = tool_execution_remaining_seconds()
         budget = min(35.0, max(0.0, remaining - 5)) if remaining is not None else 35.0
         cancelled = False
         try:
-            completed, pending = set(), set(tasks)
+            completed, pending = set(), set(tasks.values())
             deadline = time.monotonic() + budget
             while pending and time.monotonic() < deadline:
                 if tool_execution_cancelled():
@@ -844,24 +1124,33 @@ def read_pages(owner, invocation):
                 task.cancel()
             if pending:
                 await asyncio.wait(pending, timeout=3)
-            return [task.result() if task in completed and not task.cancelled() else verified_reads.get(index, {
-                "status": "failed", "requested_url": request.url, "read_kind": request.read_kind,
-                "failure_reason": "request_cancelled" if cancelled else "source_timeout", "failure_scope": "invocation"})
-                for index, (task, request) in enumerate(zip(tasks, batch.pages))]
+            results = dict(reused_pages)
+            for index, task in tasks.items():
+                request = batch.pages[index]
+                results[index] = task.result() if task in completed and not task.cancelled() else verified_reads.get(index, {
+                    "status": "failed", "requested_url": request.url, "read_kind": request.read_kind,
+                    "failure_reason": "request_cancelled" if cancelled else "source_timeout", "failure_scope": "invocation"})
+            return [results[index] for index in range(len(batch.pages))]
         finally:
-            for task in tasks:
+            for task in tasks.values():
                 if not task.done():
                     task.cancel()
 
     results = _run(execute(), timeout_seconds=45)
     items, details, documents, pages = [], [], [], []
     verified_pages = list(verified_link_sources)
-    for result in results:
+    owned_constraints = {}
+    for index, (request, result) in enumerate(zip(batch.pages, results, strict=True)):
         if verified := result.pop("verified_page", None):
             verified_pages.append(verified)
         data = result.pop("data", {})
         pages.append(result)
+        constraints = request.model_dump(exclude={"url", "read_kind"}, exclude_defaults=True, exclude_none=True)
+        if constraints:
+            owned_constraints[str(index)] = constraints
         if result["status"] != "completed":
+            if constraints:
+                result["read_constraints"] = constraints
             continue
         page_url = result["page_url"]
         owner._read_first_policy.remember(invocation, result.get("requested_url"), page_url)
@@ -870,6 +1159,8 @@ def read_pages(owner, invocation):
             result["item_count"] = len(data["items"])
             if data.get("url") == page_url:
                 result["atomic_item_capture"] = True
+                if data.get("listing_candidate_capture") is True:
+                    result["listing_candidate_capture"] = True
             items.extend({**row, "source_page_url": page_url} for row in data["items"] if isinstance(row, dict))
         elif result["read_kind"] == "detail":
             record = data.get("record") or {}
@@ -889,18 +1180,23 @@ def read_pages(owner, invocation):
                 'context_fields':context_fields,
                 **({'context_widths':{'observed_text':2000}} if key in {'details', 'documents'} else {})})
     completed = sum(page["status"] == "completed" for page in pages)
+    reused = len(reused_pages)
     from nullion.request_progress import publish_source_progress
-    publish_source_progress(invocation, unit='pages', completed=completed,
-        failed=len(pages)-completed, total=len(pages), records=len(items))
+    if reused < len(pages):
+        publish_source_progress(invocation, unit='pages', completed=completed-reused,
+            failed=len(pages)-completed, total=len(pages)-reused, records=len(items))
     output = {"result_kind": "browser_page_collection", "pages": pages, "items": items,
         "details": details, "documents": documents, "source_record_collections": declarations,
         "completed_pages": completed, "requested_pages": len(pages), "session_id": parent_session,
         "parallel_limit": parallel_limit, "elapsed_seconds": round(time.monotonic()-started, 3),
+        **({"reused_pages": reused} if reused else {}),
         **({"verified_pages": verified_pages} if verified_pages else {})}
     # A wholly failed reconnect offers the existing numbered recovery choices.
     # Partial batches keep their observed findings and per-page failures.
-    if not completed:
-        choice = next((page for page in pages if page.get("requires_user_choice")), None)
+    choice = None
+    if completed == reused:
+        choice = next((page for page in pages if page.get("requires_user_choice") and not page.get("reused_from")), None)
+    if not completed or choice:
         if choice:
             output.update({key: value for key, value in choice.items()
                            if key not in {"status", "requested_url", "read_kind", "error"}})
@@ -911,6 +1207,9 @@ def read_pages(owner, invocation):
         return failed
     result = _ok(invocation, output)
     result.response_requirements = {"_native_completed_reads": {
-        "tool_names": sorted(completed_reads), "read_only": True}}
+        "tool_names": sorted(completed_reads), "read_only": True},
+        **({"_native_reused_observation": {"same_request": True, "external_read_executed": False}}
+           if reused == len(pages) else {}),
+        **({"_native_page_read_constraints": owned_constraints} if owned_constraints else {})}
     owner._read_first_policy.remember_result(invocation, result)
     return result

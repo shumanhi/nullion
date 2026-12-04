@@ -74,14 +74,32 @@ def test_owned_partial_answer_keeps_its_current_clarification_without_granting_a
     assert not delivery._partial_cron_report_available(None, state)
 
 
-def test_later_connection_failure_does_not_erase_previous_findings():
+@pytest.mark.parametrize('connection_state', ['unavailable', 'missing_credential', 'pending_or_failed'])
+def test_later_connection_failure_does_not_erase_previous_findings(connection_state):
     state = captured()
     state['_cron_retained_text_report'] = replace(state['_cron_retained_text_report'],
         read_tools=frozenset({'opaque_read', 'email_read'}))
     state['tool_results'].append(ToolResult('unavailable', 'email_read', 'failed',
-        {'connection_state': 'unavailable'}, 'Unavailable'))
+        {'connection_state': connection_state}, 'Unavailable'))
     assert delivery.cron_delivery_block_reason(state, state['text'], []) is None
     assert 'connection is unavailable' in state['error']
+    assert state['cron_account_connection_incomplete'] is True
+    assert state['response_fulfilled'] is False
+
+
+
+def test_separate_account_action_does_not_add_a_reconnect_warning_to_a_partial_report():
+    state = captured()
+    state['_cron_retained_text_report'] = replace(state['_cron_retained_text_report'],
+        read_tools=frozenset({'opaque_read', 'email_read'}))
+    state['tool_results'].append(ToolResult('unavailable', 'email_read', 'failed', {
+        'terminal_user_action_required': True,
+        'reason': 'select_account_resource',
+        'result_text': 'Choose the folder to check.',
+    }))
+    assert delivery.cron_delivery_block_reason(state, state['text'], []) is None
+    assert not state.get('cron_account_connection_incomplete')
+    assert not state.get('error')
     assert state['response_fulfilled'] is False
 
 
@@ -143,3 +161,46 @@ def test_missing_report_coverage_does_not_mean_existing_findings_are_wrong(contr
         "disposition": "retry", "material_requirements": [{"satisfied": True,
             "draft_covered": False, "draft_contradicted": contradicted}]})
     assert delivery._partial_cron_report_available(None, state) is (not contradicted)
+
+
+def test_hard_limit_does_not_require_an_unused_cursor_for_a_requested_sample():
+    from nullion.request_outcomes import apply_scope
+    from nullion.tools import ToolRegistry, register_market_quote_tool
+    from nullion.workflow_reasoning import cursor_page_evidence
+    from nullion.workflow_recovery import WorkflowCheckpoint
+
+    request = '先頭の価格だけを一例として報告。'
+    quote = ToolResult('sample-read', 'market_quote', 'completed', {
+        'quotes': [{'symbol': 'AAA', 'price': 37, 'currency': 'USD'}],
+        'source_pagination': cursor_page_evidence(
+            scope={'limit': 1}, cursor=None, next_cursor='another-page', result_count=1),
+    })
+    scope = ToolResult('sample-scope', 'request_tool_scope', 'completed', {
+        'requested_required_tool_names': ['market_quote'], 'required_tool_names': ['market_quote'],
+    })
+    registry = register_market_quote_tool(ToolRegistry())
+    workflow = WorkflowCheckpoint('sample-execution', 'web:sample', request)
+    workflow.outcomes = apply_scope({}, {
+        'required_outcomes': [{'id': 'sample', 'kind': 'fact', 'description': request}],
+        'outcome_updates': [{'id': 'sample', 'status': 'verified', 'evidence': [{
+            'invocation_id': quote.invocation_id, 'json_pointer': '/quotes/0/price', 'value': 37}]}],
+    }, [quote], registry=registry)
+    report = '最初の価格は AAA、37 USD でした。'
+    requests = []
+
+    class Writer:
+        def create(self, **kwargs):
+            requests.append(kwargs)
+            return {'content': [{'type': 'text', 'text': json.dumps({
+                'requirements_satisfied': True, 'source_state': 'available',
+                'evidence_refs': ['e0'], 'report': report})}]}
+
+    job = SimpleNamespace(name='価格の例', task=request, artifact_delivery_options={'requires_attachment_delivery': False})
+    preparer = delivery._ScheduledCompletionPreparer(job, 'web:sample', model_client=Writer(), record_preflight=None)
+    draft = preparer(state={
+        'tool_registry': registry, 'tool_results': [scope, quote], 'workflow_checkpoint': workflow,
+        'completion_interruption': {'reached_iteration_limit': True},
+    }, text='確認作業が実行上限に達しました。')
+    assert draft.text == report
+    assert draft.fulfillment_claim is True
+    assert len(requests) == 1 and requests[0]['tools'] == []

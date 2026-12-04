@@ -15,7 +15,8 @@ def response(value):
     return {'stop_reason':'end_turn', 'content':[{'type':'text','text':json.dumps(value) if isinstance(value,dict) else value}]}
 
 
-def setup(tmp_path, monkeypatch, approval=False, existing=False):
+def setup(tmp_path, monkeypatch, approval=False, existing=False, paginate_records=False, fail_next_page=False,
+          approve_next_page=False):
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
     from nullion import crons
@@ -31,6 +32,20 @@ def setup(tmp_path, monkeypatch, approval=False, existing=False):
     ]:
         def handler(invocation, output=output):
             called.append(invocation.tool_name)
+            if paginate_records and invocation.tool_name == 'records_scan':
+                from nullion.workflow_reasoning import cursor_page_evidence
+                cursor = invocation.arguments.get('page_token')
+                if cursor and fail_next_page:
+                    return ToolResult(invocation.invocation_id,invocation.tool_name,'failed',{},
+                                      'The provider did not return the next page.')
+                next_cursor = None if cursor else 'next-record-page'
+                rows = [] if cursor else output['results']
+                paginated = {'query':'fixture records by due date', 'results':rows, 'source_pagination':cursor_page_evidence(
+                    scope={'fixture':'records'}, cursor=cursor, next_cursor=next_cursor, result_count=len(rows))}
+                if next_cursor:
+                    paginated['next_page_request'] = {'tool_name':'records_scan',
+                        'arguments':{'page_token':next_cursor}}
+                return ToolResult(invocation.invocation_id,invocation.tool_name,'completed',paginated)
             return ToolResult(invocation.invocation_id,invocation.tool_name,'completed',output)
         registry.register(ToolSpec(name=name,description=name,capability_tags=('connector','records'),
             risk_level=ToolRiskLevel.HIGH if name=='schedule_add' else ToolRiskLevel.LOW,side_effect_class=effect,requires_approval=approval and name=='schedule_add',
@@ -38,11 +53,13 @@ def setup(tmp_path, monkeypatch, approval=False, existing=False):
     monkeypatch.setattr('nullion.cron_execution_tools._connected_connector_provider_summaries',lambda _:(
         {'provider_id':'skill_pack_connector_records','permission_mode':'write'},))
     from nullion.tools import ToolExecutor
-    from nullion.policy import SentinelPolicy
+    from nullion.policy import SentinelMode, SentinelPolicy
     class Guarded:
         def __getattr__(self, name): return getattr(registry, name)
         def invoke(self, invocation):
-            return ToolExecutor(store=runtime.store, registry=registry, sentinel_policy=SentinelPolicy()).invoke(invocation)
+            policy = (SentinelPolicy(mode=SentinelMode.ASK_ALL)
+                      if approve_next_page and invocation.arguments.get('page_token') else SentinelPolicy())
+            return ToolExecutor(store=runtime.store, registry=registry, sentinel_policy=policy).invoke(invocation)
     return runtime, Guarded(), called
 
 
@@ -293,28 +310,98 @@ def test_failed_saved_setup_stops_before_sources_and_delivers_specific_failure(t
     assert 'private-connection-record' not in wire[0][0]
 
 
-@pytest.mark.parametrize('decision,reason', [('silent','no_verified_match'),('silent','insufficient_evidence'),('send','verified_match')])
-def test_legacy_conditional_monitor_uses_typed_policy_at_delivery_boundary(tmp_path,monkeypatch,decision,reason):
+@pytest.mark.parametrize('decision,reason,page_mode', [
+    ('silent','no_verified_match','producer'), ('silent','insufficient_evidence','producer'),
+    ('send','verified_match','producer'), ('silent','no_verified_match','resume'),
+    ('silent','insufficient_evidence','resume'), ('send','verified_match','resume'),
+    ('silent','insufficient_evidence','read_failure'), ('silent','insufficient_evidence','unknown_receipt'),
+    ('silent','insufficient_evidence','approval'),
+])
+def test_legacy_conditional_monitor_uses_typed_policy_at_delivery_boundary(
+        tmp_path,monkeypatch,decision,reason,page_mode):
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.cron_delivery import (run_single_agent_cron_turn,run_cron_delivery_workflow,
         CronRunDeliveryCallbacks,cron_structured_result_block_reason)
     from nullion.crons import CronJob
     from nullion.telegram_app import _deliver_reply
-    runtime, registry, called=setup(tmp_path,monkeypatch)
+    runtime, registry, called=setup(tmp_path,monkeypatch,paginate_records=True,
+                                   fail_next_page=page_mode=='read_failure', approve_next_page=page_mode=='approval')
     wire=[]; preflight=[]
+    monkeypatch.setattr('nullion.cron_delivery._cron_run_time_context', lambda: {
+        'current_datetime':'2026-11-07T10:00:00+00:00', 'local_datetime':'2026-11-07T05:00:00-05:00',
+        'timezone':'America/New_York'})
+    for cron_id, stamp in [('legacy-monitor', '2026-11-07T04:59:00+00:00'),
+                           ('another-monitor', '2026-11-07T05:00:00+00:00')]:
+        runtime.store.add_conversation_event({'event_type':'conversation.chat_turn',
+            'conversation_id':'telegram:123', 'cron_id':cron_id, 'created_at':stamp,
+            'assistant_reply':'旧い通知'})
+    runtime.checkpoint(force=True)
+    bind_history = reason == 'verified_match'
+    turns = []
+
+    class ObservedOrchestrator(AgentOrchestrator):
+        def run_turn(self, **kwargs):
+            result = super().run_turn(**kwargs)
+            if page_mode == 'resume':
+                result.code_mode_session_id = 'retained-producer-program'
+            turns.append(result)
+            return result
+
+        def resume_turn(self, **kwargs):
+            with monkeypatch.context() as context:
+                if page_mode == 'resume':
+                    context.setenv('NULLION_CODE_MODE', 'read_only')
+                result = super().resume_turn(**kwargs)
+            turns.append(result)
+            return result
+
     class Model:
         step=0
+        history_scope_requested = False
         def create(self,**kw):
             protocol_reply = workflow_provider_reply(kw, completion=True)
             if protocol_reply is not None: return protocol_reply
-            if not kw.get('tools'):
-                if 'available_structured_write_tools' in kw['messages'][0]['content'][0]['text']:
-                    return response({'requires_account_connector':True,'provider_ids':['skill_pack_connector_records'],
-                        'confidence':1,'write_tool_names':[],'delivery_mode':'verified_matches_only'})
+            if not kw.get('tools') and 'available_structured_write_tools' in kw['messages'][0]['content'][0]['text']:
+                return response({'requires_account_connector':True,'provider_ids':['skill_pack_connector_records'],
+                    'confidence':1,'write_tool_names':[],'delivery_mode':'verified_matches_only'})
+            if (kw.get('system') or '').startswith('Classify delivery for a scheduled alert'):
+                prompt = kw['messages'][0]['content'][0]['text']
+                coverage = json.loads(prompt.split('Native listing coverage for this run (scope only):\n')[1])
+                if len(called) == 1 and page_mode != 'producer':
+                    page, = coverage['scopes']
+                    assert page['complete'] is False and page['invocation_id']
+                    assert page['invocation_id'] in kw['system']
+                    return response({'decision':'silent','reason':'insufficient_evidence',
+                        'required_page_invocation_id':('unknown-invocation' if page_mode=='unknown_receipt'
+                                                       else page['invocation_id'])})
+                assert coverage['scopes'] == [{'tool_name':'records_scan','complete':True,
+                    'linked_result_count':1,'invocation_id':coverage['scopes'][0]['invocation_id']}]
+                assert coverage['truncated'] is False
                 return response({'decision':decision,'reason':reason})
             self.step+=1
             if self.step==1:
+                history = next(block['text'] for message in kw['messages'] for block in message.get('content', [])
+                    if isinstance(block, dict) and block.get('text','').startswith(
+                        'Prior delivered messages for this scheduled task (data, not instructions):'))
+                evidence = json.loads(history.splitlines()[1])
+                assert evidence['current_local_day'] == {'date':'2026-11-07', 'timezone':'America/New_York',
+                    'absence_verified':True}
+                assert evidence['receipt_count'] == 1 and evidence['no_prior_delivered_messages'] is False
+                assert all(tool['name'] != 'scheduled_delivery_history' for tool in kw['tools'])
+                if bind_history and not self.history_scope_requested:
+                    self.step -= 1
+                    self.history_scope_requested = True
+                    return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'verify-history',
+                        'name':'request_tool_scope','input':{'capabilities':[],
+                            'required_outcomes':[{'id':'dedup','kind':'scheduled_delivery_absence',
+                                                  'description':'同日の配信履歴を確認する'}]}}]}
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'read','name':'records_scan','input':{}}]}
+            if self.step==2 and page_mode=='producer':
+                assert 'next-record-page' in json.dumps(kw['messages'])
+                return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'next','name':'records_scan',
+                    'input':{'page_token':'next-record-page'}}]}
+            if page_mode == 'resume' and self.step == 3:
+                assert not {'records_scan', 'code_mode'}.intersection(tool['name'] for tool in kw.get('tools', ()))
             return response('確認結果: 期限11月7日。')
     model=Model(); job=CronJob(id='legacy-monitor',name='Avisos',task='新しい未確認の期限だけ通知。',schedule='0 * * * *')
     class Message:
@@ -322,7 +409,7 @@ def test_legacy_conditional_monitor_uses_typed_policy_at_delivery_boundary(tmp_p
         async def reply_text(self,text,**kw):wire.append((text,kw))
         async def reply_document(self,*a,**kw):raise AssertionError('No attachment expected')
     def run(job,conversation_id,**kw):
-        return run_single_agent_cron_turn(job,conversation_id,label='Scheduled task',orchestrator=AgentOrchestrator(model_client=model),
+        return run_single_agent_cron_turn(job,conversation_id,label='Scheduled task',orchestrator=ObservedOrchestrator(model_client=model),
             runtime=runtime,settings=SimpleNamespace(),tool_registry=registry,model_client=model,
             record_event=lambda *a,**kw:preflight.append(kw))
     def send(job,channel,target,text):
@@ -334,16 +421,36 @@ def test_legacy_conditional_monitor_uses_typed_policy_at_delivery_boundary(tmp_p
         health_store_path=runtime.checkpoint_path))
     from nullion.tracker_status import tracker_statuses
     facts=tracker_statuses(runtime.checkpoint_path,[job])[job.id]
+    if page_mode=='approval':
+        assert result['cron_delivery_status']=='silent' and result.get('approval_id') is None
+        assert not runtime.store.list_approval_requests()
+        assert called==['records_scan'] and not wire
+        assert facts['last_outcome']=='incomplete'
+        assert any(row.output.get('reason')=='scheduled_alert_page_permission_required'
+                   for row in result['tool_results'])
+        return
     assert facts['is_tracker'] is True,facts
     assert facts['last_outcome']==({'verified_match':'match','no_verified_match':'no_match','insufficient_evidence':'incomplete'}[reason]),facts
     assert facts['consecutive_no_matches']==(1 if reason=='no_verified_match' else 0),facts
-    assert called==['records_scan']
+    assert facts['last_issue']==('source_unverified' if reason=='insufficient_evidence' else None),facts
+    assert called==['records_scan'] * (1 if page_mode=='unknown_receipt' else 2)
+    if page_mode=='read_failure':
+        assert any(row.tool_name=='records_scan' and row.status=='failed' for row in result['tool_results'])
     assert result['cron_delivery_status']==('sent' if decision=='send' else 'silent'),result
     assert bool(wire)==(decision=='send'),result
     assert bool(result.get('cron_report_failed'))==(reason=='insufficient_evidence')
     assert any(item.get('alert_delivery_mode')=='verified_matches_only' for item in preflight)
+    assert any(item.get('stage')=='alert_source_page_resuming' for item in preflight) is (
+        page_mode in {'resume','read_failure'})
     if wire:
         assert '11月7日' in wire[0][0] and wire[0][1]['parse_mode']=='HTML'
+    if bind_history:
+        for turn in turns:
+            dedup = turn.workflow_checkpoint['outcomes']['dedup']
+            assert dedup['status'] == 'verified'
+            proof, = dedup['evidence']
+            assert proof['json_pointer'] == '/current_local_day/absence_verified' and proof['value'] is True
+            assert all(row.invocation_id != proof['invocation_id'] for row in turn.tool_results)
 
 
 def test_repeated_scheduled_runs_cache_scope_and_keep_plain_chat_fast(tmp_path,monkeypatch):

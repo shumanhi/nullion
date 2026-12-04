@@ -173,12 +173,15 @@ def test_budget_approval_resumes_same_run_through_web_api_once(tmp_path, monkeyp
         assert len(deliveries) == 1 and f'{target_count} selected records' in deliveries[0]['text']
 
 
-def test_task_changed_after_queue_delivers_the_terminal_notice_without_executing(tmp_path, monkeypatch):
+@pytest.mark.parametrize('change', ['task', 'destination', 'schedule', 'newer_run', 'history_busy', 'cancelled'])
+def test_task_changed_after_queue_delivers_the_terminal_notice_without_executing(tmp_path, monkeypatch, change):
+    import sqlite3
     from fastapi.testclient import TestClient
     from nullion import crons, web_app, chat_store
     from nullion.agent_orchestrator import AgentOrchestrator
-    from nullion.cron_delivery import _manual_cron_background_serial_lock
+    from nullion.cron_delivery import _manual_cron_background_serial_lock, cancel_manual_cron_background_run
     from nullion.tools import ToolRegistry
+    from nullion.web_cron_publication import _path as publication_path, web_cron_publication_pending
     from tests.test_scheduled_budget import saved
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('NULLION_ENV_FILE', str(tmp_path/'absent.env'))
@@ -193,11 +196,54 @@ def test_task_changed_after_queue_delivers_the_terminal_notice_without_executing
     app = web_app.create_app(runtime, AgentOrchestrator(model_client=Provider()), ToolRegistry())
     with TestClient(app) as client:
         lock = _manual_cron_background_serial_lock('web:selected')
+        blocker = None
         with lock:
             response = client.post('/api/approve/'+ident, json={'mode': 'limit_2x'})
             assert response.status_code == 200
-            job.task = '別の依頼。'
+            if change in {'task', 'history_busy'}:
+                job.task = '別の依頼。'
+            elif change == 'destination':
+                job.delivery_target = 'web:replacement'
+            elif change in {'schedule', 'cancelled'}:
+                job.schedule = '10 * * * *'
+                job.last_result = 'ok'
+            else:
+                job.last_run = '2026-12-03T16:00:00+00:00'
+                job.last_result = 'ok'
             crons.save_crons([job])
+            if change == 'cancelled':
+                workers = [thread for thread in threading.enumerate()
+                           if thread.name == 'nullion-manual-cron-selected']
+                worker, = workers
+                assert cancel_manual_cron_background_run(conversation_id='web:selected',
+                    task_group_id='scheduled-budget-turn-1') == 1
+            if change == 'history_busy':
+                blocker = sqlite3.connect(chat_store._default_db_path())
+                blocker.execute('BEGIN IMMEDIATE')
+        if blocker is not None:
+            try:
+                deadline = time.monotonic() + 5
+                outbox = publication_path(runtime.checkpoint_path)
+                while True:
+                    if outbox.exists():
+                        with sqlite3.connect(outbox.as_uri() + '?mode=ro', uri=True) as store:
+                            ready = store.execute("SELECT 1 FROM delivery_outbox WHERE group_id=? "
+                                "AND json_extract(payload,'$.status')='pending' "
+                                "AND json_extract(payload,'$.retry_at')>0",
+                                (f'scheduled-continuation-{ident}',)).fetchone()
+                            if ready:
+                                assert web_cron_publication_pending(runtime.checkpoint_path, job_id=job.id) is False
+                                break
+                    assert time.monotonic() < deadline, 'The notice was not deferred after the history write failed'
+                    time.sleep(.02)
+            finally:
+                blocker.close()
+        if change == 'cancelled':
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+            assert client.get('/api/chat/history/web:selected?sync_runtime=1').json()['messages'] == []
+            assert crons.get_cron(job.id).last_result == 'ok'
+            return
         deadline = time.monotonic()+5
         notices = []
         while time.monotonic() < deadline:
@@ -208,4 +254,9 @@ def test_task_changed_after_queue_delivers_the_terminal_notice_without_executing
                 break
             time.sleep(.02)
         assert len(notices) == 1, history
-        assert crons.get_cron(job.id).enabled
+        assert 'Selected value: 7.' not in notices[0]['text']
+        assert not (notices[0].get('metadata') or {}).get('artifacts')
+        assert client.get('/api/chat/history/web:replacement?sync_runtime=1').json()['messages'] == []
+        current = crons.get_cron(job.id)
+        assert current.enabled and current.task == job.task and current.delivery_target == job.delivery_target
+        assert current.schedule == job.schedule and current.last_run == job.last_run and current.last_result == job.last_result

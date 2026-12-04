@@ -640,6 +640,41 @@ def test_browser_answer_preservation_incomplete_blocker_preserves_current_reques
     assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
 
 
+@pytest.mark.parametrize("different_control,navigation_status,different_tab,ready", [
+    (False, None, False, True),
+    (True, None, False, True),
+    (False, "completed", False, True),
+    (False, "failed", False, True),
+    (False, None, True, True),
+    (False, None, False, False),
+])
+def test_browser_select_failure_is_cleared_only_by_exact_retry_and_ready_read(
+    different_control, navigation_status, different_tab, ready,
+) -> None:
+    from nullion.response_sanitizer import _browser_form_action_failed
+
+    session = "original"
+    next_session = "other" if different_tab else session
+    rows = [ToolResult("failed", "browser_select_combobox", "failed", {
+        "session_id": session, "selection_id": "人数2",
+        "executed": False, "validation": {"code": "combobox_not_found"},
+    })]
+    if navigation_status:
+        navigation = {"session_id": session} if navigation_status == "completed" else {}
+        rows.append(ToolResult("navigation", "browser_navigate", navigation_status, navigation))
+    rows.extend([
+        ToolResult("selected", "browser_select_combobox", "completed", {
+            "session_id": next_session, "selection_id": "日付2" if different_control else "人数2",
+            "result": {"verified": True},
+        }),
+        ToolResult("read", "browser_extract_text", "completed", {
+            "session_id": next_session, "text": "残りの空席 19:30",
+            "observation_readiness": {"verified": ready},
+        }),
+    ])
+    assert _browser_form_action_failed(rows) == (different_control or bool(navigation_status) or different_tab or not ready)
+
+
 def test_browser_answer_preservation_extract_dump_repair_uses_task_relevant_extract_source() -> None:
     draft_reply = ("Source-backed points\n\n"
             "Source: https://portal.311.nyc.gov/article/?kanumber=KA-03486\n\n"

@@ -525,12 +525,17 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
         detail = "\n".join(detail_parts).strip() or "The current agent turn budget was reached."
         if extension_text:
             detail = f"{detail}{extension_text}"
+        copy = "Doctor saw this run hit its current limit before finishing. Choose how much more budget to grant for this same request."
+        if progress := _string(context.get('tool_limit_evidence')):
+            copy = f"{progress}\n\n{copy}"
         return ApprovalDisplay(
             label=AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
             detail=detail,
             title="🩺 Doctor recommends more tool budget",
-            copy="Doctor saw this run hit its current limit before finishing. Choose how much more budget to grant for this same request.",
+            copy=copy,
             is_web_request=source_label == "Source: Web",
+            choices=tuple(f"Continue at {multiplier}x" for multiplier in AGENT_TURN_LIMIT_EXTENSION_MULTIPLIERS)
+                    + ("Stop",),
         )
     label = approval_label_for_tool(tool_name)
     if tool_name == "delete_live_tracker":

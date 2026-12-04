@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
+
 from nullion.agent_orchestrator import (
     AgentOrchestrator,
     _BlockedToolRegistry,
@@ -849,6 +851,16 @@ def test_scheduler_mutation_recovery_unwraps_read_only_scope_without_base_regist
     assert retried is True
     assert toggle_calls == [{"all_current_workspace": True, "enabled": True}]
     assert [tool.tool_name for tool in result.tool_results][-1] == "toggle_cron"
+
+
+@pytest.mark.parametrize("tool_name", ["market_quote", "weather_forecast"])
+def test_unexecuted_call_with_argument_repair_is_not_terminal(tool_name: str) -> None:
+    failure = ToolResult("read", tool_name, "failed", {
+        "reason": "invalid_tool_arguments", "executed": False,
+        "recovery": {"kind": "correct_arguments", "retry_tool_name": tool_name,
+                     "argument_constraints": {"required": ["query"]}},
+    })
+    assert _terminal_tool_failure_text(failure) is None
 
 
 def test_weather_forecast_failure_is_terminal_after_bounded_retries() -> None:

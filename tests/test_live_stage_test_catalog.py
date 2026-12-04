@@ -20,9 +20,9 @@ def policy():
 def test_complete_inventory_preserves_parameterized_cases_and_execution_types():
     result=catalog.build_catalog()
     summary=result['summary']
-    assert summary['expanded_cases']==307
-    assert sum(summary['categories'].values())==sum(summary['kinds'].values())==307
-    assert summary['kinds']==dict(live_workflow=284,saved_replay=14,
+    assert summary['expanded_cases']==316
+    assert sum(summary['categories'].values())==sum(summary['kinds'].values())==316
+    assert summary['kinds']==dict(live_workflow=293,saved_replay=14,
                                  local_harness=9,aggregate_entry_point=0)
     assert len({row['selector'] for row in result['tests']})==len(result['tests'])
     assert summary['api_scenarios']==75 and summary['web_catalogue_scenarios']==48
@@ -40,6 +40,10 @@ def test_complete_inventory_preserves_parameterized_cases_and_execution_types():
         'tests/e2e/test_live_stage_web_pdf_flow.py::test_live_web_code_mode_recalls_original_pdf_with_native_reference_receipt')
     assert (code_recall['category'],code_recall['kind'],code_recall['variants'])==('context','live_workflow',1)
     assert 'NULLION_LIVE_CODEMODE_RECALL_SOURCE' in code_recall['gates']
+    native_form = next(row for row in result['tests'] if row['selector'] ==
+        'tests/e2e/test_live_stage_web_batched_research.py::test_live_native_form_action_captures_verified_rows_in_one_program')
+    assert (native_form['category'], native_form['kind'], native_form['variants']) == ('browser', 'live_workflow', 1)
+    assert 'NULLION_LIVE_BOUNDED_COMPARISON_SOURCE' in native_form['gates']
 
 
 def test_inventory_does_not_import_app_probes_or_live_test_modules(monkeypatch):
@@ -101,7 +105,7 @@ def test_all_consolidated_workflows_execute_the_extra_assertions_once():
 def test_category_and_smoke_queries_only_print_valid_reviewed_selectors(capsys):
     catalog.main(['--category','browser','--json'])
     data=json.loads(capsys.readouterr().out)
-    assert data['selected_cases']==26
+    assert data['selected_cases']==27
     assert all(row['category']=='browser' for row in data['tests'])
     catalog.main(['--set','smoke','--selectors'])
     selectors=capsys.readouterr().out.splitlines()
@@ -119,6 +123,7 @@ def test_inventory_counts_match_real_pytest_collection_without_running_workflows
     scenarios,_=catalog.scenario_definitions(catalog.ROOT)
     env={**os.environ,'NULLION_LIVE_STAGE_E2E':'0','NULLION_RUN_E2E':'0',
          'NULLION_LIVE_SCENARIOS':','.join(scenarios)}
+    env.pop('NULLION_APP_REPO', None)
     files=[str(path.relative_to(catalog.ROOT)) for path in
            sorted((catalog.ROOT/'tests/e2e').glob('test_live_stage*.py'))]
     result=subprocess.run([sys.executable,'-m','pytest','--collect-only','--verbosity=-1',

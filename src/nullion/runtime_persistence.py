@@ -42,6 +42,8 @@ from nullion.policy import BoundaryKind, BoundaryPolicyRule, PolicyMode
 from nullion.progress import ProgressState, ProgressUpdate
 from nullion.reminders import ReminderRecord
 from nullion.suspended_turns import SuspendedTurn
+from nullion.runtime_database_backup import backup_path_for as _backup_path_for
+from nullion.runtime_database_backup import rotate_runtime_backups as _rotate_runtime_store_backups
 from nullion.runtime_store import ConversationBranch, ConversationTurn, RuntimeStore
 from nullion.scheduler import ScheduleKind, ScheduledTask
 from nullion.secure_storage import load_or_create_fernet_key
@@ -62,7 +64,6 @@ from nullion.task_frames import (
 
 RUNTIME_STORE_FORMAT_VERSION = 1
 SUPPORTED_RUNTIME_STORE_FORMAT_VERSIONS = frozenset({RUNTIME_STORE_FORMAT_VERSION})
-RUNTIME_STORE_BACKUP_DEPTH = 3
 RUNTIME_SQLITE_MEASURE_ENABLED = os.environ.get("NULLION_SQLITE_MEASURE", "").lower() in {"1", "true", "yes"}
 RUNTIME_SQLITE_SLOW_MS = float(os.environ.get("NULLION_SQLITE_SLOW_MS", "250"))
 RUNTIME_CHECKPOINT_SLOW_MS = float(os.environ.get("NULLION_RUNTIME_CHECKPOINT_SLOW_MS", "1500"))
@@ -158,6 +159,17 @@ def runtime_store_file_lock(path: str | Path, *, timeout_seconds: float | None =
         yield
 
 
+@contextmanager
+def runtime_store_replacement_lock(path: str | Path):
+    """Keep independent SQLite writers off the database during a file swap."""
+
+    target = Path(path).expanduser().resolve()
+    # Recovery takes the checkpoint lock first. Independent writers take only
+    # this lock so normal checkpoint preparation cannot delay their transaction.
+    with _runtime_store_file_lock(target.with_name(f"{target.name}.replacement")):
+        yield
+
+
 RUNTIME_SQLITE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
 
 _BUILDER_PROPOSAL_FALLBACK_CREATED_AT = datetime.fromtimestamp(0, tz=UTC)
@@ -205,6 +217,8 @@ def _record_identity(record: object) -> str:
 
 
 def _merge_list_records(current: list, previous: list) -> None:
+    if not previous:
+        return
     seen = {_record_identity(item) for item in current}
     for item in previous:
         identity = _record_identity(item)
@@ -477,7 +491,12 @@ _SQLITE_RUNTIME_TABLES: dict[str, str] = {
     "conversation_ingress_ids": "conversation_events",
     "conversation_events": "conversation_events",
 }
-_SQLITE_APPEND_ONLY_COLLECTIONS = frozenset({"conversation_events"})
+_CONVERSATION_STATE_COLLECTIONS = frozenset({
+    "conversation_turns", "conversation_branches", "conversation_heads",
+    "conversation_commits", "conversation_ingress_ids",
+})
+_SQLITE_APPEND_ONLY_COLLECTIONS = _CONVERSATION_STATE_COLLECTIONS | {"conversation_events"}
+_OPEN_CONVERSATION_TURN_STATES = frozenset({"accepted", "running", "in_progress"})
 
 _SQLITE_TABLE_NAMES = tuple(dict.fromkeys(_SQLITE_RUNTIME_TABLES.values()))
 _SQLITE_RUNTIME_COLLECTIONS_BY_TABLE = {
@@ -1809,11 +1828,6 @@ def _deserialize_conversation_ingress_ids(payload: dict[str, object]) -> tuple[s
 
 
 
-def _backup_path_for(target: Path, generation: int) -> Path:
-    suffix = ".bak" if generation == 0 else f".bak.{generation}"
-    return target.with_name(f"{target.name}{suffix}")
-
-
 def _looks_like_sqlite_runtime_file(path: Path) -> bool:
     name = path.name.lower()
     return (
@@ -1881,23 +1895,6 @@ def _restore_candidate_for_token(target: Path, token: int | str) -> Path:
         raise FileNotFoundError(candidate)
     return candidate
 
-
-
-def _rotate_runtime_store_backups(target: Path) -> None:
-    for generation in range(RUNTIME_STORE_BACKUP_DEPTH - 1, -1, -1):
-        source = _backup_path_for(target, generation)
-        if not source.exists():
-            continue
-        if generation == RUNTIME_STORE_BACKUP_DEPTH - 1:
-            try:
-                source.unlink()
-            except FileNotFoundError:
-                pass
-            continue
-        try:
-            source.replace(_backup_path_for(target, generation + 1))
-        except FileNotFoundError:
-            continue
 
 
 def _sqlite_runtime_ddl() -> str:
@@ -2236,23 +2233,67 @@ def _validate_sqlite_runtime_row(collection: str, decoded: dict[str, object]) ->
     _runtime_store_from_payload(payload)
 
 
-def _snapshot_runtime_sqlite(target: Path) -> None:
-    """Publish a committed SQLite snapshot even when auxiliary stores write."""
-    temporary = target.with_name(f".{target.name}.backup-{uuid4().hex}.tmp")
-    deadline = perf_counter() + 15
+def _encode_sqlite_history_snapshot(target: Path, store: RuntimeStore) -> dict[str, dict[str, str]]:
+    # Take the local rows only for the read comparison. The checkpoint builds
+    # and encodes its final payload separately after merging durable changes.
+    history = {
+        "events": map(_serialize_event, store.list_events()),
+        "audit_records": map(_serialize_audit, store.list_audit_records()),
+        "conversation_events": list(store.conversation_events),
+    }
+    return {
+        collection: {
+            _sqlite_collection_item_key(collection, index, row):
+                _encode_sqlite_runtime_payload(collection, target, row)
+            for index, row in enumerate(rows)
+        }
+        for collection, rows in history.items()
+    }
 
-    def progress(_status, _remaining, _total):
-        if perf_counter() > deadline:
-            raise TimeoutError("Runtime database backup could not obtain a consistent snapshot in time.")
 
-    try:
-        with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
-            with closing(sqlite3.connect(str(temporary))) as destination:
-                source.backup(destination, pages=256, progress=progress, sleep=0.05)
-        _rotate_runtime_store_backups(target)
-        temporary.replace(_backup_path_for(target, 0))
-    finally:
-        temporary.unlink(missing_ok=True)
+def _conversation_head_is_stale(current, previous_turn_id, read_turn):
+    if current is None:
+        return bool(previous_turn_id)
+    if current.turn_id == previous_turn_id or current.parent_turn_id == previous_turn_id:
+        return False
+    ancestor = read_turn(previous_turn_id) if previous_turn_id else None
+    if ancestor and _parse_dt(ancestor.get("created_at")) > current.created_at:
+        return True
+    for _ in range(64):
+        if not ancestor:
+            break
+        if ancestor.get("turn_id") == current.turn_id:
+            return True
+        parent = ancestor.get("parent_turn_id")
+        ancestor = read_turn(parent) if parent else None
+    return False
+
+
+def _merge_conversation_checkpoint_row(conn, store, target, collection, current_raw, previous_raw):
+    """Protect newer scoped writes when an older process checkpoints its store."""
+    current, previous = json.loads(current_raw), json.loads(previous_raw)
+    if collection == "conversation_turns":
+        if current["status"] in _OPEN_CONVERSATION_TURN_STATES and previous.get("status") not in _OPEN_CONVERSATION_TURN_STATES:
+            return previous_raw
+    elif collection == "conversation_branches":
+        if current["status"] == "active" and previous.get("status") != "active":
+            return previous_raw
+    elif collection == "conversation_heads":
+        def read_turn(turn_id):
+            row = conn.execute(
+                "SELECT payload FROM conversation_events WHERE collection='conversation_turns' AND item_key=?",
+                (turn_id,),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+        active = store.get_conversation_turn(current.get("active_turn_id"))
+        if _conversation_head_is_stale(active, previous.get("active_turn_id"), read_turn):
+            return previous_raw
+    else:
+        field = "idempotency_keys" if collection == "conversation_commits" else "ingress_ids"
+        current[field] = sorted(set(current[field]) | set(previous.get(field) or ()))
+        return _encode_sqlite_runtime_payload(collection, target, current)
+    return current_raw
 
 
 def _save_runtime_store_sqlite(
@@ -2270,6 +2311,11 @@ def _save_runtime_store_sqlite(
         merge_started_at = perf_counter()
         # Unreadable encrypted memory must never be replaced by a stale/empty snapshot.
         verified_memory = read_persisted_memory_entries(target)
+        matching_history = None
+        try:
+            matching_history = _encode_sqlite_history_snapshot(target, store)
+        except (TypeError, ValueError, RuntimeError):
+            logger.debug("Runtime history comparison unavailable; using full merge", exc_info=True)
         try:
             previous_store = _load_runtime_store_sqlite_collections(
                 target,
@@ -2294,6 +2340,7 @@ def _save_runtime_store_sqlite(
                     "preferences",
                     "environment_facts",
                 ),
+                matching_history=matching_history,
             )
             if verified_memory is not None:
                 previous_store.user_facts.clear()
@@ -2310,12 +2357,6 @@ def _save_runtime_store_sqlite(
     payload = payload if payload is not None and not merged_previous else build_runtime_store_payload(store)
     payload_ms = (perf_counter() - payload_started_at) * 1000
     target.parent.mkdir(parents=True, exist_ok=True)
-    backup_ms = 0.0
-    if target.exists():
-        backup_started_at = perf_counter()
-        _snapshot_runtime_sqlite(target)
-        backup_ms = (perf_counter() - backup_started_at) * 1000
-
     now = datetime.now(UTC).isoformat()
     # Encoding can traverse large tool histories and encrypted memory. Finish
     # it before acquiring a SQLite write transaction so readers remain usable.
@@ -2356,9 +2397,20 @@ def _save_runtime_store_sqlite(
             }
             stale_keys = (set() if collection in _SQLITE_APPEND_ONLY_COLLECTIONS
                           else set(existing_rows) - set(encoded_rows))
-            changed_rows = [(collection, item_key, row_payload, now)
-                for item_key, row_payload in encoded_rows.items()
-                if existing_rows.get(item_key) != row_payload]
+            changed_rows = []
+            for item_key, row_payload in encoded_rows.items():
+                previous = existing_rows.get(item_key)
+                if previous == row_payload:
+                    continue
+                if previous is not None and collection in _CONVERSATION_STATE_COLLECTIONS:
+                    try:
+                        row_payload = _merge_conversation_checkpoint_row(
+                            conn, store, target, collection, row_payload, previous,
+                        )
+                    except (TypeError, ValueError, KeyError):
+                        logger.debug("Could not reconcile existing %s row", collection, exc_info=True)
+                if row_payload != previous:
+                    changed_rows.append((collection, item_key, row_payload, now))
             if collection in {"scheduled_tasks", "reminders"}:
                 # The current DB pair owns native reminder state, including
                 # deletion tombstones and delivery claims. A snapshot may have
@@ -2388,12 +2440,11 @@ def _save_runtime_store_sqlite(
     total_ms = (perf_counter() - started_at) * 1000
     if total_ms >= RUNTIME_CHECKPOINT_SLOW_MS:
         logger.warning(
-            "runtime checkpoint phase timing path=%s total_ms=%.1f merge_ms=%.1f payload_ms=%.1f backup_ms=%.1f sqlite_write_ms=%.1f records=%s merge_existing=%s",
+            "runtime checkpoint phase timing path=%s total_ms=%.1f merge_ms=%.1f payload_ms=%.1f sqlite_write_ms=%.1f records=%s merge_existing=%s",
             target.name,
             total_ms,
             merge_ms,
             payload_ms,
-            backup_ms,
             sqlite_write_ms,
             record_count,
             merge_existing,
@@ -2401,7 +2452,7 @@ def _save_runtime_store_sqlite(
     return target
 
 
-def _conversation_checkpoint_state_rows(store, conversation_id, conn, terminal_turn_ids=()):
+def _conversation_checkpoint_state_rows(store, conversation_id, conn, receipt_turn_ids=()):
     """Snapshot one current thread without scanning unrelated runtime history."""
     def persisted(collection, identity):
         table = _SQLITE_RUNTIME_TABLES[collection]
@@ -2449,8 +2500,8 @@ def _conversation_checkpoint_state_rows(store, conversation_id, conn, terminal_t
         seen_turns.add(turn.turn_id)
         payload = _serialize_conversation_turn(turn)
         previous = persisted("conversation_turns", turn.turn_id)
-        if (previous and payload["status"] in {"accepted", "running", "in_progress"}
-                and previous.get("status") not in {"accepted", "running", "in_progress"}):
+        if (previous and payload["status"] in _OPEN_CONVERSATION_TURN_STATES
+                and previous.get("status") not in _OPEN_CONVERSATION_TURN_STATES):
             payload = previous
         rows.append(("conversation_turns", payload))
         if turn.branch_id in seen_branches:
@@ -2464,9 +2515,9 @@ def _conversation_checkpoint_state_rows(store, conversation_id, conn, terminal_t
                 payload = previous
             rows.append(("conversation_branches", payload))
 
-    # A terminal reply may belong to a detached approval continuation while
-    # the active head points to a newer request.
-    for identity in terminal_turn_ids:
+    # Queued receipts may include finished turns on several branches. Save each
+    # turn with its reply even when the active head has already moved on.
+    for identity in receipt_turn_ids:
         append_turn_state(store.get_conversation_turn(identity))
     head = store.get_conversation_head(conversation_id)
     if not head or not head.get("active_turn_id"):
@@ -2475,22 +2526,9 @@ def _conversation_checkpoint_state_rows(store, conversation_id, conn, terminal_t
     if current is None or current.conversation_id != conversation_id:
         return rows
     previous_head = persisted("conversation_heads", conversation_id)
-    stale_head = False
-    if previous_head and previous_head.get("active_turn_id") != current.turn_id:
-        previous_turn = persisted("conversation_turns", previous_head.get("active_turn_id"))
-        if current.parent_turn_id != previous_head.get("active_turn_id"):
-            if previous_turn and _parse_dt(previous_turn.get("created_at")) > current.created_at:
-                # A late writer may append evidence, but cannot rewind the thread.
-                stale_head = True
-            ancestor = previous_turn
-            for _ in range(64):
-                if not ancestor:
-                    break
-                if ancestor.get("turn_id") == current.turn_id:
-                    stale_head = True
-                    break
-                parent = ancestor.get("parent_turn_id")
-                ancestor = persisted("conversation_turns", parent) if parent else None
+    stale_head = bool(previous_head and _conversation_head_is_stale(
+        current, previous_head.get("active_turn_id"), lambda turn_id: persisted("conversation_turns", turn_id),
+    ))
     if not stale_head:
         rows.append(("conversation_heads", _serialize_conversation_head(conversation_id, head)))
     seen = set()
@@ -2783,6 +2821,9 @@ def _commit_ordinary_approval_decision(store, path, expected, decide, *, reconsi
                             "audit_records": [_serialize_audit(record) for record in staged.audit_records]}
                     if (turn := staged.get_suspended_turn(identity)) is not None and turn != saved:
                         rows["suspended_turns"] = [_serialize_suspended_turn(turn)]
+                    elif saved is not None and turn is None:
+                        conn.execute(f"DELETE FROM {suspended_table} WHERE collection=? AND item_key=?",
+                                     ("suspended_turns", identity))
                     for collection, serialize, _ in _APPROVAL_DECISION_COLLECTIONS:
                         durable = durable_collections[collection]
                         table = _SQLITE_RUNTIME_TABLES[collection]
@@ -2917,6 +2958,28 @@ def checkpoint_research_budget_decision(
     return approval, retired_turn
 
 
+def _encode_runtime_event_rows(target, events, audit_records, now):
+    rows = [("events", event.event_id,
+             _encode_sqlite_runtime_payload("events", target, _serialize_event(event)), now)
+            for event in events]
+    audit_rows = [("audit_records", record.record_id,
+                   _encode_sqlite_runtime_payload("audit_records", target, _serialize_audit(record)), now)
+                  for record in audit_records]
+    return rows, audit_rows
+
+
+def _write_runtime_event_rows(conn, rows, audit_rows):
+    for table, batch in (("runtime_events", rows), ("runtime_audit_records", audit_rows)):
+        if batch:
+            conn.executemany(
+                f"INSERT OR REPLACE INTO {table} (collection,item_key,payload,updated_at) "
+                f"SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM {table} "
+                "WHERE collection=? AND item_key=? AND payload IS ?)",
+                [(collection, key, payload, updated_at, collection, key, payload)
+                 for collection, key, payload, updated_at in batch],
+            )
+
+
 def checkpoint_runtime_events(store: RuntimeStore, path: str | Path, events: Iterable[Event],
                               *, audit_records: Iterable[AuditRecord] = (), timeout_seconds: float = 0.1) -> Path:
     """Persist exact audit events without serializing unrelated runtime state."""
@@ -2924,13 +2987,7 @@ def checkpoint_runtime_events(store: RuntimeStore, path: str | Path, events: Ite
     if not _is_sqlite_runtime_path(target):
         return save_runtime_store(store, target, merge_existing=True)
     deadline = perf_counter() + max(0.0, timeout_seconds)
-    now = datetime.now(UTC).isoformat()
-    rows = [("events", event.event_id,
-             _encode_sqlite_runtime_payload("events", target, _serialize_event(event)), now)
-            for event in events]
-    audit_rows = [("audit_records", record.record_id,
-                   _encode_sqlite_runtime_payload("audit_records", target, _serialize_audit(record)), now)
-                  for record in audit_records]
+    rows, audit_rows = _encode_runtime_event_rows(target, events, audit_records, datetime.now(UTC).isoformat())
     if not rows and not audit_rows:
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2938,11 +2995,7 @@ def checkpoint_runtime_events(store: RuntimeStore, path: str | Path, events: Ite
             sqlite_connection(str(target), timeout=max(0.0, deadline-perf_counter())) as conn:
         conn.executescript(_sqlite_runtime_ddl())
         conn.execute("BEGIN IMMEDIATE")
-        conn.executemany("INSERT OR REPLACE INTO runtime_events "
-                         "(collection,item_key,payload,updated_at) VALUES (?,?,?,?)", rows)
-        if audit_rows:
-            conn.executemany("INSERT OR REPLACE INTO runtime_audit_records "
-                "(collection,item_key,payload,updated_at) VALUES (?,?,?,?)", audit_rows)
+        _write_runtime_event_rows(conn, rows, audit_rows)
         conn.commit()
     return target
 
@@ -2982,6 +3035,8 @@ def checkpoint_runtime_conversation_events(
     allow_pending_previous: bool = False,
     expected_source: dict[str, object] | None = None,
     new_event_only: bool = False,
+    events: Iterable[Event] = (),
+    audit_records: Iterable[AuditRecord] = (),
 ) -> Path:
     target = Path(path)
     started_at = perf_counter()
@@ -3023,6 +3078,7 @@ def checkpoint_runtime_conversation_events(
                 durable.add_conversation_event(row)
             return save_runtime_store(durable, target, merge_existing=True)
     now = datetime.now(UTC).isoformat()
+    event_rows, audit_rows = _encode_runtime_event_rows(target, events, audit_records, now)
     encoded_rows = [
         (
             "conversation_events",
@@ -3076,6 +3132,7 @@ def checkpoint_runtime_conversation_events(
                 "SELECT 1 FROM conversation_events WHERE collection = 'conversation_events' AND item_key = ?",
                 (rows[-1]["event_id"],)).fetchone():
             raise ConversationEventConflict
+        _write_runtime_event_rows(conn, event_rows, audit_rows)
         conn.execute(
             "INSERT OR REPLACE INTO runtime_meta (key, value) VALUES (?, ?)",
             ("format_version", str(RUNTIME_STORE_FORMAT_VERSION)),
@@ -3104,14 +3161,14 @@ def checkpoint_runtime_conversation_events(
                     changed_rows,
                 )
         if conversation_id:
-            terminal_turn_ids = tuple(dict.fromkeys(
+            receipt_turn_ids = tuple(dict.fromkeys(
                 row["turn_id"] for index, row in enumerate(rows)
                 if row.get("conversation_id") == conversation_id and row.get("event_type") == "conversation.chat_turn"
-                and row.get("history_state") == "terminal" and isinstance(row.get("turn_id"), str)
+                and isinstance(row.get("turn_id"), str)
                 and _sqlite_collection_item_key("conversation_events", index, row) in changed_event_keys
             ))
             for collection, payload in _conversation_checkpoint_state_rows(
-                store, conversation_id, conn, terminal_turn_ids,
+                store, conversation_id, conn, receipt_turn_ids,
             ):
                 identity = _sqlite_collection_item_key(collection, 0, payload)
                 encoded = _encode_sqlite_runtime_payload(collection, target, payload)
@@ -3147,6 +3204,7 @@ def _load_runtime_store_sqlite_payload(
     collections: tuple[str, ...],
     *,
     timing_operation: str,
+    matching_history: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, object]:
     source = Path(path)
     started_at = perf_counter()
@@ -3166,6 +3224,7 @@ def _load_runtime_store_sqlite_payload(
             payload["format_version"] = int(version_row["value"])
         for collection in collections:
             table_name = _SQLITE_RUNTIME_TABLES[collection]
+            known_content = matching_history.get(collection, {}) if matching_history else {}
             order_clause = (
                 "json_extract(payload, '$.created_at'), rowid"
                 if collection == "conversation_events"
@@ -3180,6 +3239,10 @@ def _load_runtime_store_sqlite_payload(
             for row in rows:
                 try:
                     raw_payload = str(row["payload"])
+                    # Keys may be reused for revisions to a single record.
+                    # Only the exact SQLite payload can bypass hydration.
+                    if known_content.get(row["item_key"]) == raw_payload:
+                        continue
                     if (collection in _ENCRYPTED_SQLITE_COLLECTIONS and memory_cipher is None
                             and raw_payload.startswith(_ENCRYPTED_RUNTIME_MEMORY_PREFIX)):
                         memory_cipher = _runtime_memory_cipher_for(source)
@@ -3217,11 +3280,17 @@ def _load_runtime_store_sqlite(path: str | Path) -> RuntimeStore:
     return store
 
 
-def _load_runtime_store_sqlite_collections(path: str | Path, collections: tuple[str, ...]) -> RuntimeStore:
+def _load_runtime_store_sqlite_collections(
+    path: str | Path,
+    collections: tuple[str, ...],
+    *,
+    matching_history: Mapping[str, Mapping[str, str]] | None = None,
+) -> RuntimeStore:
     payload = _load_runtime_store_sqlite_payload(
         path,
         collections,
         timing_operation="load-merge",
+        matching_history=matching_history,
     )
     return _runtime_store_from_payload(payload)
 
@@ -3323,22 +3392,24 @@ def save_runtime_store(
                     and "file is not a database" not in error_text
                 ):
                     raise
-                auxiliary_source: Path | None = None
-                if target.exists():
-                    backup = target.with_name(
-                        f"{target.name}.corrupt-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
-                    )
-                    shutil.move(str(target), str(backup))
-                    auxiliary_source = backup
-                    logger.error("Runtime SQLite checkpoint was corrupt; moved aside to %s", backup)
-                saved_target = _save_runtime_store_sqlite(store, target, merge_existing=False, payload=payload)
-                restore_sources = [
-                    source
-                    for source in (auxiliary_source, *_runtime_auxiliary_backup_candidates(target))
-                    if source is not None
-                ]
-                restore_sqlite_auxiliary_rows_from_candidates(restore_sources, saved_target)
-                return saved_target
+                with runtime_store_replacement_lock(target):
+                    auxiliary_source: Path | None = None
+                    if target.exists():
+                        database = target.resolve()
+                        backup = target.with_name(
+                            f"{target.name}.corrupt-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+                        )
+                        shutil.move(str(database), str(backup))
+                        auxiliary_source = backup
+                        logger.error("Runtime SQLite checkpoint was corrupt; moved aside to %s", backup)
+                    saved_target = _save_runtime_store_sqlite(store, target, merge_existing=False, payload=payload)
+                    restore_sources = [
+                        source
+                        for source in (auxiliary_source, *_runtime_auxiliary_backup_candidates(target))
+                        if source is not None
+                    ]
+                    restore_sqlite_auxiliary_rows_from_candidates(restore_sources, saved_target)
+                    return saved_target
     with _runtime_store_file_lock(target):
         previous_payload = target.read_text(encoding="utf-8") if target.exists() else None
         merged_previous = False
@@ -3559,10 +3630,12 @@ def restore_runtime_store_backup(path: str | Path, *, generation: int | str = 0)
         if integrity not in {None, "ok"}:
             raise ValueError(f"Runtime backup failed integrity check: {backup_target.name} ({integrity})")
 
-        temp_target = target.with_name(f"{target.name}.restore.tmp")
+        database = target.resolve() if _is_sqlite_runtime_path(target) else target
+        temp_target = database.with_name(f"{database.name}.restore.tmp")
         try:
             temp_target.write_bytes(backup_target.read_bytes())
-            temp_target.replace(target)
+            with runtime_store_replacement_lock(target):
+                temp_target.replace(database)
         except Exception:
             if temp_target.exists():
                 temp_target.unlink()
@@ -3589,6 +3662,7 @@ __all__ = [
     "save_runtime_store",
     "load_runtime_store",
     "runtime_store_file_lock",
+    "runtime_store_replacement_lock",
     "restore_sqlite_auxiliary_rows",
     "restore_sqlite_auxiliary_rows_from_candidates",
     "migrate_runtime_store_payload",

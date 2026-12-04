@@ -20,6 +20,10 @@ ISSUES = {
     'review_timeout': 'The final review timed out, so completion could not be confirmed.',
     'review_unavailable': 'The final review was unavailable, so completion could not be confirmed.',
     'delivery_failed': 'The result could not be delivered.',
+    'file_not_created': 'The run did not create a required report file.',
+    'file_not_verified': 'A report file was created, but the required attachments could not all be verified for delivery.',
+    'file_stage_unknown': 'The required report files could not be confirmed for delivery.',
+    'partial_delivered': 'The report was delivered. Some required work could not be confirmed.',
     'interrupted': 'The worker stopped before recording a completed result.',
     'incomplete': 'The check did not produce a verified, complete outcome. No more specific cause was recorded.',
 }
@@ -57,15 +61,15 @@ def cron_notice(job, facts: dict, *, label: str, schedule: str, last_success: st
     failed = int(facts.get('consecutive_failures',0))
     empty = int(facts.get('consecutive_no_matches',0))
     timing = scheduled_check_summary(facts, next_check)
-    if failed >= facts.get('doctor_failure_streak_limit', limit):
+    if (failed >= facts.get('doctor_failure_streak_limit', limit)
+            and facts.get('last_delivery_succeeded') is not True and facts.get('state') != 'running'):
         kind='failure';episode=facts.get('failure_since')
-        review_unavailable = facts.get('last_issue') in {'review_timeout', 'review_unavailable'}
-        summary = (f'"{label}" has not reached verified completion in its last {failed} runs.' if review_unavailable else
-            f'"{label}" could not complete its last {failed} checks, so its current result is unknown.')
-        if review_unavailable and facts.get('last_delivery_succeeded') is True:
-            summary += ' The latest result was delivered, but its final review is unconfirmed.'
+        issue = facts.get('last_issue')
+        review_unavailable = issue in {'review_timeout', 'review_unavailable'}
+        summary = f'"{label}" sent no output in its last {failed} checks.'
         advice = ('The review needs a successful retry before completion can be confirmed. Source access may still have separate limitations.'
             if review_unavailable else
+            '' if issue in {'partial_delivered', 'file_not_created', 'file_not_verified', 'file_stage_unknown'} else
             'No repair has been confirmed. Review its source access, permissions, and task settings if the problem continues.')
         if facts.get('state') == 'running' and not review_unavailable:
             advice = ''
@@ -107,7 +111,8 @@ def sync_cron_doctor_action(runtime, job, facts: dict, notice: CronNotice | None
                 and action.get('status') in {'pending','in_progress'}):
             reason = ('The scheduled task or its Doctor monitoring was disabled.' if not job.enabled or not facts.get('notifications_enabled') else
                       'The scheduled task requirements or delivery route changed.' if details.get('cron_scope')!=scope else
-                      'A later scheduled check completed successfully.' if facts.get('last_outcome') in {'match','no_match','succeeded'} else None)
+                      'A later scheduled check completed successfully.' if facts.get('last_outcome') in {'match','no_match','succeeded'} else
+                      'A later scheduled check delivered output.' if facts.get('last_delivery_succeeded') is True else None)
             if reason:
                 runtime.cancel_doctor_action(action['action_id'],reason=reason)
                 changed=True

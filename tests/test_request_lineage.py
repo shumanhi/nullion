@@ -114,6 +114,33 @@ def test_replacement_goal_keeps_linked_receipt_facts_without_restoring_the_old_g
     assert not context.get('original_request','').startswith('Analyze')
 
 
+@pytest.mark.parametrize("current", ["background_follow_up", "continue"])
+def test_new_related_research_keeps_prior_results_without_inheriting_their_goal(current):
+    from nullion.request_lineage import execution_request
+
+    store, turn, rows = fixture()
+    first = store.get_conversation_turn("root")
+    first.user_message = "この展示はまだ開催されていますか？"
+    rows[0]["assistant_reply"] = "対象の展示は終了しました。"
+    next_request = "同じような別の展示も探して。"
+    if current == "background_follow_up":
+        turn.parent_turn_id = "root"
+        turn.disposition = D.BACKGROUND_FOLLOW_UP
+        turn.user_message = next_request
+    else:
+        related = store.get_conversation_turn("units")
+        related.disposition = D.BACKGROUND_FOLLOW_UP
+        related.user_message = next_request
+        turn.user_message = "入場料も教えてください。"
+    selected = selected_request_context(store, turn, "workspace-a")
+    assert selected["original_request"] == next_request
+    assert selected["turns"][0]["context_only"] is True
+    assert selected["turns"][0]["assistant"] == "対象の展示は終了しました。"
+    assert "required_outcomes" not in selected and not selected.get("goal_replaced")
+    goal = execution_request({"selected_request_context": selected}, turn.user_message)
+    assert goal.startswith(next_request) and first.user_message not in goal
+
+
 def test_recovery_references_are_post_reset_owned_bounded_and_never_goals():
     store, turn, rows = fixture()
     rows.extend([

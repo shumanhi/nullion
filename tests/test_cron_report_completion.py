@@ -310,7 +310,8 @@ def test_cron_management_tools_persist_and_update_attachment_contract(tmp_path, 
 def test_provider_stream_preserves_completion_status_and_reasoning_usage(monkeypatch, status):
     from nullion import model_clients
     terminal = {'status': status, 'incomplete_details': {'reason': 'max_output_tokens'},
-                'usage': {'output_tokens': 1400, 'output_tokens_details': {'reasoning_tokens': 1400}}}
+                'usage': {'input_tokens': 3200, 'input_tokens_details': {'cached_tokens': 2048},
+                          'output_tokens': 1400, 'output_tokens_details': {'reasoning_tokens': 1400}}}
     class Response:
         status_code = 200
         reason_phrase = 'OK'
@@ -336,6 +337,7 @@ def test_provider_stream_preserves_completion_status_and_reasoning_usage(monkeyp
     assert reply['completion']['status'] == status
     assert reply['completion']['reason'] == 'max_output_tokens'
     assert reply['completion']['usage']['reasoning_tokens'] == 1400
+    assert reply['completion']['usage']['cached_input_tokens'] == 2048
     assert reply['content'] == []
 
 
@@ -403,3 +405,33 @@ def test_html_timeout_retries_same_evidence_once_with_bounded_budget(monkeypatch
     traces = [item for item in result['cron_artifact_review_attempts'] if item['phase'] == phase]
     assert [item['attempt'] for item in traces] == [1, 2]
     assert [item['status'] for item in traces] == ['error', 'accepted' if recovers else 'error']
+
+
+def test_partial_fact_repair_keeps_valid_native_evidence_and_never_closes_run():
+    from nullion.cron_delivery import _bind_recovered_cron_facts
+    from nullion.request_outcomes import apply_scope
+    from nullion.tools import ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec('email_read', 'Read a message', ToolRiskLevel.LOW,
+                               ToolSideEffectClass.READ, False, 5), lambda invocation: None)
+    outcomes = apply_scope({}, {'required_outcomes': [
+        {'id': 'deadline', 'kind': 'fact', 'description': 'Date de renouvellement'},
+        {'id': 'amount', 'kind': 'fact', 'description': 'Montant attendu'},
+        {'id': 'action', 'kind': 'action', 'description': 'Créer le rappel manquant'},
+    ]}, [])
+    workflow = SimpleNamespace(outcomes=outcomes, revision=0)
+    read = source_result()
+
+    def verify(outcome_id, value):
+        return {'id': outcome_id, 'status': 'verified', 'evidence': [{
+            'invocation_id': read.invocation_id, 'json_pointer': '/message/body',
+            'text_match': 'unique_substring', 'value': value}]}
+
+    assert _bind_recovered_cron_facts(workflow, [read], registry,
+        {'deadline': 'Date de renouvellement', 'amount': 'Montant attendu'},
+        [verify('deadline', '2028-04-09'), verify('amount', '85 USD'), verify('action', '45 USD')],
+        partial=True) is False
+    assert workflow.revision == 1
+    assert {key: row['status'] for key, row in workflow.outcomes.items()} == {
+        'deadline': 'verified', 'amount': 'pending', 'action': 'pending'}

@@ -1,10 +1,9 @@
 from __future__ import annotations
+from tests.e2e.test_scheduled_report_completion import telegram_boundary
 from tests.workflow_provider_protocol import workflow_provider_reply
-import asyncio
 import json
 import os
 import time
-from pathlib import Path
 from types import SimpleNamespace
 import pytest
 
@@ -80,19 +79,20 @@ def test_real_web_chat_recovers_failed_stream_and_keeps_plain_turns_fast(tmp_pat
 def test_real_cron_skips_review_and_telegram_uploads_produced_report_bytes(tmp_path,monkeypatch,instructions,failed_after_production):
     from nullion import crons
     from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
     from nullion.cron_delivery import (run_single_agent_cron_turn,run_cron_delivery_workflow,CronRunDeliveryCallbacks,
         cron_structured_result_block_reason,record_cron_delivery_chat_turn)
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.runtime_persistence import load_runtime_store
     from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass,ToolResult,_build_file_write_handler
-    from nullion.telegram_app import _deliver_reply
     monkeypatch.setenv('NULLION_HOME',str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE',str(tmp_path/'missing.env'))
     monkeypatch.setenv('NULLION_MEMORY_ENABLED','0')
     monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE','off')
+    monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path/'workspaces'))
     db=tmp_path/'runtime.db';monkeypatch.setattr(crons,'_RUNTIME_DB_PATH',db)
     runtime=bootstrap_persistent_runtime(db)
-    artifact=tmp_path/'report.html'
+    artifact=artifact_root_for_principal('telegram:123')/'report.html'
     html='<!doctype html><html><body><article style="background:green">AAA 20 +2%</article><article style="background:red">BBB 10 -2%</article></body></html>'
     job=crons.add_cron('Report','0 8 * * 1-5',instructions,artifact_delivery_options={
         'requires_attachment_delivery':True,'required_artifact_extensions':['.html'],
@@ -136,17 +136,10 @@ def test_real_cron_skips_review_and_telegram_uploads_produced_report_bytes(tmp_p
     registry.register(ToolSpec(name='file_write',description='Create report',risk_level=ToolRiskLevel.LOW,
         side_effect_class=ToolSideEffectClass.WRITE,requires_approval=False,timeout_seconds=2),
         _build_file_write_handler(workspace_root=tmp_path,allowed_roots=[tmp_path],include_principal_workspace=False))
-    uploads=[]
-    class Message:
-        chat=SimpleNamespace(id=123);message_id=1
-        async def reply_text(self,*a,**k): pass
-        async def reply_document(self,document,**kwargs):
-            uploads.append(document.read())
+    deliveries,send=telegram_boundary(monkeypatch)
     def run(job,conv,**kwargs):
         return run_single_agent_cron_turn(job,conv,label='Scheduled task',orchestrator=AgentOrchestrator(model_client=model),
             runtime=runtime,tool_registry=registry,settings=SimpleNamespace(enabled_skill_packs=()),model_client=model)
-    def send(job,channel,target,text):
-        asyncio.run(_deliver_reply(Message(),text,principal_id='telegram:123'));return True
     callbacks=CronRunDeliveryCallbacks(effective_channel=lambda j:'telegram',delivery_target=lambda j,c:'123',
         run_agent_turn=run,record_event=lambda *a,**k:None,
         block_reason=lambda result,text,artifacts:cron_structured_result_block_reason(result,text=text,artifacts=artifacts),
@@ -162,12 +155,13 @@ def test_real_cron_skips_review_and_telegram_uploads_produced_report_bytes(tmp_p
     assert not result.get('cron_report_failed'),result.get('reason')
     assert result['artifact_delivery_satisfied'] is True
     assert len(lookups)==1 and len(requests)==0
-    assert len(uploads)==1
+    uploaded, = deliveries
+    assert uploaded['bytes'] == artifact.read_bytes()
     from playwright.sync_api import sync_playwright
     with sync_playwright() as api:
         browser=api.chromium.launch()
         page=browser.new_page(viewport={'width':390,'height':844})
-        page.set_content(uploads[0].decode())
+        page.set_content(uploaded['bytes'].decode())
         assert page.locator('article').all_text_contents()==['AAA 20 +2%','BBB 10 -2%']
         assert page.locator('article').evaluate_all('cards => cards.map(c => getComputedStyle(c).backgroundColor)')==['rgb(0, 128, 0)','rgb(255, 0, 0)']
         assert page.locator('script').count()==0

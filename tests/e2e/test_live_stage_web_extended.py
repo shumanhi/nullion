@@ -7,7 +7,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import pytest
-from tests.e2e.test_live_stage_web_matrix import catalogue,live_web,_submit
+from tests.e2e.test_live_stage_web_matrix import catalogue, live_web, _submit, _submit_with_durable_tool_turn
 from tests.e2e.live_primary_assertions import record_primary_boundary
 
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_LIVE_STAGE_E2E')!='1',reason='Opt-in real stage Web acceptance')
@@ -41,7 +41,7 @@ def test_live_web_only_final_document_survives_delivery_and_reload(live_web):
 def test_live_web_missing_public_fact_is_explained_once_without_losing_findings(live_web):
     source=os.environ.get('NULLION_LIVE_BOUNDED_COMPARISON_SOURCE')
     if not source:pytest.skip('Controlled source required; example.com no longer publishes a heading')
-    response,turn,elapsed=_submit(live_web,
+    response,turn,elapsed=_submit_with_durable_tool_turn(live_web,
         'Read '+source+'/public-fact/ and tell me its main heading and the exact number of visitors it had yesterday. '
         'If the page does not publish that figure, say so clearly without inventing it. Do not create files.',timeout=240)
     text=response['text']
@@ -55,7 +55,7 @@ def test_live_web_missing_public_fact_is_explained_once_without_losing_findings(
 
 def test_live_web_compact_pdf_summary_keeps_heading_and_bullets_together(live_web):
     from pypdf import PdfReader
-    response, turn, elapsed = _submit(live_web,
+    response, turn, elapsed = _submit_with_durable_tool_turn(live_web,
         'Create one short, polished, single-page PDF report with the title "Project summary", '
         'a table listing Apollo 31, Artemis 22, and Voyager 17, then a "Recommendations" heading '
         'followed immediately by two short bullets: Prioritize Apollo. Review Voyager next week. '
@@ -74,7 +74,7 @@ def test_live_web_compact_pdf_summary_keeps_heading_and_bullets_together(live_we
 
 def test_live_web_dashboard_polling_during_generation_keeps_final_file_and_history(live_web):
     token=uuid4().hex[:10]; filename='status_poll_'+token+'.csv'
-    response,turn,elapsed=_submit(live_web,
+    response,turn,elapsed=_submit_with_durable_tool_turn(live_web,
         'Create one CSV named '+filename+' with columns Name and Value, and exactly these rows: '
         'Current 31 and Approved 17. Read back the created file, then attach only that final CSV.',
         timeout=150,poll_full_status=True)
@@ -97,7 +97,8 @@ def test_live_web_existing_filename_lookup_does_not_recreate_or_attach_input(liv
     made,created,_=_submit(live_web,'Create '+filename+' with the exact CSV content Name,Value followed by Cedar,37. Attach that CSV only.',timeout=120)
     assert len(made['artifacts'])==1,made
     original_bytes,_=catalogue._artifact_bytes(base,made['artifacts'][0],timeout=30)
-    response,turn,_=_submit(live_web,'Search the workspace for '+filename+' and tell me its exact filename only. Do not attach, rewrite, copy or create any files.',timeout=120)
+    response,turn,_=_submit_with_durable_tool_turn(live_web,'Search the workspace for '+filename+
+        ' and tell me its exact filename only. Do not attach, rewrite, copy or create any files.',timeout=120)
     assert filename in response['text'] and not response['artifacts'],response
     assert any(r['tool_name']=='file_search' and r['status']=='completed' for r in turn.get('tool_results',[])),turn
     assert not any(r['tool_name'] in {'file_write','file_patch','pdf_create','document_create'} for r in turn.get('tool_results',[])),turn

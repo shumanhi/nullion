@@ -83,3 +83,16 @@ def test_selected_request_text_does_not_cross_session_reset(tmp_path):
         'created_at':datetime.now(UTC).isoformat()})
     second=turn(runtime,'second','first','continue')
     assert _linked_request_user_messages(runtime,second)==()
+
+
+def test_new_related_goal_uses_source_references_without_inheriting_old_tool_scope(tmp_path):
+    from nullion.chat_operator import _linked_request_user_messages
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    first = turn(runtime, "first")
+    first.turn.user_message = "以前の注文内容をメールで送信して。"
+    related = turn(runtime, "related", "first", "background_follow_up")
+    related.turn.user_message = "似たほかの商品を見せて。"
+    clarification = turn(runtime, "answer", "related", "continue")
+    assert _linked_request_user_messages(runtime, related) == ()
+    assert _linked_request_user_messages(runtime, clarification) == (related.turn.user_message,)

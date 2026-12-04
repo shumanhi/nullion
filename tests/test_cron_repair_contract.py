@@ -41,7 +41,7 @@ def timed_out_result():
 
 @pytest.mark.parametrize("message", ["The cron still produced the same html", "同じHTMLが出ました", "El informe sigue igual"])
 def test_output_complaint_cannot_authorize_deletion(monkeypatch, message):
-    monkeypatch.setattr(crons, "get_cron", lambda _: SimpleNamespace(name="Market report", workspace_id="workspace_admin"))
+    monkeypatch.setattr(crons, "get_cron", lambda _, **kwargs: SimpleNamespace(name="Market report", workspace_id="workspace_admin"))
     client = JsonClient({"authorized": False, "target_id": "cron-1", "user_evidence": message})
     result = scheduler_deletion_guard_result(
         ToolInvocation("delete", "delete_cron", "telegram:123", {"id": "cron-1"}),
@@ -57,7 +57,7 @@ def test_output_complaint_cannot_authorize_deletion(monkeypatch, message):
     {"authorized": True, "target_id": "cron-1", "user_evidence": "invented deletion request"},
 ])
 def test_delete_decision_requires_typed_target_and_user_evidence(monkeypatch, decision):
-    monkeypatch.setattr(crons, "get_cron", lambda _: SimpleNamespace(name="Market report", workspace_id="workspace_admin"))
+    monkeypatch.setattr(crons, "get_cron", lambda _, **kwargs: SimpleNamespace(name="Market report", workspace_id="workspace_admin"))
     assert scheduler_deletion_guard_result(
         ToolInvocation("delete", "delete_cron", "telegram:123", {"id": "cron-1"}),
         user_message="削除", model_client=JsonClient(decision),
@@ -65,7 +65,7 @@ def test_delete_decision_requires_typed_target_and_user_evidence(monkeypatch, de
 
 
 def test_exact_non_english_delete_request_is_allowed(monkeypatch):
-    monkeypatch.setattr(crons, "get_cron", lambda _: SimpleNamespace(name="Market report", workspace_id="workspace_admin"))
+    monkeypatch.setattr(crons, "get_cron", lambda _, **kwargs: SimpleNamespace(name="Market report", workspace_id="workspace_admin"))
     assert scheduler_deletion_guard_result(
         ToolInvocation("delete", "delete_cron", "telegram:123", {"id": "cron-1"}),
         user_message="Market reportを削除", model_client=JsonClient({

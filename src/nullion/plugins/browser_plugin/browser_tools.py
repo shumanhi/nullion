@@ -469,12 +469,13 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
 
 
 def _browser_extract_items_script(*, max_items: int = 30, selector: str | None = None,
-                                  section_heading: str | None = None) -> str:
+                                  section_heading: str | None = None, listing_candidates: bool = False) -> str:
     return f"""
 (() => {{
   const maxItems = Math.max(1, Math.min(100, {int(max_items)}));
   const rootSelector = {json.dumps(selector or "")};
   const wantedHeading = {json.dumps(section_heading or "")};
+  const listingCandidates = {json.dumps(listing_candidates)};
   const textOf = (value, limit = 360) => (value || '').replace(/\\s+/g, ' ').trim().slice(0, limit);
   const visible = (el) => {{
     if (!el) return false;
@@ -811,7 +812,16 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
       (depth < 2 ? 12 : 0) -
       (image.url && titleImageOverlap < 0.15 && anchorTitleOverlap < 0.15 ? 14 : 0);
     const section = sectionFor(anchor, root);
+    // The optional headline selector needs the rendered label from the same
+    // anchor and its literal href. General item heuristics may borrow a
+    // parent title or resolve a destination embedded in a tracking URL.
+    const listingText = listingCandidates && visible(anchor) && anchor.href === (resolvedUrl || url)
+      && anchor.closest('main,[role="main"],article,[role="article"]')
+      && !anchor.hasAttribute('download')
+      && !anchor.closest('nav,aside,footer,[role="navigation"],[role="dialog"],[hidden],[inert],[aria-hidden="true" i]')
+        ? (anchor.innerText || '').trim().slice(0, 500) : '';
     candidates.push({{
+      ...(listingText ? {{listing_text: listingText}} : {{}}),
       score,
       title_quality: (anchor.matches('h1,h2,h3,h4,h5,h6,[role="heading"]') ||
         anchor.closest('h1,h2,h3,h4,h5,h6,[role="heading"]') ||
@@ -845,6 +855,9 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
       // Image links and title links often point to the same record. Preserve
       // the image-rich row, but take its title from the stronger text/heading
       // companion instead of keeping a photo credit or decorative alt label.
+      if (item.listing_text && (!previous.listing_text || item.title_quality > previous.title_quality)) {{
+        previous.listing_text = item.listing_text;
+      }}
       if (item.title_quality > previous.title_quality && item.title) {{
         previous.title = item.title;
         previous.link_text = item.link_text;
@@ -4578,6 +4591,16 @@ def _is_live_observation(invocation):
     return context.get('prepare_live_observation') is True or context.get('flow_kind') == 'live_tracker'
 
 
+def _project_text_capture_metadata(output, capture, *, include_links):
+    if not isinstance(capture, dict):
+        return
+    for field in ('document_title', 'headings', 'heading_coverage'):
+        if field in capture:
+            output[field] = capture[field]
+    if include_links and isinstance(capture.get('links'), list):
+        output.update(links=capture['links'], link_coverage=capture.get('link_coverage'))
+
+
 _SNAPSHOT_ELEMENT_ACTIONS = {"browser_type_id", "browser_click_id", "browser_select_combobox"}
 
 
@@ -4622,9 +4645,8 @@ def _serialized_browser_operation(method):
                             from nullion.plugins.browser_plugin.browser_reads import text_links_script
                             references = _run(self._backend.run_js(session_id, text_links_script(invocation.arguments.get("selector"))), timeout_seconds=1)
                             document_url = references.get("url") if isinstance(references, dict) else references
-                            if (invocation.arguments.get("include_links", True)
-                                    and isinstance(references, dict) and isinstance(references.get("links"), list)):
-                                result.output.update(links=references["links"], link_coverage=references.get("link_coverage"))
+                            _project_text_capture_metadata(result.output, references,
+                                include_links=invocation.arguments.get("include_links", True))
                         elif method.__name__ == 'browser_extract_detail':
                             state = _run(self._backend.run_js(session_id, _PAGE_CONTROL_STATE_SCRIPT), timeout_seconds=1)
                             document_url = state.get('url') if isinstance(state, dict) else state
@@ -5758,6 +5780,7 @@ class BrowserTools:
         condition = {key: plan[key] for key in ACTION_LANDMARK_KEYS if key in plan}
         conditions = plan.get("ready_any") or ([condition] if condition else [])
         observation = None
+        baseline_records = None
         try:
             start = getattr(self._backend, "start_action_observation", None)
             try:
@@ -5775,6 +5798,8 @@ class BrowserTools:
                     _run(observation.read_baseline(conditions), timeout_seconds=0.75)
                 except Exception:
                     logger.debug("Could not read action landmark baseline", exc_info=True)
+                if plan.get("verify_records"):
+                    baseline_records = self._read_action_record_baseline(observation, plan["verify_records"])
             if tool_execution_cancelled():
                 return _fail(invocation, "Browser action cancelled before dispatch.",
                              {"reason": "request_cancelled", "executed": False, "session_id": session_id})
@@ -5782,12 +5807,12 @@ class BrowserTools:
             result = action(invocation, session_id, *arguments, observation)
             if result.status != "completed":
                 return result
-            return self._capture_action_outcome(invocation, result, observation, plan, conditions)
+            return self._capture_action_outcome(invocation, result, observation, plan, conditions, baseline_records)
         finally:
             if observation is not None:
                 asyncio.run_coroutine_threadsafe(observation.close(), _ensure_browser_loop())
 
-    def _capture_action_outcome(self, invocation, result, observation, plan, conditions):
+    def _capture_action_outcome(self, invocation, result, observation, plan, conditions, baseline_records=None):
         output = result.output
         if tool_execution_cancelled():
             output.update(completion_scope="tool_step", observation_status="cancelled")
@@ -5830,6 +5855,22 @@ class BrowserTools:
         if tool_execution_cancelled():
             output["observation_status"] = "cancelled"
             return result
+        if baseline_records is not None:
+            capture, landmark = self._capture_verified_action_records(
+                observation, conditions, plan["verify_records"], baseline_records)
+            if tool_execution_cancelled():
+                output["observation_status"] = "cancelled"
+                return result
+            if capture:
+                output.update(page_url=capture["page_url"], verified_pages=[capture],
+                    source_record_collections=[{"path": ["verified_pages"], "cardinality": "many",
+                                                "identity_fields": ["page_url"], "observed_url_fields": ["page_url"]}],
+                    observation_status="completed", network_observation=observation.receipt(),
+                    observation_readiness={"verified": True, "matched_condition": landmark,
+                                           "supported_parameters": ["ready_selector", "ready_text", "ready_any"]})
+                return result
+        if plan and plan.get("verify_records"):
+            output["verification_status"] = "source_context_or_records_unverified"
         arguments = {"session_id": output["session_id"]}
         if plan is not None and "max_elements" in plan:
             arguments["max_elements"] = plan["max_elements"]
@@ -5859,6 +5900,42 @@ class BrowserTools:
             output["observation_failure"] = {key: captured.output[key] for key in
                 ("failure_reason", "reason", "requires_user_choice") if key in captured.output}
         return result
+
+    def _read_action_record_baseline(self, observation, verification_args):
+        from nullion.browser_verified_records import verified_browser_record_rows
+        from nullion.plugins.browser_plugin.browser_reads import LinkSourceRecords, verified_items_script
+
+        try:
+            verification = LinkSourceRecords.model_validate(verification_args)
+            script = verified_items_script("{}", selector=verification.selector, verification=verification,
+                                           check_context=False)
+            data = _run(observation.evaluate(script))
+            if (isinstance(data, dict) and data.get("verified_records_truncated") is False
+                    and isinstance(data.get("verified_records"), list)):
+                return verified_browser_record_rows(data["verified_records"], verification.fields, limit=30)
+        except Exception:
+            logger.debug("Could not capture the initial browser records", exc_info=True)
+        return None
+
+    def _capture_verified_action_records(self, observation, conditions, verification_args, baseline_records):
+        from nullion.browser_verified_records import verified_browser_record_rows, verified_page_capture
+        from nullion.plugins.browser_plugin.browser_reads import LinkSourceRecords, verified_items_script
+
+        try:
+            verification = LinkSourceRecords.model_validate(verification_args)
+            script = verified_items_script("{}", selector=verification.selector, verification=verification)
+            data, landmark = _run(observation.evaluate_snapshot(f"({script})()", conditions))
+            if landmark and isinstance(data, dict) and self._policy.is_allowed(data["url"]):
+                current_rows = verified_browser_record_rows(data.get("verified_records") or (),
+                                                             verification.fields, limit=30)
+                fresh_rows = [row for row in current_rows if row not in baseline_records]
+                capture = verified_page_capture(page_url=data["url"], capture_time=time.time(),
+                    context=data.get("verified_context"), rows=fresh_rows,
+                    fields=verification.fields)
+                return capture, landmark
+        except Exception:
+            logger.debug("Could not verify rows after the browser action", exc_info=True)
+        return None, None
 
     @_serialized_browser_operation
     def browser_snapshot(self, invocation: ToolInvocation, *, preserve_unready=False,
@@ -6302,10 +6379,24 @@ class BrowserTools:
         try:
             result = _run(observation.evaluate(script) if observation is not None
                           else self._backend.run_js(session_id, script), timeout_seconds=15)
+            selection_id = hashlib.sha256(json.dumps([
+                str(invocation.arguments.get(key) or "").strip()
+                for key in ("element_id", "label", "placeholder", "name", "query", "expected_text")
+            ]).encode()).hexdigest()
             if not isinstance(result, dict) or not result.get("ok"):
                 reason = result.get("reason") if isinstance(result, dict) else "invalid_result"
                 output = {"result": result, "session_id": session_id} if isinstance(result, dict) else {"session_id": session_id}
-                if reason in {"combobox_input_unavailable", "ambiguous_combobox_input", "no_compatible_option", "ambiguous_option"}:
+                if reason in {"combobox_not_found", "ambiguous_combobox"}:
+                    output.update(reason="invalid_tool_arguments", validation={"code": reason},
+                        executed=False, option_activated=False, selection_id=selection_id,
+                        recovery={"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+                                  "required_tool_names": ["browser_snapshot"],
+                                  "argument_constraints": {"session_id": {"enum": sorted(
+                                      self._issued_sessions(invocation) | {session_id})}},
+                                  "instruction": "Refresh the tab that contains the form. Use an enabled control from "
+                                                 "that snapshot with its exact session_id and element_id. If this tab "
+                                                 "still has no form, return to the previously observed form tab."})
+                elif reason in {"combobox_input_unavailable", "ambiguous_combobox_input", "no_compatible_option", "ambiguous_option"}:
                     output.update(reason=reason, option_activated=False,
                         recovery={"kind": "inspect_current_state", "tool_names": ["browser_snapshot", "browser_run_task"],
                                   "next_step": "Inspect the same tab for the editable field or a visible option. "
@@ -6336,7 +6427,8 @@ class BrowserTools:
                     error="Combobox selection failed: selected value did not verify",
                 )
             return _ok(invocation,
-                {"result": result, "selected": result.get("selected_text"), "session_id": session_id})
+                {"result": result, "selected": result.get("selected_text"), "session_id": session_id,
+                 "selection_id": selection_id})
         except Exception as e:
             return _fail(invocation, f"Combobox selection failed: {e}", _browser_failure_output(e))
 
@@ -6407,8 +6499,9 @@ class BrowserTools:
                     output['rendered_text_verified'] = True
                 if row_selector:
                     output.update(rows=capture['rows'], row_selector=row_selector, row_coverage=capture['row_coverage'])
-                if live_text and isinstance(capture.get('links'), list):
-                    output.update(links=capture['links'], link_coverage=capture.get('link_coverage'))
+                if live_text:
+                    _project_text_capture_metadata(output, capture,
+                        include_links=invocation.arguments.get("include_links", True))
             return _ok(invocation, output)
         except Exception as e:
             return self._source_read_failure(invocation, session_id, "Text extraction", e)

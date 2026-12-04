@@ -27,6 +27,28 @@ def invoke(tools, number, arguments=None, principal='member', name='source_read'
     return tools.invoke(ToolInvocation(str(number), name, principal, arguments or {}))
 
 
+def test_conditional_retained_source_requires_owned_read_only_child_proof():
+    from nullion.tools import retained_observation_result
+
+    budget = ResearchBudget()
+    budget.register_source(ToolSpec('browser_run_task', 'Read a dynamic public source', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, research_observation=lambda arguments, result: True))
+    origin = {'parent_turn_id': 'browser-parent', 'observed_at': '2026-12-03T00:00:00Z',
+              'original_invocation_id': 'native'}
+    source = ToolResult('native', 'browser_run_task', 'completed', {}, response_requirements={
+        '_retained_observation': origin,
+        '_native_completed_reads': {'version': 1, 'invocation_id': 'native', 'parent_tool': 'browser_run_task',
+                                    'tool_names': ['browser_extract_items'], 'read_only': True},
+    })
+    retained = retained_observation_result(source, invocation_id='history-copy')
+    assert budget.source_completed(retained)
+    read_proof = retained.response_requirements['_native_completed_reads']
+    read_proof['invocation_id'] = 'different-copy'
+    assert not budget.source_completed(retained)
+    read_proof.update(invocation_id='history-copy', read_only=False)
+    assert not budget.source_completed(retained)
+
+
 @pytest.mark.parametrize("setting,expected", [(None, 60.0), ("invalid", 60.0), ("45", 45.0)])
 def test_agent_model_attempt_timeout_default_and_override(monkeypatch, setting, expected):
     from nullion.agent_orchestrator import _agent_model_timeout_seconds
@@ -155,6 +177,32 @@ def test_fixed_workflow_scope_preserves_tools_permissions_and_accepts_structured
         assert denied.status == 'failed' and not calls
         with pytest.raises(KeyError):
             scoped.get_spec('unavailable_source')
+
+
+@pytest.mark.parametrize(('effort', 'scope_delta', 'bookkeeping_only'), [
+    ('standard', {}, True),
+    ('extended', {}, False),
+    ('standard', {'required_tool_names': ['source_read', 'local_write']}, False),
+])
+def test_fixed_scope_citation_update_keeps_prior_reads_only_without_scope_change(effort, scope_delta, bookkeeping_only):
+    tools, _ = registry()
+    scoped = ensure_research_scope(tools)
+    _, scoped = scoped.apply_scope_request(ToolInvocation('scope', 'request_tool_scope', 'member', {
+        'capabilities': ['web'], 'tool_names': ['source_read'], 'required_tool_names': ['source_read'],
+        'research_effort': 'standard',
+    }))
+    update, next_scoped = scoped.apply_scope_request(ToolInvocation('update', 'request_tool_scope', 'member', {
+        'capabilities': [], 'research_effort': effort,
+        'outcome_updates': [{'id': 'fecha', 'status': 'pending'}], **scope_delta,
+    }))
+
+    assert update.status == 'completed'
+    if bookkeeping_only:
+        assert next_scoped is scoped and next_scoped.research_scope_decision.required_tool_names == ('source_read',)
+        assert update.output['scope_changed'] is False and 'required_tool_names' not in update.output
+    else:
+        assert next_scoped is not scoped and next_scoped.research_scope_decision.research_effort == effort
+        assert update.output['required_tool_names'] == scope_delta.get('required_tool_names', [])
 
 
 @pytest.mark.parametrize('selected', ['local_write', 'source_read'])
@@ -379,6 +427,39 @@ def test_provider_attempt_timeout_preserves_remaining_research(production):
             assert budget.reason is None
             assert call_model(lambda **kw: {'content':[]}, {'timeout':.02}, production=production) == {'content':[]}
         finally: release.set()
+
+
+@pytest.mark.parametrize("ids, requested_count, authored, accepted", [
+    ([1, 2], None, False, True),
+    ([1, 2], 2, False, True),
+    ([1, 2], 3, False, False),
+    ([1, 2], 1, False, False),
+    ([1, 2], 2, True, False),
+    ([1, 1], 2, False, False),
+    ([1, 99], 2, False, False),
+    ([], None, False, False),
+])
+def test_optional_listing_selection_requires_a_complete_standalone_choice(ids, requested_count, authored, accepted):
+    from nullion.agent_orchestrator import _ListingSelection, _selected_listing_rows
+
+    selection = _ListingSelection((), (), 6, [(0, 'First title', 1), (1, 'Second title', 2)], {}, True)
+    response = {'content': [{'type': 'tool_use', 'name': 'select_listing_rows',
+                            'input': {'ids': ids, 'requested_count': requested_count}}]}
+    if authored:
+        response['content'].insert(0, {'type': 'text', 'text': 'Some other finding.'})
+    assert (_selected_listing_rows(selection, response) is not None) is accepted
+
+
+def test_explicit_model_deadline_applies_without_active_research():
+    import threading
+
+    release = threading.Event()
+    try:
+        with research_context():
+            with pytest.raises(TimeoutError):
+                call_model(lambda **kwargs: release.wait(1), {}, time_limit=.02)
+    finally:
+        release.set()
 
 
 def test_model_attempt_keeps_its_timeout_after_the_former_deadline(monkeypatch):
@@ -661,3 +742,173 @@ def test_short_writing_attempt_goes_directly_to_answer(monkeypatch):
     attempt = prepare_model_request(action, budget, protect_answer=True, required_action=True)
     assert attempt.phase == 'writing' and 6 < action['timeout'] <= 7
     assert action['tools'] == [{'name': 'local_action'}]
+
+
+def test_focused_research_charges_each_page_and_resumes_with_the_same_scope(monkeypatch):
+    from nullion.research_budget import research_pause, suspended_research_usage
+    from nullion.turn_context_policy import _research_scope_values
+
+    monkeypatch.delenv('NULLION_RESEARCH_TOOL_CALLS', raising=False)
+    monkeypatch.delenv('NULLION_RESEARCH_MODEL_CALLS', raising=False)
+    tools, calls = registry(batch=True)
+    values = _research_scope_values({'research_effort': 'focused', 'research_questions': ['独立した証拠']})
+    with research_context() as budget:
+        budget.configure(tools, TurnToolScopeDecision(valid=True, requested_tool_names=('source_read',), **values))
+        assert budget.limits() == {'native_calls': 12, 'model_calls': 8}
+        read = invoke(tools, 1, {'records': list(range(4)), 'independent': True})
+        assert read.status == 'completed' and budget.native_calls == 4
+        stopped = invoke(tools, 2, {'records': list(range(9)), 'independent': True})
+        assert stopped.output['reason'] == 'research_budget_exhausted'
+        assert len(calls) == 1 and budget.reason == 'focused_limit'
+        assert research_pause(budget, outcomes={}, results=[read], registry=tools) is None
+        options = {'tools': [{'name': 'source_read'}, {'name': 'request_tool_scope'}], 'timeout': 60}
+        attempt = prepare_model_request(options, budget, protect_answer=True)
+        assert attempt.phase == 'final_answer' and not options['tools']
+        usage = suspended_research_usage(budget.usage())
+    with research_context() as restored:
+        prepare_model({'tool_registry': tools, 'work_usage': usage, 'research_resume': True})
+        assert restored.effort == 'focused' and restored.native_calls == 4 and restored.writing()
+
+
+@pytest.mark.parametrize('executed,recovered', [(False, True), (True, False)])
+def test_focused_browser_control_recovery_keeps_allowance_and_spent_calls_on_resume(executed, recovered):
+    from nullion.research_budget import after_tool, suspended_research_usage
+
+    tools, _ = registry()
+    decision = TurnToolScopeDecision(valid=True, research_effort='focused', requested_tool_names=('source_read',))
+    spec = ToolSpec('browser_select_combobox', 'Choose control', ToolRiskLevel.LOW, ToolSideEffectClass.WRITE, False, 5)
+    invocation = ToolInvocation('control', spec.name, 'member', {})
+    failure = ToolResult('control', spec.name, 'failed', {
+        'session_id': 'form', 'executed': executed, 'validation': {'code': 'combobox_not_found'},
+    })
+    with research_context() as budget:
+        budget.configure(tools, decision)
+        budget.model_calls = 3
+        usage = budget.usage()
+        after_tool(spec, invocation, failure)
+        budget.configure(tools, decision)
+        usage.update(budget.usage())
+    restored = ResearchBudget()
+    restored.restore(suspended_research_usage(usage))
+    restored.configure(tools, decision)
+    assert restored.effort == ('standard' if recovered else 'focused')
+    assert restored.model_calls == 3 and restored.native_calls == 0
+
+
+@pytest.mark.parametrize('available', [True, False])
+def test_scope_widening_to_native_form_keeps_spent_focused_calls(available):
+    tools, _ = registry()
+    if available:
+        for name in ('browser_navigate', 'browser_select_combobox'):
+            tools.register(ToolSpec(name, 'Browser control', ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+                                    False, 5), lambda inv: ToolResult(inv.invocation_id, inv.tool_name, 'completed', {}))
+    with research_context() as budget:
+        budget.configure(tools, TurnToolScopeDecision(valid=True, research_effort='focused',
+                                                       requested_tool_names=('source_read',)))
+        budget.model_calls = 5
+        budget.native_calls = 2
+        budget.configure(tools, TurnToolScopeDecision(valid=True, research_effort='focused',
+            required_tool_names=('browser_navigate',), requested_tool_names=('browser_snapshot',)))
+        assert budget.effort == 'focused'
+        budget.configure(tools, TurnToolScopeDecision(valid=True, research_effort='focused',
+            required_tool_names=('browser_navigate',), requested_tool_names=('browser_select_combobox',)))
+        assert budget.effort == ('standard' if available else 'focused')
+        assert (budget.model_calls, budget.native_calls) == (5, 2)
+
+
+@pytest.mark.parametrize('blocker', [None, 'unavailable_required_tool_names', 'source_resolution_required',
+                                     'missing_connector_app_scope', 'token', 'signed_link', 'unverified_outcome'])
+def test_native_listing_finalization_requires_public_links_and_no_pending_work(blocker):
+    from types import SimpleNamespace
+
+    from nullion.agent_orchestrator import _native_listing_reply
+    from nullion.tools import ToolResult
+
+    url = 'https://news.example.test/'
+    destination = url + 'releases/v37'
+    if blocker == 'token':
+        destination += '?token=abcdefghijklmnopqrstuvwxyz0123456789'
+    if blocker == 'signed_link':
+        destination += '?X-Amz-Signature=0123456789abcdef'
+    scope = {'capabilities': ['web'], 'required_tool_names': ['browser_read_pages']}
+    if blocker in {'unavailable_required_tool_names', 'source_resolution_required', 'missing_connector_app_scope'}:
+        scope[blocker] = ['calendar_read']
+    state = {
+        'user_message': url,
+        'tool_results': [
+            ToolResult('scope', 'request_tool_scope', 'completed', scope),
+            ToolResult('page', 'browser_read_pages', 'completed', {
+                'result_kind': 'browser_page_collection',
+                'pages': [{'status': 'completed', 'read_kind': 'listing', 'requested_url': url, 'page_url': url,
+                           'atomic_listing_capture': True}],
+                'documents': [{'url': url, 'listing_snapshot': {'count': 1, 'requested_count': 1},
+                               'links': [{'text': 'Versión 37', 'url': destination, 'heading_link': True}]}],
+            }),
+        ],
+    }
+    if blocker == 'unverified_outcome':
+        state['workflow_checkpoint'] = SimpleNamespace(outcomes={
+            'check': {'required': True, 'status': 'pending'}})
+    listing = _native_listing_reply(state)
+    assert (listing is None) is bool(blocker)
+    if listing is not None:
+        assert f'[Versión 37]({destination})' in listing[0]
+
+
+@pytest.mark.parametrize(('request_text', 'runs'), [
+    ('実際の掲載項目を表示してください。', True),
+    ('https://source.test/', True),
+    ('https://unrelated.test/', False),
+    ('https://source.test/ https://unrelated.test/', False),
+])
+def test_early_listing_plan_stays_on_the_explicit_source(request_text, runs):
+    from nullion.agent_orchestrator import _planned_native_listing
+    from nullion.tools import ToolResult
+
+    scope = ToolResult('scope', 'request_tool_scope', 'completed', {
+        'capabilities': ['web'], 'required_tool_names': ['browser_read_pages'],
+        'listing_snapshot': {'url': 'https://source.test/'},
+    })
+    call = _planned_native_listing({'user_message': request_text, 'tool_results': [scope]}, [scope], None)
+    assert (call is not None) == runs
+
+
+@pytest.mark.parametrize(('scheduled', 'html_slot', 'expected_html'), [
+    (False, ('file', True), True),
+    (True, None, True),
+    (True, ('file', True), False),
+    (True, ('embedded_html', False), False),
+    (True, ('embedded_html', True), True),
+])
+def test_fixed_scope_media_receipt_respects_saved_html_slot(scheduled, html_slot, expected_html):
+    from nullion.response_fulfillment_contract import artifact_media_required_extensions
+
+    tools, _ = registry()
+    flow = {'scheduled_task_run': scheduled}
+    if html_slot is not None:
+        role, required = html_slot
+        flow['saved_scheduled_artifact_deliverables'] = [{'role': role, 'extension': '.html', 'required': required}]
+    result, _ = ensure_research_scope(tools).apply_scope_request(ToolInvocation(
+        'scope', 'request_tool_scope', 'member', {
+            'capabilities': ['web'], 'tool_names': ['source_read'], 'research_effort': 'standard',
+            'artifact_extensions': ['.html', '.pdf'], 'embedded_media_artifact_extensions': ['.html', '.pdf'],
+        }, flow_context=flow))
+    assert result.status == 'completed'
+    media = artifact_media_required_extensions([result])
+    assert ('.html' in media) is expected_html
+    assert '.pdf' in media
+
+
+def test_fixed_scope_allows_media_after_legacy_run_proposed_plain_html():
+    tools, _ = registry()
+    scope = ensure_research_scope(tools)
+    arguments = {'capabilities': ['web'], 'tool_names': ['source_read'], 'research_effort': 'standard',
+                 'artifact_extensions': ['.html']}
+    _, scope = scope.apply_scope_request(ToolInvocation('initial', 'request_tool_scope', 'member', arguments))
+    result, _ = scope.apply_scope_request(ToolInvocation(
+        'revision', 'request_tool_scope', 'member',
+        {**arguments, 'embedded_media_artifact_extensions': ['.html']},
+        flow_context={'scheduled_task_run': True, 'scheduled_artifact_deliverables': [
+            {'role': 'file', 'extension': '.html', 'required': True}]}))
+    assert result.status == 'completed'
+    assert result.output['embedded_media_artifact_extensions'] == ['.html']

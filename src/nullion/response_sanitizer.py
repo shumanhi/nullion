@@ -6472,10 +6472,44 @@ def _browser_raw_extract_dump_replacement(
 
 
 def _browser_form_action_failed(results: list[ToolResult]) -> bool:
-    return any(
-        result.tool_name in _BROWSER_FORM_ACTION_TOOLS and result.status != "completed"
-        for result in results
-    )
+    ready_sessions = set()
+    recovered_selects = {}
+    for result in reversed(results):
+        tool = result.tool_name
+        if tool not in _BROWSER_PAGE_STATE_MUTATION_TOOLS and tool != "browser_extract_text":
+            continue
+        session = _browser_tool_session_id(result)
+        output = result.output if isinstance(result.output, Mapping) else {}
+        selection_id = output.get("selection_id")
+        completed = _tool_result_completed(result)
+        if completed:
+            readiness = output.get("observation_readiness")
+            if (session and tool == "browser_extract_text"
+                    and isinstance(readiness, Mapping) and readiness.get("verified") is True
+                    and _browser_text_value_from_output(output, max_chars=20000)):
+                ready_sessions.add(session)
+            selection = output.get("result")
+            if (session in ready_sessions and tool == "browser_select_combobox" and isinstance(selection_id, str)
+                    and isinstance(selection, Mapping) and selection.get("verified") is True):
+                recovered_selects[session] = selection_id
+                ready_sessions.discard(session)
+                continue
+        elif tool in _BROWSER_FORM_ACTION_TOOLS:
+            validation = output.get("validation")
+            if (tool == "browser_select_combobox" and isinstance(selection_id, str)
+                    and recovered_selects.get(session) == selection_id
+                    and output.get("executed") is False and isinstance(validation, Mapping)
+                    and validation.get("code") in {"combobox_not_found", "ambiguous_combobox"}):
+                continue
+            return True
+        if tool in _BROWSER_PAGE_STATE_MUTATION_TOOLS and (completed or output.get("executed") is not False):
+            if session:
+                ready_sessions.discard(session)
+                recovered_selects.pop(session, None)
+            else:
+                ready_sessions.clear()
+                recovered_selects.clear()
+    return False
 
 
 def _browser_raw_extract_has_substantive_result_evidence(
@@ -8552,6 +8586,23 @@ def _sanitize_internal_tool_state_phrasing(
     if structured_reply is not None:
         return structured_reply
     if _INTERNAL_TOOL_NAME_RE.search(raw):
+        browser_titles = {result.output.get("document_title") for result in results
+            if result.tool_name == "browser_extract_text" and result.status == "completed"
+            and isinstance(result.output, Mapping) and isinstance(result.output.get("document_title"), str)
+            and result.output["document_title"]}
+        if browser_titles and not is_raw_tool_payload_reply(reply=raw, tool_results=results):
+            from nullion.artifacts import literal_attachment_text
+
+            lines = []
+            for line in raw.split("\n"):
+                matched_titles = [title for title in browser_titles if title in line]
+                if len(matched_titles) == 1 and "browser_extract_text" in line.lower():
+                    title = re.sub(r"([\\*_`\[\]<>])", r"\\\1", literal_attachment_text(matched_titles[0]))
+                    # The receipt proves the title. Other prose on this tool
+                    # status line can still contain internal state.
+                    line = f"The document title is **{title}**."
+                lines.append(line)
+            raw = "\n".join(lines)
         cleaned = _INTERNAL_TOOL_NAME_SENTENCE_RE.sub("", raw).strip()
         if cleaned:
             raw = cleaned
@@ -8898,13 +8949,13 @@ def _market_quote_price_label(price: object, currency: object) -> str | None:
     return f"{number:,.2f} {currency_text}"
 
 
-def _market_quote_summary(output: Mapping[str, Any]) -> str | None:
+def _market_quote_summary(output: Mapping[str, Any], *, limit: int = 8, include_as_of: bool = False) -> str | None:
     quotes = output.get("quotes")
     rows = [item for item in quotes if isinstance(item, Mapping)] if isinstance(quotes, list) else []
     if not rows:
         return None
     lines = ["Market prices from live quote data:"]
-    for row in rows[:8]:
+    for row in rows[:limit]:
         symbol = str(row.get("symbol") or "").strip().upper()
         if not symbol:
             continue
@@ -8917,6 +8968,8 @@ def _market_quote_summary(output: Mapping[str, Any]) -> str | None:
         if name and name.upper() != symbol:
             label = f"{symbol} ({name})"
         suffix = f" - {exchange}" if exchange else ""
+        if include_as_of and (as_of := row.get("regular_market_time")):
+            suffix += f" · as of {as_of}"
         lines.append(f"- {label}: {price}{suffix}")
     return "\n".join(lines) if len(lines) > 1 else None
 
@@ -9639,6 +9692,11 @@ def _file_search_payload_summary(results: list[ToolResult]) -> str | None:
             name = Path(match).name
             if name and name not in safe_names:
                 safe_names.append(name)
+        ranking = output.get("ranking_coverage")
+        if isinstance(ranking, Mapping) and ranking.get("complete") is not True:
+            if ranking.get("unranked_matches"):
+                return "I found matching files with unavailable timestamps, so I couldn’t verify which is newest."
+            return "The search ended before I could verify the newest matching file in the searched locations."
         if not safe_names:
             pattern = output.get("pattern")
             if isinstance(pattern, str) and pattern.strip():

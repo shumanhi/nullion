@@ -1119,9 +1119,11 @@ def test_active_revision_supersedes_only_selected_parallel_target() -> None:
     asyncio.run(scenario())
 
 
-def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("new_goal", [False, True], ids=["continue", "related-new-goal"])
+def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_path, monkeypatch, new_goal) -> None:
     from nullion import chat_operator
     from nullion.config import load_settings
+    from nullion.connections import workspace_id_for_principal
     from nullion.conversation_runtime import ConversationTurnDisposition
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
@@ -1149,9 +1151,22 @@ def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_pa
         turn_id="turn-cron",
     )
 
+    runtime.store.add_conversation_event({
+        "event_type": "conversation.chat_turn", "conversation_id": "telegram:100001",
+        "workspace_id": workspace_id_for_principal("telegram:100001"),
+        "turn_id": email_turn.turn.turn_id, "user_message": email_turn.turn.user_message,
+        "assistant_reply": "請求書関連のメールが届きました。",
+        "response_fulfilled": False,
+        "tool_results": [{"tool_name": "request_tool_scope", "output": {"request_outcomes":
+            {"version": 1, "outcomes": [{"id": "old_status", "description": "Confirm the earlier status",
+                                        "kind": "fact", "status": "pending", "required": True}]}}}],
+    })
+    disposition = (ConversationTurnDisposition.BACKGROUND_FOLLOW_UP if new_goal
+                   else ConversationTurnDisposition.CONTINUE)
+    message = "Et les autres fournisseurs ?" if new_goal else "Rien de critique alors ?"
     reply = chat_operator._render_chat_turn(
         runtime,
-        message="/chat Rien de critique alors ?",
+        message="/chat " + message,
         chat_id="100001",
         settings=settings,
         request_id="telegram-update:follow-up",
@@ -1162,8 +1177,8 @@ def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_pa
         turn_dispatch_decision=TurnDispatchDecision(
             policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE,
             dependency_turn_ids=("telegram-update:email",),
-            disposition=ConversationTurnDisposition.CONTINUE,
-            reason="model_structured_follow_up",
+            disposition=disposition,
+            reason=("model_structured_background_follow_up" if new_goal else "model_structured_follow_up"),
             target_active_turn_index=0,
         ),
     )
@@ -1172,9 +1187,19 @@ def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_pa
     assert reply == "Follow-up attached to selected active turn."
     assert follow_up_turn is not None
     assert follow_up_turn.parent_turn_id == email_turn.turn.turn_id
-    assert follow_up_turn.branch_id == email_turn.turn.branch_id
+    assert (follow_up_turn.branch_id == email_turn.turn.branch_id) is (not new_goal)
+    assert runtime.store.get_conversation_branch(email_turn.turn.branch_id).status.value == "active"
     assert follow_up_turn.branch_id != cron_turn.turn.branch_id
-    assert orchestrator.calls[-1]["user_message"] == "Rien de critique alors ?"
+    assert follow_up_turn.disposition is disposition
+    assert orchestrator.calls[-1]["user_message"] == message
+    selected = orchestrator.calls[-1]["tool_flow_context"]["selected_request_context"]
+    assert selected["turns"][-1]["assistant"] == "請求書関連のメールが届きました。"
+    if new_goal:
+        assert selected["original_request"] == message
+        assert "required_outcomes" not in selected and selected["turns"][-1]["context_only"] is True
+    else:
+        assert selected["original_request"] == email_turn.turn.user_message
+        assert [row["id"] for row in selected["required_outcomes"]] == ["old_status"]
 
 
 def test_completed_messaging_turn_follow_up_uses_structured_recent_context(tmp_path, monkeypatch) -> None:

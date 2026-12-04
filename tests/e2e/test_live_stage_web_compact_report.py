@@ -6,7 +6,7 @@ import time
 from uuid import uuid4
 
 import pytest
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit, _turns, catalogue
+from tests.e2e.test_live_stage_web_matrix import live_web, _submit_with_durable_tool_turn, _turns, catalogue
 from tests.e2e.test_live_stage_web_cron_recovery import _diagnostics
 from tests.report_presentation_fixture import report_fixture
 
@@ -37,10 +37,14 @@ def test_live_compact_scheduled_report_preserves_required_findings(live_web, req
     proof = {'conversation_id': conversation, 'cron_id': job['id']}
     terminal = None
     try:
-        receipt, _, elapsed = _submit(live_web,
+        receipt, foreground, elapsed = _submit_with_durable_tool_turn(live_web,
             'Run the saved scheduled task "' + name + '" (ID ' + job['id'] +
             ') once now. Leave the schedule disabled and deliver its report here.', timeout=180)
-        proof.update(receipt=receipt, startup_ms=elapsed)
+        foreground_tools = foreground.get('tool_results') or []
+        proof.update(receipt=receipt, startup_ms=elapsed,
+            foreground_tools=[(row['tool_name'], row['status']) for row in foreground_tools])
+        assert sum(row['tool_name'] == 'run_cron' and row['status'] == 'completed' for row in foreground_tools) == 1
+        assert not any(row['tool_name'] == 'file_read' for row in foreground_tools)
         deadline = time.monotonic() + 360
         guard = request.getfixturevalue('live_stage_provider_guard')
         next_check = 0

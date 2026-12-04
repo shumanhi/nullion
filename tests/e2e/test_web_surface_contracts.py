@@ -101,6 +101,89 @@ def test_web_chat_delivers_while_client_health_report_is_checkpointing(
     assert sum(samples) / len(samples) < 1.5, samples
 
 
+def test_full_dashboard_poll_uses_active_snapshot_while_csv_is_generated(tmp_path, monkeypatch, record_property):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    from nullion import web_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _build_file_write_handler
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    monkeypatch.setenv("NULLION_MEMORY_ENABLED", "false")
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv("NULLION_TASK_DECOMPOSITION_ENABLED", "0")
+    monkeypatch.setenv("NULLION_WEB_STATUS_CACHE_TTL_S", "0")
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    conversation = "web:status-and-csv"
+    target = artifact_root_for_principal(conversation) / "confirmed.csv"
+    registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
+    registry.register(ToolSpec("file_write", "Write requested file", ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 3, capability_tags=("local_files",),
+        produced_artifact_extensions=(".csv",)), _build_file_write_handler(tmp_path, allowed_roots=[tmp_path]))
+    started, release = threading.Event(), threading.Event()
+
+    class Model:
+        wrote_file = False
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            def call(name, arguments):
+                return {"stop_reason": "tool_use", "content": [{"type": "tool_use",
+                    "id": name + "-fixture", "name": name, "input": arguments}]}
+
+            tools = {tool["name"] for tool in kwargs.get("tools") or ()}
+            if "file_write" in tools and not self.wrote_file:
+                started.set()
+                assert release.wait(15)
+                self.wrote_file = True
+                return call("file_write", {"path": str(target), "content": "Name,Value\nCurrent,31\nApproved,17\n"})
+            if self.wrote_file:
+                return {"stop_reason": "end_turn", "content": [{"type": "text", "text": f"CSV ready.\nMEDIA:{target}"}]}
+            return call("request_tool_scope", {"capabilities": ["local_files"], "tool_names": ["file_write"],
+                "required_tool_names": ["file_write"], "artifact_deliverables": [{"role": "file", "extension": ".csv"}]})
+
+    app = web_app.create_app(runtime, AgentOrchestrator(model_client=Model()), registry)
+    original_connection = web_app.sqlite_connection
+    slow_reads = []
+
+    def slow_dashboard_checkpoint(path, *args, **kwargs):
+        if path == str(runtime.checkpoint_path) and kwargs.get("timeout") == 1 and started.is_set() and not release.is_set():
+            slow_reads.append(path)
+            time.sleep(1.3)
+        return original_connection(path, *args, **kwargs)
+
+    monkeypatch.setattr(web_app, "sqlite_connection", slow_dashboard_checkpoint)
+    elapsed = []
+    with _UvicornThread(app, _free_port()) as server, ThreadPoolExecutor(max_workers=1) as pool:
+        reply = pool.submit(httpx.post, server.base_url + "/api/chat", timeout=30, json={
+            "conversation_id": conversation, "text": "確認したデータを confirmed.csv に保存し、そのファイルだけを添付。"})
+        try:
+            assert started.wait(10)
+            for _ in range(3):
+                begin = time.monotonic()
+                status = httpx.get(server.base_url + "/api/status?full=1", timeout=4)
+                elapsed.append(time.monotonic() - begin)
+                assert status.status_code == 200 and "status_meta" in status.json()
+            assert not reply.done()
+        finally:
+            release.set()
+        result = reply.result(timeout=20)
+        assert result.status_code == 200, result.text
+        item, = result.json()["artifacts"]
+        assert item["name"] == target.name
+        downloaded = httpx.get(server.base_url + item["url"], timeout=3)
+        assert downloaded.status_code == 200
+        assert downloaded.content == b"Name,Value\nCurrent,31\nApproved,17\n"
+    record_property("status_poll_seconds", json.dumps(elapsed))
+    assert not slow_reads
+    assert sum(elapsed) / len(elapsed) < 1, elapsed
+
+
 def _write_blank_pdf(path: Path) -> None:
     from pypdf import PdfWriter
 
@@ -6268,7 +6351,9 @@ def test_web_budget_approval_preserves_turn_and_keeps_server_responsive(tmp_path
                 runtime.checkpoint(force=True)
                 page.wait_for_timeout(2500)
                 expect(page.locator('#messages')).not_to_contain_text('additional prior detail')
-                page.locator('#messages .approval-bubble').get_by_role('button', name='2x', exact=True).click()
+                choice = page.locator('#messages .approval-bubble button[data-budget-choice="1"]')
+                assert choice.inner_text().startswith('1.')
+                choice.click()
                 assert entered.wait(6)
                 started = time.perf_counter()
                 with urllib.request.urlopen(server.base_url+'/api/health', timeout=2) as response:
@@ -6479,6 +6564,7 @@ class _UnexpectedPdfFormatModel:
 def test_web_approval_resume_preserves_text_only_scope(tmp_path):
     from fastapi.testclient import TestClient
     from nullion import web_app
+    from nullion.agent_orchestrator import TurnResult
     from nullion.approvals import create_approval_request
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.suspended_turns import SuspendedTurn
@@ -6502,7 +6588,7 @@ def test_web_approval_resume_preserves_text_only_scope(tmp_path):
 
     def resume_turn(**kwargs):
         resume_calls.append(kwargs["conversation_id"])
-        return SimpleNamespace(final_text=reply, artifacts=[], tool_results=[
+        return TurnResult("text-only-resume", reply, artifacts=[], tool_results=[
             ToolResult("scope", "request_tool_scope", "completed", {
                 "artifact_extensions": [], "source_artifact_delivery_requested": False,
                 "read_only_local_scope": False,

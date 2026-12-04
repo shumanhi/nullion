@@ -203,8 +203,17 @@ def report_delivery_context(*, artifact_delivery_required: bool = False) -> dict
     return {'delivery_role': 'artifact_summary' if artifact_delivery_required else 'standalone_report'}
 
 
-def report_presentation_instructions() -> str:
-    """Same contract for original reports and tools-disabled recovery calls."""
+def report_presentation_instructions(*, artifact_summary: bool = False) -> str:
+    """Shared report guidance for attachment captions and standalone reports."""
+    if artifact_summary:
+        return (
+            'Default to a concise plain-text caption. Honor any explicitly requested chat format or full chat report. '
+            'Carry the main outcome, essential figures, '
+            'material limitations, and any explicitly requested chat details into that caption. Put the '
+            'complete report and its source references in the requested artifact. Use exact, available '
+            'public links for any sources cited in the caption. Keep required facts and numbered consent '
+            'choices visible. Use the native file receipt to attach the artifact.'
+        )
     return (
         'For the final chat report, use the shared report message contract below. '
         + REPORT_REVIEW_GUIDANCE +

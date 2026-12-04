@@ -20,6 +20,8 @@ from typing import Mapping
 logger = logging.getLogger(__name__)
 MAX_RECOVERY_ROUNDS = 2
 MAX_CHECKPOINT_BYTES = 64_000
+# The outer scheduler owns these receipts after the report producer returns.
+SCHEDULED_DISPATCH_OUTCOME_KINDS = frozenset({'scheduled_delivery', 'schedule_disabled'})
 
 
 def fingerprint(value: object) -> str:
@@ -84,6 +86,68 @@ def _retain_file_contract_during_shell_check(outcomes, arguments, scope, receipt
                if isinstance(updates, list) and 'outcome_updates' in arguments else {})}
 
 
+def _reuse_single_report_outcome(outcomes, arguments, result, earlier_results, report_role):
+    """Resolve a later declaration against the owned single HTML file."""
+    from nullion.request_outcomes import _scheduled_state_artifact_evidence
+
+    producers = {receipt.invocation_id: receipt for receipt in earlier_results}
+
+    def records_workspace_state(row):
+        return row['status'] == 'verified' and row['evidence'] and all(
+            ref['invocation_id'] in producers and _scheduled_state_artifact_evidence(
+                producers[ref['invocation_id']], ref, earlier_results)
+            for ref in row['evidence']
+        )
+
+    required = [key for key, row in outcomes.items()
+                if row['kind'] == 'artifact' and row['required'] and not records_workspace_state(row)]
+    if len(required) != 1 or result.status != 'completed' or not isinstance(result.output, dict):
+        return arguments, None, {}, {}
+    canonical, = required
+    alias_paths = {}
+    for prior in earlier_results:
+        if prior.tool_name != 'request_tool_scope' or prior.status != 'completed' or not isinstance(prior.output, Mapping):
+            continue
+        aliases = prior.output.get('report_outcome_aliases')
+        paths = (prior.response_requirements or {}).get('_scheduled_report_outcome_alias_paths')
+        if isinstance(aliases, Mapping) and isinstance(paths, Mapping):
+            alias_paths.update({alias: paths[alias] for alias, target in aliases.items()
+                                if target == canonical and isinstance(paths.get(alias), str)})
+
+    new_aliases = {}
+    declarations = arguments.get('required_outcomes')
+    if not isinstance(declarations, list):
+        return arguments, canonical, alias_paths, new_aliases
+    slots = result.output.get('artifact_deliverables')
+    if (isinstance(slots, list) and len(slots) == 1 and isinstance(slots[0], Mapping)
+            and slots[0].get('role') == report_role and slots[0].get('extension') == '.html'
+            and slots[0].get('required', True) is True):
+        declared_artifacts = [row for row in declarations if isinstance(row, Mapping)
+                              and row.get('kind') == 'artifact' and row.get('required', True) is True]
+        if len(declared_artifacts) == 1:
+            candidate = declared_artifacts[0]
+            alias = candidate.get('id')
+            if (isinstance(alias, str) and 0 < len(alias) <= 120 and alias not in outcomes and alias not in alias_paths
+                    and set(candidate) <= {'id', 'kind', 'required', 'description'}
+                    and isinstance(candidate.get('description'), str) and candidate['description'].strip()):
+                from nullion.artifacts import artifact_format_extension
+                from nullion.artifact_lifecycle import artifact_candidate_versions, identity
+
+                candidates = {path for path in artifact_candidate_versions(
+                    earlier_results, include_existing_references=False) if artifact_format_extension(path) == '.html'}
+                bound_paths = {identity(ref['value']) for ref in outcomes[canonical]['evidence']
+                               if isinstance(ref.get('value'), str)}
+                if len(candidates) == 1 and (not bound_paths or candidates <= bound_paths):
+                    path, = candidates
+                    alias_paths[alias] = new_aliases[alias] = path
+    if alias_paths:
+        arguments = {**arguments, 'required_outcomes': [
+            row for row in declarations if not isinstance(row, Mapping)
+            or not isinstance(row.get('id'), str) or row['id'] not in alias_paths
+            or row.get('kind') != 'artifact']}
+    return arguments, canonical, alias_paths, new_aliases
+
+
 @dataclass
 class WorkflowCheckpoint:
     workflow_id: str
@@ -99,13 +163,22 @@ class WorkflowCheckpoint:
     browser_provider_snapshots: list = field(default_factory=list)
     outcomes: dict = field(default_factory=dict)
 
-    def observe(self, results, metadata, registry):
+    def observe(self, results, metadata, registry, *, scheduled_producer=False, single_report_role=None,
+                sourced_report=False):
         """A successful unrelated call never erases a failed prerequisite."""
         from nullion.tool_repair_contract import prerequisite_recovery_tools, tool_repair_kind
         results = list(results)
         allow_retained = getattr(getattr(registry, 'turn_tool_scope_decision', None), 'evidence_policy', None) in {'retained', 'mixed'}
         from nullion.search_coverage import discovery_ledger
         self.discovered_sources = discovery_ledger(results, previous=self.discovered_sources) or {}
+        if scheduled_producer:
+            def owns_outcome(row):
+                return row.get('kind') not in SCHEDULED_DISPATCH_OUTCOME_KINDS
+
+            producer_outcomes = {key: row for key, row in self.outcomes.items() if owns_outcome(row)}
+            if len(producer_outcomes) != len(self.outcomes):
+                self.outcomes = producer_outcomes
+                self.revision += 1
         known = set(self.observations)
         for index, result in enumerate(results):
             ident = result.invocation_id
@@ -128,15 +201,47 @@ class WorkflowCheckpoint:
                 try:
                     declared = arguments if status == 'completed' else {
                         key: arguments[key] for key in ('required_outcomes',) if key in arguments}
+                    if scheduled_producer and isinstance(rows := declared.get('required_outcomes'), list):
+                        outer_ids = {row.get('id') for row in rows if isinstance(row, Mapping)
+                                     and isinstance(row.get('id'), str) and not owns_outcome(row)}
+                        if outer_ids:
+                            declared = {**declared, 'required_outcomes': [
+                                row for row in rows if not isinstance(row, Mapping) or owns_outcome(row)]}
+                            if isinstance(updates := declared.get('outcome_updates'), list):
+                                declared['outcome_updates'] = [
+                                    row for row in updates if not isinstance(row, Mapping)
+                                    or not isinstance(row.get('id'), str) or row['id'] not in outer_ids]
+                    canonical, alias_paths, new_aliases = None, {}, {}
+                    if single_report_role:
+                        declared, canonical, alias_paths, new_aliases = _reuse_single_report_outcome(
+                            self.outcomes, declared, result, results[:index], single_report_role)
                     declared = _retain_file_contract_during_shell_check(self.outcomes, declared, result, results[:index])
                     self.outcomes = apply_scope(self.outcomes,
                         {key: value for key, value in declared.items() if key != 'outcome_updates'}, results[:index],
-                        allow_retained=allow_retained, registry=registry)
+                        allow_retained=allow_retained, registry=registry, sourced_report=sourced_report)
+                    if new_aliases:
+                        result.output['report_outcome_aliases'] = dict.fromkeys(new_aliases, canonical)
+                        result.response_requirements = {**(result.response_requirements or {}),
+                            '_scheduled_report_outcome_alias_paths': new_aliases}
                     errors = []
                     for row in declared.get('outcome_updates', []):
                         try:
-                            self.outcomes = apply_scope(self.outcomes, {'outcome_updates': [row]}, results[:index],
-                                allow_retained=allow_retained, registry=registry)
+                            if isinstance(row, Mapping) and isinstance(row.get('id'), str):
+                                alias_path = alias_paths.get(row['id'])
+                            else:
+                                alias_path = None
+                            if alias_path and row.get('status') in ('pending', 'blocked'):
+                                continue
+                            requested = {**row, 'id': canonical} if alias_path else row
+                            updated = apply_scope(self.outcomes, {'outcome_updates': [requested]}, results[:index],
+                                allow_retained=allow_retained, registry=registry, sourced_report=sourced_report)
+                            if alias_path:
+                                from nullion.artifact_lifecycle import identity
+
+                                if any(not isinstance(ref['value'], str) or identity(ref['value']) != alias_path
+                                       for ref in updated[canonical]['evidence']):
+                                    raise ValueError('A report revision must bind the same native report path')
+                            self.outcomes = updated
                         except (ValueError, TypeError, KeyError, IndexError, ValidationError) as error:
                             outcome_id = row.get('id') if isinstance(row, Mapping) else None
                             detail = {'id': outcome_id, 'error': str(error)[:600]}
@@ -152,7 +257,8 @@ class WorkflowCheckpoint:
                                             row, results[:index], allow_retained, registry, outcome['kind'])
                                     except (ValueError, TypeError, KeyError, IndexError):
                                         repair = {}
-                                    for key in ('displayed_references', 'native_text_matches'):
+                                    for key in ('displayed_references', 'native_text_matches',
+                                                'same_page_evidence', 'verified_empty_regions'):
                                         if repair.get(key):
                                             detail[key] = repair[key]
                             errors.append(detail)
@@ -165,7 +271,7 @@ class WorkflowCheckpoint:
                     result.output['request_outcomes'] = snapshot(self.outcomes)
             signature = fingerprint([result.tool_name, info.get('arguments')]) if 'arguments' in info else ''
             output = result.output if isinstance(result.output, Mapping) else {}
-            if result.tool_name == "browser_read_pages" and output.get("verified_pages"):
+            if output.get("verified_pages"):
                 from nullion.browser_verified_records import verified_browser_pages
 
                 self.browser_provider_snapshots = verified_browser_pages(
@@ -209,7 +315,7 @@ class WorkflowCheckpoint:
         if self.outcomes:
             from nullion.request_outcomes import refresh
             before = fingerprint(self.outcomes)
-            refresh(self.outcomes, results, allow_retained=allow_retained, registry=registry)
+            refresh(self.outcomes, results, allow_retained=allow_retained, registry=registry, sourced_report=sourced_report)
             if before != fingerprint(self.outcomes):
                 self.revision += 1
         for result in results:
@@ -359,13 +465,19 @@ class WorkflowCheckpointStore:
         return sqlite_connection(str(self.path), timeout=.2)
 
     def load(self, workflow_id, conversation_id, goal_digest):
+        from nullion.request_outcomes import expand_stored_outcomes
+
         with self.connect() as db:
             row = db.execute('SELECT payload FROM workflow_checkpoints WHERE workflow_id=? AND conversation_id=? AND goal_digest=?',
                              (workflow_id, conversation_id, goal_digest)).fetchone()
-        return json.loads(row[0]) if row else None
+        return expand_stored_outcomes(json.loads(row[0])) if row else None
 
     def save(self, checkpoint):
         value = checkpoint.to_dict()
+        if checkpoint.outcomes:
+            from nullion.request_outcomes import stored_outcomes
+
+            value.update(stored_outcomes(checkpoint.outcomes)[0])
         payload = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
         if len(payload.encode()) > MAX_CHECKPOINT_BYTES:
             # Keep all unresolved facts and the recovery budget. Completed
@@ -410,7 +522,9 @@ def checkpoint_for_state(state):
         conversation_id=state['conversation_id'], goal_digest=goal_digest)
     if not checkpoint.outcomes and selected.get('required_outcomes'):
         from nullion.request_outcomes import apply_scope
-        checkpoint.outcomes = apply_scope({}, {'required_outcomes': selected['required_outcomes']}, [])
+        from nullion.scheduled_artifact_contract import sourced_scheduled_report
+        checkpoint.outcomes = apply_scope({}, {'required_outcomes': selected['required_outcomes']}, [],
+                                          sourced_report=sourced_scheduled_report(state))
     state['workflow_checkpoint'] = checkpoint
     return checkpoint
 
@@ -418,7 +532,17 @@ def checkpoint_for_state(state):
 def observe_state(state):
     checkpoint = checkpoint_for_state(state)
     if checkpoint is not None:
-        checkpoint.observe(state.get('tool_results') or (), state.get('invocation_metadata') or {}, state['tool_registry'])
+        from nullion.scheduled_artifact_contract import single_html_report_role, sourced_scheduled_report
+
+        flow = state.get('tool_flow_context') or {}
+        scheduled_producer = flow.get('scheduled_task_run') is True
+        single_report_role = None
+        if scheduled_producer and ('scheduled_artifact_deliverables' in flow
+                                   or flow.get('scheduled_single_html_report') is True):
+            single_report_role = single_html_report_role(state)
+        checkpoint.observe(state.get('tool_results') or (), state.get('invocation_metadata') or {},
+            state['tool_registry'], scheduled_producer=scheduled_producer, single_report_role=single_report_role,
+            sourced_report=sourced_scheduled_report(state))
     return checkpoint
 
 

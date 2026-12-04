@@ -1685,6 +1685,7 @@ class ToolSpec:
     # an account. Invalidate request snapshots before those operations too.
     invalidates_read_cache: bool = False
     read_cache_context_keys: tuple[str, ...] = ()
+    read_batch_reuse: Callable[[ToolInvocation, Iterable[ToolResult]], ReadBatchReuse | None] | None = None
     # False keeps native controls outside Code Mode. None includes scoped tools
     # in on mode; read_only retains the transitional READ/UI capability limit.
     code_mode_allowed: bool | None = None
@@ -1724,6 +1725,12 @@ class ToolSpec:
     read_presentation: Callable[[ToolResult], ReadPresentation | None] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ReadBatchReuse:
+    session_id: str
+    pages: dict[int, dict[str, object]]
+
+
 @dataclass(slots=True)
 class ToolInvocation:
     invocation_id: str
@@ -1738,6 +1745,7 @@ class ToolInvocation:
     progress_callback: Callable[[dict[str, object]], None] | None = field(default=None, repr=False, compare=False)
     reviewed_email_files: dict[str, str] | None = field(default=None, repr=False, compare=False)
     research_followup_metadata: dict[str, str] | None = field(default=None, repr=False, compare=False)
+    read_batch_reuse: ReadBatchReuse | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(slots=True)
@@ -2941,6 +2949,11 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "Case-insensitive text or filename fragment to search for."},
+                "extension": {"type": "string", "minLength": 1, "maxLength": 32,
+                              "description": "Exact filename extension, such as .pdf. May replace pattern."},
+                "sort_by": {"enum": ["discovery", "created_at", "modified_at"],
+                            "description": "Return newest first for created_at or modified_at. "
+                                           "Check ranking_coverage.complete before claiming the newest file."},
                 "root": {
                     "type": "string",
                     "description": "Optional absolute or workspace-relative folder to search. It must be inside the configured workspace or allowed roots.",
@@ -2951,7 +2964,7 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                 },
                 "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of matches to return."},
             },
-            "required": ["pattern"],
+            "anyOf": [{"required": ["pattern"]}, {"required": ["extension"]}],
             "additionalProperties": False,
         },
         "file_patch": {
@@ -3185,7 +3198,12 @@ def _build_market_quote_handler(
                 invocation.invocation_id,
                 invocation.tool_name,
                 "failed",
-                {"reason": "missing_symbols"},
+                {"reason": "invalid_tool_arguments", "executed": False,
+                 "validation": {"code": "missing_symbols"},
+                 "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+                              "approval_bypass": False, "argument_constraints": {"required": ["symbols"]},
+                              "instruction": "Use explicit valid ticker symbols for missing quotes. "
+                                             "Reuse quotes already collected for this request and label any unavailable quotes."}},
                 "market_quote requires one or more valid ticker symbols.",
             )
         quotes: list[dict[str, object]] = []
@@ -4859,7 +4877,8 @@ class ToolRegistry:
         return self._preflight_schema_result(self.get_spec(invocation.tool_name), invocation)
 
     def invoke(self, invocation: ToolInvocation) -> ToolResult:
-        invocation = replace(_with_resolved_virtual_workspace_paths(invocation), research_followup_metadata=None)
+        invocation = replace(_with_resolved_virtual_workspace_paths(invocation), research_followup_metadata=None,
+                             read_batch_reuse=None)
         handler = self._handlers.get(invocation.tool_name)
         if handler is None:
             raise KeyError(f"Unknown tool: {invocation.tool_name}")
@@ -4883,6 +4902,7 @@ class ToolRegistry:
         metadata.pop('_native_unavailable_file_producer_formats',None)
         metadata.pop('_native_scheduled_source_artifact', None)
         metadata.pop('_native_research_observation', None)
+        metadata.pop('_native_scheduled_source_check', None)
         if ((invocation.flow_context or {}).get("scheduled_task_run") and result.status == "completed"
                 and (spec.source_artifact_only or spec.name == "file_download")):
             metadata['_native_scheduled_source_artifact'] = True
@@ -4926,6 +4946,10 @@ class ToolRegistry:
                                                "required": extension in required},
                 }
         after_tool(spec, invocation, result)
+        if context.get("scheduled_task_run") and context.get("artifact_focus_min_source_results"):
+            from nullion.scheduled_source_checks import record_source_check
+
+            record_source_check(spec, invocation, result)
         return result
 
     def register_cleanup_hook(self, hook: ToolCleanupHook, *, group: str | None = None,
@@ -6444,7 +6468,7 @@ class ToolExecutor:
             except Exception:
                 logger.debug("Could not revoke consumed terminal destructive approval grant", exc_info=True)
 
-    def _matching_exact_tool_review_grants(self, invocation: ToolInvocation):
+    def _matching_exact_tool_review_grants(self, invocation: ToolInvocation, *, require_bound_invocation: bool = False):
         current_arguments = redact_value(dict(invocation.arguments or {}))
         matching_approval_ids: set[str] = set()
         for approval in self._store.list_approval_requests():
@@ -6460,7 +6484,7 @@ class ToolExecutor:
                 continue
             bound_id = context.get("approval_invocation_id")
             demands_same_invocation = context.get("decision_mode") != "always" or invocation.tool_name == "email_send"
-            if demands_same_invocation and bound_id and bound_id != invocation.invocation_id:
+            if (require_bound_invocation or (demands_same_invocation and bound_id)) and bound_id != invocation.invocation_id:
                 continue
             if context.get("tool_arguments") == current_arguments:
                 matching_approval_ids.add(approval.approval_id)
@@ -7027,6 +7051,8 @@ class ToolExecutor:
             if decision is PolicyDecision.ALLOW:
                 continue
             if decision is PolicyDecision.REQUIRE_APPROVAL:
+                if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
+                    return self._scheduled_alert_read_permission_required(invocation)
                 context = _boundary_approval_context_from_fact(fact)
                 if context is None:
                     continue
@@ -7102,6 +7128,8 @@ class ToolExecutor:
         context = _outbound_network_approval_context_from_result(result)
         if context is None:
             return result
+        if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
+            return self._scheduled_alert_read_permission_required(invocation)
         approval = self._ensure_boundary_policy_approval_request(invocation, context=context)
         if approval is None:
             return result
@@ -7118,6 +7146,11 @@ class ToolExecutor:
             },
             error="Approval required for outbound network boundary policy",
         )
+
+    def _scheduled_alert_read_permission_required(self, invocation: ToolInvocation) -> ToolResult:
+        return self._deny_invocation(invocation, reason="scheduled_alert_page_permission_required",
+            error="The next source page requires additional permission.",
+            output={"reason": "scheduled_alert_page_permission_required", "executed": False})
 
     def _record_prompt_injection_scan(self, invocation: ToolInvocation, result: ToolResult) -> None:
         if result.status != "completed":
@@ -7195,12 +7228,24 @@ class ToolExecutor:
             and not spec.handler_managed_approval
             else PolicyDecision.ALLOW
         )
-        exact_grants = (self._matching_exact_tool_review_grants(invocation)
-                        if tool_decision is PolicyDecision.REQUIRE_APPROVAL or invocation.tool_name == "email_send"
-                        else [])
+        exact_delete_approval_id = None
+        if invocation.tool_name == "delete_cron":
+            exact_delete_approval_id = (invocation.flow_context or {}).get("_exact_delete_resume_approval_id")
+        exact_grants = (self._matching_exact_tool_review_grants(
+                            invocation, require_bound_invocation=bool(exact_delete_approval_id))
+                        if exact_delete_approval_id or tool_decision is PolicyDecision.REQUIRE_APPROVAL
+                        or invocation.tool_name == "email_send" else [])
+        if exact_delete_approval_id:
+            exact_grants = [grant for grant in exact_grants if grant.approval_id == exact_delete_approval_id]
+            if not exact_grants:
+                return self._deny_invocation(invocation, reason="approval_no_longer_active",
+                    error="The delete approval is no longer active. Review the request again.",
+                    output={"reason": "approval_no_longer_active"})
         if (tool_decision is PolicyDecision.REQUIRE_APPROVAL or invocation.tool_name == "email_send") and not (
             exact_grants or destructive_grants or self._has_required_tool_grant(invocation)
         ):
+            if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
+                return self._scheduled_alert_read_permission_required(invocation)
             review_files = review_html = None
             if invocation.tool_name == "email_send":
                 permitted = self._with_trusted_filesystem_selectors(invocation)
@@ -7255,11 +7300,17 @@ class ToolExecutor:
                         error="The files in this draft were not reviewed. The email was not sent. Request a fresh draft.",
                         output={"reason": "email_source_not_reviewed"})
                 invocation = replace(invocation, reviewed_email_files=reviewed_files)
-            if invocation.tool_name == "email_send" or context.get("decision_mode") != "always":
+            if exact_delete_approval_id or invocation.tool_name == "email_send" or context.get("decision_mode") != "always":
                 claim_denied = self._claim_exact_approval(invocation, approved.approval_id,
                     already_used_error="This approval was already used. The action will not run again.")
                 if claim_denied is not None:
                     return claim_denied
+                if exact_delete_approval_id:
+                    grant = self._store.get_permission_grant(exact_grants[0].grant_id)
+                    if grant is None or not is_permission_grant_active(grant):
+                        return self._deny_invocation(invocation, reason="approval_no_longer_active",
+                            error="The delete approval is no longer active. Review the request again.",
+                            output={"reason": "approval_no_longer_active"})
 
         if destructive_grants:
             review = destructive_grants[0]
@@ -7762,6 +7813,18 @@ def _build_file_read_handler(
         try:
             content = path.read_text(encoding="utf-8")
         except FileNotFoundError:
+            flow = invocation.flow_context or {}
+            state_file = flow.get("scheduled_report_state_path")
+            if flow.get("scheduled_task_run") is True and isinstance(state_file, str):
+                from nullion.workspace_storage import workspace_storage_roots_for_principal
+
+                workspace = workspace_storage_roots_for_principal(invocation.principal_id, create=False)
+                target = workspace.root / state_file.removeprefix("/workspace/")
+                if (path == target and target.suffix == ".json" and target.is_relative_to(workspace.files)
+                        and not target.is_symlink()):
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+                        "state_file": state_file, "state_status": "absent", "content_available": False,
+                    })
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
@@ -7838,9 +7901,26 @@ def _build_file_write_handler(
                 error="File access requires workspace_root or allowed_roots",
             )
 
+        flow_context = invocation.flow_context or {}
         path = Path(raw_path).expanduser().resolve()
+        state_file = flow_context.get("scheduled_report_state_path")
+        scheduled_state = False
+        if flow_context.get("scheduled_task_run") is True and isinstance(state_file, str):
+            from nullion.workspace_storage import workspace_storage_roots_for_principal
+
+            workspace = workspace_storage_roots_for_principal(invocation.principal_id, create=False)
+            target = workspace.root / state_file.removeprefix("/workspace/")
+            resolved_target = target.resolve()
+            if raw_path == state_file or path == resolved_target:
+                if (resolved_target != target or target.suffix != ".json"
+                        or not target.is_relative_to(workspace.files)
+                        or flow_context.get("_require_new_artifact_path") is True):
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                        {"reason": "unsafe_scheduled_state_path", "executed": False},
+                        "The scheduled state path could not be written safely.")
+                path, scheduled_state = target, True
         existing_file = path.is_file()
-        if _file_write_artifact_path_should_use_workspace_artifacts(
+        if not scheduled_state and _file_write_artifact_path_should_use_workspace_artifacts(
             path,
             principal_id=invocation.principal_id,
             effective_roots=effective_roots,
@@ -7861,6 +7941,33 @@ def _build_file_write_handler(
                 output={},
                 error=f"Path is outside workspace root: {path}",
             )
+        if scheduled_state:
+            try:
+                json.loads(raw_content)
+            except ValueError:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                    {"reason": "invalid_scheduled_state_json", "executed": False},
+                    "The scheduled state file requires valid JSON.")
+            staged = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as handle:
+                    staged = Path(handle.name)
+                    handle.write(raw_content)
+                staged.replace(path)
+            except OSError as error:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, str(error))
+            finally:
+                if staged is not None:
+                    try:
+                        staged.unlink(missing_ok=True)
+                    except OSError:
+                        logger.debug("Unable to clean up staged report state", exc_info=True)
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "completed",
+                {"state_file": state_file, "bytes_written": len(raw_content.encode("utf-8")),
+                 "action_receipt": _action_receipt(action="file_write", object_type="scheduled_state",
+                     object_id=state_file, object_name="Scheduled report state", summary="Saved scheduled report state.")})
+
         if path.suffix.lower() in _TEXT_FILE_WRITE_BLOCKED_EXTENSIONS:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -7877,7 +7984,6 @@ def _build_file_write_handler(
         # enforcement remains at the execution boundary for generated code.
         placeholder_errors = (_text_artifact_placeholder_url_errors(raw_content)
                               if path.suffix.lower() in {".html", ".htm", ".md", ".txt", ".csv", ".tsv", ".svg"} else [])
-        flow_context = invocation.flow_context or {}
         observed_urls = flow_context.get('_native_observed_reference_urls', ())
         placeholder_errors = [url for url in placeholder_errors if url not in observed_urls]
         draft_citation_warning = (
@@ -8037,7 +8143,7 @@ def _build_file_write_handler(
             )
 
         path.parent.mkdir(parents=True, exist_ok=True)
-        binary_image_decoded = False
+        binary_image_bytes = None
         image_suffix = path.suffix.lower()
         if image_suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
             candidate = content.strip()
@@ -8050,15 +8156,25 @@ def _build_file_write_handler(
                 except Exception:
                     image_bytes = b""
                 if image_bytes.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"RIFF")):
-                    path.write_bytes(image_bytes)
-                    binary_image_decoded = True
-        if not binary_image_decoded:
+                    binary_image_bytes = image_bytes
+        if binary_image_bytes is None:
             if path.suffix.lower() in {".html", ".htm"}:
                 from nullion.artifacts import ensure_utf8_html_encoding
 
                 if draft_notice_position is not None:
                     content = _html_draft_citation_notice(content, draft_notice_position, placeholder_errors)
                 content = ensure_utf8_html_encoding(content, title=path.stem)
+        if flow_context.get("_require_new_artifact_path") is True:
+            try:
+                with path.open("xb") as new_file:
+                    new_file.write(binary_image_bytes if binary_image_bytes is not None else content.encode("utf-8"))
+            except FileExistsError:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                    "path": str(path), "reason": "scheduled_recovery_output_path_required", "executed": False,
+                }, "The output filename already exists. Specify a new filename.")
+        elif binary_image_bytes is not None:
+            path.write_bytes(binary_image_bytes)
+        else:
             path.write_text(content, encoding="utf-8")
         bytes_written = path.stat().st_size if path.exists() else len(content.encode("utf-8"))
         output: dict[str, object] = {"path": str(path), "bytes_written": bytes_written}
@@ -8101,7 +8217,7 @@ def _build_file_write_handler(
                         artifact_output_descriptor(path, role="source", kind="workspace_file_update"),
                     ]
 
-        if binary_image_decoded:
+        if binary_image_bytes is not None:
             output["binary_image_decoded"] = True
         if embedded_html_images:
             output["embedded_html_images"] = embedded_html_images
@@ -8634,25 +8750,49 @@ def _document_add_hyperlink(paragraph: object, url: str) -> None:
     paragraph._p.append(hyperlink)
 
 
+def _document_text_parts(text: str, *, preserve_html_url: bool = False) -> Iterable[tuple[str, bool]]:
+    """Split plain document text into visible prose and HTTP link targets."""
+    if preserve_html_url and _DOCUMENT_URL_RE.fullmatch(text):
+        yield text, True
+        return
+    cursor = 0
+    for match in _DOCUMENT_URL_RE.finditer(text):
+        if match.start() > cursor:
+            yield text[cursor:match.start()], False
+        raw_url = match.group(0)
+        if preserve_html_url:
+            url = raw_url.rstrip(".,;")
+            pairs = {")": "(", "]": "["}
+            while (url and (opening := pairs.get(url[-1]))
+                   and url.count(url[-1]) > url.count(opening)):
+                url = url[:-1].rstrip(".,;")
+        else:
+            url = raw_url.rstrip(".,);]")
+        if url:
+            yield url, True
+        if len(url) < len(raw_url):
+            yield raw_url[len(url):], False
+        cursor = match.end()
+    if cursor < len(text):
+        yield text[cursor:], False
+
+
 def _document_add_paragraph_with_links(document: object, text: str, *, style: str | None = None) -> object:
     paragraph = document.add_paragraph(style=style)
-    cursor = 0
-    for match in _DOCUMENT_URL_RE.finditer(text or ""):
-        if match.start() > cursor:
-            paragraph.add_run(text[cursor : match.start()])
-        raw_url = match.group(0)
-        trailing = ""
-        while raw_url and raw_url[-1] in ".,);]":
-            trailing = raw_url[-1] + trailing
-            raw_url = raw_url[:-1]
-        if raw_url:
-            _document_add_hyperlink(paragraph, raw_url)
-        if trailing:
-            paragraph.add_run(trailing)
-        cursor = match.end()
-    if cursor < len(text or ""):
-        paragraph.add_run((text or "")[cursor:])
+    for part, is_url in _document_text_parts(text or ""):
+        if is_url:
+            _document_add_hyperlink(paragraph, part)
+        else:
+            paragraph.add_run(part)
     return paragraph
+
+
+def _document_html_text(text: str) -> str:
+    chunks = []
+    for part, is_url in _document_text_parts(text, preserve_html_url=True):
+        escaped = html.escape(part)
+        chunks.append(f'<a href="{escaped}">{escaped}</a>' if is_url else escaped)
+    return "".join(chunks)
 
 
 def _resolve_document_image_paths(
@@ -8811,7 +8951,7 @@ def _write_document_html_artifact(
         )
 
     def paragraph_html(text: str) -> str:
-        return f"<p>{html.escape(text)}</p>" if text else ""
+        return f"<p>{_document_html_text(text)}</p>" if text else ""
 
     chunks = [
         "<!doctype html>",
@@ -8834,7 +8974,7 @@ def _write_document_html_artifact(
         chunks.append("</tr></thead><tbody>")
         for row_values in table_spec["rows"]:
             chunks.append("<tr>")
-            chunks.extend(f"<td>{html.escape(str(value))}</td>" for value in row_values)
+            chunks.extend(f"<td>{_document_html_text(str(value))}</td>" for value in row_values)
             chunks.append("</tr>")
         chunks.append("</tbody></table>")
     for section, (image_sources, screenshot_sources) in zip(sections, section_sources, strict=False):
@@ -8848,7 +8988,7 @@ def _write_document_html_artifact(
         bullets = [str(bullet) for bullet in section.get("bullets") or ()]
         if bullets:
             chunks.append("<ul>")
-            chunks.extend(f"<li>{html.escape(bullet)}</li>" for bullet in bullets)
+            chunks.extend(f"<li>{_document_html_text(bullet)}</li>" for bullet in bullets)
             chunks.append("</ul>")
         for source in [*image_sources, *screenshot_sources]:
             chunks.append(f'<img src="{html.escape(source, quote=True)}" alt="">')
@@ -15281,6 +15421,18 @@ def _build_weather_forecast_handler(
                 if profile_location:
                     arguments["location_text"] = profile_location
                     arguments["location_source"] = "saved_profile"
+                else:
+                    return ToolResult(
+                        invocation.invocation_id, invocation.tool_name, "failed",
+                        {"reason": "invalid_tool_arguments", "executed": False,
+                         "validation": {"code": "missing_location"},
+                         "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+                                      "approval_bypass": False, "argument_constraints": {"anyOf": [
+                                          {"required": ["location_text"]},
+                                          {"required": ["latitude", "longitude"]},
+                                      ]}}},
+                        "Provide a known location or both latitude and longitude.",
+                    )
             location = _resolve_open_meteo_location(arguments, json_get=json_get)
             forecast_days = arguments.get("forecast_days", 3)
             try:
@@ -15535,10 +15687,9 @@ def _build_kernel_tool_registry(
                 name="document_create",
                 produced_artifact_extensions=('.docx', '.pdf', '.html', '.htm'),
                 description=(
-                    "Create a real .docx document artifact from structured paragraphs, sections, and existing image files. "
-                    "The built-in generator applies a report-quality layout profile; provide structured content instead of raw dumps. "
-                    "Use this as the first local document-delivery rung; if it cannot complete, request local shell "
-                    "execution as the last-resort local fallback when no external account auth is required."
+                    "Render a styled HTML, DOCX, or PDF document from structured sections, tables, and local images. "
+                    "For static HTML reports, supply content and source URLs without writing HTML or CSS. "
+                    "Use custom HTML when the report requires a layout or visualization the document tool cannot render."
                 ),
                 risk_level=ToolRiskLevel.MEDIUM,
                 side_effect_class=ToolSideEffectClass.WRITE,
@@ -18556,14 +18707,20 @@ def _build_file_search_handler(
 
     def handler(invocation: ToolInvocation) -> ToolResult:
         raw_pattern = invocation.arguments.get("pattern")
-        if not isinstance(raw_pattern, str) or not raw_pattern:
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={},
-                error="Missing required argument: pattern",
-            )
+        raw_extension = invocation.arguments.get("extension")
+        sort_by = invocation.arguments.get("sort_by", "discovery")
+        extension = raw_extension.lstrip(".").lower() if isinstance(raw_extension, str) else None
+        invalid = (
+            (raw_extension is not None and (not extension or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", extension)))
+            or (raw_pattern is not None and (not isinstance(raw_pattern, str) or not raw_pattern))
+            or (not raw_pattern and not extension)
+            or sort_by not in ("discovery", "created_at", "modified_at")
+            or (invocation.arguments.get("search_contents") is True and not raw_pattern)
+        )
+        if invalid:
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                {"reason": "invalid_tool_arguments", "executed": False},
+                "Choose a pattern or extension, a supported sort_by, and supply a pattern for content search.")
 
         search_roots = _effective_filesystem_roots(
             invocation=invocation,
@@ -18598,13 +18755,17 @@ def _build_file_search_handler(
         if isinstance(raw_limit, int) and raw_limit > 0:
             limit = min(raw_limit, 500)
 
-        pattern = raw_pattern.lower()
+        pattern = raw_pattern.lower() if raw_pattern else None
+        ranked = sort_by != "discovery"
         search_contents = bool(invocation.arguments.get("search_contents"))
         max_entries = _env_int("NULLION_FILE_SEARCH_MAX_ENTRIES", 25_000, minimum=1)
         max_content_bytes = _env_int("NULLION_FILE_SEARCH_CONTENT_MAX_BYTES", 65_536, minimum=1)
         matches: list[str] = []
         match_details: list[dict[str, object]] = []
         seen_matches: set[str] = set()
+        ranked_matches: list[tuple[float, str, dict[str, object]]] = []
+        without_timestamp = 0
+        unranked_paths: list[str] = []
         scanned_entries = 0
         scanned_files = 0
         truncated = False
@@ -18614,10 +18775,17 @@ def _build_file_search_handler(
             nonlocal scan_errors
             scan_errors += 1
 
+        def ranking_deadline_reached() -> bool:
+            remaining = tool_execution_remaining_seconds()
+            return tool_execution_cancelled() or (remaining is not None and remaining <= 0.25)
+
         for root in search_roots:
             for current_dir, dirnames, filenames in os.walk(
                 root, topdown=True, followlinks=False, onerror=record_scan_error,
             ):
+                if ranked and ranking_deadline_reached():
+                    truncated = True
+                    break
                 scanned_entries += 1
                 if scanned_entries > max_entries:
                     truncated = True
@@ -18627,7 +18795,7 @@ def _build_file_search_handler(
                 scoped_dirnames: list[str] = []
                 for dirname in sorted(dirnames):
                     scanned_entries += 1
-                    if scanned_entries > max_entries:
+                    if scanned_entries > max_entries or (ranked and ranking_deadline_reached()):
                         truncated = True
                         break
                     candidate_dir = current_path / dirname
@@ -18645,14 +18813,20 @@ def _build_file_search_handler(
 
                 for filename in sorted(filenames):
                     scanned_entries += 1
-                    if scanned_entries > max_entries:
+                    if scanned_entries > max_entries or (ranked and ranking_deadline_reached()):
                         truncated = True
                         break
+                    if extension and not filename.lower().endswith("." + extension):
+                        continue
+                    filename_match = pattern is None or pattern in filename.lower()
+                    if ranked and not filename_match and not search_contents:
+                        continue
                     candidate_file = current_path / filename
                     if candidate_file.is_symlink():
                         continue
                     try:
-                        if not stat.S_ISREG(candidate_file.stat().st_mode):
+                        file_stat = candidate_file.stat()
+                        if not stat.S_ISREG(file_stat.st_mode):
                             continue
                         resolved_path = candidate_file.resolve()
                     except OSError as exc:
@@ -18661,7 +18835,6 @@ def _build_file_search_handler(
                     if not _path_within_any_root(resolved_path, search_roots):
                         continue
                     scanned_files += 1
-                    filename_match = pattern in filename.lower()
                     content_match = False
                     if not filename_match and search_contents:
                         content_match = _file_contains_pattern(
@@ -18675,37 +18848,64 @@ def _build_file_search_handler(
                     if resolved_text in seen_matches:
                         continue
                     seen_matches.add(resolved_text)
-                    matches.append(resolved_text)
-                    match_details.append({
+                    detail: dict[str, object] = {
                         "path": resolved_text,
                         "match_type": "filename" if filename_match else "content",
-                    })
-                    if len(matches) >= limit:
-                        break
-                if len(matches) >= limit:
+                    }
+                    if ranked:
+                        birth = getattr(file_stat, "st_birthtime", None)
+                        modified = file_stat.st_mtime
+                        detail["created_at"] = datetime.fromtimestamp(birth, UTC).isoformat() if birth is not None else None
+                        detail["modified_at"] = datetime.fromtimestamp(modified, UTC).isoformat()
+                        timestamp = birth if sort_by == "created_at" else modified
+                        if timestamp is None:
+                            without_timestamp += 1
+                            if len(unranked_paths) < limit:
+                                unranked_paths.append(resolved_text)
+                        else:
+                            ranked_matches.append((-timestamp, resolved_text, detail))
+                    else:
+                        matches.append(resolved_text)
+                        match_details.append(detail)
+                        if len(matches) >= limit:
+                            break
+                if len(matches) >= limit or truncated:
                     break
-                if truncated:
-                    break
-            if len(matches) >= limit:
-                break
-            if truncated:
+            if len(matches) >= limit or truncated:
                 break
 
+        if ranked:
+            import heapq
+
+            for _, path, detail in heapq.nsmallest(limit, ranked_matches):
+                matches.append(path)
+                match_details.append(detail)
+
+        complete = (not search_contents and not truncated and not scan_errors
+                    and not without_timestamp and len(matches) < limit)
         return ToolResult(
             invocation_id=invocation.invocation_id,
             tool_name=invocation.tool_name,
             status="completed",
             output={
                 "matches": matches,
+                **({"match_count": len(matches)} if complete else {}),
                 "pattern": raw_pattern,
                 "match_details": match_details,
                 "searched_roots": [str(root) for root in search_roots],
                 "searched_file_count": scanned_files,
                 "truncated": truncated,
                 "search_contents": search_contents,
+                **({"extension": extension} if extension else {}),
+                **({"sort_by": sort_by, "ranking_coverage": {
+                    "complete": not search_contents and not truncated and not scan_errors and not without_timestamp,
+                    "eligible_count": len(ranked_matches),
+                    "missing_timestamp_count": without_timestamp,
+                    **({"unranked_matches": unranked_paths} if unranked_paths else {}),
+                }} if ranked else {}),
                 "search_coverage": {
                     "mode": "filename_and_content_prefix" if search_contents else "filename",
-                    "complete": not search_contents and not truncated and not scan_errors and len(matches) < limit,
+                    "complete": complete,
                     "error_count": scan_errors,
                     "scope": "configured_roots_excluding_symlinks_and_pruned_directories",
                 },
@@ -19466,7 +19666,9 @@ def register_workspace_plugin(
                 name="file_search",
                 description=(
                     "Search for local files inside the configured workspace or allowed roots. "
-                    "Use root to target a specific allowed folder and search_contents for text inside files."
+                    "Use root to target an allowed folder and search_contents for text inside files. "
+                    "For file recency, set extension and sort_by to created_at or modified_at with a small limit. "
+                    "Read the returned path with file_read. Report partial ranking when coverage is incomplete."
                 ),
                 risk_level=ToolRiskLevel.LOW,
                 side_effect_class=ToolSideEffectClass.READ,
@@ -20688,7 +20890,7 @@ def _build_delete_cron_handler():
                 reason="invalid_cron_id",
                 required_source_tool="list_crons",
             )
-        job = get_cron(cron_id)
+        job = get_cron(cron_id, refresh_next_runs=False)
         workspace_id = workspace_id_for_principal(invocation.principal_id)
         admin_cross_workspace = job is not None and job.workspace_id != workspace_id and _cron_admin_workspace_allowed(workspace_id)
         if job is not None and job.workspace_id != workspace_id and not admin_cross_workspace:

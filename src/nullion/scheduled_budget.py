@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import logging
 
 from nullion.agent_turn_limits import (
     AGENT_TURN_LIMIT_EXTENSION_ACTION, AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND,
@@ -10,6 +11,8 @@ from nullion.agent_turn_limits import (
     serialize_budget_result, restore_budget_result as restore_result,
 )
 from nullion.workflow_recovery import fingerprint
+
+logger = logging.getLogger(__name__)
 
 
 def job_binding(job):
@@ -53,6 +56,7 @@ class ScheduledBudgetResume:
     checkpoint: dict
     snapshot: list
     max_iterations: int
+    approval_id: str | None = None
 
 
 def _current_job(runtime, cron_id):
@@ -115,7 +119,7 @@ def resume_scheduled_budget_approval(runtime, suspended, *, background=False, re
                 'reason': 'scheduled_continuation_not_started', 'text': result or
                     'This continuation was already handled.'}
         runner(job, ScheduledBudgetResume(checkpoint, suspended.messages_snapshot or [],
-            max_iterations_from_resume_token(token)), execution_callback=execute)
+            max_iterations_from_resume_token(token), approval.approval_id), execution_callback=execute)
         return None
     with execution_lease(runtime.checkpoint_path, job.id) as acquired:
         if not acquired:
@@ -147,23 +151,61 @@ def resume_scheduled_budget_approval(runtime, suspended, *, background=False, re
     return result if return_result else None
 
 
+def _deliver_continuation_status(job, origin, result, callbacks, *, approval_id=None):
+    """Report a rejected approval resume to its bound chat, outside report delivery."""
+    from nullion.cron_delivery import MESSAGING_CRON_DELIVERY_CHANNELS, _send_platform_delivery
+    from nullion.delivery_acknowledgement import UnconfirmedDelivery
+
+    channel, _, target = origin.partition(':')
+    if not target or (channel != 'web' and channel not in MESSAGING_CRON_DELIVERY_CHANNELS):
+        return result
+    result = {**result, 'cron_delivery_message_only': True}
+    delivered = False
+    try:
+        if channel == 'web' and approval_id and callbacks.publish_web_delivery is not None:
+            publication = callbacks.publish_web_delivery(job, origin, origin, result['text'], (),
+                {**result, 'cron_continuation_approval_id': approval_id},
+                run_id=f'scheduled-continuation-{approval_id}', run_label='Scheduled task', notice_only=True)
+            delivered = publication == 'saved'
+            if publication == 'deferred':
+                result['cron_web_publication_pending'] = True
+        elif channel == 'web':
+            delivered = callbacks.save_web_delivery(job, origin, result['text'], (), result) is True
+        else:
+            delivered = _send_platform_delivery(callbacks.send_platform_delivery, job, channel,
+                                                target, result['text'], exact_artifact_paths=())
+    except UnconfirmedDelivery as error:
+        delivered = error.notice_sent is True
+        result['cron_delivery_progress'] = error.progress()
+    except Exception:
+        logger.warning('Could not deliver the scheduled continuation status', exc_info=True)
+    result.update(cron_failure_notice_sent=delivered, cron_user_output_delivered=delivered)
+    try:
+        callbacks.record_event('cron.continuation.not_started', job, channel, origin if channel == 'web' else target,
+                               origin, reason=result['reason'], notice_delivered=delivered)
+    except Exception:
+        logger.warning('Could not record the scheduled continuation status', exc_info=True)
+    return result
+
+
 def run_scheduled_continuation(job, continuation, *, callbacks, execution_callback=None, cancellation_checker=None):
     """One continuation dispatch path; adapters supply only delivery callbacks."""
     from nullion.cron_delivery import run_cron_delivery_workflow, start_manual_cron_background_delivery
     if execution_callback:
+        origin = continuation.checkpoint['conversation_id']
+
         def execute_saved(cron_job, *, label, callbacks, cancellation_checker=None):
             result = execution_callback(cancellation_checker=cancellation_checker)
             if isinstance(result, dict) and result.get('reason') == 'scheduled_continuation_not_started':
-                # A task can change after enqueue. Deliver that terminal notice
-                # through the same graph, instead of silently logging it.
-                from dataclasses import replace
-                notice_callbacks = replace(callbacks, run_agent_turn=lambda *a, **kw: result)
-                return run_cron_delivery_workflow(cron_job, label=label, callbacks=notice_callbacks,
-                    cancellation_checker=cancellation_checker)
+                if cancellation_checker and cancellation_checker():
+                    return {'cron_delivery_status': 'cancelled', 'cron_run_cancelled': True,
+                            'cron_execution_not_started': True}
+                return _deliver_continuation_status(cron_job, origin,
+                    {**result, 'cron_execution_not_started': True}, callbacks, approval_id=continuation.approval_id)
             return result
         return start_manual_cron_background_delivery(job, label='Scheduled task', callbacks=callbacks,
-            origin_conversation_id=continuation.checkpoint['conversation_id'],
+            origin_conversation_id=origin,
             task_group_id='scheduled-budget-'+str(continuation.checkpoint['result']['turn_id']),
-            workflow_runner=execute_saved, background_start_grace_seconds=0)
+            workflow_runner=execute_saved, background_start_grace_seconds=0, record_outcome_before_execution=False)
     return run_cron_delivery_workflow(job, label='Scheduled task', callbacks=callbacks,
         cancellation_checker=cancellation_checker)

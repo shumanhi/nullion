@@ -300,9 +300,9 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
         run_single_agent_cron_turn,
     )
     from nullion.crons import CronJob
-    from nullion.messaging_adapters import prepare_reply_for_platform_delivery
     from nullion.runtime_store import RuntimeStore
     from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from tests.e2e.test_scheduled_report_completion import telegram_boundary
 
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
 
@@ -487,7 +487,7 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
             "required_artifact_content_tokens": ["GitHub Traffic Trend", "X / Twitter", "Reddit"],
         },
     )
-    deliveries: list[object] = []
+    deliveries, send = telegram_boundary(monkeypatch)
 
     callbacks = CronRunDeliveryCallbacks(
         effective_channel=lambda _job: "telegram",
@@ -505,19 +505,17 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
         record_event=lambda *_args, **_kwargs: None,
         block_reason=lambda result, text, artifacts: cron_delivery_block_reason(result, text, artifacts),
         save_web_delivery=lambda *_args, **_kwargs: False,
-        send_platform_delivery=lambda _job, _channel, _target, text: deliveries.append(
-            prepare_reply_for_platform_delivery(text, principal_id="telegram:514132807")
-        )
-        or True,
+        send_platform_delivery=send,
     )
 
     result = run_cron_delivery_workflow(job, label="Scheduled task", callbacks=callbacks)
 
     assert set(model.tool_sets[2]) == {"request_tool_scope", "browser_assert_page_state", "browser_extract_items", "file_write"}
     assert result.get("cron_delivery_failed") is not True
-    assert len(deliveries) == 1
-    assert deliveries[0].attachments == (report_path,)
-    delivered_html = report_path.read_text(encoding="utf-8")
+    delivery, = deliveries
+    assert result['execution_outcome']['artifacts_delivered'] == [str(report_path)]
+    assert delivery['bytes'] == report_path.read_bytes()
+    delivered_html = delivery['bytes'].decode('utf-8')
     assert "nullion-responsive-delivery-guard-v2" in delivered_html
     assert all(token in delivered_html for token in ("GitHub Traffic Trend", "X / Twitter", "Reddit"))
 

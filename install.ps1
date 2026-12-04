@@ -1522,6 +1522,35 @@ function Test-SupportedPythonVersionText {
     return $false
 }
 
+function Backup-RuntimeBeforeInstall {
+    param([string]$SourceDir, [string]$TargetRef)
+
+    $database = Join-Path $NULLION_DIR "runtime.db"
+    if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { return }
+
+    $helper = "src/nullion/runtime_database_backup.py"
+    $temporary = $null
+    try {
+        if ($TargetRef) {
+            $script = & git -C $SourceDir show "${TargetRef}:$helper" 2>$null
+            if ($LASTEXITCODE -ne 0) { return }
+            $temporary = [System.IO.Path]::GetTempFileName()
+            Set-Content -LiteralPath $temporary -Value $script -Encoding ascii
+            $scriptPath = $temporary
+        } else {
+            $scriptPath = Join-Path $SourceDir $helper
+            if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
+        }
+        Write-Info "Backing up the runtime database before updating..."
+        Invoke-Python $PYTHON $scriptPath $database
+        if ($LASTEXITCODE -ne 0) { throw "Runtime database backup failed" }
+    } catch {
+        Write-Warning "Runtime database backup could not be saved. Continuing the installer."
+    } finally {
+        if ($temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Checkout-InstallTarget {
     param([string]$SourceDir)
 
@@ -1538,6 +1567,7 @@ function Checkout-InstallTarget {
     if ($LASTEXITCODE -ne 0) { throw "git fetch release tags failed" }
 
     if ($script:NULLION_VERSION -eq "main") {
+        Backup-RuntimeBeforeInstall $SourceDir "origin/main"
         & git -C $SourceDir reset --quiet --hard origin/main
         if ($LASTEXITCODE -ne 0) { throw "git reset to origin/main failed" }
         & git -C $SourceDir clean --quiet -ffd
@@ -1552,6 +1582,7 @@ function Checkout-InstallTarget {
         exit 1
     }
 
+    Backup-RuntimeBeforeInstall $SourceDir $latestTag
     & git -C $SourceDir reset --quiet --hard $latestTag
     if ($LASTEXITCODE -ne 0) { throw "git reset to $latestTag failed" }
     & git -C $SourceDir clean --quiet -ffd
@@ -1685,6 +1716,7 @@ $SOURCE_DIR = $null
 if ($SCRIPT_DIR -and (Test-Path (Join-Path $SCRIPT_DIR "pyproject.toml"))) {
     $SOURCE_DIR = $SCRIPT_DIR
     Write-Info "Installing from local source at $SOURCE_DIR"
+    Backup-RuntimeBeforeInstall $SOURCE_DIR
 } else {
     Write-Info "Cloning Nullion from GitHub..."
     Ensure-Git

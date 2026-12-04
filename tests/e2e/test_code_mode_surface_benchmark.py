@@ -55,9 +55,9 @@ def test_dependent_native_reads_and_artifact_delivery_cost(tmp_path, monkeypatch
     rendered = []
     render = agent_orchestrator._tool_result_message_payload
 
-    def record_render(receipt):
+    def record_render(receipt, **kwargs):
         rendered.append(receipt.tool_name)
-        return render(receipt)
+        return render(receipt, **kwargs)
 
     monkeypatch.setattr(agent_orchestrator, "_tool_result_message_payload", record_render)
     names = ["file_read", "file_write"]

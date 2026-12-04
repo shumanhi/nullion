@@ -489,7 +489,7 @@ def create_recovery_app(*, checkpoint: Path = DEFAULT_CHECKPOINT, web_port: int 
     except ImportError as exc:
         raise RuntimeError("fastapi is required for recovery HTTP mode.") from exc
 
-    app = FastAPI(title="Nullion Recovery")
+    app = FastAPI(title="Nullion Recovery", telemetry={"logs": False})
 
     @app.get("/health")
     async def health():

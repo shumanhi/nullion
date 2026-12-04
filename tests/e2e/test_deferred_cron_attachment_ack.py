@@ -46,7 +46,7 @@ def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_
     registry.register(ToolSpec('market_quote','Quote service',ToolRiskLevel.LOW,ToolSideEffectClass.READ,False,15),quote_source)
     registry.register(ToolSpec('file_write','Create report',ToolRiskLevel.LOW,ToolSideEffectClass.WRITE,False,2),
         _build_file_write_handler(workspace_root=tmp_path,allowed_roots=[tmp_path],include_principal_workspace=False))
-    job=crons.add_cron('確認','0 0 1 1 *','AAAとBBBの価格をHTMLで報告。',artifact_delivery_options={
+    job=crons.add_cron('確認','0 0 1 1 *','AAAとBBBの価格をHTMLで報告。',enabled=False,artifact_delivery_options={
         'requires_attachment_delivery':True,'required_artifact_extensions':['.html'],
         'required_artifact_content_tokens':['AAA','BBB'],'deliver_required_extensions_only':True})
     class Provider:
@@ -66,10 +66,17 @@ def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_
                 payload=json.loads(kwargs['messages'][0]['content'][0]['text'])
                 assert payload['existing_html'] is not None
                 return {'content':[{'type':'text','text':json.dumps({'requirements_satisfied':True,'html':'','issues':[],'edits':[]})}]}
-            if not self.scope and 'run_cron' not in names:
+            if not self.scope:
                 self.scope=True
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'scope','name':'request_tool_scope',
-                    'input':{'capabilities':['scheduler_run'],'scheduler_action':'run','tool_names':['run_cron'],'required_tool_names':['run_cron'],'scheduler_selection_policy':'user_selected','artifact_extensions':['.html']}}]}
+                    'input':{'capabilities':['scheduler_run'],'scheduler_action':'run','tool_names':['run_cron'],
+                             'required_tool_names':['run_cron'],'scheduler_selection_policy':'user_selected',
+                             'research_effort':'standard',
+                             'required_outcomes':[
+                                 {'id':'start','kind':'action','description':'開始'},
+                                 {'id':'delivery','kind':'scheduled_delivery','description':'配信'},
+                                 {'id':'pause','kind':'schedule_disabled','description':'Estado desactivado'},
+                             ]}}]}
             if 'run_cron' in names:
                 assert not self.foreground,'The dispatch should return its real receipt immediately'
                 self.foreground=True
@@ -99,6 +106,8 @@ def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_
                  if r.get('event_type')=='conversation.chat_turn' and r.get('user_message')==request_text][-1]
         assert result['text']==initial['assistant_reply'],result
         assert result['artifacts']==[]
+        assert initial['artifact_paths'] == []
+        assert crons.get_cron(job.id).enabled is False
         assert any(r.get('tool_name')=='run_cron' and r['output']['delivery_status']=='deferred' for r in initial['tool_results'])
         release_source.set()
         deadline=time.monotonic()+10

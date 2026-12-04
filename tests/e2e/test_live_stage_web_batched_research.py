@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit, catalogue
+from tests.e2e.test_live_stage_web_matrix import live_web, _submit, _submit_with_durable_tool_turn, catalogue
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_LIVE_STAGE_E2E') != '1', reason='Opt-in live stage quota')
 
@@ -210,6 +210,42 @@ def test_live_availability_reconsiders_sources_before_giving_up(live_web, record
     assert elapsed < 180000 and not errors, (elapsed, errors)
 
 
+@pytest.mark.skipif(not os.environ.get("NULLION_LIVE_BOUNDED_COMPARISON_SOURCE"),
+                    reason="Controlled native form fixture required")
+def test_live_native_form_action_captures_verified_rows_in_one_program(live_web, record_property):
+    origin = os.environ["NULLION_LIVE_BOUNDED_COMPARISON_SOURCE"]
+    url = origin + "/native-form/"
+    tools = ["browser_navigate", "browser_snapshot", "browser_select_combobox"]
+    observe = {"ready_selector": "#results", "verify_records": {
+        "selector": "#results", "row_selector": "p", "fields": {"title": ".slot"},
+        "context": [{"selector": "select[name=size]", "text": "2"}],
+    }}
+    program = (
+        f"nav = call_tool('browser_navigate', {{'url': {url!r}}})\n"
+        "session = nav['output']['session_id']\n"
+        "snapshot = call_tool('browser_snapshot', {'session_id':session})\n"
+        "control = [x for x in snapshot['output']['snapshot']['elements'] if x['name']=='size'][0]\n"
+        f"chosen = call_tool('browser_select_combobox', {{'session_id':session, 'element_id':control['element_id'], "
+        f"'query':'2', 'observe_after':{observe!r}}})\n"
+        "chosen['output']"
+    )
+    response, turn, elapsed = _submit_with_durable_tool_turn(live_web,
+        f"Comprueba la disponibilidad de la página de ejemplo para 2 personas en {url}. "
+        f"Use these exact tools {tools!r} in a single Code Mode program. Do not book or create any files.\n{program}",
+        timeout=140)
+    results = turn['tool_results']
+    completed = [row for row in results if row['tool_name'] == 'browser_select_combobox' and row['status'] == 'completed']
+    assert len(completed) == 1, response
+    receipt = completed[0]['output']
+    assert receipt['verified_pages'][0]['records'] == [{'title': '2名 19:30'}]
+    assert receipt['verified_pages'][0]['context'] == ['2'] and 'snapshot' not in receipt
+    assert sum(row['tool_name'] == 'code_mode' for row in results) == 1
+    assert not any(row['tool_name'] in {'browser_extract_text', 'browser_extract_items'} for row in results)
+    assert '19:30' in response['text'] and url in response['text'] and not response['artifacts']
+    assert 'destination unchecked' not in response['text']
+    record_property("native_form_wall_ms", elapsed)
+
+
 def test_live_compact_plain_turns_keep_one_model_call_and_fast_feedback(live_web, record_property):
     page, frames, errors, database, conversation, base = live_web
     page.evaluate("""() => {
@@ -266,6 +302,7 @@ def test_live_source_audit_uses_retained_native_composite_reads(live_web,record_
     # longer has the historical heading; source-field recovery is a separate
     # contract and must not prevent exercising the actual audit follow-up.
     assert first['text'].strip(),first
+    assert not re.search(r'\]\(\[[^\]\n]+\]\(https?://', first['text']), first
     sources=turn.get('tool_results',[])
     assert any(r['tool_name']=='web_search' and r['status']=='completed' for r in sources),sources
     assert any(r['tool_name']=='browser_run_task' and r['status']=='completed'
@@ -273,7 +310,7 @@ def test_live_source_audit_uses_retained_native_composite_reads(live_web,record_
         for r in sources),sources
     second,audit,_=_submit(live_web,
         'Did that check open https://example.org? Answer this source audit from the recorded actions only. '
-        'Do not make any new source checks.',timeout=45)
+        'Do not make any new source checks.', timeout=45, require_native_receipt=True)
     assert re.search(r'\bno\b|did not|didn.t',second['text'],re.I),second
     assert 'source snippets' not in second['text'] and not second.get('artifacts'),second
     policies=catalogue._conversation_event_payloads(database,conversation,event_type='conversation.observation_policy')
@@ -333,6 +370,9 @@ def test_live_research_uses_short_reads_and_keeps_plain_and_weather_turns_fast(l
         'Find me some protein full healthy fast food around me. I want ubereat that. No salad', timeout=140)
     tools = turn.get('tool_results', [])
     timings = [row for row in catalogue._conversation_event_payloads(database,conversation,event_type='conversation.model_timing') if row.get('created_at','') >= research_started]
+    citation_rejections = [row['reasons'] for row in catalogue._conversation_event_payloads(
+        database, conversation, event_type='conversation.research_citation_rejected')
+        if row.get('created_at', '') >= research_started]
     native = catalogue._conversation_event_payloads(database,conversation,event_type='conversation.tool_timing')
     inner = [row for row in native if row.get('tool_name') == 'browser_run_task' and row.get('created_at','') >= research_started]
     primary_calls, inner_calls = len(timings), sum(row.get('performance',{}).get('model_calls',0) for row in inner)
@@ -343,35 +383,53 @@ def test_live_research_uses_short_reads_and_keeps_plain_and_weather_turns_fast(l
                 usage[key] = usage.get(key,0) + source[key]
     metrics = {'conversation_id':conversation,'plain_latency_ms':simple,'research_latency_ms':elapsed,
         'primary_model_calls':primary_calls,'inner_model_calls':inner_calls,'recorded_usage':usage,
-        'tools':[row['tool_name'] for row in tools], 'research_reply':response['text']}
+        'tools':[row['tool_name'] for row in tools], 'research_reply':response['text'],
+        'citation_rejections': citation_rejections, 'research_fulfilled': turn.get('response_fulfilled')}
     root = Path(os.environ.get('NULLION_LIVE_EVIDENCE_DIR','/tmp/live-web-evidence'))
     (root/'batched-research-metrics.json').write_text(json.dumps(metrics,ensure_ascii=False,indent=2))
     record_property('research_latency_ms',elapsed)
     record_property('research_model_calls',primary_calls+inner_calls)
     assert any(row['tool_name'] in {'browser_read_pages','browser_extract_items','browser_extract_text','web_fetch'} and row['status']=='completed' for row in tools), metrics
     assert 'https://' in response['text'] and len(response['text'])>300, response
-    assert primary_calls+inner_calls <= 10 and elapsed < 100000, metrics
+    assert not citation_rejections and turn.get('response_fulfilled') is True, metrics
+    assert primary_calls+inner_calls <= 10, metrics
     assert not response.get('artifacts') and not errors
     # An explicit batch probe verifies the new tool on real public pages too.
     batch_response, batch_turn, batch_elapsed = _submit(live_web,
         'Use browser_read_pages to read https://example.com and https://example.org as independent pages in the configured browser. Give each page heading and its exact information link. Do not create files.',timeout=90)
     assert any(row['tool_name']=='browser_read_pages' and row['status']=='completed' for row in batch_turn.get('tool_results',[])), batch_turn
     record_property('independent_batch_latency_ms',batch_elapsed)
-    assert 'https://' in batch_response['text'] and batch_elapsed < 45000, batch_response
+    assert 'https://' in batch_response['text'], batch_response
     # Adjacent native-tool family must remain direct after browser research.
     response, turn, weather_elapsed = _submit(live_web,'Check tomorrow’s weather near my saved home location. Give a short forecast.',timeout=90)
     assert any(row['tool_name']=='weather_forecast' and row['status']=='completed' for row in turn.get('tool_results',[])), turn
     assert not any(row['tool_name'] in {'browser_read_pages','browser_run_task'} for row in turn.get('tool_results',[])), turn
     record_property('adjacent_weather_latency_ms',weather_elapsed)
     assert weather_elapsed < 45000 and not errors, weather_elapsed
+    assert batch_elapsed < 45000, batch_elapsed
+    assert elapsed < 100000, metrics
 
 
 def test_live_text_reader_preserves_exact_links(live_web):
-    response, turn, elapsed = _submit(live_web,
-        'Open https://example.com in the configured browser and read it with browser_extract_text. Return its heading and exact information link from the visible link index. No files.', timeout=75)
+    # The live page exposes a document title but has no semantic heading.
+    response, turn, elapsed = _submit_with_durable_tool_turn(live_web,
+        'Open https://example.com in the configured browser and read it with browser_extract_text. '
+        'Return the document title and exact information link from that read’s visible link index. No files.',
+        timeout=75)
     reads = [row for row in turn.get('tool_results',[]) if row['tool_name']=='browser_extract_text' and row['status']=='completed']
-    assert reads and reads[-1]['output'].get('links'), turn
-    assert any(link['url'] in response['text'] for link in reads[-1]['output']['links']), response
+    assert reads and reads[0]['output'].get('links'), turn
+    capture = reads[0]['output']
+    assert capture['document_title'] == 'Example Domain' and capture['heading_coverage']['scope_found'], capture
+    assert 'headings' in capture
+    assert not any(row['tool_name'] in {'browser_run_js', 'browser_snapshot'}
+                   for row in turn.get('tool_results', [])), turn
+    displayed_destinations = {link['url'] for link in capture['links'] if link['url'] in response['text']}
+    assert displayed_destinations, response
+    checkpoint = _stage_native_record(live_web[4], 'workflow-outcomes', include_listed_links=1)
+    destination_proofs = [proof for row in checkpoint['outcomes'].values() for proof in row.get('listed_links', ())]
+    assert any(proof['invocation_id'] == reads[0]['invocation_id']
+               and proof['json_pointer'].startswith('/links/')
+               and proof['value'] in displayed_destinations for proof in destination_proofs), checkpoint
     assert 'Example Domain' in response['text'] and not response.get('artifacts') and elapsed < 45000
 
 

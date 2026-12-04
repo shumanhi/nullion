@@ -81,24 +81,27 @@ def schedule_runtime_checkpoint(runtime, *, force: bool = False) -> None:
 
 
 def wait_runtime_checkpoints(runtime, *, timeout=5.0):
-    """Bound graceful shutdown without moving snapshot waits into chat turns."""
+    """Bound graceful shutdown while outstanding runtime writes finish."""
+    from nullion.runtime_receipts import wait_runtime_receipts
+
     deadline = time.monotonic() + timeout
     while True:
         with _CHECKPOINT_LOCK:
             owner = _CHECKPOINT_INFLIGHT.get(id(runtime))
         if owner is None:
-            return True
+            return wait_runtime_receipts(runtime, timeout=max(0.0, deadline - time.monotonic()))
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not owner[1].wait(remaining):
             return False
 
 
-def checkpoint_request_completion(runtime, *, conversation_id=None):
-    """Persist the current conversation incrementally; coalesce full snapshots."""
+def checkpoint_request_completion(runtime, *, conversation_id=None, conversation_only=False):
+    """Persist delivery receipts and checkpoint state not covered by the producer."""
     from nullion.runtime import PersistentRuntime
     if not isinstance(runtime, PersistentRuntime):
         return runtime.checkpoint()
     from nullion.runtime_receipts import checkpoint_runtime_receipts
     checkpoint_runtime_receipts(runtime, conversation_id=conversation_id)
-    schedule_runtime_checkpoint(runtime)
+    if not conversation_only or conversation_id is None:
+        schedule_runtime_checkpoint(runtime)
     return runtime.checkpoint_path

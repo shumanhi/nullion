@@ -41,6 +41,21 @@ def test_typed_delivery_context_distinguishes_attached_summary_from_standalone_r
     assert context['report_presentation_contract']['report_delivery_context'] == expected
 
 
+def test_attachment_cron_keeps_shared_caption_guidance_without_standalone_schema():
+    from nullion.chat_text import REPORT_MESSAGE_FORMAT, report_presentation_instructions
+
+    task = '添付ファイルに完全な記録を入れ、チャットで金額と未確認事項を伝えてください。'
+    job = SimpleNamespace(name='資料', task=task, artifact_delivery_options={
+        'requires_attachment_delivery': True, 'required_artifact_extensions': ['.html']})
+    caption = report_presentation_instructions(artifact_summary=True)
+    prompt = cron_agent_prompt(job, label='Scheduled task')
+    standalone = cron_agent_prompt(SimpleNamespace(name='資料', task=task), label='Scheduled task')
+    assert task in prompt and caption in prompt
+    assert 'explicitly requested chat details' in prompt
+    assert REPORT_MESSAGE_FORMAT not in prompt and REPORT_MESSAGE_FORMAT in standalone
+    assert len(standalone) - len(prompt) > 10_000
+
+
 def test_source_capture_alone_does_not_turn_an_ordinary_answer_into_an_attachment_summary():
     from nullion.agent_orchestrator import _completion_review_request_context
     from nullion.tools import ToolResult

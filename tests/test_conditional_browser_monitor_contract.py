@@ -29,7 +29,9 @@ def test_failed_matches_only_run_stays_failed_without_automatic_alert(task, manu
     assert result['cron_alert_delivery_reason']=='insufficient_evidence'
     assert result['cron_delivery_status']==('sent' if manual else 'silent')
     assert len(sent)==(1 if manual else 0)
-    assert not sent or 'Unverified date and checkout.' in sent[0]
+    if manual:
+        assert 'could not verify whether the saved alert conditions were met' in sent[0]
+        assert 'Unverified date and checkout.' not in sent[0]
     assert events[-1]==('cron.delivery.sent' if manual else 'cron.delivery.silent')
 
 
@@ -117,7 +119,8 @@ def test_manual_matches_only_failure_withholds_legacy_partial_findings():
     outcome = run_cron_delivery_workflow(job(), label='Run', callbacks=callbacks)
     assert len(sent) == 1
     assert 'Source blocked; target-date seats unverified.' not in sent[0]
-    assert 'did not produce a complete report' in sent[0]
+    assert 'could not verify whether the saved alert conditions were met' in sent[0]
+    assert outcome['cron_alert_delivery_reason'] == 'insufficient_evidence'
     assert 'generic retry footer' not in sent[0]
     assert outcome['execution_outcome']['execution_succeeded'] is False
 

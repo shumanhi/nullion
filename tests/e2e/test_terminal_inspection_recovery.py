@@ -82,6 +82,90 @@ def test_partial_shell_evidence_survives_real_chat_boundary_without_rescan(tmp_p
     assert wait_runtime_checkpoints(runtime)
 
 
+@pytest.mark.parametrize('prompt, command_tail, draft_before_block', [
+    ('Run the diagnostic and report the captured output.', 'exit 7', False),
+    ('診断を実行し、取得できた結果を報告してください。', 'sleep 20', True),
+])
+def test_code_mode_scoped_capture_closes_with_native_blocker(tmp_path, monkeypatch, prompt, command_tail, draft_before_block):
+    from fastapi.testclient import TestClient
+    from nullion import web_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.runtime_checkpoints import wait_runtime_checkpoints
+
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    runtime, registry = setup_terminal(tmp_path, monkeypatch, None)
+    meaning_calls = []
+    command_args = {'command': f"printf 'Cedar 120 bytes\\n'; {command_tail}",
+        'timeout_seconds': 1, 'shell': 'bash'}
+    program = f"result = call_tool('terminal_exec', {command_args!r})\nresult['output']"
+
+    public_reply = {'stop_reason': 'end_turn', 'content': [
+        {'type': 'text', 'text': 'Captured Cedar 120 bytes. The observation is incomplete.'}]}
+    block_step = 4 if draft_before_block else 3
+
+    class Provider:
+        def create(self, **kwargs):
+            protocol = workflow_provider_reply(kwargs, completion=True)
+            if protocol is not None:
+                return protocol
+            if not kwargs.get('tools'):
+                return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': '{}'}]}
+            meaning_calls.append(kwargs)
+            if len(meaning_calls) < 3:
+                name, arguments = ('request_tool_scope', {
+                    'capabilities': ['local_shell'], 'tool_names': ['terminal_exec'],
+                    'required_tool_names': ['terminal_exec'], 'required_outcomes': [
+                        {'id': 'run', 'kind': 'action', 'description': 'Run the diagnostic once'},
+                        {'id': 'observation', 'kind': 'fact', 'description': 'Describe the captured result'},
+                    ]}) if len(meaning_calls) == 1 else ('code_mode', {'tool_names': ['terminal_exec'], 'code': program})
+                return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use',
+                    'id': f'step-{len(meaning_calls)}', 'name': name, 'input': arguments}]}
+            if len(meaning_calls) == 3 and draft_before_block:
+                return public_reply
+            if len(meaning_calls) == block_step:
+                if draft_before_block:
+                    note = kwargs['messages'][-1]['content'][0]['text']
+                    context = json.loads(note.splitlines()[0].removeprefix('Request completion state: '))
+                    capture, = context['native_partial_captures']
+                else:
+                    reports = [json.loads(item['text']) for message in kwargs['messages']
+                        for block in message['content'] if isinstance(block, dict) and block.get('type') == 'tool_result'
+                        for item in block['content'] if isinstance(item, dict) and item.get('type') == 'text']
+                    capture, = [row['output']['partial_capture'] for row in reports
+                        if isinstance(row.get('output'), dict) and 'partial_capture' in row['output']]
+                return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'block-outcomes',
+                    'name': 'request_tool_scope', 'input': {'capabilities': [],
+                        'outcome_updates': [{'id': identity, 'status': 'blocked', 'evidence': capture['blocked_evidence']}
+                                            for identity in ('run', 'observation')]}}]}
+            assert len(meaning_calls) == block_step + 1, 'The blocked outcome reentered recovery'
+            return public_reply
+
+    model = Provider()
+    runtime.model_client = model
+    with TestClient(web_app.create_app(runtime, orchestrator=AgentOrchestrator(model_client=model), registry=registry)) as client:
+        started = time.monotonic()
+        response = client.post('/api/chat', json={'text': prompt, 'conversation_id': 'web:code-partial'})
+        assert response.status_code == 200, response.text
+        reply = response.json()
+        assert 'Cedar 120 bytes' in reply['text'] and 'incomplete' in reply['text']
+        assert not reply.get('artifacts')
+        assert len(meaning_calls) == block_step + 1
+        assert time.monotonic() - started < 4
+        turns = [row for row in runtime.store.list_conversation_events('web:code-partial')
+                 if row.get('event_type') == 'conversation.chat_turn']
+        assert turns[-1]['response_fulfilled'] is False
+        capture, = [row for row in turns[-1]['tool_results'] if row['tool_name'] == 'terminal_exec']
+        wrapper, = [row for row in turns[-1]['tool_results'] if row['tool_name'] == 'code_mode']
+        assert capture['status'] == 'failed' and capture['output']['output_complete'] is False
+        assert wrapper['output']['partial_capture'] == {'invocation_id': capture['invocation_id'],
+            'output_pointer': '/stdout', 'blocked_evidence': [{'invocation_id': capture['invocation_id'],
+                'json_pointer': '/execution_outcome', 'value': capture['output']['execution_outcome']}]}
+        scope = [row for row in turns[-1]['tool_results'] if row['tool_name'] == 'request_tool_scope'][-1]
+        rows = scope['output']['request_outcomes']['outcomes']
+        assert [row['status'] for row in rows] == ['blocked', 'blocked']
+    assert wait_runtime_checkpoints(runtime)
+
+
 def test_approval_delivery_does_not_wait_for_full_snapshot_and_keeps_exact_resume(tmp_path, monkeypatch, record_property):
     from fastapi.testclient import TestClient
     from nullion import web_app

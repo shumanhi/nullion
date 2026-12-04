@@ -5,6 +5,21 @@ import time
 import pytest
 
 
+def test_browser_text_model_views_preserve_complete_empty_heading_evidence():
+    from nullion.agent_orchestrator import (_compact_tool_output_for_model_context,
+                                           _project_tool_output_for_repair)
+
+    metadata = {
+        'document_title': '予約案内', 'page_url': 'https://example.test/',
+        'headings': [], 'heading_coverage': {'scope_found': True, 'observed_count': 0,
+                                           'returned_count': 0, 'truncated': False},
+    }
+    output = {'text': '本文', **metadata}
+    for project in (_compact_tool_output_for_model_context, _project_tool_output_for_repair):
+        view = project('browser_extract_text', output)
+        assert {key: view[key] for key in metadata} == metadata
+
+
 @pytest.mark.parametrize('queries', [['甲','乙','丙'], ['uno','dos','tres'], ['أ','ب','ج']])
 def test_search_batch_is_bounded_preserves_all_results_and_partial_failures(queries):
     from nullion.tools import ToolRegistry, ToolInvocation, register_search_plugin
@@ -127,3 +142,54 @@ def test_search_projection_keeps_every_source_and_exact_long_link():
     compact = _compact_tool_output_for_model_context('web_search',{'result_kind':'public_search_results','results':records})
     assert [row['url'] for row in compact['results']] == [row['url'] for row in records]
     assert compact['results_compaction'] == {'shown':13,'total':13}
+
+
+def test_public_search_timing_exposes_provider_codes_without_query_or_provider_text():
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    from nullion.agent_orchestrator import _record_agent_tool_timing
+    from nullion.tools import ToolInvocation, ToolRegistry, register_search_plugin
+
+    def provider(query, _limit):
+        if query == '秘密の検索':
+            raise HTTPError('https://example.test/?token=private-fixture', 429, 'provider-private-fixture', {}, None)
+        return [{'title': 'Published opening', 'url': 'https://example.test/start', 'snippet': 'Opens at 10.'}]
+
+    registry = ToolRegistry()
+    register_search_plugin(registry, web_searcher=provider)
+    invocation = ToolInvocation('search', 'web_search', 'member',
+        {'queries': ['秘密の検索', '開館時間'], 'independent_queries': True})
+    result = registry.invoke(invocation)
+    assert result.status == 'completed'
+    events = []
+    _record_agent_tool_timing(SimpleNamespace(add_conversation_event=events.append),
+        conversation_id='web:fixture', iteration=1, invocation=invocation,
+        result=result, duration_ms=12.0, artifact_count=0)
+    event, = events
+    assert event['search_result_count'] == 1
+    assert event['search_query_failures'] == [
+        {'query_index': 0, 'reason': 'web_search_failed', 'failure_scope': 'tool', 'status_code': 429}]
+    assert all(value not in str(event) for value in ('秘密の検索', 'private-fixture'))
+
+def test_tool_timing_distinguishes_empty_searches_and_counts_rejected_evidence():
+    from types import SimpleNamespace
+
+    from nullion.agent_orchestrator import _record_agent_tool_timing
+    from nullion.tools import ToolInvocation, ToolResult
+
+    events = []
+    store = SimpleNamespace(add_conversation_event=events.append)
+    for tool, status, output in (
+        ('web_search', 'failed', {'result_count': 0, 'reason': 'no_usable_search_results'}),
+        ('request_tool_scope', 'completed', {'outcome_validation_errors': [
+            {'error': 'unredacted source output'}, {'error': 'unredacted source output'},
+        ]}),
+    ):
+        invocation = ToolInvocation(tool, tool, 'member', {})
+        _record_agent_tool_timing(store, conversation_id='web:fixture', iteration=1,
+            invocation=invocation, result=ToolResult(tool, tool, status, output), duration_ms=2, artifact_count=0)
+
+    assert events[0]['search_result_count'] == 0
+    assert events[1]['outcome_rejection_count'] == 2
+    assert 'unredacted source output' not in str(events)

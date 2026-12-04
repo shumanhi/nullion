@@ -161,11 +161,11 @@ def test_approved_run_uploads_one_existing_selected_report_after_timeout(tmp_pat
         assert len(files) == 1, json.dumps({'deliveries': deliveries, 'read_count': len(reads), 'write_count': len(writes),
             'runs': [{key: row.get(key) for key in ('reason', 'report_failed', 'response_fulfilled', 'tool_results')}
                 for row in runtime.store.list_recent_conversation_events('telegram:123', event_type='conversation.cron_run', limit=2)]}, default=str)
-        # The real file adapter may publish a managed HTML copy. Verify the
-        # exact selected upload bytes, not the adapter's pre-publication input.
+        # The transport records the actual bytes before the private snapshot
+        # is cleaned up. Compare them with the selected native artifact.
         from pathlib import Path
-        assert files[0]['bytes'] == Path(files[0]['path']).read_bytes()
-        assert Path(files[0]['path']).suffix == extension
+        assert files[0]['bytes'] == path.read_bytes()
+        assert Path(files[0]['path']).name == path.name
         if extension == '.html':
             assert b'6 records; total 42.' in files[0]['bytes']
         assert reads == list(range(6)) and len(writes) == 1

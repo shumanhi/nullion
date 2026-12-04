@@ -18,9 +18,13 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
     ('calendar-direct', ['今週の予定を一覧にして', '¿Qué tengo programado esta semana?']),
     ('calendar-probe', ['金曜の6時に空いていますか', '¿Estoy libre el viernes a las seis?']),
     ('calendar-paged', ['今週の日程を教えて', 'Muéstrame la agenda de esta semana']),
+    ('calendar-approved-direct', ['承認後に今週の予定を一覧にして', 'Con mi autorización, muestra la agenda de esta semana']),
+    ('calendar-approved-paged', ['承認後に今週の予定を一覧にして', 'Con mi autorización, muestra la agenda de esta semana']),
+    ('calendar-approved-extra-denial', ['承認後に今週の予定を一覧にして', 'Con mi autorización, muestra la agenda de esta semana']),
     ('quote-timeout', ['AAAの株価を教えて', 'Dime el precio de AAA']),
 ])
 def test_completed_read_delivers_through_web_after_model_deadline(tmp_path, monkeypatch, record_property, mode, prompts):
+    from dataclasses import replace
     from fastapi.testclient import TestClient
     from nullion import agent_orchestrator, tools, turn_context_policy, web_app
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -36,7 +40,19 @@ def test_completed_read_delivers_through_web_after_model_deadline(tmp_path, monk
     monkeypatch.setenv('NULLION_CODE_MODE', 'off')
     monkeypatch.setattr(tools, '_connector_connection_for_invocation', lambda *args: SimpleNamespace())
     monkeypatch.setattr(tools, '_calendar_events_endpoint_for_provider', lambda *args: 'https://fixture.invalid/events')
-    registry = tools.ToolRegistry()
+    approved = mode.startswith('calendar-approved-')
+    complete_range = mode in {'calendar-direct', 'calendar-approved-direct'}
+    has_more = mode in {'calendar-paged', 'calendar-approved-paged'}
+    unrelated_denial = mode == 'calendar-approved-extra-denial'
+
+    class Registry(tools.ToolRegistry):
+        def register(self, spec, handler):
+            if approved and spec.name == 'calendar_list':
+                spec = replace(spec, risk_level=tools.ToolRiskLevel.HIGH, requires_approval=True,
+                               permission_scope='exact_invocation')
+            super().register(spec, handler)
+
+    registry = Registry()
     source = 'market_quote' if mode == 'quote-timeout' else 'calendar_list'
     results = [{'id': f'private-id-{i}', 'summary': f'Cedar meeting {i}',
                 'start': {'date': '2028-04-09'}, 'end': {'date': '2028-04-10'},
@@ -46,9 +62,9 @@ def test_completed_read_delivers_through_web_after_model_deadline(tmp_path, monk
     reads = []
 
     def calendar_network(invocation, **kwargs):
-        reads.append(kwargs)
+        reads.append(invocation.invocation_id)
         payload = {'timeZone': 'UTC', 'items': results}
-        if mode == 'calendar-paged':
+        if has_more:
             payload['nextPageToken'] = 'opaque-next'
         return payload
 
@@ -89,7 +105,7 @@ def test_completed_read_delivers_through_web_after_model_deadline(tmp_path, monk
                     'required_outcomes': [{'id': 'data', 'description': 'Requested source data'}], **connector})
             if self.steps == 2:
                 return call(source, arguments)
-            assert self.steps in ({3, 4} if mode == 'calendar-probe' else {3}) and mode != 'calendar-direct'
+            assert self.steps in ({3, 4} if mode == 'calendar-probe' or unrelated_denial else {3}) and not complete_range
             self.late.wait(2)
             return text('LATE_WRITER_RESPONSE')
 
@@ -98,20 +114,39 @@ def test_completed_read_delivers_through_web_after_model_deadline(tmp_path, monk
         model = Model(prompt)
         runtime.model_client = model
         conversation = f'web:read-deadline:{index}'
+        before_reads = len(reads)
         try:
             with TestClient(web_app.create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
                 started = time.monotonic()
                 reply = client.post('/api/chat', json={'text': prompt, 'conversation_id': conversation})
+                if approved:
+                    pending = reply.json()
+                    assert pending['type'] == 'approval_required' and len(reads) == before_reads, pending
+                    approval_id = pending['approval_id']
+                    suspended = runtime.store.get_suspended_turn(approval_id)
+                    original = next(row for row in suspended.pending_tool_calls if row['tool_name'] == source)
+                    if unrelated_denial:
+                        extra = {**original, 'invocation_id': 'different-denied-invocation', 'tool_use_id': 'other-read-call',
+                                 'output': {**original['output'], 'approval_id': 'different-approval'}}
+                        runtime.store.add_suspended_turn(replace(suspended, pending_tool_calls=[*suspended.pending_tool_calls, extra]))
+                        runtime.checkpoint()
+                    reply = client.post(f'/api/approve/{approval_id}', json={'mode': 'once'})
                 samples.append(time.monotonic() - started)
             assert reply.status_code == 200
-            payload = reply.json()
+            payload = reply.json()['resume'] if approved else reply.json()
             assert not payload.get('artifacts')
             answer = payload['text']
             turns = runtime.store.list_recent_conversation_events(conversation, event_type='conversation.chat_turn')
-            assert turns[-1]['response_fulfilled'] is (mode == 'calendar-direct'), (answer, turns[-1]['tool_results'])
-            assert [r['tool_name'] for r in turns[-1]['tool_results']].count(source) == 1
+            assert turns[-1]['response_fulfilled'] is complete_range, (answer, turns[-1]['tool_results'])
+            receipts = [r for r in turns[-1]['tool_results'] if r['tool_name'] == source]
+            assert len(reads) == before_reads + 1
+            assert sum(r['status'] == 'completed' for r in receipts) == 1
+            if approved:
+                denied = [r for r in receipts if r['status'] == 'denied']
+                assert len(denied) == (2 if unrelated_denial else 1)
+                assert reads[-1] == original['invocation_id']
             assert 'LATE_WRITER_RESPONSE' not in answer
-            if mode == 'calendar-probe':
+            if mode == 'calendar-probe' or unrelated_denial:
                 assert 'timed out' in answer and 'Cedar meeting' not in answer
             elif source == 'calendar_list':
                 assert 'Cedar meeting 7' in answer
@@ -122,14 +157,14 @@ def test_completed_read_delivers_through_web_after_model_deadline(tmp_path, monk
             else:
                 assert 'AAA' in answer and '$37.00' in answer
             failures = runtime.store.list_recent_conversation_events(conversation, event_type='conversation.model_failure')
-            if mode == 'calendar-direct':
+            if complete_range:
                 assert model.steps == 2 and not failures
             else:
-                attempts = 2 if mode == 'calendar-probe' else 1
+                attempts = 2 if mode == 'calendar-probe' or unrelated_denial else 1
                 assert model.steps == attempts + 2 and len(failures) == attempts
                 assert all(failure['failure_kind'] == 'local_attempt_deadline' for failure in failures), failures
                 assert all('http_status' not in failure['provider_error'] for failure in failures)
-                if mode != 'calendar-probe':
+                if mode != 'calendar-probe' and not unrelated_denial:
                     assert 'retrieved so far' in answer
         finally:
             model.late.set()

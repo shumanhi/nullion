@@ -141,7 +141,10 @@ def approve_request_with_mode(
         allow_redecide_denied = False
     research_budget = (approval.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
                        and isinstance(approval_context(approval).get("research_budget"), dict))
-    if research_budget:
+    from nullion.agent_turn_limits import is_bound_hard_limit
+
+    exact_budget = research_budget or is_bound_hard_limit(approval, None)
+    if exact_budget:
         allow_redecide_denied = False
     normalized_mode = normalize_approval_mode(
         mode,
@@ -158,7 +161,7 @@ def approve_request_with_mode(
             raise ValueError("This request was already denied.")
     if status == ApprovalStatus.APPROVED.value:
         committed_mode = approval_context(approval).get("decision_mode")
-        if research_budget and committed_mode and committed_mode != normalized_mode:
+        if exact_budget and committed_mode and committed_mode != normalized_mode:
             raise ApprovalDecisionConflict("This request already has a different decision.")
         return ApprovalDecisionResult(approval=approval, mode=str(committed_mode or normalized_mode))
 
@@ -196,6 +199,8 @@ def approve_request_with_mode(
 
     committed_mode = str(approval_context(approved).get("decision_mode") or normalized_mode)
     if committed_mode != normalized_mode:
+        if exact_budget:
+            raise ApprovalDecisionConflict("This request already has a different decision.")
         return ApprovalDecisionResult(approval=approved, mode=committed_mode)
 
     auto_approved_ids: list[str] = []

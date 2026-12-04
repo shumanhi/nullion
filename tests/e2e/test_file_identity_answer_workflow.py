@@ -136,3 +136,113 @@ def test_missing_filename_is_not_a_new_artifact_requirement(tmp_path,monkeypatch
         assert turns[-1]['response_fulfilled'] is True
         assert not any(row['tool_name']=='pdf_create' for row in turns[-1]['tool_results'])
         assert not list(tmp_path.rglob('*.pdf')) and model.calls==2
+
+
+@pytest.mark.parametrize("surface", ["web", "telegram"])
+def test_ranked_local_pdf_summary_reads_only_the_newest_match(tmp_path, monkeypatch, record_property, surface):
+    import os
+    import time
+    from fastapi.testclient import TestClient
+    from tests.test_tools_core_helpers_expanded import _minimal_text_pdf_bytes
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.tools import (ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, _build_file_read_handler,
+                               register_workspace_plugin)
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv("NULLION_TASK_DECOMPOSITION_ENABLED", "0")
+    files = tmp_path / "documents"
+    files.mkdir()
+    old, new = files / "a.pdf", files / "z.PDF"
+    for path, label, timestamp in ((old, "Archive copy only.", 100), (new, "Current notes: cedar budget 37.", 200)):
+        path.write_bytes(_minimal_text_pdf_bytes([label]))
+        os.utime(path, (timestamp, timestamp))
+    from nullion.tools import _workspace_artifact_root_for_principal
+    artifact_root = _workspace_artifact_root_for_principal("web:ranked-document" if surface == "web" else "telegram:123")
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    unrelated = artifact_root / "appendix.pdf"
+    unrelated.write_bytes(_minimal_text_pdf_bytes(["Unrelated attachment data."]))
+
+    registry = ToolRegistry(filesystem_allowed_roots=[files])
+    register_workspace_plugin(registry, workspace_root=files)
+    reader = _build_file_read_handler(workspace_root=files, include_principal_workspace=False)
+    registry.register(ToolSpec("file_read", "Read a selected local document", ToolRiskLevel.LOW,
+                               ToolSideEffectClass.READ, False, 5), reader)
+    runtime.active_tool_registry = registry
+    from datetime import UTC, datetime
+    from nullion.policy import BoundaryKind, BoundaryPolicyRule, GLOBAL_PERMISSION_PRINCIPAL, PolicyMode
+
+    for index, selected in enumerate((files, new)):
+        runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+            f"file-fixture-{index}", GLOBAL_PERMISSION_PRINCIPAL, BoundaryKind.FILESYSTEM_ACCESS,
+            PolicyMode.ALLOW, str(selected), "fixture", datetime.now(UTC)))
+    scopes = {"capabilities": ["local_files"], "tool_names": ["file_search", "file_read"],
+              "required_tool_names": ["file_search", "file_read"]}
+
+    class Model:
+        calls = 0
+
+        def create(self, **kwargs):
+            if reply := workflow_provider_reply(kwargs, completion=True):
+                return reply
+            self.calls += 1
+            if self.calls == 1:
+                return call("request_tool_scope", scopes)
+            if self.calls == 2:
+                return call("file_search", {"extension": "PDF", "sort_by": "modified_at",
+                                            "root": str(files), "limit": 1})
+            if self.calls == 3:
+                assert str(new) in str(kwargs["messages"])
+                return call("file_read", {"path": str(new)})
+            assert self.calls == 4 and "cedar budget 37" in str(kwargs["messages"])
+            return text("La nota más reciente fija el presupuesto de cedro en 37 y menciona appendix.pdf.")
+
+    model = Model()
+    orchestrator = AgentOrchestrator(model_client=model)
+    prompt = "Resume el PDF que se modificó más recientemente."
+    cid = "web:ranked-document" if surface == "web" else "telegram:123"
+    started = time.monotonic()
+    if surface == "web":
+        with TestClient(create_app(runtime, orchestrator, registry)) as client:
+            response = client.post("/api/chat", json={"text": prompt, "conversation_id": cid})
+        assert response.status_code == 200 and "37" in response.json()["text"], response.text
+        assert not response.json()["artifacts"]
+    else:
+        import asyncio
+        from types import SimpleNamespace
+        from nullion.config import load_settings
+        from nullion.telegram_app import ChatOperatorService
+
+        settings = load_settings(env={"NULLION_TELEGRAM_BOT_TOKEN": "123456:abcdefghijklmnopqrstuvwxyz",
+            "NULLION_TELEGRAM_OPERATOR_CHAT_ID": "123", "NULLION_TELEGRAM_CHAT_ENABLED": "true"})
+        service = ChatOperatorService(runtime=runtime, settings=settings, bot_token=settings.telegram.bot_token,
+            operator_chat_id="123", model_client=model, agent_orchestrator=orchestrator)
+        delivered = []
+
+        class Message:
+            text = prompt
+            message_id = 500
+            reply_to_message = None
+            chat = SimpleNamespace(id=123, send_action=lambda **kwargs: asyncio.sleep(0))
+
+            async def reply_text(self, value, **kwargs):
+                delivered.append(value)
+
+                async def edit_text(updated, **options):
+                    delivered.append(updated)
+                    return sent
+
+                sent = SimpleNamespace(message_id=500 + len(delivered), chat=self.chat, edit_text=edit_text)
+                return sent
+
+        asyncio.run(service.on_message(SimpleNamespace(update_id=500, message=Message()), SimpleNamespace(bot=None)))
+        assert any("presupuesto de cedro en 37" in line for line in delivered), delivered
+    elapsed = time.monotonic() - started
+    turn = runtime.store.list_recent_conversation_events(cid, event_type="conversation.chat_turn")[-1]
+    assert [row["tool_name"] for row in turn["tool_results"]] == ["request_tool_scope", "file_search", "file_read"]
+    assert turn["tool_results"][1]["output"]["ranking_coverage"]["complete"] is True
+    assert turn["tool_results"][2]["output"]["path"] == str(new)
+    assert model.calls == 4 and elapsed < 4, (model.calls, elapsed)
+    record_property("ranked_file_summary_seconds", elapsed)

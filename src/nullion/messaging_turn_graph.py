@@ -93,6 +93,7 @@ class PlatformChatResponse:
     planner_status_owned_by_background: bool = False
     native_table_markdown: str | None = None
     table_delivery_state: TableDeliveryState | None = None
+    conversation_checkpoint_only: bool = False
 
 
 def platform_chat_id(platform: str, conversation_id: str | None = None, chat_id: str | None = None) -> str | None:
@@ -1289,6 +1290,7 @@ def _latest_stored_turn_delivery_evidence(
     *,
     request_text: str | None = None,
     turn_id: str | None = None,
+    delivery_context: dict[str, Any] | None = None,
 ) -> tuple[str | None, list[str], list[object], list[str]]:
     if not conversation_id:
         return None, [], [], []
@@ -1358,6 +1360,8 @@ def _latest_stored_turn_delivery_evidence(
         artifact_paths_from_tool_results,
     )
 
+    if delivery_context is not None:
+        delivery_context["manual_cron_independent_outcomes"] = event.get("manual_cron_independent_outcomes") is True
     tool_results = _coerce_stored_tool_results(event.get("tool_results"))
     assistant_reply = event.get("assistant_reply")
     stored_reply = assistant_reply if isinstance(assistant_reply, str) else None
@@ -1893,6 +1897,7 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
         cancellation_checker=request.cancellation_checker,
         conversation_ingress_id=request.conversation_ingress_id,
         reply_context=request.reply_context,
+        **({"delivery_scope": request.table_delivery_scope} if request.table_delivery_scope is not None else {}),
         **({"shared_location": request.shared_location} if request.shared_location is not None else {}),
     )
     marker = split_tool_approval_marker(text)
@@ -1918,11 +1923,13 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
     # used by the producer's current-turn artifact/history receipts.
     evidence_request_text = getattr(request.turn_dispatch_decision, "resolved_message", None) or request.text
 
+    stored_delivery_context = {}
     stored_reply, stored_artifact_paths, stored_tool_results, raw_stored_artifact_paths = _latest_stored_turn_delivery_evidence(
         runtime,
         evidence_conversation_id,
         request_text=evidence_request_text,
         turn_id=request.turn_id,
+        delivery_context=stored_delivery_context,
     )
     if (
         not stored_artifact_paths
@@ -1942,25 +1949,32 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
                     evidence_conversation_id,
                     request_text=evidence_request_text,
                     turn_id=request.turn_id,
+                    delivery_context=stored_delivery_context,
                 )
             )
             if stored_artifact_paths or stored_tool_results:
                 break
+    mixed_manual_cron = stored_delivery_context.get("manual_cron_independent_outcomes") is True
     delivery_metadata = _delivery_metadata_from_reply(text)
-    tool_delivery_metadata = _delivery_metadata_from_tool_results(stored_tool_results)
+    # The scheduler already owns its background card and acknowledgements.
+    # Keep its dispatch metadata out of the independent foreground reply.
+    tool_delivery_metadata = _delivery_metadata_from_tool_results(
+        [row for row in stored_tool_results if row.tool_name != "run_cron"]
+        if mixed_manual_cron else stored_tool_results)
     delivery_metadata.update(tool_delivery_metadata)
     delivery_text = (
         stored_reply
         if isinstance(stored_reply, str) and stored_reply.strip()
         else text
     )
-    if (delivery_metadata.get("mini_agent_dispatch")
+    if (not mixed_manual_cron and delivery_metadata.get("mini_agent_dispatch")
             and not delivery_metadata.get("mini_agent_dispatch_terminal")):
         from nullion.run_activity import task_planner_feed_enabled
         if not task_planner_feed_enabled():
             from nullion.chat_text import WORKING_ACK_TEXT
             delivery_text = WORKING_ACK_TEXT
-    completed_run_cron_reply = _completed_run_cron_receipt_reply(stored_tool_results)
+    completed_run_cron_reply = (None if mixed_manual_cron
+        else _completed_run_cron_receipt_reply(stored_tool_results))
     if completed_run_cron_reply:
         delivery_text = completed_run_cron_reply
         stored_artifact_paths = []
@@ -2248,6 +2262,7 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
         progress_status_text=str(delivery_metadata.get("progress_status_text") or "") or None,
         planner_status_owned_by_background=bool(delivery_metadata.get("planner_status_owned_by_background", False)),
         tool_results=list(stored_tool_results),
+        conversation_checkpoint_only=bool(getattr(text, "conversation_checkpoint_only", False)),
     )
 
 
@@ -2326,6 +2341,7 @@ class MessagingTurnState(TypedDict, total=False):
     raw_reply: str | None
     raw_artifact_paths: tuple[str, ...]
     raw_reply_already_sent: bool
+    conversation_checkpoint_only: bool
     native_table_markdown: str | None
     table_delivery_state: TableDeliveryState | None
     tool_results: tuple[object, ...]
@@ -2333,6 +2349,7 @@ class MessagingTurnState(TypedDict, total=False):
     reply: str | None
     artifact_paths: tuple[str, ...]
     reply_already_sent: bool
+    hard_limit_control: adapters.HardLimitControl | None
     delivery_contract: adapters.DeliveryContract
     status: Literal["running", "reply_ready", "no_reply"]
     turn_dispatch_decision: Any
@@ -2351,6 +2368,8 @@ class MessagingTurnResult:
     tool_results: tuple[object, ...] = ()
     native_table_markdown: str | None = None
     table_delivery_state: TableDeliveryState | None = None
+    hard_limit_control: adapters.HardLimitControl | None = None
+    reply_without_hard_limit_control: str | None = None
 
 
 def _capture_decision_snapshot_node(state: MessagingTurnState) -> dict[str, object]:
@@ -2421,6 +2440,7 @@ def _run_service_node(state: MessagingTurnState) -> dict[str, object]:
         "tool_results": tuple(getattr(raw_reply, "tool_results", ()) or ()),
         "raw_artifact_paths": artifact_paths,
         "raw_reply_already_sent": bool(getattr(raw_reply, "reply_already_sent", False)),
+        "conversation_checkpoint_only": bool(getattr(raw_reply, "conversation_checkpoint_only", False)),
         "native_table_markdown": getattr(raw_reply, "native_table_markdown", None),
         "table_delivery_state": getattr(raw_reply, "table_delivery_state", None),
     }
@@ -2433,6 +2453,7 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
     visible_reply = strip_tool_approval_marker(raw_reply)
     before_decision_snapshot = state["before_decision_snapshot"]
     runtime = getattr(state["service"], "runtime", None)
+    hard_limit_control = None
     if (
         marker is not None
         and marker.approval_id
@@ -2446,15 +2467,19 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
         or marker.approval_id in before_decision_snapshot.pending_approval_ids
         or _pending_runtime_approval_exists(runtime, marker.approval_id)
     ):
-        fallbacks = (
-            *fallbacks,
-            *adapters._approval_text_fallback_for_marker(runtime, marker.approval_id),
-        )
+        hard_limit_control = adapters.owned_hard_limit_control(runtime, marker.approval_id, ingress)
+        if hard_limit_control is None:
+            fallbacks = (*fallbacks, *adapters._approval_text_fallback_for_marker(
+                runtime, marker.approval_id, conversation_id=ingress.operator_chat_id))
+        elif hard_limit_control.progress:
+            visible_reply = adapters._append_decision_fallbacks(visible_reply, (hard_limit_control.progress,))
     reply = adapters._append_decision_fallbacks(visible_reply, fallbacks)
     # Slack can publish its native table or a transport-rejection fallback.
     # The transport persists the history after it knows which one was visible.
     if not (state.get("native_table_markdown") and reply == raw_reply):
-        adapters.save_messaging_chat_history(ingress, reply)
+        history_reply = (adapters._append_decision_fallbacks(reply, (hard_limit_control.render(explicit_only=True),))
+                         if hard_limit_control else reply)
+        adapters.save_messaging_chat_history(ingress, history_reply)
     if runtime is not None:
         try:
             if marker is not None or fallbacks:
@@ -2462,7 +2487,10 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
                 runtime.checkpoint(force=True)
             else:
                 from nullion.runtime_checkpoints import checkpoint_request_completion
-                checkpoint_request_completion(runtime, conversation_id=ingress.operator_chat_id)
+                checkpoint_request_completion(
+                    runtime, conversation_id=ingress.operator_chat_id,
+                    conversation_only=state.get("conversation_checkpoint_only", False),
+                )
         except Exception:
             logger.debug("Unable to checkpoint messaging turn graph final state", exc_info=True)
     raw_reply_already_sent = bool(state.get("raw_reply_already_sent"))
@@ -2473,10 +2501,11 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
         if str(path or "").strip()
     )
     table_state = state.get("table_delivery_state")
-    if fallbacks and table_state is not None and table_state.extension is None:
+    if (fallbacks or hard_limit_control) and table_state is not None and table_state.extension is None:
         # A concurrent control prompt must keep its own selection semantics.
         table_state = None
-        reply = fallbacks[0] if len(fallbacks) == 1 else "\n\n".join(fallbacks)
+        if fallbacks:
+            reply = "\n\n".join(fallbacks)
     if table_state is not None:
         from nullion.table_delivery import table_delivery_contract
         contract = table_delivery_contract(table_state)
@@ -2491,8 +2520,9 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
         "table_delivery_state": table_state,
         "artifact_paths": artifact_paths,
         "reply_already_sent": reply_already_sent,
+        "hard_limit_control": hard_limit_control,
         "delivery_contract": contract,
-        "status": "reply_ready" if reply is not None else "no_reply",
+        "status": "reply_ready" if reply is not None or hard_limit_control is not None else "no_reply",
     }
 
 
@@ -2535,13 +2565,18 @@ def run_messaging_turn_graph(
     status = final_state.get("status")
     if status not in {"reply_ready", "no_reply"}:
         status = "no_reply"
+    reply = final_state.get("reply")
+    hard_limit_control = final_state.get("hard_limit_control")
     return MessagingTurnResult(
-        reply=final_state.get("reply"),
+        reply=(adapters._append_decision_fallbacks(reply, (hard_limit_control.render(explicit_only=True),))
+               if hard_limit_control else reply),
         native_table_markdown=final_state.get("native_table_markdown"),
         table_delivery_state=final_state.get("table_delivery_state"),
         delivery_contract=delivery_contract,
         status=status,
         reply_already_sent=bool(final_state.get("reply_already_sent")),
+        hard_limit_control=hard_limit_control,
+        reply_without_hard_limit_control=reply if hard_limit_control else None,
         tool_results=tuple(final_state.get("tool_results") or ()),
         artifact_paths=tuple(
             str(path)

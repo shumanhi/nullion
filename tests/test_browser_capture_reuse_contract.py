@@ -99,3 +99,29 @@ def test_native_item_snapshot_requires_complete_scope_and_matching_origin():
         assert native_single_page_snapshot({**output, "pages": [{**page, **override}]}) is None
     assert native_single_page_snapshot({**output, "items": [rows[0], {**rows[1], "source_page_url":
         "https://example.test/other"}]}) is None
+
+
+def test_saved_browser_lookup_uses_owned_capture_behind_same_turn_alias():
+    from nullion.conversation_history_tools import browser_snapshot_from_events
+
+    url = 'https://example.test/record'
+    page = {'page_url': url, 'status': 'completed', 'read_kind': 'text'}
+    document = {'url': url, 'text': '保存した記録。', 'captured_at': 1000,
+                'truncated': False, 'atomic_text_capture': True}
+    output = {'result_kind': 'browser_page_collection', 'pages': [page], 'documents': [document]}
+    first = {'invocation_id': 'original', 'tool_name': 'browser_read_pages', 'status': 'completed', 'output': output}
+    origin = {'invocation_id': 'original', 'page_index': 0, 'document_index': 0}
+    alias = {**first, 'invocation_id': 'cached', 'output': {**output, 'pages': [{**page, 'reused_from': origin}],
+            'documents': [{**document, 'reused_from': origin}]}, 'response_requirements': {
+                '_native_reused_observation': {'same_request': True, 'external_read_executed': False}}}
+
+    def snapshot(rows, max_age=60):
+        return browser_snapshot_from_events([{'conversation_id': 'web:one', 'workspace_id': 'workspace_one',
+            'turn_id': 'current', 'tool_results': rows}], 'web:one', 'workspace_one', max_age, now=1050)
+
+    assert snapshot([first, alias])['source_invocation_id'] == 'original'
+    assert snapshot([first, alias])['page']['captured_at'] == 1000
+    assert snapshot([first, alias], max_age=20)['reason'] == 'no_fresh_verified_browser_evidence'
+    assert snapshot([alias])['reason'] == 'no_fresh_verified_browser_evidence'
+    failure = {**first, 'invocation_id': 'failed-read', 'status': 'failed'}
+    assert snapshot([first, failure, alias])['reason'] == 'latest_browser_lookup_incomplete'

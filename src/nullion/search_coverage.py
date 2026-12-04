@@ -6,7 +6,7 @@ The model decides relevance and goal scope; runtime binds its claims to receipts
 from collections.abc import Mapping
 import hashlib
 import json
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 MAX_CANDIDATES = 24
 MAX_SOURCE_REFERENCES = 32
@@ -21,6 +21,25 @@ def _url(value):
         return value if parsed.scheme in {'http', 'https'} and parsed.hostname and not parsed.username and not parsed.password else None
     except ValueError:
         return None
+
+
+def public_source_url(value):
+    """Parse an exact source URL that can be shared in a user-visible reply."""
+    from nullion.redaction import redact_text
+
+    if (not isinstance(value, str) or any(char.isspace() or char in "<>" for char in value)
+            or redact_text(value) != value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        signed = any(key.casefold() in {'sig', 'signature', 'x-amz-signature', 'x-goog-signature'}
+                     for key, _ in parse_qsl(parsed.query, keep_blank_values=True))
+        if parsed.scheme in {'http', 'https'} and parsed.hostname and not (
+                parsed.username is not None or parsed.password is not None or signed):
+            return parsed
+    except ValueError:
+        pass
+    return None
 
 
 def _declared_source_content(output, *, observed_urls=None):
@@ -67,7 +86,7 @@ def _declared_source_content(output, *, observed_urls=None):
 
 def observed_source_urls(output, *, tool_name=None):
     """Return the exact containing resources identified by a native read."""
-    from nullion.source_context_projection import native_document_has_evidence
+    from nullion.source_context_projection import empty_atomic_text_capture, native_document_has_evidence
 
     captured_sources = {}
     observations = set()
@@ -101,21 +120,25 @@ def observed_source_urls(output, *, tool_name=None):
         # document rows link to their exact containing resource, not its links.
         pages = output.get('pages')
         pages = pages if isinstance(pages, (list, tuple)) else ()
+        documents = output.get('documents')
+        documents = documents if isinstance(documents, (list, tuple)) else ()
+        empty_text_urls = {_url(document.get('url')) for document in documents if empty_atomic_text_capture(document)}
         incomplete = set()
         for page in pages:
-            if not isinstance(page, Mapping):
+            if not isinstance(page, Mapping) or page.get('reused_from'):
                 continue
             url_found = _url(page.get('page_url')) or _url(page.get('requested_url'))
             if (page.get('status') == 'completed' and not page.get('error')
-                    and page.get('read_kind') in {'items', 'detail', 'text'}):
-                if observed := _url(page.get('page_url')):
+                    and (page.get('read_kind') in {'items', 'detail', 'text'}
+                         or (page.get('read_kind') == 'listing' and page.get('atomic_listing_capture') is True))):
+                if ((observed := _url(page.get('page_url')))
+                        and (page.get('read_kind') != 'text' or observed not in empty_text_urls)):
                     observations.add(observed)
             elif url_found:
                 incomplete.add(url_found)
-        documents = output.get('documents')
-        documents = documents if isinstance(documents, (list, tuple)) else ()
         for document in documents:
             if (isinstance(document, Mapping) and document.get('status', 'completed') == 'completed'
+                    and not document.get('reused_from')
                     and not document.get('error') and native_document_has_evidence(document, captured=False)
                     and (observed := _url(document.get('url'))) and observed not in incomplete):
                 observations.add(observed)

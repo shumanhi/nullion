@@ -63,6 +63,86 @@ def scheduled_inv(
     )
 
 
+def test_page_reuse_keeps_reconnect_choice_and_does_not_revive_newer_failed_capture():
+    from nullion.plugins.browser_plugin.backends.session_recovery import BrowserRecoveryRequired
+    from nullion.plugins.browser_plugin.browser_reads import read_pages, reusable_text_pages
+
+    class Backend:
+        failed = set()
+        reconnect = set()
+        empty = set()
+        urls = {}
+        fail_after_first = set()
+        attempted = set()
+
+        async def navigate(self, session, url):
+            if url in self.reconnect:
+                raise BrowserRecoveryRequired()
+            if url in self.failed or url in self.fail_after_first and url in self.attempted:
+                raise TimeoutError()
+            self.attempted.add(url)
+            self.urls[session] = url
+
+        async def run_js(self, session, script):
+            url = self.urls[session]
+            if script == '() => location.href':
+                return url
+            return {'url': url, 'text': '' if url in self.empty else '現在の記録を確認しました。', 'links': [],
+                    'link_coverage': {'scope_found': True}}
+
+        async def close_session(self, session):
+            self.urls.pop(session, None)
+
+    owner = BrowserTools(backend=Backend(), pool=BrowserSessionPool(), policy=BrowserPolicy())
+    a, b = ('https://example.test/excerpt-a', 'https://example.test/excerpt-b')
+
+    def request(identity, urls, *, independent=True):
+        return ToolInvocation(identity, 'browser_read_pages', 'operator', {
+            'pages': [{'url': url, 'read_kind': 'text'} for url in urls], 'independent_pages': independent},
+            capsule_id='same-request')
+
+    first = read_pages(owner, request('first', [a, b]))
+    assert first.status == 'completed'
+    owner._backend.reconnect = {b}
+    reconnect = request('reconnect', [a, b], independent=True)
+    # Explicitly retain just A so B exercises the native reconnect contract.
+    only_a = read_pages(owner, request('only-a', [a]))
+    reconnect.read_batch_reuse = reusable_text_pages(owner, reconnect, [only_a])
+    assert set(reconnect.read_batch_reuse.pages) == {0}
+    failed = read_pages(owner, reconnect)
+    assert failed.status == 'failed' and failed.output['requires_user_choice'] is True
+    assert len(failed.output['recovery_options']) == 2 and failed.output['documents'][0]['url'] == a
+
+    owner._backend.reconnect = set()
+    owner._backend.failed = {a}
+    ordered = read_pages(owner, request('ordered', [a, b], independent=False))
+    assert [page['status'] for page in ordered.output['pages']] == ['failed', 'completed']
+    later = reusable_text_pages(owner, request('later', [a, b]), [first, ordered])
+    assert set(later.pages) == {1} and later.pages[1]['reused_from']['invocation_id'] == 'ordered'
+
+    owner._backend.failed = set()
+    owner._backend.attempted.clear()
+    owner._backend.fail_after_first = {a}
+    repeat = read_pages(owner, request('repeat-ordered', [a, a], independent=False))
+    assert [page['status'] for page in repeat.output['pages']] == ['completed', 'failed']
+    assert reusable_text_pages(owner, request('after-repeat', [a]), [first, repeat]) is None
+
+
+    # An empty capture can save an identical reread, but cannot verify a source
+    # or satisfy a deliberate retry with a rendered-content wait.
+    from nullion.search_coverage import observed_source_urls
+
+    owner._backend.fail_after_first.clear()
+    owner._backend.empty = {a}
+    empty = read_pages(owner, request('empty', [a]))
+    assert empty.status == 'completed' and observed_source_urls(empty.output) == ()
+    repeated_empty = reusable_text_pages(owner, request('repeated-empty', [a]), [empty])
+    assert set(repeated_empty.pages) == {0}
+    retry = request('wait-for-content', [a])
+    retry.arguments['pages'][0]['ready_selector'] = 'article'
+    assert reusable_text_pages(owner, retry, [empty]) is None
+
+
 def _new_playwright_backend_or_skip(monkeypatch, session_id: str = "playwright-availability"):
     pytest.importorskip("playwright.async_api")
     monkeypatch.setenv("NULLION_BROWSER_HEADLESS", "true")
@@ -865,6 +945,29 @@ def test_browser_tools_cover_success_failure_and_cleanup(monkeypatch, tmp_path) 
     tools.browser_navigate(inv("browser_navigate", {"url": "https://example.com", "session_id": "s3"}, capsule_id="scope-b"))
     tools.close_tracked_sessions()
     assert backend.closed[-2:] == ["s2", "s3"]
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("include_links", [False, True])
+def test_text_extraction_preserves_title_and_complete_heading_coverage(live, include_links):
+    class TextBackend(CompleteBackend):
+        async def run_js(self, session_id, script):
+            return {"url": "https://example.com/", "document_title": "予約案内", "text": "本文",
+                    "headings": [], "heading_coverage": {"scope_found": True, "observed_count": 0,
+                        "returned_count": 0, "truncated": False},
+                    "links": [{"text": "詳細", "url": "https://example.com/info"}]}
+
+    browser = BrowserTools(backend=TextBackend(), pool=BrowserSessionPool(), policy=BrowserPolicy())
+    invocation = ToolInvocation("read", "browser_extract_text", "web:test",
+                                {"session_id": "s1", "include_links": include_links},
+                                flow_context={"prepare_live_observation": live})
+    result = browser.browser_extract_text(invocation)
+    assert result.status == "completed"
+    assert result.output["document_title"] == "予約案内"
+    assert result.output["headings"] == []
+    assert result.output["heading_coverage"] == {
+        "scope_found": True, "observed_count": 0, "returned_count": 0, "truncated": False}
+    assert ("links" in result.output) is include_links
 
 
 def test_browser_script_syntax_error_offers_native_recovery_in_the_same_session():

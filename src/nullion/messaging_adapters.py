@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import json
@@ -15,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from urllib.parse import unquote
 from uuid import uuid4
 import zipfile
@@ -43,7 +45,9 @@ from nullion.task_frames import TaskFrameStatus
 
 
 logger = logging.getLogger(__name__)
-from nullion.delivery_acknowledgement import UnconfirmedDelivery, send_error_replay_safety
+from nullion.delivery_acknowledgement import (
+    DeliveryRevoked, UnconfirmedDelivery, check_delivery_boundary, send_error_replay_safety,
+)
 
 
 def should_emit_separate_working_ack(
@@ -125,6 +129,8 @@ class PlatformDeliveryReceipt:
     delivered_text: str | None = None
     attachment_names: tuple[str, ...] = ()
     delivery_progress: dict | None = None
+    hard_limit_approval_id: str | None = None
+    hard_limit_topic_id: str | None = None
 
     def to_record(self) -> dict[str, object]:
         created_at = self.created_at or datetime.now(UTC)
@@ -145,6 +151,8 @@ class PlatformDeliveryReceipt:
             "delivered_text": self.delivered_text,
             "attachment_names": list(self.attachment_names),
             "delivery_progress": self.delivery_progress,
+            **({"hard_limit_approval_id": self.hard_limit_approval_id,
+                "hard_limit_topic_id": self.hard_limit_topic_id} if self.hard_limit_approval_id else {}),
         }
 
 
@@ -156,14 +164,45 @@ class PlatformDeliveryResult:
     attachments_sent: bool = False
     fallback_text_sent: bool = False
     unconfirmed: UnconfirmedDelivery | None = None
+    hard_limit_control_receipt: PlatformDeliveryReceipt | None = None
+    separate_text_receipt: PlatformDeliveryReceipt | None = None
 
     @property
     def ok(self) -> bool:
-        return delivery_receipt_transport_succeeded(self.receipt)
+        return (delivery_receipt_transport_succeeded(self.receipt)
+                and (self.hard_limit_control_receipt is None or self.hard_limit_control_receipt.hard_limit_approval_id is not None)
+                and (self.separate_text_receipt is None or delivery_receipt_transport_succeeded(self.separate_text_receipt)))
+
+    def require_delivery_acknowledgement(self) -> bool:
+        if self.unconfirmed is not None:
+            raise self.unconfirmed
+        if self.fallback_text_sent and not self.ok:
+            outcome = UnconfirmedDelivery(status='partial', unsent=self.delivery.attachments)
+            outcome.confirmed_notice = platform_delivery_failure_reply(self.delivery)
+            outcome.any_output_confirmed = outcome.notice_sent = outcome.notice_attempted = True
+            raise outcome
+        return self.ok
 
 
 PlatformTextSender = Callable[[str], Awaitable[bool | None]]
 PlatformAttachmentSender = Callable[[str | None, tuple[Path, ...]], Awaitable[bool]]
+PlatformControlSender = Callable[[str], Awaitable[str | None]]
+
+
+@dataclass(frozen=True, slots=True)
+class HardLimitControl:
+    approval_id: str
+    choices: tuple[str, ...]
+    progress: str | None = None
+    title: str = ""
+
+    def render(self, *, recovery=False, explicit_only=False) -> str:
+        paragraph = ("The budget card could not be confirmed."
+                     if recovery else "This request reached its tool limit. Continue from saved progress or stop here.")
+        command = f"Use /approve {self.approval_id} followed by the choice number."
+        paragraphs = (self.title, paragraph) if self.title and not recovery else (paragraph,)
+        return render_user_message(UserMessage(paragraphs=paragraphs, choices=self.choices,
+            footer=command if recovery or explicit_only else f"Reply with a number here. {command}"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +329,8 @@ def build_platform_delivery_receipt(
     request_id: str | None = None,
     message_id: str | None = None,
     error: str | None = None,
+    hard_limit_approval_id: str | None = None,
+    hard_limit_topic_id: str | None = None,
 ) -> PlatformDeliveryReceipt:
     delivered_text = str(getattr(delivery, "text", None) or "").strip()
     delivered_attachments = tuple(getattr(delivery, "attachments", ()) or ())
@@ -306,6 +347,8 @@ def build_platform_delivery_receipt(
         request_id=request_id,
         message_id=message_id,
         error=error,
+        hard_limit_approval_id=hard_limit_approval_id if transport_ok and message_id and delivered_text else None,
+        hard_limit_topic_id=hard_limit_topic_id,
         created_at=datetime.now(UTC),
         delivered_text=delivered_text if transport_ok and delivered_text else None,
         attachment_names=(
@@ -530,6 +573,7 @@ def _capture_messaging_decision_snapshot(service) -> _MessagingDecisionSnapshot:
 
 def _new_approval_text_fallbacks(runtime, before_ids: frozenset[str]) -> tuple[str, ...]:
     from nullion.admin_settings import SETTINGS_REQUEST_KIND
+    from nullion.agent_turn_limits import is_bound_hard_limit
     store = getattr(runtime, "store", None)
     list_approvals = getattr(store, "list_approval_requests", None)
     if list_approvals is None:
@@ -541,6 +585,7 @@ def _new_approval_text_fallbacks(runtime, before_ids: frozenset[str]) -> tuple[s
             if str(getattr(getattr(approval, "status", None), "value", getattr(approval, "status", ""))).lower() == "pending"
             and str(getattr(approval, "approval_id", "") or "") not in before_ids
             and getattr(approval, "request_kind", None) != SETTINGS_REQUEST_KIND
+            and not is_bound_hard_limit(approval, None)
         ]
     except Exception:
         return ()
@@ -574,8 +619,28 @@ def _approval_status_value(approval) -> str:
     return str(getattr(status, "value", status)).lower()
 
 
-def _approval_text_fallback_for_marker(runtime, approval_id: str | None) -> tuple[str, ...]:
+def owned_hard_limit_control(runtime, approval_id, ingress) -> HardLimitControl | None:
+    """Identify a pending card owned by this conversation without changing approval state."""
+    from nullion.agent_turn_limits import hard_limit_checkpoint_matches
+    from nullion.approval_display import approval_display_from_request
+
+    store = getattr(runtime, "store", None)
+    if not approval_id or store is None or ingress.channel not in {"slack", "discord"}:
+        return None
+    approval = store.get_approval_request(approval_id)
+    if (approval is None or approval.requested_by != ingress.operator_chat_id
+            or _approval_status_value(approval) != "pending"
+            or not hard_limit_checkpoint_matches(approval, store.get_suspended_turn(approval_id))):
+        return None
+    display = approval_display_from_request(approval)
+    context = approval.context or {}
+    return HardLimitControl(approval.approval_id, display.choices, context.get("tool_limit_evidence"), display.title)
+
+
+def _approval_text_fallback_for_marker(runtime, approval_id: str | None, *, conversation_id=None) -> tuple[str, ...]:
     from nullion.admin_settings import SETTINGS_REQUEST_KIND, settings_review_detail
+    from nullion.agent_turn_limits import hard_limit_checkpoint_matches, is_bound_hard_limit
+    from nullion.approval_display import approval_display_from_request
     store = getattr(runtime, "store", None)
     if store is None:
         return ()
@@ -604,6 +669,15 @@ def _approval_text_fallback_for_marker(runtime, approval_id: str | None) -> tupl
             continue
         current_id = str(getattr(approval, "approval_id", "") or "")
         if not current_id:
+            continue
+        if is_bound_hard_limit(approval, None):
+            if (approval_id != current_id or conversation_id != approval.requested_by
+                    or not hard_limit_checkpoint_matches(approval, store.get_suspended_turn(current_id))):
+                continue
+            display = approval_display_from_request(approval)
+            fallbacks.append(render_user_message(UserMessage(paragraphs=(display.title, display.copy, display.detail,
+                "Reply with a number in this conversation."), choices=display.choices,
+                footer=f"If you’ve moved on to another turn, use /approve {current_id} followed by the choice number.")))
             continue
         if getattr(approval, "request_kind", None) == SETTINGS_REQUEST_KIND:
             fallbacks.append("\n".join(("Review settings change", settings_review_detail(approval),
@@ -2229,6 +2303,79 @@ def platform_delivery_failure_reply(_delivery: PlatformDelivery | None = None) -
     return _ATTACHMENT_UPLOAD_FAILED_REPLY
 
 
+class VerifiedUploadChanged(RuntimeError):
+    """A scheduled report could not be copied with its verified byte identity."""
+
+
+@asynccontextmanager
+async def verified_platform_upload_paths(
+    attachments: tuple[Path, ...], expected_digests: Mapping[str, str] | None,
+):
+    """Hold private copies of an already authorized batch for every upload attempt."""
+    if expected_digests is None:
+        yield attachments
+        return
+
+    snapshots: dict[str, str] = {}
+    with TemporaryDirectory(prefix="nullion-verified-upload-", ignore_cleanup_errors=True) as directory:
+        try:
+            sources = tuple(path.resolve(strict=True) for path in attachments)
+            if len(sources) != len(expected_digests) or {str(path) for path in sources} != expected_digests.keys():
+                raise VerifiedUploadChanged()
+            for index, (attachment, source) in enumerate(zip(attachments, sources, strict=True)):
+                destination = Path(directory) / str(index) / attachment.name
+                destination.parent.mkdir()
+                digest = sha256()
+                with source.open("rb") as original, destination.open("xb") as snapshot:
+                    for chunk in iter(lambda: original.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                        snapshot.write(chunk)
+                if digest.hexdigest() != expected_digests[str(source)]:
+                    raise VerifiedUploadChanged()
+                snapshots[str(destination)] = str(attachment)
+        except (OSError, RuntimeError, ValueError) as exc:
+            if isinstance(exc, VerifiedUploadChanged):
+                raise
+            raise VerifiedUploadChanged() from exc
+
+        try:
+            yield tuple(Path(snapshot) for snapshot in snapshots)
+        except UnconfirmedDelivery as exc:
+            exc.confirmed = tuple(snapshots.get(path, path) for path in exc.confirmed)
+            exc.uncertain = tuple(snapshots.get(path, path) for path in exc.uncertain)
+            exc.unsent = tuple(snapshots.get(path, path) for path in exc.unsent)
+            raise
+
+
+async def _deliver_hard_limit_control(control, send_control, *, channel, target_id, topic_id, request_id):
+    async def publish(text, *, approval_id=None):
+        delivery = PlatformDelivery(text=text, attachments=())
+        outbound_id = None
+        if send_control is not None:
+            try:
+                outbound_id = await retry_messaging_delivery_operation(
+                    lambda: send_control(text), attempts=1, replay_safe=False)
+            except UnconfirmedDelivery as exc:
+                receipt = record_unconfirmed_delivery(delivery, exc, channel=channel,
+                    target_id=target_id, request_id=request_id)
+                return PlatformDeliveryResult(delivery=delivery, receipt=receipt, unconfirmed=exc)
+            except Exception:
+                logger.debug("Budget control message was rejected", exc_info=True)
+        receipt = build_platform_delivery_receipt(channel=channel, target_id=target_id,
+            delivery=delivery, transport_ok=bool(outbound_id), request_id=request_id,
+            message_id=outbound_id, hard_limit_approval_id=approval_id, hard_limit_topic_id=topic_id)
+        record_platform_delivery_receipt(receipt)
+        return PlatformDeliveryResult(delivery=delivery, receipt=receipt, text_sent=bool(outbound_id))
+
+    result = await publish(control.render(), approval_id=control.approval_id)
+    if not result.ok and send_control is not None:
+        # This is a distinct recovery message. An unacknowledged numbered
+        # card may already exist and must not be replayed.
+        recovery = await publish(control.render(recovery=True))
+        result = replace(result, text_sent=recovery.text_sent, unconfirmed=result.unconfirmed or recovery.unconfirmed)
+    return result
+
+
 async def execute_platform_reply_delivery(
     reply: str | None,
     *,
@@ -2238,10 +2385,15 @@ async def execute_platform_reply_delivery(
     delivery_contract: DeliveryContract | None = None,
     artifact_paths: list[str] | tuple[str, ...] | None = None,
     exact_artifact_paths: tuple[str, ...] | None = None,
+    verified_artifact_digests: Mapping[str, str] | None = None,
     request_id: str | None = None,
     message_id: str | None = None,
     delivered_message_id: Callable[[], str | None] | None = None,
     delivered_reply_text: Callable[[], str | None] | None = None,
+    hard_limit_control: HardLimitControl | None = None,
+    delivery_topic_id: str | None = None,
+    send_control: PlatformControlSender | None = None,
+    attachment_caption_limit: int | None = None,
     reply_already_sent: bool = False,
     send_text: PlatformTextSender,
     send_attachments: PlatformAttachmentSender | None = None,
@@ -2267,9 +2419,13 @@ async def execute_platform_reply_delivery(
                 tool_results=tool_results,
                 delivery_contract=delivery_contract, artifact_paths=artifact_paths,
                 exact_artifact_paths=exact_artifact_paths,
+                verified_artifact_digests=verified_artifact_digests,
                 request_id=request_id, message_id=message_id, reply_already_sent=reply_already_sent,
                 delivered_message_id=delivered_message_id,
                 delivered_reply_text=delivered_reply_text,
+                hard_limit_control=hard_limit_control, delivery_topic_id=delivery_topic_id,
+                send_control=publication_gate.guard(send_control) if send_control else None,
+                attachment_caption_limit=attachment_caption_limit,
                 send_text=publication_gate.guard(send_text),
                 send_attachments=publication_gate.guard(send_attachments) if send_attachments else None,
                 finalize_stream=publication_gate.guard(finalize_stream) if finalize_stream else None,
@@ -2280,6 +2436,27 @@ async def execute_platform_reply_delivery(
                 delivery=delivery, transport_ok=False, request_id=request_id,
                 message_id=message_id, error="turn_superseded")
             return PlatformDeliveryResult(delivery=delivery, receipt=receipt)
+    if hard_limit_control is not None:
+        result = None
+        if str(reply or "").strip() or artifact_paths or exact_artifact_paths:
+            # Deliver retained work before publishing a control whose answer
+            # may start another turn immediately.
+            result = await execute_platform_reply_delivery(
+                reply, channel=channel, target_id=target_id, principal_id=principal_id,
+                tool_results=tool_results, delivery_contract=delivery_contract, artifact_paths=artifact_paths,
+                exact_artifact_paths=exact_artifact_paths, verified_artifact_digests=verified_artifact_digests,
+                request_id=request_id, message_id=message_id, delivered_message_id=delivered_message_id,
+                delivered_reply_text=delivered_reply_text, reply_already_sent=reply_already_sent,
+                send_text=send_text, send_attachments=send_attachments, finalize_stream=finalize_stream,
+                attachment_caption_limit=attachment_caption_limit,
+            )
+        card = await _deliver_hard_limit_control(hard_limit_control, send_control,
+            channel=channel, target_id=target_id, topic_id=delivery_topic_id, request_id=request_id)
+        if result is None:
+            return card
+        return replace(result, hard_limit_control_receipt=card.receipt,
+                       text_sent=result.text_sent or card.text_sent,
+                       unconfirmed=result.unconfirmed or card.unconfirmed)
     delivery = prepare_reply_for_platform_delivery(
         reply,
         principal_id=principal_id,
@@ -2324,19 +2501,37 @@ async def execute_platform_reply_delivery(
         return PlatformDeliveryResult(delivery=delivery, receipt=receipt)
 
     if delivery.attachments:
+        separate_text = None
+        if (attachment_caption_limit is not None and delivery.text
+                and len(delivery.text) > attachment_caption_limit and send_attachments is not None):
+            separate_text = await execute_platform_reply_delivery(
+                delivery.text, channel=channel, target_id=target, principal_id=principal_id,
+                exact_artifact_paths=(), request_id=request_id, send_text=send_text)
+            delivery = replace(delivery, text=None)
+
+        def attachment_result(receipt, *, text_sent=False, unconfirmed=None, **outcomes):
+            return PlatformDeliveryResult(delivery=delivery, receipt=receipt,
+                text_sent=text_sent or bool(separate_text and separate_text.text_sent),
+                unconfirmed=unconfirmed or (separate_text.unconfirmed if separate_text else None),
+                separate_text_receipt=separate_text.receipt if separate_text else None, **outcomes)
+
         uploaded = False
         if send_attachments is not None:
             try:
-                uploaded = bool(await send_attachments(delivery.text, delivery.attachments))
+                async with verified_platform_upload_paths(delivery.attachments, verified_artifact_digests) as paths:
+                    uploaded = bool(await send_attachments(delivery.text, paths))
+            except VerifiedUploadChanged:
+                raise
             except UnconfirmedDelivery as exc:
                 receipt = record_unconfirmed_delivery(delivery, exc, channel=channel,
                     target_id=target, request_id=request_id)
-                try:
-                    exc.notice_attempted = True
-                    exc.notice_sent = await send_text(exc.notice()) is not False
-                except Exception:
-                    pass
-                return PlatformDeliveryResult(delivery=delivery, receipt=receipt,
+                if not isinstance(exc, DeliveryRevoked):
+                    try:
+                        exc.notice_attempted = True
+                        exc.notice_sent = await send_text(exc.notice()) is not False
+                    except Exception:
+                        pass
+                return attachment_result(receipt,
                     text_sent=exc.notice_sent, fallback_text_sent=exc.notice_sent, unconfirmed=exc)
             except Exception:
                 uploaded = False
@@ -2350,7 +2545,7 @@ async def execute_platform_reply_delivery(
                 message_id=confirmed_message_id(),
             )
             record_platform_delivery_receipt(receipt)
-            return PlatformDeliveryResult(delivery=delivery, receipt=receipt, attachments_sent=True)
+            return attachment_result(receipt, attachments_sent=True)
 
         receipt = build_platform_delivery_receipt(
             channel=channel,
@@ -2361,16 +2556,22 @@ async def execute_platform_reply_delivery(
             message_id=message_id,
             error="attachment_upload_failed",
         )
-        record_platform_delivery_receipt(receipt)
         fallback_text = platform_delivery_failure_reply(delivery)
         try:
-            await send_text(fallback_text)
-            fallback_sent = True
+            fallback_sent = await send_text(fallback_text) is not False
+        except UnconfirmedDelivery as exc:
+            # The upload was rejected, but the explanatory message may have
+            # arrived. Keep these outcomes separate and do not repeat the notice.
+            exc.unsent = tuple(str(path) for path in delivery.attachments)
+            exc.notice_attempted = True
+            receipt = record_unconfirmed_delivery(delivery, exc, channel=channel,
+                target_id=target, request_id=request_id)
+            return attachment_result(receipt, unconfirmed=exc)
         except Exception:
             fallback_sent = False
-        return PlatformDeliveryResult(
-            delivery=delivery,
-            receipt=receipt,
+        record_platform_delivery_receipt(receipt)
+        return attachment_result(
+            receipt,
             text_sent=fallback_sent,
             fallback_text_sent=fallback_sent,
         )
@@ -2449,6 +2650,7 @@ async def retry_messaging_delivery_operation(
 ) -> object:
     last_exc: Exception | None = None
     for attempt in range(max(1, attempts)):
+        check_delivery_boundary()
         try:
             result = operation()
             if asyncio.iscoroutine(result):
@@ -2558,6 +2760,7 @@ async def send_with_plain_text_fallback(
     send_formatted: Callable[[str], Awaitable[object]],
     send_plain: Callable[[str], Awaitable[object]] | None = None,
 ) -> None:
+    check_delivery_boundary()
     try:
         await send_formatted(formatted_text or "")
         return

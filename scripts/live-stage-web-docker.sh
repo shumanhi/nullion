@@ -29,6 +29,10 @@ FIXTURE_ROOT="$(mktemp -d "${STAGE_HOME}/workspaces/workspace_admin/artifacts/li
 cleanup() {
   local task_exit_code=$?
   docker cp "${CONTAINER}:/tmp/live-web-evidence/." "${OUTPUT}/" 2>/dev/null || true
+  if [[ -f "${OUTPUT}/case-results.jsonl" ]]; then
+    "${STAGE_HOME}/venv/bin/python" "${SUITE_ROOT}/scripts/live_stage_run_metrics.py" "${OUTPUT}" \
+      --database "${STAGE_HOME}/runtime.db" || echo 'Could not summarize live runtime metrics.' >&2
+  fi
   docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
   if [[ -n "${EVIDENCE_PID}" ]]; then
     kill "${EVIDENCE_PID}" 2>/dev/null || true
@@ -96,7 +100,8 @@ docker run -d --name "${CONTAINER}" \
   -v "${STAGE_HOME}:/stage:ro" --entrypoint sleep "${IMAGE}" infinity >/dev/null
 # Native read-only SQLite avoids Docker Desktop shared-file page races. The
 # private, ephemeral bridge serves only this probe's conversation prefixes.
-python3 "${SUITE_ROOT}/scripts/live_stage_evidence_server.py"   --bind 0.0.0.0 --connection-file "${EVIDENCE_DIR}/connection.json" &
+"${STAGE_HOME}/venv/bin/python" "${SUITE_ROOT}/scripts/live_stage_evidence_server.py" \
+  --bind 0.0.0.0 --connection-file "${EVIDENCE_DIR}/connection.json" &
 EVIDENCE_PID=$!
 for _ in {1..100}; do
   [[ -s "${EVIDENCE_DIR}/connection.json" ]] && break

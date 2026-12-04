@@ -34,6 +34,8 @@ from typing import Any, AsyncIterator, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from nullion.runtime_database_backup import backup_runtime_database
+
 log = logging.getLogger(__name__)
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
@@ -1119,6 +1121,13 @@ async def _update_snapshot_node(state: _UpdateWorkflowState) -> dict[str, object
                         f"Rollback target normalized to release {rollback_label}.",
                     )
         snap = await _update_run_blocking(lambda: snapshot(rollback_ref=rollback_ref, rollback_label=rollback_label))
+        checkpoint = state.get("checkpoint_path") or _default_checkpoint_path()
+        try:
+            await _update_run_blocking(lambda: backup_runtime_database(checkpoint))
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("Pre-update runtime database backup failed: %s", exc)
+            state = {**state, "steps": steps}
+            steps = _update_emit(state, "snapshot", f"Runtime database backup could not be saved: {exc}")
         state = {**state, "steps": steps}
         steps = _update_emit(state, "snapshot", f"Backup saved to {snap.name}")
     except Exception as exc:

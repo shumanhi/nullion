@@ -154,7 +154,7 @@ def test_omitting_an_oversized_finding_keeps_the_source_status_through_compactio
 
 
 def test_program_quote_references_require_an_exact_unique_completed_native_read():
-    from nullion.code_mode import _program_file_quote_references
+    from nullion.code_mode import _project_program_quotes
     from nullion.prompt_injection import model_security_envelope
     from nullion.request_outcomes import _resolve_excerpt_reference
     from nullion.tools import ToolResult
@@ -166,7 +166,8 @@ def test_program_quote_references_require_an_exact_unique_completed_native_read(
                 (*quotes[:3], quotes[2], 'password=masked-fragment', quotes[5]))}),
              ToolResult('file-b', 'file_read', 'completed', {'content': quotes[1]}),
              ToolResult('file-c', 'file_read', 'failed', {'content': quotes[3]})]
-    ref, = _program_file_quote_references({'selected': source}, files)
+    _, references, _ = _project_program_quotes({'selected': source}, files, include_stdout=False)
+    ref, = references
     assert ref['quote'] == quotes[0]
     assert _resolve_excerpt_reference({'evidence_ref': ref['evidence_ref']}, files) == {
         'invocation_id': 'file-a', 'json_pointer': '/content', 'value': quotes[0], 'offset': 0}
@@ -174,7 +175,7 @@ def test_program_quote_references_require_an_exact_unique_completed_native_read(
 
 
 def test_program_pdf_quote_references_independent_logical_extraction():
-    from nullion.code_mode import _program_file_quote_references
+    from nullion.code_mode import _project_program_quotes
     from nullion.request_outcomes import _resolve_excerpt_reference
     from nullion.tools import ToolResult
 
@@ -183,14 +184,15 @@ def test_program_pdf_quote_references_independent_logical_extraction():
         'type': 'pdf', 'content': '項目-07-\n完了', 'logical_content': quote,
     })
     source = {'result_kind': 'source_observations', 'observations': [{'quote': quote}]}
-    ref, = _program_file_quote_references(source, [file])
+    _, references, _ = _project_program_quotes(source, [file], include_stdout=False)
+    ref, = references
     assert _resolve_excerpt_reference({'evidence_ref': ref['evidence_ref']}, [file]) == {
         'invocation_id': 'file-pdf', 'json_pointer': '/logical_content', 'value': quote, 'offset': 0,
     }
 
 
 def test_pdf_quote_remains_ambiguous_across_physical_line_wraps():
-    from nullion.code_mode import _program_file_quote_references
+    from nullion.code_mode import _project_program_quotes
     from nullion.tools import ToolResult
 
     quote = '項目-07-完了'
@@ -199,7 +201,8 @@ def test_pdf_quote_remains_ambiguous_across_physical_line_wraps():
         'logical_content': '項目-07-完了\n項目-07-完了',
     })
     source = {'result_kind': 'source_observations', 'observations': [{'quote': quote}]}
-    assert _program_file_quote_references(source, [file]) == []
+    _, references, _ = _project_program_quotes(source, [file], include_stdout=False)
+    assert references == []
 
 
 def test_wrapped_pdf_model_payload_keeps_one_text_view_and_its_native_locator():

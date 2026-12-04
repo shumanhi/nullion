@@ -29,10 +29,8 @@ def _literal(value, *, limit):
     return clean if 0 < len(clean) <= limit else ""
 
 
-def verified_page_capture(*, page_url, capture_time, context, rows, fields):
-    """Accept only records bound to the native scoped DOM capture."""
-    if not _page_address(page_url) or not context:
-        return None
+def verified_browser_record_rows(rows, fields, *, limit=MAX_PAGE_RECORDS):
+    """Normalize the valid display fields from a scoped native capture."""
     selected = []
     for row in rows:
         if not isinstance(row, Mapping):
@@ -45,8 +43,16 @@ def verified_page_capture(*, page_url, capture_time, context, rows, fields):
             continue
         if record not in selected:
             selected.append(record)
-        if len(selected) == MAX_PAGE_RECORDS:
+        if len(selected) == limit:
             break
+    return selected
+
+
+def verified_page_capture(*, page_url, capture_time, context, rows, fields):
+    """Accept only records bound to the native scoped DOM capture."""
+    if not _page_address(page_url) or not context:
+        return None
+    selected = verified_browser_record_rows(rows, fields)
     if not selected:
         return None
     return {"format": _RECORD_KIND, "page_url": page_url, "captured_at": capture_time,
@@ -58,8 +64,13 @@ def verified_browser_pages(results, *, previous=()):
     pages = {}
     for capture in [*previous, *(
         capture for result in results
-        if result.tool_name == "browser_read_pages" and result.status in {"completed", "failed"}
-        and isinstance(result.output, Mapping)
+        if isinstance(result.output, Mapping)
+        and (result.tool_name == "browser_read_pages" and result.status in {"completed", "failed"}
+             or result.tool_name in {"browser_click", "browser_click_element", "browser_click_id",
+                                     "browser_select_combobox"}
+             and result.status == "completed"
+             and isinstance(result.output.get("observation_readiness"), Mapping)
+             and result.output["observation_readiness"].get("verified") is True)
         for capture in result.output.get("verified_pages") or ()
     )]:
         if not isinstance(capture, Mapping) or capture.get("format") != _RECORD_KIND:

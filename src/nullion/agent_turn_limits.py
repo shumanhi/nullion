@@ -131,6 +131,12 @@ def chosen_multiplier_from_resume_token(resume_token: object) -> int | None:
     return value if value in AGENT_TURN_LIMIT_EXTENSION_MULTIPLIERS else None
 
 
+def tool_limit_evidence_context(result):
+    """Carry the orchestrator's verified evidence into an owned budget card."""
+    evidence = (getattr(result, 'response_presentation', None) or {}).get('tool_limit_evidence')
+    return {'tool_limit_evidence': evidence} if isinstance(evidence, str) and evidence.strip() else {}
+
+
 def store_budget_approval(runtime, *, conversation_id, message, messages_snapshot,
         current_max_iterations, tool_result_count, chat_id=None, request_id=None,
         message_id=None, requested_extensions=(), context=None, resume_state=None, doctor_reason=None):
@@ -196,7 +202,7 @@ def serialize_budget_result(result, artifacts=()):
     value = {key: getattr(result, key) for key in fields}
     value['artifacts'] = list(dict.fromkeys([*value['artifacts'], *artifacts]))
     value['tool_results'] = _tool_rows(result)
-    if getattr(result, 'research_budget_pause', None):
+    if getattr(result, 'research_budget_pause', None) or getattr(result, 'budget_continuation_scope', None):
         value['code_mode_session_id'] = result.code_mode_session_id
         value['required_artifact_extensions'] = list(result.required_artifact_extensions)
     for key in ('completed_read_results', 'completed_action_results'):
@@ -260,6 +266,108 @@ def restore_budget_result(value, snapshot):
 
 
 RESEARCH_BUDGET_CHECKPOINT = "research_execution"
+HARD_LIMIT_CHECKPOINT = "hard_limit_execution"
+
+
+def _hard_limit_checkpoint(turn):
+    token = getattr(turn, "resume_token", None)
+    return token.get(HARD_LIMIT_CHECKPOINT) if isinstance(token, dict) else None
+
+
+def has_hard_limit_checkpoint(turn):
+    return isinstance(_hard_limit_checkpoint(turn), dict)
+
+
+def is_bound_hard_limit(approval, turn):
+    return bool((getattr(approval, "context", None) or {}).get("hard_limit_checkpoint_binding")
+                or has_hard_limit_checkpoint(turn))
+
+
+def store_hard_limit_approval(runtime, *, result, principal_id=None, **kwargs):
+    """Bind the approval to the exhausted turn, its native receipts and its tool scope."""
+    from nullion.workflow_recovery import fingerprint
+
+    context = tool_limit_evidence_context(result)
+    resume_state = dict(kwargs.pop("resume_state", {}) or {})
+    scope = getattr(result, "budget_continuation_scope", None)
+    if scope:
+        checkpoint = {"version": 1, "conversation_id": kwargs["conversation_id"],
+            "principal_id": principal_id or kwargs["conversation_id"],
+            "request_id": kwargs.get("request_id"), "message_id": kwargs.get("message_id"),
+            "result": serialize_budget_result(result), "scope": scope,
+            "snapshot_binding": fingerprint(kwargs["messages_snapshot"]),
+            "request_binding": fingerprint(kwargs["message"]),
+            "execution_request": result.budget_continuation_request,
+            "findings": list(result.research_findings),
+            "conversation_turn_id": resume_state.get("conversation_turn_id"),
+            "base_iterations": kwargs.get("current_max_iterations") or default_agent_turn_max_iterations(),
+        }
+        checkpoint = json.loads(json.dumps(checkpoint, ensure_ascii=False))
+        context["hard_limit_checkpoint_binding"] = fingerprint(checkpoint)
+        resume_state[HARD_LIMIT_CHECKPOINT] = checkpoint
+    return store_budget_approval(runtime, **kwargs, context=context, resume_state=resume_state)
+
+
+def hard_limit_checkpoint_matches(approval, turn):
+    from nullion.workflow_recovery import fingerprint
+
+    checkpoint = _hard_limit_checkpoint(turn)
+    if not isinstance(checkpoint, dict) or approval is None:
+        return False
+    context = approval.context or {}
+    return (approval.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+            and approval.action == AGENT_TURN_LIMIT_EXTENSION_ACTION
+            and approval.approval_id == turn.approval_id
+            and approval.requested_by == turn.conversation_id == approval.resource == checkpoint.get("conversation_id")
+            and isinstance(checkpoint.get("principal_id"), str) and bool(checkpoint["principal_id"])
+            and isinstance(checkpoint.get("execution_request"), str) and bool(checkpoint["execution_request"].strip())
+            and checkpoint.get("request_id") == turn.request_id and checkpoint.get("message_id") == turn.message_id
+            and checkpoint.get("version") == 1 and context.get("hard_limit_checkpoint_binding") == fingerprint(checkpoint)
+            and checkpoint.get("snapshot_binding") == fingerprint(turn.messages_snapshot)
+            and checkpoint.get("request_binding") == fingerprint(turn.message)
+            and turn.resume_token.get("current_max_iterations") == checkpoint.get("base_iterations")
+            and (checkpoint.get("conversation_turn_id") is None
+                 or turn.resume_token.get("conversation_turn_id") == checkpoint["conversation_turn_id"]))
+
+
+def restore_hard_limit_approval(runtime, turn, registry):
+    from nullion.approvals import ApprovalStatus
+    from nullion.research_budget import restore_research_scope
+
+    approval = runtime.store.get_approval_request(turn.approval_id)
+    if not hard_limit_checkpoint_matches(approval, turn) or approval.status is not ApprovalStatus.APPROVED:
+        raise ValueError("Hard limit checkpoint unavailable")
+    checkpoint = _hard_limit_checkpoint(turn)
+    context = approval.context or {}
+    multiplier = chosen_multiplier_from_resume_token(turn.resume_token)
+    approved_iterations = checkpoint["base_iterations"] * multiplier if multiplier is not None else None
+    if (multiplier is None or context.get("approved_multiplier") != multiplier
+            or context.get("decision_mode") != limit_extension_mode_for_multiplier(multiplier)
+            or context.get("approved_max_iterations") != approved_iterations
+            or max_iterations_from_resume_token(turn.resume_token) != approved_iterations):
+        raise ValueError("Hard limit checkpoint binding failed")
+    result = restore_budget_result(checkpoint["result"], turn.messages_snapshot)
+    result.research_findings = tuple(checkpoint.get("findings", ()))
+    return (result, restore_research_scope(registry, checkpoint["scope"]), checkpoint["principal_id"],
+            checkpoint["execution_request"])
+
+
+def release_denied_hard_limit_session(store, approval, turn):
+    import sqlite3
+    from nullion.approvals import ApprovalStatus
+    from nullion.code_mode_sessions import CodeModeSessionMissing, SessionJournal
+
+    if (approval.status is not ApprovalStatus.DENIED or not hard_limit_checkpoint_matches(approval, turn)):
+        return
+    checkpoint = _hard_limit_checkpoint(turn)
+    if session_id := checkpoint["result"].get("code_mode_session_id"):
+        try:
+            SessionJournal({"runtime_store": store, "conversation_id": turn.conversation_id,
+                "principal_id": checkpoint["principal_id"], "user_message": checkpoint["execution_request"]}).close(session_id)
+        except (CodeModeSessionMissing, ValueError):
+            pass
+        except (sqlite3.Error, RuntimeError):
+            logging.getLogger(__name__).warning("Could not retire stopped tool-limit session", exc_info=True)
 
 
 def _research_checkpoint(turn):

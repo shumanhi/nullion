@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from nullion.sqlite_connections import sqlite_connection
 
-from contextlib import nullcontext
 import json
 import logging
 import os
@@ -655,21 +654,21 @@ def _save_crons_db(
     *,
     deleted_ids: tuple[str, ...] = (),
     replace_missing: bool = False,
+    require_existing_deletions: bool = False,
 ) -> bool:
     db_path = _runtime_db_path()
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        now = datetime.now(timezone.utc).isoformat()
-        job_ids = {str(job.id or "").strip() for job in jobs if str(job.id or "").strip()}
-        try:
-            from nullion.runtime_persistence import runtime_store_file_lock
+        from nullion.runtime_persistence import runtime_store_replacement_lock
 
-            lock_context = runtime_store_file_lock(db_path)
-        except Exception:
-            lock_context = nullcontext()
-        with lock_context:
+        job_ids = {str(job.id or "").strip() for job in jobs if str(job.id or "").strip()}
+        with runtime_store_replacement_lock(db_path):
+            if require_existing_deletions and not db_path.exists():
+                return False
             with sqlite_connection(str(db_path), timeout=10) as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 _ensure_cron_table(conn)
+                now = datetime.now(timezone.utc).isoformat()
                 effective_deleted_ids = {
                     str(cron_id or "").strip()
                     for cron_id in deleted_ids
@@ -687,6 +686,14 @@ def _save_crons_db(
                         and str(row[0] or "").strip() not in job_ids
                         and not _payload_is_deleted(row[1])
                     )
+                if require_existing_deletions:
+                    for cron_id in effective_deleted_ids:
+                        existing = conn.execute(
+                            f"SELECT payload FROM {_CRON_TABLE} WHERE collection = ? AND item_key = ?",
+                            (_CRON_COLLECTION, cron_id),
+                        ).fetchone()
+                        if existing is None or _payload_is_deleted(existing[0]):
+                            return False
                 for cron_id in sorted(effective_deleted_ids):
                     conn.execute(
                         f"""INSERT OR REPLACE INTO {_CRON_TABLE}
@@ -709,7 +716,7 @@ def _save_crons_db(
                         raise RuntimeError(f"Scheduled task {job.id} was deleted during this update; reload before trying again.")
                     expected_updated_at = str(getattr(job, "_persisted_updated_at", "") or "")
                     existing_updated_at = str(existing[1] or "") if existing is not None else ""
-                    if expected_updated_at and existing_updated_at and existing_updated_at != expected_updated_at:
+                    if expected_updated_at and existing_updated_at != expected_updated_at:
                         raise RuntimeError(f"Scheduled task {job.id} changed during this update; reload before trying again.")
                     if isinstance(existing_payload, dict):
                         job.creator_user_id = _normalized_cron_creator(existing_payload.get("creator_user_id"))
@@ -721,8 +728,9 @@ def _save_crons_db(
                                 payload=excluded.payload, updated_at=excluded.updated_at""",
                         (_CRON_COLLECTION, job.id, json.dumps(job.to_dict(), sort_keys=True), now),
                     )
-                    job._persisted_updated_at = now
-        return True
+            for job in jobs:
+                job._persisted_updated_at = now
+            return True
     except sqlite3.Error as exc:
         log.warning("Failed to save crons to runtime DB %s: %s", db_path, exc)
         return False
@@ -794,7 +802,6 @@ def add_cron(
         raise ValueError("The fixed workflow window has already ended. Choose a future fixed window or explicitly request a rolling range.")
     _validate_cron_fields(name, schedule, task)
     _validate_tracker_options(artifact_delivery_options)
-    jobs = load_crons()
     job = CronJob(
         id=str(uuid.uuid4())[:8],
         name=name,
@@ -821,11 +828,10 @@ def add_cron(
 
 def remove_cron(cron_id: str) -> bool:
     """Delete a cron by id. Returns True if removed."""
-    jobs = load_crons()
-    new_jobs = [j for j in jobs if j.id != cron_id]
-    if len(new_jobs) == len(jobs):
+    cron_id = str(cron_id or "").strip()
+    if not cron_id:
         return False
-    saved = _save_crons_db(new_jobs, deleted_ids=(cron_id,))
+    saved = _save_crons_db([], deleted_ids=(cron_id,), require_existing_deletions=True)
     if not saved:
         return False
     log.info("Cron deleted: %s", cron_id)
@@ -924,8 +930,8 @@ def _validate_tracker_options(options: object) -> None:
             raise ValueError("doctor_streak_limit must be an integer from 1 to 1000")
 
 
-def get_cron(cron_id: str) -> CronJob | None:
-    for job in load_crons():
+def get_cron(cron_id: str, *, refresh_next_runs: bool = True) -> CronJob | None:
+    for job in load_crons(refresh_next_runs=refresh_next_runs):
         if job.id == cron_id:
             return job
     return None

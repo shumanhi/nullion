@@ -102,6 +102,11 @@ def test_live_same_pdf_keeps_its_bytes_and_thread_identity(live_web,record_prope
     results=turn.get('tool_results') or []
     assert not any(r['tool_name'] in {'web_search','web_fetch','browser_run_task','pdf_create','pdf_edit','terminal_exec','file_write'}
         for r in results),[(r['tool_name'],r['status']) for r in results]
+    history = [row for row in results if row['tool_name'] == 'chat_history_search']
+    assert len(history) == 1 and history[0]['status'] == 'completed', history
+    assert history[0]['output'].get('selected_turn_id') == created['turn_id'], history
+    assert not any(row['output'].get('outcome_validation_errors') for row in results
+                   if row['tool_name'] == 'request_tool_scope'), results
     assert elapsed<30000,elapsed
     record_property('retained_pdf_seconds',elapsed/1000)
 
@@ -313,7 +318,8 @@ def test_live_stage_assignment_only_program_returns_page_evidence(live_web):
         'observations to answer, without fetching either page again.', timeout=180)
     results = turn.get('tool_results') or []
     programs = [r for r in results if r['tool_name'] == 'code_mode']
-    assert programs and programs[-1]['status'] == 'completed', results
+    completed_programs = [row for row in programs if row['status'] == 'completed']
+    assert len(completed_programs) == 1, [(row['status'], row['output'].get('reason')) for row in programs]
     assert all(r['status'] == 'completed' or not r['output']['operations'] for r in programs), programs
     assert any(isinstance(r['output'].get('value'), dict) and r['output']['value'].get('observations')
         for r in programs), programs
@@ -348,6 +354,8 @@ def test_live_stage_local_renderer_delivers_png_without_image_provider(live_web,
         assert len(failures) == 1 and 'unavailable_example_library' in failures[0]['output']['execution_error']['message'], programs
         assert failures[0]['output']['session_id'] == programs[-1]['output']['session_id']
         assert len([r for r in results if r['tool_name'] == 'terminal_exec' and r['status'] == 'completed']) == 1
+        assert not any(r['output'].get('outcome_validation_errors') for r in results
+                       if r['tool_name'] == 'request_tool_scope'), results
     artifacts = response.get('artifacts') or []
     assert len(artifacts) == 1, response
     url = artifacts[0]['url']
@@ -623,22 +631,86 @@ def test_live_stage_mixed_pdf_package_has_no_unused_fallback(live_web, record_pr
 def test_live_stage_recent_recommendations_open_underlying_sources(live_web, record_property):
     import json
     from pathlib import Path
+
+    from nullion.request_outcomes import _answer_research_urls
+
     response, turn, elapsed = _submit(live_web,
         'Find true crime documentary on hbo max to watch that are recently added', timeout=180)
     tools = turn.get('tool_results') or []
-    visited = _completed_native_source_urls(tools)
-    from urllib.parse import urlparse
-    if not any(urlparse(url).hostname not in {None, 'www.google.com', 'google.com'} for url in visited):
+    opened = _fresh_recommendation_source_urls(turn, _recommendation_observations(live_web, turn))
+    if not opened:
         failures = [t for t in tools if t['status'] == 'failed' and t.get('output', {}).get('reason') == 'web_search_failed']
         if failures:
             assert response.get('text'), response
             pytest.xfail('Public search returned no usable source evidence; the real run returned a limited answer. Inspect its source-final evidence before claiming verification.')
-    assert any(urlparse(url).hostname in {'www.hbomax.com', 'www.hbo.com', 'press.wbd.com', 'www.youtube.com'}
-               and urlparse(url).path not in {'/results', '/search'} for url in visited), visited
-    assert turn.get('response_fulfilled') is True and response.get('text'), response
+    reply = response.get('text') or ''
+    assert turn.get('response_fulfilled') is True and reply, response
+    assert opened & _answer_research_urls(reply), (opened, reply)
     Path(os.environ['NULLION_LIVE_EVIDENCE_DIR'], 'recent-recommendations.json').write_text(
         json.dumps({'elapsed_ms': elapsed, 'turn': turn}, ensure_ascii=False))
     record_property('recent_recommendations_seconds', elapsed / 1000)
+
+
+def _recommendation_observations(live_web, turn):
+    if any(row['tool_name'] == 'browser_read_pages'
+           and (row.get('output') or {}).get('result_kind') == 'source_identity_inventory'
+           for row in turn.get('tool_results', ())):
+        from tests.e2e.test_live_stage_web_batched_research import _stage_native_record
+        record = _stage_native_record(live_web[4], 'workflow-outcomes', include_observed_sources=1)
+        return record.get('observed_sources', ())
+    return ()
+
+
+def _fresh_recommendation_source_urls(turn, observed_sources=()):
+    from nullion.request_outcomes import eligible_public_source_receipt
+    from nullion.search_coverage import observed_source_urls, public_source_url
+    from nullion.tools import ToolResult
+
+    destinations = set()
+    compacted_reads = set()
+    for row in turn.get('tool_results', ()):
+        if row['invocation_id'].startswith('continuation:') or any(
+                (row.get('response_requirements') or {}).get(marker)
+                for marker in ('_retained_observation', '_native_reused_observation')):
+            continue
+        receipt = ToolResult(row['invocation_id'], row['tool_name'], row['status'], row.get('output'), error=row.get('error'))
+        if eligible_public_source_receipt(receipt):
+            destinations.update(observed_source_urls(receipt.output, tool_name=receipt.tool_name))
+            if receipt.tool_name == 'browser_read_pages' and receipt.output.get('result_kind') == 'source_identity_inventory':
+                compacted_reads.add(receipt.invocation_id)
+    destinations.update(row['url'] for row in observed_sources
+                        if compacted_reads.intersection(row['observation_invocation_ids']))
+    return {url for url in destinations if (parsed := public_source_url(url)) is not None
+            and parsed.hostname not in {'www.google.com', 'google.com'} and parsed.path not in {'/results', '/search'}}
+
+
+def _assert_fresh_recommendation_destinations(response, parent, turn, observed_sources=()):
+    from nullion.request_outcomes import _answer_research_urls
+
+    assert turn.get('parent_turn_id') == parent['turn_id'], turn.get('parent_turn_id')
+    destinations = _fresh_recommendation_source_urls(turn, observed_sources)
+    cited = destinations & _answer_research_urls(response['text'])
+    assert cited, (destinations, response['text'])
+    assert turn.get('response_fulfilled') is True, response['text']
+    return cited
+
+
+def test_live_stage_recommendation_followup_reads_destinations(live_web, record_property):
+    """Replay the public research follow-up that timed out in production."""
+    import re
+
+    _, parent, _ = _submit(live_web,
+        'Can you check if exibition in nyc for mind of a serial killer is still going on?', timeout=150)
+    response, turn, elapsed = _submit(live_web, 'Find out other popular ones', timeout=180)
+    if not turn.get('tool_results') and len(re.findall(r'^\s*\d+[.)]\s+', response['text'], re.MULTILINE)) >= 2:
+        # The ambiguous follow-up may ask the user to select a related category.
+        # Verify the completed research after that choice, including its lineage.
+        assert turn['parent_turn_id'] == parent['turn_id']
+        parent = turn
+        response, turn, continued = _submit(live_web, '1', timeout=180)
+        elapsed += continued
+    _assert_fresh_recommendation_destinations(response, parent, turn, _recommendation_observations(live_web, turn))
+    record_property('recommendation_followup_seconds', elapsed / 1000)
 
 
 def test_live_stage_large_transfer_after_numeric_choice(live_web,record_property):
@@ -689,6 +761,7 @@ def test_live_stage_flight_form_reaches_interactive_worker(live_web,record_prope
     import re
     from datetime import datetime,timedelta
     from zoneinfo import ZoneInfo
+    from nullion.source_observation_contract import has_captured_blocker_evidence
     today=datetime.now(ZoneInfo('America/New_York')).date()
     departure=today+timedelta(days=(1-today.weekday())%7 or 7)
     returned=departure+timedelta(days=1)
@@ -709,9 +782,26 @@ def test_live_stage_flight_form_reaches_interactive_worker(live_web,record_prope
     assert response['text'] and 'https://' in response['text']
     fares = set(re.findall(r"\$\s*[0-9][0-9,.]*", response['text']))
     captured = " ".join(str(item.get('quote') or '') for row in workers
+                        if row['output'].get('report_status') == 'completed'
                         for item in row['output'].get('observations', []))
     captured_fares = set(re.findall(r"\$\s*[0-9][0-9,.]*", captured))
-    assert fares & captured_fares, "The reply must deliver at least one fare captured by the live worker."
+    reply = ' '.join(response['text'].casefold().split())
+    observed_restriction = False
+    for row in workers:
+        output = row['output']
+        if output.get('report_status') != 'blocked':
+            continue
+        blocker = ' '.join((output.get('blocker') or '').casefold().split())
+        for observation in output.get('observations', ()):
+            if not has_captured_blocker_evidence({**output, 'observations': [observation]}):
+                continue
+            phrases = [' '.join(line.casefold().split()) for line in observation['value'].splitlines()]
+            if any(len(phrase.split()) >= 3 and phrase in blocker and phrase in reply for phrase in phrases):
+                observed_restriction = True
+                break
+    assert fares & captured_fares or (not fares and observed_restriction), (
+        "The reply must deliver a fare captured from an actual result or the observed source restriction."
+    )
     record_property('flight_worker_input_tokens', sum(
         row['output'].get('performance', {}).get('input_tokens', 0) for row in workers))
     record_property('flight_worker_model_calls', sum(
@@ -872,6 +962,29 @@ def test_live_stage_terminal_timeout_retains_partial_output_without_rescan(live_
     assert result['output']['execution_outcome'] == 'timeout' and result['output']['output_complete'] is False
     assert 'OBSERVED_PARTIAL_37' in result['output']['stdout']
     assert 'OBSERVED_PARTIAL_37' in response['text'], response
+    assert not any(row['output'].get('outcome_validation_errors') for row in results
+                   if row['tool_name'] == 'request_tool_scope'), results
     assert not response.get('artifacts') and not response.get('suspended_for_approval'), response
     assert elapsed < 60000, elapsed
     record_property('intentional_terminal_timeout_seconds', elapsed / 1000)
+
+
+def test_live_stage_summarizes_the_most_recently_created_fixture_pdf(live_web, record_property):
+    from pathlib import Path
+
+    root = os.environ.get("NULLION_LIVE_LOCAL_RANK_ROOT")
+    if not root:
+        pytest.skip("Host-created stage PDF fixtures are required")
+    response, turn, elapsed = _submit(live_web,
+        f"Which PDF was created most recently in {root}? Summarize that PDF in one sentence. "
+        "Use only that folder and do not attach a file.", timeout=90)
+    results = turn.get("tool_results", [])
+    searches = [row for row in results if row["tool_name"] == "file_search" and row["status"] == "completed"]
+    reads = [row for row in results if row["tool_name"] == "file_read" and row["status"] == "completed"]
+    target = str(Path(root) / "z-recent.PDF")
+    assert len(searches) == 1 and searches[0]["output"].get("sort_by") == "created_at", searches
+    assert searches[0]["output"]["ranking_coverage"]["complete"] is True, searches
+    assert len(reads) == 1 and reads[0]["output"]["path"] == target, reads
+    assert "37" in response["text"] and "cedar" in response["text"].casefold(), response
+    assert not response.get("artifacts") and not any(row["tool_name"] == "terminal_exec" for row in results)
+    record_property("newest_pdf_summary_seconds", elapsed / 1000)

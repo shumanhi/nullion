@@ -1243,6 +1243,9 @@ class CodexResponsesModelClient:
         if isinstance(usage, dict):
             metadata["usage"] = {key: usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")
                                  if isinstance(usage.get(key), int)}
+            input_details = usage.get("input_tokens_details")
+            if isinstance(input_details, dict) and type(input_details.get("cached_tokens")) is int:
+                metadata["usage"]["cached_input_tokens"] = input_details["cached_tokens"]
             output_details = usage.get("output_tokens_details")
             if isinstance(output_details, dict) and isinstance(output_details.get("reasoning_tokens"), int):
                 metadata["usage"]["reasoning_tokens"] = output_details["reasoning_tokens"]

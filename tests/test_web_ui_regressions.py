@@ -5906,9 +5906,10 @@ def test_doctor_diagnose_endpoint_returns_report(tmp_path) -> None:
     assert data["report"]["summary"]
 
 
-def test_status_refresh_does_not_replace_store_while_web_turn_is_active(tmp_path) -> None:
+def test_status_refresh_does_not_read_checkpoint_while_web_turn_is_active(tmp_path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
 
+    from nullion import web_app
     from nullion.approvals import create_approval_request
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
@@ -5926,15 +5927,54 @@ def test_status_refresh_does_not_replace_store_while_web_turn_is_active(tmp_path
 
     app = create_app(runtime, orchestrator=None, registry=ToolRegistry())
     client = TestClient(app)
+    read_checkpoints = []
+    original_connection = web_app.sqlite_connection
+
+    def observe_connection(path, *args, **kwargs):
+        if path == str(runtime.checkpoint_path) and kwargs.get("timeout") == 1:
+            read_checkpoints.append(app.state.nullion_runtime_turns_active())
+        return original_connection(path, *args, **kwargs)
+
+    monkeypatch.setattr(web_app, "sqlite_connection", observe_connection)
 
     with app.state.nullion_runtime_turn_guard():
         response = client.get("/api/status?full=1")
 
     assert response.status_code == 200
+    assert not read_checkpoints
     assert runtime.store.get_approval_request(approval.approval_id) is not None
 
     client.get("/api/status?full=1")
     assert runtime.store.get_approval_request(approval.approval_id) is not None
+
+
+def test_idle_full_status_refreshes_a_commit_deferred_during_active_chat(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from nullion.approvals import create_approval_request
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setenv("NULLION_WEB_STATUS_CACHE_TTL_S", "0")
+    checkpoint = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(checkpoint)
+    runtime.checkpoint()
+    app = create_app(runtime, orchestrator=None, registry=ToolRegistry())
+    client = TestClient(app)
+    assert client.get("/api/status?full=1").status_code == 200
+
+    other_runtime = bootstrap_persistent_runtime(checkpoint)
+    approval = create_approval_request(requested_by="telegram:test", action="use_tool", resource="file_write")
+    with app.state.nullion_runtime_turn_guard():
+        other_runtime.store.add_approval_request(approval)
+        other_runtime.checkpoint(force=True)
+        active = client.get("/api/status?full=1")
+        assert active.status_code == 200
+        assert all(row["approval_id"] != approval.approval_id for row in active.json()["approvals"])
+
+    idle = client.get("/api/status?full=1")
+    assert idle.status_code == 200
+    assert any(row["approval_id"] == approval.approval_id for row in idle.json()["approvals"])
 
 
 def test_restart_endpoint_reports_chat_service_failure_after_gateway_notice_without_live_restart(tmp_path, monkeypatch) -> None:

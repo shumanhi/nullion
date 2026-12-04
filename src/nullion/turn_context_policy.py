@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from nullion import runtime_cache
 from nullion.request_outcomes import scope_properties as outcome_scope_properties
+from nullion.research_budget import RESEARCH_EFFORTS
 from nullion.reasoning_guidance import CONTINUATION_ACTION_GUIDANCE, SCHEDULER_VERIFICATION_GUIDANCE
 from nullion.connector_prompt_context import (
     active_connector_provider_context_snapshot,
@@ -280,7 +281,15 @@ _PLAIN_DIRECT_SAFE_READ_TOOLS = frozenset({"market_quote", "weather_forecast", "
                                          "web_search", "browser_read_pages"})
 _RESEARCH_EFFORT_GUIDANCE = (
     "Choose based on the work needed to answer the full request, including any linked request being continued. "
-    "Use standard for straightforward lookups, shortlists, and work a single source operation can finish. "
+    "Use focused for a public assessment of one named subject, offer, or linked item. Several questions "
+    "about the same subject, including its legitimacy, key terms, and independent corroboration, can fit this budget. "
+    "Treat optional company background and generic risk checks as optional unless the user requested an audit. "
+    "For a headline or listing snapshot from one named publisher, use focused. The publisher's listing can "
+    "establish the visible linked titles. When a short snapshot of those titles is the entire request "
+    "and the source URL is known, put that URL in listing_snapshot on request_tool_scope. "
+    "This lets the runtime read and deliver the snapshot directly. Open individual destinations only when the "
+    "requested detail or verification requires their contents. "
+    "Use standard for shortlists and other bounded lookups that need broader source coverage. "
     "Use extended for substantial comparisons or work that needs a series of dependent source operations "
     "or separate live checks across multiple required targets. A follow-up that simply selects options can still "
     "require that work. Use exhaustive only when the user requires comprehensive coverage. "
@@ -296,9 +305,9 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
         "Declare the complete current request's action plan at its first scope: include the exact authorized "
         "write tools in tool_names and required_tool_names even when discovery or reading must happen first. "
         "Recovery preserves that plan; discovering a modifiable object or a write continuation does not authorize a new action. "
-        "Use connector for authenticated external account APIs such as mail, calendars, docs, "
-        "and connected services. For account-evidence or source-discovery requests, request connector "
-        "scope so the runtime can report active sources and expose safe structured read tools. "
+        "Use connector scope to discover authenticated account API reads. For a named website without a matching "
+        "connector, use browser_read_pages directly for a known destination in the current browser session. "
+        "Request web scope only if the needed browser tool is unavailable. "
         "Include tool_names when the exact structured account tool is already known rather than widening "
         "a generic connector scope into every account tool. "
         "A user can select a source by its function without naming a vendor. Resolve the matching exact "
@@ -339,6 +348,9 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
         "scheduler_read, scheduler_run, scheduler_mutate, live_tracking, connector, skill_pack, conversation_history, personal_tasks, weather, "
         "market_data, settings, "
         "image_generation, local_files, local_shell, local_tools. "
+        "Local file creation or modification dates can be searched natively with file_search sort_by; "
+        "for finding and summarizing a recent file, scope file_search and file_read under local_files. "
+        "Reserve shell for work the available native tools cannot perform. "
         "For current Nullion settings, request settings with settings_read. "
         "For a requested settings change, explicitly select settings_update, which pauses for review. "
         "When scheduler_run should run exactly one eligible scheduled task chosen from structured list_crons output, "
@@ -349,10 +361,13 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
         "structured graphics, charts or infographic layouts; image_generation is for model-generated imagery. "
         "When a file producer is unavailable, an explicit revised local production plan may replace it while keeping the requested formats. "
         "Do not add intermediate or archive-member formats to artifact_extensions. Select exact helper tools such as "
-        "file_write for supporting inputs without changing the requested final formats. "
+        "file_write for supporting inputs without changing the requested final formats. Mark them required only "
+        "when their results are needed for the requested outcome. "
         "For an existing report or document lookup, use chat_history_search with artifact_extensions matching the desired file type. "
         "If the user asks for that existing file, including asking whether the earlier file is available, set source_artifact_delivery_requested "
         "and quote the current request as source_artifact_request_evidence. This is a read-only retrieval of unchanged files. For requested creation or editing, use a production plan with source_artifact_delivery_requested=false. Preserve its artifact_extensions; do not create a replacement. "
+        "For an unchanged attachment specifically from the linked parent turn, set linked_artifact_source=parent_turn "
+        "when selecting only chat_history_search. Omit it if the parent is just context or the requested file is from another turn. "
         "A directory read is an inventory, not completion of a particular document lookup. "
         "Internal evidence captures are not user deliverables. To deliver them, set source_artifact_delivery_requested "
         "and supply source_artifact_request_evidence quoting the user's actual request to receive those files. "
@@ -457,8 +472,9 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
             },
             "source_choice_requested": {
                 "type": "boolean",
-                "description": "True when the user asks to choose the account source before any account read. "
-                               "Use metadata-only connector scope with no read tools and source_user_requested=false.",
+                "description": "True only when the user asks to choose the account source before reading. "
+                               "Use metadata-only scope for that request. When several account functions are requested "
+                               "together, set false and scope all the named reads.",
             },
             "source_choice_evidence": {
                 "type": "string",
@@ -601,6 +617,10 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "type": "string",
                 "description": "Exact quote from the current user turn requesting receipt of source/evidence files. Required when source_artifact_delivery_requested is true. Do not quote tool descriptions, your plan, or a prohibition on attachments.",
             },
+            "linked_artifact_source": {
+                "type": "string", "enum": ["parent_turn"],
+                "description": "Select only when the requested existing attachment belongs to the exact linked parent turn.",
+            },
             "scheduler_selection_policy": {
                 "type": "string",
                 "description": (
@@ -654,11 +674,11 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 ),
                 "items": {"type": "string", "enum": sorted(_EMBEDDED_MEDIA_ARTIFACT_EXTENSIONS)},
             },
-            "research_effort": {"type": "string", "enum": ["standard", "extended", "exhaustive"],
+            "research_effort": {"type": "string", "enum": list(RESEARCH_EFFORTS),
                 "description": _RESEARCH_EFFORT_GUIDANCE},
             "research_questions": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 1200},
                 "description": "Material facts required by the original request, in the user's language. Exclude optional background, media and invented extra requirements."},
-            **outcome_scope_properties(),
+            **outcome_scope_properties(validate_update_tokens=False),
             "evidence_policy": {
                 "type": "string",
                 "enum": ["retained", "mixed"],
@@ -667,6 +687,24 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                     "Use retained to answer from those observations, or mixed to keep unchanged inputs and "
                     "perform new checks. Omit when there are no selected observations or fresh evidence is required."
                 ),
+            },
+            "initial_public_search": {
+                "type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1, "maxLength": 500},
+                "description": "When public discovery needs exact destination URLs and you do not have a relevant "
+                               "catalog or page URL, select web_search and provide one ready query, or two independent "
+                               "queries. Open the relevant returned destinations. Omit for known URLs or when clarification comes first.",
+            },
+            "listing_snapshot": {
+                "type": "object", "additionalProperties": False, "required": ["url"],
+                "description": "Use for a short ordered list of linked titles from one known public source "
+                               "when that snapshot is the entire request. Select only web and browser_read_pages. "
+                               "Supply the source listing URL. Runtime executes the scoped read and binds listing "
+                               "outcomes. Prefer one aggregate titles outcome and one listed_link outcome. If you "
+                               "declare a listed_link outcome per item, declare them in display order and set max_items "
+                               "to their exact count. Omit for summaries, filters, exhaustive lists or multiple sources.",
+                "properties": {"url": {"type": "string", "maxLength": 1500},
+                               "max_items": {"type": "integer", "minimum": 1, "maximum": 12}},
             },
             "research_refresh": {"type": "boolean", "description": "Discard same-request read snapshots only when a new observation is explicitly required. Does not reset the research allowance."},
             "tracking_mode": {"type":"string", "enum":["unspecified","live","recurring","clarify"],
@@ -686,7 +724,7 @@ _SCHEDULER_ACTIONS = frozenset({"none", "inspect", "run", "mutate"})
 _SKILL_PACK_ACTIONS = frozenset({"none", "reference", "connector"})
 _REQUESTED_OUTCOMES = frozenset({"unspecified", "generated_media"})
 _TOOL_SCOPE_DECISION_CACHE_NAMESPACE = "tool_scope.decision"
-_TOOL_SCOPE_DECISION_CACHE_VERSION = "v57-browser-capture-extent"
+_TOOL_SCOPE_DECISION_CACHE_VERSION = "v60-focused-public-assessment"
 _TOOL_SCOPE_DECISION_CACHE_TTL_SECONDS = 24 * 60 * 60
 _SCOPE_CAPABILITY_ALIASES = {
     "browser": "web",
@@ -1490,7 +1528,10 @@ class ScopedTurnToolRegistry:
         # Core execution remains discoverable across capability scopes. The
         # delegate still enforces availability, approval and execution policy.
         if tool_name in _LOCAL_SHELL_TOOLS:
-            return True
+            decision = self.turn_tool_scope_decision
+            native_foreground_read = (decision.scheduler_action == "run"
+                and _LOCAL_FILE_READ_TOOLS.intersection(decision.required_tool_names))
+            return not native_foreground_read or tool_name in decision.requested_tool_names
         if tool_name in {"chat_history_search", "memory_search"}:
             try:
                 spec = self._delegate.get_spec(tool_name)
@@ -2181,6 +2222,7 @@ class ScopedTurnToolRegistry:
             "local_files" in capabilities
             and "terminal_exec" in available
             and not scheduler_mutation_scope
+            and (not scheduler_run_scope or "terminal_exec" in exact_tool_names)
             and not connector_account_workflow
             and "connector" not in capabilities
             and not requested_artifact_extensions
@@ -2201,6 +2243,12 @@ class ScopedTurnToolRegistry:
             requested = [name for name in requested
                          if name not in (_STRUCTURED_ARTIFACT_TOOLS | _LOCAL_FILE_MUTATION_TOOLS)]
             requested.extend(sorted(_LOCAL_FILE_READ_TOOLS | (_CONVERSATION_HISTORY_TOOLS - {"memory_save"})))
+        if scheduler_run_scope and "local_files" in capabilities:
+            # Keep explicitly selected foreground reads without opening the
+            # entire local-files capability for the background handoff.
+            requested.extend(name for name in exact_tool_names
+                if name in _LOCAL_FILE_READ_TOOLS and name in available
+                and self._delegate.get_spec(name).side_effect_class is ToolSideEffectClass.READ)
         # Optional adapter tools can be selected by registered identity without
         # relying on a hardcoded family/name table. Their normal side-effect,
         # account-source and permission checks still apply below and at invoke.
@@ -2344,7 +2392,7 @@ class ScopedTurnToolRegistry:
         )
 
     def apply_scope_request(self, invocation: ToolInvocation) -> tuple[ToolResult, "ScopedTurnToolRegistry"]:
-        from nullion.request_outcomes import update_only, update_receipt
+        from nullion.request_outcomes import outcome_only_scope_receipt
         args = invocation.arguments
         if args.get("source_choice_requested") is True:
             # This scope is a question for the user. Handle it before any
@@ -2374,8 +2422,9 @@ class ScopedTurnToolRegistry:
                 "available_sources": _connector_read_source_summaries(providers, available_tool_names=source_tools),
                 "source_choice_requested": True, "source_selection_required": True, "suppress_activity": True,
             }), self
-        if update_only(args):
-            return update_receipt(invocation), self
+        if (receipt := outcome_only_scope_receipt(
+                invocation, research_effort=self.turn_tool_scope_decision.research_effort)) is not None:
+            return receipt, self
         packaging = (invocation.flow_context or {}).get("artifact_packaging_request")
         prepare = getattr(self._delegate, "prepare_artifact_packaging", None)
         if isinstance(packaging, dict) and callable(prepare):
@@ -3047,6 +3096,13 @@ class ScopedTurnToolRegistry:
                 and retained_context.get("evidence_policy") == "undecided"
                 and retained_context.get("records")):
             evidence_policy = requested_policy
+        elif (evidence_policy == "retained" and requested_policy == "mixed" and self._evidence.context_linked
+                and (invocation.flow_context or {}).get("_retained_public_scope_repair") is True
+                and set(invocation.arguments) == {"capabilities", "evidence_policy", "tool_names", "required_tool_names", "initial_public_search"}
+                and set(invocation.arguments.get("capabilities") or ()) == {"web"}
+                and set(invocation.arguments.get("tool_names") or ()) == {"web_search", "browser_read_pages"}
+                and set(invocation.arguments.get("required_tool_names") or ()) == {"web_search", "browser_read_pages"}):
+            evidence_policy = "mixed"
         widened = ScopedTurnToolRegistry(
             self._delegate,
             evidence=self._evidence,
@@ -3240,6 +3296,13 @@ class ScopedTurnToolRegistry:
                     "browser_capture_request_evidence": widened.turn_tool_scope_decision.browser_capture_request_evidence,
                     "evidence_policy": widened.turn_tool_scope_decision.evidence_policy,
                     "research_effort": widened.turn_tool_scope_decision.research_effort,
+                    **({"initial_public_search": scope_arguments["initial_public_search"]}
+                       if capabilities == {"web"} and "web_search" in callable_tool_names
+                       and "web_search" in explicitly_requested_tools
+                       and "initial_public_search" in scope_arguments else {}),
+                    **({"listing_snapshot": scope_arguments["listing_snapshot"]}
+                       if capabilities == {"web"} and isinstance(scope_arguments.get("listing_snapshot"), dict)
+                       else {}),
                     "research_questions": list(widened.turn_tool_scope_decision.research_questions),
                     "tracking_mode": widened.turn_tool_scope_decision.tracking_mode,
                     "connector_source_user_requested": widened.turn_tool_scope_decision.connector_source_user_requested,
@@ -3269,6 +3332,9 @@ class ScopedTurnToolRegistry:
                     "source_evidence_verified": source_evidence_verified,
                     "source_artifact_delivery_requested": source_delivery_requested,
                     "read_only_source_delivery": read_only_source_delivery,
+                    **({"linked_artifact_source": "parent_turn"} if read_only_source_delivery
+                       and explicitly_requested_tools == {"chat_history_search"}
+                       and scope_arguments.get("linked_artifact_source") == "parent_turn" else {}),
                     "read_only_local_scope": local_read_only_scope and not read_only_source_delivery,
                     "source_artifact_request_evidence": request_quote if source_delivery_requested else "",
                     "active_connector_providers": list(active_connector_providers),
@@ -3567,7 +3633,7 @@ def _browser_capture_scope_values(payload, user_message=None):
 def _research_scope_values(payload):
     effort = payload.get('research_effort', 'standard')
     questions = payload.get('research_questions', ())
-    return {'research_effort': effort if isinstance(effort, str) and effort in {'standard', 'extended', 'exhaustive'} else 'standard',
+    return {'research_effort': effort if isinstance(effort, str) and effort in RESEARCH_EFFORTS else 'standard',
         'research_questions': tuple(q for q in questions if isinstance(q, str) and 0 < len(q) <= 1200)[:16]
             if isinstance(questions, (list, tuple)) else ()}
 
@@ -5058,7 +5124,7 @@ def build_turn_tool_scope_decision(
         "Return only a JSON object matching this schema: "
         '{"browser_capture_extent":"auto|viewport|full_page","browser_capture_request_evidence":"","requested_outcome":"unspecified|generated_media","evidence_policy":"fresh|retained|mixed","tracking_mode":"unspecified|live|recurring|clarify",'
         '"web_action":"none|open_url|live_research|browser_interaction",'
-        '"research_effort":"standard|extended|exhaustive","research_questions":["material fact required by this request"],'
+        '"research_effort":"focused|standard|extended|exhaustive","research_questions":["material fact required by this request"],'
         '"scheduler_action":"none|inspect|run|mutate","scheduler_toggle_enabled":null,'
         '"scheduler_selection_policy":"none|user_selected|delegate_one",'
         '"scheduler_target_scope":"none|all_current_workspace",'
@@ -5181,6 +5247,8 @@ def build_turn_tool_scope_decision(
         "Use the relevant registered read tool to inspect the requested source when its route is unambiguous; ask a numbered source question only when user selection or verified connection evidence leaves multiple relevant accounts. "
         "When the connector action requires a specific structured account tool, include exact names from active_connector_providers.structured_tools in requested_tool_names. "
         'Use requested_tool_names=["file_search"] for local workspace file search/listing when file_search is registered. '
+        'For a recent file lookup, file_search can filter by extension and sort by creation or modification time. '
+        'Include file_read when the request depends on its contents. '
         "Do not use file_search as the final capability for local computer, installed software, package-manager, shell, service, process, path, or environment changes; "
         "those require local_shell/terminal_exec or a more specific computer-control capability with the normal approval flow. "
         'Use requested_tool_names=["file_patch"] for structured local text edits when file_patch is registered. '

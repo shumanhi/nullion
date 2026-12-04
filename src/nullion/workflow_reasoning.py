@@ -279,6 +279,28 @@ def cursor_page_evidence(*, scope, cursor, next_cursor, result_count):
             "next_cursor": token(next_cursor), "result_count": result_count}
 
 
+def native_read_page_request(result):
+    """Return the adapter-owned next arguments for a successful native page."""
+    from collections.abc import Mapping
+
+    output = result.output
+    requirements = result.response_requirements or {}
+    if (result.status != 'completed' or result.error or not isinstance(output, Mapping)
+            or any(requirements.get(key) for key in ('_retained_observation', '_native_reused_observation'))):
+        return None
+    page = output.get('source_pagination')
+    step = output.get('next_page_request')
+    if (not isinstance(page, Mapping) or page.get('type') != 'cursor_page'
+            or not isinstance(page.get('scope_id'), str) or not page['scope_id']
+            or not isinstance(step, Mapping) or step.get('tool_name', result.tool_name) != result.tool_name):
+        return None
+    arguments = step.get('arguments', step)
+    cursor = page.get('next_cursor')
+    if not isinstance(cursor, str) or not cursor or not isinstance(arguments, Mapping) or arguments.get('page_token') != cursor:
+        return None
+    return result.tool_name, dict(arguments), page['scope_id']
+
+
 def source_pagination_summary(results, *, references=None):
     """Verify declared cursor chains from same-request completed receipts only.
 

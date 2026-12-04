@@ -1030,6 +1030,27 @@ ensure_git() {
     print_ok "git installed."
 }
 
+backup_runtime_before_install() {
+    local source_dir="$1" target_ref="${2:-}"
+    local database="$NULLION_INSTALL_DIR/runtime.db"
+    local helper="src/nullion/runtime_database_backup.py"
+    [[ -f "$database" ]] || return 0
+
+    if [[ -n "$target_ref" ]]; then
+        local script
+        script="$(git -C "$source_dir" show "$target_ref:$helper" 2>/dev/null)" || return 0
+        print_info "Backing up the runtime database before updating..."
+        if ! "$PYTHON" - "$database" <<< "$script"; then
+            print_info "Runtime database backup could not be saved. Continuing the installer."
+        fi
+    elif [[ -f "$source_dir/$helper" ]]; then
+        print_info "Backing up the runtime database before updating..."
+        if ! "$PYTHON" "$source_dir/$helper" "$database"; then
+            print_info "Runtime database backup could not be saved. Continuing the installer."
+        fi
+    fi
+}
+
 checkout_latest_release() {
     local source_dir="$1"
     local latest_tag
@@ -1041,6 +1062,7 @@ checkout_latest_release() {
     fi
     git -C "$source_dir" fetch --quiet --prune --prune-tags --force origin "refs/tags/*:refs/tags/*"
     if [[ "$NULLION_VERSION" == "main" ]]; then
+        backup_runtime_before_install "$source_dir" origin/main
         git -C "$source_dir" reset --quiet --hard origin/main
         git -C "$source_dir" clean --quiet -ffd
         print_ok "Checked out main."
@@ -1051,6 +1073,7 @@ checkout_latest_release() {
         print_err "No release tags found in Nullion repository."
         exit 1
     fi
+    backup_runtime_before_install "$source_dir" "$latest_tag"
     git -C "$source_dir" reset --quiet --hard "$latest_tag"
     git -C "$source_dir" clean --quiet -ffd
     NULLION_VERSION="${latest_tag#v}"
@@ -1173,6 +1196,7 @@ fi
 if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" ]]; then
     SOURCE_DIR="$SCRIPT_DIR"
     print_info "Installing from local source at $SOURCE_DIR"
+    backup_runtime_before_install "$SOURCE_DIR"
 else
     print_info "Cloning Nullion from GitHub..."
     ensure_git

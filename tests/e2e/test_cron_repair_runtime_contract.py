@@ -124,15 +124,18 @@ def test_stopped_cron_preserves_diagnostics_without_repairing_or_reporting_failu
 
 
 class DeleteCandidateClient:
-    def __init__(self, target_id, request, authorized):
+    def __init__(self, target_id, request, authorized, *, use_code_mode=False):
         self.target_id, self.request, self.authorized = target_id, request, authorized
+        self.use_code_mode = use_code_mode
         self.calls = []
+        self.authorization_calls = 0
 
     def create(self, **kwargs):
         protocol_reply = workflow_provider_reply(kwargs, completion=True)
         if protocol_reply is not None: return protocol_reply
         self.calls.append(kwargs)
         if not kwargs.get("tools"):
+            self.authorization_calls += 1
             payload = json.loads(kwargs["messages"][0]["content"][0]["text"])
             assert payload["candidate_action"] == "delete_cron"
             assert payload["user_request"] == self.request
@@ -140,9 +143,15 @@ class DeleteCandidateClient:
             return text_response(json.dumps({"authorized": self.authorized, "target_id": self.target_id,
                                              "user_evidence": self.request}))
         if len(self.calls) == 1:
+            arguments = {"id": self.target_id}
+            name = "delete_cron"
+            if self.use_code_mode:
+                assert "code_mode" in {tool["name"] for tool in kwargs["tools"]}
+                arguments = {"tool_names": [name], "code": f"call_tool({name!r}, {arguments!r})"}
+                name = "code_mode"
             return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "delete-candidate",
-                    "name": "delete_cron", "input": {"id": self.target_id}}]}
-        return text_response("削除せずに修正を続けます。")
+                    "name": name, "input": arguments}]}
+        return text_response("対象のタスクを削除しました。" if self.authorized else "削除せずに修正を続けます。")
 
 
 @pytest.mark.parametrize("user_prompt", ["The cron still produced the same html", "同じHTMLが出ました"])
@@ -184,6 +193,76 @@ def test_intentional_delete_has_named_approval_and_keeps_job_pending(tmp_path, m
     assert job.name in card and job.id in card
     assert "stops all future scheduled runs" in card
     assert crons.get_cron(job.id) is not None
+
+
+@pytest.mark.parametrize(("decision_mode", "use_code_mode", "revoke_exact_grant", "authorization_calls"), [
+    ("once", False, False, 1), ("always", False, False, 2),
+    ("once", True, False, 1), ("once", True, True, 1), ("legacy_exact", True, False, 1),
+])
+def test_delete_resume_only_reuses_exact_approval_intent(tmp_path, monkeypatch,
+        decision_mode, use_code_mode, revoke_exact_grant, authorization_calls):
+    from dataclasses import replace
+    import sqlite3
+    from nullion import crons
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.approvals import create_permission_grant
+
+    runtime, registry = runtime_and_registry(tmp_path, monkeypatch)
+    job = crons.add_cron("対象のタスク", "0 12 * * *", "価格を表示")
+    unrelated = crons.add_cron("別のタスク", "0 15 * * *", "結果を表示")
+    request = "対象のタスクを完全に削除してください。"
+    monkeypatch.setenv("NULLION_CODE_MODE", "on" if use_code_mode else "off")
+
+    client = DeleteCandidateClient(job.id, request, True, use_code_mode=use_code_mode)
+    runner = AgentOrchestrator(model_client=client)
+    principal = "telegram_chat"
+    options = {
+        "conversation_id": "telegram:123",
+        "principal_id": principal,
+        "user_message": request,
+        "tool_registry": registry,
+        "policy_store": runtime.store,
+        "approval_store": runtime.store,
+        "max_iterations": 3,
+    }
+    first = runner.run_turn(**options, conversation_history=[])
+    assert first.suspended_for_approval
+    suspended = runtime.store.get_suspended_turn(first.approval_id)
+    assert crons.get_cron(job.id) is not None
+
+    if decision_mode == "legacy_exact":
+        approval = runtime.store.get_approval_request(first.approval_id)
+        runtime.store.add_approval_request(replace(approval, context={
+            **approval.context, "tool_permission_scope": "exact_invocation",
+        }))
+    runtime.approve_approval_request(first.approval_id, principal_id=principal,
+        permissions=["tool:delete_cron"], decision_mode="always" if decision_mode == "legacy_exact" else decision_mode)
+    if revoke_exact_grant:
+        grant = next(grant for grant in runtime.store.list_permission_grants() if grant.approval_id == first.approval_id)
+        runtime.revoke_permission_grant(grant.grant_id)
+        runtime.store.add_permission_grant(create_permission_grant(
+            approval_id="standing-fixture", principal_id=principal,
+            permission="tool:delete_cron", granted_by="fixture"))
+    final = runner.resume_turn(**options, messages_snapshot=suspended.messages_snapshot,
+        suspended_tool_calls=suspended.pending_tool_calls, previous_result=first)
+
+    assert client.authorization_calls == authorization_calls
+    assert crons.get_cron(unrelated.id) is not None
+    if revoke_exact_grant:
+        assert crons.get_cron(job.id) is not None
+        assert any(result.tool_name == "delete_cron" and
+                   result.output.get("reason") == "approval_no_longer_active" for result in final.tool_results)
+        return
+    receipts = [result.output["action_receipt"] for result in final.tool_results
+                if result.tool_name == "delete_cron" and result.status == "completed"]
+    assert [receipt["object_id"] for receipt in receipts] == [job.id]
+    assert final.final_text and "対象のタスク" in final.final_text
+    assert crons.get_cron(job.id) is None
+    if decision_mode != "always":
+        with sqlite3.connect(runtime.checkpoint_path) as conn:
+            claim = conn.execute("SELECT approval_id FROM approval_resume_claims WHERE approval_id = ?",
+                ("tool-use:" + first.approval_id,)).fetchone()
+        assert claim is not None
 
 
 def test_plain_turn_latency_with_scheduler_installed_avoids_delete_classifier(tmp_path, monkeypatch):
@@ -899,3 +978,73 @@ def test_batch_report_review_receives_hydrated_records_and_late_check(tmp_path, 
     from nullion.runtime_persistence import load_runtime_store
     persisted=load_runtime_store(runtime.checkpoint_path).list_conversation_events('web:batch')
     assert any(row['event_type']=='conversation.cron_run' and row['response_fulfilled'] for row in persisted)
+
+
+def test_scheduled_code_mode_follows_native_page_before_compact_report(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.cron_delivery import run_single_agent_cron_turn
+    from nullion.crons import CronJob
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.workflow_reasoning import cursor_page_evidence
+
+    runtime, _ = runtime_and_registry(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    registry = ToolRegistry()
+    checked = []
+
+    def search(invocation):
+        token = invocation.arguments.get('page_token')
+        checked.append(token)
+        next_token = 'next-exact-page' if token is None else None
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {
+            'result_count': 1, 'result': '通知A' if token is None else '通知B',
+            'source_pagination': cursor_page_evidence(scope={'query': '今月'}, cursor=token,
+                next_cursor=next_token, result_count=1),
+            'next_page_request': {'tool_name': invocation.tool_name, 'arguments': {
+                'query': '今月', 'page_token': next_token}} if next_token else None,
+        })
+
+    registry.register(ToolSpec('read_obligations', 'Read the current obligations', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, input_schema={'type': 'object',
+            'properties': {'query': {'type': 'string'}, 'page_token': {'type': 'string'}},
+            'required': ['query']}), search)
+
+    class Model:
+        phase = 0
+
+        def create(self, **kwargs):
+            protocol_reply = workflow_provider_reply(kwargs, completion=True)
+            if protocol_reply is not None:
+                return protocol_reply
+            self.phase += 1
+            if self.phase > 2:
+                assert checked == [None, 'next-exact-page']
+                return text_response('今月の通知を確認しました。通知Aと通知B。')
+            arguments = {'query': '今月'}
+            if self.phase == 2:
+                wrapper = next(json.JSONDecoder().raw_decode(block['content'][0]['text'])[0]
+                    for message in kwargs['messages'] if isinstance(message.get('content'), list)
+                    for block in message['content'] if block.get('type') == 'tool_result'
+                    and block.get('tool_use_id') == 'listing-1')
+                next_page, = wrapper['output']['native_source_continuations']
+                assert next_page['tool_name'] == 'read_obligations'
+                assert wrapper['output']['value'] == '通知A'
+                arguments = next_page['arguments']
+            return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': f'listing-{self.phase}',
+                'name': 'code_mode', 'input': {'tool_names': ['read_obligations'],
+                    'code': f"call_tool('read_obligations', {arguments!r})['output']['result']"}}]}
+
+    model = Model()
+    result = run_single_agent_cron_turn(
+        CronJob(id='owed', name='確認', schedule='0 * * * *', task='今月のすべての通知を確認して報告してください。'),
+        'web:typed-page', label='Manual scheduled task run', orchestrator=AgentOrchestrator(model_client=model),
+        runtime=runtime, tool_registry=registry, settings=SimpleNamespace(), model_client=model)
+    assert checked == [None, 'next-exact-page']
+    assert not result.get('cron_report_failed')
+    assert result['response_fulfilled'] is True
+    assert '通知A' in result['text'] and '通知B' in result['text']
+    from nullion.workflow_reasoning import source_pagination_summary
+
+    pages, = source_pagination_summary(result['tool_results'])
+    assert pages['complete'] is True and pages['linked_pages'] == 2
