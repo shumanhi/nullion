@@ -201,8 +201,6 @@ def test_browser_text_reaches_chat_without_revalidation(tmp_path, monkeypatch, r
             else:
                 from fastapi.testclient import TestClient
                 from nullion import web_app
-                monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *args, **kwargs: None)
-                monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *args, **kwargs: None)
                 app = web_app.create_app(runtime, orchestrator=AgentOrchestrator(model_client=model), registry=registry)
                 with TestClient(app) as client:
                     response = client.post('/api/chat', json={'text': request_text, 'conversation_id': conversation_id})

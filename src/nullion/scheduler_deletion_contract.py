@@ -11,6 +11,7 @@ from nullion.tools import ToolInvocation, ToolResult, normalize_tool_status
 def scheduler_deletion_guard_result(
     invocation: ToolInvocation, *, user_message: str, model_client: object | None,
     runtime_store=None, conversation_id: str | None = None,
+    exact_approval_resume: bool = False,
 ) -> ToolResult | None:
     # Gate the extra model decision on an actual destructive tool candidate.
     # Scope expansion is a capability request, not evidence of user consent.
@@ -22,10 +23,14 @@ def scheduler_deletion_guard_result(
     from nullion.connections import workspace_id_for_principal
 
     from nullion.crons import get_cron
-    target = get_cron(target_id)
+    target = get_cron(target_id, refresh_next_runs=False)
     target_name = str(getattr(target, "name", "") or "")
     if target is None or getattr(target, "workspace_id", "workspace_admin") != workspace_id_for_principal(invocation.principal_id):
         return _denied(invocation, "scheduler_delete_target_unverified")
+    # The approved continuation already binds the principal and exact action.
+    # The executor still enforces the native grant and one-time claim.
+    if exact_approval_resume:
+        return None
     if model_client is None or not callable(getattr(model_client, "create", None)):
         return _denied(invocation, "scheduler_delete_authorization_unavailable", target_name=target_name)
     try:
@@ -127,7 +132,7 @@ def _recent_scheduler_context(store, conversation_id, principal_id) -> list[dict
                 if not isinstance(ident, str) or not ident:
                     continue
                 if ident not in verified:
-                    verified[ident] = get_cron(ident)
+                    verified[ident] = get_cron(ident, refresh_next_runs=False)
                 job = verified[ident]
                 if job is not None and getattr(job, "workspace_id", "workspace_admin") == workspace_id:
                     objects.add(ident)

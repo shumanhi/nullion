@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from nullion.messaging_adapters import run_platform_delivery
 from nullion.sqlite_connections import sqlite_connection
 
 import argparse
-import asyncio
 from dataclasses import dataclass
 import logging
 import os
@@ -21,6 +21,7 @@ from typing import Callable
 from nullion.config import ProviderBinding, load_env_file_into_environ, load_settings
 from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint
 from nullion.artifacts import ensure_artifact_root
+from nullion.runtime_config import workspace_plugin_kwargs_from_settings as _workspace_plugin_kwargs_from_settings
 from nullion.messaging_adapters import (
     messaging_file_allowed_roots,
     principal_id_for_messaging_identity,
@@ -32,6 +33,8 @@ from nullion.runtime_persistence import (
     list_runtime_store_backups,
     restore_runtime_store_backup,
     restore_sqlite_auxiliary_rows_from_candidates,
+    runtime_store_file_lock,
+    runtime_store_replacement_lock,
 )
 from nullion.telegram_app import build_messaging_operator_service, build_telegram_operator_service
 from nullion.telegram_transport import build_telegram_bot
@@ -122,28 +125,6 @@ def _report_manual_cron_monitoring(
     )
 
 
-def _run_async_sync(factory) -> bool:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return bool(asyncio.run(factory()))
-    result: list[object] = []
-    errors: list[BaseException] = []
-
-    def _runner() -> None:
-        try:
-            result.append(asyncio.run(factory()))
-        except BaseException as exc:
-            errors.append(exc)
-
-    thread = threading.Thread(target=_runner, name="nullion-telegram-cron-delivery", daemon=True)
-    thread.start()
-    thread.join()
-    if errors:
-        raise errors[0]
-    return bool(result[0]) if result else False
-
-
 def _resolve_browser_backend() -> str | None:
     if os.environ.get("NULLION_BROWSER_ENABLED", "true").strip().lower() in {"0", "false", "no", "off"}:
         return None
@@ -182,12 +163,21 @@ def _checkpoint_is_valid_sqlite(checkpoint: Path) -> bool:
     try:
         with sqlite_connection(str(checkpoint), timeout=10) as conn:
             row = conn.execute("PRAGMA quick_check").fetchone()
-    except sqlite3.Error:
-        return False
+    except sqlite3.Error as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+            return False
+        raise
     return bool(row and row[0] == "ok")
 
 
 def _recover_runtime_from_corrupt_checkpoint(checkpoint: Path, error: Exception):
+    # Keep scheduler writes out until both the snapshot and its auxiliary
+    # collections have been restored.
+    with runtime_store_file_lock(checkpoint), runtime_store_replacement_lock(checkpoint):
+        return _recover_locked_runtime_from_corrupt_checkpoint(checkpoint, error)
+
+
+def _recover_locked_runtime_from_corrupt_checkpoint(checkpoint: Path, error: Exception):
     if not checkpoint.exists():
         raise error
 
@@ -200,13 +190,14 @@ def _recover_runtime_from_corrupt_checkpoint(checkpoint: Path, error: Exception)
         )
         raise error
 
+    database = checkpoint.resolve()
     suffix = int(time.time() * 1000)
     candidate = checkpoint.with_name(f"{checkpoint.name}.corrupt-{suffix}")
     collision = 0
     while candidate.exists():
         collision += 1
         candidate = checkpoint.with_name(f"{checkpoint.name}.corrupt-{suffix}-{collision}")
-    checkpoint.replace(candidate)
+    shutil.move(str(database), str(candidate))
     logger.warning(
         "Moved corrupt runtime checkpoint aside (checkpoint=%s, corrupt_backup=%s, error=%s)",
         checkpoint,
@@ -366,38 +357,6 @@ _PLUGIN_BOOTSTRAP_SPECS = {
         registrar=register_media_plugin,
     ),
 }
-
-
-def _workspace_plugin_kwargs_from_settings(
-    settings,
-    *,
-    default_workspace_root: str | Path | None = None,
-) -> dict[str, object]:
-    def normalize_root(raw_root: object) -> str:
-        if not isinstance(raw_root, str) or not raw_root:
-            raise ValueError("workspace plugin roots must be absolute paths")
-        candidate = Path(raw_root).expanduser()
-        if not candidate.is_absolute():
-            raise ValueError("workspace plugin roots must be absolute paths")
-        resolved = candidate.resolve()
-        if resolved == Path("/"):
-            raise ValueError("workspace plugin roots must not be filesystem root")
-        if not resolved.exists():
-            raise ValueError("workspace plugin roots must exist")
-        if not resolved.is_dir():
-            raise ValueError("workspace plugin roots must be directories")
-        return str(resolved)
-
-    kwargs: dict[str, object] = {}
-    if isinstance(settings.workspace_root, str) and settings.workspace_root:
-        kwargs["workspace_root"] = normalize_root(settings.workspace_root)
-    if getattr(settings, "allowed_roots", ()):
-        kwargs["allowed_roots"] = tuple(normalize_root(root) for root in settings.allowed_roots)
-    if not kwargs and default_workspace_root is not None:
-        kwargs["workspace_root"] = normalize_root(str(default_workspace_root))
-    if not kwargs:
-        raise ValueError("workspace_plugin requires workspace_root or allowed_roots")
-    return kwargs
 
 
 def _provider_binding_map(settings) -> dict[str, str]:
@@ -716,6 +675,7 @@ def _build_runtime_service_from_settings(
         *,
         run_label: str = "Scheduled task",
         exact_artifact_paths: tuple[str, ...] | None = None,
+        verified_artifact_digests: dict[str, str] | None = None,
     ) -> bool:
         from nullion.cron_delivery import scheduled_task_delivery_text
 
@@ -725,10 +685,12 @@ def _build_runtime_service_from_settings(
             return False
         message = scheduled_task_delivery_text(job, text, run_label=run_label)
         delivery_options = {"exact_artifact_paths": exact_artifact_paths} if exact_artifact_paths is not None else {}
+        if verified_artifact_digests is not None:
+            delivery_options["verified_artifact_digests"] = verified_artifact_digests
         if channel == "telegram":
             if not current_settings.telegram.bot_token:
                 return False
-            return _run_async_sync(lambda: _send_operator_telegram_delivery(
+            return run_platform_delivery(lambda: _send_operator_telegram_delivery(
                 current_settings.telegram.bot_token,
                 target,
                 message,
@@ -741,7 +703,7 @@ def _build_runtime_service_from_settings(
                 return False
             from nullion.slack_app import send_slack_platform_delivery
 
-            return _run_async_sync(lambda: send_slack_platform_delivery(
+            return run_platform_delivery(lambda: send_slack_platform_delivery(
                 bot_token=current_settings.slack.bot_token,
                 channel=target,
                 text=message,
@@ -753,7 +715,7 @@ def _build_runtime_service_from_settings(
                 return False
             from nullion.discord_app import send_discord_platform_delivery
 
-            return _run_async_sync(lambda: send_discord_platform_delivery(
+            return run_platform_delivery(lambda: send_discord_platform_delivery(
                 bot_token=current_settings.discord.bot_token,
                 channel_id=target,
                 text=message,
@@ -770,6 +732,7 @@ def _build_runtime_service_from_settings(
         terminal: bool,
         channel: str,
         target: str,
+        planner_card=None,
     ) -> bool:
         if channel != "telegram":
             return False
@@ -812,6 +775,8 @@ def _build_runtime_service_from_settings(
                 status_kind="task_summary",
                 text=status_text,
                 include_activity=include_activity,
+                terminal=terminal,
+                planner_card=planner_card,
             )
             if not rendered_status:
                 return False
@@ -871,8 +836,13 @@ def _build_runtime_service_from_settings(
         return _operator_chat_id or ""
 
     def _cron_callbacks_for_run(*, label, effective_channel, delivery_target, budget_resume=None):
+        from functools import partial
         from nullion.cron_delivery import CronRunDeliveryCallbacks, cron_delivery_block_reason, manual_cron_silent_delivery_text
+        from nullion.cron_scheduler_state import load_job
         from nullion.tracker_status import health_store_path
+        stored_jobs = health_store_path(runtime)
+        from nullion.chat_operator import performance_display_enabled_for_chat
+
         return CronRunDeliveryCallbacks(
                 effective_channel=effective_channel,
                 delivery_target=delivery_target,
@@ -900,7 +870,10 @@ def _build_runtime_service_from_settings(
                 silent_delivery_text=manual_cron_silent_delivery_text,
                 notify_approval_required=_notify_cron_approval_required,
                 record_chat_turn=_record_cron_delivery_chat_turn,
-                health_store_path=health_store_path(runtime),
+                performance_enabled=lambda conversation_id: performance_display_enabled_for_chat(
+                    runtime, chat_id=conversation_id),
+                health_store_path=stored_jobs,
+                load_current_job=partial(load_job, stored_jobs) if stored_jobs is not None else None,
             )
 
     def _resume_scheduled_budget(job, continuation, execution_callback=None, cancellation_checker=None):
@@ -998,13 +971,14 @@ def _build_runtime_service_from_settings(
             before_run=_start_manual_cron_monitor,
             workflow_runner=run_cron_delivery_workflow,
             background_agent_conversation_id=origin_conversation_id,
-            status_update_callback=lambda group_id, status_text, terminal: _send_manual_cron_status_update(
+            status_update_callback=lambda group_id, status_text, terminal, planner_card=None: _send_manual_cron_status_update(
                 job,
                 group_id,
                 status_text,
                 terminal=terminal,
                 channel=channel,
                 target=target,
+                planner_card=planner_card,
             ),
             status_update_interval_seconds=6.0,
             background_start_grace_seconds=0.0,
@@ -1072,21 +1046,6 @@ _MAX_BACKOFF_SECONDS: float = 60.0
 _CONSECUTIVE_FAILURES_BEFORE_REBUILD: int = 3
 
 
-async def _send_operator_telegram_message(bot_token: str, chat_id: str, text: str) -> None:
-    """Fire-and-forget: send a single Telegram message to the operator chat."""
-    try:
-        from telegram import Bot  # type: ignore[import]
-        from nullion.telegram_formatting import format_telegram_text, format_telegram_chunks
-
-        formatted_text, message_kwargs = format_telegram_text(text)
-        async with build_telegram_bot(Bot, bot_token) as bot:
-            await retry_messaging_delivery_operation(
-                lambda: bot.send_message(chat_id, formatted_text, **message_kwargs)
-            )
-    except Exception:
-        logger.warning("Failed to deliver operator notification message", exc_info=True)
-
-
 async def _send_operator_telegram_delivery(
     bot_token: str,
     chat_id: str,
@@ -1099,137 +1058,115 @@ async def _send_operator_telegram_delivery(
     request_id: str | None = None,
     message_only: bool = False,
     exact_artifact_paths: tuple[str, ...] | None = None,
+    verified_artifact_digests: dict[str, str] | None = None,
+    receipt_callback=None,
 ) -> bool:
     """Send a Telegram delivery, uploading any MEDIA artifact directives."""
     from nullion.delivery_acknowledgement import UnconfirmedDelivery, deliver_attachment_batch
-    from nullion.messaging_adapters import record_unconfirmed_delivery
+    from nullion.messaging_adapters import (
+        VerifiedUploadChanged, execute_platform_reply_delivery, telegram_attachment_upload_limit_bytes,
+    )
     from nullion.telegram_transport import telegram_document_timeout_kwargs
-    delivery = None
-    transport_acknowledged = False
-    confirmed_text = False
+    from nullion.telegram_formatting import format_telegram_chunks
+    from nullion.telegram_app import _telegram_attachment_caption_kwargs, _TelegramTextAcknowledgements
+
+    acknowledgements = _TelegramTextAcknowledgements()
+    confirmed_ids = []
+    acknowledged = False
+    uploading = False
+    result = None
+
+    async def send_text(value):
+        nonlocal acknowledged
+        # Operator controls already have native markup. Only use it for the original message.
+        raw = parse_mode and not uploading
+        chunks = [(text, {"parse_mode": parse_mode})] if raw else format_telegram_chunks(value)
+        if not uploading:
+            acknowledgements.planned = len(chunks)
+        delivered = False
+        try:
+            for index, (chunk, options) in enumerate(chunks):
+                kwargs = dict(options)
+                if index == 0 and not uploading and reply_markup is not None:
+                    kwargs["reply_markup"] = reply_markup
+                if suppress_link_preview:
+                    kwargs["disable_web_page_preview"] = True
+                sent = await retry_messaging_delivery_operation(
+                    lambda: bot.send_message(chat_id=chat_id, text=chunk, **kwargs),
+                    replay_safe=False, retry_policy=telegram_send_error_replay_safety)
+                delivered = acknowledged = True
+                if not uploading:
+                    acknowledgements.add(sent, chunk, formatted=kwargs.get("parse_mode") == "HTML")
+                if (identity := getattr(sent, "message_id", None)) is not None:
+                    confirmed_ids.append(str(identity))
+        except UnconfirmedDelivery as exc:
+            exc.partial_text = exc.any_output_confirmed = delivered
+            exc.message_ids = tuple(dict.fromkeys((*confirmed_ids, *exc.message_ids)))
+            raise
+        except Exception as exc:
+            if delivered:
+                partial = UnconfirmedDelivery(status="partial", message_ids=confirmed_ids, partial_text=True)
+                partial.any_output_confirmed = True
+                raise partial from exc
+            raise
+        return delivered
+
+    async def send_files(caption, paths):
+        nonlocal uploading, acknowledged
+        uploading = True
+        formatted, options, _ = _telegram_attachment_caption_kwargs(caption)
+        async def send_one(index, path):
+            kwargs = dict(options) if index == 0 else {}
+            if index == 0 and reply_markup is not None:
+                kwargs["reply_markup"] = reply_markup
+
+            async def operation():
+                with path.open("rb") as document:
+                    return await bot.send_document(chat_id=chat_id, document=document,
+                        caption=formatted if index == 0 else None, **kwargs, **telegram_document_timeout_kwargs())
+
+            return await retry_messaging_delivery_operation(
+                operation, replay_safe=False, retry_policy=telegram_send_error_replay_safety)
+
+        acknowledgements.document_ids = []
+        try:
+            identities = await deliver_attachment_batch(paths, send_one)
+            acknowledgements.document_ids = identities
+        except UnconfirmedDelivery as exc:
+            exc.confirmed_text = bool(exc.confirmed and caption)
+            exc.any_output_confirmed = bool(exc.confirmed)
+            raise
+        except Exception as exc:
+            if acknowledged:
+                partial = UnconfirmedDelivery(status="partial", unsent=paths)
+                raise partial from exc
+            raise
+        confirmed_ids[:0] = identities
+        acknowledged = True
+        return True
+
     try:
-        from telegram import Bot  # type: ignore[import]
+        from telegram import Bot
 
-        from nullion.messaging_adapters import (
-            build_platform_delivery_receipt,
-            delivery_receipt_transport_succeeded,
-            prepare_reply_for_platform_delivery,
-            record_platform_delivery_receipt,
-            telegram_attachment_upload_limit_bytes,
-        )
-        from nullion.telegram_formatting import format_telegram_text, format_telegram_chunks
-
-        delivery = prepare_reply_for_platform_delivery(
-            text,
-            principal_id=principal_id,
-            max_attachment_bytes=telegram_attachment_upload_limit_bytes(),
-            allow_attachments=False if message_only else None,
-            exact_artifact_paths=exact_artifact_paths,
-        )
-        if exact_artifact_paths and not delivery.attachments:
-            return False
         async with build_telegram_bot(Bot, bot_token) as bot:
-            if delivery.attachments:
-                from nullion.telegram_app import _telegram_attachment_caption_kwargs
-                caption_text, caption_kwargs, caption_too_long = _telegram_attachment_caption_kwargs(delivery.text)
-                sent_message_id = None
-                if caption_too_long:
-                    for chunk, chunk_kwargs in format_telegram_chunks(delivery.text or ""):
-                        sent = await retry_messaging_delivery_operation(
-                            lambda: bot.send_message(chat_id, chunk, **chunk_kwargs), replay_safe=False, retry_policy=telegram_send_error_replay_safety
-                        )
-                        if sent_message_id is None:
-                            sent_message_id = getattr(sent, "message_id", None)
-                    confirmed_text = True
-                async def send_one(index, attachment_path):
-                    document_kwargs = dict(caption_kwargs) if index == 0 else {}
-                    if index == 0 and reply_markup is not None:
-                        document_kwargs["reply_markup"] = reply_markup
-                    async def operation():
-                        with attachment_path.open("rb") as document:
-                            return await bot.send_document(chat_id, document,
-                                caption=caption_text if index == 0 else None,
-                                **document_kwargs, **telegram_document_timeout_kwargs())
-                    return await retry_messaging_delivery_operation(operation, replay_safe=False, retry_policy=telegram_send_error_replay_safety)
-                identities = await deliver_attachment_batch(delivery.attachments, send_one)
-                sent_message_id = identities[0] if identities else sent_message_id
-                receipt = build_platform_delivery_receipt(
-                    channel="telegram",
-                    target_id=str(chat_id),
-                    delivery=delivery,
-                    transport_ok=True,
-                    request_id=request_id,
-                    message_id=None if sent_message_id is None else str(sent_message_id),
-                )
-                record_platform_delivery_receipt(receipt)
-                transport_acknowledged = True
-                return delivery_receipt_transport_succeeded(receipt)
-            message_kwargs = {}
-            if reply_markup is not None:
-                message_kwargs["reply_markup"] = reply_markup
-            if suppress_link_preview:
-                message_kwargs["disable_web_page_preview"] = True
-            if parse_mode:
-                message_kwargs["parse_mode"] = parse_mode
-                chunks = [text]
-            else:
-                chunks = format_telegram_chunks(delivery.text or "")
-            sent_message_id = None
-            for index, chunk in enumerate(chunks):
-                if parse_mode:
-                    message_text = chunk
-                    chunk_kwargs = dict(message_kwargs)
-                else:
-                    message_text, formatting_kwargs = chunk
-                    chunk_kwargs = {**message_kwargs, **formatting_kwargs}
-                if index > 0:
-                    chunk_kwargs.pop("reply_markup", None)
-                sent_message = await retry_messaging_delivery_operation(
-                    lambda message_text=message_text, chunk_kwargs=chunk_kwargs: bot.send_message(
-                        chat_id,
-                        message_text,
-                        **chunk_kwargs,
-                    ), replay_safe=False, retry_policy=telegram_send_error_replay_safety
-                )
-                if sent_message_id is None:
-                    sent_message_id = getattr(sent_message, "message_id", None)
-            receipt = build_platform_delivery_receipt(
-                channel="telegram",
-                target_id=str(chat_id),
-                delivery=delivery,
-                transport_ok=True,
-                request_id=request_id,
-                message_id=None if sent_message_id is None else str(sent_message_id),
-            )
-            record_platform_delivery_receipt(receipt)
-            transport_acknowledged = True
-            return delivery_receipt_transport_succeeded(receipt)
-    except UnconfirmedDelivery as exc:
-        if delivery is not None:
-            exc.confirmed_text = confirmed_text or bool(exc.confirmed and delivery.text)
-            record_unconfirmed_delivery(delivery, exc, channel='telegram', target_id=str(chat_id), request_id=request_id)
+            result = await execute_platform_reply_delivery(
+                text, channel="telegram", target_id=str(chat_id), principal_id=principal_id,
+                request_id=request_id, max_attachment_bytes=telegram_attachment_upload_limit_bytes(),
+                allow_attachments=False if message_only else None, exact_artifact_paths=exact_artifact_paths,
+                verified_artifact_digests=verified_artifact_digests,
+                separate_caption=lambda value: _telegram_attachment_caption_kwargs(value)[2],
+                send_error_policy=telegram_send_error_replay_safety,
+                delivered_message_id=lambda: confirmed_ids[0] if confirmed_ids else None,
+                receipt_transform=acknowledgements.project, send_text=send_text, send_attachments=send_files)
+    except (VerifiedUploadChanged, UnconfirmedDelivery):
         raise
     except Exception:
-        if transport_acknowledged:
-            return True
-        logger.warning("Failed to deliver operator notification message", exc_info=True)
-        if delivery is not None:
-            try:
-                from nullion.messaging_adapters import build_platform_delivery_receipt, record_platform_delivery_receipt
-
-                record_platform_delivery_receipt(
-                    build_platform_delivery_receipt(
-                        channel="telegram",
-                        target_id=str(chat_id),
-                        delivery=delivery,
-                        transport_ok=False,
-                        request_id=request_id,
-                        error="platform_delivery_failed",
-                    )
-                )
-            except Exception:
-                pass
-        return False
+        logger.warning("Telegram operator transport failed", exc_info=True)
+        if result is None:
+            return False
+    if receipt_callback is not None:
+        receipt_callback(result.publication_receipt)
+    return result.require_delivery_acknowledgement()
 
 
 def _complete_gateway_restart_marker(service) -> None:

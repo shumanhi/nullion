@@ -8,11 +8,11 @@ or proposal formatting.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import metadata, util
-from pathlib import Path
-from subprocess import CompletedProcess, run
+from subprocess import run
 from typing import Any, Iterable, Mapping
 from sys import executable
 
@@ -580,53 +580,83 @@ def _custom_dependency_from_proposal(proposal: BuilderProposal) -> DependencySpe
     )
 
 
+@contextmanager
+def proposal_resolution(runtime, proposal_id):
+    """Serialize decisions on one proposal without holding SQLite across an install."""
+    from hashlib import sha256
+    from pathlib import Path
+    from nullion.entrypoint_guard import SingleInstanceLock
+
+    path = getattr(runtime, "checkpoint_path", None)
+    if not path:
+        yield
+        return
+    checkpoint = Path(path).expanduser().resolve()
+    identity = sha256(f"{checkpoint.name}:{proposal_id}".encode()).hexdigest()
+    lock = SingleInstanceLock(f"proposal-{identity}", lock_dir=checkpoint.parent / "locks")
+    if not lock.acquire():
+        raise ValueError("A decision on this proposal is already in progress.")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def accept_dependency_builder_proposal(
-    runtime: Any,
-    proposal_id: str,
-    *,
-    actor: str = "operator",
+    runtime: Any, proposal_id: str, *, actor: str = "operator",
 ) -> dict[str, object]:
-    record = runtime.get_builder_proposal(proposal_id)
-    if record is None:
+    from nullion.runtime import _require_trusted_mutation_actor, _require_pending_builder_proposal
+
+    actor = _require_trusted_mutation_actor(actor=actor, action="accept_stored_builder_dependency_proposal")
+    store = getattr(runtime, "store", runtime)
+    displayed = store.builder_proposals.get(proposal_id)
+    if displayed is None:
         raise KeyError(proposal_id)
-    if record.status != "pending":
-        raise ValueError(f"proposal {proposal_id} is {record.status}; only pending proposals can be accepted")
-    if record.proposal.approval_mode != "dependency":
-        raise ValueError(f"proposal {proposal_id} is a {record.proposal.approval_mode} proposal")
-    dependency_id = dependency_id_from_proposal(record.proposal)
-    catalog_dependency = get_capability_dependency(dependency_id or "")
-    if catalog_dependency is not None:
-        dependency: DependencySpec | CapabilityDependency = catalog_dependency
-        result = install_capability_dependency(catalog_dependency.dependency_id)
-    else:
-        dependency = _custom_dependency_from_proposal(record.proposal)
-        if dependency is None:
-            dependency = resolve_dependency_spec(dependency_id or record.proposal.dependency_package or record.proposal.title)
-        result = install_dependency(dependency)
-    if not result.get("installed"):
-        raise RuntimeError(str(result.get("stderr") or result.get("stdout") or "dependency install failed"))
-    updated = replace(
-        record,
-        status="accepted",
-        accepted_skill_id=None,
-        resolved_at=datetime.now(UTC),
-        result=result,
-    )
-    runtime.store.builder_proposals[proposal_id] = updated
-    checkpoint = getattr(runtime, "checkpoint", None)
-    if callable(checkpoint):
-        checkpoint()
-    payload = {
-        "proposal_id": proposal_id,
-        "decision_type": record.proposal.decision_type.value,
-        "status": "accepted",
-        "dependency_id": dependency.dependency_id,
-        "package": dependency.package,
-        "installed_version": result.get("installed_version"),
-    }
-    runtime.store.add_event(make_event(event_type="builder.proposal_accepted", actor=actor, payload=payload))
-    runtime.store.add_audit_record(make_audit_record(action="builder.proposal_accepted", actor=actor, details=payload))
-    return result
+
+    def pending(current):
+        record = current.builder_proposals.get(proposal_id)
+        if record is None:
+            raise KeyError(proposal_id)
+        _require_pending_builder_proposal(record, action="accepted")
+        if record.proposal.approval_mode != "dependency":
+            raise ValueError(f"proposal {proposal_id} is a {record.proposal.approval_mode} proposal")
+        if record != displayed:
+            raise ValueError("The proposal changed. Refresh before continuing.")
+        return record
+
+    def accept(current):
+        record = pending(current)
+        current.builder_proposals[proposal_id] = replace(
+            record, status="accepted", accepted_skill_id=None, resolved_at=datetime.now(UTC), result=result)
+        payload = {
+            "proposal_id": proposal_id, "decision_type": record.proposal.decision_type.value,
+            "status": "accepted", "dependency_id": dependency.dependency_id, "package": dependency.package,
+            "installed": True, "installed_version": result.get("installed_version"),
+        }
+        current.add_event(make_event(event_type="builder.proposal_accepted", actor=actor, payload=payload))
+        current.add_audit_record(make_audit_record(action="builder.proposal_accepted", actor=actor, details=payload))
+
+    # The proposal lock covers competing approvals, rejections and archives.
+    # Only the two short state changes use the shared store writer.
+    mutate = getattr(runtime, "_mutate_skills", None)
+    with proposal_resolution(runtime, proposal_id):
+        record = mutate(pending) if mutate else pending(store)
+        dependency_id = dependency_id_from_proposal(record.proposal)
+        catalog = get_capability_dependency(dependency_id or "")
+        if catalog is not None:
+            dependency = catalog
+            result = install_capability_dependency(catalog.dependency_id)
+        else:
+            dependency = _custom_dependency_from_proposal(record.proposal) or resolve_dependency_spec(
+                dependency_id or record.proposal.dependency_package or record.proposal.title)
+            result = install_dependency(dependency)
+        if not result.get("installed"):
+            raise RuntimeError(str(result.get("stderr") or result.get("stdout") or "dependency install failed"))
+        if mutate:
+            mutate(accept)
+        else:
+            accept(store)
+        return result
 
 
 def build_custom_dependency_spec(payload: Mapping[str, Any]) -> DependencySpec:

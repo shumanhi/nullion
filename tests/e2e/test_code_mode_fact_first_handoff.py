@@ -119,7 +119,7 @@ def test_multiple_large_sources_finish_without_inspection_or_research_restart(tm
 @pytest.mark.asyncio
 async def test_langchain_harness_uses_the_shared_finding_projection(tmp_path,monkeypatch):
     from nullion.langchain_adapters import nullion_tools_as_langchain_tools
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     from nullion.tools import ToolRegistry,ToolSpec,ToolResult,ToolRiskLevel,ToolSideEffectClass
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
     from tests.test_source_finding_compaction import source_bundle

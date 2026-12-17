@@ -184,7 +184,7 @@ def test_retained_policy_hides_external_reads_even_if_requested(name,tags):
 @pytest.mark.parametrize('scope_valid', [True, False])
 def test_completed_selected_parent_supplies_exact_reads_without_a_permission_grant(tmp_path,disposition,scope_valid):
     from nullion.chat_operator import _registry_with_inflight_revision_evidence
-    from nullion.agent_orchestrator import _continuation_model_evidence_message
+    from nullion.agent_turn.context import _continuation_model_evidence_message
     runtime=bootstrap_persistent_runtime(tmp_path/'runtime.db');cid='web:retained';base=ToolRegistry()
     for name,effect in [('read',ToolSideEffectClass.READ),('write',ToolSideEffectClass.WRITE),('request_tool_scope',ToolSideEffectClass.READ)]:
         base.register(ToolSpec(name,'Fixture',ToolRiskLevel.LOW,effect,False,3),lambda inv:None)
@@ -229,3 +229,22 @@ def test_completed_history_never_crosses_its_selected_scope(tmp_path,case):
         disposition=Disposition.INDEPENDENT if case=='independent' else Disposition.CONTINUE))
     assert _registry_with_inflight_revision_evidence(registry,runtime=runtime,conversation_id=cid,principal_id=cid,
         decision=None,base_registry=base,conversation_result=linked) is registry
+
+
+
+@pytest.mark.parametrize('requested', [None, [{}], ['unoffered']])
+def test_retain_only_scope_cannot_enable_fresh_reads_without_an_offered_receipt(requested):
+    from nullion.tools import ToolInvocation
+
+    base = ToolRegistry()
+    base.register(ToolSpec('browser_read_pages', 'Read public pages', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 3, capability_tags=('web',)), lambda _: None)
+    registry = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(
+        context_linked=True, retained_read_available=True))
+    result, scope = registry.apply_scope_request(ToolInvocation(
+        invocation_id='scope', tool_name='request_tool_scope', principal_id='web:fixture',
+        flow_context={'retained_read_context': {'evidence_policy': 'undecided', 'records': {'offered': {}}}},
+        arguments={'capabilities': ['web'], 'required_tool_names': ['browser_read_pages'],
+                   'evidence_policy': 'retained', 'retained_receipt_ids': requested}))
+    assert result.status == 'failed' and result.output['reason'] == 'retained_receipt_selection_required'
+    assert scope is registry

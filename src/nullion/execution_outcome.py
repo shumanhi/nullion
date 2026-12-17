@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 
 class ExecutionStatus(str, Enum):
@@ -71,15 +71,18 @@ class PreparedAnswer:
     """The composer's immutable result; review and transport do not reauthor it."""
     outcome: ExecutionOutcome
     binding: str
+    receipt_count: int
+    finalized: bool = False
 
 
-def prepare_answer(request, text, tool_results, artifacts=(), *, complete=False, remaining_work=()):
+def prepare_answer(request, text, tool_results, artifacts=(), *, complete=False, remaining_work=(), finalized=False):
     from nullion.workflow_reasoning import outcome_binding
+    receipts = tuple(tool_results)
     return PreparedAnswer(ExecutionOutcome(
         status=ExecutionStatus.SUCCEEDED if complete else ExecutionStatus.PARTIALLY_SUCCEEDED,
         requested_outcome=request, user_visible_message=text,
         missing_requirements=tuple(remaining_work)),
-        outcome_binding(request, {}, text, tool_results, artifacts))
+        outcome_binding(request, {}, text, receipts, artifacts), len(receipts), finalized)
 
 
 def prepared_answer_matches(answer, request, tool_results, artifacts=()):
@@ -108,6 +111,7 @@ def build_execution_outcome(
     delivery_status: str | None = None,
     fulfillment_satisfied: bool | None = True,
     partial_fulfillment: bool = False,
+    partial_reconnect_action: str | None = None,
     missing_requirements: Iterable[str] | None = None,
     cancelled: bool = False,
     suspended_for_approval: bool = False,
@@ -119,6 +123,8 @@ def build_execution_outcome(
     failed_tools: list[str] = []
     evidence: list[str] = []
     needs_user_action_reason = ""
+    independent_user_action_reason = ""
+    account_reconnect_seen = False
     first_failure_reason = str(reason or "").strip()
     completed_tools = 0
     failed_or_denied_tools = 0
@@ -131,19 +137,23 @@ def build_execution_outcome(
         and not review.blocking_failure_ids and not missing and not partial_fulfillment)
     recovered = recovered_failure_ids(results)
     for result in results:
-        tool_name = _tool_name(result)
+        tool_name = tool_result_name(result, allow_name=True)
         if tool_name:
             tools_used.append(tool_name)
-        status = _tool_status(result)
+        status = normalized_tool_result_status(result)
         if result_id(result) in recovered:
             evidence.append(f"tool_recovered:{tool_name}")
             continue
-        output = _tool_output(result)
+        output = tool_result_output(result)
         causal = review is None or _tool_identity(result) in review.blocking_failure_ids
         if isinstance(output, dict):
             user_action_reason = _user_action_reason_from_output(output)
             if user_action_reason and not verified_complete and causal:
                 needs_user_action_reason = needs_user_action_reason or user_action_reason
+                if account_reconnect_required(output):
+                    account_reconnect_seen = True
+                else:
+                    independent_user_action_reason = independent_user_action_reason or user_action_reason
                 first_failure_reason = first_failure_reason or user_action_reason
         if status == "completed":
             completed_tools += 1
@@ -161,10 +171,11 @@ def build_execution_outcome(
                 needs_user_action_reason = f"{app_id} connection is pending or failed"
                 first_failure_reason = first_failure_reason or needs_user_action_reason
             if not first_failure_reason:
-                first_failure_reason = _tool_error(result) or f"{tool_name or 'tool'} {status}"
+                first_failure_reason = tool_result_error(result) or f"{tool_name or 'tool'} {status}"
             if isinstance(output, dict) and output.get("reason") == "missing_dependency":
                 package = str(output.get("package") or output.get("dependency") or "dependency").strip()
                 needs_user_action_reason = f"missing dependency: {package}"
+                independent_user_action_reason = needs_user_action_reason
     created = _unique_paths(artifacts_created or ())
     delivered = _unique_paths(artifacts_delivered or ())
     if created:
@@ -207,7 +218,14 @@ def build_execution_outcome(
             delivery_status=normalized_delivery,
         )
 
-    if needs_user_action_reason:
+    confirmed_partial_reconnect = (
+        partial_reconnect_action if partial_fulfillment and has_visible_output
+        and not independent_user_action_reason and normalized_delivery in {"sent", "saved"} else None
+    )
+    if needs_user_action_reason and not confirmed_partial_reconnect:
+        if (partial_fulfillment and independent_user_action_reason
+                and (account_reconnect_seen or partial_reconnect_action)):
+            needs_user_action_reason = independent_user_action_reason
         return _outcome(
             ExecutionStatus.NEEDS_USER_ACTION,
             requested_outcome=requested_outcome,
@@ -270,7 +288,7 @@ def build_execution_outcome(
             tools_used=tools_used, failed_tools=failed_tools, artifacts_created=created,
             artifacts_delivered=delivered, evidence=evidence, missing_requirements=missing,
             failure_reason=first_failure_reason or _missing_reason(missing) or "required work remains incomplete",
-            next_action="Review the partial report and complete its remaining checks.",
+            next_action=confirmed_partial_reconnect or "Review the partial report and complete its remaining checks.",
             delivery_status=normalized_delivery,
         )
 
@@ -389,45 +407,122 @@ def _outcome(
     )
 
 
-def _tool_name(result: object) -> str:
-    if isinstance(result, dict):
-        return str(result.get("tool_name") or result.get("name") or "").strip()
-    return str(getattr(result, "tool_name", "") or getattr(result, "name", "") or "").strip()
+_CANONICAL_TOOL_STATUSES = {
+    "completed",
+    "failed",
+    "denied",
+    "nonterminal",
+    "unknown",
+}
+_COMPLETED_TOOL_STATUS_ALIASES = {"completed", "complete", "success", "succeeded", "ok", "done"}
+_FAILED_TOOL_STATUS_ALIASES = {"failed", "failure", "error", "errored", "timeout", "timed_out", "partial"}
+_DENIED_TOOL_STATUS_ALIASES = {"denied", "blocked", "approval_required", "capability_denied", "capability_not_granted"}
+_NONTERMINAL_TOOL_STATUS_ALIASES = {"running", "pending", "started", "in_progress", "queued"}
 
 
-def _tool_status(result: object) -> str:
-    raw = result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
-    text = str(raw or "").strip().lower()
-    if text in {"complete", "completed", "success", "succeeded", "ok", "done"}:
+def normalize_tool_status(status: str | None) -> str:
+    if not isinstance(status, str):
+        return "unknown"
+    normalized = status.strip().lower()
+    if not normalized:
+        return "unknown"
+    if normalized in _CANONICAL_TOOL_STATUSES:
+        return normalized
+    if normalized in _COMPLETED_TOOL_STATUS_ALIASES:
         return "completed"
-    if text in {"denied", "blocked", "approval_required"}:
-        return "denied"
-    if text in {"failed", "failure", "error", "errored", "timeout", "timed_out", "partial"}:
+    if normalized in _FAILED_TOOL_STATUS_ALIASES:
         return "failed"
-    return text or "unknown"
+    if normalized in _DENIED_TOOL_STATUS_ALIASES:
+        return "denied"
+    if normalized in _NONTERMINAL_TOOL_STATUS_ALIASES:
+        return "nonterminal"
+    return "unknown"
 
 
-def _tool_output(result: object) -> object:
-    if isinstance(result, dict):
-        return result.get("output")
-    return getattr(result, "output", None)
+def _result_field(result, field):
+    return result.get(field) if isinstance(result, Mapping) else getattr(result, field, None)
 
 
-def _tool_error(result: object) -> str:
-    if isinstance(result, dict):
-        return str(result.get("error") or "").strip()
-    return str(getattr(result, "error", "") or "").strip()
+def tool_output_failed(output):
+    """A completed transport may carry a failed or denied tool operation."""
+    return (normalize_tool_status(_result_field(output, "status")) in {"failed", "denied"}
+            or bool(_result_field(output, "error")))
+
+
+def latest_invocation_receipts(rows):
+    """A resumed tool keeps its invocation ID. A completion supersedes its earlier pause."""
+    receipts = {}
+    for index, row in enumerate(rows or ()):
+        key = _result_field(row, "invocation_id")
+        name = _result_field(row, "tool_name")
+        identity = (name, key) if isinstance(name, str) and isinstance(key, str) and key else index
+        receipts[identity] = row
+    return list(receipts.values())
+
+
+def stored_tool_results(raw_results: object) -> list[object]:
+    if not isinstance(raw_results, (tuple, list)):
+        return []
+    from nullion.tools import ToolResult
+
+    results: list[object] = []
+    for item in raw_results:
+        if isinstance(item, ToolResult):
+            results.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        output = item.get("output")
+        results.append(
+            ToolResult(
+                str(item.get("invocation_id") or ""),
+                str(item.get("tool_name") or item.get("name") or ""),
+                str(item.get("status") or ""),
+                output if isinstance(output, dict) else {},
+                str(item.get("error")) if item.get("error") is not None else None,
+                recovered_by=tuple(item.get("recovered_by") or ()),
+                response_requirements=item.get("response_requirements") if isinstance(item.get("response_requirements"), dict) else None,
+            )
+        )
+    return results
+
+
+def tool_result_name(result: object, *, allow_name=False) -> str:
+    value = _result_field(result, "tool_name")
+    if allow_name and not value:
+        value = _result_field(result, "name")
+    return str(value or "").strip()
+
+
+def tool_result_status(result: object) -> str:
+    return str(_result_field(result, "status") or "").strip().lower()
+
+
+def normalized_tool_result_status(result: object) -> str:
+    return normalize_tool_status(tool_result_status(result))
+
+
+def tool_result_output(result: object) -> Mapping[str, object]:
+    output = _result_field(result, "output")
+    return output if isinstance(output, Mapping) else {}
+
+
+def tool_result_error(result: object) -> str:
+    return str(_result_field(result, "error") or "").strip()
+
+
+def account_reconnect_required(output: dict[object, object]) -> bool:
+    return output.get("connection_state") == "pending_or_failed" or bool(
+        output.get("terminal_user_action_required")
+        and str(output.get("reason") or "").strip() == "account_connection_reconnect_required"
+    )
 
 
 def _user_action_reason_from_output(output: dict[object, object]) -> str:
-    if output.get("connection_state") == "pending_or_failed":
+    if account_reconnect_required(output):
         app_id = str(output.get("connector_app_id") or output.get("app") or "connector").strip()
         return f"{app_id} connection is pending or failed"
     if output.get("terminal_user_action_required"):
-        reason = str(output.get("reason") or "").strip()
-        if reason == "account_connection_reconnect_required":
-            app_id = str(output.get("connector_app_id") or output.get("app") or "connector").strip()
-            return f"{app_id} connection is pending or failed"
         result_text = str(output.get("result_text") or output.get("next_step") or "").strip()
         if result_text:
             return result_text
@@ -469,5 +564,6 @@ __all__ = [
     "ExecutionOutcomeEvaluation",
     "ExecutionStatus",
     "TERMINAL_EXECUTION_STATUSES",
+    "account_reconnect_required",
     "build_execution_outcome",
 ]

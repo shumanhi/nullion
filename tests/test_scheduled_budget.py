@@ -34,13 +34,13 @@ def saved(tmp_path, monkeypatch):
         invocation_metadata={'source-1': {'arguments': {'id': 'selected'}, 'tool_use_id': 'source'}},
         completed_invocation_signatures=['write-signature'], completed_action_results={'write-signature': action},
         completed_read_results={'source-signature': row})
-    from nullion.agent_orchestrator import _CompletionReviewHandoff
+    from nullion.agent_turn.state import _CompletionReviewHandoff
     from nullion.completion_pipeline import capture_recovery
     from nullion.execution_outcome import prepare_answer
     recovery = capture_recovery({'conversation_id': 'web:selected', 'principal_id': 'web:selected',
         'completion_review_count': 2, 'completion_composition_count': 1,
         'completion_review_progress_fingerprints': ['selected-proof']}, job.task)
-    turn.completion_review_handoff = _CompletionReviewHandoff({}, None, None, recovery)
+    turn.completion_review_handoff = _CompletionReviewHandoff({}, recovery_checkpoint=recovery)
     turn.prepared_answer = prepare_answer(job.task, turn.final_text, turn.tool_results, turn.artifacts)
     ident = store_scheduled_budget_approval(runtime, job=job, original_job_binding=job_binding(job),
         conversation_id='web:selected', result=turn, max_iterations=4,
@@ -54,6 +54,33 @@ def approve(runtime, ident):
     approve_request_with_mode(runtime, approval_id=ident, mode='limit_2x', source='fixture')
     runtime.checkpoint()
     return runtime.store.get_suspended_turn(ident)
+
+
+@pytest.mark.parametrize('acknowledged', [True, False])
+def test_rejected_continuation_status_uses_approval_origin_once(acknowledged):
+    from types import SimpleNamespace
+    from nullion.delivery_acknowledgement import UnconfirmedDelivery
+    from nullion.scheduled_budget import _deliver_continuation_status
+
+    job = crons.CronJob('selected', '確認', '* * * * *', '確認する。',
+        delivery_channel='telegram', delivery_target='99')
+    sends, events = [], []
+    result = {'reason': 'scheduled_continuation_not_started', 'text': 'La tarea cambió.'}
+
+    def send(job, channel, target, text, *, exact_artifact_paths):
+        sends.append((channel, target, text, exact_artifact_paths))
+        if not acknowledged:
+            raise UnconfirmedDelivery()
+        return True
+
+    callbacks = SimpleNamespace(send_platform_delivery=send,
+        record_event=lambda event, *args, **details: events.append((event, details)))
+    status = _deliver_continuation_status(job, 'telegram:42', result, callbacks)
+    assert sends == [('telegram', '42', result['text'], ())]
+    assert status['cron_failure_notice_sent'] is status['cron_user_output_delivered'] is acknowledged
+    assert events == [('cron.continuation.not_started', {'reason': result['reason'], 'notice_delivered': acknowledged})]
+    if not acknowledged:
+        assert status['cron_delivery_progress']['status'] == 'unknown'
 
 
 def test_checkpoint_survives_restart_and_retains_actions_reads_and_browser_scope(tmp_path, monkeypatch):

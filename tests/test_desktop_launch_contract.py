@@ -69,3 +69,48 @@ def test_nullion_dashboard_flag_opens_desktop_entrypoint(monkeypatch) -> None:
     cli._nullion_ctl_impl()
 
     assert opened == [(9191, False)]
+
+
+def test_forced_window_reload_does_not_reinstall_launch_agent(monkeypatch):
+    from nullion import cli
+    calls = []
+    monkeypatch.setattr(cli, "_start_desktop_tray", lambda **kw: calls.append("tray"))
+    monkeypatch.setattr(cli, "_open_native_webview", lambda **kw: calls.append(kw) or True)
+    cli._open_desktop_entrypoint(port=8753, force_reload=True)
+    assert calls == [{"port": 8753, "force_reload": True}]
+
+
+def test_stage_env_file_alone_scopes_browser_and_tray(tmp_path, monkeypatch):
+    import plistlib
+    import pytest
+    from nullion import cli, service_control
+    from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
+
+    home = tmp_path / '猫 & <test>' / '.nullion-stage'
+    monkeypatch.delenv("NULLION_HOME", raising=False)
+    monkeypatch.setenv("NULLION_ENV_FILE", str(home / ".env"))
+    monkeypatch.setenv("XPC_SERVICE_NAME", "com.nullion.stage.web")
+    monkeypatch.setattr(cli, "_launchd_plist_for_label", lambda label: tmp_path / (label + ".plist"))
+    production = tmp_path / "com.nullion.tray.plist"
+    production.write_bytes(b"unchanged")
+    assert nullion_runtime_home() == cli._active_nullion_home() == service_control._active_nullion_home() == home
+    opts = dict(exe=home / "tray", port=8753, env_file=home / ".env", home=home, log_dir=home)
+    cli._install_tray_launchd(**opts)
+    path = tmp_path / "com.nullion.stage.tray.plist"
+    job = plistlib.loads(path.read_bytes())
+    assert job["Label"] == "com.nullion.stage.tray"
+    assert job["EnvironmentVariables"]["NULLION_HOME"] == str(home)
+    assert job["ProgramArguments"][0] == str(home / "tray")
+    assert production.read_bytes() == b"unchanged"
+    job["WorkingDirectory"] = str(tmp_path / ".nullion")
+    path.write_bytes(plistlib.dumps(job))
+    with pytest.raises(RuntimeError):
+        cli._install_tray_launchd(**opts)
+    assert plistlib.loads(path.read_bytes()) == job
+    monkeypatch.setattr(service_control, "restart_browser_for_full_restart", lambda: pytest.fail("browser touched"))
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / ".nullion"))
+    with pytest.raises(RuntimeError):
+        service_control.restart_managed_services()
+    monkeypatch.delenv("NULLION_ENV_FILE")
+    with pytest.raises(RuntimeError):
+        service_control.restart_managed_services()

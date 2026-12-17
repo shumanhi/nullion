@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Iterable
@@ -22,6 +24,25 @@ from nullion.policy import BoundaryKind
 
 
 ApprovalMode = str
+_reviewed_approval: ContextVar[ApprovalRequest | None] = ContextVar("reviewed_approval", default=None)
+
+
+@contextmanager
+def reviewed_approval_scope(approval: ApprovalRequest | None):
+    token = _reviewed_approval.set(approval)
+    try:
+        yield
+    finally:
+        _reviewed_approval.reset(token)
+
+
+def require_matching_approval_review(approval: ApprovalRequest) -> ApprovalRequest:
+    reviewed = _reviewed_approval.get()
+    if reviewed is None or reviewed.approval_id != approval.approval_id:
+        return approval
+    if approval != reviewed:
+        raise ApprovalDecisionConflict("This request changed. Refresh the approval review and choose again.")
+    return reviewed
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +152,11 @@ def approve_request_with_mode(
     approval = store.get_approval_request(approval_id)
     if approval is None:
         raise KeyError(approval_id)
+    from nullion.approval_resume import active_report_destination_matches
+
+    if not active_report_destination_matches(approval):
+        raise ApprovalDecisionConflict("Open this approval in the original scheduled chat.")
+    approval = require_matching_approval_review(approval)
     from nullion.admin_settings import SETTINGS_REQUEST_KIND, validate_settings_decision
     if approval.request_kind == SETTINGS_REQUEST_KIND:
         mode = normalize_approval_mode(mode, allowed=("once",))
@@ -141,7 +167,10 @@ def approve_request_with_mode(
         allow_redecide_denied = False
     research_budget = (approval.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
                        and isinstance(approval_context(approval).get("research_budget"), dict))
-    if research_budget:
+    from nullion.agent_turn_limits import is_bound_hard_limit
+
+    exact_budget = research_budget or is_bound_hard_limit(approval, None)
+    if exact_budget:
         allow_redecide_denied = False
     normalized_mode = normalize_approval_mode(
         mode,
@@ -158,7 +187,7 @@ def approve_request_with_mode(
             raise ValueError("This request was already denied.")
     if status == ApprovalStatus.APPROVED.value:
         committed_mode = approval_context(approval).get("decision_mode")
-        if research_budget and committed_mode and committed_mode != normalized_mode:
+        if exact_budget and committed_mode and committed_mode != normalized_mode:
             raise ApprovalDecisionConflict("This request already has a different decision.")
         return ApprovalDecisionResult(approval=approval, mode=str(committed_mode or normalized_mode))
 
@@ -196,6 +225,8 @@ def approve_request_with_mode(
 
     committed_mode = str(approval_context(approved).get("decision_mode") or normalized_mode)
     if committed_mode != normalized_mode:
+        if exact_budget:
+            raise ApprovalDecisionConflict("This request already has a different decision.")
         return ApprovalDecisionResult(approval=approved, mode=committed_mode)
 
     auto_approved_ids: list[str] = []

@@ -243,6 +243,25 @@ def test_unknown_cron_channel_normalizes_to_blank() -> None:
     assert normalize_cron_delivery_channel("sms") == ""
 
 
+def test_sourced_schedule_has_a_stable_workspace_state_path():
+    import re
+    from types import SimpleNamespace
+
+    from nullion.cron_delivery import cron_agent_prompt
+
+    options = {'requires_attachment_delivery': True, 'required_artifact_extensions': ['.html'],
+               'artifact_focus_min_source_results': 2}
+    task = SimpleNamespace(id='../scope-one', name='確認', task='定期レポート', artifact_delivery_options=options)
+    pattern = r'/workspace/files/scheduled-state/[a-f0-9]+\.json'
+    first, = re.findall(pattern, cron_agent_prompt(task, label='first'))
+    second, = re.findall(pattern, cron_agent_prompt(task, label='second'))
+    task.id = 'scope-two'
+    other, = re.findall(pattern, cron_agent_prompt(task, label='second'))
+    assert first == second and first != other
+    task.artifact_delivery_options = {}
+    assert not re.findall(pattern, cron_agent_prompt(task, label='ordinary'))
+
+
 def test_cron_agent_prompt_declares_file_text_silent_and_default_delivery_contract() -> None:
     prompt = cron_agent_prompt(Job(name="Repo watch", task="Check public repo state."), label="Scheduled task")
 
@@ -778,6 +797,24 @@ def test_cron_run_delivery_workflow_saves_web_result() -> None:
     assert events == ["cron.delivery.started", "cron.delivery.saved"]
 
 
+@pytest.mark.parametrize("expected_extension, produced_extension, expected", [
+    (".html", None, "file_not_created"),
+    (".html", ".html", "file_not_verified"),
+    (".html", ".csv", "file_stage_unknown"),
+])
+def test_missing_attachment_stage_uses_matching_producer_receipts(
+        tmp_path, expected_extension, produced_extension, expected):
+    from nullion.cron_delivery import _cron_missing_attachment_stage
+    from nullion.tools import ToolResult
+
+    completed = [] if produced_extension is None else [
+        ToolResult("producer", "file_write", "completed", {
+            "artifact_descriptors": [{"path": str(tmp_path / ("report" + produced_extension)),
+                                      "role": "deliverable"}]})]
+    assert _cron_missing_attachment_stage({"required_artifact_extensions": [expected_extension],
+        "tool_results": completed}) == expected
+
+
 def test_cron_run_delivery_workflow_separates_agent_and_delivery_conversation_ids() -> None:
     agent_conversation_ids: list[str] = []
     saved_conversation_ids: list[str] = []
@@ -869,15 +906,24 @@ def test_cron_run_delivery_workflow_marks_agent_exception_failed() -> None:
     assert result["execution_outcome"]["failure_reason"] == "cron_run_model_timeout"
 
 
-def test_cron_run_delivery_workflow_preserves_explicit_media_delivery(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix, declared", [(".txt", False), (".json", False), (".json", True)])
+def test_cron_run_delivery_workflow_preserves_explicit_media_delivery(tmp_path: Path, suffix, declared) -> None:
     sent: list[str] = []
-    artifact = tmp_path / "nullion-cron-report.json"
+    artifact = tmp_path / f"nullion-cron-report{suffix}"
     artifact.write_text("{}", encoding="utf-8")
 
     callbacks = CronRunDeliveryCallbacks(
         effective_channel=lambda job: "telegram",
         delivery_target=lambda job, channel: "42",
-        run_agent_turn=lambda job, conv_id: {"text": f"Done\nMEDIA:{artifact}"},
+        run_agent_turn=lambda job, conv_id: {
+            "text": f"Done\nMEDIA:{artifact}",
+            **({
+                "artifacts": [str(artifact)], "required_artifact_extensions": [suffix],
+                "tool_results": [{"tool_name": "file_write", "status": "completed", "invocation_id": "write",
+                                  "output": {"artifact_path": str(artifact), "artifact_delivery_manifest": {
+                                      "version": 1, "selected_paths": [str(artifact)]}}}],
+            } if declared else {}),
+        },
         record_event=lambda event_type, *args, **kwargs: None,
         block_reason=lambda result, text, artifacts: None,
         save_web_delivery=lambda job, conv_id, text, artifacts, result: False,
@@ -889,7 +935,12 @@ def test_cron_run_delivery_workflow_preserves_explicit_media_delivery(tmp_path: 
     result = run_cron_delivery_workflow(Job(delivery_channel="telegram"), label="Scheduled task", callbacks=callbacks)
 
     assert result["cron_delivery_status"] == "sent"
-    assert sent == [f"⏰ **SCHEDULED TASK: Morning brief**\n\nDone\nMEDIA:{artifact}"]
+    if suffix == ".json" and not declared:
+        assert sent == ["⏰ **SCHEDULED TASK: Morning brief**\n\nDone"]
+        assert not result["execution_outcome"]["artifacts_delivered"]
+        return
+    separator = "\n\n" if declared else "\n"
+    assert sent == [f"⏰ **SCHEDULED TASK: Morning brief**\n\nDone{separator}MEDIA:{artifact}"]
     assert result["execution_outcome"]["status"] == "succeeded"
     assert result["execution_outcome"]["artifacts_delivered"] == [str(artifact)]
 
@@ -1661,6 +1712,8 @@ def test_cron_agent_prompt_requires_valid_csv_and_distinct_html_delivery_contrac
     )
 
     assert "CSV rows must parse with the same column count on every row" in prompt
+    assert "When the task or its saved deliverable roles require report images" in prompt
+    assert "A self-contained HTML report can consist of text, tables, and styles" in prompt
     assert "the linked/non-self-contained file must reference local sibling asset files by relative path" in prompt
     assert "Do not label an HTML artifact as linked when its images are all data URIs" in prompt
     assert "Do not say images or support files are attached separately unless" in prompt
@@ -3631,6 +3684,8 @@ def test_structured_html_timeout_report_is_complete_and_evidence_backed() -> Non
                 "market_quote",
                 "completed",
                 {
+                    "source_record_collections": [{"path": ["quotes"], "identity_fields": ["symbol"]}],
+                    "diagnostics": {"symbol": "MSFT", "price": 9000, "currency": "USD"},
                     "quotes": [
                         {
                             "symbol": "MSFT",
@@ -3661,6 +3716,7 @@ def test_structured_html_timeout_report_is_complete_and_evidence_backed() -> Non
     assert report.endswith("</body></html>")
     assert report.count('<article class="card">') == 2
     assert "403.45 USD" in report
+    assert "9000 USD" not in report
     assert "NVIDIA Corporation" in report
     assert "<script" not in report
     assert "<img" not in report
@@ -3826,7 +3882,7 @@ def test_structured_html_timeout_recovery_refuses_unmatched_evidence(monkeypatch
 
 
 def test_scheduled_content_preparation_uses_typed_email_revision_without_repeating_source_reads(monkeypatch, tmp_path) -> None:
-    from nullion.agent_orchestrator import _CompletionReviewDecision
+    from nullion.agent_turn.state import _CompletionReviewDecision
     from nullion.completion_pipeline import prepare_completion
     from nullion.cron_delivery import _ScheduledCompletionPreparer
     from nullion.tools import ToolSpec, ToolRiskLevel, ToolSideEffectClass
@@ -3856,7 +3912,7 @@ def test_scheduled_content_preparation_uses_typed_email_revision_without_repeati
 
 
 def test_scheduled_content_preparation_uses_typed_record_revision_without_repeating_reads(monkeypatch, tmp_path) -> None:
-    from nullion.agent_orchestrator import _CompletionReviewDecision
+    from nullion.agent_turn.state import _CompletionReviewDecision
     from nullion.completion_pipeline import prepare_completion
     from nullion.cron_delivery import _ScheduledCompletionPreparer
     report = "Verified quote rows: A at $9.41 and B at $403.45."
@@ -4360,6 +4416,7 @@ def test_cron_run_delivery_workflow_cancellation_does_not_deliver_result() -> No
 
     assert result["cron_delivery_status"] == "cancelled"
     assert result["cron_run_cancelled"] is True
+    assert result["execution_outcome"]["status"] == "cancelled"
     assert sent == []
     assert events == ["cron.delivery.started", "cron.delivery.cancelled"]
 
@@ -4730,3 +4787,67 @@ def expressive_delivery_preferences(monkeypatch):
 def test_cron_bootstrap_does_not_leave_artifact_aliases_bound_to_test_doubles():
     from nullion import artifacts, chat_operator
     assert chat_operator.artifact_root_for_principal is artifacts.artifact_root_for_principal
+
+
+def test_scheduled_page_context_keeps_only_exact_current_read_frontiers():
+    from nullion.cron_delivery import scheduled_read_continuation_context
+    from nullion.tools import ToolResult, ToolSideEffectClass
+    from nullion.workflow_reasoning import cursor_page_evidence
+
+    def receipt(identity, query, *, cursor=None, following=None, tool='scan', retained=False):
+        return ToolResult(identity, tool, 'completed', {
+            'source_pagination': cursor_page_evidence(
+                scope={'query': query}, cursor=cursor, next_cursor=following, result_count=1),
+            'next_page_request': {'tool_name': tool, 'arguments': {'query': query, 'page_token': following}},
+        }, response_requirements={'_retained_observation': True} if retained else None)
+
+    required = {'scan', 'unavailable'}
+    registry = SimpleNamespace(
+        can_invoke_tool=lambda name: name == 'scan',
+        get_spec=lambda name: SimpleNamespace(side_effect_class=ToolSideEffectClass.READ,
+                                             requires_approval=False, handler_managed_approval=False),
+    )
+    completed = [receipt('first', 'Termine', following='complete-2'),
+                 receipt('second', 'Termine', cursor='complete-2')]
+    active = receipt('current', '今月', following='next-current')
+    other = [receipt('retained', '外部', following='stale-token', retained=True),
+             receipt('optional', '補助', following='optional-token', tool='optional'),
+             receipt('denied', '追加', following='denied-token', tool='unavailable')]
+    context = scheduled_read_continuation_context([*completed, active, *other], registry, required)
+    assert 'next-current' in context
+    assert all(token not in context for token in ('complete-2', 'stale-token', 'optional-token', 'denied-token'))
+    assert scheduled_read_continuation_context(
+        [*completed, active, *other, receipt('next', '今月', cursor='next-current')], registry, required,
+    ) is None
+
+
+@pytest.mark.parametrize('matches_only,has_current_quote', [(False, True), (True, True), (False, False)])
+def test_failed_scheduled_writer_only_falls_back_to_current_allowed_findings(matches_only, has_current_quote):
+    from nullion.completion_pipeline import prepare_completion
+    from nullion.cron_delivery import _ScheduledCompletionPreparer
+    from nullion.tools import register_market_quote_tool
+
+    registry = ToolRegistry()
+    register_market_quote_tool(registry, quote_fetcher=lambda *_: pytest.fail('Repeated a source read'))
+    source = ToolResult('quotes-1', 'market_quote', 'completed',
+        {'quotes': [{'symbol': 'SYM', 'price': 20, 'currency': 'USD'}]},
+        response_requirements={} if has_current_quote else {'_retained_observation': True})
+
+    class FailedWriter:
+        def create(self, **kwargs):
+            raise TimeoutError('Private writer diagnostic')
+
+    job = Job(task='確認して報告。', artifact_delivery_options={
+        'alert_delivery_mode': 'verified_matches_only'} if matches_only else {})
+    preparer = _ScheduledCompletionPreparer(job, 'telegram:100001', model_client=FailedWriter(),
+                                           record_preflight=lambda *args, **kwargs: None)
+    state = {'completion_preparer': preparer, 'tool_registry': registry, 'tool_results': [source],
+             'artifacts': [], 'completion_interruption': {'model_timed_out': True}}
+    prepared, reply, changed = prepare_completion(state, '')
+    assert changed and 'Private writer diagnostic' not in reply
+    if not matches_only and has_current_quote:
+        assert 'SYM: $20.00' in reply and 'Some checks remain incomplete.' in reply
+        assert prepared['response_presentation']['report_recovered_source_findings'] is True
+    else:
+        assert 'SYM: $20.00' not in reply
+    assert prepared['completion_preparation_claim'] is False

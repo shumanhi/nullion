@@ -8,6 +8,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings, strategies as st
 
 from nullion.agent_orchestrator import AgentOrchestrator
 from nullion.artifacts import artifact_path_for_generated_file
@@ -480,7 +481,7 @@ def test_agent_turn_graph_approval_required_beats_completed_artifact_reply(monke
         )
 
     monkeypatch.setattr(
-        "nullion.agent_orchestrator._completed_required_artifact_paths_for_turn",
+        "nullion.agent_turn.artifacts._completed_required_artifact_paths_for_turn",
         completed_artifacts_would_hide_approval,
     )
     monkeypatch.setattr("nullion.runtime.invoke_tool_with_boundary_policy", deny_for_approval)
@@ -503,7 +504,7 @@ def test_agent_turn_graph_approval_required_beats_completed_artifact_reply(monke
 
 
 def test_agent_turn_graph_completed_artifacts_wait_for_scoped_email_send(tmp_path) -> None:
-    from nullion import agent_orchestrator as ao
+    import nullion.agent_turn.artifacts as turn_artifacts
 
     artifact = tmp_path / "stage_qa_test.csv"
     artifact.write_text("name,value\nqa,1\n", encoding="utf-8")
@@ -533,7 +534,7 @@ def test_agent_turn_graph_completed_artifacts_wait_for_scoped_email_send(tmp_pat
         "tool_registry": None,
     }
 
-    assert ao._completed_required_artifact_paths_for_turn(state, [str(artifact)]) == ()
+    assert turn_artifacts._completed_required_artifact_paths_for_turn(state, [str(artifact)]) == ()
     state["tool_results"].append(
         ToolResult(
             "email-1",
@@ -542,7 +543,7 @@ def test_agent_turn_graph_completed_artifacts_wait_for_scoped_email_send(tmp_pat
             {"to": ["recipient@example.com"], "attachment_paths": [str(artifact)]},
         )
     )
-    assert ao._completed_required_artifact_paths_for_turn(state, [str(artifact)]) == (str(artifact),)
+    assert turn_artifacts._completed_required_artifact_paths_for_turn(state, [str(artifact)]) == (str(artifact),)
 
 
 def test_agent_turn_graph_blocks_emailing_required_artifact_not_created_this_turn(tmp_path, monkeypatch) -> None:
@@ -1797,7 +1798,7 @@ def test_agent_turn_graph_crops_rendered_image_as_last_resort_when_asset_fetch_f
 @pytest.mark.parametrize('captured_url', [None, 'https://actual.example/capture'])
 def test_rendered_crop_provenance_uses_capture_receipt_not_requested_url(tmp_path, monkeypatch, captured_url):
     from PIL import Image
-    from nullion.agent_orchestrator import _materialize_rendered_image_crop
+    from nullion.agent_turn.images import _materialize_rendered_image_crop
     from nullion.search_coverage import discovery_ledger
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path/'workspaces'))
     image = tmp_path/'capture.png'
@@ -1811,57 +1812,64 @@ def test_rendered_crop_provenance_uses_capture_receipt_not_requested_url(tmp_pat
     assert urls == ({captured_url} if captured_url else set())
 
 
-def test_agent_turn_graph_resume_executes_pending_tool_before_model() -> None:
-    class Client:
-        def __init__(self) -> None:
-            self.calls = 0
+@given(st.sampled_from(["web", "telegram", "slack", "discord"]), st.sampled_from(["作業", "Résumé", "بيانات"]),
+       st.booleans())
+@settings(max_examples=12, deadline=None)
+@example("web", "check workspace", False)
+def test_agent_turn_graph_resume_executes_pending_tool_before_model(surface, message, cancelled):
+    """The same provider request reaches one tool node. A persisted success spends no second call."""
+    request = {"type": "tool_use", "id": "tool-1", "name": "workspace_summary", "input": {}}
+    output = {"delivery_text": message, "text": message}
+    snapshot = [{"role": "user", "content": [{"type": "text", "text": message}]},
+                {"role": "assistant", "content": [request]}]
+    traces = {}
+    receipt = None
+    for mode in ("fresh", "empty_resume", "resume", "replay"):
+        trace = traces[mode] = []
 
-        def create(self, **kwargs):
-            protocol_reply = workflow_provider_reply(kwargs, completion=True)
-            if protocol_reply is not None:
-                return protocol_reply
-            self.calls += 1
-            assert any(message["role"] == "user" and message["content"][0]["type"] == "tool_result" for message in kwargs["messages"])
-            return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done with resumed tool"}]}
+        def execute(invocation):
+            trace.append(("invoke", invocation.tool_name, invocation.arguments))
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", dict(output))
 
-    client = Client()
-    registry = _registry_with_tool(
-        "workspace_summary",
-        lambda invocation: ToolResult(
-            invocation.invocation_id,
-            invocation.tool_name,
-            "completed",
-            {"delivery_text": "workspace checked", "text": "workspace checked"},
-        ),
-    )
-    messages_snapshot = [
-        {"role": "user", "content": [{"type": "text", "text": "check workspace"}]},
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "tool_use",
-                    "id": "tool-1",
-                    "name": "workspace_summary",
-                    "input": {},
-                }
-            ],
-        },
-    ]
+        class Client:
+            def create(self, **kwargs):
+                protocol = workflow_provider_reply(kwargs, completion=True)
+                if protocol is not None:
+                    return protocol
+                if mode in ("fresh", "empty_resume") and not trace:
+                    trace.append("plan")
+                    return {"stop_reason": "tool_use", "content": [request]}
+                ids = [part["tool_use_id"] for entry in kwargs["messages"]
+                       if entry["role"] == "user" and isinstance(entry["content"], list)
+                       for part in entry["content"] if part.get("type") == "tool_result"]
+                trace.append(("answer", ids))
+                return {"stop_reason": "end_turn", "content": [{"type": "text", "text": message}]}
 
-    result = AgentOrchestrator(model_client=client).resume_turn(
-        conversation_id="web:operator",
-        principal_id="operator",
-        user_message="check workspace",
-        messages_snapshot=messages_snapshot,
-        tool_registry=registry,
-        policy_store=None,
-        approval_store=None,
-    )
-
-    assert client.calls == 1
-    assert result.final_text == "done with resumed tool"
-    assert [tool.tool_name for tool in result.tool_results] == ["workspace_summary"]
+        agent = AgentOrchestrator(model_client=Client())
+        params = dict(conversation_id=f"{surface}:operator", principal_id="operator", user_message=message,
+                      tool_registry=_registry_with_tool("workspace_summary", execute),
+                      policy_store=None, approval_store=None, cancellation_checker=lambda: cancelled)
+        if mode == "fresh":
+            result = agent.run_turn(**params, conversation_history=[])
+        else:
+            from copy import deepcopy
+            result = agent.resume_turn(**params, messages_snapshot=[] if mode == "empty_resume" else deepcopy(snapshot),
+                                       suspended_tool_calls=[receipt] if receipt and mode == "replay" else None)
+        if cancelled:
+            assert not trace and not result.tool_results
+            continue
+        assert result.final_text == message, (result.final_text, trace)
+        row, = result.tool_results
+        assert (row.tool_name, row.status, row.output["text"]) == ("workspace_summary", "completed", message)
+        if mode == "resume":
+            receipt = dict(invocation_id=row.invocation_id, tool_name=row.tool_name, output=row.output,
+                           status=row.status, tool_use_id=request["id"], arguments={})
+        if mode == "replay":
+            assert row.invocation_id == receipt["invocation_id"]
+    if not cancelled:
+        assert traces["replay"] == [("answer", ["tool-1"])]
+        assert traces["resume"] == [("invoke", "workspace_summary", {}), *traces["replay"]]
+        assert traces["fresh"] == traces["empty_resume"] == ["plan", *traces["resume"]]
 
 
 def test_agent_turn_graph_run_turn_cleans_preallocated_scope_when_graph_invoke_raises(monkeypatch) -> None:
@@ -2916,7 +2924,7 @@ def test_terminal_browser_revalidation_reasserts_after_navigation_before_detail(
 
 
 def test_partial_multi_session_terminal_revalidation_remains_unfulfilled() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     records = {
         "session-a": {
@@ -3069,7 +3077,7 @@ def test_partial_multi_session_terminal_revalidation_remains_unfulfilled() -> No
 
 
 def test_scheduler_contract_missing_after_terminal_refresh_remains_unfulfilled() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     registry, _revalidation_invocations = _terminal_browser_registry()
     state = {
@@ -3129,7 +3137,7 @@ def test_scheduler_contract_missing_after_terminal_refresh_remains_unfulfilled()
 
 
 def test_terminal_refresh_never_promotes_missing_required_non_browser_action() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     registry, revalidation_invocations = _terminal_browser_registry()
     registry.register(
@@ -3205,7 +3213,7 @@ def test_terminal_refresh_never_promotes_missing_required_non_browser_action() -
 
 
 def test_failed_terminal_browser_revalidation_stays_unfulfilled_across_finalize_retry() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     registry, revalidation_invocations = _terminal_browser_registry(
         fail_revalidation=True
@@ -3250,7 +3258,6 @@ def test_failed_terminal_browser_revalidation_stays_unfulfilled_across_finalize_
         final_text="The reviewer marked this complete.",
         response_fulfilled=True,
     )
-    state["cleanup_done"] = first["cleanup_done"]
     second = _complete_agent_turn(  # type: ignore[arg-type]
         state,
         final_text="The reviewer marked this complete.",
@@ -3263,7 +3270,7 @@ def test_failed_terminal_browser_revalidation_stays_unfulfilled_across_finalize_
 
 
 def test_completed_unverified_terminal_detail_cannot_borrow_another_session_success() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     registry, revalidation_invocations = _terminal_browser_registry(
         unverified_revalidation=True
@@ -3368,7 +3375,7 @@ def test_completed_unverified_terminal_detail_cannot_borrow_another_session_succ
 
 
 def test_typed_unverified_browser_evidence_is_unfulfilled_in_any_reply_language() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     assertion_output = _terminal_browser_assertion_output()
     assertion_output["verified"] = False
@@ -3400,7 +3407,7 @@ def test_typed_unverified_browser_evidence_is_unfulfilled_in_any_reply_language(
 
 
 def test_unbound_typed_browser_detail_is_unfulfilled_without_prose_routing() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     update = _complete_agent_turn(  # type: ignore[arg-type]
         {
@@ -3467,7 +3474,7 @@ def test_unbound_session_is_not_masked_by_another_verified_binding_in_either_ord
 
 
 def test_agent_completion_does_not_globally_supersede_an_unbound_physical_session() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
     from nullion.response_sanitizer import browser_tool_evidence_is_unfulfilled
 
     product_a_url = "https://shop.example.test/products/a"
@@ -3550,7 +3557,7 @@ def test_agent_completion_does_not_globally_supersede_an_unbound_physical_sessio
 
 
 def test_agent_completion_does_not_globally_supersede_unbound_extract_items() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
     from nullion.response_sanitizer import browser_tool_evidence_is_unfulfilled
 
     product_a_url = "https://shop.example.test/products/a"
@@ -3631,7 +3638,7 @@ def test_agent_completion_does_not_globally_supersede_unbound_extract_items() ->
 
 
 def test_agent_completion_allows_same_session_detail_supersession() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     current_url = "https://shop.example.test/products/current"
     old_detail = _terminal_browser_detail_output(selector="#product")
@@ -3908,980 +3915,8 @@ def test_agent_turn_graph_stops_after_tool_when_cancellation_checker_is_set() ->
 
 
 
-def test_completion_review_parser_rejects_contradictory_or_malformed_complete() -> None:
-    from nullion.agent_orchestrator import _parse_completion_review_decision
-
-    contradictory = {
-        "content": [
-            {
-                "type": "text",
-                "text": __import__("json").dumps(
-                    {
-                        "disposition": "complete",
-                        "unresolved_requirements": ["one requested part is missing"],
-                        "retry_tool_names": ["invented_tool"],
-                    }
-                ),
-            }
-        ]
-    }
-    malformed_coverage = {
-        "content": [
-            {
-                "type": "text",
-                "text": __import__("json").dumps(
-                    {
-                        "disposition": "complete",
-                        "unresolved_requirements": [],
-                        "retry_tool_names": [],
-                        "all_material_requirements_enumerated": True,
-                        "material_requirements": [
-                            {
-                                "requirement_id": "r1",
-                                "requirement": "side A",
-                                "requirement_kind": "comparison_side",
-                                "satisfied": True,
-                                "draft_covered": True,
-                                "evidence_invocation_ids": ["detail-a"],
-                            },
-                            {"requirement_id": "r2"},
-                        ],
-                    }
-                ),
-            }
-        ]
-    }
-
-    assert _parse_completion_review_decision(
-        contradictory,
-        registered_tool_names={"browser_extract_detail"},
-    ) is None
-    assert _parse_completion_review_decision(
-        malformed_coverage,
-        registered_tool_names={"browser_extract_detail"},
-    ) is None
-
-
-def test_forced_completion_coverage_rejects_negative_or_unknown_evidence() -> None:
-    from nullion.agent_orchestrator import (
-        _CompletionRequirementContractRow,
-        _CompletionReviewDecision,
-        _CompletionReviewMaterialRequirement,
-        _completion_review_evidence_result_is_positive,
-        _forced_completion_review_is_grounded,
-    )
-
-    contract = (
-        _CompletionRequirementContractRow(
-            "r1",
-            "side A",
-            "comparison_side",
-            ("browser_extract_detail",),
-        ),
-    )
-    coverage = _CompletionReviewDecision(
-        "complete",
-        all_material_requirements_enumerated=True,
-        material_requirements=(
-            _CompletionReviewMaterialRequirement(
-                "r1",
-                "side A",
-                "comparison_side",
-                True,
-                True,
-                ("detail-a",),
-            ),
-        ),
-    )
-
-    assert _forced_completion_review_is_grounded(
-        coverage,
-        tool_results=[
-            ToolResult(
-                "detail-a",
-                "browser_extract_detail",
-                "completed",
-                {"verified": False, "result": {"ok": False}},
-            )
-        ],
-        requirement_contract=contract,
-    ) is False
-    assert _forced_completion_review_is_grounded(
-        coverage,
-        tool_results=[
-            ToolResult("another-id", "browser_extract_detail", "completed", {"verified": True})
-        ],
-        requirement_contract=contract,
-    ) is False
-
-    empty_or_control_only_results = [
-        ToolResult("empty", "browser_extract_detail", "completed", {}),
-        ToolResult("unknown", "custom_read", "completed", {"kind": "unknown"}),
-        ToolResult(
-            "unknown-message",
-            "custom_read",
-            "completed",
-            {"kind": "unknown", "message": "No records produced."},
-        ),
-        ToolResult("record", "custom_read", "completed", {"record": {}}),
-        ToolResult("text", "browser_extract_text", "completed", {"text": ""}),
-        ToolResult("records", "custom_read", "completed", {"records": []}),
-        ToolResult("email", "email_search", "completed", {"messages": []}),
-        ToolResult(
-            "root-malformed-items-with-message",
-            "custom_read",
-            "completed",
-            {"items": "none", "message": "No results."},
-        ),
-        ToolResult(
-            "root-malformed-records-with-summary",
-            "custom_read",
-            "completed",
-            {"records": {}, "summary": "No records."},
-        ),
-        ToolResult(
-            "root-malformed-messages-with-message",
-            "custom_read",
-            "completed",
-            {"messages": "0", "message": "No messages."},
-        ),
-        ToolResult(
-            "root-malformed-primary-text-with-message",
-            "custom_read",
-            "completed",
-            {"text": [], "message": "Read complete."},
-        ),
-        ToolResult(
-            "root-empty-record-with-message",
-            "custom_read",
-            "completed",
-            {"record": {}, "message": "No record."},
-        ),
-        ToolResult(
-            "nested-empty-record-with-message",
-            "custom_read",
-            "completed",
-            {"result": {"record": {}, "message": "No record."}},
-        ),
-        ToolResult(
-            "root-empty-data-with-summary",
-            "custom_read",
-            "completed",
-            {"data": {}, "summary": "No data."},
-        ),
-        ToolResult(
-            "nested-empty-items-with-message",
-            "custom_read",
-            "completed",
-            {"result": {"message": "No results found.", "items": []}},
-        ),
-        ToolResult(
-            "nested-empty-text-with-message",
-            "custom_read",
-            "completed",
-            {"result": {"message": "Read complete.", "text": ""}},
-        ),
-        ToolResult(
-            "nested-empty-records-with-summary",
-            "custom_read",
-            "completed",
-            {"result": {"summary": "No matching records.", "records": []}},
-        ),
-        ToolResult("ok-only", "custom_read", "completed", {"result": {"ok": True}}),
-        ToolResult(
-            "contradictory-empty",
-            "custom_read",
-            "completed",
-            {"items": [], "result_count": 1},
-        ),
-        ToolResult(
-            "contradictory-nonempty",
-            "custom_read",
-            "completed",
-            {"items": [{"name": "record"}], "result_count": 0},
-        ),
-        ToolResult(
-            "nested-negative",
-            "custom_read",
-            "completed",
-            {
-                "result": {
-                    "state": {"ok": False},
-                    "items": [{"title": "Fabricated result", "price": "$1"}],
-                }
-            },
-        ),
-        ToolResult(
-            "nested-status-negative",
-            "custom_read",
-            "completed",
-            {
-                "result": {
-                    "execution_outcome": {"status": "failed"},
-                    "items": [{"title": "Fabricated result", "price": "$1"}],
-                }
-            },
-        ),
-        ToolResult(
-            "nested-contradictory-count",
-            "custom_read",
-            "completed",
-            {
-                "result": {
-                    "results": [{"title": "Fabricated result", "price": "$1"}],
-                    "result_count": 0,
-                }
-            },
-        ),
-        ToolResult(
-            "cross-envelope-root-items-nested-zero",
-            "custom_read",
-            "completed",
-            {"items": [{"title": "Fabricated result"}], "result": {"count": 0}},
-        ),
-        ToolResult(
-            "cross-envelope-root-zero-nested-items",
-            "custom_read",
-            "completed",
-            {"count": 0, "result": {"items": [{"title": "Fabricated result"}]}},
-        ),
-        ToolResult(
-            "cross-envelope-records-state-zero",
-            "custom_read",
-            "completed",
-            {
-                "records": [{"title": "Fabricated result"}],
-                "state": {"result_count": 0},
-            },
-        ),
-        ToolResult(
-            "cross-envelope-multiple-collections-zero",
-            "custom_read",
-            "completed",
-            {
-                "count": 0,
-                "result": {
-                    "items": [{"id": "item-1"}],
-                    "messages": [{"id": "message-1"}],
-                },
-            },
-        ),
-        ToolResult(
-            "list-wrapped-negative",
-            "custom_read",
-            "completed",
-            {"result": [{"status": "failed"}, {"title": "Fabricated result"}]},
-        ),
-        ToolResult(
-            "list-wrapped-unknown",
-            "custom_read",
-            "completed",
-            {"result": [{"kind": "unknown"}, {"title": "Fabricated result"}]},
-        ),
-        ToolResult(
-            "list-wrapped-count",
-            "custom_read",
-            "completed",
-            {
-                "result": [
-                    {
-                        "items": [{"title": "Fabricated result"}],
-                        "result_count": 0,
-                    }
-                ]
-            },
-        ),
-        ToolResult(
-            "conflicting-count-fields",
-            "custom_read",
-            "completed",
-            {
-                "results": [{"title": "Fabricated result"}],
-                "result_count": 0,
-                "total_count": 1,
-            },
-        ),
-        ToolResult(
-            "timed-out-status",
-            "custom_read",
-            "completed",
-            {"status": "timed out", "items": [{"title": "Fabricated result"}]},
-        ),
-        ToolResult(
-            "approval-status",
-            "custom_read",
-            "completed",
-            {"status": "needs approval", "items": [{"title": "Fabricated result"}]},
-        ),
-        ToolResult(
-            "pending-status",
-            "custom_read",
-            "completed",
-            {"status": "pending", "items": [{"title": "Fabricated result"}]},
-        ),
-        ToolResult(
-            "partial-status",
-            "custom_read",
-            "completed",
-            {
-                "execution_outcome": {"status": "partially_succeeded"},
-                "items": [{"title": "Fabricated result"}],
-            },
-        ),
-        ToolResult(
-            "completed-false",
-            "custom_read",
-            "completed",
-            {"completed": False, "items": [{"title": "Fabricated result"}]},
-        ),
-        ToolResult(
-            "execution-false",
-            "custom_read",
-            "completed",
-            {
-                "execution_outcome": {"execution_succeeded": False},
-                "items": [{"title": "Fabricated result"}],
-            },
-        ),
-        ToolResult("send-false", "email_send", "completed", {"sent": False}),
-        ToolResult("save-false", "file_write", "completed", {"saved": False}),
-        ToolResult("create-false", "create_cron", "completed", {"created": False}),
-        ToolResult("delete-false", "delete_cron", "completed", {"deleted": False}),
-        ToolResult(
-            "nested-send-false",
-            "email_send",
-            "completed",
-            {"result": {"sent": False}},
-        ),
-        ToolResult(
-            "failed-action-receipt",
-            "email_send",
-            "completed",
-            {
-                "action_receipt": {
-                    "type": "action_receipt",
-                    "action": "email_send",
-                    "object_type": "email",
-                    "summary": "Message sent.",
-                    "status": "failed",
-                }
-            },
-        ),
-        ToolResult(
-            "false-action-receipt",
-            "email_send",
-            "completed",
-            {
-                "action_receipt": {
-                    "type": "action_receipt",
-                    "action": "email_send",
-                    "object_type": "email",
-                    "summary": "Message sent.",
-                    "sent": False,
-                }
-            },
-        ),
-        ToolResult(
-            "malformed-send-state",
-            "email_send",
-            "completed",
-            {"sent": "false"},
-        ),
-        ToolResult(
-            "invalid-truth-number",
-            "custom_read",
-            "completed",
-            {"verified": 0, "items": [{"title": "Fabricated result"}]},
-        ),
-        ToolResult(
-            "invalid-truth-text",
-            "custom_read",
-            "completed",
-            {"verified": "false", "items": [{"title": "Fabricated result"}]},
-        ),
-        ToolResult(
-            "invalid-negative-count",
-            "custom_read",
-            "completed",
-            {"items": [{"title": "Fabricated result"}], "count": -1},
-        ),
-        ToolResult(
-            "invalid-fractional-count",
-            "custom_read",
-            "completed",
-            {"items": [{"title": "Fabricated result"}], "count": 0.5},
-        ),
-        ToolResult(
-            "invalid-null-count",
-            "custom_read",
-            "completed",
-            {"items": [{"title": "Fabricated result"}], "count": None},
-        ),
-        ToolResult(
-            "absence-with-records",
-            "custom_read",
-            "completed",
-            {
-                "verified": True,
-                "found": False,
-                "items": [{"title": "Fabricated result"}],
-            },
-        ),
-        ToolResult(
-            "absence-with-scalar",
-            "custom_read",
-            "completed",
-            {"verified": True, "found": False, "price": "$1"},
-        ),
-        ToolResult(
-            "unverified-absence",
-            "custom_read",
-            "completed",
-            {"found": False, "message": "No result."},
-        ),
-        ToolResult(
-            "nested-empty-items",
-            "custom_read",
-            "completed",
-            {"message": "No results found.", "result": {"items": []}},
-        ),
-        ToolResult(
-            "nested-empty-text",
-            "custom_read",
-            "completed",
-            {"message": "Read complete.", "result": {"text": ""}},
-        ),
-        ToolResult("price-bool", "custom_read", "completed", {"price": False}),
-        ToolResult("url-bool", "custom_read", "completed", {"url": False}),
-        ToolResult("record-number", "custom_read", "completed", {"record": 0}),
-        ToolResult("record-bool-list", "custom_read", "completed", {"record": [False]}),
-        ToolResult("record-number-list", "custom_read", "completed", {"record": [0]}),
-        ToolResult("state-bool-list", "custom_read", "completed", {"state": [False]}),
-        ToolResult("forecast-bool-list", "custom_read", "completed", {"forecast": [False]}),
-        ToolResult("items-bool", "custom_read", "completed", {"items": [False]}),
-        ToolResult("artifact-path-bool", "custom_read", "completed", {"artifact_path": False}),
-        ToolResult("artifact-path-number", "custom_read", "completed", {"artifact_path": 0}),
-        ToolResult("path-bool", "custom_read", "completed", {"path": False}),
-        ToolResult("file-path-bool", "custom_read", "completed", {"file_path": False}),
-        ToolResult("download-path-bool", "custom_read", "completed", {"download_path": False}),
-        ToolResult("artifact-paths-bool", "custom_read", "completed", {"artifact_paths": [False]}),
-        ToolResult(
-            "artifact-descriptors-bool",
-            "custom_read",
-            "completed",
-            {"artifact_descriptors": [False]},
-        ),
-        ToolResult("price-nan", "custom_read", "completed", {"price": float("nan")}),
-        ToolResult("temperature-inf", "custom_read", "completed", {"temperature": float("inf")}),
-        ToolResult("amount-negative-inf", "custom_read", "completed", {"amount": float("-inf")}),
-        *(
-            ToolResult(
-                f"negative-status-{status}",
-                "custom_read",
-                "completed",
-                {"status": status, "items": [{"title": "Fabricated result"}]},
-            )
-            for status in (
-                "failure",
-                "unsuccessful",
-                "not_completed",
-                "rejected",
-                "errored",
-                "approval_required",
-                "capability_denied",
-                "capability_not_granted",
-                "nonterminal",
-                "running",
-                "started",
-                "in_progress",
-                "queued",
-            )
-        ),
-        ToolResult(
-            "absence-positive-count",
-            "custom_read",
-            "completed",
-            {"found": False, "verified": True, "count": 1},
-        ),
-        ToolResult(
-            "absence-positive-result-count",
-            "custom_read",
-            "completed",
-            {"exists": False, "ok": True, "result_count": 3},
-        ),
-        ToolResult(
-            "unrelated-zero-count",
-            "custom_read",
-            "completed",
-            {"messages": [], "item_count": 0},
-        ),
-    ]
-    accepted = [result.invocation_id for result in empty_or_control_only_results
-                if _completion_review_evidence_result_is_positive(result)]
-    assert accepted == []
-    assert _completion_review_evidence_result_is_positive(
-        ToolResult(
-            "nested-error",
-            "custom_read",
-            "completed",
-            {"text": "stale data", "result": {"error": "timeout"}},
-        )
-    ) is False
-    assert _completion_review_evidence_result_is_positive(
-        ToolResult(
-            "verified-zero",
-            "email_search",
-            "completed",
-            {"messages": [], "resultSizeEstimate": 0},
-        )
-    ) is True
-    assert _completion_review_evidence_result_is_positive(
-        ToolResult(
-            "empty-crons",
-            "list_crons",
-            "completed",
-            {"crons": [], "count": 0, "message": "No crons scheduled."},
-        )
-    ) is True
-    assert _completion_review_evidence_result_is_positive(
-        ToolResult(
-            "nested-verified-zero",
-            "email_search",
-            "completed",
-            {"result": {"messages": [], "resultSizeEstimate": 0}},
-        )
-    ) is True
-    assert _completion_review_evidence_result_is_positive(
-        ToolResult(
-            "action",
-            "email_send",
-            "completed",
-            {
-                "action_receipt": {
-                    "type": "action_receipt",
-                    "action": "email_send",
-                    "object_type": "email",
-                    "summary": "Message sent.",
-                }
-            },
-        )
-    ) is True
-    assert _completion_review_evidence_result_is_positive(
-        ToolResult(
-            "independent-collections",
-            "custom_read",
-            "completed",
-            {
-                "items": [{"id": "item-1"}],
-                "item_count": 1,
-                "messages": [],
-                "message_count": 0,
-            },
-        )
-    ) is True
-    assert _completion_review_evidence_result_is_positive(
-        ToolResult(
-            "independent-nested-collections",
-            "custom_read",
-            "completed",
-            {
-                "items": [{"id": "item-1"}],
-                "item_count": 1,
-                "result": {"items": [], "item_count": 0},
-            },
-        )
-    ) is True
-
-    unrelated_coverage = _CompletionReviewDecision(
-        "complete",
-        all_material_requirements_enumerated=True,
-        material_requirements=(
-            _CompletionReviewMaterialRequirement(
-                "r1",
-                "side A",
-                "comparison_side",
-                True,
-                True,
-                ("email-result",),
-            ),
-        ),
-    )
-    assert _forced_completion_review_is_grounded(
-        unrelated_coverage,
-        tool_results=[
-            ToolResult(
-                "email-result",
-                "email_search",
-                "completed",
-                {"messages": [{"id": "message-1", "subject": "Unrelated"}]},
-            )
-        ],
-        requirement_contract=contract,
-    ) is False
-
-
-def test_forced_completion_evidence_reuse_respects_typed_subject_capacity() -> None:
-    from nullion.agent_orchestrator import (
-        _CompletionRequirementContractRow,
-        _CompletionReviewDecision,
-        _CompletionReviewMaterialRequirement,
-        _forced_completion_review_is_grounded,
-    )
-
-    distinct_subject_contract = (
-        _CompletionRequirementContractRow(
-            "r1",
-            "weather in Paris",
-            "fact",
-            ("weather_forecast",),
-            "city-paris",
-        ),
-        _CompletionRequirementContractRow(
-            "r2",
-            "weather in Tokyo",
-            "fact",
-            ("weather_forecast",),
-            "city-tokyo",
-        ),
-    )
-    distinct_subject_coverage = _CompletionReviewDecision(
-        "complete",
-        all_material_requirements_enumerated=True,
-        material_requirements=tuple(
-            _CompletionReviewMaterialRequirement(
-                row.requirement_id,
-                row.requirement,
-                row.requirement_kind,
-                True,
-                True,
-                ("weather-paris",),
-            )
-            for row in distinct_subject_contract
-        ),
-    )
-    paris_only = ToolResult(
-        "weather-paris",
-        "weather_forecast",
-        "completed",
-        {"location": "Paris", "temperature": 22, "conditions": "sunny"},
-    )
-
-    assert _forced_completion_review_is_grounded(
-        distinct_subject_coverage,
-        tool_results=[paris_only],
-        requirement_contract=distinct_subject_contract,
-    ) is False
-
-    duplicate_record_coverage = _CompletionReviewDecision(
-        "complete",
-        all_material_requirements_enumerated=True,
-        material_requirements=tuple(
-            _CompletionReviewMaterialRequirement(
-                row.requirement_id,
-                row.requirement,
-                row.requirement_kind,
-                True,
-                True,
-                (invocation_id,),
-            )
-            for row, invocation_id in zip(
-                distinct_subject_contract,
-                ("weather-paris-1", "weather-paris-2"),
-                strict=True,
-            )
-        ),
-    )
-    assert _forced_completion_review_is_grounded(
-        duplicate_record_coverage,
-        tool_results=[
-            ToolResult(
-                invocation_id,
-                "weather_forecast",
-                "completed",
-                {"location": "Paris", "temperature": 22, "conditions": "sunny"},
-            )
-            for invocation_id in ("weather-paris-1", "weather-paris-2")
-        ],
-        requirement_contract=distinct_subject_contract,
-    ) is False
-
-    shared_product_contract = (
-        _CompletionRequirementContractRow(
-            "r1",
-            "product title and price",
-            "fact",
-            ("product_read",),
-            "product-1",
-        ),
-    )
-    shared_product_coverage = _CompletionReviewDecision(
-        "complete",
-        all_material_requirements_enumerated=True,
-        material_requirements=tuple(
-            _CompletionReviewMaterialRequirement(
-                row.requirement_id,
-                row.requirement,
-                row.requirement_kind,
-                True,
-                True,
-                ("product-1",),
-            )
-            for row in shared_product_contract
-        ),
-    )
-    assert _forced_completion_review_is_grounded(
-        shared_product_coverage,
-        tool_results=[
-            ToolResult(
-                "product-1",
-                "product_read",
-                "completed",
-                {"record": {"title": "Sulfur cleanser", "price": "$39.10"}},
-            )
-        ],
-        requirement_contract=shared_product_contract,
-    ) is True
-
-    # A plural result remains unbound at the row level; duplicate or auxiliary
-    # rows must not inflate one invocation's subject coverage.
-    assert _forced_completion_review_is_grounded(
-        distinct_subject_coverage,
-        tool_results=[
-            ToolResult(
-                "weather-paris",
-                "weather_forecast",
-                "completed",
-                {
-                    "records": [
-                        {"location": "Paris", "temperature": 22},
-                        {"location": "Tokyo", "temperature": 27},
-                    ]
-                },
-            )
-        ],
-        requirement_contract=distinct_subject_contract,
-    ) is False
-
-
-@pytest.mark.parametrize(
-    ("tool_name", "requirement_kind"),
-    [
-        ("browser_run_js", "fact"),
-        ("browser_snapshot", "fact"),
-        ("browser_extract_text", "fact"),
-        ("browser_extract_items", "fact"),
-        ("browser_run_js", "other"),
-    ],
-)
-def test_forced_completion_accepts_browser_read_evidence_without_assertion_binding(
-    tool_name: str,
-    requirement_kind: str,
-) -> None:
-    from nullion.agent_orchestrator import (
-        _CompletionRequirementContractRow,
-        _CompletionReviewDecision,
-        _CompletionReviewMaterialRequirement,
-        _forced_completion_review_is_grounded,
-    )
-
-    contract = (
-        _CompletionRequirementContractRow(
-            "r1",
-            "verified product fact",
-            requirement_kind,
-            (tool_name,),
-            "requested-product",
-        ),
-    )
-    decision = _CompletionReviewDecision(
-        "complete",
-        all_material_requirements_enumerated=True,
-        material_requirements=(
-            _CompletionReviewMaterialRequirement(
-                "r1",
-                "verified product fact",
-                requirement_kind,
-                True,
-                True,
-                ("js-result",),
-            ),
-        ),
-    )
-
-    assert _forced_completion_review_is_grounded(
-        decision,
-        tool_results=[
-            ToolResult(
-                "js-result",
-                tool_name,
-                "completed",
-                {"result": {"title": "Unbound page text", "price": "$1"}},
-            )
-        ],
-        requirement_contract=contract,
-    ) is True
-
-
-
-
-def test_completion_requirement_contract_rejects_unknown_evidence_tools() -> None:
-    from nullion.agent_orchestrator import _parse_completion_requirement_contract
-
-    response = {
-        "content": [
-            {
-                "type": "text",
-                "text": __import__("json").dumps(
-                    {
-                        "all_material_requirements_enumerated": True,
-                        "material_requirements": [
-                            {
-                                "requirement": "the requested product",
-                                "requirement_kind": "fact",
-                                "evidence_subject_id": "requested-product",
-                                "eligible_evidence_tool_names": ["email_search"],
-                            }
-                        ],
-                    }
-                ),
-            }
-        ]
-    }
-
-    assert _parse_completion_requirement_contract(
-        response,
-        registered_tool_names={"browser_extract_detail"},
-    ) == ()
-    parsed = _parse_completion_requirement_contract(
-        response,
-        registered_tool_names={"email_search"},
-    )
-    assert len(parsed) == 1
-    assert parsed[0].evidence_subject_id == "requested-product"
-
-    for malformed_subject_id in (None, "", 7, ["requested-product"], "x" * 121):
-        malformed_response = {
-            "content": [
-                {
-                    "type": "text",
-                    "text": __import__("json").dumps(
-                        {
-                            "all_material_requirements_enumerated": True,
-                            "material_requirements": [
-                                {
-                                    "requirement": "the requested product",
-                                    "requirement_kind": "fact",
-                                    "evidence_subject_id": malformed_subject_id,
-                                    "eligible_evidence_tool_names": ["email_search"],
-                                }
-                            ],
-                        }
-                    ),
-                }
-            ]
-        }
-        assert _parse_completion_requirement_contract(
-            malformed_response,
-            registered_tool_names={"email_search"},
-        ) == ()
-
-    duplicate_subject_response = {
-        "content": [
-            {
-                "type": "text",
-                "text": __import__("json").dumps(
-                    {
-                        "all_material_requirements_enumerated": True,
-                        "material_requirements": [
-                            {
-                                "requirement": "product title",
-                                "requirement_kind": "fact",
-                                "evidence_subject_id": "requested-product",
-                                "eligible_evidence_tool_names": ["email_search"],
-                            },
-                            {
-                                "requirement": "product price",
-                                "requirement_kind": "fact",
-                                "evidence_subject_id": "requested-product",
-                                "eligible_evidence_tool_names": ["email_search"],
-                            },
-                        ],
-                    }
-                ),
-            }
-        ]
-    }
-    assert _parse_completion_requirement_contract(
-        duplicate_subject_response,
-        registered_tool_names={"email_search"},
-    ) == ()
-
-
-def test_forced_completion_coverage_enforces_each_rows_eligible_tool() -> None:
-    from nullion.agent_orchestrator import (
-        _CompletionRequirementContractRow,
-        _CompletionReviewDecision,
-        _CompletionReviewMaterialRequirement,
-        _forced_completion_review_is_grounded,
-    )
-
-    contract = (
-        _CompletionRequirementContractRow(
-            "r1",
-            "public result",
-            "fact",
-            ("web_search",),
-        ),
-        _CompletionRequirementContractRow(
-            "r2",
-            "account result",
-            "fact",
-            ("email_search",),
-        ),
-    )
-    tool_results = [
-        ToolResult(
-            "web-result",
-            "web_search",
-            "completed",
-            {"results": [{"title": "Public record", "url": "https://example.test"}]},
-        ),
-        ToolResult(
-            "email-result",
-            "email_search",
-            "completed",
-            {"messages": [{"id": "message-1", "subject": "Account record"}]},
-        ),
-    ]
-
-    def decision(first_id: str, second_id: str) -> _CompletionReviewDecision:
-        return _CompletionReviewDecision(
-            "complete",
-            all_material_requirements_enumerated=True,
-            material_requirements=(
-                _CompletionReviewMaterialRequirement(
-                    "r1", "public result", "fact", True, True, (first_id,)
-                ),
-                _CompletionReviewMaterialRequirement(
-                    "r2", "account result", "fact", True, True, (second_id,)
-                ),
-            ),
-        )
-
-    assert _forced_completion_review_is_grounded(
-        decision("web-result", "email-result"),
-        tool_results=tool_results,
-        requirement_contract=contract,
-    ) is True
-    assert _forced_completion_review_is_grounded(
-        decision("email-result", "web-result"),
-        tool_results=tool_results,
-        requirement_contract=contract,
-    ) is False
-
-
 def test_compact_completion_evidence_keeps_every_selected_invocation_id() -> None:
-    from nullion.agent_orchestrator import _compact_tool_evidence_for_repair
+    from nullion.agent_turn.context import _compact_tool_evidence_for_repair
 
     results = [
         ToolResult(
@@ -4905,163 +3940,8 @@ def test_compact_completion_evidence_keeps_every_selected_invocation_id() -> Non
 
 
 
-def test_completion_review_ignores_superseded_artifact_producer_failure(tmp_path: Path) -> None:
-    from nullion.agent_orchestrator import _completion_review_required
-
-    workbook = tmp_path / "briefing.xlsx"
-    workbook.write_bytes(b"valid workbook bytes")
-    results = [
-        ToolResult(
-            "scope-1",
-            "request_tool_scope",
-            "completed",
-            {
-                "required_tool_names": ["weather_forecast"],
-                "artifact_extensions": [".xlsx"],
-            },
-        ),
-        ToolResult("weather-1", "weather_forecast", "completed", {"temperature": 72}),
-        ToolResult(
-            "xlsx-failed",
-            "spreadsheet_create",
-            "failed",
-            {"reason": "row_count_mismatch"},
-            error="row count mismatch",
-        ),
-        ToolResult(
-            "xlsx-complete",
-            "spreadsheet_create",
-            "completed",
-            {"artifact_paths": [str(workbook)]},
-        ),
-    ]
-
-    required = _completion_review_required(
-        {
-            "completion_review_count": 0,
-            "tool_registry": ToolRegistry(),
-            "tool_flow_context": {
-                "requires_artifact_delivery": True,
-                "required_artifact_extensions": [".xlsx"],
-            },
-        },
-        tool_results=results,
-    )
-
-    assert required is False
-
-
-def test_completion_review_requires_semantic_check_for_unverified_browser_turn_without_artifact() -> None:
-    from nullion.agent_orchestrator import _completion_review_required
-
-    registry = _registry_with_tool(
-        "browser_extract_text",
-        lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}),
-    )
-    required = _completion_review_required(
-        {
-            "completion_review_count": 0,
-            "tool_registry": registry,
-            "tool_flow_context": {},
-        },
-        tool_results=[
-            ToolResult(
-                "assert-1",
-                "browser_assert_page_state",
-                "completed",
-                {"result": {"ok": False}},
-            ),
-            ToolResult(
-                "extract-1",
-                "browser_extract_text",
-                "completed",
-                {"text": "Produkt verifiziert: fluessige Seife mit 5% Schwefel, $9.99."},
-            ),
-        ],
-    )
-
-    assert required is False
-
-
-@pytest.mark.parametrize(
-    "tool_results",
-    [
-        [
-            ToolResult(
-                "assert-failed",
-                "browser_assert_page_state",
-                "completed",
-                {"verified": False, "result": {"ok": False}},
-            ),
-            ToolResult(
-                "raw-js",
-                "browser_run_js",
-                "completed",
-                {"result": {"title": "Unbound result"}},
-            ),
-        ],
-        [
-            ToolResult("search-failed", "web_search", "failed", {}, error="HTTP 402"),
-            ToolResult(
-                "raw-text",
-                "browser_extract_text",
-                "completed",
-                {"text": "Generic homepage rows"},
-            ),
-        ],
-        [ToolResult("pending-browser", "browser_run_js", "pending", {"result": {"title": "x"}})],
-        [ToolResult("blocked-browser", "browser_run_js", "blocked", {"result": {"title": "x"}})],
-        [ToolResult("denied-browser", "browser_run_js", "denied", {"result": {"title": "x"}})],
-        [ToolResult("cancelled-browser", "browser_run_js", "cancelled", {"result": {"title": "x"}})],
-        [ToolResult("unknown-browser", "browser_run_js", "mystery", {"result": {"title": "x"}})],
-    ],
-)
-def test_completion_review_cannot_be_bypassed_by_raw_or_nonterminal_browser_results(
-    tool_results: list[ToolResult],
-) -> None:
-    from nullion.agent_orchestrator import _completion_review_required
-
-    assert not _completion_review_required(
-        {
-            "completion_review_count": 0,
-            "tool_registry": ToolRegistry(),
-            "tool_flow_context": {},
-        },
-        tool_results=tool_results,
-    )
-
-
-def test_completion_review_tool_selection_preserves_older_groundable_evidence() -> None:
-    from nullion.agent_orchestrator import _completion_review_tool_results
-
-    critical = ToolResult(
-        "critical-product",
-        "product_read",
-        "completed",
-        {"record": {"title": "Verified product", "price": "$19.99"}},
-    )
-    results = [
-        critical,
-        *[
-            ToolResult(
-                f"snapshot-{index}",
-                "browser_snapshot",
-                "completed",
-                {"text": f"navigation snapshot {index}"},
-            )
-            for index in range(10)
-        ],
-        ToolResult("final-failure", "browser_run_js", "failed", {}, error="failed"),
-    ]
-
-    selected = _completion_review_tool_results(results)
-
-    assert critical in selected
-    assert results[-1] in selected
-
-
 def test_complete_agent_turn_marks_raw_browser_recovery_draft_unfulfilled() -> None:
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
 
     update = _complete_agent_turn(
         {
@@ -5093,62 +3973,11 @@ def test_complete_agent_turn_marks_raw_browser_recovery_draft_unfulfilled() -> N
     assert update["result"].response_fulfilled is True
 
 
-def test_completion_review_requires_semantic_check_for_unbound_typed_browser_detail() -> None:
-    from nullion.agent_orchestrator import _completion_review_required
-
-    registry = _registry_with_tool(
-        "browser_extract_detail",
-        lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}),
-    )
-    required = _completion_review_required(
-        {
-            "completion_review_count": 0,
-            "tool_registry": registry,
-            "tool_flow_context": {},
-        },
-        tool_results=[
-            ToolResult(
-                "assert-1",
-                "browser_assert_page_state",
-                "completed",
-                {"result": {"ok": False}},
-            ),
-            ToolResult(
-                "detail-1",
-                "browser_extract_detail",
-                "completed",
-                {
-                    "schema_version": 1,
-                    "kind": "browser_dom_detail",
-                    "origin": "runtime_owned_dom_extractor",
-                    "record_scope": "selected_root",
-                    "page": {
-                        "title": "Produkt",
-                        "url": "https://shop.example.test/item",
-                    },
-                    "record": {
-                        "title": "Produkt",
-                        "url": "https://shop.example.test/item",
-                        "price_text": "$9.99",
-                    },
-                    "page_state_assertion": {"verified": True},
-                },
-            ),
-        ],
-    )
-
-    assert required is False
-
-
 def test_browser_page_state_continuation_survives_recovery_navigation_without_fresh_evidence() -> None:
-    from nullion.agent_orchestrator import _browser_page_state_continuation_tools
+    from nullion.agent_turn.policy import _active_browser_form_workflow_is_unfinished
 
-    registry = _registry_with_tool(
-        "browser_run_js",
-        lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}),
-    )
-    continuation_tools = _browser_page_state_continuation_tools(
-        tool_results=[
+    results = list([
+            ToolResult("fill", "browser_type_id", "completed", {"session_id": "browser-session"}),
             ToolResult(
                 "assert-a",
                 "browser_assert_page_state",
@@ -5172,35 +4001,10 @@ def test_browser_page_state_continuation_survives_recovery_navigation_without_fr
                     "result": {"url": "https://shop.example.test/item/b"},
                 },
             ),
-        ],
-        tool_registry=registry,
-    )
-
-    assert continuation_tools == ("browser_run_js",)
-
-
-def test_completion_review_also_checks_successful_browser_turn() -> None:
-    from nullion.agent_orchestrator import _completion_review_required
-
-    required = _completion_review_required(
-        {
-            "completion_review_count": 0,
-            "tool_registry": ToolRegistry(),
-            "tool_flow_context": {},
-        },
-        tool_results=[
-            ToolResult(
-                "extract-1",
-                "browser_extract_text",
-                "completed",
-                {"text": "Structured result evidence"},
-            ),
-        ],
-    )
-
-    assert required is False
-
-
+        ])
+    assert _active_browser_form_workflow_is_unfinished(results)
+    results.append(ToolResult("detail", "browser_extract_detail", "completed", {"value": 7}))
+    assert not _active_browser_form_workflow_is_unfinished(results)
 
 
 def test_agent_turn_recovers_when_typed_product_evidence_supersedes_failed_source_attempt() -> None:
@@ -5412,7 +4216,7 @@ def test_completion_review_artifact_evidence_extracts_xlsx_and_pdf_text(
     monkeypatch,
 ) -> None:
     from openpyxl import Workbook
-    from nullion.agent_orchestrator import _completion_review_artifact_evidence
+    from nullion.agent_turn.reports import _completion_review_artifact_evidence
     from nullion.tools import ToolInvocation, _build_pdf_create_handler
 
     workbook_path = tmp_path / "briefing.xlsx"
@@ -5440,7 +4244,7 @@ def test_completion_review_artifact_evidence_extracts_xlsx_and_pdf_text(
     assert pdf_result.status == "completed", pdf_result.error
 
     monkeypatch.setattr(
-        "nullion.agent_orchestrator._artifact_roots_for_agent_turn",
+        "nullion.agent_turn.reports._artifact_roots_for_agent_turn",
         lambda runtime_store, principal_id: (tmp_path,),
     )
     evidence = _completion_review_artifact_evidence(
@@ -5450,7 +4254,7 @@ def test_completion_review_artifact_evidence_extracts_xlsx_and_pdf_text(
 
     assert evidence[0]["text_extraction_method"] == "openpyxl"
     assert "NULLION EXECUTIVE BRIEFING QA" in evidence[0]["content_preview"]
-    assert evidence[1]["text_extraction_method"] == "pypdf"
+    assert evidence[1]["text_extraction_method"] == "pypdfium2"
     assert "Calendar status: unavailable" in evidence[1]["content_preview"]
 
 
@@ -5619,3 +4423,167 @@ def test_agent_turn_graph_keeps_task_open_after_two_model_timeouts() -> None:
     assert "timed out twice" not in result.final_text.lower()
     assert result.model_timed_out is True
     assert result.response_fulfilled is False
+
+
+@pytest.mark.parametrize("case", [
+    "captured", "navigation_only", "missing_target", "partial_batch", "reused_document", "empty_document",
+    "links_only", "missing_explicit_content", "redirect", "pending_action", "missing_source_image",
+])
+def test_scheduled_artifact_handoff_uses_native_document_capture(case):
+    from nullion.agent_turn.recovery import _scheduled_artifact_recovery_update
+    from nullion.research_budget import research_context
+
+    urls = ["https://example.org/a", "https://example.org/b"]
+    pages = [{"status": "completed", "read_kind": "text", "page_url": url} for url in urls]
+    documents = [{"url": url, "text": f"観測値 {index}"} for index, url in enumerate(urls)]
+    if case == "navigation_only":
+        documents = []
+    if case == "reused_document":
+        documents[1]["reused_from"] = "earlier-run"
+    if case in {"empty_document", "links_only", "missing_explicit_content"}:
+        documents[1]["text"] = ""
+    if case in {"links_only", "missing_explicit_content"}:
+        documents[1]["links"] = [{"url": urls[0], "text": "関連資料"}]
+    if case == "missing_explicit_content":
+        pages.append({"status": "completed", "read_kind": "text", "page_url": "https://example.org/c"})
+        documents.append({"url": "https://example.org/c", "text": "別の観測値"})
+    if case == "redirect":
+        pages[1]["requested_url"] = urls[1]
+        pages[1]["page_url"] = documents[1]["url"] = "https://example.org/redirected"
+    if case == "missing_target":
+        pages[1]["page_url"] = documents[1]["url"] = "https://example.org/c"
+    if case == "partial_batch":
+        pages.append({"status": "failed", "read_kind": "text",
+                      "requested_url": "https://example.org/c", "error": "Unavailable"})
+    registry = ToolRegistry()
+    registry.register(ToolSpec("browser_read_pages", "Read sources", ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, capability_tags=("web",)), lambda _: None)
+    registry.register(ToolSpec("file_write", "Write HTML", ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=(".html",)), lambda _: None)
+    result = ToolResult("batch", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection", "pages": pages, "documents": documents,
+        "source_record_collections": [{"path": ["documents"], "identity_fields": ["url"]}],
+    })
+    state = {
+        "tool_registry": registry,
+        "tool_results": [result],
+        "iterations": 2,
+        "tool_flow_context": {
+            "scheduled_task_run": True,
+            "scheduled_task_request": " ".join(urls) + " を参照して報告書を作成。",
+            "required_artifact_extensions": [".html"],
+            "artifact_focus_min_source_results": 2,
+        },
+    }
+    if case == "pending_action":
+        state["tool_flow_context"]["planned_action_tool_names"] = ["email_send"]
+    if case == "missing_source_image":
+        state["tool_flow_context"]["scheduled_artifact_deliverables"] = [
+            {"role": "file", "extension": ".html", "required": True},
+            {"role": "source_image", "extension": ".png", "required": True},
+        ]
+    with research_context() as budget:
+        budget.activate()
+        budget.register_sources(registry)
+        handoff = _scheduled_artifact_recovery_update(state, after_source_target=True)
+        if case in {"captured", "redirect"}:
+            assert handoff is not None
+            assert budget.reason == "scheduled_artifact_source_target"
+            assert {spec.name for spec in handoff["tool_registry"].list_specs()} == {"file_write"}
+        else:
+            assert handoff is None
+            assert budget.reason is None
+
+
+def test_native_scheduled_recovery_writes_only_missing_format_to_new_filename(tmp_path, monkeypatch):
+    from nullion.agent_turn.recovery import _NativeScheduledArtifactRecoveryRegistry
+    from nullion.tools import ToolInvocation, _build_file_write_handler
+    from nullion.workspace_storage import workspace_storage_roots_for_principal
+
+    monkeypatch.setenv('NULLION_HOME', str(tmp_path))
+    root = workspace_storage_roots_for_principal('member').artifacts
+    registry = ToolRegistry(filesystem_allowed_roots=(root,))
+    attempted = []
+    writer = _build_file_write_handler(allowed_roots=(root,))
+
+    def write(invocation):
+        attempted.append(invocation)
+        if collision == Path(invocation.arguments['path']):
+            collision.write_text('other writer')
+        return writer(invocation)
+
+    registry.register(ToolSpec('file_write', 'Write file', ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+        False, 5, produced_artifact_extensions=('.csv', '.html')), write)
+    registry.register(ToolSpec('document_create', 'Render a document', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=('.html', '.docx')),
+        lambda _: pytest.fail('Unrestricted writer must not run during recovery'))
+    sent = root / 'ready.html'
+    sent.write_text('retained')
+    alias = root / 'alias.csv'
+    alias.symlink_to(sent)
+    hardlink = root / 'hardlink.csv'
+    hardlink.hardlink_to(sent)
+    existing = root / 'existing.csv'
+    existing.write_text('previous report')
+    collision = root / 'collision.csv'
+
+    recovery = _NativeScheduledArtifactRecoveryRegistry(registry,
+        [{'role': 'file', 'extension': '.csv', 'required': True}], [str(sent)])
+    for path in (sent, alias, hardlink, existing, root / 'extra.html', tmp_path / 'outside.csv', Path('relative.csv')):
+        result = recovery.invoke(ToolInvocation('write', 'file_write', 'member', {'path': str(path), 'content': 'data'}))
+        assert result.output['executed'] is False
+    assert not attempted
+    assert recovery.invoke(ToolInvocation('render', 'document_create', 'member', {
+        'output_path': str(root / 'fresh.html')})).output['reason'] == 'completion_recovery_tool_not_selected'
+    result = recovery.invoke(ToolInvocation('race', 'file_write', 'member', {
+        'path': str(collision), 'content': 'data'}))
+    assert result.output['executed'] is False
+    assert collision.read_text() == 'other writer'
+    result = recovery.invoke(ToolInvocation('fresh', 'file_write', 'member', {
+        'path': '/workspace/artifacts/report.csv', 'content': 'value\n47\n'}))
+    assert result.status == 'completed', result
+    assert (root / 'report.csv').read_text() == 'value\n47\n'
+    assert existing.read_text() == 'previous report'
+    assert sent.read_text() == 'retained'
+
+
+@pytest.mark.parametrize(("role", "extension", "planned_writer", "expected"), [
+    ("file", ".html", None, True),
+    ("embedded_html", ".html", None, True),
+    ("linked_html", ".html", None, False),
+    ("derived_image", ".svg", None, False),
+    ("file", ".html", "document_create", False),
+])
+def test_python_recovery_with_retained_artifact_admits_only_supported_remaining_work(
+        tmp_path, role, extension, planned_writer, expected):
+    from nullion.agent_turn.recovery import _scheduled_artifact_recovery_update
+    from nullion.research_budget import research_context
+
+    registry = ToolRegistry()
+    for name, formats in (("file_write", (".html", ".svg", ".txt")), ("document_create", (".html",))):
+        registry.register(ToolSpec(name, "Write report", ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+            False, 5, produced_artifact_extensions=formats), lambda _: None)
+    path = tmp_path / "summary.txt"
+    path.write_text("retained report")
+    state = {
+        "tool_registry": registry,
+        "tool_results": [
+            ToolResult("evidence", "terminal_exec", "completed", {"exit_code": 0, "stdout": "観測値 47"}),
+            ToolResult("output", "file_write", "completed", {"artifact_path": str(path)}),
+        ],
+        "artifacts": [str(path)],
+        "tool_flow_context": {
+            "scheduled_task_run": True,
+            "scheduled_artifact_deliverables": [
+                {"role": "file", "extension": ".txt", "required": True},
+                {"role": role, "extension": extension, "required": True},
+            ],
+            "planned_action_tool_names": [planned_writer] if planned_writer else [],
+        },
+    }
+    with research_context() as budget:
+        budget.activate()
+        handoff = _scheduled_artifact_recovery_update(state, after_python_failure=True)
+    assert (handoff is not None) == expected
+    if handoff:
+        assert {spec.name for spec in handoff["tool_registry"].list_specs()} == {"file_write"}

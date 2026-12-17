@@ -23,15 +23,13 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
 
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE', 'false')
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS', 'true')
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
     monkeypatch.setenv('NULLION_BROWSER_USE_SANDBOX', 'false')
     monkeypatch.delenv('NULLION_BROWSER_USE_CDP_URL', raising=False)
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *a, **kw: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *a, **kw: None)
 
     class Page(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -95,13 +93,11 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
                         state = json.JSONDecoder().raw_decode(raw.lstrip())[0]
                         page, prior = state['page'], state['prior']
                         if self.browser_calls == 1:
-                            match = re.search(r'\[([0-9]+-[0-9]+)\][^\n]*確認', '\n'.join(texts))
-                            assert match
-                            tool = next(tool for tool in kwargs['tools'] if tool['name'] == 'stagehand_action')
-                            key, = tool['input_schema']['properties']
-                            fields = tool['input_schema']['properties'][key]['items']['required']
-                            action = {'elementId': match.group(1), 'description': '確認', 'method': 'click', 'arguments': []}
-                            name, args = 'stagehand_action', {key: [{field: action[field] for field in fields}]}
+                            controls = json.JSONDecoder().raw_decode(
+                                kwargs['messages'][1]['content'].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].lstrip())[0]
+                            control, = [row for row in controls if row['name'] == '確認']
+                            name, args = 'browser_control_action', {
+                                'target': control['target'], 'method': 'click', 'arguments': []}
                         elif self.browser_calls in (4, 5, 6):
                             assert 'select_captured_option' in names
                             if self.browser_calls == 5:

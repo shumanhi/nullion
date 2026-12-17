@@ -211,34 +211,16 @@ def test_browser_step_keeps_parent_constraints_without_restarting_other_steps():
 
 
 
-@pytest.mark.parametrize('known', [True, False])
-@pytest.mark.parametrize('length', [12, 301, 2000])
-def test_compact_review_rows_resolve_only_authoritative_requirement_ids(known, length):
-    import json
-    from nullion import agent_orchestrator as agent
-    contract = [SimpleNamespace(requirement_id='r1', requirement='価' * length, requirement_kind='fact')]
-    payload = {'disposition': 'complete', 'unresolved_requirements': [], 'retry_tool_names': [],
-        'all_material_requirements_enumerated': True, 'material_requirements': [{
-            'requirement_id': 'r1' if known else 'invented', 'satisfied': True, 'draft_covered': True,
-            'evidence_invocation_ids': ['observed']} ]}
-    decision = agent._parse_completion_review_decision({'content': [{'type': 'text', 'text': json.dumps(payload)}]},
-        registered_tool_names=set(), requirement_contract=contract)
-    if not known: assert decision is None
-    else:
-        assert decision.material_requirements[0].requirement == contract[0].requirement
-        assert decision.material_requirements[0].requirement_kind == 'fact'
-
-
 def test_completion_review_receives_quoted_facts_instead_of_capture_paths():
     import json
-    from nullion import agent_orchestrator as agent
+    import nullion.agent_turn.context as turn_context
     results = field_records()
     output = results[0].output
     output.update(artifact_paths=['/internal/source-capture.png'], artifact_descriptors=[{
         'path': '/internal/source-capture.png', 'role': 'source'}], execution_audit={
             'version': 1, 'complete': True, 'read_only_actions_only': True,
             'downloaded_file_count': 0, 'deliverable_file_count': 0, 'captures_are_internal': True})
-    projected = json.loads(agent._compact_tool_evidence_for_repair(results, limit=2200))[0]['output']
+    projected = json.loads(turn_context._compact_tool_evidence_for_repair(results, limit=2200))[0]['output']
     assert isinstance(projected, dict)
     assert [row['value'] for row in projected['observations']] == ['候補 A', '€73', '在庫 22']
     assert projected['execution_audit']['read_only_actions_only'] is True
@@ -248,7 +230,7 @@ def test_completion_review_receives_quoted_facts_instead_of_capture_paths():
 
 @pytest.mark.parametrize('action,complete,read_only', [('read_page_state', True, True), ('click', True, False), ('read_page_state', False, False)])
 def test_runtime_execution_audit_does_not_claim_unobserved_safety(action, complete, read_only):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _browser_execution_audit
+    from tests.browser_sdk_comparison import _browser_execution_audit
     class Action:
         def model_dump(self, **kwargs): return {action: {}}
     agent = SimpleNamespace(history=SimpleNamespace(history=[SimpleNamespace(model_output=SimpleNamespace(action=[Action()]))]))
@@ -260,17 +242,6 @@ def test_runtime_execution_audit_does_not_claim_unobserved_safety(action, comple
     from pydantic import ValidationError
     with pytest.raises(ValidationError):
         BrowserReport(goal_status='answered', next_action='report', execution_audit=audit)
-
-
-@pytest.mark.parametrize('observed', [None, '空きなし', 'Agotado'])
-def test_empty_blocker_is_not_positive_evidence_but_verified_negative_is(observed):
-    from nullion import agent_orchestrator as agent
-    from nullion.tools import ToolResult
-    output = {'result_kind': 'source_observations', 'report_status': 'completed' if observed else 'blocked',
-        'next_action': 'report', 'observations': [{'value': observed, 'quote': observed}] if observed else [],
-        'unknowns': [], 'blocker': None if observed else 'No captured evidence'}
-    result = ToolResult('capture', 'browser_run_task', 'completed', output)
-    assert agent._completion_review_evidence_result_is_positive(result, tool_results=[result]) is bool(observed)
 
 
 def test_main_document_coverage_is_runtime_owned_and_survives_compaction():
@@ -292,12 +263,12 @@ def test_main_document_coverage_is_runtime_owned_and_survives_compaction():
 
 
 
-@pytest.mark.parametrize('ids', [['missing'], ['e0.0', 'e0.0']])
-def test_interpreted_intro_rejects_invalid_binding(ids):
+@pytest.mark.parametrize(('ids', 'constraint'), [(['missing'], 'enum'), (['e0.0', 'e0.0'], 'uniqueItems')])
+def test_interpreted_intro_rejects_invalid_binding(ids, constraint):
     from test_source_failure_preservation import source_state
     from nullion.source_observation_contract import render_source_answer
-    state = source_state(); presentation = {**state['source_answer_checkpoint']['presentation'], 'intro_evidence_ids': ids}
-    with pytest.raises(ValueError, match='introductory evidence'):
+    state = source_state(); presentation = {**state['fixture_presentation'], 'intro_evidence_ids': ids}
+    with pytest.raises(ValueError, match=rf"intro_evidence_ids.*\({constraint}\)"):
         render_source_answer(state['tool_results'], presentation)
 
 
@@ -395,44 +366,8 @@ def bound_comparison(shared_price=False):
     return result, presentation, bound, fingerprints
 
 
-@pytest.mark.parametrize('also_cite_parent', [False, True])
-@pytest.mark.parametrize('shared_price', [False, True])
-def test_one_real_invocation_can_ground_two_distinct_capture_bound_entities(also_cite_parent, shared_price):
-    from nullion import agent_orchestrator as a
-    parent, _, records, fingerprints = bound_comparison(shared_price)
-    assert len(records) == 2
-    assert {r.output['source_record_binding']['parent_invocation_id'] for r in records} == {parent.invocation_id}
-    contract = tuple(a._CompletionRequirementContractRow(f'r{i}', f'Outcome {i}', 'comparison_side',
-        ('browser_run_task',), f's{i}') for i in range(2))
-    decision = a._CompletionReviewDecision('complete', all_material_requirements_enumerated=True,
-        material_requirements=tuple(a._CompletionReviewMaterialRequirement(row.requirement_id,
-            row.requirement, row.requirement_kind, True, True,
-            (records[i].invocation_id, *([parent.invocation_id] if also_cite_parent else []))) for i,row in enumerate(contract)))
-    assert a._forced_completion_review_is_grounded(decision, tool_results=[parent,*records],
-        requirement_contract=contract, source_record_fingerprints=fingerprints)
-    assert not a._forced_completion_review_is_grounded(decision, tool_results=[parent], requirement_contract=contract)
-
-
-@pytest.mark.parametrize('bad', ['unknown_ref', 'same_record', 'same_content'])
-def test_record_references_cannot_inflate_comparison_coverage(bad):
-    from nullion import agent_orchestrator as a
-    parent, _, records, fingerprints = bound_comparison()
-    ids = [r.invocation_id for r in records]
-    if bad == 'unknown_ref': ids[1] = 'invented-record'
-    if bad == 'same_record': ids[1] = ids[0]
-    if bad == 'same_content': fingerprints[ids[1]] = fingerprints[ids[0]]
-    contract = tuple(a._CompletionRequirementContractRow(f'r{i}', f'Outcome {i}', 'comparison_side',
-        ('browser_run_task',), f's{i}') for i in range(2))
-    decision = a._CompletionReviewDecision('complete', all_material_requirements_enumerated=True,
-        material_requirements=tuple(a._CompletionReviewMaterialRequirement(r.requirement_id, r.requirement,
-            r.requirement_kind, True, True, (ids[i],)) for i,r in enumerate(contract)))
-    assert not a._forced_completion_review_is_grounded(decision, tool_results=[parent,*records],
-        requirement_contract=contract, source_record_fingerprints=fingerprints)
-
-
 def test_record_binding_rejects_unvalidated_or_unprovenanced_selections():
     from nullion.source_observation_contract import source_answer_review_records
-    from nullion.tools import ToolResult
     parent, presentation, _, _ = bound_comparison()
     presentation['points'][0]['detail_ids'] = ['invented']
     assert source_answer_review_records([parent], presentation) == ([], {}, set())
@@ -459,7 +394,7 @@ def test_one_complete_page_quote_can_supply_multiple_literal_entity_records():
 def test_review_shares_complete_documents_without_losing_unselected_evidence_or_mutating_history():
     import copy,json
     from nullion.source_observation_contract import source_review_documents
-    from nullion import agent_orchestrator as a
+    import nullion.agent_turn.context as turn_context
     parent, _, records, _ = bound_comparison()
     before = copy.deepcopy(parent.output)
     projected, documents = source_review_documents([*records, parent])
@@ -468,7 +403,7 @@ def test_review_shares_complete_documents_without_losing_unselected_evidence_or_
     document = next(iter(documents.values()))
     assert document['text'] == '候補 A\n€73\n候補 B\n€84'
     assert len(projected) == 3 and projected[-1].invocation_id == parent.invocation_id
-    evidence = json.loads(a._compact_tool_evidence_for_repair(projected, limit=5000))
+    evidence = json.loads(turn_context._compact_tool_evidence_for_repair(projected, limit=5000))
     assert all(row['output']['sources'][0]['source_document_id'] in documents for row in evidence)
     assert all('main_document_text' not in row['output']['sources'][0] for row in evidence)
     omitted, none = source_review_documents([*records, parent], max_chars=1)
@@ -476,37 +411,28 @@ def test_review_shares_complete_documents_without_losing_unselected_evidence_or_
     assert parent.output == before
 
 
-@pytest.mark.parametrize('echo', ['exact', 'changed', 'empty'])
-def test_long_authoritative_requirement_echo_must_remain_exact(echo):
-    import json
-    from nullion import agent_orchestrator as a
-    text='各候補の価格と制約' * 80
-    contract=[a._CompletionRequirementContractRow('r1',text,'fact',('browser_run_task',),'one')]
-    row={'requirement_id':'r1','requirement':text if echo=='exact' else (text+'変更' if echo=='changed' else ''),
-        'satisfied':True,'draft_covered':True,'evidence_invocation_ids':['one']}
-    response={'content':[{'type':'text','text':json.dumps({'disposition':'complete','material_requirements':[row],
-        'all_material_requirements_enumerated':True})}]}
-    decision=a._parse_completion_review_decision(response,registered_tool_names={'browser_run_task'},requirement_contract=contract)
-    if echo=='exact': assert decision.material_requirements[0].requirement==text
-    else: assert decision is None
-
-
 def test_empty_intro_does_not_require_introductory_claim_evidence():
     from test_source_failure_preservation import source_state
     from nullion.source_observation_contract import render_source_answer
-    state=source_state();presentation={**state['source_answer_checkpoint']['presentation'],
+    state=source_state();presentation={**state['fixture_presentation'],
         'intro':'','intro_evidence_ids':[]}
     assert render_source_answer(state['tool_results'],presentation).strip()
 
 
-@pytest.mark.parametrize('offset', [0, 17, 99])
+@pytest.mark.parametrize('offset', [0, 17, 99, 104, 210])
 def test_control_indexes_are_explicit_immutable_capture_references(offset):
     evidence=captured('対象の設定')
-    controls=[{'tag':'BUTTON','text':f'選択 {i}','label':f'選択 {i}','value':None} for i in range(105)]
+    controls=[{'tag':'BUTTON','text':f'選択 {i}','label':f'選択 {i}','value':None} for i in range(211)]
     evidence.pages[0]['controls']=controls
-    first=evidence.page_state(source_id=0)
-    assert len(first['controls'])==100
-    control=first['controls'][offset]
+    shown = []
+    while len(shown) < len(controls):
+        page = evidence.page_state(source_id=0, start_control=len(shown))
+        assert page['controls']
+        shown.extend(page['controls'])
+        next_index = len(shown) if len(shown) < len(controls) else None
+        assert page.get('next_control_index') == next_index
+    assert [c['control_index'] for c in shown] == list(range(len(controls)))
+    control = shown[offset]
     assert control['control_index']==offset
     assert all('control_index' not in row for row in controls), 'Display metadata must not mutate stored control proof'
     assert evidence.retain(report({'label':'設定','source_id':0,'control_index':control['control_index'],

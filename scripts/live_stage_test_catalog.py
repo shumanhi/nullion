@@ -63,6 +63,11 @@ def parameter_count(function, values):
             if argument.id not in values:
                 raise ValueError(f'Review dynamic parameter {function.name}: {argument.id}')
             params = values[argument.id]
+        elif isinstance(argument, (ast.Tuple, ast.List)) and not any(
+                isinstance(value, ast.Starred) for value in argument.elts):
+            # Each entry supplies one case, including pytest.param with marks.
+            # Counting syntax keeps test modules and providers out of discovery.
+            params = argument.elts
         else:
             params = ast.literal_eval(argument)
         if not params:

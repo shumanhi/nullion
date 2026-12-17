@@ -1404,8 +1404,22 @@ def test_plugin_provider_custom_api_email_behavior_is_fully_mockable(monkeypatch
 
 
 def test_plugin_provider_imap_smtp_email_behavior_is_fully_mockable(tmp_path: Path, monkeypatch) -> None:
-    from nullion.providers import _imap_connect, _imap_smtp_email_read, _imap_smtp_email_search
+    from email.message import EmailMessage
+
+    from nullion.providers import _imap_smtp_email_read, _imap_smtp_email_search
     from nullion import providers
+
+    forwarded = EmailMessage()
+    forwarded.set_content("Forwarded private body")
+    main = EmailMessage()
+    main.set_content("<p>転送メールの外側にある本文</p>", subtype="html")
+    message = EmailMessage()
+    message["From"] = "sender@example.test"
+    message["To"] = "user@example.test"
+    message["Subject"] = "test"
+    message.make_mixed()
+    message.add_attachment(forwarded, filename="forwarded.eml")
+    message.attach(main)
 
     class FakeImapClient:
         def __init__(self, *args):
@@ -1419,10 +1433,8 @@ def test_plugin_provider_imap_smtp_email_behavior_is_fully_mockable(tmp_path: Pa
             if args[0] == "SEARCH":
                 return ("OK", [b"11 10"])
             if args[0] == "FETCH":
-                message_id = str(args[1])
-                payload = b"From: sender@example.test\r\nTo: user@example.test\r\nDate: Mon, 1 Jan 2000 00:00:00 +0000\r\nSubject: test\r\n\r\nBody"
                 if "RFC822" in args[2]:
-                    return ("OK", [(b"FETCH", payload)])
+                    return ("OK", [(b"FETCH", message.as_bytes())])
                 return ("OK", [(b"FETCH", b"Subject: test\r\nFrom: sender@example.test\r\nTo: user@example.test\r\nDate: now\r\n")])
             raise AssertionError(f"unexpected imap command: {args}")
 
@@ -1446,6 +1458,8 @@ def test_plugin_provider_imap_smtp_email_behavior_is_fully_mockable(tmp_path: Pa
     assert read_result["id"] == "10"
     assert read_result["subject"] == "test"
     assert read_result["from"] == "sender@example.test"
+    assert read_result["body"] == "<p>転送メールの外側にある本文</p>"
+    assert read_result["attachments"] == [{"filename": "forwarded.eml", "content_type": "message/rfc822"}]
 
 
 def test_plugin_provider_local_media_command_hooks_are_fully_mockable(monkeypatch, tmp_path: Path) -> None:

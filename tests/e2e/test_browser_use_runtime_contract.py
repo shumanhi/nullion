@@ -4,7 +4,6 @@ from __future__ import annotations
 from tests.workflow_provider_protocol import workflow_provider_reply
 import json
 import os
-import re
 import threading
 import time
 import sys
@@ -35,12 +34,11 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
     direct_evidence, carry_prior, query_deep_page, answered_record=False, batch_page_query=False,
     terminal_evidence_repair=False,
 ):
-    pytest.importorskip("stagehand")
+    pytest.importorskip("crawl4ai")
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "state"))
-    if isolated:
-        monkeypatch.setenv("NULLION_STAGEHAND_PYTHON", sys.executable)
-    else:
-        monkeypatch.delenv("NULLION_STAGEHAND_PYTHON", raising=False)
+    if not isolated:
+        from nullion.plugins.browser_plugin import browser_use_adapter
+        monkeypatch.setattr(browser_use_adapter, "browser_use_python", lambda: None)
     from fastapi.testclient import TestClient
     from PIL import Image
     from nullion import web_app
@@ -89,12 +87,10 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
     url = f'http://localhost:{server.server_port}/?context=' + 'x' * 700
     monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE', 'false')
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS', 'true')
-    monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
+    monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'auto' if carry_prior and isolated else 'playwright')
     monkeypatch.setenv('NULLION_BROWSER_USE_SANDBOX', 'false')
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
     monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *a, **kw: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *a, **kw: None)
     report = {'goal_status': 'partial', 'next_action': 'report', 'observations': [
         {'label': 'Sedan A total', 'value': '$80', 'source_url': url, 'quote': '$80 Total'},
         {'label': 'Sedan B total', 'value': '$88', 'source_url': url, 'quote': '$88 Total'}], 'unknowns': ['Fuel type', 'After-hours return'], 'blocker': None}
@@ -151,7 +147,8 @@ def test_visual_browser_task_delivers_observations_and_png_through_real_chat(
                                 tool, value = 'inspect_browser_evidence', {
                                     "source_id": 0, "queries": ["Sedan A", "Sedan B"]}
                             else:
-                                captured = state['prior']['inspected_capture']
+                                captured = state['page']
+                                assert 'inspected_capture' not in state['prior']
                                 assert captured['source_id'] == 0
                                 assert [row['query'] for row in captured['query_matches']] == ['Sedan A', 'Sedan B']
                                 if batch_page_query:
@@ -352,13 +349,12 @@ def test_plain_chat_never_enters_slow_optional_browser_agent(tmp_path, monkeypat
     from nullion.plugins.browser_plugin import browser_use_adapter
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
-    async def slow_dependency(*args, **kwargs):
+    from nullion.plugins.browser_plugin import browser_use_worker
+    def slow_dependency(*args, **kwargs):
         time.sleep(3)
         pytest.fail('Plain chat loaded the optional browser agent')
-    monkeypatch.setattr(browser_use_adapter, 'run_browser_task', slow_dependency)
+    monkeypatch.setattr(browser_use_worker, 'run_isolated_browser_task', slow_dependency)
     monkeypatch.setattr(browser_use_adapter, 'browser_use_available', lambda: True)
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *a, **kw: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *a, **kw: None)
     class Model:
         calls = 0
         def create(self, **kwargs):
@@ -400,7 +396,7 @@ def test_remote_browser_resource_lease_excludes_overlapping_workers(tmp_path, mo
 @pytest.mark.parametrize("crowded", [False, True, 'stalled'])
 def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monkeypatch, crowded):
     """Follow an observed cross-origin link or preserve an unavailable shared session."""
-    pytest.importorskip("stagehand")
+    pytest.importorskip("crawl4ai")
     worker_python = sys.executable
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
@@ -432,7 +428,6 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
     monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE', 'false')
     monkeypatch.delenv('NULLION_BROWSER_ALLOWED_DOMAINS', raising=False)
     monkeypatch.delenv('NULLION_BROWSER_USE_CDP_URL', raising=False)
-    monkeypatch.delenv('NULLION_STAGEHAND_CDP_URL', raising=False)
     monkeypatch.setenv('NULLION_HOME', str(tmp_path / 'state'))
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS', 'true')
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
@@ -449,16 +444,13 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
         def create(self, **kwargs):
             self.calls += 1
             if self.calls == 1:
-                context = "\n".join(part["text"] for message in kwargs["messages"]
-                    if isinstance(message["content"], list) for part in message["content"] if part["type"] == "text")
-                target = re.search(r"\[([0-9]+-[0-9]+)\][^\n]*link[^\n]*Autre source", context)
-                assert target, context[-3000:]
-                name = "stagehand_action"
-                schema = kwargs["tools"][0]["input_schema"]
-                key, = schema["properties"]
-                fields = schema["properties"][key]["items"]["required"]
-                action = {"elementId": target[1], "description": "Autre source", "method": "click", "arguments": []}
-                value = {key: [{field: action[field] for field in fields}]}
+                from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+
+                raw = kwargs["messages"][1]["content"].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1]
+                controls, _ = json.JSONDecoder().raw_decode(raw.lstrip())
+                target, = [row["target"] for row in controls if row["name"] == "Autre source"]
+                name = "browser_control_action"
+                value = {"target": target, "method": "click", "arguments": []}
             else:
                 last = kwargs["messages"][-1]["content"]
                 start = last.index('{"page":')
@@ -477,11 +469,11 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
             listener.bind(('127.0.0.1', 0))
             cdp_port = listener.getsockname()[1]
         playwright = owned_resources.enter_context(sync_playwright())
-        browser = playwright.chromium.launch(headless=True, args=[f'--remote-debugging-port={cdp_port}'])
-        owned_resources.callback(browser.close)
-        context = browser.new_context()
-        pages = [context.new_page() for _ in range(55)]
-        monkeypatch.setenv('NULLION_STAGEHAND_CDP_URL', f'http://127.0.0.1:{cdp_port}')
+        context = playwright.chromium.launch_persistent_context(
+            tmp_path / 'crowded-profile', headless=True, args=[f'--remote-debugging-port={cdp_port}'])
+        owned_resources.callback(context.close)
+        pages = [*context.pages, *(context.new_page() for _ in range(54))]
+        monkeypatch.setenv('NULLION_BROWSER_USE_CDP_URL', f'http://127.0.0.1:{cdp_port}')
     elif crowded=='stalled':
         from websockets.sync.server import serve
         def unresponsive(connection):
@@ -491,19 +483,17 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
         cdp_server=owned_resources.enter_context(serve(unresponsive,'127.0.0.1',0))
         threading.Thread(target=cdp_server.serve_forever,daemon=True).start()
         cdp_socket_url=f'ws://127.0.0.1:{cdp_server.socket.getsockname()[1]}/devtools/browser/stalled'
-        monkeypatch.setenv('NULLION_STAGEHAND_CDP_URL',f'http://127.0.0.1:{server.server_port}')
+        monkeypatch.setenv('NULLION_BROWSER_USE_CDP_URL',f'http://127.0.0.1:{server.server_port}')
     try:
         model = Model()
         result = run_isolated_browser_task(BrowserTask(task='別の情報源を調べて', url=initial, max_steps=3),
             client=model, principal_id='other-user', policy=BrowserPolicy(), timeout=60, python=worker_python)
-        if crowded:
-            assert result["failure_reason"] == "stagehand_browser_not_prepared", result
+        if crowded == "stalled":
+            assert result["failure_reason"] == "browser_connection_unavailable", result
             assert result["browser_session_recovery"]["shared_session_preserved"]
             assert result["browser_session_recovery"]["shared_browser_modified"] is False
             assert model.calls == 0
-            if crowded is True:
-                assert len(context.pages) == 55
-                assert all(not page.is_closed() and page.url == 'about:blank' for page in pages)
+            assert not result.get('continuation'), result
         else:
             assert result['observations'], json.dumps(result, ensure_ascii=False)
             assert result['observations'][0]['value'] == '19:30', result
@@ -511,6 +501,9 @@ def test_isolated_browser_can_follow_an_alternative_public_origin(tmp_path, monk
             assert result['page_url'] == alternative, result
             assert all(d['role'] == 'source' for d in result['artifact_descriptors']), result
             assert result['browser_tab_cleanup']['verified']
+            if crowded is True:
+                assert len(context.pages) == 55
+                assert all(not page.is_closed() and page.url == 'about:blank' for page in pages)
     finally:
         owned_resources.close()
         server.shutdown()

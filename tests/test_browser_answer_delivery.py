@@ -1,7 +1,6 @@
 """Browser observations must not become a second answer-verification gate."""
 import pytest
 
-from nullion.agent_orchestrator import _completion_review_required
 from nullion.response_sanitizer import sanitize_user_visible_reply
 from nullion.tools import ToolResult
 
@@ -15,7 +14,6 @@ from nullion.tools import ToolResult
 def test_browser_answer_does_not_require_assertion_bound_records(reply, output):
     results = [ToolResult('read', 'browser_extract_text', 'completed', output)]
     assert sanitize_user_visible_reply(user_message='ข้อมูลล่าสุด', reply=reply, tool_results=results) == reply
-    assert not _completion_review_required({}, tool_results=results)
 
 
 def test_failed_optional_assertion_does_not_discard_other_results():
@@ -23,14 +21,12 @@ def test_failed_optional_assertion_does_not_discard_other_results():
                ToolResult('check', 'browser_assert_page_state', 'completed', {'verified': False, 'result': {'ok': False}})]
     reply = 'Service opens at 10:00. I could not confirm availability.'
     assert sanitize_user_visible_reply(user_message=None, reply=reply, tool_results=results) == reply
-    assert not _completion_review_required({}, tool_results=results)
 
 
 def test_actual_browser_failure_remains_visible_without_verification_retry():
     results = [ToolResult('nav', 'browser_navigate', 'failed', {}, error='Connection refused')]
     reply = 'The page could not be opened: connection refused.'
     assert sanitize_user_visible_reply(user_message=None, reply=reply, tool_results=results) == reply
-    assert not _completion_review_required({}, tool_results=results)
 
 
 def test_successful_navigation_does_not_replace_a_mixed_source_summary():
@@ -48,7 +44,7 @@ def test_browser_result_removal_preserves_raw_payload_and_path_protection():
 
 @pytest.mark.parametrize('sessions', [('workspace-a',), ('workspace-a', 'workspace-b')])
 def test_terminal_delivery_does_not_reopen_or_revalidate_browser_sessions(sessions):
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
     from nullion.tools import ToolRegistry
 
     observations = []
@@ -128,7 +124,7 @@ def test_completed_scope_requirement_does_not_force_optional_browser_continuatio
 @pytest.mark.parametrize('tool_name', ['browser_extract_items', 'browser_extract_detail', 'browser_run_js'])
 def test_browser_observations_are_not_reduced_to_eight_item_repair_sample(tool_name):
     import json
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     output = {'items': [{'title': f'Record {i}', 'url': 'https://example.test/' + ('x' * 550) + str(i),
                          'nested': {'value': i}} for i in range(20)], 'item_count': 20}
     result = ToolResult('collection', tool_name, 'completed', output)

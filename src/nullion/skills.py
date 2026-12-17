@@ -39,6 +39,12 @@ class SkillWorkflowSignal:
     recorded_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class BrowserSkillSource:
+    owner: str
+    start_url: str
+
+
 @dataclass(slots=True)
 class SkillRecord:
     skill_id: str
@@ -52,10 +58,12 @@ class SkillRecord:
     revision: int = 1
     revision_history: list[SkillRevision] = field(default_factory=list)
     workflow_signals: list[SkillWorkflowSignal] = field(default_factory=list)
+    browser_source: BrowserSkillSource | None = None
 
 
 __all__ = [
     "SKILL_WRITE_DELETE_CONSENT_STEP",
+    "BrowserSkillSource",
     "SkillRecord",
     "SkillRevision",
     "SkillWorkflowSignal",

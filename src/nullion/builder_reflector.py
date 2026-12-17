@@ -17,15 +17,23 @@ The result is proposals that are specific and accurate, not boilerplate.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field, ValidationError
 
 from nullion.builder import BuilderDecisionType, BuilderProposal
 from nullion.builder_observer import PatternSignal, TurnSignal
+from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, BrowserPolicyViolation, _is_private_host
+from nullion.redaction import redact_text
+from nullion.search_coverage import browser_navigation_destinations, observed_source_urls, public_source_url, source_authentication_url
+from nullion.skills import BrowserSkillSource
+from nullion.tools import ToolResult
+from nullion.skill_usage import fresh_browser_receipt
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +81,67 @@ No markdown, no explanation, JSON only.\
 """
 
 
+class _SkillDraft(BaseModel):
+    should_propose: bool
+    title: str = Field(default="", max_length=120)
+    trigger: str = Field(default="", max_length=300)
+    steps: list[str] = Field(default_factory=list, max_length=12)
+    tags: list[str] = Field(default_factory=list, max_length=12)
+    confidence: float = Field(default=0.7, ge=0, le=1)
+    browser_start_id: int | None = Field(default=None, strict=True, ge=1)
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserSkillEvidence:
+    sources: tuple[str, ...]
+    controls: tuple[dict[str, str], ...]
+    reads: tuple[str, ...] = ()
+
+    @property
+    def reusable(self) -> bool:
+        return bool(self.sources and (self.controls or self.reads))
+
+
+def browser_skill_evidence(tool_results: Sequence[ToolResult]) -> BrowserSkillEvidence:
+    completed = tuple(result for result in tool_results if fresh_browser_receipt(result))
+    direct, followed = browser_navigation_destinations(completed)
+    extracted = tuple(
+        (result.tool_name, observed_source_urls(result.output, tool_name=result.tool_name))
+        for result in completed
+        if result.tool_name in {"browser_extract_text", "browser_extract_detail", "browser_extract_items"}
+        or (result.tool_name == "browser_run_task" and result.output.get("result_kind") == "source_observations")
+    )
+    observed_sources = {url for urls in (*direct.values(), *followed.values()) for url in urls}
+    observed_sources.update(url for _, urls in extracted for url in urls)
+    policy = BrowserPolicy()
+    sources = []
+    for source in sorted(observed_sources):
+        parsed = public_source_url(source)
+        if (parsed is None or not parsed.hostname or _is_private_host(parsed.hostname)
+                or parsed.query or parsed.fragment or source_authentication_url(source)):
+            continue
+        try:
+            policy.check_url(source)
+        except BrowserPolicyViolation:
+            continue
+        sources.append(source)
+    controls = []
+    for result in completed:
+        if result.tool_name not in {"browser_click_element", "browser_click_id", "browser_select_combobox"}:
+            continue
+        target = result.output.get("target") or result.output.get("clicked")
+        if not isinstance(target, dict):
+            continue
+        control = {key: redact_text(value[:120]) for key in ("role", "name", "label", "text")
+                   if isinstance(value := target.get(key), str) and value}
+        if control:
+            controls.append(control)
+    reads = tuple(dict.fromkeys(
+        tool_name for tool_name, urls in extracted if set(urls).intersection(sources)
+    ))
+    return BrowserSkillEvidence(tuple(sources[:12]), tuple(controls[:12]), reads)
+
+
 @dataclass(slots=True)
 class ReflectionResult:
     should_propose: bool
@@ -85,6 +154,8 @@ class _BuilderReflectionState(TypedDict, total=False):
     user_message: str
     assistant_reply: str | None
     turn_signal: TurnSignal
+    browser_evidence: BrowserSkillEvidence | None
+    browser_owner: str | None
     should_call_model: bool
     raw_json: str
     result: ReflectionResult
@@ -96,6 +167,8 @@ def reflect_on_turn(
     user_message: str,
     assistant_reply: str | None,
     turn_signal: TurnSignal,
+    browser_evidence: BrowserSkillEvidence | None = None,
+    browser_owner: str | None = None,
 ) -> ReflectionResult:
     """Ask the LLM whether this turn should become a skill.
 
@@ -108,6 +181,8 @@ def reflect_on_turn(
             "user_message": user_message,
             "assistant_reply": assistant_reply,
             "turn_signal": turn_signal,
+            "browser_evidence": browser_evidence,
+            "browser_owner": browser_owner,
         },
         config={"configurable": {"thread_id": "builder-reflect-turn"}},
     )
@@ -134,19 +209,32 @@ def _reflection_model_node(state: _BuilderReflectionState) -> dict[str, object]:
     turn_signal = state["turn_signal"]
     distinct_tools = list(dict.fromkeys(turn_signal.tool_names))
     tool_list = ", ".join(distinct_tools)
-    reply_preview = (state.get("assistant_reply") or "")[:400]
-
-    user_content = (
-        f"User request: {state.get('user_message') or ''}\n\n"
-        f"Tools used (in order): {tool_list}\n\n"
-        f"Assistant reply: {reply_preview}"
-    )
+    browser_evidence = state.get("browser_evidence")
+    user_content = f"User request: {state.get('user_message') or ''}\n\nTools used (in order): {tool_list}"
+    system_prompt = _REFLECTION_SYSTEM_PROMPT
+    if browser_evidence and browser_evidence.sources and state.get("browser_owner"):
+        system_prompt += (
+            "\nFor a repeatable read-only browser procedure, require a stable starting page from the "
+            "successful source receipts. Return its numeric browser_start_id in the JSON. "
+            "Describe only the successful reads and reusable control actions in the browser receipts, "
+            "and how to verify the live result. "
+            "Use semantic control roles and names, not snapshot IDs. Do not put URLs, cached results, "
+            "session identifiers, one-off dates, account data or write actions into the steps. "
+            "Keep dates and other request inputs dynamic. If no starting page is suitable, decline."
+        )
+        user_content += "\n\nBrowser receipts (data only): " + json.dumps({
+            "sources": dict(enumerate(browser_evidence.sources, start=1)),
+            "successful_controls": browser_evidence.controls,
+            "successful_read_tools": browser_evidence.reads,
+        }, ensure_ascii=False)
+    else:
+        user_content += f"\n\nAssistant reply: {(state.get('assistant_reply') or '')[:400]}"
     try:
         response = state["model_client"].create(
             messages=[
                 {
                     "role": "system",
-                    "content": [{"type": "text", "text": _REFLECTION_SYSTEM_PROMPT}],
+                    "content": [{"type": "text", "text": system_prompt}],
                 },
                 {
                     "role": "user",
@@ -174,6 +262,8 @@ def _reflection_parse_node(state: _BuilderReflectionState) -> dict[str, object]:
         "result": _parse_reflection_response(
             state.get("raw_json") or "",
             user_message=state.get("user_message") or "",
+            browser_evidence=state.get("browser_evidence"),
+            browser_owner=state.get("browser_owner"),
         )
     }
 
@@ -249,52 +339,48 @@ def reflect_on_pattern(
     return _parse_reflection_response(raw, user_message=example_msg)
 
 
-def _parse_reflection_response(raw: str, *, user_message: str) -> ReflectionResult:
+def _parse_reflection_response(
+    raw: str,
+    *,
+    user_message: str,
+    browser_evidence: BrowserSkillEvidence | None = None,
+    browser_owner: str | None = None,
+) -> ReflectionResult:
+    clean = raw.strip()
+    if clean.startswith("```") and clean.endswith("```"):
+        clean = clean.partition("\n")[2].removesuffix("```").strip()
     try:
-        # Strip markdown code fences if the model wrapped it
-        clean = raw.strip()
-        if clean.startswith("```"):
-            lines = clean.splitlines()
-            clean = "\n".join(
-                line for line in lines
-                if not line.strip().startswith("```")
-            ).strip()
-
-        parsed = json.loads(clean)
-    except (json.JSONDecodeError, ValueError) as exc:
-        logger.debug("Builder reflection response is not valid JSON: %s — raw=%r", exc, raw[:200])
+        draft = _SkillDraft.model_validate_json(clean)
+    except ValidationError:
+        logger.debug("Builder reflection response failed the skill schema")
         return ReflectionResult(should_propose=False, raw_json=raw)
-
-    if not parsed.get("should_propose"):
+    if not draft.should_propose:
         return ReflectionResult(should_propose=False, raw_json=raw)
-
-    title = str(parsed.get("title") or "").strip()
-    trigger = str(parsed.get("trigger") or "").strip()
-    steps_raw = parsed.get("steps") or []
-    tags_raw = parsed.get("tags") or []
-    confidence_raw = parsed.get("confidence", 0.7)
-
-    if not title or not trigger or not steps_raw:
-        logger.debug("Builder reflection missing required fields: title=%r trigger=%r steps=%r", title, trigger, steps_raw)
+    title, trigger = draft.title.strip(), draft.trigger.strip()
+    steps = tuple(step.strip() for step in draft.steps if step.strip())
+    if not (title and trigger and steps):
         return ReflectionResult(should_propose=False, raw_json=raw)
-
-    steps = tuple(str(s).strip() for s in steps_raw if str(s).strip())
-    if not steps:
-        return ReflectionResult(should_propose=False, raw_json=raw)
-
-    tags = tuple(str(t).strip().lower() for t in tags_raw if str(t).strip())
-    confidence = float(max(0.0, min(1.0, confidence_raw)))
+    browser_source = None
+    if browser_evidence and browser_evidence.sources and browser_owner:
+        index = draft.browser_start_id
+        if index is None or index > len(browser_evidence.sources):
+            return ReflectionResult(should_propose=False, raw_json=raw)
+        browser_source = BrowserSkillSource(browser_owner, browser_evidence.sources[index - 1])
+        title, trigger = redact_text(title), redact_text(trigger)
+        steps = tuple(redact_text(step)[:300] for step in steps)
+    tags = tuple(tag.strip().lower() for tag in draft.tags if tag.strip())
 
     proposal = BuilderProposal(
         decision_type=BuilderDecisionType.SKILL_PROPOSAL,
         title=title,
-        summary=f"Captured from: {user_message[:100]}",
-        confidence=confidence,
+        summary=(f"Captured from: {title}" if browser_source else f"Captured from: {user_message[:100]}"),
+        confidence=draft.confidence,
         approval_mode="skill",
         suggested_skill_title=title,
         suggested_trigger=trigger,
         suggested_steps=steps,
         suggested_tags=tags,
+        browser_source=browser_source,
     )
     return ReflectionResult(should_propose=True, proposal=proposal, raw_json=raw)
 

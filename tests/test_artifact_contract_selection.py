@@ -214,7 +214,7 @@ def test_artifact_creation_can_retry_without_deletion_but_never_bypasses_approva
 
 
 def test_source_step_handoff_is_bounded_and_excludes_non_source_state_and_credentials():
-    from nullion.agent_orchestrator import _prior_source_step_context
+    from nullion.agent_turn.execution import _prior_source_step_context
     from nullion.tools import ToolResult
     source=ToolResult('source','any_external_adapter','completed',{
         'result_kind':'source_observations','report_status':'blocked','goal_status':'blocked',
@@ -230,7 +230,7 @@ def test_source_step_handoff_is_bounded_and_excludes_non_source_state_and_creden
 
 
 def test_source_handoff_retains_public_search_candidates_as_discovery_only():
-    from nullion.agent_orchestrator import _prior_source_step_context
+    from nullion.agent_turn.execution import _prior_source_step_context
     from nullion.tools import ToolInvocation,_build_web_search_handler
     handler=_build_web_search_handler(lambda query,limit:[{'url':'https://example.org/park','title':'公園',
         'snippet':'A public park source with travel details.'}])
@@ -243,7 +243,7 @@ def test_source_handoff_retains_public_search_candidates_as_discovery_only():
 
 @pytest.mark.parametrize("url",["https://[", "https://[invalid]", "http:///missing-host", "https://example.org:invalid/", "https://user:pass@example.org/"])
 def test_malformed_external_source_urls_cannot_crash_or_leak_into_handoff(url):
-    from nullion.agent_orchestrator import _prior_source_step_context
+    from nullion.agent_turn.execution import _prior_source_step_context
     from nullion.tools import ToolResult
     source=ToolResult("source","external","completed",{"result_kind":"source_observations",
         "page_url":url,"observations":{},"unknowns":{},"sources":[{"url":"https://example.org/valid"}]})
@@ -255,7 +255,7 @@ def test_malformed_external_source_urls_cannot_crash_or_leak_into_handoff(url):
 
 
 def test_repair_scope_does_not_exclude_a_previously_produced_sibling(tmp_path):
-    from nullion.agent_orchestrator import _required_attachment_extensions_from_turn_state
+    from nullion.agent_turn.artifacts import _required_attachment_extensions_from_turn_state
     from nullion.tools import ToolResult
 
     output = tmp_path / "report.pdf"
@@ -290,7 +290,8 @@ def test_prepared_zip_counts_only_for_its_exact_linked_report(tmp_path):
 
 
 def test_typed_html_variant_repair_can_finish_after_research_budget():
-    from nullion.agent_orchestrator import _FocusedRecoveryToolRegistry, _artifact_packaging_recovery_active
+    from nullion.agent_turn.recovery import _FocusedRecoveryToolRegistry
+    from nullion.agent_turn.selection import _artifact_packaging_recovery_active
     from nullion.tools import ToolRegistry
 
     registry = _FocusedRecoveryToolRegistry(ToolRegistry(), {"request_tool_scope", "file_patch", "archive_create"})

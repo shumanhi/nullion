@@ -120,24 +120,25 @@ class WarmAgentPool:
 
     async def start(self) -> None:
         """Initialise the pool to min_size and start the maintenance loop."""
-        self._running = True
-        client = self._shared_client or await SharedResources.get_client()
         async with self._lock:
+            if self._maintain_task is not None and not self._maintain_task.done():
+                return
+            client = self._shared_client or await SharedResources.get_client()
             while len(self._pool) < self.min_size:
-                agent = _spawn_agent(client)
-                self._pool.append(agent)
-        self._available.set()
-        self._maintain_task = asyncio.create_task(self._maintain_loop(), name="warm-pool-maintain")
+                self._pool.append(_spawn_agent(client))
+            self._available.set()
+            self._running = True
+            self._maintain_task = asyncio.create_task(self._maintain_loop(), name="warm-pool-maintain")
         logger.debug("WarmAgentPool: started with %d agents", len(self._pool))
 
     async def stop(self) -> None:
-        self._running = False
-        if self._maintain_task is not None:
-            self._maintain_task.cancel()
-            try:
-                await self._maintain_task
-            except asyncio.CancelledError:
-                pass
+        async with self._lock:
+            self._running = False
+            task, self._maintain_task = self._maintain_task, None
+            if task is not None:
+                task.cancel()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
 
     # ── Acquire / Release ──────────────────────────────────────────────────
 

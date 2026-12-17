@@ -22,7 +22,6 @@ from nullion.plugins.browser_plugin.browser_session import BrowserScreenshotResu
 from nullion.plugins.browser_plugin.browser_tools import (
     BrowserTools,
     _browser_assert_page_state_script,
-    _browser_extract_detail_script,
     _browser_extract_items_script,
     _browser_type_id_script,
     _run,
@@ -61,6 +60,123 @@ def scheduled_inv(
             "browser_session_scope": scope,
         },
     )
+
+
+@pytest.mark.parametrize(("session", "context_session", "requested_limit", "expected"), [
+    (None, None, None, 50000),
+    ("default", None, 20000, 20000),
+    ("signed-in", None, None, 16000),
+    (None, "signed-in", None, 16000),
+])
+def test_long_public_capture_preserves_named_sessions_and_explicit_limits(
+        session, context_session, requested_limit, expected):
+    from nullion.plugins.browser_plugin.browser_reads import _page_read_batch_for_invocation
+
+    page = {"url": "https://example.test/reference", "read_kind": "text"}
+    if requested_limit is not None:
+        page["max_text_chars"] = requested_limit
+    invocation = ToolInvocation("read", "browser_read_pages", "operator",
+        {"pages": [page], "session_id": session},
+        flow_context={"_public_research_page_read": True, "browser_session_id": context_session})
+    assert _page_read_batch_for_invocation(invocation).pages[0].max_text_chars == expected
+
+
+def test_page_reuse_keeps_reconnect_choice_and_does_not_revive_newer_failed_capture():
+    from nullion.plugins.browser_plugin.backends.session_recovery import BrowserRecoveryRequired
+    from nullion.plugins.browser_plugin.browser_reads import read_pages, reusable_text_pages
+
+    class Backend:
+        failed = set()
+        reconnect = set()
+        empty = set()
+        urls = {}
+        fail_after_first = set()
+        attempted = set()
+
+        async def navigate(self, session, url):
+            if url in self.reconnect:
+                raise BrowserRecoveryRequired()
+            if url in self.failed or url in self.fail_after_first and url in self.attempted:
+                raise TimeoutError()
+            self.attempted.add(url)
+            self.urls[session] = url
+
+        async def run_js(self, session, script):
+            url = self.urls[session]
+            if script == '() => location.href':
+                return url
+            return {'url': url, 'text': '' if url in self.empty else '現在の記録を確認しました。', 'links': [],
+                    'link_coverage': {'scope_found': True}}
+
+        async def close_session(self, session):
+            self.urls.pop(session, None)
+
+    owner = BrowserTools(backend=Backend(), pool=BrowserSessionPool(), policy=BrowserPolicy())
+    a, b = ('https://example.test/excerpt-a', 'https://example.test/excerpt-b')
+
+    def request(identity, urls, *, independent=True):
+        return ToolInvocation(identity, 'browser_read_pages', 'operator', {
+            'pages': [{'url': url, 'read_kind': 'text'} for url in urls], 'independent_pages': independent},
+            capsule_id='same-request')
+
+    first = read_pages(owner, request('first', [a, b]))
+    assert first.status == 'completed'
+    owner._backend.reconnect = {b}
+    reconnect = request('reconnect', [a, b], independent=True)
+    # Explicitly retain just A so B exercises the native reconnect contract.
+    only_a = read_pages(owner, request('only-a', [a]))
+    reconnect.read_batch_reuse = reusable_text_pages(owner, reconnect, [only_a])
+    assert set(reconnect.read_batch_reuse.pages) == {0}
+    failed = read_pages(owner, reconnect)
+    assert failed.status == 'failed' and failed.output['requires_user_choice'] is True
+    assert len(failed.output['recovery_options']) == 2 and failed.output['documents'][0]['url'] == a
+
+    owner._backend.reconnect = set()
+    owner._backend.failed = {a}
+    ordered = read_pages(owner, request('ordered', [a, b], independent=False))
+    assert [page['status'] for page in ordered.output['pages']] == ['failed', 'completed']
+    later = reusable_text_pages(owner, request('later', [a, b]), [first, ordered])
+    assert set(later.pages) == {1} and later.pages[1]['reused_from']['invocation_id'] == 'ordered'
+
+    queried = request('queried', [b])
+    queried.arguments['pages'][0]['research_query'] = '現在の記録'
+    assert reusable_text_pages(owner, queried, [first]) is None
+
+    owner._backend.failed = set()
+    owner._backend.attempted.clear()
+    owner._backend.fail_after_first = {a}
+    repeat = read_pages(owner, request('repeat-ordered', [a, a], independent=False))
+    assert [page['status'] for page in repeat.output['pages']] == ['completed', 'failed']
+    assert reusable_text_pages(owner, request('after-repeat', [a]), [first, repeat]) is None
+
+
+    # An empty capture can save an identical reread, but cannot verify a source
+    # or satisfy a deliberate retry with a rendered-content wait.
+    from nullion.search_coverage import observed_source_urls
+
+    owner._backend.fail_after_first.clear()
+    owner._backend.empty = {a}
+    empty = read_pages(owner, request('empty', [a]))
+    assert empty.status == 'completed' and observed_source_urls(empty.output) == ()
+    repeated_empty = reusable_text_pages(owner, request('repeated-empty', [a]), [empty])
+    assert set(repeated_empty.pages) == {0}
+    retry = request('wait-for-content', [a])
+    retry.arguments['pages'][0]['ready_selector'] = 'article'
+    assert reusable_text_pages(owner, retry, [empty]) is None
+
+    public = request('empty-public', [a])
+    public.flow_context = {'_public_research_page_read': True, 'browser_session_id': 'public-session'}
+    failed = read_pages(owner, public)
+    assert failed.status == 'failed'
+    assert reusable_text_pages(owner, request('ordinary', [a]), [failed]) is None
+    retry.flow_context = public.flow_context
+    assert reusable_text_pages(owner, retry, [failed]) is None
+    reused = reusable_text_pages(owner, public, [failed])
+    assert reused is not None, failed.output
+    assert reused.pages[0]["failure_reason"] == "source_empty"
+    assert 'data' not in reused.pages[0]
+    failed.output['pages'][0]['page_url'] = b
+    assert reusable_text_pages(owner, public, [failed]) is None
 
 
 def _new_playwright_backend_or_skip(monkeypatch, session_id: str = "playwright-availability"):
@@ -803,6 +919,7 @@ def test_browser_tools_cover_success_failure_and_cleanup(monkeypatch, tmp_path) 
     extracted_items = tools.browser_extract_items(inv("browser_extract_items", {"max_items": 5, "session_id": "s1"}))
     assert extracted_items.output["item_count"] == 1
     assert extracted_items.output["items"][0]["url"] == "https://example.com/item/1"
+    assert extracted_items.output["items"][0]["source_page_url"] == extracted_items.output["page"]["url"]
     assert extracted_items.output["items"][0]["image_url"] == "https://example.com/item/1.png"
     extracted_detail = tools.browser_extract_detail(
         inv("browser_extract_detail", {"selector": "#detail", "session_id": "s1"})
@@ -865,6 +982,29 @@ def test_browser_tools_cover_success_failure_and_cleanup(monkeypatch, tmp_path) 
     tools.browser_navigate(inv("browser_navigate", {"url": "https://example.com", "session_id": "s3"}, capsule_id="scope-b"))
     tools.close_tracked_sessions()
     assert backend.closed[-2:] == ["s2", "s3"]
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("include_links", [False, True])
+def test_text_extraction_preserves_title_and_complete_heading_coverage(live, include_links):
+    class TextBackend(CompleteBackend):
+        async def run_js(self, session_id, script):
+            return {"url": "https://example.com/", "document_title": "予約案内", "text": "本文",
+                    "headings": [], "heading_coverage": {"scope_found": True, "observed_count": 0,
+                        "returned_count": 0, "truncated": False},
+                    "links": [{"text": "詳細", "url": "https://example.com/info"}]}
+
+    browser = BrowserTools(backend=TextBackend(), pool=BrowserSessionPool(), policy=BrowserPolicy())
+    invocation = ToolInvocation("read", "browser_extract_text", "web:test",
+                                {"session_id": "s1", "include_links": include_links},
+                                flow_context={"prepare_live_observation": live})
+    result = browser.browser_extract_text(invocation)
+    assert result.status == "completed"
+    assert result.output["document_title"] == "予約案内"
+    assert result.output["headings"] == []
+    assert result.output["heading_coverage"] == {
+        "scope_found": True, "observed_count": 0, "returned_count": 0, "truncated": False}
+    assert ("links" in result.output) is include_links
 
 
 def test_browser_script_syntax_error_offers_native_recovery_in_the_same_session():
@@ -1865,6 +2005,9 @@ def test_registered_browser_tools_expose_required_argument_schemas(monkeypatch) 
 
     definitions = {definition["name"]: definition["input_schema"] for definition in registry.list_tool_definitions()}
 
+    read_pages = next(tool for tool in registry.list_tool_definitions() if tool["name"] == "browser_read_pages")
+    assert "observed link label" in read_pages["description"]
+    assert "Headings and plain text are not links" in read_pages["description"]
     assert definitions["browser_click"]["required"] == ["selector"]
     assert definitions["browser_click_element"]["required"] == []
     assert definitions["browser_click_id"]["required"] == ["element_id"]
@@ -4413,6 +4556,14 @@ def test_browser_extract_detail_reports_schema_offer_visual_conflict(monkeypatch
         _run(backend.shutdown())
 
 
+async def _load_product_fixture(backend, session_id, html):
+    # Use a real web origin for the detail URL contract without network access.
+    page = await backend._get_page(session_id)
+    url = "https://example.com/product"
+    await page.route(url, lambda route: route.fulfill(content_type="text/html", body=html))
+    await backend.navigate(session_id, url)
+
+
 def test_browser_extract_detail_pairs_schema_price_with_owned_currency(monkeypatch) -> None:
     backend = _new_playwright_backend_or_skip(monkeypatch)
     tools = BrowserTools(backend=backend, pool=BrowserSessionPool(), policy=BrowserPolicy())
@@ -4430,7 +4581,7 @@ def test_browser_extract_detail_pairs_schema_price_with_owned_currency(monkeypat
     """
     session_id = "schema-owned-currency"
     try:
-        _run(backend.navigate(session_id, "data:text/html," + quote(html)))
+        _run(_load_product_fixture(backend, session_id, html))
         result = tools.browser_extract_detail(
             inv("browser_extract_detail", {"session_id": session_id, "selector": "#detail"})
         )
@@ -5437,7 +5588,7 @@ def test_browser_extract_detail_does_not_borrow_nested_schema_currency(monkeypat
     """
     session_id = "nested-schema-currency-owner"
     try:
-        _run(backend.navigate(session_id, "data:text/html," + quote(html)))
+        _run(_load_product_fixture(backend, session_id, html))
         result = tools.browser_extract_detail(
             inv("browser_extract_detail", {"session_id": session_id, "selector": "#detail"})
         )
@@ -7797,7 +7948,7 @@ def test_semantic_role_with_text_keeps_the_supplied_target_name(module,label):
     from types import SimpleNamespace
     calls=[]
     page=SimpleNamespace(get_by_role=lambda role,**kw:calls.append((role,kw)) or 'selected')
-    assert module._base_locator_for_target(page,{'role':'link','text':label})=='selected'
+    assert _run(module._candidate_locators_for_target(page, {'role': 'link', 'text': label})) == ['selected']
     assert calls==[('link',{'name':label})]
 
 
@@ -7856,3 +8007,258 @@ def test_scoped_combobox_cannot_jump_from_its_only_tab_to_the_shared_user_tab():
 
     assert result.output["executed"] is False
     assert result.output["recovery"]["argument_constraints"]["session_id"]["enum"] == ["owned-tab"]
+
+
+@pytest.mark.parametrize('case', ['paired', 'unpaired', 'hidden', 'disabled', 'late_display'])
+def test_snapshot_owned_transparent_select_requires_a_rendered_label(monkeypatch, case):
+    from nullion.plugins.browser_plugin.browser_tools import _browser_snapshot_script
+
+    backend = _new_playwright_backend_or_skip(monkeypatch)
+    tools = BrowserTools(backend=backend, pool=BrowserSessionPool(), policy=BrowserPolicy())
+    label = '18 Uhr' if case != 'unpaired' else 'Separater Text'
+    guard = {'hidden': 'aria-hidden="true"', 'disabled': 'disabled'}.get(case, '')
+    on_change = ("" if case == 'late_display' else
+                 "onchange=\"document.querySelector('span').textContent=this.selectedOptions[0].label\"")
+    html = (f'<div><span>{label}</span><select aria-label="Zeit" style="opacity:0" {guard} {on_change}>'
+            '<option value="internal-18" selected>18 Uhr</option><option value="internal-19">19 Uhr</option></select></div>')
+    try:
+        _run(backend.navigate('transparent-select', 'data:text/html,' + quote(html)))
+        snapshot = _run(backend.run_js('transparent-select', _browser_snapshot_script()))
+        control, = [row for row in snapshot['elements'] if row['tag'] == 'select']
+        result = tools.browser_select_combobox(inv('browser_select_combobox', {
+            'session_id': 'transparent-select', 'element_id': control['element_id'], 'query': '19 Uhr'}))
+        value = _run(backend.run_js('transparent-select', "document.querySelector('select').value"))
+        if case == 'paired':
+            assert result.status == 'completed' and result.output['result']['verified'] is True
+            assert result.output['result']['before_value'] == '18 Uhr'
+            assert result.output['result']['after_value'] == '19 Uhr' and value == 'internal-19'
+        elif case == 'late_display':
+            assert result.status == 'completed' and result.output['selection_status'] == 'option_activated'
+            assert result.output['result']['verified'] is False and value == 'internal-19'
+        else:
+            assert result.status == 'failed' and value == 'internal-18'
+    finally:
+        _run(backend.close_session('transparent-select'))
+        _run(backend.shutdown())
+
+
+def test_research_text_window_preserves_exact_late_passage_and_no_match_prefix():
+    from nullion.plugins.browser_plugin.browser_research import captured_text_window
+
+    fact = "Billets adultes au tarif de 30 euros."
+    text = "Informations générales. " * 3000 + "\n\n" + fact
+    result = captured_text_window(text, 1000, "billets adultes")
+    start = result["captured_text_offset"]
+    assert result["text"] == text[start:start + 1000]
+    assert result["text_length"] == len(text) and result["truncated"]
+    passage = result["research_passage_offsets"][0]
+    assert result["text"][passage["start"]:passage["end"]].strip() == fact
+    assert start + passage["start"] > 50000
+    no_match = captured_text_window(text, 1000, "inexistant")
+    assert no_match["text"] == text[:1000]
+    assert "captured_text_offset" not in no_match
+
+    boundary = "x " * 25924 + "thermodynamique à 300 K."
+    result = captured_text_window(boundary, 1000, "thermodynamique")
+    assert "thermodynamique à 300 K." in result["text"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_layout_reads_share_one_model_call_after_capturing_both_pages(monkeypatch):
+    from nullion.plugins.browser_plugin import public_page_reads
+    from nullion.plugins.browser_plugin.browser_reads import PageRead
+
+    both_captures_started = asyncio.Event()
+    captures_started = []
+
+    class Page:
+        def __init__(self, url):
+            self.url = url
+
+        async def evaluate(self, _script, _selector):
+            captures_started.append(self.url)
+            if len(captures_started) == 2:
+                both_captures_started.set()
+            await both_captures_started.wait()
+            return [{"text": "開演 19 時"}]
+
+    client = object()
+    calls = []
+
+    async def propose(selected_client, rows, goal, schema_type, timeout, details):
+        assert selected_client is client
+        calls.append(goal)
+        return object(), {}
+
+    monkeypatch.setattr(public_page_reads, "_propose_layout", propose)
+    backend = public_page_reads.PublicReadBackend(None, None, False, None, layout_client=client)
+    requests = [PageRead(url=f"https://example.test/{index}", read_kind="items",
+                         layout_goal="開演時刻を確認する") for index in range(2)]
+    for request in requests:
+        backend.tabs[request.url] = public_page_reads.ReadTab(Page(request.url))
+
+    results = await asyncio.wait_for(asyncio.gather(*(
+        backend.propose_layout(request.url, request, request.url, 2) for request in requests
+    )), timeout=1)
+
+    assert len(calls) == 1
+    assert sum(diagnostic["model_calls"] for _, diagnostic in results) == 1
+    assert sum(schema is not None for schema, _ in results) == 1
+
+
+@pytest.mark.asyncio
+async def test_pdf_bytes_stay_bound_to_the_authorized_tab_and_navigation(monkeypatch):
+    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
+
+    url = 'https://example.test/catalogue'
+    tab = ReadTab(SimpleNamespace(url=url), pdf=(url, b'%PDF-test'))
+    backend = PublicReadBackend(None, BrowserPolicy(), False, None)
+    backend.tabs['read'] = tab
+    monkeypatch.setattr('nullion.tools._extract_pdf_text', lambda data, limit, page_spans: ('資料集'[:limit], 1, False))
+    assert await backend.captured_pdf('read', url + '/other', 1) is None
+    tab.denied_navigation = True
+    assert await backend.captured_pdf('read', url, 1) is None
+    tab.denied_navigation = False
+    tab.page.url = url + '/redirect'
+    assert await backend.captured_pdf('read', url, 1) is None
+    tab.page.url = url
+    captured = await backend.captured_pdf('read', url, 1)
+    assert captured['text'] == '資料'
+    assert await backend.captured_pdf('read', url, 1) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [None, 200, 404, 410, 429, 503])
+async def test_public_navigation_reports_main_response_status(status):
+    from urllib.error import HTTPError
+    from nullion.plugins.browser_plugin.browser_tools import _browser_failure_output
+    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
+
+    url = 'https://example.test/article'
+
+    async def goto(*args, **kwargs):
+        return SimpleNamespace(status=status) if status else None
+
+    backend = PublicReadBackend(None, BrowserPolicy(), False, None)
+    backend.tabs['read'] = ReadTab(SimpleNamespace(url=url, goto=goto))
+    if status is None or status == 200:
+        await backend.navigate('read', url)
+    else:
+        with pytest.raises(HTTPError) as error:
+            await backend.navigate('read', url)
+        assert _browser_failure_output(error.value) == {'failure_reason': 'source_error', 'failure_scope': 'source', 'status_code': status}
+
+
+def test_public_section_stays_bound_to_the_original_site_and_http_status():
+    from urllib.error import HTTPError
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicyViolation
+    from nullion.plugins.browser_plugin.public_page_reads import ReadTab
+
+    page = SimpleNamespace(url="https://example.test/index", main_frame=object())
+    class Frame:
+        url = "https://example.test/guide#formats"
+    section = Frame()
+    tab = ReadTab(page, section=section)
+    assert tab.document is section
+    request = SimpleNamespace(is_navigation_request=lambda: True)
+    tab.record_response(SimpleNamespace(request=request, frame=section, url=section.url, status=404))
+    tab.record_response(SimpleNamespace(request=request, frame=Frame(), url=section.url, status=200))
+    with pytest.raises(HTTPError) as error:
+        _ = tab.document
+    assert error.value.code == 404
+    tab.record_response(SimpleNamespace(request=request, frame=section, url=section.url, status=200))
+    assert tab.document is section
+    for url in ("http://example.test/guide", "https://example.test:8000/guide", "https://other.test/guide"):
+        section.url = url
+        with pytest.raises(BrowserPolicyViolation):
+            _ = tab.document
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind, origin, waits', [
+    ('xhr', 'https://test.example', True),
+    ('fetch', 'https://test.example', True),
+    ('fetch', 'https://other.example', False),
+    ('image', 'https://test.example', False),
+])
+async def test_public_load_only_waits_for_inflight_page_data(kind, origin, waits):
+    import asyncio
+    from typing import NamedTuple
+    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
+
+    class Request(NamedTuple):
+        resource_type: str
+        url: str
+
+    async def loaded(*args, **kwargs):
+        pass
+
+    async def idle(predicate, *, timeout):
+        assert "aria-busy" in predicate and 0 < timeout <= 2000
+
+    page = SimpleNamespace(url='https://test.example/本', frames=[object()], wait_for_load_state=loaded,
+                           wait_for_function=idle)
+    backend = PublicReadBackend(None, BrowserPolicy(), False, None)
+    tab = backend.tabs['page'] = ReadTab(page)
+    request = Request(kind, origin + '/資料')
+    tab.data_started(request)
+    task = asyncio.create_task(backend.wait_for_document_load('page', 2))
+    await asyncio.sleep(0)
+    assert task.done() is (not waits)
+    # A later poll must not extend the original wait.
+    poll = Request('fetch', 'https://test.example/更新')
+    tab.data_started(poll)
+    tab.data_finished(request)
+    await asyncio.wait_for(task, .5)
+    await asyncio.wait_for(backend.wait_for_document_load('page', .01), .5)
+    tab.data_finished(poll)
+    assert not tab.pending_data
+
+
+def test_redirect_snapshot_is_batch_local_and_only_shares_compatible_successes():
+    from hypothesis import given, settings, strategies as st
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, execute_page_batch
+
+    @settings(deadline=None, max_examples=24)
+    @given(st.sampled_from(["店名", "Événement", "مطعم"]), st.sampled_from([
+        "same", "failed", "selector", "query", "scheduled", "tracker", "private", "different"]))
+    def check(label, mode):
+        class Backend:
+            calls = 0
+
+            async def navigate(self, session, url):
+                pass
+
+            async def run_js(self, session, script):
+                url = "https://example.test/catalogue"
+                if mode == "private":
+                    url = "https://localhost/catalogue"
+                if script == "() => location.href":
+                    return url
+                self.calls += 1
+                await asyncio.sleep(0)
+                if mode == "failed" and self.calls == 1:
+                    raise ValueError("capture failed")
+                return {"url": url, "text": label, "links": []}
+
+            async def close_session(self, session):
+                pass
+
+        backend = Backend()
+        pages = [dict(url="https://example.test/" + str(i), read_kind="text") for i in range(2)]
+        pages[1].update({"selector": {"selector": "main"}, "query": {"research_query": label},
+                         "different": {"max_text_chars": 1200}}.get(mode, {}))
+        batch = PageReadBatch.model_validate(dict(independent_pages=True, pages=pages))
+        context = {"_public_research_page_read": True, "scheduled_task_run": mode == "scheduled",
+                   "flow_kind": "live_tracker" if mode == "tracker" else None}
+        rows, _, _ = asyncio.run(execute_page_batch(backend, BrowserPolicy(), batch, parent_session="read",
+            invocation_id="one", reused_pages={}, allow_private=mode == "private", flow_context=context,
+            budget=10, focus_public_text=True))
+        assert [row["requested_url"] for row in rows] == [page["url"] for page in pages]
+        assert backend.calls == (1 if mode == "same" else 2), rows
+        assert sum(row.get("shared_capture", False) for row in rows) == int(mode == "same")
+        assert sum(row["status"] == "completed" for row in rows) == 2 - int(mode == "failed"), rows
+        assert any(row.get("data", {}).get("text") == label for row in rows)
+
+    check()

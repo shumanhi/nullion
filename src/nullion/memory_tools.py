@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import os
 
 from nullion.memory import UserMemoryKind, effective_memory_kind, _SECRET_OR_TOKEN_RE, memory_entries_for_owner, memory_owner_for_workspace, remember_text_fact
-from nullion.tools import ToolInvocation, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+from nullion.tools import ToolInvocation, ToolRegistryOverlay, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
 _SPECS = {
     "memory_search": ToolSpec(
@@ -28,7 +28,7 @@ _SPECS = {
 }
 
 
-class MemoryToolRegistry:
+class MemoryToolRegistry(ToolRegistryOverlay):
     def __init__(self, delegate, *, runtime, workspace_id, conversation_id, user_message=None):
         self._delegate = delegate
         self._runtime = runtime
@@ -42,27 +42,7 @@ class MemoryToolRegistry:
             user_message = getattr(turn, 'user_message', '')
         self._source_user_message = str(user_message or '')
 
-    def get_spec(self, name):
-        return _SPECS[name] if name in _SPECS else self._delegate.get_spec(name)
-
-    def list_specs(self):
-        return [*self._delegate.list_specs(), *_SPECS.values()]
-
-    def list_tool_definitions(self, *args, **kwargs):
-        definitions = list(self._delegate.list_tool_definitions(*args, **kwargs))
-        definitions.extend({"name": spec.name, "description": spec.description, "input_schema": spec.input_schema,
-                            "capability_tags": list(spec.capability_tags), "side_effect_class": spec.side_effect_class.value,
-                            "risk_level": spec.risk_level.value, "requires_approval": False} for spec in _SPECS.values())
-        return definitions
-
-    def can_invoke_tool(self, name):
-        if name in _SPECS:
-            return True
-        predicate = getattr(self._delegate, 'can_invoke_tool', None)
-        return bool(predicate(name)) if callable(predicate) else any(spec.name == name for spec in self._delegate.list_specs())
-
-    def __getattr__(self, name):
-        return getattr(self._delegate, name)
+    _extra_specs = _SPECS
 
     def invoke(self, invocation: ToolInvocation):
         if invocation.tool_name not in _SPECS:

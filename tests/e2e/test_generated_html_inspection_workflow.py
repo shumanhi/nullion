@@ -13,7 +13,8 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
 def test_generated_html_browser_inspection_is_not_new_source_research(tmp_path, monkeypatch, prompt, inspection_tool):
     from fastapi.testclient import TestClient
     from nullion import web_app, chat_store
-    from nullion.agent_orchestrator import AgentOrchestrator, _stale_artifact_extensions_after_new_evidence
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.artifacts import _stale_artifact_extensions_after_new_evidence
     from nullion.artifacts import artifact_root_for_principal
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry, ToolSpec, ToolResult, ToolRiskLevel, ToolSideEffectClass, _build_file_write_handler

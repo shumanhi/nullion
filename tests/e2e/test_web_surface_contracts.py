@@ -101,6 +101,89 @@ def test_web_chat_delivers_while_client_health_report_is_checkpointing(
     assert sum(samples) / len(samples) < 1.5, samples
 
 
+def test_full_dashboard_poll_uses_active_snapshot_while_csv_is_generated(tmp_path, monkeypatch, record_property):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    from nullion import web_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _build_file_write_handler
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    monkeypatch.setenv("NULLION_MEMORY_ENABLED", "false")
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv("NULLION_TASK_DECOMPOSITION_ENABLED", "0")
+    monkeypatch.setenv("NULLION_WEB_STATUS_CACHE_TTL_S", "0")
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    conversation = "web:status-and-csv"
+    target = artifact_root_for_principal(conversation) / "confirmed.csv"
+    registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
+    registry.register(ToolSpec("file_write", "Write requested file", ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 3, capability_tags=("local_files",),
+        produced_artifact_extensions=(".csv",)), _build_file_write_handler(tmp_path, allowed_roots=[tmp_path]))
+    started, release = threading.Event(), threading.Event()
+
+    class Model:
+        wrote_file = False
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            def call(name, arguments):
+                return {"stop_reason": "tool_use", "content": [{"type": "tool_use",
+                    "id": name + "-fixture", "name": name, "input": arguments}]}
+
+            tools = {tool["name"] for tool in kwargs.get("tools") or ()}
+            if "file_write" in tools and not self.wrote_file:
+                started.set()
+                assert release.wait(15)
+                self.wrote_file = True
+                return call("file_write", {"path": str(target), "content": "Name,Value\nCurrent,31\nApproved,17\n"})
+            if self.wrote_file:
+                return {"stop_reason": "end_turn", "content": [{"type": "text", "text": f"CSV ready.\nMEDIA:{target}"}]}
+            return call("request_tool_scope", {"capabilities": ["local_files"], "tool_names": ["file_write"],
+                "required_tool_names": ["file_write"], "artifact_deliverables": [{"role": "file", "extension": ".csv"}]})
+
+    app = web_app.create_app(runtime, AgentOrchestrator(model_client=Model()), registry)
+    original_connection = web_app.sqlite_connection
+    slow_reads = []
+
+    def slow_dashboard_checkpoint(path, *args, **kwargs):
+        if path == str(runtime.checkpoint_path) and kwargs.get("timeout") == 1 and started.is_set() and not release.is_set():
+            slow_reads.append(path)
+            time.sleep(1.3)
+        return original_connection(path, *args, **kwargs)
+
+    monkeypatch.setattr(web_app, "sqlite_connection", slow_dashboard_checkpoint)
+    elapsed = []
+    with _UvicornThread(app, _free_port()) as server, ThreadPoolExecutor(max_workers=1) as pool:
+        reply = pool.submit(httpx.post, server.base_url + "/api/chat", timeout=30, json={
+            "conversation_id": conversation, "text": "確認したデータを confirmed.csv に保存し、そのファイルだけを添付。"})
+        try:
+            assert started.wait(10)
+            for _ in range(3):
+                begin = time.monotonic()
+                status = httpx.get(server.base_url + "/api/status?full=1", timeout=4)
+                elapsed.append(time.monotonic() - begin)
+                assert status.status_code == 200 and "status_meta" in status.json()
+            assert not reply.done()
+        finally:
+            release.set()
+        result = reply.result(timeout=20)
+        assert result.status_code == 200, result.text
+        item, = result.json()["artifacts"]
+        assert item["name"] == target.name
+        downloaded = httpx.get(server.base_url + item["url"], timeout=3)
+        assert downloaded.status_code == 200
+        assert downloaded.content == b"Name,Value\nCurrent,31\nApproved,17\n"
+    record_property("status_poll_seconds", json.dumps(elapsed))
+    assert not slow_reads
+    assert sum(elapsed) / len(elapsed) < 1, elapsed
+
+
 def _write_blank_pdf(path: Path) -> None:
     from pypdf import PdfWriter
 
@@ -856,6 +939,11 @@ def test_search_provider_without_api_hot_reloads_to_headless_browser_not_direct_
     assert "web_search" not in tool_names
     assert "browser_navigate" in tool_names
     assert registered_backends[-1] == "playwright"
+    from nullion.web_research_policy import format_web_research_guidance
+
+    guidance = format_web_research_guidance(tool_registry=registry, settings=app.state.nullion_app_settings)
+    assert "Use web_search" not in guidance
+    assert "browser_navigate" in guidance
     assert config["browser_tools_available"] is True
 
 
@@ -928,6 +1016,11 @@ def test_search_provider_with_api_hot_reloads_to_search_tool_and_browser_evidenc
     assert "web_search" in tool_names
     assert "browser_navigate" in tool_names
     assert registered_backends[-1] == "playwright"
+    from nullion.web_research_policy import format_web_research_guidance
+
+    guidance = format_web_research_guidance(tool_registry=registry, settings=app.state.nullion_app_settings)
+    assert "Use web_search" in guidance
+    assert "browser_navigate" in guidance
     assert config["search_provider"] == "brave_search_provider"
     assert config["browser_tools_available"] is True
 
@@ -1143,8 +1236,6 @@ def test_web_chat_plain_turn_latency_budget(tmp_path: Path, monkeypatch: pytest.
                 reached_iteration_limit=False,
             )
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     monkeypatch.setattr(web_app, "_enforce_web_response_fulfillment", lambda runtime, **kwargs: (kwargs["reply"], True))
     monkeypatch.setattr(crons, "list_crons", lambda *args, **kwargs: [])
 
@@ -1232,8 +1323,6 @@ def test_web_chat_delivers_browser_summary_without_verification_records(
                 reached_iteration_limit=False,
             )
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime-browser-price-snippet.db")
     app = web_app.create_app(
@@ -1316,8 +1405,6 @@ def test_web_chat_scheduler_update_reply_overrides_stale_cron_listing(
                 reached_iteration_limit=False,
             )
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     monkeypatch.setattr(web_app, "_enforce_web_response_fulfillment", lambda runtime, **kwargs: (kwargs["reply"], True))
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime-cron-update-reply.db")
@@ -1402,8 +1489,6 @@ def test_web_chat_action_receipt_details_override_stale_tool_reads(
                 reached_iteration_limit=False,
             )
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     monkeypatch.setattr(web_app, "_enforce_web_response_fulfillment", lambda runtime, **kwargs: (kwargs["reply"], True))
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime-action-receipt-reply.db")
@@ -1492,8 +1577,6 @@ def test_web_chat_multiple_cron_delete_receipts_override_tool_drift(
                 reached_iteration_limit=False,
             )
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     monkeypatch.setattr(web_app, "_enforce_web_response_fulfillment", lambda runtime, **kwargs: (kwargs["reply"], True))
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime-cron-delete-receipts.db")
@@ -1593,8 +1676,6 @@ def test_web_chat_scheduler_setup_scopes_future_artifact_work_to_cron_run(
                 }
             return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Cron created."}]}
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime-scheduler-scope.db")
     registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
@@ -1661,7 +1742,9 @@ def test_web_chat_scheduler_setup_scopes_future_artifact_work_to_cron_run(
     assert 'research random websites' in jobs[0].task
     assert "couldn't attach" not in response.json()["text"]
     assert handler_calls == ["create_cron"]
-    assert model_client.visible_tools_by_call[1] == {"request_tool_scope", "list_crons", "create_cron", "chat_history_search", "memory_search"}
+    assert model_client.visible_tools_by_call[1] == {
+        "request_tool_scope", "list_crons", "create_cron", "chat_history_search", "memory_search", "PresentUserChoices",
+    }
 
 
 def test_web_chat_exposes_multiple_artifact_tools_only_after_a_structured_scope(
@@ -1693,8 +1776,6 @@ def test_web_chat_exposes_multiple_artifact_tools_only_after_a_structured_scope(
                         'tool_names':['document_create','presentation_create','spreadsheet_create','pdf_create','file_write']}}]}
             return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Ready to create the pack."}]}
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime-web-multi-artifact-scope.db")
     registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
@@ -1818,8 +1899,6 @@ def test_web_chat_bulk_cron_run_reply_overrides_stale_cron_listing(
                 reached_iteration_limit=False,
             )
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     monkeypatch.setattr(web_app, "_enforce_web_response_fulfillment", lambda runtime, **kwargs: (kwargs["reply"], True))
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime-bulk-cron-run-reply.db")
@@ -1877,8 +1956,6 @@ def test_web_startup_runs_chat_warmup_without_blocking_first_request(tmp_path: P
             )
 
     monkeypatch.setattr(startup_warmup, "run_chat_startup_warmup", fake_run)
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     monkeypatch.setattr(web_app, "_enforce_web_response_fulfillment", lambda runtime, **kwargs: (kwargs["reply"], True))
 
     app = web_app.create_app(runtime, orchestrator=InstantOrchestrator(), registry=registry)
@@ -1891,14 +1968,55 @@ def test_web_startup_runs_chat_warmup_without_blocking_first_request(tmp_path: P
     assert response.json()["text"] == "hello"
     assert warmed and warmed[0]["surface"] == "web"
     assert warmed[0]["principal_ids"] == ("web:admin",)
-    context_warmers = warmed[0]["context_warmers"]
-    assert isinstance(context_warmers, tuple)
-    assert len(context_warmers) == 1
-    warmer_name, warmer = context_warmers[0]
-    assert warmer_name == "web_first_turn_context"
-    assert callable(warmer)
-    warmer()
+    assert not warmed[0].get("context_warmers")
     assert elapsed_ms < 1200
+
+
+def test_web_startup_warmup_recovers_persisted_system_context(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from nullion import system_context, web_app
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+
+    checkpoint = tmp_path / 'runtime.db'
+    monkeypatch.setenv('NULLION_HOME', str(tmp_path))
+    monkeypatch.setenv('NULLION_CHECKPOINT_PATH', str(checkpoint))
+    runtime = bootstrap_persistent_runtime(checkpoint)
+    registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
+    orchestrator = SimpleNamespace(model_client=SimpleNamespace(name='startup-cache-fixture'))
+
+    build_snapshot = system_context.build_system_context_snapshot
+    rebuilds = []
+
+    def slow_snapshot(**kwargs):
+        rebuilds.append(True)
+        time.sleep(0.5)
+        return build_snapshot(**kwargs)
+
+    samples = []
+
+    from nullion import chat_operator
+    shared = chat_operator._chat_capability_inventory_prompt
+
+    def warm_context(*args, **kwargs):
+        started = time.perf_counter()
+        result = shared(*args, **kwargs)
+        samples.append(time.perf_counter() - started)
+        return result
+
+    monkeypatch.setattr(system_context, "build_system_context_snapshot", slow_snapshot)
+    monkeypatch.setattr(chat_operator, '_chat_capability_inventory_prompt', warm_context)
+    try:
+        for _ in range(4):
+            web_app.runtime_cache.clear_hot_cache()
+            with TestClient(web_app.create_app(runtime, orchestrator=orchestrator, registry=registry)) as client:
+                assert client.get('/api/health').json()['status'] == 'ok'
+        assert len(samples) == 4 and len(rebuilds) == 1 and max(samples[1:]) < 0.5, (rebuilds, samples)
+    finally:
+        web_app._clear_web_stable_context_cache()
 
 
 def test_web_chat_builder_memory_reaches_dashboard_without_runtime_id_noise(tmp_path: Path, monkeypatch) -> None:
@@ -2235,7 +2353,7 @@ def test_web_config_memory_limits_apply_to_next_builder_memory_turn(tmp_path: Pa
     monkeypatch.setenv("NULLION_MEMORY_MID_TERM_LIMIT", "1")
     monkeypatch.setenv("NULLION_MEMORY_SHORT_TERM_LIMIT", "1")
     monkeypatch.setenv("NULLION_MEMORY_SMART_CLEANUP_ENABLED", "false")
-    monkeypatch.setattr("nullion.builder_background.schedule_builder_background_task", lambda _name, fn: fn())
+    monkeypatch.setattr("nullion.builder_background.schedule_builder_background_task", lambda _name, fn, **_kwargs: fn())
 
     owner = memory_owner_for_web_admin()
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
@@ -2766,6 +2884,7 @@ def test_websocket_slash_planner_forces_single_task_planner_card(
                 dispatched=True,
                 task_count=1,
                 group_id="grp-forced-planner",
+                task_titles=("Build requested PDF",),
                 acknowledgment=(
                     "Planner: Single Turn • 1 task\n"
                     "For: Build the requested planner PDF\n"
@@ -2818,6 +2937,9 @@ def test_websocket_slash_planner_forces_single_task_planner_card(
         for event in events
     )
     assert not any(event.get("turn_id") == "turn:e2e-planner" and event.get("type") == "chunk" for event in events)
+    activity = [row for row in events if row.get("type") == "activity"]
+    assert any(row.get("id") == "mini-agents" and row.get("status") == "running" for row in activity), events
+    assert not any(row.get("id") == "respond" and row.get("status") == "done" for row in activity), events
 
 
 def test_websocket_can_generate_txt_artifacts_from_fetched_content(tmp_path: Path) -> None:
@@ -3562,8 +3684,6 @@ def test_http_chat_does_not_deliver_csv_when_scope_requires_xlsx(tmp_path: Path,
                 reached_iteration_limit=False,
             )
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     app = web_app.create_app(
         runtime,
@@ -3726,8 +3846,6 @@ def test_http_chat_delivers_complex_research_workbook_from_nullion_home_workspac
                 reached_iteration_limit=False,
             )
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     app = web_app.create_app(
         runtime,
@@ -3893,7 +4011,8 @@ def test_tool_file_web_permission_and_approval_rejection_workflows(tmp_path: Pat
     assert any(permit["approval_id"] == web_approval_id for permit in status["boundary_permits"])
 
 
-def test_default_web_fetch_can_be_exercised_against_mocked_http_origin(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("kind", ["html", "rss", "atom"])
+def test_default_web_fetch_can_be_exercised_against_mocked_http_origin(tmp_path: Path, monkeypatch, kind) -> None:
     from nullion import tools
     from nullion.approvals import create_boundary_permit
     from nullion.policy import BoundaryKind
@@ -3905,15 +4024,27 @@ def test_default_web_fetch_can_be_exercised_against_mocked_http_origin(tmp_path:
         create_core_tool_registry,
     )
 
+    fixtures = {
+        "html": ("text/html", "Mocked market report",
+                 '<!doctype html><html><head><title>Mocked market report</title></head>'
+                 '<body><h1>Revenue rose 12 percent</h1></body></html>'),
+        "rss": ("text/xml", "Noticias locales",
+                '<rss version="2.0"><channel><title>Noticias locales</title>'
+                '<item><title>Transporte</title><description><![CDATA[<p>El tren volvió.</p>]]></description>'
+                '<link>https://feeds.example.test/transporte</link></item></channel></rss>'),
+        "atom": ("application/atom+xml", "交通ニュース",
+                 '<feed xmlns="http://www.w3.org/2005/Atom"><title>交通ニュース</title><entry>'
+                 '<title>鉄道</title><content type="html">&lt;p&gt;運行を再開しました。&lt;/p&gt;</content>'
+                 '<link href="https://feeds.example.test/rail"/></entry></feed>'),
+    }
+    content_type, title, source = fixtures[kind]
+    body = source.encode("utf-8")
+
     class MockOriginHandler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             assert self.path == "/report"
-            body = (
-                "<!doctype html><html><head><title>Mocked market report</title></head>"
-                "<body><h1>Revenue rose 12 percent</h1></body></html>"
-            ).encode("utf-8")
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", content_type + "; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -3967,9 +4098,18 @@ def test_default_web_fetch_can_be_exercised_against_mocked_http_origin(tmp_path:
     assert denied.status == "denied"
     assert fetched.status == "completed"
     assert fetched.output["status_code"] == 200
-    assert fetched.output["content_type"] == "text/html"
-    assert fetched.output["title"] == "Mocked market report"
-    assert "Revenue rose 12 percent" in str(fetched.output["text"])
+    assert fetched.output["content_type"] == content_type
+    assert fetched.output["title"] == title
+    assert fetched.output["body"] == source
+    text = fetched.output["text"]
+    if kind == "html":
+        assert "Revenue rose 12 percent" in text
+    elif kind == "rss":
+        assert "El tren volvió." in text and "https://feeds.example.test/transporte" in text
+        assert "<p>" not in text
+    else:
+        assert "運行を再開しました。" in text and "https://feeds.example.test/rail" in text
+        assert "<p>" not in text
 
 
 def test_browser_ui_uses_saved_history_before_asking_numbered_clarification(
@@ -4005,8 +4145,6 @@ def test_browser_ui_uses_saved_history_before_asking_numbered_clarification(
     )
     runtime.active_tool_registry = registry
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     monkeypatch.setattr(web_app, "_remember_web_explicit_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(web_app, "_enforce_web_response_fulfillment", lambda runtime, **kwargs: (kwargs["reply"], True))
 
@@ -4148,12 +4286,10 @@ def test_browser_ui_shows_progress_during_save_then_one_finalized_reply(tmp_path
 
     monkeypatch.setattr(web_app, "_try_dispatch_web_mini_agents", lambda **kwargs: None)
     monkeypatch.setattr(web_app, "_orchestrator_for_admin_forced_model", lambda orchestrator, runtime: orchestrator)
-    monkeypatch.setattr(web_app, "_build_web_skill_hint", lambda runtime, user_text: None)
     monkeypatch.setattr(web_app, "_recent_web_tool_context_prompt", lambda runtime, conv_id: None)
     monkeypatch.setattr(web_app, "_remember_web_chat_turn", slow_save)
     monkeypatch.setattr(chat_operator, "_remember_chat_turn", slow_save)
     monkeypatch.setattr(web_app, "_remember_web_explicit_memory", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         web_app,
         "_enforce_web_response_fulfillment",
@@ -6201,8 +6337,6 @@ def test_web_budget_approval_preserves_turn_and_keeps_server_responsive(tmp_path
                 'NULLION_MEMORY_ENABLED', 'NULLION_BUILDER_ENABLED', 'NULLION_DOCTOR_ENABLED'):
         monkeypatch.setenv(key, '0')
     chat_store_module._store = None
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *args, **kwargs: None)
     runtime = bootstrap_persistent_runtime(tmp_path/'runtime.db')
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
         rule_id='research-network', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
@@ -6268,7 +6402,9 @@ def test_web_budget_approval_preserves_turn_and_keeps_server_responsive(tmp_path
                 runtime.checkpoint(force=True)
                 page.wait_for_timeout(2500)
                 expect(page.locator('#messages')).not_to_contain_text('additional prior detail')
-                page.locator('#messages .approval-bubble').get_by_role('button', name='2x', exact=True).click()
+                choice = page.locator('#messages .approval-bubble button[data-budget-choice="1"]')
+                assert choice.inner_text().startswith('1.')
+                choice.click()
                 assert entered.wait(6)
                 started = time.perf_counter()
                 with urllib.request.urlopen(server.base_url+'/api/health', timeout=2) as response:
@@ -6479,6 +6615,7 @@ class _UnexpectedPdfFormatModel:
 def test_web_approval_resume_preserves_text_only_scope(tmp_path):
     from fastapi.testclient import TestClient
     from nullion import web_app
+    from nullion.agent_orchestrator import TurnResult
     from nullion.approvals import create_approval_request
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.suspended_turns import SuspendedTurn
@@ -6502,7 +6639,7 @@ def test_web_approval_resume_preserves_text_only_scope(tmp_path):
 
     def resume_turn(**kwargs):
         resume_calls.append(kwargs["conversation_id"])
-        return SimpleNamespace(final_text=reply, artifacts=[], tool_results=[
+        return TurnResult("text-only-resume", reply, artifacts=[], tool_results=[
             ToolResult("scope", "request_tool_scope", "completed", {
                 "artifact_extensions": [], "source_artifact_delivery_requested": False,
                 "read_only_local_scope": False,

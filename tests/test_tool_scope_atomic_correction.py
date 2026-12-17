@@ -33,7 +33,11 @@ def test_advertised_exact_scope_choices_follow_runtime_registration_without_chan
     scoped=ScopedTurnToolRegistry(registry,evidence=TurnToolEvidence())
     for spec in [scoped.get_spec('request_tool_scope'),next(s for s in scoped.list_specs() if s.name=='request_tool_scope')]:
         for key in ('tool_names','required_tool_names'):
-            assert spec.input_schema['properties'][key]['items']['enum']==['terminal_exec']
+            from jsonschema import Draft202012Validator
+            validator = Draft202012Validator(spec.input_schema)
+            validator = validator.evolve(schema=spec.input_schema['properties'][key])
+            assert validator.is_valid(['terminal_exec'])
+            assert not validator.is_valid(['web_fetch'])
     definition=next(row for row in scoped.list_tool_definitions() if row['name']=='request_tool_scope')
     assert definition['input_schema']['properties']['tool_names']['items']['enum']==['terminal_exec']
     registry.register(ToolSpec('web_fetch','Public fetch',ToolRiskLevel.LOW,ToolSideEffectClass.READ,False,10),lambda invocation:None)

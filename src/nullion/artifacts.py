@@ -13,11 +13,19 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Iterable
+from typing import Annotated, Iterable
+
+from pydantic import BaseModel, ConfigDict, OnErrorOmit, StringConstraints, TypeAdapter
 from urllib.parse import quote
 from uuid import uuid4
 
 _MIN_HTML_ARTIFACT_BYTES = 64
+
+
+def file_digest(path: Path) -> str:
+    """Hash the current artifact bytes without buffering the whole file."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _selected_delivery_receipt(result, requirement_contract):
@@ -382,6 +390,29 @@ def normalize_artifact_extensions(extensions: Iterable[str] | None) -> tuple[str
     return tuple(normalized)
 
 
+STRUCTURED_ARTIFACT_WRITERS = frozenset({
+    "document_create", "pdf_create", "pdf_edit", "presentation_create", "spreadsheet_create",
+})
+ARTIFACT_WRITERS = STRUCTURED_ARTIFACT_WRITERS | {"file_write", "render", "image_generate"}
+
+
+def required_task_extension(task) -> str | None:
+    """Normalize the typed task contract for production, verification and delivery."""
+    from nullion.attachment_format_graph import extension_for_artifact_kind
+
+    kind = (getattr(task, "metadata", None) or {}).get("required_artifact_kind")
+    kind = kind or getattr(getattr(task, "output", None), "artifact_kind", None)
+    if str(kind).lower().removeprefix(".") == "spreadsheet":
+        return None  # a family, not an extension
+    return next(iter(normalize_artifact_extensions([extension_for_artifact_kind(kind)])), None)
+
+
+def matching_task_artifacts(paths, task) -> list[str]:
+    required = required_task_extension(task)
+    return list(dict.fromkeys(str(path) for path in paths if path and str(path).strip()
+                              and (not required or artifact_format_extension(path) == required)))
+
+
 def is_unrequested_internal_sidecar_artifact(
     path: str | Path,
     *,
@@ -400,8 +431,6 @@ def is_unrequested_internal_sidecar_artifact(
         for token in re.split(r"[^a-z0-9]+", candidate.stem.lower())
         if token
     }
-    if suffix == ".json":
-        return bool(tokens & _INTERNAL_SIDECAR_ARTIFACT_TOKENS)
     if suffix in {".md", ".txt"}:
         return bool(tokens & _INTERNAL_SIDECAR_ARTIFACT_TOKENS)
     return False
@@ -487,6 +516,18 @@ def artifact_descriptors_for_paths(
     return descriptors
 
 
+def artifact_descriptors_for_roots(paths, roots, *, requested_extensions=None):
+    """Keep the first approved root for each file across overlapping workspaces."""
+    descriptors = {}
+    for root in dict.fromkeys(roots):
+        for descriptor in artifact_descriptors_for_paths(paths, artifact_root=root):
+            if requested_extensions is not None and is_unrequested_internal_sidecar_artifact(
+                    descriptor.path, requested_extensions=requested_extensions):
+                continue
+            descriptors.setdefault(descriptor.artifact_id, descriptor)
+    return list(descriptors.values())
+
+
 def artifact_output_descriptor(
     path: str | Path,
     *,
@@ -517,31 +558,45 @@ def artifact_output_descriptor(
     return descriptor
 
 
+class _ArtifactLocation(BaseModel):
+    model_config = ConfigDict(strict=True, from_attributes=True)
+    path: Annotated[str, StringConstraints(min_length=1)] | Path
+
+
+class _OutputDescriptor(BaseModel):
+    model_config = ConfigDict(strict=True)
+    role: str
+    path: Annotated[str, StringConstraints(min_length=1)]
+
+
+_OUTPUT_DESCRIPTORS = TypeAdapter(list[OnErrorOmit[_OutputDescriptor]])
+_LOCATIONS = TypeAdapter(list[OnErrorOmit[_ArtifactLocation | Path | str]])
+
+
+def artifact_locations(value: object) -> tuple[str, ...]:
+    """Decode stored locations without granting permission to deliver them."""
+    if isinstance(value, dict) and "path" not in value:
+        value = tuple(value.values())
+    rows = value if isinstance(value, (list, tuple, set, frozenset)) else (value,)
+    paths = (str(row.path if isinstance(row, _ArtifactLocation) else row).strip()
+             for row in _LOCATIONS.validate_python(list(rows), strict=True))
+    return tuple(dict.fromkeys(path for path in paths if path))
+
+
 def artifact_paths_from_output_descriptors(
     output: object,
     *,
     roles: Iterable[str] | None = None,
 ) -> list[str]:
-    if not isinstance(output, dict):
+    if not isinstance(output, dict) or not isinstance(output.get("artifact_descriptors"), (list, tuple)):
         return []
     role_set = set(roles or ARTIFACT_DELIVERY_ROLES)
-    paths: list[str] = []
-    descriptors = output.get("artifact_descriptors")
-    if isinstance(descriptors, (list, tuple)):
-        for descriptor in descriptors:
-            if not isinstance(descriptor, dict):
-                continue
-            role = descriptor.get("role")
-            if not isinstance(role, str) or role not in role_set:
-                continue
-            path = descriptor.get("path")
-            if isinstance(path, str) and path.strip():
-                paths.append(path)
-    return list(dict.fromkeys(paths))
+    descriptors = _OUTPUT_DESCRIPTORS.validate_python(list(output["artifact_descriptors"]), strict=True)
+    return list(dict.fromkeys(row.path for row in descriptors if row.role in role_set and row.path.strip()))
 
 
 def output_has_artifact_descriptors(output: object) -> bool:
-    return isinstance(output, dict) and isinstance(output.get("artifact_descriptors"), (list, tuple))
+    return isinstance(output, dict) and "artifact_descriptors" in output
 
 
 

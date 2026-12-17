@@ -155,7 +155,10 @@ def test_live_stage_common_contract_restores_sections_literals_and_numeric_choic
         browser=pw.chromium.launch(headless=True)
         try:
             context=browser.new_context(viewport={'width':430,'height':932})
-            context.add_init_script("localStorage.setItem('nullion_conv_id',"+json.dumps(cid)+");")
+            context.add_init_script(
+                "localStorage.setItem('nullion_chat_restore_suppressed','true');"
+                "localStorage.setItem('nullion_conv_id'," + json.dumps(cid) + ");"
+            )
             saved=context.request.get(base+'/api/preferences').json()
             prefs=Preferences(**{k:saved[k] for k in ('emoji_level','markdown_style','response_structure')})
             literal='print("**literal** 🦊")'

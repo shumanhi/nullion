@@ -179,14 +179,7 @@ def test_websocket_deferred_cron_background_owner_suppresses_early_foreground_ca
 
     monkeypatch.setattr(web_app, "_try_dispatch_web_mini_agents", lambda **kwargs: None)
     monkeypatch.setattr(web_app, "_orchestrator_for_admin_forced_model", lambda orchestrator, runtime: orchestrator)
-    monkeypatch.setattr(web_app, "_build_web_skill_hint", lambda runtime, user_text: None)
     monkeypatch.setattr(web_app, "_recent_web_tool_context_prompt", lambda runtime, conv_id: None)
-    monkeypatch.setattr(
-        web_app,
-        "_try_web_builder_reflection",
-        lambda *args, **kwargs: SimpleNamespace(detail="Skipped: test", learned_skill_titles=()),
-    )
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         web_app,
         "_enforce_web_response_fulfillment",
@@ -256,9 +249,7 @@ def test_websocket_deferred_cron_background_owner_suppresses_final_foreground_ca
 
     monkeypatch.setattr(web_app, "_try_dispatch_web_mini_agents", lambda **kwargs: None)
     monkeypatch.setattr(web_app, "_orchestrator_for_admin_forced_model", lambda orchestrator, runtime: orchestrator)
-    monkeypatch.setattr(web_app, "_build_web_skill_hint", lambda runtime, user_text: None)
     monkeypatch.setattr(web_app, "_recent_web_tool_context_prompt", lambda runtime, conv_id: None)
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         web_app,
         "_enforce_web_response_fulfillment",
@@ -345,9 +336,7 @@ def test_websocket_manual_cron_emits_foreground_fallback_card_before_suppression
 
     monkeypatch.setattr(web_app, "_try_dispatch_web_mini_agents", lambda **kwargs: None)
     monkeypatch.setattr(web_app, "_orchestrator_for_admin_forced_model", lambda orchestrator, runtime: orchestrator)
-    monkeypatch.setattr(web_app, "_build_web_skill_hint", lambda runtime, user_text: None)
     monkeypatch.setattr(web_app, "_recent_web_tool_context_prompt", lambda runtime, conv_id: None)
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         web_app,
         "_enforce_web_response_fulfillment",

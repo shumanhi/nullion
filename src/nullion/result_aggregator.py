@@ -22,7 +22,6 @@ import logging
 import os
 import re
 import time
-from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -33,16 +32,23 @@ from langgraph.graph import END, START, StateGraph
 
 from nullion.workflow_reasoning import option_label
 
+from nullion.artifact_lifecycle import identity, publication_file_digests
+from nullion.artifact_validation import validate_artifact_paths
 from nullion.artifacts import (
+    ARTIFACT_WRITERS,
+    split_media_reply_attachments,
     artifact_descriptor_for_path,
+    artifact_format_extension,
+    matching_task_artifacts,
+    required_task_extension,
     artifact_root_for_principal,
     media_candidate_paths_from_text,
 )
 from nullion.attachment_format_graph import is_domain_suffix_extension, plan_attachment_format
 from nullion.delegated_artifact_workflow import finalize_delegated_artifacts, unresolved_group_tasks
 from nullion.mini_agent_runner import ProgressUpdate
-from nullion.task_queue import TaskGroup, TaskRecord, TaskRegistry, TaskStatus
-from nullion.task_status_format import format_task_status_line, format_task_status_summary
+from nullion.task_queue import TaskDependencies, TaskGroup, TaskRecord, TaskRegistry, TaskStatus, terminal_partial_result
+from nullion.task_status_format import build_task_status_card, format_task_status_line
 from nullion.workflow_reasoning import WORKFLOW_REASONING_INSTRUCTION
 
 from nullion.delivery_acknowledgement import UnconfirmedDelivery
@@ -64,21 +70,6 @@ MIN_PROGRESS_INTERVAL_S: float = 3.0
 DEFAULT_FINAL_SUMMARY_TIMEOUT_S: float = 12.0
 _FILENAME_TOKEN_RE = re.compile(r"(?<![\w./-])([A-Za-z0-9][\w .()@+-]{0,180}\.[A-Za-z0-9]{1,16})(?![\w./-])")
 _ARTIFACT_DELIVERY_ROLES = frozenset({"deliverable", "deliver_receipt", "verify"})
-_ARTIFACT_PRODUCER_TOOLS = frozenset({"file_write", "document_create", "spreadsheet_create", "presentation_create"})
-_ARTIFACT_SOURCE_TOOLS = frozenset(
-    {
-        "archive_extract",
-        "browser_extract_detail",
-        "browser_extract_items",
-        "browser_extract_text",
-        "browser_image_collect",
-        "browser_run_js",
-        "file_download",
-        "file_read",
-        "file_search",
-        "workspace_summary",
-    }
-)
 _INTERNAL_ARTIFACT_SUFFIXES = frozenset({".json", ".jsonl", ".db", ".sqlite", ".sqlite3"})
 _RAW_TOOL_PAYLOAD_KEYS = frozenset(
     {
@@ -106,7 +97,7 @@ class GroupState:
     last_progress_time: float = field(default_factory=time.monotonic)
     status_lines: dict[str, str] = field(default_factory=dict)  # task_id → one-line status
     task_summary_visible: bool = False
-    delivered_input_questions: set[str] = field(default_factory=set)
+    delivered_input_questions: set[tuple[str, str, str]] = field(default_factory=set)
 
 
 # Delivery callback type: (conversation_id, text, *, is_status) -> Awaitable[None] | None
@@ -124,12 +115,10 @@ class ResultAggregator:
         model_client: Any | None = None,
         min_progress_interval_s: float = MIN_PROGRESS_INTERVAL_S,
         outbox_path: Path | None = None,
-        recover_outcome: Any | None = None,
     ) -> None:
         self._deliver_fn = deliver_fn
         self._registry = task_registry
         self._model_client = model_client
-        self._recover_outcome = recover_outcome
         self._min_interval = min_progress_interval_s
         self._group_state: dict[str, GroupState] = {}
         self._completed_groups: set[str] = set()
@@ -137,6 +126,10 @@ class ResultAggregator:
         self._outbox = DeliveryOutbox(outbox_path)
         self._delivery_locks: dict[str, asyncio.Lock] = {}
         self._completion_locks: dict[str, asyncio.Lock] = {}
+        self._turn_performance = {}
+
+    def track_performance(self, group_id, measurement):
+        self._turn_performance[group_id] = measurement
 
     async def run(self, progress_queue: asyncio.Queue) -> None:
         """Drain the queue forever. Call as a background asyncio task."""
@@ -202,12 +195,12 @@ class ResultAggregator:
         terminal: bool = False,
     ) -> None:
         """Emit the current status summary for the group."""
+        if group.group_id in self._completed_groups:
+            return
         planner_summary = _planner_summary_from_group(group)
         overrides = status_line_overrides or {}
-        persistent_overrides: dict[str, str] = {}
         for task_id, line in overrides.items():
             if task_id and str(line or "").strip():
-                persistent_overrides[task_id] = str(line).strip()
                 gs.status_lines[task_id] = str(line).strip()
         for task in group.tasks:
             if task.task_id in overrides:
@@ -224,19 +217,18 @@ class ResultAggregator:
                 next_line = format_task_status_line(task)
                 if _should_replace_task_status_line(current, next_line):
                     gs.status_lines[task.task_id] = next_line
-        display_status_lines = dict(gs.status_lines)
-        display_status_lines.update(persistent_overrides)
-        if not persistent_overrides:
-            display_status_lines.update(artifact_status_line_overrides_for_group(group))
+        card = build_task_status_card(
+            group.tasks,
+            parallel=group.planner_metadata.get("disposition") == "parallel_mission",
+            planner_summary=planner_summary,
+            subject=group.original_message,
+            status_lines=gs.status_lines,
+            default_status=TaskStatus.PENDING,
+        )
         delivered = await self._deliver(
             gs.conversation_id,
-            format_task_status_summary(
-                group.tasks,
-                planner_summary=planner_summary,
-                subject=group.original_message,
-                status_lines=display_status_lines,
-                default_status=TaskStatus.PENDING,
-            ),
+            card.render_text(),
+            planner_card=card,
             is_status=True,
             group_id=group.group_id,
             status_kind="task_summary",
@@ -245,10 +237,28 @@ class ResultAggregator:
         if delivered:
             gs.task_summary_visible = True
 
+    def _active_group_state(self, group: TaskGroup) -> GroupState | None:
+        if group.group_id in self._completed_groups:
+            return None
+        if group.group_id not in self._group_state:
+            self._group_state[group.group_id] = GroupState(
+                group_id=group.group_id,
+                conversation_id=group.conversation_id,
+                original_message=group.original_message,
+            )
+        return self._group_state[group.group_id]
+
+    async def finalize_group(self, group: TaskGroup) -> None:
+        if gs := self._active_group_state(group):
+            await self._on_group_complete(gs, group)
+
     async def _on_group_complete(self, gs: GroupState, group: TaskGroup) -> None:
+        from nullion.turn_performance import bind_turn_performance
+
         lock = self._completion_locks.setdefault(group.group_id, asyncio.Lock())
         async with lock:
-            await self._prepare_completed_group_delivery(gs, group)
+            with bind_turn_performance(self._turn_performance.get(group.group_id)):
+                await self._prepare_completed_group_delivery(gs, group)
 
     async def _prepare_completed_group_delivery(self, gs: GroupState, group: TaskGroup) -> None:
         """All tasks terminal — plan delivery once, then retry receipts only."""
@@ -257,72 +267,60 @@ class ResultAggregator:
         if self._outbox.get(group.group_id) is not None:
             await self._deliver_outbox(group.group_id, group=group)
             return
-        recovered_artifacts = finalize_delegated_artifacts(group)
-        preverified_artifacts = _artifact_paths_for_group_delivery(group, recovered_artifacts, summary=None)
-        from nullion.artifact_validation import validate_artifact_paths
-        receipt_artifacts = [path for path in preverified_artifacts if validate_artifact_paths([path]).ok]
-        unresolved = unresolved_group_tasks(group, recovered_artifacts, receipt_artifacts)
-        tasks_by_id = {task.task_id: task for task in group.tasks}
-        unresolved = list({task.task_id: task for task in [*unresolved,
-            *(task for task in group.tasks if not _task_dependencies_ready(task, tasks_by_id))]}.values())
-        invalid_paths = set(preverified_artifacts) - set(receipt_artifacts)
-        if invalid_paths:
-            unresolved = list({task.task_id: task for task in [*unresolved,
-                *(task for task in group.tasks if task.result and set(task.result.artifacts) & invalid_paths)]}.values())
-            group.planner_metadata["artifact_validation_failed"] = True
-        preverified_artifacts = receipt_artifacts
-        await self._deliver_status(gs, group, terminal=True,
-            status_line_overrides={task.task_id: format_task_status_line(task) for task in unresolved} or None)
-        if unresolved:
-            summary = self._fallback_summary(group)
-            requested_extension = _requested_attachment_extension_for_group(group, model_client=self._model_client)
-            if requested_extension:
-                summary = _merge_missing_requested_artifact_summary(group, summary,
-                    requested_extension=requested_extension)
-            # A failed sibling cannot invalidate a successful task's own
-            # selected, byte-validated deliverable. Never include failed-task
-            # candidates merely because they exist on disk.
-            unresolved_ids = {task.task_id for task in unresolved}
-            successful_paths = {str(Path(path).resolve()) for task in group.tasks
-                if task.status == TaskStatus.COMPLETE and task.result and task.result.status == "success"
-                and _task_dependencies_ready(task, tasks_by_id, blocked_ids=unresolved_ids)
-                for path in task.result.artifacts}
-            ready = [path for path in receipt_artifacts if str(Path(path).resolve()) in successful_paths]
-            note = " Some requested work remains unfinished." if ready else " No report was published."
-            if invalid_paths:
-                note += " Some prepared files failed validation and were not attached."
-            self._queue_delivery(group, summary + note, ready, work_complete=False)
-            await self._deliver_outbox(group.group_id, group=group)
-            return
-        summary = await self._generate_summary(group, deliverable_artifacts=preverified_artifacts)
-        recovered_delivery = None
-        requested_extension = _requested_attachment_extension_for_group(group, model_client=self._model_client)
-        deliverable_artifacts = recovered_delivery if recovered_delivery is not None else _artifact_paths_for_group_delivery(
-            group,
-            recovered_artifacts,
-            summary=summary,
-            requested_extension=requested_extension,
+        dependencies = TaskDependencies(group.tasks, publication=True)
+        extension = await asyncio.to_thread(
+            _requested_attachment_extension_for_group, group, model_client=self._model_client
         )
-        if requested_extension and not deliverable_artifacts:
-            # Preserve real terminal failure context, then append the missing
-            # requested-artifact note when it adds useful delivery clarity.
-            summary = _merge_missing_requested_artifact_summary(
-                group,
-                summary,
-                requested_extension=requested_extension,
-            )
-        summary = _strip_attached_artifact_references(summary, deliverable_artifacts)
-        if not deliverable_artifacts:
+        recovered = (await asyncio.to_thread(
+            finalize_delegated_artifacts, group, requested_extension=extension, dependencies=dependencies,
+        ) if extension else [])
+        # The same file set informs the editor and the delivery receipt. An editor
+        # may describe a file, but can never grant permission to attach it.
+        files, invalid = await asyncio.to_thread(
+            _group_files, group, dependencies, recovered, extension
+        )
+        unresolved = {task.task_id: task for task in unresolved_group_tasks(group, recovered, files)}
+        for task in group.tasks:
+            if (terminal_partial_result(task.result) or not dependencies.ready(task.task_id)
+                    or (task.result and (task.result.rejected_artifacts or set(task.result.artifacts).intersection(invalid)))):
+                unresolved[task.task_id] = task
+        if invalid:
+            group.planner_metadata["artifact_validation_failed"] = True
+        await self._deliver_status(
+            gs, group, terminal=True,
+            status_line_overrides={key: format_task_status_line(task) for key, task in unresolved.items()} or None,
+        )
+        incomplete = bool(unresolved or invalid)
+        if incomplete:
+            summary = self._fallback_summary(group)
+            missing_report = not files and (extension or _has_artifact_work(group))
+            summary += " No report was published." if missing_report else " Some requested work remains unfinished."
+            if invalid:
+                summary += " Some prepared files failed validation and were not attached."
+        elif (len(group.tasks) == 1 and (result := group.tasks[0].result) and result.output
+              and result.report_presentation.get("approved_action_receipt")):
+            # The exact action already has a user-facing receipt. It must not be rewritten.
+            summary = result.output
+        else:
+            summary = await self._generate_summary(group, deliverable_artifacts=list(files))
+        if extension and not files:
+            incomplete = True
+            summary = _merge_missing_requested_artifact_summary(group, summary, requested_extension=extension)
+        summary = _strip_attached_artifact_references(summary, list(files))
+        if not files:
             summary = _strip_unverified_attachment_claims(summary)
-        self._queue_delivery(group, summary, deliverable_artifacts,
-                             work_complete=not (requested_extension and not deliverable_artifacts))
+        self._queue_delivery(group, summary, files, work_complete=not incomplete)
         await self._deliver_outbox(group.group_id, group=group)
 
-    def _queue_delivery(self, group: TaskGroup, summary: str, artifacts: list[str], *, work_complete: bool) -> None:
+    def _queue_delivery(self, group: TaskGroup, summary: str, files: dict[str, str], *, work_complete: bool) -> None:
+        summary = _summary_with_original_request_context(group, summary)
+        if (measurement := self._turn_performance.get(group.group_id)) and summary.strip():
+            summary = f"{summary.rstrip()}\n\n{measurement.footer()}"
         self._outbox.enqueue(group.group_id, {"conversation_id": group.conversation_id,
-            "summary": _summary_with_original_request_context(group, summary),
-            "artifacts": artifacts, "delivered_artifacts": [], "text_delivered": False,
+            "summary": summary, "artifact_digests": files,
+            "artifacts": list(files), "delivered_artifacts": [], "text_delivered": False,
             "work_complete": work_complete, "status": "pending", "attempts": 0, "retry_at": 0})
+        self._turn_performance.pop(group.group_id, None)
 
     async def retry_pending_deliveries(self) -> None:
         due = await asyncio.to_thread(self._outbox.due, surfaces=getattr(self, "_recovery_surfaces", None))
@@ -338,10 +336,9 @@ class ResultAggregator:
                 record = await asyncio.to_thread(self._outbox.get, group_id)
                 if record is None:
                     return
-                if record["status"] in {"unknown", "partial"}:
-                    return
-                if record["status"] == "delivered":
-                    self._completed_groups.add(group_id)
+                if not self._outbox.eligible(record, time.time()):
+                    if record["status"] == "delivered":
+                        self._completed_groups.add(group_id)
                     return
                 interrupted = record.get("in_flight")
                 record["attempts"] += 1
@@ -353,19 +350,34 @@ class ResultAggregator:
                         raise UnconfirmedDelivery(confirmed=record['delivered_artifacts'], uncertain=uncertain,
                             unsent=[p for p in record['artifacts'] if p not in record['delivered_artifacts'] and p not in uncertain])
                     for artifact in record["artifacts"]:
-                        if artifact in record["delivered_artifacts"]:
+                        if artifact in record["delivered_artifacts"] or artifact in record.get("changed_artifacts", ()):
                             continue
+                        expected = record.get("artifact_digests")
+                        if expected is not None:
+                            observed = await asyncio.to_thread(publication_file_digests, [artifact], ())
+                            if artifact not in expected or observed.get(artifact) != expected[artifact]:
+                                record["work_complete"] = False
+                                record.setdefault("changed_artifacts", []).append(artifact)
+                                await asyncio.to_thread(self._outbox.put, group_id, record)
+                                continue
                         record['in_flight'] = {'kind': 'artifact', 'path': artifact}
                         await asyncio.to_thread(self._outbox.put, group_id, record)
-                        if await self._deliver(record["conversation_id"], artifact, is_artifact=True, group_id=group_id):
+                        if await self._deliver(record["conversation_id"], artifact, is_artifact=True, group_id=group_id,
+                                               artifact_digest=expected[artifact] if expected is not None else None):
                             record["delivered_artifacts"].append(artifact)
                         record.pop('in_flight', None)
                         await asyncio.to_thread(self._outbox.put, group_id, record)
-                    files_complete = len(record["delivered_artifacts"]) == len(record["artifacts"])
-                    if files_complete and not record["text_delivered"]:
+                    pending = set(record["artifacts"]).difference(
+                        record["delivered_artifacts"], record.get("changed_artifacts", ())
+                    )
+                    if not pending and not record["text_delivered"]:
                         record['in_flight'] = {'kind': 'text'}
                         await asyncio.to_thread(self._outbox.put, group_id, record)
-                        record["text_delivered"] = await self._deliver(record["conversation_id"], record["summary"], group_id=group_id)
+                        message = record["summary"]
+                        if record.get("changed_artifacts"):
+                            message = (_strip_unverified_attachment_claims(message).rstrip()
+                                + "\n\nA prepared file changed or disappeared before delivery. I left it out.")
+                        record["text_delivered"] = await self._deliver(record["conversation_id"], message, group_id=group_id)
                         record.pop('in_flight', None)
                 except UnconfirmedDelivery as exc:
                     record.update(status=exc.status, delivery_progress=exc.progress())
@@ -380,7 +392,7 @@ class ResultAggregator:
                             record['notice_status'] = 'unknown'
                         await asyncio.to_thread(self._outbox.put, group_id, record)
                     return
-                record["status"] = "delivered" if files_complete and record["text_delivered"] else "failed"
+                record["status"] = "delivered" if not pending and record["text_delivered"] else "failed"
                 record["retry_at"] = time.time() + 5 * record["attempts"]
                 await asyncio.to_thread(self._outbox.put, group_id, record)
                 if group is not None:
@@ -392,10 +404,6 @@ class ResultAggregator:
                 if record["status"] == "delivered":
                     self._completed_groups.add(group_id)
                     self._group_state.pop(group_id, None)
-                    if group is not None and record["delivered_artifacts"]:
-                        state = GroupState(group_id, record["conversation_id"], group.original_message)
-                        await self._deliver_status(state, group,
-                            status_line_overrides=_status_lines_for_delivered_artifacts(group, record["delivered_artifacts"]), terminal=True)
                 elif not record.get("failure_notice_delivered") and not record.get("failure_notice_attempted"):
                     record["failure_notice_attempted"] = True
                     await asyncio.to_thread(self._outbox.put, group_id, record)
@@ -432,7 +440,7 @@ class ResultAggregator:
             for path in (deliverable_artifacts or ())
             if isinstance(path, str) and path.strip()
         ]
-        from nullion.agent_orchestrator import _completion_review_artifact_text
+        from nullion.agent_turn.reports import _completion_review_artifact_text
         from nullion.artifact_evidence import artifact_structure_evidence
         artifact_evidence = []
         for name in verified_artifacts:
@@ -531,15 +539,16 @@ class ResultAggregator:
         if cancelled:
             parts.append(f"{cancelled} cancelled.")
         failure_details = []
-        tasks_by_id = {task.task_id: task for task in group.tasks}
+        dependencies = TaskDependencies(group.tasks, publication=True)
         for task in group.tasks:
             preview = (
-                _safe_result_text_preview(_task_result_content(task.result), max_chars=120)
+                _safe_result_text_preview(_task_result_content(task.result),
+                    max_chars=1200 if terminal_partial_result(task.result) else 120)
                 if task.result and task.result.output
                 else ""
             )
-            if (preview and include_findings and task.status == TaskStatus.COMPLETE
-                    and task.result.status == "success" and _task_dependencies_ready(task, tasks_by_id)):
+            if (preview and include_findings and _task_can_publish(task)
+                    and dependencies.ready(task.task_id)):
                 parts.append(f"• {task.title}: {preview}")
             if task.status == TaskStatus.FAILED and task.result and task.result.error:
                 failure = _safe_result_text_preview(task.result.error, max_chars=180)
@@ -596,20 +605,10 @@ class ResultAggregator:
             return False
 
 
-def _task_dependencies_ready(task, tasks_by_id, *, blocked_ids=frozenset(), ancestors=frozenset()) -> bool:
-    """A selected output cannot bypass missing or failed structured prerequisites."""
-    if task.task_id in ancestors:
-        return False
-    for dependency_id in dict.fromkeys([*task.dependencies,
-            *((task.metadata or {}).get("publication_dependency_ids") or ())]):
-        dependency = tasks_by_id.get(dependency_id)
-        if (dependency is None or dependency_id in blocked_ids
-                or dependency.status != TaskStatus.COMPLETE or not dependency.result
-                or dependency.result.status != "success"
-                or not _task_dependencies_ready(dependency, tasks_by_id, blocked_ids=blocked_ids,
-                    ancestors=ancestors | {task.task_id})):
-            return False
-    return True
+def _task_can_publish(task: TaskRecord) -> bool:
+    if task.status == TaskStatus.COMPLETE:
+        return bool(task.result and task.result.status == "success")
+    return task.status in {TaskStatus.FAILED, TaskStatus.CANCELLED} and terminal_partial_result(task.result)
 
 
 def _task_result_content(result) -> object:
@@ -644,8 +643,7 @@ def _safe_result_text_preview(value: object, *, max_chars: int) -> str:
     text = _plain_result_text(value)
     if not text:
         return ""
-    text = re.sub(r"\b(?:MEDIA|ARTIFACT):?\s+[^ \n\r\t]+", "", text)
-    text = "\n".join(line for line in text.splitlines() if not line.strip().startswith("MEDIA:"))
+    text = _artifact_caption(text)
     text = text.replace("\\n", " ")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -752,45 +750,16 @@ def _final_summary_timeout_seconds() -> float:
         return DEFAULT_FINAL_SUMMARY_TIMEOUT_S
 
 
+def _artifact_caption(text: str) -> str:
+    """Use the same transport syntax as chat. Attachment selection is already complete."""
+    caption, _ = split_media_reply_attachments(text, is_safe_attachment_path=lambda _path: False)
+    return caption or ""
+
+
 def _strip_attached_artifact_references(summary: str, artifact_paths: list[str] | tuple[str, ...]) -> str:
-    text = str(summary or "").strip()
-    if not text:
-        return text
-    text = re.sub(r"\b(?:MEDIA|ARTIFACT):?\s+[^ \n\r\t]+", "attached file", text)
-    kept_lines = [
-        line
-        for line in text.splitlines()
-        if not line.strip().startswith("MEDIA:")
-    ]
-    text = "\n".join(kept_lines).strip()
-    for path in artifact_paths or ():
-        path_text = str(path or "").strip()
-        if not path_text:
-            continue
-        text = text.replace(path_text, "attached file")
-        text = text.replace(Path(path_text).name, "attached file")
-    text = re.sub(r"`\s*`", "attached file", text)
-    text = re.sub(r"\battached file(?:\s*(?:,|and)\s*attached file)+\b", "attached files", text)
-    sentences = re.split(r"(?<=[.!?])([^\S\n]*\n[\s]*|[^\S\n]+)", text)
-    normalized_sentences: list[str] = []
-    for sentence in sentences:
-        lowered = sentence.lower()
-        if " attached" in lowered and "artifact" in lowered:
-            normalized_sentences.append("The verified report is attached.")
-        else:
-            normalized_sentences.append(sentence)
-    text = "".join(normalized_sentences).strip()
-    if len([path for path in (artifact_paths or ()) if str(path or "").strip()]) == 1:
-        text = re.sub(r"\b(files|reports|artifacts)\s+are attached\b", "file is attached", text, flags=re.IGNORECASE)
-        sentences = re.split(r"(?<=[.!?])([^\S\n]*\n[\s]*|[^\S\n]+)", text)
-        normalized_sentences = []
-        for sentence in sentences:
-            lowered = sentence.lower()
-            if " attached" in lowered and " and " in lowered:
-                normalized_sentences.append("The requested file is attached.")
-            else:
-                normalized_sentences.append(sentence)
-        text = "".join(normalized_sentences).strip()
+    text = _artifact_caption(summary)
+    for path in artifact_paths:
+        text = text.replace(str(path), "attached file").replace(Path(path).name, "attached file")
     return text.strip()
 
 
@@ -833,126 +802,119 @@ def _strip_unverified_attachment_claims(summary: str) -> str:
     return "".join(kept).strip() or text
 
 
-def _artifact_recovery_summary(group: TaskGroup, artifact_paths: list[str]) -> str:
-    if len(artifact_paths) == 1:
-        return "I created the requested file from the completed task output and attached it."
-    return f"I created {len(artifact_paths)} requested files from the completed task output and attached them."
+def _check_producers(task, dependencies, writers):
+    """A named input identifies its owner, even in an ordered task graph."""
+    ancestors = dependencies.ancestors(task.task_id) & writers
+    if task.context_key_in:
+        named = {key for key in ancestors if dependencies.tasks[key].context_key_out == task.context_key_in}
+        if named:
+            return named
+    return ancestors.intersection(dependencies.graph.predecessors(task.task_id)) or ancestors
 
 
-def _artifact_paths_for_group_delivery(
-    group: TaskGroup,
-    recovered_artifacts: list[str] | tuple[str, ...],
-    *,
-    summary: str | None = None,
-    requested_extension: str | None = None,
-) -> list[str]:
-    explicit_paths: list[str] = []
-    artifact_task_paths: list[str] = []
-    scheduled_fallback_paths: list[str] = []
-    all_text_paths: list[str] = []
-    scheduled_group = _is_scheduled_task_request(group.original_message)
-    leaf_task_ids = _leaf_task_ids(group)
-    for task in group.tasks:
-        result = task.result
-        if result is None:
+def _checked_task_paths(task, checks, dependencies):
+    """Intersect the producer's exact files with its checks, never with a sibling's."""
+    paths = matching_task_artifacts(task.result.artifacts, task)
+    if not checks or not paths:
+        return paths
+    owners = [check for check, parents in checks if task.task_id in parents]
+    if not owners:
+        return []
+    for check in owners:
+        if (terminal_partial_result(task.result) and check.status == TaskStatus.FAILED
+                and check.started_at is None and not dependencies.ready(check.task_id)):
+            # This check was blocked by the shortfall, not a rejection of the bytes.
             continue
-        if getattr(result, "status", None) != "success":
-            # Failure text is explanatory evidence, not an attachment contract.
-            # In scheduled/report flows it often names the expected file and the
-            # wrong file that caused the failure; treating those names as media
-            # candidates can attach stale artifacts after a verifier rejects them.
-            continue
-        task_paths = [str(path) for path in (result.artifacts or []) if isinstance(path, str) and path.strip()]
-        explicit_paths.extend(task_paths)
-        if _task_has_artifact_delivery_scope(task) or (task.task_id in leaf_task_ids and not scheduled_group):
-            artifact_task_paths.extend(task_paths)
-    explicit_paths.extend(str(path) for path in (recovered_artifacts or []) if isinstance(path, str) and path.strip())
-    artifact_task_paths.extend(str(path) for path in (recovered_artifacts or []) if isinstance(path, str) and path.strip())
-    roots = _artifact_roots_for_group(group)
-    summary_paths = _existing_artifacts_referenced_by_text(str(summary or ""), artifact_roots=roots)
-    requested_extension = _normalize_requested_extension(requested_extension)
-    if _group_has_artifact_verifier(group) and not _group_has_successful_artifact_verifier(group):
-        trusted_artifact_task_paths = _filter_internal_artifact_paths(artifact_task_paths)
-        if scheduled_group or not trusted_artifact_task_paths:
+        if check.status != TaskStatus.COMPLETE or not _task_can_publish(check) or not dependencies.ready(check.task_id):
             return []
-        if requested_extension:
-            matching = _filter_artifact_paths_by_extension(trusted_artifact_task_paths, requested_extension)
-            if matching:
-                trusted_artifact_task_paths = matching
-            elif _artifact_paths_have_single_extension(trusted_artifact_task_paths):
-                requested_extension = None
-            else:
-                return []
-        artifact_task_paths = trusted_artifact_task_paths
-        explicit_paths = trusted_artifact_task_paths
-        summary_paths = []
-        all_text_paths = []
-    for task in group.tasks:
-        result = task.result
-        if result is None:
+        sealed = check.result.artifact_digests
+        checked = sealed if sealed is not None else set(map(identity, check.result.artifacts))
+        paths = [path for path in paths if identity(path) in checked]
+    return paths
+
+
+def _group_files(group, dependencies, recovered, extension) -> tuple[dict[str, str], set[str]]:
+    """Select producer outputs once. Never import a filename from a summary or a failure."""
+    scheduled = (any(task.metadata.get("scheduled_task_run") for task in group.tasks)
+                 or _is_scheduled_task_request(group.original_message))
+    work = {task.task_id: task for task in group.tasks
+            if _task_artifact_role(task) not in {"verify", "deliver_receipt"}}
+    requested = {key for key, task in work.items() if _task_has_artifact_delivery_scope(task)}
+    if scheduled and not extension and not requested:
+        return {}, set()
+
+    # Ownership comes from the plan, independent of completion order or file age.
+    # A receipt can reference a product but cannot replace the producer's selection.
+    writers = requested or {key for key, task in work.items()
+                            if ARTIFACT_WRITERS.intersection(task.metadata.get("planned_tool_names", task.allowed_tools))}
+    checks = [(task, _check_producers(task, dependencies, writers)) for task in group.tasks
+              if _task_artifact_role(task) == "verify"]
+    leaves = dependencies.graph.subgraph(work)
+    invalid = set()
+    candidates = list(recovered)
+    roots = None
+    from nullion.artifact_validation import permits_script_rendering
+
+    scripts = {}
+    seals = dict(group.planner_metadata.get("created_artifact_digests", {}))
+    for key, task in work.items():
+        if key not in writers and (writers or checks or leaves.out_degree(key)):
             continue
-        if getattr(result, "status", None) != "success":
+        if not _task_can_publish(task) or not dependencies.ready(key):
             continue
-        task_produces_artifacts = bool(
-            set(str(tool).lower() for tool in (getattr(task, "allowed_tools", None) or ()))
-            & _ARTIFACT_PRODUCER_TOOLS
-        )
-        for text in _task_result_text_fragments(result):
-            media_found = _existing_media_artifacts_referenced_by_text(text, artifact_roots=roots)
-            if media_found and (
-                not scheduled_group
-                or _task_has_artifact_delivery_scope(task)
-                or task_produces_artifacts
-            ):
-                artifact_task_paths.extend(media_found)
-            elif scheduled_group and task.task_id not in leaf_task_ids:
-                scheduled_fallback_paths.extend(media_found)
-            found = _existing_artifacts_referenced_by_text(text, artifact_roots=roots)
-            all_text_paths.extend(found)
-            if (
-                _task_has_artifact_delivery_scope(task)
-                or task_produces_artifacts
-                or (task.task_id in leaf_task_ids and not scheduled_group)
-                or (task.task_id not in leaf_task_ids and found and not scheduled_group)
-            ):
-                artifact_task_paths.extend(found)
-            elif scheduled_group and task.task_id not in leaf_task_ids:
-                scheduled_fallback_paths.extend(found)
-    if scheduled_group and not requested_extension and not _group_has_explicit_artifact_delivery(group):
-        return []
-    if requested_extension:
-        candidate_groups = (
-            (artifact_task_paths, summary_paths, scheduled_fallback_paths, explicit_paths, all_text_paths)
-            if scheduled_group
-            else (artifact_task_paths, explicit_paths, summary_paths, all_text_paths)
-        )
-        for candidates in candidate_groups:
-            matching = _filter_artifact_paths_by_extension(candidates, requested_extension)
-            if matching:
-                if scheduled_group and not _group_has_explicit_artifact_delivery(group):
-                    return _collapse_same_format_scheduled_artifacts(matching)
-                return matching
-        if scheduled_group:
-            summary_fallback = _filter_internal_artifact_paths(summary_paths)
-            if summary_fallback:
-                return list(dict.fromkeys(summary_fallback))
-        return []
-    candidate_groups = (
-        (artifact_task_paths, summary_paths, scheduled_fallback_paths, explicit_paths)
-        if scheduled_group
-        else (artifact_task_paths,)
+        invalid.update(task.result.rejected_artifacts)
+        paths = _checked_task_paths(task, checks, dependencies)
+        if checks:
+            invalid.update(set(matching_task_artifacts(task.result.artifacts, task)) - set(paths))
+        paths = _filter_artifact_paths_by_extension(paths, extension)
+        if not checks and not paths and task.result.artifact_digests is None and task.result.status == "success":
+            # A MEDIA reference is still a supported producer contract. Prefer the
+            # typed result whenever one exists and never scan internal context.
+            text = task.result.output
+            if isinstance(text, str) and (writers or media_candidate_paths_from_text(text)):
+                if roots is None:
+                    roots = _artifact_roots_for_group(group)
+                find = _existing_artifacts_referenced_by_text if writers else _existing_media_artifacts_referenced_by_text
+                paths = matching_task_artifacts(find(text, artifact_roots=roots), task)
+        candidates.extend(paths)
+        receipts = [task.result, *(check.result for check, owners in checks
+                                   if key in owners and _task_can_publish(check))]
+        for path in paths:
+            location = identity(path)
+            scripts[location] = scripts.get(location, True) and permits_script_rendering(task)
+            for receipt in receipts:
+                if receipt.artifact_digests is not None:
+                    digest = receipt.artifact_digests.get(location)
+                    seals[location] = digest if seals.get(location, digest) == digest else None
+
+    paths = _filter_artifact_paths_by_extension(candidates, extension)
+    if scheduled and not writers:
+        paths = _collapse_same_format_scheduled_artifacts(paths)
+    digests = publication_file_digests(paths, ())
+    for path in paths:
+        key = identity(path)
+        if (key not in digests or (key in seals and seals[key] != digests[key])
+                or not validate_artifact_paths([key], allow_scripts=scripts.get(key, False)).ok):
+            digests.pop(key, None)
+            invalid.add(path)
+    return digests, invalid
+
+
+def _has_artifact_work(group: TaskGroup) -> bool:
+    return any(
+        _task_has_artifact_delivery_scope(task)
+        or ARTIFACT_WRITERS.intersection(task.metadata.get("planned_tool_names", task.allowed_tools))
+        or (task.result and (task.result.artifacts or task.result.rejected_artifacts))
+        for task in group.tasks
     )
-    for candidates in candidate_groups:
-        candidates = _filter_internal_artifact_paths(candidates)
-        if candidates:
-            candidates = list(dict.fromkeys(candidates))
-            if scheduled_group and not _group_has_explicit_artifact_delivery(group):
-                return _collapse_same_format_scheduled_artifacts(candidates)
-            return candidates
-    return []
 
 
 def _requested_attachment_extension_for_group(group: TaskGroup, *, model_client: Any | None) -> str | None:
+    declared = {extension for task in group.tasks if (extension := required_task_extension(task))}
+    if declared:
+        return next(iter(declared)) if len(declared) == 1 else None
+    if group.tasks and not _has_artifact_work(group):
+        model_client = None
     try:
         return plan_attachment_format(
             group.original_message,
@@ -969,47 +931,22 @@ def _normalize_requested_extension(extension: str | None) -> str | None:
     if not text:
         return None
     normalized = text if text.startswith(".") else f".{text}"
-    return None if is_domain_suffix_extension(normalized) else normalized
+    return None if is_domain_suffix_extension(normalized) else artifact_format_extension("file" + normalized)
 
 
-def _filter_artifact_paths_by_extension(paths: list[str] | tuple[str, ...], extension: str) -> list[str]:
+def _filter_artifact_paths_by_extension(paths: list[str] | tuple[str, ...], extension: str | None) -> list[str]:
     normalized = _normalize_requested_extension(extension)
     if normalized is None:
         return _filter_internal_artifact_paths(paths)
     return list(
         dict.fromkeys(
-            path for path in paths if Path(str(path)).suffix.lower() == normalized
+            path for path in paths if artifact_format_extension(path) == normalized
         )
     )
 
 
 def _filter_internal_artifact_paths(paths: list[str] | tuple[str, ...]) -> list[str]:
     return list(dict.fromkeys(path for path in paths if not _is_internal_artifact_path(path)))
-
-
-def _artifact_paths_have_single_extension(paths: list[str] | tuple[str, ...]) -> bool:
-    suffixes = {
-        Path(str(path)).suffix.lower()
-        for path in paths
-        if str(path or "").strip() and Path(str(path)).suffix
-    }
-    return len(suffixes) == 1
-
-
-def _group_has_explicit_artifact_delivery(group: TaskGroup) -> bool:
-    return any(_task_has_artifact_delivery_scope(task) for task in getattr(group, "tasks", ()) or ())
-
-
-def _group_has_artifact_verifier(group: TaskGroup) -> bool:
-    return any(_task_artifact_role(task) == "verify" for task in getattr(group, "tasks", ()) or ())
-
-
-def _group_has_successful_artifact_verifier(group: TaskGroup) -> bool:
-    return any(
-        _task_artifact_role(task) == "verify"
-        and getattr(getattr(task, "result", None), "status", None) == "success"
-        for task in getattr(group, "tasks", ()) or ()
-    )
 
 
 def _task_artifact_role(task: TaskRecord) -> str:
@@ -1125,173 +1062,6 @@ def _task_has_artifact_delivery_scope(task: TaskRecord) -> bool:
     return artifact_role in _ARTIFACT_DELIVERY_ROLES
 
 
-def _status_lines_for_active_artifact_recovery(group: TaskGroup) -> dict[str, str]:
-    tasks = list(getattr(group, "tasks", ()) or ())
-    if not tasks:
-        return {}
-    producer_indexes = [
-        index
-        for index, task in enumerate(tasks)
-        if _task_has_artifact_producer_scope(task)
-        and task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.COMPLETE}
-    ]
-    if not producer_indexes:
-        return {}
-    active_ids = _active_artifact_workflow_task_ids(group, producer_indexes=producer_indexes)
-    if not active_ids:
-        return {}
-    lines: dict[str, str] = {}
-    for task in tasks:
-        if task.task_id not in active_ids:
-            continue
-        if _task_has_artifact_delivery_scope(task) and task.status in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
-            lines[task.task_id] = format_task_status_line(task, status=TaskStatus.PENDING)
-        elif _task_has_artifact_source_scope(task) and task.status in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
-            lines[task.task_id] = format_task_status_line(task, status=TaskStatus.COMPLETE)
-    return lines
-
-
-def artifact_status_line_overrides_for_group(group: TaskGroup) -> dict[str, str]:
-    """Return display-only status overrides for active artifact workflows."""
-    return _status_lines_for_active_artifact_recovery(group)
-
-
-def _active_artifact_workflow_task_ids(group: TaskGroup, *, producer_indexes: list[int]) -> set[str]:
-    tasks = list(getattr(group, "tasks", ()) or ())
-    task_by_id = {task.task_id: task for task in tasks}
-    active_ids: set[str] = set()
-    for index in producer_indexes:
-        task = tasks[index]
-        active_ids.add(task.task_id)
-        active_ids.update(_task_dependency_ancestors(task_by_id, task.task_id))
-    for task in tasks:
-        if _task_has_artifact_delivery_scope(task):
-            active_ids.add(task.task_id)
-            active_ids.update(_task_dependency_ancestors(task_by_id, task.task_id))
-    disposition = str((getattr(group, "planner_metadata", None) or {}).get("disposition") or "").strip().lower()
-    if disposition == "sequential_mission":
-        last_producer_index = max(producer_indexes)
-        for task in tasks[: last_producer_index + 1]:
-            if _task_has_artifact_source_scope(task) or _task_has_artifact_producer_scope(task):
-                active_ids.add(task.task_id)
-    return active_ids
-
-
-def _status_lines_for_delivered_artifacts(group: TaskGroup, delivered_artifacts: list[str] | tuple[str, ...]) -> dict[str, str]:
-    if not any(str(path or "").strip() for path in delivered_artifacts or ()):
-        return {}
-    task_ids = _delivered_artifact_workflow_task_ids(group)
-    lines: dict[str, str] = {}
-    for task in getattr(group, "tasks", ()) or ():
-        if task.task_id in task_ids:
-            lines[task.task_id] = format_task_status_line(task, status=TaskStatus.COMPLETE)
-    return lines
-
-
-def _delivered_artifact_workflow_task_ids(group: TaskGroup) -> set[str]:
-    tasks = list(getattr(group, "tasks", ()) or ())
-    if not tasks:
-        return set()
-    task_by_id = {task.task_id: task for task in tasks}
-    artifact_task_ids: set[str] = set()
-    producer_indexes: list[int] = []
-    for index, task in enumerate(tasks):
-        if _task_has_artifact_delivery_scope(task):
-            artifact_task_ids.add(task.task_id)
-        if _task_is_successful_artifact_producer(task):
-            artifact_task_ids.add(task.task_id)
-            producer_indexes.append(index)
-    for task_id in tuple(artifact_task_ids):
-        artifact_task_ids.update(_task_dependency_ancestors(task_by_id, task_id))
-    disposition = str((getattr(group, "planner_metadata", None) or {}).get("disposition") or "").strip().lower()
-    if disposition == "sequential_mission" and producer_indexes:
-        last_producer_index = max(producer_indexes)
-        for task in tasks[: last_producer_index + 1]:
-            if _task_has_artifact_source_scope(task) or task.status in {TaskStatus.COMPLETE, TaskStatus.FAILED}:
-                artifact_task_ids.add(task.task_id)
-    return artifact_task_ids
-
-
-def _task_dependency_ancestors(task_by_id: dict[str, TaskRecord], task_id: str) -> set[str]:
-    ancestors: set[str] = set()
-    pending = list(getattr(task_by_id.get(task_id), "dependencies", None) or ())
-    while pending:
-        dep_id = str(pending.pop() or "").strip()
-        if not dep_id or dep_id in ancestors:
-            continue
-        dep = task_by_id.get(dep_id)
-        if dep is None:
-            continue
-        ancestors.add(dep_id)
-        pending.extend(str(item or "").strip() for item in getattr(dep, "dependencies", None) or ())
-    return ancestors
-
-
-def _task_is_successful_artifact_producer(task: TaskRecord) -> bool:
-    result = getattr(task, "result", None)
-    if getattr(result, "status", None) != "success":
-        return False
-    if _task_allowed_tools(task) & _ARTIFACT_PRODUCER_TOOLS:
-        return True
-    return bool([path for path in (getattr(result, "artifacts", None) or ()) if isinstance(path, str) and path.strip()])
-
-
-def _task_has_artifact_source_scope(task: TaskRecord) -> bool:
-    return bool(_task_allowed_tools(task) & _ARTIFACT_SOURCE_TOOLS)
-
-
-def _task_has_artifact_producer_scope(task: TaskRecord) -> bool:
-    return bool(_task_allowed_tools(task) & _ARTIFACT_PRODUCER_TOOLS)
-
-
-def _task_allowed_tools(task: TaskRecord) -> set[str]:
-    names = set(str(tool or "").strip().lower() for tool in (getattr(task, "allowed_tools", None) or ()))
-    metadata = getattr(task, "metadata", None)
-    if isinstance(metadata, dict):
-        names.update(str(tool or "").strip().lower() for tool in (metadata.get("allowed_tools") or ()))
-    return {name for name in names if name}
-
-
-def _leaf_task_ids(group: TaskGroup) -> set[str]:
-    dependency_ids: set[str] = set()
-    task_ids: set[str] = set()
-    for task in group.tasks:
-        task_id = str(getattr(task, "task_id", "") or "").strip()
-        if task_id:
-            task_ids.add(task_id)
-        dependency_ids.update(
-            str(dep).strip()
-            for dep in (getattr(task, "dependencies", None) or ())
-            if str(dep).strip()
-        )
-    return task_ids - dependency_ids
-
-
-def _task_result_text_fragments(result: Any) -> tuple[str, ...]:
-    fragments: list[str] = []
-    for value in (
-        getattr(result, "output", None),
-        getattr(result, "error", None),
-    ):
-        text = _task_result_text(value)
-        if text:
-            fragments.append(text)
-    return tuple(dict.fromkeys(fragments))
-
-
-def _task_result_text(value: object) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, (dict, list, tuple)):
-        try:
-            import json
-
-            return json.dumps(value, ensure_ascii=False, default=str)
-        except TypeError:
-            return str(value)
-    return str(value).strip()
 
 
 def _existing_artifacts_referenced_by_text(text: str, *, artifact_roots: tuple[Path, ...]) -> list[str]:
@@ -1400,20 +1170,13 @@ def _result_aggregation_route_after_load(state: _ResultAggregationState) -> str:
 
 def _result_aggregation_ensure_group_state_node(state: _ResultAggregationState) -> dict[str, object]:
     aggregator = state["aggregator"]
-    update = state["update"]
     group = state["group"]
-    if group is None:
-        return {"group_state": None}
-    if update.group_id not in aggregator._group_state:
-        aggregator._group_state[update.group_id] = GroupState(
-            group_id=update.group_id,
-            conversation_id=group.conversation_id,
-            original_message=group.original_message,
-        )
-    return {"group_state": aggregator._group_state[update.group_id]}
+    return {"group_state": aggregator._active_group_state(group) if group is not None else None}
 
 
 def _result_aggregation_route_kind(state: _ResultAggregationState) -> str:
+    if state.get("group_state") is None:
+        return END
     kind = state["update"].kind
     if kind in {
         "progress_note",
@@ -1505,32 +1268,28 @@ async def _result_aggregation_task_cancelled_node(state: _ResultAggregationState
     return {}
 
 
-async def _result_aggregation_input_needed_node(state: _ResultAggregationState) -> dict[str, object]:
-    update = state["update"]
-    gs = state["group_state"]
-    message = str(update.message or "Input needed").strip()
-    dedupe_key = f"{update.task_id}:{message}"
-    if dedupe_key in gs.delivered_input_questions:
-        return {}
-    gs.delivered_input_questions.add(dedupe_key)
-    await state["aggregator"]._deliver(
-        gs.conversation_id,
-        f"? {message}",
-        is_question=True,
-    )
-    return {}
+async def _result_aggregation_pause_node(state: _ResultAggregationState) -> dict[str, object]:
+    update, gs, aggregator = state["update"], state["group_state"], state["aggregator"]
+    info = update.data or {}
+    suspension = info.get("suspension_id")
+    if suspension:
+        task = aggregator._registry.get_task(update.task_id)
+        if (not task or task.status != TaskStatus.WAITING_INPUT or not task.result
+                or (task.result.resume_token or {}).get("suspension_id") != suspension):
+            return {}
+    if update.kind == "approval_needed":
+        message = update.message or "Approval required before this task can continue."
+        params = {"is_status": True, "group_id": gs.group_id, "status_kind": "approval_needed"}
+    else:
+        message = str(update.message or "Input needed").strip()
+        if options := info.get("options"):
+            from nullion.chat_text import UserMessage, render_user_message
 
-
-async def _result_aggregation_approval_needed_node(state: _ResultAggregationState) -> dict[str, object]:
-    update = state["update"]
-    gs = state["group_state"]
-    await state["aggregator"]._deliver(
-        gs.conversation_id,
-        update.message or "Approval required before this task can continue.",
-        is_status=True,
-        group_id=gs.group_id,
-        status_kind="approval_needed",
-    )
+            message = render_user_message(UserMessage(paragraphs=(message,), choices=tuple(options)))
+        params = {"is_question": True}
+    key = (update.task_id, update.kind, suspension or message)
+    if key not in gs.delivered_input_questions and await aggregator._deliver(gs.conversation_id, message, **params):
+        gs.delivered_input_questions.add(key)
     return {}
 
 
@@ -1545,8 +1304,8 @@ def _compiled_result_aggregation_graph():
     graph.add_node("task_complete", _result_aggregation_task_complete_node)
     graph.add_node("task_failed", _result_aggregation_task_failed_node)
     graph.add_node("task_cancelled", _result_aggregation_task_cancelled_node)
-    graph.add_node("input_needed", _result_aggregation_input_needed_node)
-    graph.add_node("approval_needed", _result_aggregation_approval_needed_node)
+    graph.add_node("input_needed", _result_aggregation_pause_node)
+    graph.add_node("approval_needed", _result_aggregation_pause_node)
     graph.add_edge(START, "load")
     graph.add_conditional_edges("load", _result_aggregation_route_after_load, {"ensure_group_state": "ensure_group_state", END: END})
     graph.add_conditional_edges(
@@ -1597,4 +1356,4 @@ def _planner_summary_from_group(group: TaskGroup) -> str:
     return label
 
 
-__all__ = ["ResultAggregator", "GroupState", "DeliverFn", "artifact_status_line_overrides_for_group"]
+__all__ = ["ResultAggregator", "GroupState", "DeliverFn"]

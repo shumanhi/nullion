@@ -457,7 +457,7 @@ def test_selected_package_validates_pending_file_bindings(tmp_path, monkeypatch,
         def create(self, **kwargs):
             from json import JSONDecoder
 
-            from nullion.agent_orchestrator import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+            from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
 
             protocol = workflow_provider_reply(kwargs)
             if protocol is not None:

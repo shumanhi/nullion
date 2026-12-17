@@ -46,9 +46,9 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
     from nullion.telegram_app import _deliver_reply
     from nullion.tools import ToolRegistry
 
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     if isolated:
-        monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', sys.executable)
+        monkeypatch.setenv('NULLION_BROWSER_WORKER_PYTHON', sys.executable)
     for key, value in {'NULLION_HOME': str(tmp_path / 'home'), 'NULLION_BROWSER_BLOCK_PRIVATE': 'false',
             'NULLION_BROWSER_HEADLESS': 'true', 'NULLION_BROWSER_USE_SANDBOX': 'false',
             'NULLION_BROWSER_BACKEND': 'playwright', 'NULLION_WORKSPACE_STORAGE_ROOT': str(tmp_path / 'workspaces'),
@@ -56,8 +56,6 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
             'NULLION_COMPLETION_REVIEW_TIMEOUT_SECONDS': '20',
             'ANONYMIZED_TELEMETRY': 'false'}.items(): monkeypatch.setenv(key, value)
     monkeypatch.delenv('NULLION_BROWSER_USE_CDP_URL', raising=False)
-    for name in ('_schedule_web_builder_reflection', '_schedule_web_no_tool_memory_capture'):
-        monkeypatch.setattr(web_app, name, lambda *a, **kw: None)
     class Page(BaseHTTPRequestHandler):
         requests = 0
         def do_GET(self):
@@ -255,7 +253,7 @@ def test_rejection_at_the_real_sdk_step_limit_stays_bounded_without_parsing_feed
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     python = sys.executable
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
     for key, value in {'NULLION_HOME': str(tmp_path / 'home'), 'NULLION_BROWSER_BLOCK_PRIVATE': 'false',

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from nullion.connections import env_key_from_reference as _env_key_from_reference
+from nullion.runtime_home import which_local_tool as _which_local_tool
 import base64
 import email
 from email import policy
@@ -9,6 +11,7 @@ import html
 import imaplib
 import inspect
 import json
+import logging
 import mimetypes
 import os
 from pathlib import Path
@@ -22,6 +25,7 @@ import sys
 import tempfile
 import textwrap
 from email.utils import getaddresses
+from functools import partial
 from urllib.parse import quote, urlencode
 import urllib.error
 import urllib.request
@@ -173,18 +177,6 @@ def _whisper_cpp_model_path() -> Path:
     return Path.home() / ".nullion" / "models" / "ggml-base.en.bin"
 
 
-def _which_local_tool(name: str) -> str:
-    if shutil.which(name):
-        return name
-    if getattr(shutil.which, "__module__", "shutil") != "shutil":
-        return ""
-    for prefix in ("/opt/homebrew/bin", "/usr/local/bin"):
-        candidate = Path(prefix) / name
-        if candidate.exists() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return ""
-
-
 def _first_env(*names: str) -> str:
     for name in names:
         value = os.environ.get(name, "").strip()
@@ -222,14 +214,6 @@ def _request_json(
     return parsed
 
 
-def _extract_rows(payload: dict[str, object], *, provider_name: str) -> list[object]:
-    for key in ("results", "messages", "items", "data"):
-        rows = payload.get(key)
-        if isinstance(rows, list):
-            return rows
-    raise RuntimeError(f"{provider_name} returned no results list")
-
-
 def _clamped_limit(limit: int, *, max_limit: int = 20) -> int:
     return max(1, min(int(limit), max_limit))
 
@@ -262,18 +246,9 @@ def _brave_web_search(query: str, limit: int) -> list[dict[str, object]]:
             "X-Subscription-Token": api_key,
         },
     )
-    web = payload.get("web")
-    rows = web.get("results") if isinstance(web, dict) else []
-    if not isinstance(rows, list):
-        return []
-    results: list[dict[str, object]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = _result(row.get("title"), row.get("url"), row.get("description"))
-        if item is not None:
-            results.append(item)
-    return results[:count]
+    from nullion.provider_payloads import BraveResults, BraveHit, project_search_response
+
+    return project_search_response(payload, envelope=BraveResults, hit=BraveHit, limit=count)
 
 
 def _google_custom_search(query: str, limit: int) -> list[dict[str, object]]:
@@ -293,17 +268,9 @@ def _google_custom_search(query: str, limit: int) -> list[dict[str, object]]:
         + urlencode({"key": api_key, "cx": cx, "q": query, "num": str(count)}),
         headers={"Accept": "application/json"},
     )
-    rows = payload.get("items")
-    if not isinstance(rows, list):
-        return []
-    results: list[dict[str, object]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = _result(row.get("title"), row.get("link"), row.get("snippet"))
-        if item is not None:
-            results.append(item)
-    return results[:count]
+    from nullion.provider_payloads import GoogleResults, GoogleHit, project_search_response
+
+    return project_search_response(payload, envelope=GoogleResults, hit=GoogleHit, limit=count)
 
 
 def _perplexity_search(query: str, limit: int) -> list[dict[str, object]]:
@@ -326,20 +293,9 @@ def _perplexity_search(query: str, limit: int) -> list[dict[str, object]]:
             "max_tokens_per_page": 1024,
         },
     )
-    rows = payload.get("results")
-    if not isinstance(rows, list):
-        return []
-    results: list[dict[str, object]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = _result(row.get("title"), row.get("url"), row.get("snippet"))
-        if item is None:
-            continue
-        if isinstance(row.get("date"), str) and row.get("date"):
-            item["date"] = row["date"]
-        results.append(item)
-    return results[:count]
+    from nullion.provider_payloads import SearchResults, DatedHit, project_search_response
+
+    return project_search_response(payload, envelope=SearchResults, hit=DatedHit, limit=count)
 
 
 def _duckduckgo_instant_answer_search(query: str, limit: int) -> list[dict[str, object]]:
@@ -1386,8 +1342,9 @@ def _custom_api_email_search(
         f"{base_url}/email/search?{urlencode({'q': query, 'limit': str(_clamped_limit(limit))})}",
         headers=_custom_api_headers(connection),
     )
-    rows = _extract_rows(payload, provider_name="custom_api_provider")
-    return [row for row in rows if isinstance(row, dict)]
+    from nullion.provider_payloads import project_custom_email_search
+
+    return project_custom_email_search(payload)
 
 
 def _custom_api_email_read(
@@ -1405,13 +1362,6 @@ def _custom_api_email_read(
     if not isinstance(message, dict):
         raise RuntimeError("custom_api_provider returned non-object email payload")
     return message
-
-
-def _env_key_from_reference(value: object, *, default: str = "ACCOUNT") -> str:
-    from nullion.connections import normalize_connection_text
-
-    text = re.sub(r"[^A-Z0-9_]+", "_", normalize_connection_text(value).upper()).strip("_")
-    return text or default
 
 
 def _imap_smtp_connection(principal_id: str | None):
@@ -1524,31 +1474,14 @@ def _message_addresses(message: email.message.EmailMessage, header_name: str) ->
 
 
 def _message_body(message: email.message.EmailMessage) -> str:
-    if message.is_multipart():
-        html_fallback = ""
-        for part in message.walk():
-            content_disposition = str(part.get("Content-Disposition", "")).lower()
-            if "attachment" in content_disposition:
-                continue
-            content_type = part.get_content_type()
-            if content_type == "text/plain":
-                try:
-                    return str(part.get_content()).strip()
-                except Exception:
-                    payload = part.get_payload(decode=True) or b""
-                    return payload.decode(part.get_content_charset() or "utf-8", errors="replace").strip()
-            if content_type == "text/html" and not html_fallback:
-                try:
-                    html_fallback = str(part.get_content()).strip()
-                except Exception:
-                    payload = part.get_payload(decode=True) or b""
-                    html_fallback = payload.decode(part.get_content_charset() or "utf-8", errors="replace").strip()
-        return html_fallback
+    part = message.get_body(preferencelist=("plain", "html"))
+    if part is None:
+        return ""
     try:
-        return str(message.get_content()).strip()
-    except Exception:
-        payload = message.get_payload(decode=True) or b""
-        return payload.decode(message.get_content_charset() or "utf-8", errors="replace").strip()
+        return part.get_content().strip()
+    except (LookupError, UnicodeError):
+        payload = part.get_payload(decode=True) or b""
+        return payload.decode("utf-8", errors="replace").strip()
 
 
 def _message_to_summary(message_id: str, message: email.message.EmailMessage) -> dict[str, object]:
@@ -1766,6 +1699,28 @@ def _imap_smtp_email_send(
 
 
 
+def _search_with_billing_fallback(primary, provider_id, query, limit):
+    """Use the built-in engines for the remainder of this request after a billing denial."""
+    from nullion.public_search_batch import payment_required, search_timeout
+
+    if payment_required(provider_id):
+        search_timeout()
+        return search_web(query, limit)
+    try:
+        return primary(query, limit)
+    except urllib.error.HTTPError as error:
+        if error.code != 402:
+            raise
+        close_http_error_response(error)
+        payment_required(provider_id, observed=True)
+        logging.getLogger(__name__).info("Public search provider %s returned HTTP 402.", provider_id)
+        try:
+            search_timeout()
+            return search_web(query, limit)
+        except Exception as fallback_error:
+            raise error from fallback_error
+
+
 def resolve_plugin_provider_kwargs(*, plugin_name: str, provider_name: str) -> dict[str, object]:
     if plugin_name == "search_plugin":
         if provider_name == "builtin_search_provider":
@@ -1776,17 +1731,17 @@ def resolve_plugin_provider_kwargs(*, plugin_name: str, provider_name: str) -> d
         if provider_name == "brave_search_provider":
             return {
                 "web_fetcher": fetch_url_snapshot,
-                "web_searcher": _brave_web_search,
+                "web_searcher": partial(_search_with_billing_fallback, _brave_web_search, provider_name),
             }
         if provider_name in {"google_custom_search_provider", "google_search_provider"}:
             return {
                 "web_fetcher": fetch_url_snapshot,
-                "web_searcher": _google_custom_search,
+                "web_searcher": partial(_search_with_billing_fallback, _google_custom_search, provider_name),
             }
         if provider_name == "perplexity_search_provider":
             return {
                 "web_fetcher": fetch_url_snapshot,
-                "web_searcher": _perplexity_search,
+                "web_searcher": partial(_search_with_billing_fallback, _perplexity_search, provider_name),
             }
         if provider_name in {"duckduckgo_instant_answer_provider", "duckduckgo_search_provider"}:
             return {

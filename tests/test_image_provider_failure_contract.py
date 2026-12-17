@@ -35,7 +35,7 @@ def test_configured_image_provider_rejection_retains_failure_without_placeholder
 @pytest.mark.parametrize('terminal,scope,expected',[(True,'tool',True),(False,'tool',False),(True,'invocation',False)])
 def test_only_native_terminal_failure_changes_required_tool_availability(terminal,scope,expected):
     from types import SimpleNamespace
-    from nullion.agent_orchestrator import _completion_review_scope_contract,_filtered_scope_result
+    from nullion.agent_turn.policy import _completion_review_scope_contract, _filtered_scope_result
     from nullion.tools import ToolResult
     registry=SimpleNamespace(scheduled_source_scope={'required_tool_names':['create_visual']})
     failed=ToolResult('failed','create_visual','failed',{'failure_scope':scope,'terminal_user_action_required':terminal})

@@ -25,7 +25,7 @@ async def test_session_context_inheritance_recovers_before_batch_navigation(asyn
 @pytest.mark.parametrize('pages,iframes,workers,expected',[(19,53,10,False),(50,0,0,True),(0,150,100,False)])
 def test_sdk_capacity_counts_page_lifecycle_events_not_all_targets(monkeypatch,pages,iframes,workers,expected):
     import io,json
-    from nullion.plugins.browser_plugin.browser_use_adapter import _cdp_startup_exceeds_sdk_capacity
+    from tests.browser_sdk_comparison import _cdp_startup_exceeds_sdk_capacity
     targets=[{'type':kind,'id':str(i)} for kind,count in [('page',pages),('iframe',iframes),('worker',workers)] for i in range(count)]
     monkeypatch.setattr('urllib.request.urlopen',lambda *a,**kw:io.BytesIO(json.dumps(targets).encode()))
     assert _cdp_startup_exceeds_sdk_capacity('http://localhost:1234') is expected
@@ -77,7 +77,8 @@ def test_browser_controller_endpoint_follows_selected_mode(monkeypatch, backend,
 
 
 def test_control_handoff_keeps_session_and_resolves_after_real_alternative_tool():
-    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask, _same_browser_control_handoff
+    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
+    from tests.browser_sdk_comparison import _same_browser_control_handoff
     from nullion.source_observation_contract import pending_source_continuation
     from nullion.tools import ToolResult
     output = _same_browser_control_handoff(BrowserTask(task='続けて',url='https://example.test'), 'same_session_capacity_handoff',time.monotonic())

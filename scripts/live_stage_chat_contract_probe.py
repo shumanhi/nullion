@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from uuid import uuid4
 import zlib
 
@@ -4375,7 +4375,7 @@ import json
 from types import SimpleNamespace
 from dataclasses import dataclass
 from nullion import chat_operator, tools
-from nullion.agent_orchestrator import _terminal_tool_failure_text
+from nullion.agent_turn.receipts import _terminal_tool_failure_text
 from nullion.runtime_store import RuntimeStore
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
@@ -4555,7 +4555,7 @@ import tempfile
 with tempfile.TemporaryDirectory() as home:
     os.environ["NULLION_HOME"] = home
 
-    from nullion.agent_orchestrator import _repeated_tool_failure_message
+    from nullion.agent_turn.receipts import _repeated_tool_failure_message
     from nullion.builder_memory import _EXPLICIT_TURN_MEMORY_SYSTEM_PROMPT
     from nullion.preferences import Preferences, save_preferences
     from nullion.response_sanitizer import sanitize_user_visible_reply

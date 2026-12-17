@@ -1,5 +1,68 @@
 # Runtime architecture
 
+## Research action selection
+
+Follow the [mandatory research handoffs](../AGENTS.md#mandatory-research-handoffs)
+for fresh and resumed turns. Planning defines requirements. Capture supplies
+records to the writer. The graph selects an authorized proposal once and returns
+actual receipts to capture. Keep attempted queries separate from missing results.
+Completion records fulfillment independently of partial delivery.
+
+The discovery graph hands its decision and the later tool receipt to
+`_itemized_lookup_transition`. Only that transition updates the pending lookup
+plan. Search deduplication uses the final provider query after date and site
+normalization. A denied lookup remains recoverable.
+
+Publication and follow-up tools share Pydantic schema definitions. Each round
+supplies the available IDs. Evidence resolution uses the admitted node and
+record offsets before aligning free text. Item review owns source selection
+and counts eligibility separately from completed and visible rows.
+
+For synthetic API fixtures, `tests.writer_rounds` snapshots the writer arguments
+and structured model response in memory before history reduction. Its replay
+uses a mock provider and compares the offered request and publication. For
+live recordings, `python -m tests.replay_research research-*.json` grades the
+saved reply and estimates the evidence available from retained history.
+Candidate positions refer to one round only. They are never retry identities.
+Shortened history cannot recover the original model decision.
+
+## One responsibility per stage
+
+Each stage owns one decision or operation and returns a typed result for the
+next stage. In research, capture produces source records, verification binds
+claims to those records, completion records which outcomes were satisfied, and
+presentation renders the verified fields and their limits. The renderer
+receives display records only. It does not read sources or decide fulfillment. Web delivery uses
+this shared presentation path for research and browser results.
+
+The [mandatory ownership table](../AGENTS.md#mandatory-decision-ownership-for-every-workflow)
+defines the handoff for each stage. For a shortlist, the request contract
+distinguishes inclusion conditions, required details, and preferences.
+A reviewed item carries the applicable fields, supported facts, and missing
+details. Discovery, the writer, and presentation consume that review.
+A retry uses a plan revision and the original capture IDs. A changed
+display name cannot move a fact to another record. If the original proof
+is unavailable, preserve the supported siblings and leave the gap open.
+
+For itemized research, `PublicationEvidence` indexes captured records and their
+relationships. `research_binding.ItemEvidence` selects evidence for each field
+on fresh and retained submissions. `request_outcomes` projects the selection
+without deciding which record owns the field again.
+
+A uniquely opened listing destination carries its own receipt. A rejected
+writer reference cannot serve as evidence for another URL. An empty named
+column stays empty unless another source supports that field. Repeated titles
+can identify a name without identifying one row's price or time. Never join
+records on display titles. An unsupported field must leave supported siblings intact.
+`reviewed_selection` owns ranking coverage per outcome and field. Discovery and
+acceptance must consume the same decision. Missing preferences may guide a
+bounded lookup and must never become new eligibility requirements.
+
+A receipt establishes what ran. A claim establishes what the source supports.
+An upload acknowledgement establishes what reached the destination. These
+are separate decisions. Changing one must not cause the others to run again
+unless their inputs also changed.
+
 ## One assistant across every client
 
 All clients use one execution pipeline and one presentation layer. A request
@@ -389,10 +452,14 @@ Shared CDP recovery matches native target identities, never URLs, and preserves
 task ownership across transport replacement. A missing original target requires
 explicit recovery instead of adopting another user's tab. Resolved local-browser
 connections cannot fall back to an unrelated environment CDP endpoint.
-Native controls and the Stagehand worker retain target ownership across browser
+Native controls and the adaptive browser worker retain target ownership across browser
 operations. A worker attached to the managed browser borrows the session and
 its sign-in state. Cleanup releases task-owned targets and leaves unrelated
 tabs and the browser profile in place.
+
+A transparent native dropdown is actionable by its captured element ID when
+a visible sibling confirms its selected label. Selection and post-action record
+verification use the same rendered label and keep hidden backing values private.
 
 The terminal preparation phase says "Preparing your response" for text and file
 results alike. A phase name inherited from artifact preparation does not prove
@@ -587,6 +654,29 @@ the parent has no open page or closes before its children.
 Text reads retain a bounded visible-link index with coverage alongside the text.
 The same index is used by ordinary `browser_extract_text`; links are source
 references rather than inferred real-world entities.
+A link captured from an index retains its exact destination and is labeled
+unchecked until a browser receipt proves the destination was opened. For
+shortlists, the configured model can select captured link indices and optional
+verbatim excerpts in one call. LangExtract aligns excerpts against the
+captured item and retains the original text. Parsel can supplement missing
+details from the same capture for unambiguous cards, without another navigation
+or model call. Crawl4AI extracts rows from rendered table snapshots using an
+XPath schema. Publisher event metadata continues to use Extruct. A captured section carries the
+link indices that supplied its excerpt. The writer can cite the section or its
+link and both resolve to the same item record. Direct navigation receipts bind
+the listed destination to its captured page even after a redirect changes the
+URL or title. A companion fact can cite a link from that item page and the
+browser receipt of following it. LlamaIndex and local BM25 ranking preserve
+the original text spans needed to support each pick. Pydantic supplies the writer's structured field schema. The publication
+step uses the same accepted field values for new and retained items, and keeps
+a request-backed eligibility condition distinct from a missing detail. The
+common renderer puts supported facts about unconfirmed items under a leads
+heading and lists missing eligibility once. A directory of bare links does
+not satisfy a request for supported picks.
+
+Anonymous HTTP reads use Trafilatura for the article body and Parsel for the
+document title and full page text. The same receipt retains the downloaded
+body for file delivery and the full text for facts outside the article.
 Actual constituent reads receive registry-validated native receipts, so the
 runtime does not demand redundant navigation/extraction calls. A scope that
 selects the batch reader alone uses its observation as the required browser
@@ -619,7 +709,7 @@ does not itself prove intent. A screenshot argument cannot expand the selected
 extent. Native receipts retain requested and effective modes and any adjustment;
 completion checks the actual PNG against the selected capture contract.
 
-The optional Stagehand worker handles adaptive multi-step browsing after an
+The adaptive browser worker handles adaptive multi-step browsing after an
 exact structured scope selection. Auto or CDP mode uses the configured managed
 browser. Explicit Playwright or headless mode uses an isolated browser. The
 worker uses the configured model through a local bridge. Native tools handle
@@ -1068,7 +1158,7 @@ Interactive actions attach observation listeners before sending the action in
 the selected tab. Network events record same-origin request and response facts.
 A visible readiness landmark establishes result, empty, or error state. The
 current capture and typed observation are returned together so a slow result
-can be inspected without replaying an action. Stagehand carries observations
+can be inspected without replaying an action. The browser worker carries observations
 through the same tool and progress contracts.
 
 Native browser tools try one bounded reconnect to the configured browser after a
@@ -1169,6 +1259,11 @@ paragraph, code, and artifact boundaries intact on repeated delivery passes.
 Generated scheduled-task headers are idempotent for Unicode and symbol-only job
 names as well as Latin names, including when a platform adapter wraps a report
 that the shared delivery workflow already formatted.
+
+The shared research formatter uses Mistune to serialize citation destinations
+and preserve descriptive link labels. A missing field that applies to every
+result is reported once. Fields missing from an individual result stay with
+that result. Platform renderers consume the same report.
 
 Telegram uses the shipped Mistune inline parser with an allowlisted HTML
 renderer. It supports emphasis across a single soft line break, nested emphasis,
@@ -1511,7 +1606,14 @@ A positive finite shortlist can use `source_discovery_required=false` when its
 requested records and properties are verified within the observed inventory.
 Finding several qualifying records does not alone create an obligation to search
 additional providers. Explicit provider coverage and broad absence conclusions
-retain their wider discovery requirements. Browser evidence presents an explicit
+retain their wider discovery requirements. The source reader sizes a broad
+candidate batch to the remaining shortlist count. The planner reserves full
+evidence review for captured candidates that have usable facts. Equivalent
+outcomes keep their individual evidence state and share one displayed entry
+when they refer to the same captured subject. Missing requested links appear
+as a short note on the resulting reply.
+
+Browser evidence presents an explicit
 `control_index` on each captured control; this index binds the stored capture and
 is separate from browser automation action indexes.
 
@@ -1572,8 +1674,13 @@ current runtime or successful source evidence in a request-bound schema. It
 produces no placeholder artifact, no automatic research continuation, and no
 scheduled notification. Failed sources and uncertain conditions do not establish
 a no-delivery outcome: useful partial reports remain deliverable. Manual runs
-receive a brief explanation when a condition prevents a report. Recovery metadata
-stays internal and does not introduce another presentation layer.
+receive a brief explanation when a condition prevents a report. An interrupted
+job can attach retained findings in its missing HTML, PDF, Markdown, or text
+formats. Valid files already selected for delivery retain their original producer
+receipts. A failed render leaves that format outstanding, and the scheduler can
+still send the files it has or publish the findings in chat. The report receipt
+binds the delivered bytes to the request and records the result as partial.
+Recovery metadata stays internal.
 
 ### Compact scheduled report presentation
 
@@ -1727,7 +1834,11 @@ Browser execution, source observations and output delivery have separate
 outcomes. Failure or timeout can retain exact captured observations. Those
 observations can support a partial answer, while mandatory unobserved results
 remain pending. Browser cleanup tracks the target and its owner even when an
-action or connection fails.
+action or connection fails. The public page worker publishes its captured
+batch atomically before waiting for tab cleanup. It applies a browser-enforced
+popup restriction to the documents in task-owned tabs. The shared reply boundary
+uses capture scope and page ownership to preserve verified excerpts and handle
+verbatim copies of whole pages.
 
 Read-handler timeouts and empty search result sets declare invocation-scoped
 failures. Recovery preserves the reader for other sources or queries, including
@@ -1786,6 +1897,56 @@ that conversation. An explicit workspace scope or saved-turn id still supports
 cross-conversation lookup. This uses the validated scope and linkage state,
 without interpreting phrases or adding a classifier to ordinary chat.
 
+The shared research evidence packet uses LlamaIndex to split captured text into
+bounded passages. It uses sentence or token boundaries and can use document
+sections for retained Markdown files. It carries inspected passages in the same packet.
+Each passage keeps its original invocation, JSON pointer and character offset.
+The packet describes omissions explicitly. Discovery listings share an allowance
+once direct sources are available. If splitting fails, complete fields that fit
+remain visible and longer fields remain available through retained evidence
+inspection. Local file and signed-in browser reads retain their native
+authorization and redaction. Artifact delivery and action explanations continue
+to use verified native receipts. Evidence preparation adds no provider calls
+or source access. Follow-up search results use the same local BM25 scorer to
+rank named searches within each provider query. Existing browser-read limits
+bound the selected destinations. An opened source is still required before
+publication uses a search result as evidence.
+
+Research publication uses the configured model to propose fields and citations
+from the shared evidence packet. LlamaIndex supplies passage splitting and
+parses structured text responses. The browser capture owns the observed source
+and tool receipt. The packet, model proposal, verifier, and renderer share one
+native evidence ID. The shared Mistune renderer uses an explicit grounded
+label or the source hostname and keeps the captured destination intact.
+Identical adjacent citations collapse within a line. Publication derives link
+status from native opened pages, typed discovery records, and captured links.
+For HTTP HTML, Parsel extracts anchors from the retained body without refetching.
+JSON Pointer resolves
+recorded fields, and the local LangExtract resolver aligns displayed quotes
+back to captured text when line breaks or spaces differ. The citation carries the original text and character
+offset. An independently opened page can establish item identity through a
+captured name in the exact fact sentence. LlamaIndex locates the sentence and
+LangExtract aligns the name within the cited span. User-assigned publisher
+pages provide evidence for their assigned subjects. Discovery listings can
+still provide item identity and context.
+
+The writer returns a slot for each planned field on a new item. A slot
+contains supported evidence or explicitly marks the field missing. Retained
+items can add newly supported fields independently. Pydantic checks each
+slot before Nullion verifies the evidence against its native receipt.
+Citation resolution is reused within a publication pass. A field from an
+assigned page or a field carrying its captured destination title can identify
+the item without a separate title citation. Once required reads are complete,
+chat can publish supported facts immediately after an isolated citation failure.
+The shared
+renderer turns verified references into links. Follow-up discovery targets
+specific gaps and merges with verified fields from earlier work. Field
+diagnostics record submission and rejection counts by outcome and field ID,
+without logging source excerpts or generated prose.
+When every read in consecutive model rounds reuses previous captures, keep the
+original citation receipts available. Direct any further research to new
+relevant sources or use the reserved answer pass.
+
 Focused artifact packets contain bounded structured previews and explicit
 omission paths rather than cut JSON strings. They retain invocation identities;
 the common producer context exposes all retained records, including records
@@ -1810,6 +1971,24 @@ full receipts remain available under their original invocation ids. Calendar
 adapters declare schedule record fields so bounded observations retain their
 times and exact identities without copying lengthy optional notes. Search
 snippets discover candidates; verified claims require underlying source evidence.
+
+Saved-turn search indexes the authorized result set in an in-memory SQLite FTS5
+table. BM25 ranks the matches and SQLite can return a relevant excerpt alongside
+the saved-turn ID. Exact reads still use the authorized stored turn and its
+character cursor. A display copy with the same conversation and turn ID does
+not displace the authoritative runtime record. The temporary index is discarded
+when the search completes.
+
+For direct web fetch, Trafilatura projects article text and metadata, Parsel
+keeps the visible page text, and Feedparser projects RSS or Atom entries from
+the response already captured by the HTTP client. The raw response and its
+observed address remain available for source evidence.
+
+Search provider responses and supported custom email envelopes use typed
+Pydantic projections. Gmail FULL responses and IMAP messages use Python's
+MIME body selection, so attached messages cannot replace the current message
+body. Attachment descriptors retain their source IDs for a separate read.
+
 
 The primary's structured scope decision also owns output and media format
 selection. Preparation does not run separate format/media model calls or scan
@@ -2091,7 +2270,11 @@ when a full link index would exceed the polling observation limit. Admission fai
 source-owned input schemas so the shared agent can repair that exact read before creating
 an alert. Missing confirmation in a complete relevant source is distinct from missing source
 data; admission and polling retain the same conditional evaluation and evidence checks.
-Terminal source validation failures use the shared outcome presenter across clients.
+Structured live conditions resolve the same RFC 6901 field paths as citations
+and use JSON Schema for comparisons. Change conditions compare the saved
+baseline and current source value. Terminal source validation failures use the
+shared outcome presenter across clients. One Parsel-backed asset reader supplies
+linked HTML references for artifact review and messaging delivery.
 
 Updater health verification runs independent Web and messaging bootstraps concurrently
 with the HTTP check. All enabled checks must pass. This also keeps the new release's

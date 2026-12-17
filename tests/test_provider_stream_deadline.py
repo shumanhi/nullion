@@ -116,3 +116,13 @@ def test_first_output_timing_ignores_empty_and_lifecycle_events(monkeypatch, str
         assert result['content'][0]['input'] == {'reply': '確認しました'}
     else:
         assert result['content'] == [{'type': 'text', 'text': '確認しました'}]
+
+
+def test_codex_stable_tool_prefix_preserves_schema_changes():
+    tools = [{'name': name, 'description': '説明'} for name in ('z', 'a')]
+    prepare = model_clients.CodexResponsesModelClient._to_tools
+    first = prepare(tools)
+    assert first == prepare(tools[::-1])
+    assert [tool['name'] for tool in tools] == ['z', 'a']
+    tools[0]['description'] = '変更'
+    assert first != prepare(tools)

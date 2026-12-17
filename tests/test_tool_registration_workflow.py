@@ -679,7 +679,10 @@ def test_document_create_can_write_self_contained_html_output(tmp_path) -> None:
             {
                 "output_path": str(output_path),
                 "title": "Museum report",
-                "paragraphs": ["Source URL: https://museum.example/item"],
+                "paragraphs": ["Source URL: https://museum.example/item?a=1&b=2."],
+                "sections": [{"heading": "Sources", "body": "<script>literal</script>",
+                              "bullets": ["(https://museum.example/archive)", "See https://example.org/It_(novel)."]}],
+                "tables": [{"headers": ["Source"], "rows": [["https://museum.example/catalog;"]]}],
                 "image_paths": [str(image_path)],
             },
         )
@@ -689,7 +692,11 @@ def test_document_create_can_write_self_contained_html_output(tmp_path) -> None:
     assert result.output["html_image_mode"] == "self_contained"
     content = output_path.read_text(encoding="utf-8")
     assert "Museum report" in content
-    assert "https://museum.example/item" in content
+    assert '<a href="https://museum.example/item?a=1&amp;b=2">https://museum.example/item?a=1&amp;b=2</a>.' in content
+    assert '(<a href="https://museum.example/archive">https://museum.example/archive</a>)' in content
+    assert '<a href="https://example.org/It_(novel)">https://example.org/It_(novel)</a>.' in content
+    assert '<td><a href="https://museum.example/catalog;">' in content
+    assert "&lt;script&gt;literal&lt;/script&gt;" in content and "<script>" not in content
     assert "data:image/png;base64," in content
 
 
@@ -972,7 +979,7 @@ def test_spreadsheet_create_allows_reused_images_for_distinct_linked_rows(tmp_pa
         assert len([name for name in archive.namelist() if name.startswith("xl/media/")]) == 2
 
 
-def test_spreadsheet_create_rejects_aggregate_per_row_links(tmp_path) -> None:
+def test_spreadsheet_create_discloses_aggregate_links_without_discarding_other_rows(tmp_path) -> None:
     output_path = tmp_path / "aggregate-links.xlsx"
     handler = tools._build_spreadsheet_create_handler(workspace_root=tmp_path)
 
@@ -990,8 +997,10 @@ def test_spreadsheet_create_rejects_aggregate_per_row_links(tmp_path) -> None:
         )
     )
 
-    assert result.status == "failed"
-    assert result.output["reason"] == "non_row_specific_links"
+    from openpyxl import load_workbook
+    assert result.status == "completed"
+    sheet = load_workbook(output_path).active
+    assert sheet["A2"].value == "Item A" and sheet["B2"].hyperlink.target == "https://example.com/search?q=a"
     assert "https://example.com/search?q=a" in result.output["aggregate_row_links"]
     assert "https://example.com/s?q=b" in result.output["aggregate_row_links"]
 
@@ -1099,8 +1108,8 @@ def test_spreadsheet_create_canonicalizes_path_embedded_row_links(tmp_path) -> N
     assert cell.hyperlink.target == "https://shop.example/item/123"
 
 
-def test_spreadsheet_create_rejects_incomplete_mixed_media_link_price_rows(tmp_path) -> None:
-    image_path = _write_png(tmp_path / "image.png", color="teal")
+def test_spreadsheet_create_keeps_incomplete_mixed_media_link_price_rows(tmp_path) -> None:
+    image_path = _write_content_png(tmp_path / "image.png")
     output_path = tmp_path / "incomplete-rows.xlsx"
     handler = tools._build_spreadsheet_create_handler(workspace_root=tmp_path)
 
@@ -1129,12 +1138,15 @@ def test_spreadsheet_create_rejects_incomplete_mixed_media_link_price_rows(tmp_p
         )
     )
 
-    assert result.status == "failed"
-    assert result.output["reason"] == "incomplete_required_row_values"
+    assert result.status == "completed"
     assert result.output["missing_image_rows"] == [3]
     assert result.output["missing_link_cells"] == [{"row": 3, "column": "Listing Link"}]
     assert "missing_price_cells" not in result.output
-    assert not output_path.exists()
+    from openpyxl import load_workbook
+    sheet = load_workbook(output_path).active
+    assert sheet["A3"].value == "Incomplete row" and sheet["C3"].hyperlink is None
+    assert sheet["C2"].hyperlink.target == "https://example.com/item/1"
+    assert len(sheet._images) == 1
 
 
 def test_spreadsheet_create_allows_summary_rows_without_media_contract(tmp_path) -> None:
@@ -1590,6 +1602,25 @@ def test_browser_image_collect_prefers_declared_larger_content_candidates(tmp_pa
     assert result.output["images"][0]["height"] == 220
 
 
+@pytest.mark.parametrize("mime", ["application/ld+json", "application/json+ld"])
+def test_browser_image_collect_reads_publisher_json_ld(tmp_path, monkeypatch, mime) -> None:
+    source = _write_content_png(tmp_path / "source.png")
+    data_url = "data:image/png;base64," + base64.b64encode(source.read_bytes()).decode("ascii")
+    monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path / "workspaces"))
+    metadata = json.dumps({"@type": "ImageObject", "contentUrl": data_url})
+
+    collect = tools._build_browser_image_collect_handler()
+    result = collect(_invoke(
+        "browser_image_collect",
+        {"html": f'<script type="{mime}">{metadata}</script>', "max_images": 1},
+        principal_id="telegram:1",
+    ))
+
+    assert result.status == "completed"
+    [path] = result.output["image_paths"]
+    assert Path(path).read_bytes() == source.read_bytes()
+
+
 def test_browser_image_collect_rejects_placeholder_image_services(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path / "workspaces"))
     collect = tools._build_browser_image_collect_handler()
@@ -1952,8 +1983,9 @@ def test_document_create_rejects_browser_screenshot_even_if_model_sets_allow_fla
     )
 
     assert result.status == "failed"
-    assert "could not embed all requested image/screenshot paths" in (result.error or "")
-    assert result.output["skipped_images"] == [str(screenshot)]
+    assert result.output["reason"] == "invalid_tool_arguments"
+    assert result.output["recovery"]["constraint"] == "additionalProperties"
+    assert result.output["executed"] is False
     assert not output_path.exists()
 
 
@@ -3279,7 +3311,7 @@ def test_tool_definitions_filter_specs_without_callable_handlers() -> None:
 
 
 def test_scope_request_filters_stale_browser_tools_through_recovery_wrapper(tmp_path: Path) -> None:
-    from nullion.agent_orchestrator import _BlockedToolRegistry
+    from nullion.agent_turn.recovery import _BlockedToolRegistry
     from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
 
     registry = ToolRegistry(plugin_registration_allowed=True)
@@ -3952,51 +3984,34 @@ def test_market_quote_tool_fetches_bounded_symbol_batch_concurrently() -> None:
     assert elapsed < 0.35
 
 
-def test_weather_json_get_retries_transient_url_errors(monkeypatch) -> None:
-    attempts = 0
+def test_weather_pool_reuses_tls_without_cookie_replay_or_silent_retries(monkeypatch):
+    import httpx
+    from nullion.http_transport import SharedHttpClient
 
-    class Response:
-        def __enter__(self) -> "Response":
-            return self
+    attempts = []
 
-        def __exit__(self, exc_type, exc, tb) -> None:
-            return None
+    def transport(request):
+        attempts.append(request)
+        assert "cookie" not in request.headers
+        if len(attempts) == 2:
+            raise httpx.ReadTimeout("stalled", request=request)
+        return httpx.Response(200, json={"ok": True}, headers={"set-cookie": "private=1"})
 
-        def read(self, max_bytes: int) -> bytes:
-            assert max_bytes == 500_000
-            return b'{"ok": true}'
-
-    class Opener:
-        def open(self, request, timeout: int) -> Response:
-            nonlocal attempts
-            attempts += 1
-            assert timeout == 7
-            if attempts == 1:
-                raise urllib.error.URLError("temporary TLS reset")
-            return Response()
-
-    monkeypatch.setattr(tools.urllib.request, "build_opener", lambda *handlers: Opener())
-
-    assert tools._json_get("https://api.open-meteo.com/v1/forecast", 7) == {"ok": True}
-    assert attempts == 2
-
-
-def test_weather_default_json_get_does_not_retry_slow_provider(monkeypatch) -> None:
-    attempts = 0
-
-    class Opener:
-        def open(self, request, timeout: int):  # noqa: ANN001
-            nonlocal attempts
-            attempts += 1
-            assert timeout == 4
-            raise TimeoutError("weather provider stalled")
-
-    monkeypatch.setattr(tools.urllib.request, "build_opener", lambda *handlers: Opener())
-
-    with pytest.raises(TimeoutError):
-        tools._weather_json_get("https://api.open-meteo.com/v1/forecast", 4)
-
-    assert attempts == 1
+    pool = SharedHttpClient()
+    monkeypatch.setattr(tools, "_weather_pool", lambda: pool)
+    real_client = httpx.Client
+    def factory(**kwargs):
+        assert kwargs["trust_env"] is kwargs["follow_redirects"] is False
+        return real_client(transport=httpx.MockTransport(transport), **kwargs)
+    monkeypatch.setattr(httpx, "Client", factory)
+    try:
+        url = "https://api.open-meteo.com/v1/forecast"
+        assert tools._weather_json_get(url, 7) == {"ok": True}
+        with pytest.raises(TimeoutError):
+            tools._weather_json_get(url, 4)
+        assert [request.extensions["timeout"]["read"] for request in attempts] == [7, 4]
+    finally:
+        pool.close()
 
 
 def test_weather_forecast_uses_short_bounded_http_timeouts(monkeypatch) -> None:
@@ -4355,6 +4370,7 @@ def test_cron_schema_generation_does_not_depend_on_private_helper(monkeypatch) -
         "id",
         "name",
         "schedule",
+        "schedule_timezone",
         "task",
         "enabled",
         "workspace_id",

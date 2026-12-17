@@ -67,3 +67,25 @@ def test_native_evidence_bridge_reads_only_owned_fixture_conversations(tmp_path)
     finally:
         process.terminate();process.wait(timeout=5)
         assert not connection.exists()
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_conversation_filter_precedes_global_event_type_and_ordering(tmp_path, indexed):
+    from scripts.live_stage_evidence_server import _CHAT_ROWS
+
+    with sqlite3.connect(tmp_path / "runtime.db") as db:
+        db.execute("CREATE TABLE conversation_events(collection TEXT,payload TEXT,updated_at TEXT)")
+        db.execute("CREATE INDEX global_order ON conversation_events(collection,updated_at)")
+        db.execute("CREATE INDEX event_type ON conversation_events(json_extract(payload,'$.event_type'))")
+        if indexed:
+            db.execute("CREATE INDEX by_chat ON conversation_events("
+                       "json_extract(payload,'$.conversation_id'),json_extract(payload,'$.created_at'))")
+        for owner in ("web:example", "web:different"):
+            db.execute("INSERT INTO conversation_events VALUES('conversation_events',?,'today')",
+                       (json.dumps({"conversation_id": owner, "event_type": "conversation.chat_turn"}),))
+        query = _CHAT_ROWS + " AND json_extract(payload,'$.event_type')='conversation.chat_turn' ORDER BY updated_at LIMIT 100"
+        plan = db.execute("EXPLAIN QUERY PLAN " + query, ("web:example",)).fetchall()
+        if indexed:
+            assert any("by_chat" in row[-1] for row in plan)
+        result, = db.execute(query, ("web:example",)).fetchall()
+        assert json.loads(result[0])["conversation_id"] == "web:example"

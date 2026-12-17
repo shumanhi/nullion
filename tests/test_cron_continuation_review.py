@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion.agent_orchestrator import TurnResult, _CompletionReviewHandoff, _CompletionReviewDecision
+from nullion.agent_orchestrator import TurnResult
+from nullion.agent_turn.state import _CompletionReviewHandoff, _CompletionReviewDecision
 from nullion.completion_pipeline import publish_completion
 from nullion.cron_delivery import run_single_agent_cron_turn
 from nullion.crons import CronJob

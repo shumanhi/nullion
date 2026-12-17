@@ -7,7 +7,7 @@ repeated projections, exact handles, source ownership, failed/successful produce
 attempts, image inputs, source samples and delegated fallback omission metadata.
 
 Browser form tests drive Web chat, SQLite, and the browser boundary against
-controlled HTTP pages. Stagehand and native browser observation cases verify
+controlled HTTP pages. Adaptive and native browser observation cases verify
 on-page evidence, navigation ownership, readiness landmarks, and action
 results. The external model is scripted for Docker runs.
 
@@ -815,7 +815,7 @@ Reloaded replies retain their native runtime turn identity and completed-turn
 registration, so terminal replay can reuse the visible reply. Archived history
 uses the same restore renderer as the active conversation.
 
-Stagehand adapter tests exercise browser ownership, source results, and
+Adaptive browser tests exercise browser ownership, source results, and
 interactive action handoff. Browser worker recovery tests cover partial
 evidence, deadline handling, and process cleanup with controlled fixtures.
 

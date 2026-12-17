@@ -6,9 +6,10 @@ continuations remain supported without an additional model or source call.
 from __future__ import annotations
 
 import hashlib
-from html.parser import HTMLParser
 import json
 from pathlib import Path
+
+from nullion.artifacts import file_digest
 
 MARKER = "NULLION_REPORT_OUTCOME_V1:"
 
@@ -70,22 +71,23 @@ def report_outcome_contract(context: dict, *, recovery_tool_names=()) -> dict:
 
 def generated_report_outcome(document: str, contract: dict) -> dict:
     from jsonschema import validate, ValidationError
-    class Metadata(HTMLParser):
-        def __init__(self):
-            super().__init__(); self.records = []
-        def handle_comment(self, data):
-            if data.strip().startswith(MARKER):
-                self.records.append(data.strip()[len(MARKER):].strip())
-    parser = Metadata()
+    from lxml import etree
+    from parsel import Selector
+
     try:
-        parser.feed(document)
-        if len(parser.records) != 1 or len(parser.records[0]) > 12000:
+        comments = Selector(text=document, type="html").xpath(
+            "(//comment()[starts-with(normalize-space(.), $marker)])[position() <= 2]", marker=MARKER,
+        )
+        if len(comments) != 1:
             raise ValueError("Missing or ambiguous report metadata")
-        value = json.loads(parser.records[0])
+        payload = comments[0].root.text.strip()[len(MARKER):].strip()
+        if len(payload) > 12000:
+            raise ValueError("Report metadata exceeds its schema budget")
+        value = json.loads(payload)
         validate(value, contract["response_schema"])
         return {"status": value["status"], "remaining_work": value["remaining_work"],
             **({"retry_tool_names": value["retry_tool_names"]} if "retry_tool_names" in value else {})}
-    except (ValueError, KeyError, TypeError, ValidationError):
+    except (etree.LxmlError, ValueError, KeyError, TypeError, ValidationError):
         # Invalid metadata never establishes fulfillment or discards a file.
         pass
     return {"status": "unknown", "remaining_work": [
@@ -94,7 +96,7 @@ def generated_report_outcome(document: str, contract: dict) -> dict:
 
 def bind_report_outcome(request: str, outcome: dict, paths: list[str]) -> dict:
     return {**outcome, "request_digest": hashlib.sha256(request.encode()).hexdigest(),
-        "files": {str(Path(p).resolve()): hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths}}
+        "files": {str(Path(p).resolve()): file_digest(Path(p)) for p in paths}}
 
 
 def partial_report_receipt(request: str, receipt: object, paths: list[str]) -> bool:
@@ -110,7 +112,7 @@ def report_receipt_matches(request: str, receipt: object, paths: list[str]) -> b
     if receipt.get("request_digest") != hashlib.sha256(request.encode()).hexdigest():
         return False
     try:
-        actual = {str(Path(p).resolve()): hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths}
+        actual = {str(Path(p).resolve()): file_digest(Path(p)) for p in paths}
         return bool(actual) and actual == receipt.get("files")
     except (OSError, TypeError, ValueError):
         return False

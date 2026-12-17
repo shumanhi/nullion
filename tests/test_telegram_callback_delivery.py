@@ -62,10 +62,9 @@ def test_group_approval_table_choice_belongs_to_the_original_requester_and_topic
 async def test_callback_follow_up_does_not_require_attachment_for_plain_text():
     message = ReplyMessage()
 
-    await telegram_app._send_callback_follow_up(
-        message,
-        "Here are the latest CNN headlines.",
-        principal_id="telegram_chat",
+    await telegram_app._deliver_approval_resume_reply(
+        None, message, "Here are the latest CNN headlines.", principal_id="telegram_chat",
+        request_id="approved-request", chat_id="77", actor_id="77", table_source=None,
     )
 
     assert message.replies

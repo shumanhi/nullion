@@ -640,3 +640,8 @@ __all__ = [
     "save_connection_registry",
     "workspace_id_for_principal",
 ]
+
+
+def env_key_from_reference(value: object, *, default: str = "ACCOUNT") -> str:
+    text = re.sub(r"[^A-Z0-9_]+", "_", normalize_connection_text(value).upper()).strip("_")
+    return text or default

@@ -86,6 +86,12 @@ def _model_probe_error_details(exc: Exception) -> dict[str, object]:
         )
     )
     details: dict[str, object] = {}
+    if exc.__cause__ is not None:
+        from nullion.model_clients import _httpx_transient_exception_types
+
+        if isinstance(exc.__cause__, _httpx_transient_exception_types()):
+            # Store the transport category without request URLs or response text.
+            details["transport_error"] = type(exc.__cause__).__name__
     if isinstance(status_code, int):
         details["http_status"] = status_code
     if provider_code:

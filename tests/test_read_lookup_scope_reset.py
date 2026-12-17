@@ -35,7 +35,7 @@ def test_current_read_plan_replaces_old_filename_format_guess(surface,tmp_path):
     results=[scope,lookup]
     assert current_read_only_local_scope(results)
     if surface=='agent':
-        from nullion.agent_orchestrator import _required_attachment_extensions_from_turn_state
+        from nullion.agent_turn.artifacts import _required_attachment_extensions_from_turn_state
         assert _required_attachment_extensions_from_turn_state({'tool_results':results,'tool_flow_context':{'artifact_extensions':['.csv']}})==()
     elif surface=='chat':
         from nullion.chat_operator import _merge_required_attachment_extensions

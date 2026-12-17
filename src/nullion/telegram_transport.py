@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from nullion.runtime_home import integer_setting
+
 
 _DEFAULT_CONNECT_TIMEOUT_SECONDS = 20.0
 _DEFAULT_READ_TIMEOUT_SECONDS = 30.0
@@ -38,17 +40,6 @@ def _float_env(name: str, default: float) -> float:
     return max(1.0, value)
 
 
-def _int_env(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return max(1, value)
-
-
 def telegram_request_timeout_kwargs() -> dict[str, float | int]:
     """Return conservative Telegram API timeout settings for production delivery."""
 
@@ -73,9 +64,10 @@ def telegram_request_timeout_kwargs() -> dict[str, float | int]:
             "NULLION_TELEGRAM_MEDIA_WRITE_TIMEOUT_SECONDS",
             _DEFAULT_MEDIA_WRITE_TIMEOUT_SECONDS,
         ),
-        "connection_pool_size": _int_env(
+        "connection_pool_size": integer_setting(
             "NULLION_TELEGRAM_CONNECTION_POOL_SIZE",
             _DEFAULT_CONNECTION_POOL_SIZE,
+            minimum=1,
         ),
     }
 

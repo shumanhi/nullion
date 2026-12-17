@@ -144,12 +144,12 @@ def test_publication_gate_rejects_legacy_unfinished_report_on_every_surface(tmp_
 def test_plain_chat_keeps_one_model_call_and_never_loads_completion_contract(tmp_path, monkeypatch):
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.tools import ToolRegistry
-    from nullion import agent_orchestrator
     runtime=setup_runtime(tmp_path, monkeypatch)
     def slow_optional(*a, **k):
         time.sleep(0.5)
-        raise AssertionError('Completion review entered a plain turn')
-    monkeypatch.setattr(agent_orchestrator, '_extract_completion_requirement_contract', slow_optional)
+        raise AssertionError('Optional discovery entered a plain turn')
+    from nullion.agent_turn import model_step
+    monkeypatch.setattr(model_step, '_plan_itemized_lookup', slow_optional)
     class Model:
         calls=0
         def create(self, **kw):

@@ -71,6 +71,24 @@ def redact_text(text: str) -> str:
     return redacted
 
 
+def unchanged_text_blocks(text):
+    """Yield safe native line runs with offsets before redaction."""
+    from difflib import SequenceMatcher
+    from itertools import accumulate
+
+    safe = redact_text(text)
+    if safe == text:
+        yield 0, text
+        return
+    # Never expose a partial line that contained a secret. Issue offsets
+    # against the native message, not the shorter redacted copy.
+    original = text.splitlines(keepends=True)
+    starts = list(accumulate(map(len, original), initial=0))
+    for start, _, size in SequenceMatcher(None, original, safe.splitlines(keepends=True)).get_matching_blocks():
+        if size:
+            yield starts[start], text[starts[start]:starts[start + size]]
+
+
 def redact_value(value: Any) -> Any:
     """Recursively redact strings inside common JSON-like containers."""
     if isinstance(value, str):
@@ -90,4 +108,3 @@ def redact_value(value: Any) -> Any:
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
         return [redact_value(item) for item in value]
     return value
-

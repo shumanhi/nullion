@@ -4,11 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion.plugins.browser_plugin.browser_tab_lease import BrowserTabLease, owned_browser_type
+from tests.browser_sdk_comparison import BrowserTabLease, owned_browser_type
 
 
 def test_shared_constructor_does_not_grant_permissions_or_emulate_user_viewports():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _browser_context_parameters
+    from tests.browser_sdk_comparison import _browser_context_parameters
     options = _browser_context_parameters(shared=True)
     assert options['permissions'] == []
     assert options['viewport'] is None and options['no_viewport'] is True
@@ -16,7 +16,7 @@ def test_shared_constructor_does_not_grant_permissions_or_emulate_user_viewports
 
 
 def test_dedicated_local_constructor_retains_its_existing_profile_policy():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _browser_context_parameters
+    from tests.browser_sdk_comparison import _browser_context_parameters
     options = _browser_context_parameters(shared=False)
     assert options['viewport'] == {'width': 1440, 'height': 1000}
     assert 'permissions' not in options and 'no_viewport' not in options

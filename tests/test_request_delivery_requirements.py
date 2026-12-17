@@ -58,14 +58,14 @@ def test_contract_is_available_without_a_tool_scope_call():
 
 
 def test_scope_compaction_preserves_runtime_contract_without_losing_binding():
-    from nullion.chat_operator import _compact_tool_results_for_context, _tool_results_from_compact_event
-    from nullion.messaging_turn_graph import _coerce_stored_tool_results
+    from nullion.chat_operator import _compact_tool_results_for_context
+    from nullion.execution_outcome import stored_tool_results
 
     results = evidence()
     results[1].output['large_inventory'] = 'x'*100000
     record_request_delivery_requirements(results, 'selected request', [])
     compact = _compact_tool_results_for_context(results, user_message='selected request')
-    for restored in [_tool_results_from_compact_event(compact), _coerce_stored_tool_results(compact)]:
+    for restored in [stored_tool_results(compact), stored_tool_results(tuple(compact))]:
         assert reviewed_request_delivery_requirements(restored, 'selected request')['required_attachment_extensions'] == []
 
 

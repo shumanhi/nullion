@@ -23,9 +23,11 @@ from nullion.plugins.browser_plugin.browser_observation import (
     MAX_ACTION_OBSERVATION_SECONDS,
 )
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, get_default_policy
+from nullion.plugins.browser_plugin.browser_reads import LinkSourceRecords, PageContextMatch
 from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
 from nullion.plugins.browser_plugin.browser_tools import BrowserTools, BROWSER_ITEM_FIELDS
-from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+from nullion.plugins.browser_plugin.crawl4ai_records import RenderedDetailSchema, RenderedItemSchema
+from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
 
 def _make_spec(
@@ -133,6 +135,14 @@ _OUTCOME_LANDMARK = {
     "properties": _OUTCOME_LANDMARK_PROPERTIES,
 }
 
+_ACTION_RECORDS = LinkSourceRecords.model_json_schema()
+_ACTION_RECORDS.pop("$defs", None)
+_ACTION_RECORDS["properties"]["context"]["items"] = PageContextMatch.model_json_schema()
+
+_DETAIL_SCHEMA = RenderedDetailSchema.model_json_schema()
+_DETAIL_SCHEMA["properties"]["fields"] = _DETAIL_SCHEMA.pop("$defs")["DetailFields"]
+_ITEM_SCHEMA = RenderedItemSchema.model_json_schema()
+
 _OBSERVE_AFTER = {
     "type": "object", "additionalProperties": False,
     "description": (
@@ -140,12 +150,15 @@ _OBSERVE_AFTER = {
         "For asynchronous lookups, prefer ready_any with visible result, explicit empty, or error "
         "landmarks. Include a scoped text or committed field value if a default page could otherwise match. "
         "An empty plan captures after observed same-origin traffic when available. "
-        "A network receipt alone does not verify the requested result."
+        "A network receipt alone does not verify the requested result. "
+        "Use verify_records with known result selectors to capture compact, verified rows after the action."
     ),
     "not": {"anyOf": [{"required": [first, second]}
                      for index, first in enumerate(("ready_text", "ready_selector", "ready_url", "ready_any"))
                      for second in ("ready_text", "ready_selector", "ready_url", "ready_any")[index + 1:]]},
     "dependentRequired": _OUTCOME_LANDMARK["dependentRequired"],
+    "if": {"required": ["verify_records"]},
+    "then": {"anyOf": [{"required": [key]} for key in ("ready_text", "ready_selector", "ready_url", "ready_any")]},
     "properties": {
         **_OUTCOME_LANDMARK["properties"],
         "ready_any": {"type": "array", "items": _OUTCOME_LANDMARK, "minItems": 1, "maxItems": 4},
@@ -153,15 +166,18 @@ _OBSERVE_AFTER = {
                             "default": DEFAULT_ACTION_OBSERVATION_SECONDS,
                             "description": "Maximum wait for outcome evidence. Returns as soon as it appears."},
         "max_elements": {"type": "integer", "minimum": 1, "maximum": 250},
+        "verify_records": _ACTION_RECORDS,
     },
 }
 
 
 def _observes_after(arguments, result):
-    return (isinstance(arguments.get("observe_after"), dict)
+    observation = arguments.get("observe_after")
+    return (isinstance(observation, dict)
             and (result is None or (
                 result.output.get("observation_status") == "completed"
                 and (result.output.get("observation_readiness") or {}).get("verified") is True
+                and (not observation.get("verify_records") or bool(result.output.get("verified_pages")))
             )))
 
 
@@ -200,50 +216,69 @@ def register_browser_tools(
     backend = SessionRecoveryBackend(backend)
     pool = BrowserSessionPool()
     effective_policy = policy or get_default_policy()
-    tools = BrowserTools(backend=backend, pool=pool, policy=effective_policy)
+    tools = BrowserTools(backend=backend, pool=pool, policy=effective_policy,
+                         model_client_getter=model_client_getter)
     registry.mark_plugin_installed("browser_plugin")
     registry.register_cleanup_hook(tools.close_tracked_sessions, group="browser_plugin", resumable_resource=tools)
-    from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, can_batch_read_plan
+    from nullion.plugins.browser_plugin.browser_reads import (
+        LISTING_EXTRACTION_BUDGET_SECONDS, MAX_PAGE_READ_BATCH, PAGE_READ_TIMEOUT_SECONDS,
+        can_batch_read_plan, page_read_batch_schema, reusable_text_pages,
+    )
+    from .browser_research import LinkPreviewRequest, SitemapRequest, discover_sitemap, preview_links
+
+    registry.register(
+        _make_spec(
+            "browser_discover_urls",
+            "Discover candidate public page URLs from a same-site XML sitemap without opening the listed pages. "
+            "Use a known public site origin or sitemap URL, with optional pattern and ranking query. "
+            "Use browser_read_pages on relevant candidates to verify their actual contents.",
+            risk=ToolRiskLevel.LOW, capability_tags=("web",), timeout=15,
+            input_schema=SitemapRequest.model_json_schema(),
+            continuation_tools=("browser_read_pages",),
+        ),
+        lambda invocation: discover_sitemap(invocation, effective_policy),
+    )
+    registry.register(
+        _make_spec(
+            "browser_preview_links",
+            "Fetch titles and descriptions for exact, previously observed public candidate URLs. Rank them by an "
+            "optional query before opening the relevant pages with browser_read_pages. Previews are navigation clues; "
+            "they do not verify page-body claims, ticket availability, or prices.",
+            risk=ToolRiskLevel.LOW, capability_tags=("web",), timeout=20,
+            input_schema=LinkPreviewRequest.model_json_schema(),
+            continuation_tools=("browser_read_pages",),
+        ),
+        lambda invocation: preview_links(invocation, effective_policy),
+    )
     registry.register(
         _make_spec(
             "browser_read_pages",
-            "Read rendered pages without an inner model loop. Use read_kind=text for a general read. "
-            "Set expected_heading only for read_kind=detail. Batch independent URLs with independent_pages=true. "
-            "For known URLs and source comparisons, navigation, observed readiness conditions "
-            "and structured item/detail or text extraction run together. Omit url for a single read of "
-            "the current task tab. Multiple explicit URLs run in order by default. Set independent_pages=true "
-            "to read two independent pages at a time, sharing the browser profile without closing the user's tab. "
-            "Do not batch pages that change shared search/account state or depend on each other's actions. "
-            "For independent URLs, prefer one pages batch; independent_pages=true also allows the runtime "
-            "to combine adjacent independent read calls without another model round. "
-            "For a comparison of specific products or listings, batch their observed detail URLs with "
-            "read_kind=detail and each expected_heading as shown in the listing. This verifies the rendered "
-            "detail identity and surfaces title, price, and observed_text from the matched record. "
-            "Use observed_text to verify selected options and distinguish the displayed price from other offers. "
-            "In code_mode return title, price if present, observed_text and source_page_url from each detail. "
-            "Use observed readiness selectors/text for dynamic results. When collecting directly reportable rows, "
-            "set verify_records on a scoped item read. Verify the requested values in visible page controls, "
-            "such as origin, destination, and date, and choose the required item fields. Use title and price_text "
-            "when reading priced options. Verified rows can be delivered even if a later source fails. "
-            "A read without a readiness criterion "
-            "is an observation, not proof that filters were applied or results are absent. If a page needs "
-            "interaction, inspect the returned data and request native controls or browser_run_task then. "
-            "When a text read exposes a link to a more specific result page, read its captured URL. "
-            "If only the visible label was retained, use follow_link_text with the observed source URL to open "
-            "that exact link. Use this for reading destinations, not submitting forms. "
-            "Use retain_link_source with follow_link_text to verify and keep useful overview rows as part "
-            "of the same read. If the destination fails, those confirmed facts still remain available. "
-            "Keep the original user requirements; do not invent mandatory counts or extra research fields. "
-            "Once the requested evidence is sufficient, compose the answer rather than starting optional exploration. "
-            "Text reads include document_title, visible headings, links and coverage. A complete heading_coverage with zero "
-            "headings verifies their absence in that DOM scope; distinguish the document title from a visible heading "
-            "instead of repeatedly waiting for a heading that is absent. "
-            "When a unique visible detail heading matches the page title, a text read also returns observed_title "
-            "and observed_text. Use those record facts before inspecting the full document. "
-            "Returns exact source URLs, structured records, coverage and per-page failures. No screenshots or files.",
+            "Read rendered pages in the user's browser. Omit url for the current tab alone. "
+            "Batch independent URLs with independent_pages=true. Set expected_heading only for read_kind=detail. "
+            "Separate dependent or state-changing steps. "
+            "Use read_kind=text for general reads, summaries and filtering. The default selector is body. "
+            "For long pages give research_query or an observed section_heading. Inspect retained text before "
+            "rereading. Use observed_title and observed_text when present. Cite reused_from at its original row. "
+            "Use detail for comparisons of observed item URLs, retaining queries and redirects. "
+            "In code_mode return each title, price if present, "
+            "observed_text and source_page_url. Check variant and price against observed_text. "
+            "For items with known selectors supply item_schema. For unfamiliar public items or detail pages "
+            "layout_goal can learn one layout per batch. Virtual lists require virtual_scroll.container_selector "
+            "and item_schema with title and URL. To report filtered rows set verify_records, control values "
+            "and required fields such as title and price_text. Use observed readiness criteria for dynamic "
+            "results. Without them do not infer applied filters or absence. Complete heading_coverage with "
+            "zero headings means none in that scope. A document title is distinct from a visible heading. "
+            "Follow exact captured URLs. For an observed link label with no URL, give follow_link_text "
+            "with its source URL. Batch independent destinations with independent_pages=true. "
+            "Use retain_link_source only when also preserving overview rows with observed selectors. "
+            "Headings and plain text are not links. No form submission, "
+            "screenshots or files. Request browser controls if interaction is necessary. "
+            "Use listing only for a short linked-title snapshot of one supplied URL. Copy listing_outcome_ids "
+            "when available. max_items defaults to six, up to 12. Read the underlying stories for updates. "
+            "Stop when the requested evidence is sufficient.",
             risk=ToolRiskLevel.LOW,
             side_effect=ToolSideEffectClass.READ,
-            timeout=45,
+            timeout=PAGE_READ_TIMEOUT_SECONDS + LISTING_EXTRACTION_BUDGET_SECONDS,
             capability_tags=("web",),
             delegated_tools=("browser_navigate", "browser_wait_for", "browser_extract_text", "browser_extract_items", "browser_extract_detail"),
             continuation_tools=("browser_snapshot", "browser_navigate", "browser_extract_text", "browser_run_task"),
@@ -253,7 +288,7 @@ def register_browser_tools(
             independent_batch_validator=lambda arguments, principal_id: can_batch_read_plan(
                 tools, arguments, principal_id),
             code_mode_allowed=True,
-            input_schema=PageReadBatch.model_json_schema(),
+            input_schema=page_read_batch_schema(),
         ),
         tools.browser_read_pages,
     )
@@ -264,7 +299,7 @@ def register_browser_tools(
                 "browser_run_task",
                 ("Inspect websites and multi-step forms. Prefer lightweight readers for simple lookups. Use execution_kind=native_controls with the exact discovered URL to capture controls in the action tab. "
                  "For a live tracking probe, use a dedicated source read such as browser_extract_items with an observed section and compact fields; this controller is discovery only. "
-                 "Then use browser_click_id or browser_select_combobox with observe_after for the next result. Use adaptive_interaction for controls the native tools cannot resolve. Prefer lightweight readers such as browser_read_pages, web_fetch and web_search for known URLs and public-page research. Request browser_run_task in both tool_names and required_tool_names to delegate. Select this tool by exact name in both tool_names and required_tool_names through request_tool_scope when a native-control or adaptive interaction is needed. Public text lookups use lightweight readers. If a dynamic workflow needs delegation later, request its exact required scope then. This tool captures PNG screenshots as internal evidence together with grounded observations and unknown requirements. Screenshots are delivered only when the typed task scope requests PNG attachments; otherwise return the findings as text. It fulfills requested screenshot capture without browser_screenshot. In Auto/CDP mode it uses the configured managed browser and its existing login. If this controller cannot attach, continue with ordinary browser tools on that same session; never replace it with a fresh browser. When the current capture includes an observed link to the intended results, read its exact URL directly with browser_read_pages before trying adaptive interaction or clicking its label. Explicit Playwright mode uses separate workspace-owned browser state and cannot borrow a managed-browser login. For an explicitly requested visual navigation task with screenshots, scope this tool; do not require a separate capture tool. Reuses the configured model. Use browser_read_pages first for readable pages and comparisons of known URLs. When captured page state or a registered recipe establishes stable controls, use a verified code_mode sequence of the scoped native browser tools. Check each prerequisite and the resulting page. If an input is missing, use execution_kind=clarify with the exact observed prerequisite before opening the interactive form. Stop the sequence at an unknown state. Delegate when captured page state establishes that adaptive interaction is needed; do not turn every comparison into a full visual workflow. Do not duplicate the same form workflow with a long low-level tool sequence before delegating it. For long pages, use captured-text query search to locate required rows. A verified no-result condition within the user's exact constraints is an outcome; do not broaden to different locations or constraints without permission. For readable public pages, use navigation and structured extraction directly; do not start a full visual worker just to read ordinary text or collect image URLs. When a visual workflow genuinely needs multiple sources, use one coherent multi-page objective rather than separate full workers for each source. Stop when the requested observations are captured and avoid optional detail exploration. Delegate only outcomes needed for the original user objective; do not make extra detail or a preferred intermediate source mandatory. For open-ended research, choose accessible, substantiated candidates before deep exploration; replace a blocked optional candidate instead of exhausting full workers on it. Preserve subjects and sources explicitly required by the user. Does not book or purchase. The adaptive worker may take several minutes."),
+                 "Then use browser_click_id or browser_select_combobox with observe_after for the next result. Use adaptive_interaction for controls the native tools cannot resolve. Prefer lightweight readers such as browser_read_pages, web_fetch and web_search for known URLs and public-page research. Request browser_run_task in both tool_names and required_tool_names to delegate. Select this tool by exact name in both tool_names and required_tool_names through request_tool_scope when a native-control or adaptive interaction is needed. Public text lookups use lightweight readers. If a dynamic workflow needs delegation later, request its exact required scope then. This tool captures PNG screenshots as internal evidence together with grounded observations and unknown requirements. Screenshots are delivered only when the typed task scope requests PNG attachments; otherwise return the findings as text. It fulfills requested screenshot capture without browser_screenshot. In Auto/CDP mode it uses the configured managed browser and its existing login. If the configured browser cannot be reached, report the connection failure and preserve the existing browser. When the current capture includes an observed link to the intended results, read its exact URL directly with browser_read_pages before trying adaptive interaction or clicking its label. Explicit Playwright mode uses separate workspace-owned browser state and cannot borrow a managed-browser login. For an explicitly requested visual navigation task with screenshots, scope this tool; do not require a separate capture tool. Reuses the configured model. Use browser_read_pages first for readable pages and comparisons of known URLs. When captured page state or a registered recipe establishes stable controls, use a verified code_mode sequence of the scoped native browser tools. Check each prerequisite and the resulting page. If an input is missing, use execution_kind=clarify with the exact observed prerequisite before opening the interactive form. Stop the sequence at an unknown state. Delegate when captured page state establishes that adaptive interaction is needed; do not turn every comparison into a full visual workflow. Do not duplicate the same form workflow with a long low-level tool sequence before delegating it. For long pages, use captured-text query search to locate required rows. A verified no-result condition within the user's exact constraints is an outcome; do not broaden to different locations or constraints without permission. For readable public pages, use navigation and structured extraction directly; do not start a full visual worker just to read ordinary text or collect image URLs. When a visual workflow genuinely needs multiple sources, use one coherent multi-page objective rather than separate full workers for each source. Stop when the requested observations are captured and avoid optional detail exploration. Delegate only outcomes needed for the original user objective; do not make extra detail or a preferred intermediate source mandatory. For open-ended research, choose accessible, substantiated candidates before deep exploration; replace a blocked optional candidate instead of exhausting full workers on it. Preserve subjects and sources explicitly required by the user. Does not book or purchase. The adaptive worker may take several minutes."),
                 risk=ToolRiskLevel.MEDIUM, side_effect=ToolSideEffectClass.WRITE, timeout=650,
                 research_observation=lambda arguments, result: arguments.get("execution_kind", "read") in (
                     "read", "native_controls", "adaptive_interaction"),
@@ -280,8 +315,8 @@ def register_browser_tools(
                     "task": {"type": "string", "description": "Structured browser objective with constraints and expected observations"},
                     "url": {"type": "string", "description": "HTTP/HTTPS target page"},
                     "max_steps": {"type": "integer", "minimum": 1, "maximum": 30},
-                    "read_urls": {"type":"array","maxItems":6,"uniqueItems":True,"items":{"type":"string"},
-                        "description":"For a read objective involving multiple sources, include every required source URL here. These pages must be independent; dependent navigation needs separate calls."},
+                    "read_urls": {"type":"array","maxItems":MAX_PAGE_READ_BATCH,"uniqueItems":True,"items":{"type":"string"},
+                        "description":"For a read objective involving multiple sources, include every required source URL here. The distinct count includes url. These pages must be independent; dependent navigation needs separate calls."},
                     "independent_pages": {"type":"boolean","default":False,
                         "description":"True only when the listed read_urls can be read independently; required for multiple sources in one read invocation."},
                     "execution_kind": {"type":"string","enum":["read","native_controls","adaptive_interaction","clarify"],"default":"read",
@@ -524,6 +559,7 @@ def register_browser_tools(
                         "items": {"type": "string", "enum": list(BROWSER_ITEM_FIELDS)},
                         "description": "Optional item projection. For small article observations choose title and canonical_url. Live tracker observations retain a stable item URL when available. Section membership and source indices remain present; coverage is never changed by projection. Omit for the full item rows.",
                     },
+                    "item_schema": _ITEM_SCHEMA,
                     "max_items": {
                         "type": "integer",
                         "minimum": 1,
@@ -549,7 +585,8 @@ def register_browser_tools(
             (
                 "Read one authoritative record and current control counts. For form/navigation work, inspect "
                 "browser_snapshot and follow observed links to actual controls; mentions alone do not establish the target state. "
-                "Use the fixed typed DOM extractor for a selected product, booking, venue, event, or other detail page; "
+                "Use detail_schema with observed selectors to read structured fields on a detail page or reuse them in a monitor. "
+                "Without selectors, the default detail extraction discovers visible product, booking, venue, or event facts; "
                 "do not use browser_run_js output as verified record evidence."
             ),
             risk=ToolRiskLevel.LOW,
@@ -566,6 +603,7 @@ def register_browser_tools(
                 {
                     "ready_selector": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Observed source-content selector to wait for before each read and background poll."},
                     "ready_text": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Observed stable source-content label to wait for before each read and background poll."},
+                    "detail_schema": _DETAIL_SCHEMA,
                     "selector": {
                         "type": "string",
                         "description": (
@@ -668,6 +706,9 @@ def register_browser_tools(
             "browser_extract_text",
             (
                 "Extract visible text and a bounded index of exact visible links from the page or a CSS region. "
+                "When heading_coverage confirms a complete empty heading list, report that no visible h1–h3 heading "
+                "was found in the captured scope. The document title is separate. Reuse the title, headings "
+                "and links from this receipt before requesting another browser observation. "
                 "For candidate recommendations, comparisons and ordering/booking links, prefer browser_read_pages "
                 "or browser_extract_items/detail so record boundaries and hrefs stay together. Use observed direct "
                 "links in the answer. Discovery labels do not establish specific items, prices or inventory; read "
@@ -915,6 +956,8 @@ def register_browser_tools(
     # Independent page batches are request snapshots. Native UI navigation and
     # controls invalidate them; live reads otherwise keep their fresh behavior.
     registry.get_spec('browser_read_pages').same_request_read_cache = True
+    registry.get_spec('browser_read_pages').read_batch_reuse = (
+        lambda invocation, receipts: reusable_text_pages(tools, invocation, receipts))
     registry.get_spec('browser_read_pages').read_cache_context_keys = ('browser_session_scope', 'browser_session_id')
     for name in ('browser_open', 'browser_navigate', 'browser_run_js', 'browser_scroll'):
         registry.get_spec(name).invalidates_read_cache = True

@@ -13,12 +13,14 @@ import math
 import os
 import threading
 import time
-from typing import TypedDict
+from typing import Literal, TypedDict
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, ConfigDict, Field
 
+from nullion.model_json import parse_model_json, structured_tool_payload
 from .conversation_runtime import ConversationTurnDisposition
 from .turn_relationship_evidence import has_structured_turn_relationship_evidence
 
@@ -66,6 +68,28 @@ class _StructuredTurnDisposition:
     plausible_target_indexes: tuple[int, ...] | None = None
 
 
+class SelectTurnRelationship(BaseModel):
+    """Record the relationship between the current request and earlier work."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    relationship: Literal["follow_up", "separate", "ambiguous"]
+    effect: Literal["continue", "revise", "interrupt", "background_follow_up"] | None = None
+    confidence: float = Field(ge=0, le=1)
+    target_index: int | None = None
+    target_is_explicit: bool = False
+    background_reference: str | None = None
+    plausible_target_indexes: list[int] | None = None
+
+
+@lru_cache(maxsize=1)
+def _turn_relationship_tool():
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    definition = convert_to_openai_tool(SelectTurnRelationship)["function"]
+    return {"name": definition["name"], "description": definition["description"],
+            "input_schema": definition["parameters"]}
+
+
 class _TurnDispatchState(TypedDict, total=False):
     text: str
     active_turn_ids: tuple[str, ...]
@@ -110,24 +134,6 @@ def _text_from_model_response(response: object) -> str:
     return "".join(parts).strip()
 
 
-def _parse_json_object(text: str) -> dict[str, object] | None:
-    stripped = str(text or "").strip()
-    if not stripped:
-        return None
-    try:
-        payload = json.loads(stripped)
-    except Exception:
-        start = stripped.find("{")
-        end = stripped.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            payload = json.loads(stripped[start : end + 1])
-        except Exception:
-            return None
-    return payload if isinstance(payload, dict) else None
-
-
 def _trim_active_request_text(text: str, *, limit: int = 700) -> str:
     compact = " ".join(str(text or "").split())
     if len(compact) <= limit:
@@ -156,9 +162,10 @@ def _model_turn_disposition(
     ]
     system = (
         "Classify whether the current user message should link to one active or recent request "
-        "or run as a separate request. Return only JSON with keys relationship, effect, confidence, "
-        "target_index, target_is_explicit, and plausible_target_indexes. "
-        "relationship must be one of: follow_up, separate, ambiguous. effect must be one of: continue, revise, interrupt. "
+        "or run as a separate request. Call SelectTurnRelationship with keys relationship, effect, confidence, "
+        "target_index, target_is_explicit, background_reference, and plausible_target_indexes. "
+        "relationship must be one of: follow_up, separate, ambiguous. "
+        "effect must be one of: continue, revise, interrupt, background_follow_up. "
         "For follow_up, target_index must be the index of exactly one active_requests item. "
         "For separate, target_index must be null. "
         "target_is_explicit must be true only when the current_message itself semantically identifies, "
@@ -175,7 +182,14 @@ def _model_turn_disposition(
         "to a recently completed request. Never guess a target for a revision or cancellation. "
         "Use continue when the active request should still produce its own result, revise when the current "
         "message changes the active request's requested output or parameters, and interrupt when the active "
-        "request should be replaced. "
+        "request should be replaced. Use background_follow_up for a new result that uses the earlier request or "
+        "answer as reference. The new result has its own goal and should not carry over unfinished requirements. "
+        "For background_follow_up, copy the exact words in current_message "
+        "that depend on the earlier result into background_reference. Shared topic, location or tool use alone "
+        "does not establish dependence. When the current request makes sense on its own and does not use the "
+        "earlier work, choose separate and omit background_reference. "
+        "For example, asking for alternatives after checking one option is a new result; answering a clarification "
+        "or supplying a missing detail for that same option is continuation. "
         "Use semantic understanding across languages. Do not split the current user message into multiple tasks."
     )
     if target_context_selected:
@@ -186,28 +200,36 @@ def _model_turn_disposition(
             "active_requests": active_payload,
             "current_message": current_text,
             "allowed_relationships": ["follow_up", "separate", "ambiguous"],
-            "allowed_effects": ["continue", "revise", "interrupt"],
+            "allowed_effects": ["continue", "revise", "interrupt", "background_follow_up"],
             "allowed_target_indexes": [item["index"] for item in active_payload],
             "target_context_selected": target_context_selected,
         },
         ensure_ascii=False,
         sort_keys=True,
     )
+    tool = _turn_relationship_tool()
     response = create(
         messages=[{"role": "user", "content": [{"type": "text", "text": user}]}],
-        tools=[],
+        tools=[tool],
         # The budget includes reasoning as well as the typed JSON decision.
         # 120 tokens can truncate an otherwise valid semantic relationship.
         max_tokens=512,
         system=system,
     )
-    payload = _parse_json_object(_text_from_model_response(response))
+    try:
+        payload = structured_tool_payload(response, tool["name"])
+        if payload is not None:
+            payload = SelectTurnRelationship.model_validate(payload).model_dump()
+        else:
+            payload = parse_model_json(_text_from_model_response(response), container=dict)
+    except ValueError:
+        return None
     if payload is None:
         return None
     relationship = str(payload.get("relationship") or "").strip().lower()
     raw_effect = payload.get("effect")
     clarification_effect = (ConversationTurnDisposition(raw_effect)
-        if isinstance(raw_effect, str) and raw_effect in {"continue", "revise", "interrupt"}
+        if isinstance(raw_effect, str) and raw_effect in {"continue", "revise", "interrupt", "background_follow_up"}
         else ConversationTurnDisposition.CONTINUE)
     try:
         confidence = float(payload.get("confidence", 0))
@@ -245,7 +267,7 @@ def _model_turn_disposition(
         if target_index not in allowed_target_indexes:
             return None
         effect = str(payload.get("effect") or "continue").strip().lower()
-        if effect not in {"continue", "revise", "interrupt"}:
+        if effect not in {"continue", "revise", "interrupt", "background_follow_up"}:
             return None
         if effect == "revise":
             return _StructuredTurnDisposition(
@@ -258,6 +280,17 @@ def _model_turn_disposition(
             return _StructuredTurnDisposition(
                 ConversationTurnDisposition.INTERRUPT,
                 "model_structured_interrupt",
+                target_index,
+                target_is_explicit,
+            )
+        if effect == "background_follow_up":
+            reference = payload.get("background_reference")
+            if not isinstance(reference, str) or not reference.strip() or reference not in current_text:
+                return _StructuredTurnDisposition(ConversationTurnDisposition.INDEPENDENT,
+                                                   "model_structured_unanchored_background_request")
+            return _StructuredTurnDisposition(
+                ConversationTurnDisposition.BACKGROUND_FOLLOW_UP,
+                "model_structured_background_follow_up",
                 target_index,
                 target_is_explicit,
             )

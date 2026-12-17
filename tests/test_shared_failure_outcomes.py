@@ -113,7 +113,7 @@ def test_delivery_annotation_does_not_reopen_review_but_source_change_does():
 
 @pytest.mark.parametrize('name',['opaque_adapter','connector_request','weather_forecast','browser_extract_text'])
 def test_review_compaction_preserves_typed_connection_control_state(name):
-    from nullion.agent_orchestrator import _compact_tool_output_for_repair
+    from nullion.agent_turn.context import _compact_tool_output_for_repair
     output={'text':'A provider returned text.', 'connection_state':'pending_or_failed',
         'terminal_user_action_required':True,'connector_app_id':'selected','reason':'source_connection_required'}
     compact=_compact_tool_output_for_repair(name,output)
@@ -133,11 +133,9 @@ def test_current_bound_connector_failure_preserves_findings_and_user_action():
 
 
 def test_completed_adapter_receipt_can_still_require_a_current_user_action():
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
     results=receipts('account_connection_reconnect_required')
     results[0].status='completed';results[0].output['terminal_user_action_required']=True
     results[0].output['text']='A provider returned text alongside its pending connection state.'
-    assert not _completion_review_evidence_result_is_positive(results[0])
     reply='記録 A: 28。\n\nReconnect the selected source before retrying its remaining checks.'
     record_execution_review(results,'request',reply,complete=False,blocking_failure_ids=['old'],partial_reply=reply)
     result=evaluate_response_execution_outcome(store=Store(),conversation_id='chat:one',
@@ -235,7 +233,23 @@ def test_private_producer_diagnostic_copy_is_removed_in_non_english_surrounding_
 
 @pytest.mark.parametrize('name',['image_generate','terminal_exec','web_fetch','opaque_adapter'])
 def test_last_tool_fallback_does_not_echo_private_provider_diagnostics(name):
-    from nullion.agent_orchestrator import _last_useful_tool_message,_untrusted_tool_result_safe_fallback_text
+    from nullion.agent_turn.receipts import _last_useful_tool_message, _untrusted_tool_result_safe_fallback_text
     result=ToolResult('failed',name,'failed',{},'PRIVATE token=xyz /private/source')
     for reply in (_last_useful_tool_message([result]),_untrusted_tool_result_safe_fallback_text(result)):
         assert 'PRIVATE' not in reply and 'xyz' not in reply and '/private/source' not in reply
+
+
+def test_retired_inline_receipt_cannot_certify_a_new_review():
+    from nullion.workflow_recovery import fingerprint, result_value
+
+    results = receipts()
+    prompt, reply = '確認', '記録 A: 28。'
+    previous = fingerprint([prompt, reply, [], [
+        [row.invocation_id, row.tool_name, row.status, row.output, row.error, result_value(row, 'recovered_by', ())]
+        for row in results]])
+    results[-1].response_requirements = {'execution_review': {
+        'version': 1, 'binding': previous, 'files': [], 'complete': True,
+        'blocking_failure_ids': [], 'preserve_reply': False}}
+    assert reviewed_execution_evidence(results, prompt, reply) is None
+    assert record_execution_review(results, prompt, reply, complete=True)
+    assert reviewed_execution_evidence(results, prompt, reply).complete

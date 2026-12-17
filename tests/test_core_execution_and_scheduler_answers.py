@@ -2,7 +2,7 @@ from __future__ import annotations
 import pytest
 from nullion.tools import ToolRegistry, ToolSpec, ToolResult, ToolRiskLevel, ToolSideEffectClass
 from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
-from nullion.agent_orchestrator import _scheduler_read_completion_text
+from nullion.agent_turn.receipts import _scheduler_read_completion_text
 from nullion.scheduler_context_compaction import compact_list_crons_output_for_context
 
 @pytest.mark.parametrize('action', ['', 'inspect', 'run', 'mutate'])
@@ -57,6 +57,7 @@ def test_core_execution_discovery_respects_delegate_restriction():
     registry.register(ToolSpec(name='terminal_exec',description='Execution',risk_level=ToolRiskLevel.HIGH,
         side_effect_class=ToolSideEffectClass.WRITE,requires_approval=True,timeout_seconds=1),lambda inv:None)
     scoped=ScopedTurnToolRegistry(registry,evidence=TurnToolEvidence())
+    assert 'terminal_exec' not in registry.tool_definition_names()
     assert not scoped.can_invoke_tool('terminal_exec')
     assert 'terminal_exec' not in {spec.name for spec in scoped.list_specs()}
 
@@ -80,7 +81,6 @@ def test_scope_read_retry_keeps_untrusted_evidence_and_survives_backend_failure(
     import json
     from types import SimpleNamespace
     from nullion import chat_operator
-    from nullion.tools import ToolInvocation
     sentinel='UNTRUSTED_SCHEDULER_ROW'
     rows=[{'id':'neutral','name':sentinel,'enabled':True,'text':sentinel}]
     registry=ToolRegistry()

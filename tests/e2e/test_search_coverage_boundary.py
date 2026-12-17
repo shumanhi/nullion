@@ -119,8 +119,8 @@ def test_search_coverage_controls_actual_continuation_and_visible_answer(tmp_pat
                         for r in packet['material_requirement_contract']],
                     'search_coverage': {'conclusion': 'limited' if blocked else 'positive' if positive else 'negative',
                         'coverage_sufficient': not blocked and not (mode=='expanded_scope' and ctx['plan']['scope']=='comprehensive'), 'scope_matches_request': not (mode == 'bad_scope' and ctx['plan']['scope'] == 'restricted' or mode=='expanded_scope' and ctx['plan']['scope']=='comprehensive'), 'discovery_evidence_invocation_ids': ctx.get('discovery_invocation_ids', []), 'match_evidence_invocation_ids': [selected] if positive else [],
-                        'candidates': candidate_rows, 'constraints': [{'constraint': c, 'verified': filter_ok,
-                            'evidence_invocation_ids': [selected]} for c in ctx['plan']['constraints']]}})
+                        'candidates': candidate_rows, 'constraints': [{'constraint_id': row['constraint_id'], 'verified': filter_ok,
+                            'evidence_invocation_ids': [selected]} for row in ctx['constraint_definitions']]}})
             if cron_surface and system.startswith('You repair scheduled-task final answers'):
                 payload = kw['messages'][0]['content'][0]['text']
                 records = json.JSONDecoder().raw_decode(payload.split('Verified compact tool evidence from this run:\n', 1)[1])[0]

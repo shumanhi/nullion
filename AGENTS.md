@@ -1,5 +1,67 @@
 # Nullion Agent Instructions
 
+## Highest-priority architecture rule: one responsibility per stage
+
+- Give every stage one responsibility and one authoritative owner. Pass its output to the next stage through an explicit typed contract. Prefer small, composable stages in the shared execution pipeline.
+- Keep routing, execution, evidence validation, outcome decisions, formatting, and transport in their owning stages. Consumers use upstream results and must not reconstruct them from prose, rerun the work, or introduce a second path for the same decision.
+
+- Before editing, identify the decision, its sole owner, and each consumer. Fix the owner and delete any duplicate decision or exception in consumers. A passing replay alone is insufficient.
+- Review the diff for duplicate ownership and cross-record leakage before testing. Test that unrelated navigation cannot change page identity and that facts cannot move between records, including on retries. Preserve negative coverage and replay saved failures locally before live runs.
+
+### Mandatory architecture review on every review and re-review
+
+Give each reviewer this section and the ownership table below, including delegated reviewers. Before tests, trace the changed decisions from input through delivery across affected callers, retries, resumes and clients. Name the one owner of each decision and the structured data its consumers use. Check for mixed responsibilities, duplicated checks, competing execution or delivery paths, obsolete helpers and prompt rules, and any branch that can overwrite supported work. Preserve permission, approval, cancellation and recovery boundaries.
+
+Every review must report the owners checked, overlap found with file and function references, and any unreviewed paths. State explicitly when no overlap was found. Treat violations as blockers, remove superseded logic at its source and re-review the correction. Passing tests alone cannot establish ownership.
+
+### Mandatory decision ownership for every workflow
+
+Only the structured planner sets required fields and inclusion conditions.
+Never derive these from a date window, missing quotation, sibling outcome,
+source availability, saved preference, or presentation label. For shared
+controls preserve the captured control-to-record relation, never transfer
+a selection to every record on the same page.
+
+Bind cross-page facts once in `PublicationEvidence` using captured record identities
+and observed destinations. Never join on display titles. The writer selects
+captured references. An unsupported field must leave supported siblings intact.
+`reviewed_selection` owns ranking coverage per outcome and field. Discovery and
+acceptance must consume the same decision. Missing preferences may guide a
+bounded lookup and must never become new eligibility requirements.
+
+These requirements apply to new code and repairs, including plain replies, research, scheduled jobs, files, retries, approvals, and every client. Use only the stages a request needs. Never add a model call to satisfy this architecture.
+
+| Stage | Sole responsibility | Contract for downstream callers |
+| --- | --- | --- |
+| Ingress and context | Preserve request identity, principal, attachments, amendments, and saved preferences. | Pass one structured request. Clients must not invent requirements. |
+| Planning and normalization | The primary agent proposes typed goals. Normalize field roles, scope, ordering, and explicit conditions once in `request_outcomes`. | Only an explicit inclusion condition can exclude a candidate. Preferences guide ranking or enrichment. A missing requested detail can affect completeness without erasing other supported facts. |
+| Orchestration and execution | The shared graph owns dispatch, recovery, budgets, and transitions. Tools own execution receipts. | Fresh and resumed turns use the same execution owner. A retry addresses only unfinished work. Never repeat a completed action to reconstruct evidence. |
+| Capture and compaction | Preserve source identity, receipt, record, field, and evidence IDs across projections. | Prefer unambiguous structured metadata for the selected record and property. Keep provenance and precision. A missing field stays unknown. Reading a page alone does not answer a question. |
+| Evidence binding | The evidence owner binds each claim to the selected capture. For itemized research, `research_binding.ItemEvidence` selects the field source once using `PublicationEvidence` capture relationships. | Keep the selected receipt with its field on fresh and retained submissions. Do not retry a rejected claim as an opened link or substitute a sibling column for an empty cell. Consumers must not parse prose or independently verify the same claim. |
+| Item review and discovery | `research_item_review` owns applicability, eligibility, completeness, missing details, and selection. Discovery consumes those decisions. | Search only for outstanding IDs. Never use a display title, URL, or displayed position alone to identify a retry. Bind to the plan version, outcome, slot, field, and current capture as applicable. |
+| Writing and completion | The writer composes supported findings. The shared completion policy records fulfillment from reviewed results and required action or artifact receipts. | Keep useful partial results and valid files. Report specific unresolved requirements once. Writers must not rescore eligibility or restart execution. |
+| Presentation and transport | Shared presentation owns wording and layout. Adapters escape, split, deliver, and record acknowledgements. | No adapter may reselect, reverify, or discard findings. Reuse delivery identity and distinguish a produced file from an acknowledged upload. |
+
+### Mandatory research handoffs
+
+1. The planner normalizes the requested count, explicit filters and optional preferences once. Discovery must never infer preferences again from prose.
+2. Capture preserves displayed record IDs, source ownership and individual fields, including multiple records from the same page. Give the writer a way to submit fresh usable records.
+3. The LlamaIndex writer proposes findings and targeted lookups for outstanding requirements. Preserve distinct subjects, fields and queries. Never silently substitute a different subject or search.
+4. One LangGraph decision selects an authorized explicit destination first, then a proposed search, then automatic discovery. Keep approval, cancellation, source restrictions, capacity, evidence ownership and duplicate-execution checks. Never execute sibling calls alongside publication. Track actual dispatch separately from unmet requirements. A read, failed attempt or empty search cannot satisfy a requirement or retire other work.
+5. Completion uses reviewed results. Preserve useful partial findings and explain outstanding requirements once. A partial delivery must fail a full-success test.
+
+Keep a single lookup transition in discovery for graph decisions and receipts. Generate writer and lookup schemas from shared Pydantic types. Use the final provider arguments for deduplication. Resolve each citation once against its admitted record. Keep reviewed, eligible, complete and displayed counts distinct. Keep raw prompts and source text out of logs and normal history diagnostics. Use the encrypted research recorder on stage and isolated fixtures in tests. Recording must default off for production and distributed installs. Never opt production in without explicit operator authorization. Replay original submissions and receipts locally before any new live test. Never substitute reconstructed decisions or truncated history for a complete replay.
+
+Review the complete diff before Hypothesis. Then run focused API checks. Before repeating a live request, replay its saved stage inputs locally through the affected code. Compare captured counts, available IDs, dispatch, and the displayed result. State which inputs are missing or shortened. A replay of partial history cannot prove that the writer saw the same evidence or that a live response passed. Use a live run to verify remaining gaps and inspect the actual replies. Assert requested count, complete and rendered counts, and fulfillment together. Exercise partial delivery separately.
+
+**Required review before handoff**
+
+1. Trace every affected caller from input to delivery. Identify each changed decision, its single owner, the typed input it consumes, and the callers that reuse its output. Check existing library support first.
+2. Reject a change that makes the same decision twice on unchanged inputs. If an input changes, identify the changed dependency and invalidate only affected results at the owner. Document any independent boundary check. Preserve authorization, consent, freshness, receipt integrity, cancellation, and actual delivery checks.
+3. Delete superseded helpers, routes, prompts, and unused compatibility code in the same change. Never retain a fallback that repeats verification or dispatch. Keep supported recovery on the shared path.
+4. Before live tests, use Hypothesis and focused differential tests across affected callers. Include missing and conflicting fields, changed plans and receipts, duplicate names, renamed records, reordered captures, optional preferences, explicit exclusions, and non-English inputs as applicable. Assert one intended execution, one terminal delivery, and preservation of unrelated facts.
+5. Report removals, changed boundaries, exercised workflows, and verification gaps. A static scan or a passing workflow alone cannot establish equivalence across all paths.
+
 ## Core Architecture: One Execution Pipeline, One Presentation Layer
 
 - This is a product invariant for all current and future clients: equivalent requests with equivalent user/profile context, task state, permissions, selected sources, attachments, approvals and runtime capabilities must enter the same shared execution pipeline. Web is not a separate implementation of the assistant from Telegram, Slack, Discord or another client.
@@ -179,6 +241,7 @@
 - Complete the affected live stage acceptance before asking for a paid push. If stage exposes another bug, fix and verify it locally, apply the revised candidate directly to stage, and replay the failed workflow before pushing.
 - Preserve unrelated stage changes and runtime state. Verify the loaded source, fresh service PIDs, health, and the requested user-visible result after applying a candidate. Production must still use a released installer-managed build.
 - Before restarting stage, announce the restart and check foreground chat activity on the affected clients. Empty planner/task-frame lists are not proof that chat is idle. Wait for an active user request to reach a confirmed terminal result unless the user explicitly authorizes interrupting it.
+- For both stage and production, inspect the lane's SQLite `workflow_checkpoints` immediately before copying files and again before restarting each service. Check every conversation for executing or recovering workflows, including Telegram. Compare workflow IDs, revisions and update times against terminal events and live client activity. Completed chat history can lag active browser and model calls. If activity is unresolved, wait and recheck. Never assume an unchanged revision means an idle worker.
 - Dev is the local-branch lane. It uses port `8752`, `~/.nullion-test`, `~/.nullion-test/runtime.db`, `~/.nullion-test/.env`, and launchd labels such as `com.nullion.test.web`, `com.nullion.test.tray`, and `ai.nullion.test.telegram`.
 - Dev is the primary lane for local branch development and focused testing from `/Users/himanc/Projects/nullion`. Stage may also validate the locally verified candidate against its real running services before a push.
 - The local ops dashboard lives in `scripts/local_ops_dashboard.py` on port `2020`. It may expose user-clicked controls for dev and stage operations, including copying prod DB to stage. It must not silently mutate prod.
@@ -209,6 +272,8 @@
 - Convert internal work into user-facing outcomes. For example, describe "more reliable updates" instead of internal release checks, test coverage, or private process details.
 
 ## Verification Guardrails
+
+- Mandatory testing. For every bug fix or behavior change, add or reuse and run Hypothesis property tests for each affected path before live E2E tests. Cover shared callers, boundary cases, incomplete inputs and failures. Keep minimized counterexamples as regression cases. Report what ran and any gaps. Hypothesis complements focused examples and live verification of the user-visible result.
 
 - Short-lived SQLite operations must close their connections deterministically on success, early return, setup failure and commit/rollback failure. Use the shared SQLite connection owner or an explicit equivalent; a native transaction context alone does not own the handle. Construct read-only database URIs from literal filesystem paths with `Path.resolve().as_uri()`. Cover transaction behavior and repeated-operation resource lifetime in tests.
 

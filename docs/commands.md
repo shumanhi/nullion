@@ -12,6 +12,10 @@ does not mean “delete every schedule or stop every persistent tracker.”
 
 ## Chat requests without slash commands
 
+You can run a saved scheduled task by its exact displayed name. When you use
+a partial or descriptive name, reply with the number beside the task you want
+to run.
+
 Ask for a particular format when requesting a table. For a large table without
 a chosen format, Nullion can offer numbered choices for a chat table or an
 export. Available formats depend on the conversation's delivery support.
@@ -34,6 +38,7 @@ are placeholders. Numbered selections accept the displayed number where offered.
 | `/stop` | Stop active work in this session |
 | `/new` | Clear conversation history and start fresh |
 | `/verbose [on\|off\|status]` | Toggle activity details |
+| `/performance [on\|off]` | Show or hide timing and token usage on replies |
 | `/thinking [on\|off\|status]` | Show or hide provider reasoning summaries separately |
 | `/streaming [on\|off\|status]` | Toggle streamed chat replies where supported |
 | `/update [--ignore-checks\|--force]` | Update Nullion safely with automatic rollback |
@@ -85,6 +90,25 @@ are placeholders. Numbered selections accept the displayed number where offered.
 | `/restore <generation>` | Restore a specific backup |
 | `/auto-skill [conv_id]` | Scan conversation history and propose automatable skills |
 | `/accept-skill <n>` | Accept skill proposal number n from the last /auto-skill run |
+
+## Performance footer
+
+Use `/performance on` or `/performance off` in Web, Telegram, or Discord.
+In Slack, use `/nullion performance on` or `/nullion performance off`.
+The setting is off by default and saved for the current conversation.
+
+When enabled, Nullion adds a single italic line below final chat replies and
+completed delegated work. Scheduled reports use the setting for the
+conversation where the report is delivered.
+
+_Performance · 12.4s · Total tokens 3,200 · Cached prompts 1 (1,024 cached input tokens)_
+
+Time covers server-side processing until the reply is ready. Requests lasting
+at least a minute display minutes and seconds. Total tokens include
+provider-reported input and output tokens, counting cached input once.
+Cached prompts counts model calls that reused cached input. If the provider
+omits usage, the footer marks the affected measurement as unavailable or
+shows the known minimum.
 
 ## Terminal commands
 

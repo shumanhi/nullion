@@ -35,7 +35,7 @@ def test_http_rejections_are_not_network_outages(failure,reason,status):
     ('opaque_source',{'result_kind':'structured_source_record','record':{}}),
 ])
 def test_typed_failure_facts_survive_specialized_context_projections(tool,extra):
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context,_compact_tool_output_for_repair
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context, _compact_tool_output_for_repair
     facts={'reason':'http_error','status_code':429,'error_type':'HTTPError',
         'requires_approval':True,'retryable':False,'boundary_kind':'outbound_network'}
     for project in [_compact_tool_output_for_model_context,_compact_tool_output_for_repair]:
@@ -44,7 +44,7 @@ def test_typed_failure_facts_survive_specialized_context_projections(tool,extra)
 
 
 def test_recovery_overlay_keeps_binary_data_out_of_model_context():
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context,_compact_tool_output_for_repair
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context, _compact_tool_output_for_repair
     for project in [_compact_tool_output_for_model_context,_compact_tool_output_for_repair]:
         projected=project('weather_forecast',{'reason':b'private binary content'})
         assert projected['reason']['body_omitted'] is True
@@ -53,7 +53,7 @@ def test_recovery_overlay_keeps_binary_data_out_of_model_context():
 
 @pytest.mark.parametrize('tool',['browser_extract_items','weather_forecast','opaque_source'])
 def test_nested_recovery_contracts_keep_scalar_types_and_plan_shape(tool):
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context,_compact_tool_output_for_repair
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context, _compact_tool_output_for_repair
     recovery={'kind':'repair_precondition','precondition':{'available_scopes':[
         {'selector':'a:has(span.entry-name)','visible_link_count':55,'visible':True,
          'sample_text':['見出し 0','見出し 1']} ]},

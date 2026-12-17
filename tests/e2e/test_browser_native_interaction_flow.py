@@ -20,7 +20,8 @@ pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason
 def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_path, monkeypatch, record_property):
     from fastapi.testclient import TestClient
 
-    from nullion.agent_orchestrator import AgentOrchestrator, _compact_tool_output_for_repair
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.context import _compact_tool_output_for_repair
     from nullion.plugins.browser_plugin import browser_use_adapter, browser_use_worker, register_browser_tools
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.policy import BoundaryKind, BoundaryPolicyRule, GLOBAL_PERMISSION_PRINCIPAL, PolicyMode
@@ -168,7 +169,8 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
             try:
                 return self.turn(**kwargs)
             except Exception as error:
-                self.error = error
+                if self.error is None:
+                    self.error = error
                 raise
 
         def turn(self, **kwargs):
@@ -273,16 +275,16 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
                     assert view["actionable_element_count"] > view["shown_element_count"]
                     assert view["elements"][0]["label"] == "受付窓口"
                     assert view["elements"][0]["source_pointer"] == "/snapshot/elements/106"
-                    assert view["elements"][1]["label"] == "人数"
-                    assert view["elements"][1]["selected_option_text"] == "二名"
-                    assert "value" not in view["elements"][1]
-                    assert view["elements"][2]["label"] == "未表示"
-                    assert "selected_option_text" not in view["elements"][2]
-                    assert view["elements"][3]["label"] == "全体の表示が長い項目"
-                    assert "selected_option_text" not in view["elements"][3]
-                    assert view["elements"][4]["text"] == "日付を設定"
+                    controls = {row.get("label"): row for row in view["elements"]}
+                    party = controls["人数"]
+                    assert party["selected_option_text"] == "二名" and "value" not in party
+                    assert party["source_pointer"] == "/snapshot/elements/107"
+                    assert "selected_option_text" not in controls["全体の表示が長い項目"]
+                    assert "表示されない設定" not in json.dumps(view, ensure_ascii=False)
+                    assert "selected_option_text" not in controls.get("未表示", {})
+                    assert any(row.get("text") == "日付を設定" for row in view["elements"])
                     assert view["control_selections"] == [{
-                        "element_id": view["elements"][1]["element_id"], "label": "人数",
+                        "element_id": party["element_id"], "label": "人数",
                         "selected_option_text": "二名",
                     }]
                 element = result_view["snapshot"]["elements"][0]
@@ -414,6 +416,7 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
             {"title": "Recogida", "url": discovered_url, "snippet": "Recogida en tiendas."},
             {"title": "Sucursal Norte", "url": second_source_url, "snippet": "Horarios de recogida."},
         ]
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv("NULLION_PROVIDER_BINDINGS", "search_plugin=brave_search_provider")
     monkeypatch.setenv("NULLION_BRAVE_SEARCH_API_KEY", "fixture-search-key")
     monkeypatch.setattr("nullion.providers.resolve_plugin_provider_kwargs", lambda **kwargs: {"web_searcher": search})
@@ -731,3 +734,41 @@ def test_open_date_grid_survives_bounded_browser_handoff(monkeypatch):
         _run(backend.shutdown())
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_playwright_select_uses_the_open_page_and_verifies_selection():
+    from playwright.async_api import async_playwright
+
+    from nullion.plugins.browser_plugin.backends.playwright_backend import PlaywrightBackend
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        try:
+            page = await browser.new_page()
+            await page.set_content("""
+                <select data-nullion-eid="n-1">
+                    <option value="1">一名</option>
+                    <option value="2">二名</option>
+                    <option value="3" disabled>三名</option>
+                </select>
+                <output></output>
+                <script>
+                  document.querySelector("select").addEventListener("change", event => {
+                    const output = document.querySelector("output");
+                    output.textContent += event.target.value;
+                  });
+                </script>
+            """)
+            backend = PlaywrightBackend()
+            assert await backend.select_native_option("missing-tab", "n-1", "二名") is None
+            result = await backend.select_native_option("open-tab", "n-1", "二名", page=page)
+            assert result["selection_driver"] == "playwright"
+            assert result["verified"]
+            assert result["selected_text"] == "二名"
+            assert await page.locator("output").inner_text() == "2"
+            result = await backend.select_native_option("open-tab", "n-1", "三名", page=page)
+            assert result["reason"] == "option_disabled"
+            assert await page.locator("output").inner_text() == "2"
+        finally:
+            await browser.close()

@@ -54,8 +54,9 @@ def workflow_provider_reply(kwargs, *, completion=True, reasoned=False, action=F
         return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': json.dumps(value)}]}
     from nullion.builder_reflector import _REFLECTION_SYSTEM_PROMPT
     messages = kwargs.get('messages') or []
-    if (messages and messages[0].get('role') == 'system'
-            and messages[0].get('content') == [{'type':'text','text':_REFLECTION_SYSTEM_PROMPT}]):
+    blocks = messages[0].get('content') if messages and messages[0].get('role') == 'system' else None
+    if (isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict)
+            and blocks[0].get('type') == 'text' and str(blocks[0].get('text')).startswith(_REFLECTION_SYSTEM_PROMPT)):
         # Background skill induction shares the provider, but is not a turn of
         # the scripted foreground producer. Keep it on its own exact protocol.
         return reply({'should_propose':False})
@@ -142,10 +143,45 @@ def fixture_source_assessment(packet, *, conclusion='positive', sufficient=True)
         'scope_matches_request': True, 'match_evidence_invocation_ids': refs[-1:]
             if conclusion == 'positive' or context['plan']['scope'] == 'evidence_summary' else [],
         'discovery_evidence_invocation_ids': context.get('discovery_invocation_ids', []),
-        'constraints': [{'constraint': c, 'verified': sufficient, 'evidence_invocation_ids': refs[-1:]}
-            for c in context['plan']['constraints']],
+        'constraints': [{'constraint_id': row['constraint_id'], 'verified': sufficient, 'evidence_invocation_ids': refs[-1:]}
+            for row in context['constraint_definitions']],
         'candidates': [{'candidate_id': r['candidate_id'],
             'disposition': 'checked' if r['observation_invocation_ids'] else 'pending',
             'reason': 'The scripted fixture observed this source.' if r['observation_invocation_ids'] else 'Not observed.',
             'evidence_invocation_ids': r['observation_invocation_ids'] or r['discovery_invocation_ids']}
             for r in context['candidates']]}}
+
+
+def displayed_receipt(options, invocation_id, *, documents=False):
+    """Read IDs from the actual provider request, including compact research turns."""
+    for message in reversed(options['messages']):
+        for block in message['content']:
+            if not isinstance(block, dict):
+                continue
+            text = block.get('text', '')
+            if documents and text.startswith('Retained native document evidence'):
+                for view in json.loads(text.splitlines()[-2]):
+                    if view.get('invocation_id') == invocation_id and view.get('documents'):
+                        return view
+            if block.get('type') == 'tool_result' and isinstance(block.get('content'), list):
+                raw = block['content'][0].get('text', '')
+                if raw.startswith('{'):
+                    payload, _ = json.JSONDecoder().raw_decode(raw)
+                    if payload.get('invocation_id') == invocation_id:
+                        return payload['output'] if documents else payload
+    raise AssertionError('Expected a displayed receipt')
+
+
+def displayed_documents(options, invocation_id):
+    return displayed_receipt(options, invocation_id, documents=True)['documents']
+
+
+def capture_proof(doc, value, *, row=None):
+    window = next(w for w in doc['text_windows'] if (row or value) in w['value'])
+    if refs := window.get('row_refs_by_line'):
+        line = next((n for n in refs if (row or value) in window['value'].splitlines()[int(n) - 1]), None)
+        if line:
+            return {'evidence_ref': refs[line], 'quote': value}
+    if row and window['value'].count(value) > 1:
+        raise AssertionError('Repeated values need the selected row reference')
+    return {'evidence_ref': window['evidence_ref'], 'quote': value}

@@ -41,7 +41,8 @@ from browser_use.dom.views import SerializedDOMState
 from browser_use import Agent
 
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask, run_browser_task
+from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
+from tests.browser_sdk_comparison import run_browser_task
 
 url, mode = sys.argv[1:]
 original_state = BrowserSession.get_browser_state_summary

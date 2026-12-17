@@ -182,7 +182,7 @@ def test_source_scope_timeout_diagnostic_does_not_leak_exception_payload(tmp_pat
 
 @pytest.mark.parametrize('label', ['Deferred report','期限の確認','Informe aplazado'])
 def test_model_selected_exact_query_can_run_a_paused_task_without_sentence_parsing(label):
-    from nullion.agent_orchestrator import _delegated_scheduler_run_arguments_from_list_result
+    from nullion.agent_turn.receipts import _delegated_scheduler_run_arguments_from_list_result
     scope=SimpleNamespace(turn_tool_scope_decision=SimpleNamespace(scheduler_action='run',scheduler_selection_policy='user_selected'),
         can_invoke_tool=lambda name:name=='run_cron',
         scope_required_tool_names=('run_cron',))
@@ -196,4 +196,4 @@ def test_model_selected_exact_query_can_run_a_paused_task_without_sentence_parsi
     assert result==({'id':'paused-a'},'user_selected')
     listing.output['crons'].append({'id':'duplicate','name':label,'enabled':True})
     assert _delegated_scheduler_run_arguments_from_list_result(listing,state={'user_message':'أي صياغة للمستخدم'},
-        tool_registry=scope,tool_results=[scoped,listing]) is None
+        tool_registry=scope,tool_results=[scoped,listing]) == ({"name": label}, "user_selected")

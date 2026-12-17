@@ -10,10 +10,10 @@ from urllib.parse import urlparse
 import mistune
 
 from nullion.chat_text import make_markdown_tables_chat_readable
+from nullion.markdown_tables import markdown_fences
 from nullion.messaging_adapters import sanitize_external_inline_markup
 
 
-_FENCED_CODE_BLOCK_PATTERN = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
 _LANGUAGE_TOKEN_PATTERN = re.compile(r"^[a-z0-9_+-]{1,32}$", re.IGNORECASE)
 _FENCE_PLACEHOLDER_PREFIX = "NULLIONTELEGRAMFENCE_"
 _QUOTE_PLACEHOLDER_PREFIX = "NULLIONTELEGRAMQUOTE_"
@@ -22,20 +22,25 @@ _URL_TRAILING_PUNCTUATION = ".,;:!?]}'\""
 
 
 def _replace_fenced_code_blocks(text: str) -> tuple[str, list[str]]:
+    if '```' not in text and '~~~' not in text:
+        return text, []
+    lines = text.splitlines(keepends=True)
     formatted_blocks: list[str] = []
-
-    def replace(match: re.Match[str]) -> str:
-        language = str(match.group(1) or "").strip()
-        code = str(match.group(2) or "")
+    output: list[str] = []
+    previous = 0
+    for (start, stop), info, code in markdown_fences(text):
+        language = info.strip()
         class_attr = ""
         if language and _LANGUAGE_TOKEN_PATTERN.fullmatch(language):
             class_attr = f' class="language-{language.lower()}"'
-        escaped_code = html.escape(code)
-        formatted_blocks.append(f"<pre><code{class_attr}>{escaped_code}</code></pre>")
-        return f"{_FENCE_PLACEHOLDER_PREFIX}{len(formatted_blocks) - 1}__"
-
-    rewritten = _FENCED_CODE_BLOCK_PATTERN.sub(replace, text)
-    return rewritten, formatted_blocks
+        output.extend(lines[previous:start])
+        output.append(f"{_FENCE_PLACEHOLDER_PREFIX}{len(formatted_blocks)}__")
+        if lines[stop - 1].endswith("\n"):
+            output.append("\n")
+        formatted_blocks.append(f"<pre><code{class_attr}>{html.escape(code)}</code></pre>")
+        previous = stop
+    output.extend(lines[previous:])
+    return "".join(output), formatted_blocks
 
 
 def _telegram_link_label(url: str) -> str:

@@ -120,6 +120,7 @@ def live_fixture(tmp_path, monkeypatch):
         quote_evidence = False
         hold_on_create = False
         duration = 90
+        interval = 5
         bad_pointer = False
         bad_attempted = False
         final_delay = 0
@@ -269,7 +270,7 @@ def live_fixture(tmp_path, monkeypatch):
                     {
                         "name": "Cedar slot watch",
                         "stop_after_match": True,
-                        "interval_seconds": 5,
+                        "interval_seconds": self.interval,
                         **(
                             {}
                             if self.mode == "missing_duration"
@@ -504,6 +505,12 @@ def test_unclear_tracking_intent_or_lifetime_asks_before_creating(
         )
         assert response.status_code == 200, response.text
         assert fragment in response.json()["text"], response.json()
+        turn = f.runtime.store.list_recent_conversation_events(
+            "web:clarification", event_type="conversation.chat_turn", limit=1,
+        )[-1]
+        assert len(turn["numbered_choices"]) == (3 if mode == "missing_duration" else 2)
+        number = int(fragment.split(".", 1)[0])
+        assert f"{number}. {turn['numbered_choices'][number - 1]}".startswith(fragment)
         assert f.model.agent_calls <= (3 if mode == "missing_duration" else 1)
         assert client.get("/api/live-trackers").json()["trackers"] == []
         assert crons.list_crons() == []
@@ -602,12 +609,21 @@ def test_web_settings_are_persistent_and_invalid_requests_are_rejected(live_fixt
         assert client.post("/api/live-trackers/unknown/stop").status_code == 404
 
 
-def test_numbered_duration_followup_retains_clarification_context(live_fixture):
+@pytest.mark.parametrize("selection", ["2", "２"])
+@pytest.mark.parametrize(("mode", "menu", "selected_interval"), [
+    ("missing_duration", ("30 minutes.", "1 hour.", "2 hours."), 5),
+    ("live", ("Every 15 seconds (default).", "Every 30 seconds.", "Every minute."), 30),
+])
+def test_numbered_tracking_followup_retains_clarification_context(
+    live_fixture, selection, mode, menu, selected_interval,
+):
     from fastapi.testclient import TestClient
     from nullion.web_app import create_app
 
     f = live_fixture
-    f.model.mode = "missing_duration"
+    f.model.mode = mode
+    if mode == "live":
+        f.model.interval = 0
     with TestClient(create_app(f.runtime, f.orchestrator, f.registry)) as client:
         first = client.post(
             "/api/chat",
@@ -616,7 +632,12 @@ def test_numbered_duration_followup_retains_clarification_context(live_fixture):
                 "conversation_id": "web:duration",
             },
         )
-        assert "1. 30 minutes" in first.json()["text"]
+        assert f"1. {menu[0]}" in first.json()["text"]
+        first_turn = f.runtime.store.list_recent_conversation_events(
+            "web:duration", event_type="conversation.chat_turn", limit=1,
+        )[-1]
+        assert first_turn["numbered_choices"] == list(menu)
+        assert client.get("/api/live-trackers").json()["trackers"] == []
         original = f.model.create
         packets = []
 
@@ -630,19 +651,21 @@ def test_numbered_duration_followup_retains_clarification_context(live_fixture):
         f.model.created = False
         f.model.prepared = False
         f.model.duration = 3600
+        f.model.interval = selected_interval
         second = client.post(
-            "/api/chat", json={"text": "2", "conversation_id": "web:duration"}
+            "/api/chat", json={"text": selection, "conversation_id": "web:duration"}
         )
-        if "Live tracker" not in second.json()["text"]:
-            from pathlib import Path
-            target=Path('.e2e-artifacts/scheduled-budget-20261108/duration-followup-events.json');target.parent.mkdir(parents=True,exist_ok=True)
-            target.write_text(json.dumps(f.runtime.store.list_conversation_events('web:duration'),default=str))
         assert "Live tracker" in second.json()["text"], second.json()
         assert any(
-            "1. 30 minutes" in json.dumps(p.get("messages", [])) for p in packets
+            f"1. {menu[0]}" in json.dumps(p.get("messages", [])) for p in packets
         )
+        latest = f.runtime.store.list_recent_conversation_events(
+            "web:duration", event_type="conversation.chat_turn", limit=1,
+        )[-1]
+        assert latest["parent_turn_id"] == first_turn["turn_id"]
         jobs = client.get("/api/live-trackers").json()["trackers"]
         assert len(jobs) == 1
+        assert jobs[0]["interval_seconds"] == selected_interval
         from datetime import datetime
 
         assert (
@@ -2381,8 +2404,11 @@ def test_no_tool_clarification_followup_sees_real_limits_and_creates_saved_inter
         client.post('/api/live-trackers/'+jobs[0]['id']+'/stop')
 
 
-@pytest.mark.parametrize('prompt',['Alert me for new articles temporarily.','新しい記事だけ一時的に通知してください。'])
-def test_browser_setup_repairs_scope_large_read_and_condition_then_delivers_new_article(live_fixture,monkeypatch,prompt):
+@pytest.mark.parametrize('prompt,use_schema', [
+    ('Alert me for new articles temporarily.', False),
+    ('新しい記事だけ一時的に通知してください。', True),
+], ids=['discovery', 'crawl4ai-schema'])
+def test_browser_setup_repairs_scope_large_read_and_condition_then_delivers_new_article(live_fixture,monkeypatch,prompt,use_schema):
     """Failed region -> oversized body -> precise repair -> real poll and one alert."""
     from fastapi.testclient import TestClient
     from nullion.web_app import create_app
@@ -2397,7 +2423,8 @@ def test_browser_setup_repairs_scope_large_read_and_condition_then_delivers_new_
             else:
                 source.loads+=1
                 body=('''<main><div>'''+('a'*10000)+'''</div><section id="news"><h2>記事</h2>
-                <article><a href="/news/article">Original article</a></article></section></main>
+                <article><a href="/news/article?ref=live">Original article</a></article>
+                <article hidden><a href="/news/decoy">Hidden decoy</a></article></section></main>
                 <script>setInterval(async()=>{document.querySelector('article a').textContent=await(await fetch('/state')).text()},100)</script>''').encode()
                 kind='text/html'
             self.send_response(200);self.send_header('Content-Type',kind);self.end_headers();self.wfile.write(body)
@@ -2409,6 +2436,11 @@ def test_browser_setup_repairs_scope_large_read_and_condition_then_delivers_new_
     url=f'http://127.0.0.1:{server.server_port}/'
     broad={'tool_name':'browser_extract_text','arguments':{}}
     narrow={'tool_name':'browser_extract_items','arguments':{'selector':'#news a','max_items':5,'fields':['title','canonical_url']}}
+    if use_schema:
+        narrow['arguments'].update(selector='#news', item_schema={
+            'row_selector': 'article', 'fields': {'title': 'a', 'url': 'a', 'price_text': '.price'},
+        })
+        narrow['arguments']['fields'].append('price_text')
     def create(probe,step=0):
         return use('create_live_tracker',{'name':'Prepared article watch','duration_seconds':90,'interval_seconds':5,
             # This fixture explicitly streams updates into its existing DOM.
@@ -2455,6 +2487,11 @@ def test_browser_setup_repairs_scope_large_read_and_condition_then_delivers_new_
             assert output['observation_readiness']['verified'] is True
             assert output['coverage']['selector']==narrow['arguments']['selector']
             assert output['coverage']['truncated'] is False
+            if use_schema:
+                item, = output['items']
+                assert item['canonical_url'] == url + 'news/article?ref=live'
+                assert 'price_text' not in item
+                assert item['title'] == 'Original article'
             assert 'image_url' not in output['items'][0] and 'url' not in output['items'][0]
             assert output['source_record_collections'][0]['change_identity_fields']==['canonical_url']
             if phase==9:return use('browser_extract_items',{'selector':'#another-missing-region'})
@@ -2481,6 +2518,8 @@ def test_browser_setup_repairs_scope_large_read_and_condition_then_delivers_new_
             assert source.loads==2 and phase==setup_calls,'Polling restarted the page or agent instead of reusing the worker tab'
             alerts=[m for m in get_chat_store().load_messages(cid) if (m.get('metadata') or {}).get('source')=='live_tracker' and 'New article published.' in m.get('text','')]
             assert len(alerts)==1 and 'New published article' in alerts[0]['text'] and '/article' in alerts[0]['text']
+            if use_schema:
+                assert '/article?ref=live' in alerts[0]['text']
             assert failures==['invalid_observation_step','observation_too_large','unprepared_probe']
             assert [r['status'] for r in receipts]==['needs_narrower_source','ready','ready']
     finally:
@@ -2488,7 +2527,8 @@ def test_browser_setup_repairs_scope_large_read_and_condition_then_delivers_new_
 
 
 @pytest.mark.parametrize('followup',['3 , check every 5 mins','3、5分ごとに確認して'])
-def test_telegram_numeric_lifetime_and_interval_followup_creates_one_tracker(live_fixture,monkeypatch,followup):
+@pytest.mark.parametrize('menu_kind', ['old_text', 'structured', 'mixed_tool_response'])
+def test_telegram_numeric_lifetime_and_interval_followup_creates_one_tracker(live_fixture,monkeypatch,followup,menu_kind):
     import asyncio
     from datetime import datetime
     from fastapi.testclient import TestClient
@@ -2498,15 +2538,26 @@ def test_telegram_numeric_lifetime_and_interval_followup_creates_one_tracker(liv
     f=live_fixture;original=f.model.create;setup=[False];wire=[]
     f.model.duration=21600
     def provider(**kw):
-        if not kw.get('tools'):
-            for message in kw.get('messages',[]):
-                for block in message.get('content',[]):
-                    if not isinstance(block,dict):continue
-                    try:packet=json.loads(block.get('text',''))
-                    except (ValueError,TypeError):continue
-                    if isinstance(packet,dict) and 'allowed_relationships' in packet:
-                        return text(json.dumps({'relationship':'follow_up','effect':'revise','confidence':1,'target_index':0,'target_is_explicit':True}))
-        if not setup[0] and kw.get('tools'):return text('How long should I monitor?\n1. 30 minutes\n2. 1 hour\n3. 6 hours')
+        if any(tool.get("name") == "SelectTurnRelationship" for tool in kw.get("tools", [])):
+            return use("SelectTurnRelationship", {
+                "relationship": "follow_up",
+                "effect": "revise",
+                "confidence": 1.0,
+                "target_index": 0,
+                "target_is_explicit": True,
+            })
+        if not setup[0] and kw.get("tools"):
+            if menu_kind == "old_text":
+                return text("How long should I monitor?\n1. 30 minutes\n2. 1 hour\n3. 6 hours")
+            assert any(tool["name"] == "PresentUserChoices" for tool in kw["tools"])
+            response = use("PresentUserChoices", {
+                "question": "¿Cuánto tiempo?",
+                "options": ["30 minutes", "1 hour", "6 hours"],
+            })
+            if menu_kind == "mixed_tool_response":
+                response["content"].insert(0, {"type": "text", "text": "The source checks can run in a finite window."})
+                response["content"].extend(use("request_tool_scope", {"tracking_mode": "live"})["content"])
+            return response
         response=original(**kw)
         for block in response.get('content',[]):
             if block.get('name')=='create_live_tracker':block['input']['interval_seconds']=300
@@ -2530,8 +2581,16 @@ def test_telegram_numeric_lifetime_and_interval_followup_creates_one_tracker(liv
     with TestClient(web_app.create_app(f.runtime,f.orchestrator,f.registry)) as client:
         async def conversation():
             await service.on_message(SimpleNamespace(update_id=71,message=Message('Alert me for a new article; ask me how long first.',71)),SimpleNamespace(bot=None))
-            assert any('3. 6 hours' in value for value in wire),wire
-            assert client.get('/api/live-trackers').json()['trackers']==[]
+            assert any('3. 6 hours' in value for value in wire), wire
+            first = f.runtime.store.list_recent_conversation_events(
+                "telegram:202", event_type="conversation.chat_turn", limit=1,
+            )[-1]
+            if menu_kind != "old_text":
+                assert first["numbered_choices"] == ["30 minutes", "1 hour", "6 hours"]
+                assert first["tool_results"] == []
+            if menu_kind == "mixed_tool_response":
+                assert first["assistant_reply"].count("The source checks can run in a finite window.") == 1
+            assert client.get('/api/live-trackers').json()['trackers'] == []
             setup[0]=True
             await service.on_message(SimpleNamespace(update_id=72,message=Message(followup,72)),SimpleNamespace(bot=None))
         asyncio.run(conversation())
@@ -2542,6 +2601,41 @@ def test_telegram_numeric_lifetime_and_interval_followup_creates_one_tracker(liv
         turn=next(row for row in f.runtime.store.list_conversation_events('telegram:202') if row.get('user_message')==followup and row.get('event_type')=='conversation.chat_turn')
         assert turn['parent_turn_id'] and any(r['tool_name']=='create_live_tracker' and r['status']=='completed' for r in turn['tool_results']),turn
         client.post('/api/live-trackers/'+jobs[0]['id']+'/stop')
+
+
+def test_invalid_model_menu_keeps_the_draft_without_running_a_paired_tool(live_fixture):
+    from fastapi.testclient import TestClient
+    from nullion.web_app import create_app
+
+    f = live_fixture
+    draft = "Please tell me how long to monitor."
+    foreground_calls = []
+
+    def provider(**kwargs):
+        offered = {tool["name"] for tool in kwargs.get("tools", [])}
+        if "PresentUserChoices" not in offered:
+            return text("{}")
+        foreground_calls.append(offered)
+        response = use("PresentUserChoices", {"question": "How long?", "options": ["Same", "Same"]})
+        response["content"].append({"type": "text", "text": draft})
+        response["content"].extend(use("request_tool_scope", {"tracking_mode": "live"})["content"])
+        return response
+
+    f.model.create = provider
+    with TestClient(create_app(f.runtime, f.orchestrator, f.registry)) as client:
+        conversation = "web:malformed-choice"
+        reply = client.post("/api/chat", json={
+            "conversation_id": conversation, "text": "Ask me how long to monitor this source.",
+        })
+        assert reply.status_code == 200
+        assert reply.json()["text"] == draft
+        turn = f.runtime.store.list_recent_conversation_events(
+            conversation, event_type="conversation.chat_turn", limit=1,
+        )[-1]
+        assert "numbered_choices" not in turn
+        assert turn["tool_results"] == []
+        assert client.get("/api/live-trackers").json()["trackers"] == []
+        assert len(foreground_calls) == 1
 
 
 def test_semantic_new_article_history_survives_edits_and_worker_restart(live_fixture):

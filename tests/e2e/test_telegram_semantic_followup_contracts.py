@@ -219,8 +219,8 @@ def test_web_numeric_followup_does_not_revive_old_scheduler_scope(tmp_path, monk
     assert choice.disposition_reason in {"dispatch:numbered_option_reply", "dispatch:numbered_conversation_choice"}
 
 
-@pytest.mark.parametrize("open_task", [False, True])
-def test_idle_telegram_links_completed_source_around_unrelated_turn(tmp_path, monkeypatch, open_task):
+@pytest.mark.parametrize("open_task,latest_question", [(False, False), (True, False), (False, True)])
+def test_idle_telegram_links_completed_source_around_unrelated_turn(tmp_path, monkeypatch, open_task, latest_question):
     from nullion import telegram_app
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.config import load_settings
@@ -231,7 +231,7 @@ def test_idle_telegram_links_completed_source_around_unrelated_turn(tmp_path, mo
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
     source = "https://example.com/results"
     first, unrelated, followup = "Consulta el precio", "Cuéntame un chiste", "ほかの便は？"
-    if open_task:
+    if open_task or latest_question:
         unrelated, followup = "日付を確認してから予定を作ってください。", "明日です。"
     reads, decisions, sent = [], [], []
     registry = ToolRegistry()
@@ -257,7 +257,7 @@ def test_idle_telegram_links_completed_source_around_unrelated_turn(tmp_path, mo
                 decisions.append(request)
                 if self.current == followup:
                     target = (0 if open_task else next(item["index"] for item in request["active_requests"]
-                                                       if item["user_request"] == first))
+                                                       if item["user_request"] == (unrelated if latest_question else first)))
                     return text(json.dumps({"relationship": "follow_up", "effect": "continue", "confidence": 1,
                                             "target_index": target, "target_is_explicit": True}))
                 return text(json.dumps({"relationship": "separate", "confidence": 1, "target_index": None}))
@@ -268,8 +268,8 @@ def test_idle_telegram_links_completed_source_around_unrelated_turn(tmp_path, mo
             if not names:
                 return text("{}")
             if self.current == unrelated:
-                return text("何日ですか？" if open_task else "Un chiste breve.")
-            if open_task and self.current == followup:
+                return text("何日ですか？" if open_task or latest_question else "Un chiste breve.")
+            if (open_task or latest_question) and self.current == followup:
                 return text("日付を確認しました。")
             target_count = 1 if self.current == first else 2
             if len(reads) < target_count:
@@ -327,11 +327,13 @@ def test_idle_telegram_links_completed_source_around_unrelated_turn(tmp_path, mo
                 monkeypatch.setattr(turn_dispatch_choices, "completed_browser_dispatch_candidates", reject_browser_fallback)
 
     asyncio.run(run())
-    assert len(reads) == (1 if open_task else 2)
-    expected = "日付を確認しました。" if open_task else "$35"
+    if latest_question:
+        assert [row["user_request"] for row in decisions[-1]["active_requests"]] == [unrelated, first]
+    assert len(reads) == (1 if open_task or latest_question else 2)
+    expected = "日付を確認しました。" if open_task or latest_question else "$35"
     assert any(mid == 3 and expected in reply for mid, reply in sent)
     assert decisions[-1]["current_message"] == followup
     turn = runtime.store.get_conversation_turn("telegram-update:3")
-    assert turn.parent_turn_id == ("telegram-update:2" if open_task else "telegram-update:1")
+    assert turn.parent_turn_id == ("telegram-update:2" if open_task or latest_question else "telegram-update:1")
     assert turn.disposition.value == "continue"
     assert not runtime.store.list_recent_conversation_events("telegram:123", event_type="conversation.retained_browser_snapshot")

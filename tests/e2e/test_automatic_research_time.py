@@ -1,6 +1,7 @@
 """Research keeps working across surfaces while there are calls available."""
 
 import asyncio
+import json
 from contextlib import ExitStack
 import os
 import time
@@ -78,6 +79,12 @@ def test_complex_research_continues_without_a_time_approval(tmp_path, monkeypatc
                 return reply
             try:
                 self.phase += 1
+                if self.phase == 5 and outcome == 'complete':
+                    self.time_ref = next(payload['output']['evidence_refs']['/time']
+                        for message in kwargs['messages'] for block in message['content']
+                        if block.get('type') == 'tool_result'
+                        for payload in [json.loads(block['content'][0]['text'])]
+                        if payload['invocation_id'] == receipts['b'])
                 step = self.propose({row['name'] for row in kwargs['tools']})
                 step['content'][0]['id'] += f'-{self.phase}'
                 return step
@@ -106,7 +113,8 @@ def test_complex_research_continues_without_a_time_approval(tmp_path, monkeypatc
             assert self.phase == (5 if outcome == 'complete' else 6)
             assert 'present_research_answer' in tools
             return call('present_research_answer', {'answer': final,
-                'outcome_updates': [outcome_update('b')] if outcome == 'complete' else []})
+                'outcome_updates': [{'id': 'b', 'status': 'verified', 'evidence': [
+                    {'evidence_ref': self.time_ref}]}] if outcome == 'complete' else []})
 
 
     model = Provider()

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from nullion.approval_resume import ScheduledReportPublication
 from nullion.runtime_checkpoints import checkpoint_request_completion
 
 import asyncio
 from collections import defaultdict
+from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -13,6 +15,7 @@ import inspect
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -40,7 +43,6 @@ from nullion.approvals import (
     TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND,
 )
 from nullion.approval_markers import split_tool_approval_marker, strip_tool_approval_marker
-from nullion.artifacts import is_safe_artifact_path, split_media_reply_attachments
 from nullion.chat_attachments import (
     VIDEO_EXTENSIONS,
     is_supported_audio_attachment,
@@ -48,33 +50,29 @@ from nullion.chat_attachments import (
     normalize_chat_attachments,
 )
 from nullion.events import make_event
-from nullion.latency_phases import record_surface_latency_timing
+from nullion.latency_phases import record_surface_latency_timing, threshold_ms, timing_recorder
 from nullion.config import NullionSettings, web_session_allow_duration_label, web_session_allow_expires_at
-from nullion.doctor_playbooks import execute_doctor_playbook_command
+from nullion.doctor_playbooks import doctor_reason_fields as _doctor_reason_fields, execute_doctor_playbook_command
 from nullion.health_action_notices import health_action_notice
 from nullion.messaging_adapters import (
     DeliveryContract,
     PlatformDeliveryReceipt,
     WORKING_ACK_TEXT,
-    build_platform_delivery_receipt,
-    delivery_contract_for_turn,
     is_retryable_messaging_delivery_error,
     messaging_chat_enabled,
-    platform_delivery_failure_reply,
+    execute_platform_reply_delivery,
     principal_id_for_messaging_identity,
     prepare_reply_for_platform_delivery,
-    record_platform_delivery_receipt,
+    record_acknowledged_text,
     retry_messaging_delivery_operation,
     sanitize_external_inline_markup,
     save_messaging_attachment,
     should_emit_separate_working_ack,
-    split_reply_for_platform_delivery,
     telegram_attachment_upload_limit_bytes,
 )
 from nullion.messaging_delivery_contract import (
     deferred_cron_status_owned_by_background_from_event,
     foreground_deferred_cron_planner_status_from_event,
-    task_status_has_active_work,
 )
 from nullion.shared_location import SharedLocation
 from nullion.table_delivery import (
@@ -114,10 +112,14 @@ from nullion.platform_activity import (
 from nullion.run_activity import RunActivityPhase, classify_run_activity_phase, task_planner_feed_enabled
 from nullion.health import HealthIssueType
 from nullion.operator_commands import (
+    OperatorAccessList,
     chat_model_option_for_token,
     chat_model_options,
     handle_operator_command,
     is_operator_command_text,
+    is_status_summary_command,
+    operator_access_choice,
+    operator_access_state,
     is_stop_command_text,
     parse_planner_command,
     telegram_bot_command_menu,
@@ -133,7 +135,12 @@ from nullion.model_clients import (
 from nullion.agent_orchestrator import AgentOrchestrator
 from nullion.builder import builder_proposal_acceptance_benefit
 from nullion.runtime import PersistentRuntime, format_doctor_diagnosis_for_operator
-from nullion.runtime_persistence import load_runtime_store
+from nullion.runtime_persistence import (
+    CheckpointFileSignature,
+    load_runtime_store,
+    read_runtime_access_store,
+    runtime_checkpoint_file_signature,
+)
 from nullion.telegram_formatting import format_telegram_text, format_telegram_chunks, telegram_plain_text, telegram_text_units
 
 
@@ -182,6 +189,7 @@ _FAST_OPERATOR_COMMAND_HEADS = frozenset(
         "/models",
         "/new",
         "/verbose",
+        "/performance",
         "/stream",
         "/streaming",
         "/thinking",
@@ -418,16 +426,6 @@ def _ingress_dedupe_key(*, request_id: str | None, message_id: str | None) -> st
 
 
 
-def _is_safe_media_attachment_path(attachment_path: Path) -> bool:
-    return is_safe_artifact_path(attachment_path)
-
-
-def _split_reply_attachments(reply: str, *, principal_id: str | None = None) -> tuple[str | None, tuple[Path, ...]]:
-    if principal_id is not None:
-        return split_reply_for_platform_delivery(reply, principal_id=principal_id)
-    return split_media_reply_attachments(reply, is_safe_attachment_path=_is_safe_media_attachment_path)
-
-
 def _principal_id_for_telegram_message(message, settings: NullionSettings | None) -> str:
     chat = None if message is None else getattr(message, "chat", None)
     chat_id = None if chat is None else getattr(chat, "id", None)
@@ -450,18 +448,6 @@ async def _reply_document_attachment(message, attachment_path: Path, **kwargs) -
     return await retry_messaging_delivery_operation(operation, replay_safe=False, retry_policy=telegram_send_error_replay_safety)
 
 
-def _is_pre_upload_telegram_attachment_connect_failure(exc: BaseException) -> bool:
-    current: BaseException | None = exc
-    while current is not None:
-        error_name = current.__class__.__name__.lower()
-        if "connecttimeout" in error_name or "connecterror" in error_name:
-            return True
-        if "readtimeout" in error_name:
-            return False
-        current = current.__cause__ or current.__context__
-    return False
-
-
 def _telegram_attachment_caption_kwargs(caption: str | None) -> tuple[str | None, dict[str, Any], bool]:
     if caption is None:
         return None, {}, False
@@ -471,33 +457,19 @@ def _telegram_attachment_caption_kwargs(caption: str | None) -> tuple[str | None
     return None, {}, True
 
 
-async def _send_telegram_delivery_failure(message, delivery, *, do_quote: bool) -> None:
-    failure_text = platform_delivery_failure_reply(delivery)
-    formatted_failure, failure_kwargs = format_telegram_text(failure_text)
-    reply_text = getattr(message, "reply_text", None)
-    if reply_text is not None:
-        await _reply_text_in_chunks_with_plain_fallback(
-            message,
-            formatted_failure,
-            failure_text,
-            do_quote=do_quote,
-            **failure_kwargs,
-        )
-        return
-    edit_text = getattr(message, "edit_text", None)
-    if edit_text is not None:
-        await _edit_text_with_plain_fallback(edit_text, formatted_failure, failure_text, **failure_kwargs)
-        return
+async def _send_telegram_text(message, text, *, do_quote, anchor=None, markup=None, acknowledgements=None):
+    formatted, kwargs = format_telegram_text(text)
+    if markup is not None:
+        kwargs = {**kwargs, "reply_markup": markup}
+    if markup is not None or _should_disable_web_preview(text):
+        kwargs = {**kwargs, "disable_web_page_preview": True}
+    if getattr(message, "reply_text", None) is not None:
+        return await _reply_text_in_chunks_with_plain_fallback(
+            message, formatted, text, do_quote=do_quote, acknowledgements=acknowledgements,
+            **kwargs, **(anchor or {}))
+    if edit := getattr(message, "edit_text", None):
+        return await _edit_text_with_plain_fallback(edit, formatted, text, **kwargs)
     raise AttributeError("Telegram message object has no reply_text or edit_text method")
-
-
-async def _send_telegram_delivery_failure_safely(message, delivery, *, do_quote: bool, stage: str) -> bool:
-    try:
-        await _send_telegram_delivery_failure(message, delivery, do_quote=do_quote)
-        return True
-    except Exception:
-        logger.warning("Could not deliver Telegram %s failure notice", stage, exc_info=True)
-        return False
 
 
 async def _answer_callback_query_safely(callback_query, *args, **kwargs) -> bool:
@@ -510,7 +482,7 @@ async def _answer_callback_query_safely(callback_query, *args, **kwargs) -> bool
 
 
 
-from nullion.delivery_acknowledgement import UnconfirmedDelivery, deliver_attachment_batch
+from nullion.delivery_acknowledgement import DeliveryRevoked, UnconfirmedDelivery, deliver_attachment_batch
 from nullion.messaging_adapters import record_unconfirmed_delivery
 
 from nullion.telegram_transport import telegram_send_error_replay_safety
@@ -531,24 +503,15 @@ _NULLION_TELEGRAM_FLOW_SLOW_LOG_MS = "NULLION_TELEGRAM_FLOW_SLOW_LOG_MS"
 _NULLION_TELEGRAM_TURN_SLOW_LOG_MS = "NULLION_TELEGRAM_TURN_SLOW_LOG_MS"
 _NULLION_TELEGRAM_DELIVERY_SLOW_LOG_MS = "NULLION_TELEGRAM_DELIVERY_SLOW_LOG_MS"
 _NULLION_TELEGRAM_CHECKPOINT_REFRESH_MIN_INTERVAL_MS = "NULLION_TELEGRAM_CHECKPOINT_REFRESH_MIN_INTERVAL_MS"
-_CHECKPOINT_FILE_SIGNATURES: dict[str, tuple[int, int] | None] = {}
+_CHECKPOINT_FILE_SIGNATURES: dict[str, CheckpointFileSignature] = {}
 _CHECKPOINT_REFRESH_ATTEMPT_AT: dict[str, float] = {}
 
 
-def _float_env_ms(name: str, *, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
+def _checkpoint_file_signature(path: Path) -> CheckpointFileSignature | None:
     try:
-        return float(str(raw).strip())
-    except ValueError:
-        return default
-def _checkpoint_file_signature(path: Path) -> tuple[int, int] | None:
-    try:
-        stat = path.stat()
+        return runtime_checkpoint_file_signature(path)
     except OSError:
         return None
-    return stat.st_mtime_ns, stat.st_size
 
 
 def _cache_runtime_checkpoint_signature(runtime: PersistentRuntime) -> None:
@@ -622,6 +585,29 @@ def _split_telegram_message_chunks(text: str, *, limit: int = _TELEGRAM_MESSAGE_
 class _TelegramTextAcknowledgements:
     planned: int = 0
     parts: list[tuple[str | None, str]] = field(default_factory=list)
+    document_ids: list[str] | None = None
+
+    def project(self, receipt):
+        """Both chat and scheduled delivery record only acknowledged parts."""
+        progress = dict(receipt.delivery_progress or {})
+        if self.document_ids is not None:
+            if self.document_ids:
+                progress.update(status=receipt.status, message_ids=self.document_ids)
+                return replace(receipt, delivery_progress=progress, message_id=self.document_ids[0])
+            return receipt
+        if self.planned <= 1 or not self.parts:
+            return receipt
+        identities = [identity for identity, _ in self.parts if identity is not None]
+        missing = max(0, self.planned - len(self.parts))
+        unknown = int(bool(missing) and receipt.status == "unknown")
+        status = receipt.status if not missing or unknown else "partial"
+        progress.update(status=status, message_ids=identities, confirmed_text=not missing,
+                        confirmed_text_chunks=len(self.parts), total_text_chunks=self.planned,
+                        uncertain_text_chunks=unknown, unsent_text_chunks=missing - unknown)
+        return replace(receipt, status=status, text_delivered=True, delivery_progress=progress,
+                       message_id=identities[0] if identities else None,
+                       delivered_text=receipt.delivered_text if not missing
+                       else "\n".join(text for _, text in self.parts))
 
     def add(self, message, text: str, *, formatted: bool = False) -> None:
         visible = getattr(message, "text", None)
@@ -662,7 +648,8 @@ async def _reply_text_in_chunks(
             lambda chunk=chunk, index=index: reply_text(
                 chunk,
                 do_quote=do_quote if index == 0 else False,
-                **safe_kwargs,
+                **({key: value for key, value in safe_kwargs.items() if key != "reply_parameters"}
+                   if index else safe_kwargs),
             ),
             replay_safe=False,
             retry_policy=telegram_send_error_replay_safety,
@@ -724,6 +711,7 @@ async def _reply_text_in_chunks_with_plain_fallback(
             chunk_kwargs = {**_without_parse_mode(kwargs), **formatting}
             if index:
                 chunk_kwargs.pop("reply_markup", None)
+                chunk_kwargs.pop("reply_parameters", None)
             try:
                 sent_message = await retry_messaging_delivery_operation(
                     lambda: reply_text(chunk_text, do_quote=do_quote if index == 0 else False, **chunk_kwargs),
@@ -832,11 +820,9 @@ async def _edit_message_text_or_caption_with_plain_fallback(
         )
         return
     except Exception as exc:
-        if not _is_telegram_no_text_to_edit_error(exc):
+        edit_caption = getattr(message, "edit_caption", None)
+        if not _is_telegram_no_text_to_edit_error(exc) or not callable(edit_caption):
             raise
-    edit_caption = getattr(message, "edit_caption", None)
-    if edit_caption is None:
-        raise
     await _edit_text_with_plain_fallback(
         edit_caption,
         formatted_text,
@@ -1167,7 +1153,6 @@ _CALLBACK_KIND_CODES = {
     "nav": "n",
     "setting": "s",
     "reminder": "rm",    # Reminder confirmation card (cancel / edit-time)
-    "suggestion": "sg",  # Safe-alternative quick-reply buttons
     "model": "m",        # Chat model selection card
 }
 _CALLBACK_KIND_CODES_REVERSE = {value: key for key, value in _CALLBACK_KIND_CODES.items()}
@@ -1212,7 +1197,6 @@ _CALLBACK_ACTION_CODES = {
     "show": "sh",
     "set": "stg",
     "edit_time": "et",  # Reminder: edit the scheduled time
-    "send": "se",       # Suggestion: send the suggestion as a new message
     "select": "sl",     # Model selection
 }
 _CALLBACK_ACTION_CODES_REVERSE = {value: key for key, value in _CALLBACK_ACTION_CODES.items()}
@@ -1237,6 +1221,8 @@ def _parse_callback_data(data: str | None) -> tuple[str, str, str] | None:
     if not separator or not action_token or not record_id:
         return None
     kind = _CALLBACK_KIND_CODES_REVERSE.get(kind_token, kind_token)
+    if kind not in _CALLBACK_KIND_CODES:
+        return None
     action = _CALLBACK_ACTION_CODES_REVERSE.get(action_token, action_token)
     return kind, action, record_id
 
@@ -1579,10 +1565,6 @@ def _approval_title(tool_name: str) -> str:
     return approval_title_for(tool_name)
 
 
-def _approval_description(approval) -> str:
-    return approval_display_from_request(approval).detail
-
-
 def _approval_detail(tool_name: str, tool_detail: str, approval_id: str) -> str:
     detail = tool_detail.strip()
     if detail:
@@ -1680,16 +1662,6 @@ def _approval_card_text(approval) -> str:
     if html_preview_path:
         lines.extend(["", f"MEDIA:{html_preview_path}"])
     return "\n".join(lines)
-
-
-def _doctor_reason_fields(action: dict[str, object]) -> dict[str, str]:
-    raw = str(action.get("reason") or action.get("source_reason") or "")
-    fields: dict[str, str] = {}
-    for part in raw.split(";"):
-        key, separator, value = part.partition("=")
-        if separator and key.strip():
-            fields[key.strip()] = value.strip()
-    return fields
 
 
 def _doctor_detail_text(action: dict[str, object]) -> str:
@@ -1823,45 +1795,6 @@ def _build_reminder_confirmation_card(reminder) -> "DecisionCard | None":
     return DecisionCard(text=card_text, reply_markup=markup)
 
 
-# Phrases that signal the bot is declining a dangerous/risky request.
-_REFUSAL_PHRASES: tuple[str, ...] = (
-    "i won't", "i will not", "i can't", "i cannot", "i'm not able to",
-    "i shouldn't", "i should not", "not going to do that",
-    "i won't do that", "i'm going to decline",
-)
-# Max chars for a suggestion in callback_data.  Total limit is 64 bytes;
-# "d:sg:se:" = 8 bytes, leaving 56 for the record_id (suggestion text).
-_SUGGESTION_MAX_CHARS = 54
-
-
-def _extract_safe_alternatives(reply: str) -> list[str]:
-    """Legacy prose extractor intentionally disabled.
-
-    Telegram buttons must come from typed product state such as approval,
-    doctor, help, or settings actions. Inferring tappable suggestions from model
-    prose can turn ordinary bullets, addresses, filenames, or internal details
-    into user actions.
-    """
-    return []
-
-
-def _build_suggestion_markup(alternatives: list[str]):
-    """Build an InlineKeyboardMarkup for safe-alternative suggestion buttons."""
-    if InlineKeyboardButton is None or InlineKeyboardMarkup is None or not alternatives:
-        return None
-    rows = []
-    for alt in alternatives:
-        label = alt if len(alt) <= 50 else alt[:47] + "..."
-        record_id = alt[:_SUGGESTION_MAX_CHARS]
-        rows.append([
-            InlineKeyboardButton(
-                label,
-                callback_data=_build_callback_data(kind="suggestion", action="send", record_id=record_id),
-            )
-        ])
-    return InlineKeyboardMarkup(rows)
-
-
 def _check_new_reminder_card(runtime: "PersistentRuntime", reminder_ids_before: frozenset) -> "DecisionCard | None":
     """Return a reminder confirmation card if a new reminder was just created."""
     new_ids = set(runtime.store.reminders.keys()) - reminder_ids_before
@@ -1979,52 +1912,6 @@ def _should_disable_web_preview(reply: str) -> bool:
     )
 
 
-def _record_telegram_delivery_receipt(
-    message,
-    delivery,
-    *,
-    transport_ok: bool,
-    error: str | None = None,
-    request_id: str | None = None,
-    delivered_message=None,
-    text_acknowledgements: _TelegramTextAcknowledgements | None = None,
-    acknowledgement_unknown: bool = False,
-    require_native_message_id: bool = False,
-) -> PlatformDeliveryReceipt:
-    chat = None if message is None else getattr(message, "chat", None)
-    chat_id = None if chat is None else getattr(chat, "id", None)
-    message_id_source = delivered_message if delivered_message is not None or require_native_message_id else message
-    message_id = None if message_id_source is None else getattr(message_id_source, "message_id", None)
-    receipt = build_platform_delivery_receipt(
-        channel="telegram",
-        target_id=None if chat_id is None else str(chat_id),
-        delivery=delivery,
-        transport_ok=transport_ok,
-        request_id=request_id,
-        message_id=None if message_id is None else str(message_id),
-        error=error,
-    )
-    if text_acknowledgements is not None and text_acknowledgements.planned > 1 and text_acknowledgements.parts:
-        parts = text_acknowledgements.parts
-        identities = [identity for identity, _ in parts if identity is not None]
-        status = receipt.status if transport_ok else "unknown" if acknowledgement_unknown else "partial"
-        unconfirmed = text_acknowledgements.planned - len(parts)
-        progress = {
-            "status": status,
-            "message_ids": identities,
-            "confirmed_text": True,
-            "confirmed_text_chunks": len(parts),
-            "total_text_chunks": text_acknowledgements.planned,
-            "uncertain_text_chunks": int(acknowledgement_unknown),
-            "unsent_text_chunks": unconfirmed - int(acknowledgement_unknown),
-        }
-        receipt = replace(receipt, status=status, text_delivered=True,
-            message_id=identities[0] if identities else None, delivery_progress=progress,
-            delivered_text=receipt.delivered_text if transport_ok else "\n".join(text for _, text in parts))
-    record_platform_delivery_receipt(receipt)
-    return receipt
-
-
 async def _notify_telegram_unconfirmed_delivery(message, delivery, exc, *, request_id=None, record_receipt=True):
     receipt = None
     if record_receipt:
@@ -2043,58 +1930,52 @@ async def _deliver_reply(
     reply: str,
     *,
     decision_card: "DecisionCard | None" = None,
-    additional_markup=None,
     streaming_mode: ChatStreamingMode = ChatStreamingMode.FINAL_ONLY,
     principal_id: str | None = None,
     allow_attachments: bool | None = None,
     delivery_contract: DeliveryContract | None = None,
     artifact_paths: tuple[str, ...] | list[str] | None = None,
+    exact_artifact_paths: tuple[str, ...] | None = None,
+    verified_artifact_digests: dict[str, str] | None = None,
     tool_results: tuple[object, ...] | list[object] | None = None,
     request_id: str | None = None,
     turn_id: str | None = None,
     phase: str = "primary",
     quote_reply: bool | None = None,
+    reply_to_message_id: int | None = None,
     publication_gate: TurnPublicationGate | None = None,
     receipt_callback=None,
 ) -> None:
     """Send a reply to a Telegram message.
 
     If *decision_card* is set, its text and reply_markup replace the main reply.
-    If *additional_markup* is set (and no decision_card), the main reply text is
-    kept but the inline keyboard is appended (used for safe-alternative suggestion
-    buttons on refusal replies).
     """
     if publication_gate is not None:
         guarded = _PublicationGuardedTelegramMessage(message, publication_gate)
         try:
             if await publication_gate.wait():
                 await _deliver_reply(guarded, reply, decision_card=decision_card,
-                    additional_markup=additional_markup, streaming_mode=streaming_mode,
+                    streaming_mode=streaming_mode,
                     principal_id=principal_id, allow_attachments=allow_attachments,
                     delivery_contract=delivery_contract, artifact_paths=artifact_paths,
+                    exact_artifact_paths=exact_artifact_paths, verified_artifact_digests=verified_artifact_digests,
                     tool_results=tool_results,
                     request_id=request_id, turn_id=turn_id, phase=phase, quote_reply=quote_reply,
-                    receipt_callback=receipt_callback)
+                    reply_to_message_id=reply_to_message_id, receipt_callback=receipt_callback)
         except _SupersededTelegramDelivery:
             await guarded.discard()
         return
-    def record_receipt(delivery, **kwargs):
-        receipt = _record_telegram_delivery_receipt(
-            message, delivery, require_native_message_id=receipt_callback is not None, **kwargs)
-        if receipt_callback is not None:
-            receipt_callback(receipt)
-        return receipt
 
     started_at = time.perf_counter()
     timing_marks: list[str] = []
-    timing_last_at = started_at
+    _mark_timing = timing_recorder(timing_marks, started_at)
     message_id = None if message is None else getattr(message, "message_id", None)
     chat = None if message is None else getattr(message, "chat", None)
     chat_id = None if chat is None else getattr(chat, "id", None)
     outcome = "ok"
 
     def _log_slow_delivery(total_ms: float) -> None:
-        if total_ms < _float_env_ms(_NULLION_TELEGRAM_DELIVERY_SLOW_LOG_MS, default=1200.0):
+        if total_ms < threshold_ms(_NULLION_TELEGRAM_DELIVERY_SLOW_LOG_MS, default=1200.0):
             return
         logger.warning(
             "telegram delivery slow timing %s",
@@ -2106,193 +1987,87 @@ async def _deliver_reply(
                 "phase": phase,
                 "outcome": outcome,
                 "total_ms": round(total_ms, 1),
-                "attachment_count": len(attachment_paths),
+                "attachment_count": len(result.delivery.attachments),
                 "reply_len": len(reply or ""),
                 "phases": ", ".join(timing_marks),
             },
         )
 
-    def _mark_timing(label: str) -> None:
-        nonlocal timing_last_at
-        now = time.perf_counter()
-        timing_marks.append(f"{label}:{round((now - timing_last_at) * 1000, 1)}ms")
-        timing_last_at = now
 
     visible_reply = decision_card.text if decision_card is not None else strip_tool_approval_marker(reply)
-    delivery_kwargs: dict[str, object] = {
-        "principal_id": principal_id,
-        "max_attachment_bytes": telegram_attachment_upload_limit_bytes(),
-    }
-    if allow_attachments is not None:
-        delivery_kwargs["allow_attachments"] = allow_attachments
-    if delivery_contract is not None:
-        delivery_kwargs["delivery_contract"] = delivery_contract
-    if artifact_paths:
-        delivery_kwargs["artifact_paths"] = tuple(str(path) for path in artifact_paths if str(path or "").strip())
-    if tool_results:
-        delivery_kwargs["tool_results"] = tool_results
-    delivery = prepare_reply_for_platform_delivery(
-        visible_reply or "",
-        **delivery_kwargs,
-    )
-    caption = delivery.text
-    attachment_paths = delivery.attachments
     do_quote = _should_quote_reply(_message_text_or_caption(message)) if quote_reply is None else bool(quote_reply)
-    _mark_timing("prepared")
-    if attachment_paths:
-        _mark_timing("delivery_attachment_mode")
-        formatted_caption, caption_kwargs, caption_too_long = _telegram_attachment_caption_kwargs(caption)
-        if caption is not None and caption_too_long:
-            formatted_text, text_kwargs = format_telegram_text(caption)
-            await _reply_text_in_chunks_with_plain_fallback(
-                message,
-                formatted_text,
-                caption,
-                do_quote=do_quote,
-                **text_kwargs,
-            )
-            do_quote = False
-        try:
-            _mark_timing("upload_attachments")
-            first_sent_message = None
-            async def send_one(index, attachment_path):
-                nonlocal first_sent_message
-                attachment_kwargs = caption_kwargs if index == 0 else {}
-                if index == 0 and decision_card is not None and decision_card.reply_markup is not None:
-                    attachment_kwargs = {**attachment_kwargs, "reply_markup": decision_card.reply_markup}
-                sent = await _reply_document_attachment(message, attachment_path,
-                    caption=formatted_caption if index == 0 else None,
-                    do_quote=do_quote if index == 0 else False, **attachment_kwargs)
-                if index == 0:
-                    first_sent_message = sent
-                return sent
-            identities = await deliver_attachment_batch(attachment_paths, send_one)
-            record_receipt(
-                delivery,
-                transport_ok=True,
-                request_id=request_id,
-                delivered_message=first_sent_message if "first_sent_message" in locals() else None,
-            )
-        except UnconfirmedDelivery as exc:
-            exc.confirmed_text = caption_too_long or bool(exc.confirmed and caption)
-            receipt = await _notify_telegram_unconfirmed_delivery(message, delivery, exc, request_id=request_id)
-            if receipt is not None and receipt_callback is not None:
-                receipt_callback(receipt)
-        except Exception:
-            logger.warning("Could not upload Telegram reply attachment", exc_info=True)
-            outcome = "attachment_failed"
-            record_receipt(
-                delivery,
-                transport_ok=False,
-                error="attachment_upload_failed",
-                request_id=request_id,
-            )
-            await _send_telegram_delivery_failure_safely(
-                message,
-                delivery,
-                do_quote=False,
-                stage="attachment upload",
-            )
-            outcome = "attachment_failed_with_retry"
-        _mark_timing("delivery_complete")
-        total_ms = (time.perf_counter() - started_at) * 1000
-        _log_slow_delivery(total_ms)
-        return
+    reply_anchor = {}
+    if reply_to_message_id is not None:
+        from telegram import ReplyParameters
 
-    delivery_text = caption or ""
-    _mark_timing("delivery_text_mode")
-    formatted_reply, reply_kwargs = format_telegram_text(delivery_text)
-    if _should_disable_web_preview(delivery_text):
-        reply_kwargs = {**reply_kwargs, "disable_web_page_preview": True}
-    if decision_card is not None and decision_card.reply_markup is not None:
-        delivery_text = decision_card.text
-        formatted_reply, card_kwargs = format_telegram_text(decision_card.text)
-        reply_kwargs = {
-            **card_kwargs,
-            "reply_markup": decision_card.reply_markup,
-            "disable_web_page_preview": True,
-        }
-    elif additional_markup is not None:
-        # Suggestion mode: keep the LLM's reply text, just attach the inline buttons.
-        reply_kwargs = {**reply_kwargs, "reply_markup": additional_markup}
-    reply_text = getattr(message, "reply_text", None)
-    if reply_text is not None:
-        # Streaming edits belong to live producer deltas. An already completed
-        # response is delivered immediately, never replayed as a typewriter.
-        acknowledgements = _TelegramTextAcknowledgements()
+        reply_anchor = {"reply_parameters": ReplyParameters(reply_to_message_id, allow_sending_without_reply=True)}
+        do_quote = False
+    _mark_timing("prepared")
+    markup = decision_card.reply_markup if decision_card is not None else None
+    acknowledgements = _TelegramTextAcknowledgements()
+    sent_message = None
+    uploading = False
+
+    def confirmed_message_id():
+        source = sent_message if sent_message is not None or receipt_callback is not None else message
+        identity = getattr(source, "message_id", None)
+        return str(identity) if identity is not None else None
+
+    async def send_text(text):
+        nonlocal sent_message
+        _mark_timing("delivery_text_mode")
+        sent_message = await _send_telegram_text(message, text, do_quote=do_quote and not uploading,
+            anchor=None if uploading else reply_anchor, markup=None if uploading else markup,
+            acknowledgements=None if uploading else acknowledgements)
+        return True
+
+    async def send_attachments(caption, paths):
+        nonlocal uploading, sent_message
+        uploading = True
+        _mark_timing("delivery_attachment_mode")
+        formatted, kwargs, _ = _telegram_attachment_caption_kwargs(caption)
+        separate = sent_message is not None
+        _mark_timing("upload_attachments")
+
+        async def send_one(index, path):
+            nonlocal sent_message
+            options = {**kwargs, **({} if separate else reply_anchor)} if index == 0 else {}
+            if index == 0 and markup is not None:
+                options["reply_markup"] = markup
+            sent = await _reply_document_attachment(message, path,
+                caption=formatted if index == 0 else None,
+                do_quote=index == 0 and do_quote and not separate, **options)
+            if index == 0:
+                sent_message = sent
+            return sent
+
+        acknowledgements.document_ids = []
         try:
-            _mark_timing("reply_text_fallback")
-            sent_message = await _reply_text_in_chunks_with_plain_fallback(
-                message,
-                formatted_reply,
-                delivery_text,
-                do_quote=do_quote,
-                acknowledgements=acknowledgements,
-                **reply_kwargs,
-            )
+            acknowledgements.document_ids = await deliver_attachment_batch(paths, send_one)
         except UnconfirmedDelivery as exc:
-            confirmed_prefix = bool(acknowledgements.parts)
-            if confirmed_prefix:
-                record_receipt(delivery, transport_ok=False, error=str(exc),
-                    request_id=request_id, text_acknowledgements=acknowledgements, acknowledgement_unknown=True)
-            receipt = await _notify_telegram_unconfirmed_delivery(message, delivery, exc, request_id=request_id,
-                record_receipt=not confirmed_prefix)
-            if receipt is not None and receipt_callback is not None:
-                receipt_callback(receipt)
-            return
-        except Exception:
-            record_receipt(
-                delivery,
-                transport_ok=False,
-                error="text_delivery_failed",
-                request_id=request_id,
-                text_acknowledgements=acknowledgements,
-            )
-            outcome = "text_delivery_failed"
-            logger.warning("Could not deliver Telegram text reply after retries", exc_info=True)
-            _mark_timing("delivery_complete")
-            total_ms = (time.perf_counter() - started_at) * 1000
-            _log_slow_delivery(total_ms)
-            return
-        record_receipt(
-            delivery,
-            transport_ok=True,
-            request_id=request_id,
-            delivered_message=sent_message if "sent_message" in locals() else None,
-            text_acknowledgements=acknowledgements,
-        )
-        _mark_timing("delivery_complete")
-        total_ms = (time.perf_counter() - started_at) * 1000
-        _log_slow_delivery(total_ms)
-        return
-    edit_text = getattr(message, "edit_text", None)
-    if edit_text is not None:
-        try:
-            _mark_timing("edit_text_delivery")
-            await _edit_text_with_plain_fallback(edit_text, formatted_reply, delivery_text, **reply_kwargs)
-        except Exception:
-            record_receipt(
-                delivery,
-                transport_ok=False,
-                error="text_delivery_failed",
-                request_id=request_id,
-            )
-            outcome = "text_edit_failed"
-            logger.warning("Could not edit Telegram text reply after retries", exc_info=True)
-            _mark_timing("delivery_complete")
-            total_ms = (time.perf_counter() - started_at) * 1000
-            _log_slow_delivery(total_ms)
-            return
-        record_receipt(delivery, transport_ok=True, request_id=request_id)
-        _mark_timing("delivery_complete")
-        total_ms = (time.perf_counter() - started_at) * 1000
-        _log_slow_delivery(total_ms)
-        return
-    outcome = "missing_reply_api"
+            exc.confirmed_text = bool(exc.confirmed and caption)
+            raise
+        return True
+
+    result = await execute_platform_reply_delivery(
+        visible_reply or "", channel="telegram", target_id=None if chat_id is None else str(chat_id),
+        principal_id=principal_id, request_id=request_id, delivery_contract=delivery_contract,
+        artifact_paths=artifact_paths, tool_results=tool_results, allow_attachments=allow_attachments,
+        exact_artifact_paths=exact_artifact_paths, verified_artifact_digests=verified_artifact_digests,
+        max_attachment_bytes=telegram_attachment_upload_limit_bytes(), delivered_message_id=confirmed_message_id,
+        separate_caption=lambda value: _telegram_attachment_caption_kwargs(value)[2],
+        send_error_policy=telegram_send_error_replay_safety,
+        receipt_transform=acknowledgements.project, send_text=send_text, send_attachments=send_attachments)
+    if receipt_callback is not None:
+        receipt_callback(result.publication_receipt)
+    if (result.unconfirmed is not None and not isinstance(result.unconfirmed, DeliveryRevoked)
+            and not result.unconfirmed.notice_attempted):
+        await _notify_telegram_unconfirmed_delivery(message, result.delivery, result.unconfirmed,
+            request_id=request_id, record_receipt=False)
+    if not result.ok:
+        outcome = "attachment_failed" if uploading else "text_delivery_failed"
     _mark_timing("delivery_complete")
-    total_ms = (time.perf_counter() - started_at) * 1000
-    _log_slow_delivery(total_ms)
-    raise AttributeError("Telegram message object has no reply_text or edit_text method")
+    _log_slow_delivery((time.perf_counter() - started_at) * 1000)
 
 
 def _log_background_delivery_error(task) -> None:  # noqa: ANN001
@@ -2503,17 +2278,6 @@ def _should_skip_telegram_primary_reply_delivery(
     decision_card: DecisionCard | None,
 ) -> bool:
     return bool(suppress_primary_reply_delivery and decision_card is None)
-
-
-def _should_deliver_explicit_planner_summary_card(
-    event: dict[str, object] | None,
-    *,
-    suppress_primary_reply_delivery: bool,
-    status_stream_delivered: bool = False,
-) -> bool:
-    if status_stream_delivered or _chat_turn_planner_status_was_delivered(event):
-        return False
-    return _chat_turn_planner_summary_card(event) is not None or bool(suppress_primary_reply_delivery)
 
 
 async def _deliver_telegram_planner_summary_card(
@@ -2806,27 +2570,6 @@ def _schedule_or_run_telegram_status_delivery(delivery_factory, *, confirm: bool
     return True
 
 
-def _schedule_or_run_telegram_delivery(delivery) -> bool:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        try:
-            asyncio.run(delivery)
-            return True
-        except Exception:
-            logger.debug("Telegram delivery failed outside polling loop", exc_info=True)
-            return False
-
-    async def _deliver_in_background() -> None:
-        try:
-            await delivery
-        except Exception:
-            logger.debug("Telegram delivery failed in polling loop", exc_info=True)
-
-    loop.create_task(_deliver_in_background())
-    return True
-
-
 def _run_confirmed_telegram_delivery(delivery_factory, *, timeout_seconds: float = 20.0) -> bool:
     try:
         asyncio.get_running_loop()
@@ -2864,112 +2607,6 @@ def _run_confirmed_telegram_delivery(delivery_factory, *, timeout_seconds: float
         )
         return False
     return delivered
-
-
-def _telegram_task_status_has_active_work(text: str) -> bool:
-    return task_status_has_active_work(text)
-
-
-async def _send_operator_telegram_message(
-    bot_token: str,
-    chat_id: str,
-    text: str,
-    *,
-    principal_id: str | None = None,
-) -> bool:
-    if not bot_token or not chat_id or not text:
-        return False
-    delivery = None
-    transport_acknowledged = False
-    confirmed_text = False
-    try:
-        from telegram import Bot  # type: ignore[import]
-
-        delivery = prepare_reply_for_platform_delivery(
-            text,
-            principal_id=principal_id,
-            max_attachment_bytes=telegram_attachment_upload_limit_bytes(),
-        )
-        sent_message_id = None
-        async with build_telegram_bot(Bot, bot_token) as bot:
-            if delivery.attachments:
-                caption = delivery.text
-                formatted_caption, caption_kwargs, caption_too_long = _telegram_attachment_caption_kwargs(caption)
-                if caption_too_long:
-                    for chunk, chunk_kwargs in format_telegram_chunks(caption or ""):
-                        await retry_messaging_delivery_operation(
-                            lambda: bot.send_message(chat_id=chat_id, text=chunk, **chunk_kwargs), replay_safe=False, retry_policy=telegram_send_error_replay_safety
-                        )
-                    confirmed_text = True
-                async def send_one(index, attachment_path):
-                    async def operation():
-                        with attachment_path.open("rb") as document:
-                            return await bot.send_document(chat_id=chat_id, document=document,
-                                caption=formatted_caption if index == 0 else None,
-                                **(caption_kwargs if index == 0 else {}), **_telegram_document_timeout_kwargs())
-                    return await retry_messaging_delivery_operation(operation, replay_safe=False, retry_policy=telegram_send_error_replay_safety)
-                identities = await deliver_attachment_batch(delivery.attachments, send_one)
-                sent_message_id = identities[0] if identities else sent_message_id
-                _record_operator_telegram_delivery_receipt(
-                    chat_id,
-                    delivery,
-                    transport_ok=True,
-                    message_id=sent_message_id,
-                )
-                transport_acknowledged = True
-                return True
-            if delivery.text:
-                for formatted, kwargs in format_telegram_chunks(delivery.text):
-                    sent_message = await retry_messaging_delivery_operation(
-                        lambda: bot.send_message(chat_id=chat_id, text=formatted, **kwargs), replay_safe=False, retry_policy=telegram_send_error_replay_safety
-                    )
-                    if sent_message_id is None:
-                        sent_message_id = getattr(sent_message, "message_id", None)
-            _record_operator_telegram_delivery_receipt(
-                chat_id,
-                delivery,
-                transport_ok=True,
-                message_id=sent_message_id,
-            )
-            transport_acknowledged = True
-            return True
-    except UnconfirmedDelivery as exc:
-        if delivery is not None:
-            exc.confirmed_text = confirmed_text or bool(exc.confirmed and delivery.text)
-            record_unconfirmed_delivery(delivery, exc, channel='telegram', target_id=str(chat_id))
-        raise
-    except Exception as exc:
-        if transport_acknowledged:
-            return True
-        logger.warning("Failed to deliver Telegram operator message", exc_info=True)
-        if delivery is not None:
-            _record_operator_telegram_delivery_receipt(
-                chat_id,
-                delivery,
-                transport_ok=False,
-                error=exc.__class__.__name__,
-            )
-        return False
-
-
-def _record_operator_telegram_delivery_receipt(
-    chat_id: str,
-    delivery,
-    *,
-    transport_ok: bool,
-    message_id: object | None = None,
-    error: str | None = None,
-) -> None:
-    record_platform_delivery_receipt(
-        build_platform_delivery_receipt(
-            channel="telegram",
-            target_id=str(chat_id),
-            delivery=delivery,
-            transport_ok=transport_ok,
-            message_id=None if message_id is None else str(message_id),
-            error=error,
-        )
-    )
 
 
 def _activity_icon(status: str) -> str:
@@ -3268,21 +2905,17 @@ def _call_handle_update_with_activity(
     turn_dispatch_decision=None,
     cancellation_checker=None,
     shared_location: SharedLocation | None = None,
+    reviewed_approval=None,
 ):
     started_at = time.perf_counter()
     timing_marks: list[str] = []
-    timing_last_at = started_at
+    _mark_timing = timing_recorder(timing_marks, started_at)
     message = album_message or getattr(update, "message", None) or getattr(update, "effective_message", None)
     chat = None if message is None else getattr(message, "chat", None)
     chat_id = None if chat is None else getattr(chat, "id", None)
     message_id = None if message is None else getattr(message, "message_id", None)
     request_id = getattr(update, "update_id", None)
 
-    def _mark_timing(label: str) -> None:
-        nonlocal timing_last_at
-        now = time.perf_counter()
-        timing_marks.append(f"{label}:{round((now - timing_last_at) * 1000, 1)}ms")
-        timing_last_at = now
 
     handle_update = getattr(service, "handle_update_response", None) or service.handle_update
     parameters = inspect.signature(handle_update).parameters
@@ -3306,13 +2939,16 @@ def _call_handle_update_with_activity(
             kwargs["cancellation_checker"] = cancellation_checker
         if shared_location is not None and "shared_location" in parameters:
             kwargs["shared_location"] = shared_location
-        result = handle_update(update, **kwargs)
+        from nullion.approval_decisions import reviewed_approval_scope
+
+        with reviewed_approval_scope(reviewed_approval):
+            result = handle_update(update, **kwargs)
     else:
         _mark_timing("handle_update_plain")
         result = handle_update(update)
     _mark_timing("handle_update_done")
     total_ms = (time.perf_counter() - started_at) * 1000
-    if total_ms >= _float_env_ms(_NULLION_TELEGRAM_FLOW_SLOW_LOG_MS, default=1200.0):
+    if total_ms >= threshold_ms(_NULLION_TELEGRAM_FLOW_SLOW_LOG_MS, default=1200.0):
         logger.warning(
             "telegram handle_update timing chat_id=%s message_id=%s request_id=%s total_ms=%.1f phases=%s",
             str(chat_id or ""),
@@ -3322,84 +2958,6 @@ def _call_handle_update_with_activity(
             ", ".join(timing_marks),
         )
     return result
-
-
-async def _send_callback_follow_up(
-    message,
-    reply: str,
-    *,
-    principal_id: str | None = None,
-    allow_attachments: bool | None = None,
-) -> None:
-    visible_reply = strip_tool_approval_marker(reply)
-    delivery = prepare_reply_for_platform_delivery(
-        visible_reply or "",
-        principal_id=principal_id,
-        allow_attachments=allow_attachments,
-        max_attachment_bytes=telegram_attachment_upload_limit_bytes(),
-    )
-    caption = delivery.text
-    attachment_paths = delivery.attachments
-    if attachment_paths:
-        formatted_caption, caption_kwargs, caption_too_long = _telegram_attachment_caption_kwargs(caption)
-        if caption is not None and caption_too_long:
-            formatted_text, text_kwargs = format_telegram_text(caption)
-            reply_text = getattr(message, "reply_text", None)
-            if reply_text is not None:
-                await _reply_text_in_chunks_with_plain_fallback(
-                    message,
-                    formatted_text,
-                    caption,
-                    do_quote=False,
-                    **text_kwargs,
-                )
-            else:
-                edit_text = getattr(message, "edit_text", None)
-                if edit_text is not None:
-                    await _edit_text_with_plain_fallback(edit_text, formatted_text, caption, **text_kwargs)
-        try:
-            async def send_one(index, attachment_path):
-                return await _reply_document_attachment(message, attachment_path,
-                    caption=formatted_caption if index == 0 else None, do_quote=False,
-                    **(caption_kwargs if index == 0 else {}))
-            await deliver_attachment_batch(attachment_paths, send_one)
-        except UnconfirmedDelivery as exc:
-            exc.confirmed_text = caption_too_long or bool(exc.confirmed and caption)
-            await _notify_telegram_unconfirmed_delivery(message, delivery, exc)
-        except Exception:
-            logger.warning("Could not upload Telegram callback attachment", exc_info=True)
-            await _send_telegram_delivery_failure_safely(
-                message,
-                delivery,
-                do_quote=False,
-                stage="callback attachment upload",
-            )
-        return
-    delivery_text = caption or ""
-    formatted_reply, reply_kwargs = format_telegram_text(delivery_text)
-    reply_text = getattr(message, "reply_text", None)
-    if reply_text is not None:
-        try:
-            await _reply_text_in_chunks_with_plain_fallback(
-                message,
-                formatted_reply,
-                delivery_text,
-                do_quote=False,
-                **reply_kwargs,
-            )
-        except UnconfirmedDelivery as exc:
-            await _notify_telegram_unconfirmed_delivery(message, delivery, exc)
-        except Exception:
-            logger.warning("Could not deliver Telegram callback follow-up after retries", exc_info=True)
-        return
-    edit_text = getattr(message, "edit_text", None)
-    if edit_text is not None:
-        try:
-            await _edit_text_with_plain_fallback(edit_text, formatted_reply, delivery_text, **reply_kwargs)
-        except Exception:
-            logger.warning("Could not edit Telegram callback follow-up after retries", exc_info=True)
-        return
-    raise AttributeError("Telegram message object has no reply_text or edit_text method")
 
 
 async def _telegram_file_bytes(file_obj) -> bytes | None:
@@ -3502,7 +3060,7 @@ async def _download_telegram_attachments(message, context, *, settings: NullionS
         return []
     started_at = time.perf_counter()
     timing_marks: list[str] = []
-    timing_last_at = started_at
+    _mark_timing = timing_recorder(timing_marks, started_at)
     candidates: list[tuple[object, str, str | None, str]] = []
     photos = list(getattr(message, "photo", []) or [])
     if photos:
@@ -3542,11 +3100,6 @@ async def _download_telegram_attachments(message, context, *, settings: NullionS
     user = resolve_messaging_user("telegram", chat_id, settings)
     principal_id = f"user:{user.user_id}" if user.role == "member" else "telegram_chat"
 
-    def _mark_timing(label: str) -> None:
-        nonlocal timing_last_at
-        now = time.perf_counter()
-        timing_marks.append(f"{label}:{round((now - timing_last_at) * 1000, 1)}ms")
-        timing_last_at = now
 
     for file_ref, filename, media_type, source_kind in candidates:
         _mark_timing(f"file_attempt_start:{filename}")
@@ -3618,7 +3171,7 @@ async def _download_telegram_attachments(message, context, *, settings: NullionS
             _mark_timing(f"file_save_skipped:{filename}")
     _mark_timing("attachment_scan_complete")
     total_ms = (time.perf_counter() - started_at) * 1000
-    if total_ms >= _float_env_ms(_NULLION_TELEGRAM_FLOW_SLOW_LOG_MS, default=1200.0):
+    if total_ms >= threshold_ms(_NULLION_TELEGRAM_FLOW_SLOW_LOG_MS, default=1200.0):
         saved_count = sum(1 for attachment in attachments if str(attachment.get("path") or ""))
         logger.warning(
             "telegram attachment timing chat_id=%s candidate_count=%s saved_count=%s total_ms=%.1f phases=%s",
@@ -3930,6 +3483,13 @@ def _refresh_runtime_from_checkpoint(
     path = Path(checkpoint_path)
     if not path.exists():
         return False
+    from contextlib import nullcontext
+
+    guard = getattr(runtime, "_active_request_lock", None) or nullcontext()
+    with guard:
+        if getattr(runtime, "_active_requests", 0):
+            return False
+        generation = getattr(runtime, "_request_generation", 0)
     signature = _checkpoint_file_signature(path)
     if signature is None:
         return False
@@ -3949,14 +3509,24 @@ def _refresh_runtime_from_checkpoint(
         _CHECKPOINT_REFRESH_ATTEMPT_AT[path_key] = now
     try:
         store = load_runtime_store(path)
-        runtime.store = store
-        # Keep refresh fast on Telegram ingress. Recomputing the full store
-        # fingerprint here adds noticeable latency and is not required for
-        # correctness; the next checkpoint will materialize a fresh fingerprint.
-        runtime.last_checkpoint_fingerprint = None
-        runtime.last_checkpoint_file_signature = signature
-        _cache_runtime_checkpoint_signature(runtime)
-        return True
+        # No file I/O under the request lock. Also discard a stale snapshot
+        # if a complete turn ran while this refresh was reading SQLite.
+        checkpoint_lock = getattr(runtime, "_checkpoint_lock", None)
+        if checkpoint_lock is not None and not checkpoint_lock.acquire(blocking=False):
+            return False
+        try:
+            with guard:
+                if (getattr(runtime, "_active_requests", 0)
+                        or generation != getattr(runtime, "_request_generation", 0)):
+                    return False
+                runtime.store = store
+                runtime.last_checkpoint_fingerprint = None
+                runtime.last_checkpoint_file_signature = signature
+                _CHECKPOINT_FILE_SIGNATURES[path_key] = signature
+                return True
+        finally:
+            if checkpoint_lock is not None:
+                checkpoint_lock.release()
     except Exception:
         logger.debug("Could not refresh Telegram runtime from checkpoint", exc_info=True)
         return False
@@ -4020,16 +3590,16 @@ def _approval_decision_messages(approval, action: str) -> tuple[str, str]:
     display = approval_display_from_request(approval)
     detail = _approval_detail(display.label, display.detail, getattr(approval, "approval_id", ""))
     emoji = _approval_decision_emoji(display.title)
-    detail_suffix = _approval_decision_detail_suffix(detail)
     multiplier = multiplier_for_limit_extension_action(action)
     if isinstance(research := (getattr(approval, "context", None) or {}).get("research_budget"), dict):
         if multiplier is not None:
             text = f"Doctor approved {multiplier}× research budget"
-            return text, f"✅ {text}. Continuing…{detail_suffix}"
+            return text, f"✅ {text}. Continuing…\n\n{display.detail}"
         if action in {"deny", "reject"}:
             text = "Research stopped."
             findings = research_progress_text(research)
             return text, f"{text}\n\n{findings}" if findings else text
+    detail_suffix = _approval_decision_detail_suffix(detail)
     if getattr(approval, "request_kind", None) == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND and multiplier is not None:
         context = getattr(approval, "context", None)
         if isinstance(context, dict) and context.get("approved_multiplier") in (2, 5, 10):
@@ -4078,10 +3648,13 @@ def _approval_resume_fallback_reply(approval, reply: str) -> str:
 async def _deliver_approval_resume_reply(
     runtime, message, reply: str, *, principal_id: str | None, request_id: str,
     chat_id: str | None, actor_id: str | None, table_source: ApprovedTurnTableSource | None,
-) -> None:
+    reply_to_message_id: int | None = None,
+    upload_options=None,
+) -> PlatformDeliveryReceipt | None:
     delivery = {"principal_id": principal_id, "request_id": request_id,
-                "phase": "telegram_callback_resume", "quote_reply": False}
-    if table_source is not None and chat_id and actor_id:
+                "phase": "telegram_callback_resume", "quote_reply": False,
+                "reply_to_message_id": reply_to_message_id, **(upload_options or {})}
+    if not upload_options and table_source is not None and chat_id and actor_id:
         from nullion.messaging_turn_graph import platform_conversation_id, project_table_reply
 
         scope = _approval_table_scope(message, chat_id, actor_id, table_source.message_id)
@@ -4103,7 +3676,7 @@ async def _deliver_approval_resume_reply(
                         await asyncio.to_thread(settle_table_delivery, runtime, state, receipts[-1])
                         _cache_runtime_checkpoint_signature(runtime)
                         if table_offer_was_saved(runtime, state):
-                            return
+                            return receipts[-1]
                         receipt = receipts[-1]
                         if receipt.status == "succeeded" and receipt.message_id:
                             try:
@@ -4113,7 +3686,9 @@ async def _deliver_approval_resume_reply(
                                 logger.debug("Could not update an unavailable Telegram table offer", exc_info=True)
             except Exception:
                 logger.warning("Could not publish an approved Telegram table choice", exc_info=True)
-    await _deliver_reply(message, reply, **delivery)
+    receipts = []
+    await _deliver_reply(message, reply, **delivery, receipt_callback=receipts.append)
+    return receipts[-1] if receipts else None
 
 
 def _resume_delivery_channel_for_approval(runtime, approval) -> str:
@@ -4155,8 +3730,19 @@ def _execute_decision_action(
                 "Approval expired",
                 "⏳ That approval is no longer active. Please rerun the request if you still want Nullion to continue.",
             )
-        from nullion.approval_resume import approval_resume_claimed
+        from nullion.approval_resume import approval_resume_claimed, scheduled_destination_matches
+        from nullion.agent_turn_limits import is_bound_hard_limit
 
+        if not scheduled_destination_matches(approval, "telegram", chat_id):
+            return ("Already handled", "Open this approval in the original scheduled chat.")
+
+        if is_bound_hard_limit(approval, None) and approval.requested_by != f"telegram:{chat_id}":
+            return ("Already handled", "This budget approval belongs to a different conversation.")
+        context = approval.context or {}
+        if isinstance(context.get("research_budget"), dict):
+            origin = context.get("conversation_id")
+            if isinstance(origin, str) and origin.startswith("telegram:") and origin != f"telegram:{chat_id}":
+                raise ApprovalDecisionConflict("Resume this research from its original Telegram chat.")
         if approval.status is ApprovalStatus.APPROVED and approval_resume_claimed(service.runtime, record_id):
             return ("Already handled", "This approval is already being handled or has finished. I won’t run the action again.")
         if getattr(approval, "request_kind", None) == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND:
@@ -4445,6 +4031,12 @@ class ChatOperatorService:
     _turn_dispatch_tracker: AsyncTurnDispatchTracker = field(default_factory=AsyncTurnDispatchTracker)
     _activity_streams: _TelegramActivityRegistry = field(default_factory=_TelegramActivityRegistry)
     _seen_ingress_ids: set[str] = field(default_factory=set)
+    _access_lists: dict[tuple[object, ...], tuple[OperatorAccessList, str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _access_list_locks: dict[tuple[str, int | None, str], asyncio.Lock] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _shared_locations: dict[tuple[int, int, int | None], tuple[int, float, SharedLocation]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -4575,19 +4167,14 @@ class ChatOperatorService:
         else:
             try:
                 import hashlib
-                import json
 
-                from nullion.credential_store import load_encrypted_credentials
+                from nullion.credential_store import encrypted_credential_row
 
-                credential_payload = load_encrypted_credentials(db_path=checkpoint_path) or {}
-                credential_blob = json.dumps(credential_payload, sort_keys=True, default=str, separators=(",", ":"))
-                signature.append(
-                    (
-                        "credentials",
-                        str(checkpoint_path),
-                        hashlib.sha256(credential_blob.encode("utf-8")).hexdigest(),
-                    )
-                )
+                row = encrypted_credential_row(checkpoint_path)
+                signature.append((
+                    "credentials", str(checkpoint_path),
+                    hashlib.sha256(row.payload.encode()).hexdigest() if row else None,
+                ))
             except Exception:
                 signature.append(("credentials", str(checkpoint_path), None))
         env_snapshot = tuple(
@@ -4651,7 +4238,11 @@ class ChatOperatorService:
 
         next_settings = load_settings(env_path=env_path)
         self._apply_live_settings(next_settings)
-        from nullion.runtime_config import media_configuration_signature, refresh_media_tool_registry
+        from nullion.runtime_config import (
+            media_configuration_signature, refresh_access_tool_registry, refresh_media_tool_registry,
+        )
+        refresh_access_tool_registry(getattr(self.runtime, "active_tool_registry", None),
+                                     next_settings, runtime=self.runtime, messaging=True)
         media_signature = media_configuration_signature(next_settings)
         if media_signature != self._live_media_signature_cache:
             refresh_media_tool_registry(getattr(self.runtime, "active_tool_registry", None), next_settings)
@@ -4792,16 +4383,15 @@ class ChatOperatorService:
     ) -> PlatformChatResponse:
         started_at = time.perf_counter()
         timing_marks: list[str] = []
-        timing_last_at = started_at
+        _mark_timing = timing_recorder(timing_marks, started_at)
 
-        def _mark_timing(label: str) -> None:
-            nonlocal timing_last_at
-            now = time.perf_counter()
-            timing_marks.append(f"{label}:{round((now - timing_last_at) * 1000, 1)}ms")
-            timing_last_at = now
 
         from nullion.reminders import reminder_chat_context
 
+        if platform == "telegram" and operator_access_state(text) == "write" and operator_access_choice(text):
+            return PlatformChatResponse(
+                text="I couldn't match that number to a delivered review. Open the list again or use the exact ID."
+            )
         model_client, agent_orchestrator = self._media_model_for_attachments(attachments)
         _mark_timing("media_model_selection")
         with reminder_chat_context(reminder_chat_id or chat_id):
@@ -4839,7 +4429,7 @@ class ChatOperatorService:
         _mark_timing("platform_chat_request")
 
         total_ms = (time.perf_counter() - started_at) * 1000
-        if total_ms >= _float_env_ms(_NULLION_TELEGRAM_FLOW_SLOW_LOG_MS, default=1200.0):
+        if total_ms >= threshold_ms(_NULLION_TELEGRAM_FLOW_SLOW_LOG_MS, default=1200.0):
             logger.warning(
                 "telegram handle_text_message timing chat_id=%s request_id=%s message_id=%s total_ms=%.1f phases=%s",
                 str(chat_id or ""),
@@ -4902,13 +4492,8 @@ class ChatOperatorService:
     ) -> PlatformChatResponse | None:
         started_at = time.perf_counter()
         timing_marks: list[str] = []
-        timing_last_at = started_at
+        _mark_timing = timing_recorder(timing_marks, started_at)
 
-        def _mark_timing(label: str) -> None:
-            nonlocal timing_last_at
-            now = time.perf_counter()
-            timing_marks.append(f"{label}:{round((now - timing_last_at) * 1000, 1)}ms")
-            timing_last_at = now
 
         message = album_message or getattr(update, "message", None)
         if message is None:
@@ -4967,7 +4552,7 @@ class ChatOperatorService:
         )
         _mark_timing("handle_text_message")
         total_ms = (time.perf_counter() - started_at) * 1000
-        if total_ms >= _float_env_ms(_NULLION_TELEGRAM_FLOW_SLOW_LOG_MS, default=1200.0):
+        if total_ms >= threshold_ms(_NULLION_TELEGRAM_FLOW_SLOW_LOG_MS, default=1200.0):
             logger.warning(
                 "telegram handle_update detail timing chat_id=%s message_id=%s request_id=%s total_ms=%.1f phases=%s",
                 str(chat_id or ""),
@@ -5083,7 +4668,9 @@ class ChatOperatorService:
         chat_id = getattr(getattr(message, "chat", None), "id", None)
         text = _message_text_or_caption(message)
         command_head = str(text or "").strip().split(maxsplit=1)
-        fast_command = bool(command_head and command_head[0].partition("@")[0].lower() in _FAST_OPERATOR_COMMAND_HEADS)
+        fast_command = is_status_summary_command(text) or bool(
+            command_head and command_head[0].partition("@")[0].lower() in _FAST_OPERATOR_COMMAND_HEADS
+        )
         typing_task = None
         if (message is not None and getattr(message, "location", None) is None and not fast_command
                 and _is_authorized_chat(None if chat_id is None else str(chat_id), self.settings)):
@@ -5101,18 +4688,13 @@ class ChatOperatorService:
     async def _on_message(self, update, context, *, typing_keepalive_task=None) -> None:
         started_at = time.perf_counter()
         timing_marks: list[str] = []
-        timing_last_at = started_at
+        _mark_timing = timing_recorder(timing_marks, started_at)
         turn_outcome = "completed"
 
-        def _mark_timing(label: str) -> None:
-            nonlocal timing_last_at
-            now = time.perf_counter()
-            timing_marks.append(f"{label}:{round((now - timing_last_at) * 1000, 1)}ms")
-            timing_last_at = now
 
         def _log_turn_timing(outcome: str) -> None:
             total_ms = (time.perf_counter() - started_at) * 1000
-            if total_ms < _float_env_ms(_NULLION_TELEGRAM_TURN_SLOW_LOG_MS, default=1000.0):
+            if total_ms < threshold_ms(_NULLION_TELEGRAM_TURN_SLOW_LOG_MS, default=1000.0):
                 return
             decision = getattr(turn_registration_local, "decision", None) if turn_registration_local is not None else None
             phase_data = ", ".join(timing_marks)
@@ -5243,9 +4825,31 @@ class ChatOperatorService:
         request_id_local = request_id
         if message is not None and request_id_local is not None:
             message_id_local = message_id_local or _telegram_message_id(message=message, chat_id=chat_id_text)
-        self.refresh_live_configuration()
+        status_summary = (
+            is_status_summary_command(text_for_ack)
+            and media_group_messages is None
+            and not _telegram_message_has_attachment_candidate(message)
+        )
+        access_state = (
+            operator_access_state(text_for_ack)
+            if media_group_messages is None and not _telegram_message_has_attachment_candidate(message)
+            else None
+        )
+        authorization_settings = self.settings
+        if status_summary or access_state == "read":
+            # The Telegram identity comes from the environment or operator
+            # file. The read-only command does not need refreshed model credentials.
+            from nullion.config import load_settings
+
+            env_path = os.environ.get("NULLION_ENV_FILE")
+            if env_path:
+                authorization_settings = load_settings(env={}, env_path=Path(env_path).expanduser())
+            elif "NULLION_TELEGRAM_OPERATOR_CHAT_ID" in os.environ:
+                authorization_settings = load_settings(env=os.environ)
+        else:
+            self.refresh_live_configuration()
         _mark_timing("config_refreshed")
-        if not _is_authorized_chat(chat_id_text, self.settings):
+        if not _is_authorized_chat(chat_id_text, authorization_settings):
             if message is not None:
                 await retry_messaging_delivery_operation(
                     lambda: message.reply_text("Unauthorized messaging identity.", do_quote=False)
@@ -5276,9 +4880,25 @@ class ChatOperatorService:
             scope = _telegram_location_scope(message)
             if scope is not None:
                 self._shared_locations.pop(scope, None)
+        access_store = None
+        if access_state == "read":
+            checkpoint = getattr(self.runtime, "checkpoint_path", None)
+            if checkpoint is not None and Path(checkpoint).is_file():
+                try:
+                    access_store = await asyncio.to_thread(read_runtime_access_store, checkpoint)
+                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+                    logger.debug("Unable to read saved access decisions", exc_info=True)
+                    if message is not None:
+                        await _deliver_reply(
+                            message, "Saved approvals and permissions are temporarily unavailable. Please try again.",
+                            request_id=request_id, phase="telegram_access_state_unavailable",
+                        )
+                    _log_turn_timing("access_state_unavailable")
+                    return
+
         fast_operator_command = (
             bool(command_head)
-            and command_head in _FAST_OPERATOR_COMMAND_HEADS
+            and (command_head in _FAST_OPERATOR_COMMAND_HEADS or status_summary or access_state == "read")
             and is_operator_command_text(str(text_for_ack or ""))
             and media_group_messages is None
             and not _telegram_message_has_attachment_candidate(message)
@@ -5294,10 +4914,53 @@ class ChatOperatorService:
         if should_refresh_checkpoint and _refresh_runtime_from_checkpoint(
             self.runtime,
             min_interval_seconds=(
-                _float_env_ms(_NULLION_TELEGRAM_CHECKPOINT_REFRESH_MIN_INTERVAL_MS, default=60000.0) / 1000.0
+                threshold_ms(_NULLION_TELEGRAM_CHECKPOINT_REFRESH_MIN_INTERVAL_MS, default=60000.0) / 1000.0
             ),
         ):
             _mark_timing("runtime_checkpoint_refreshed")
+        access_text_override = None
+        reviewed_approval = None
+        access_topic = getattr(message, "message_thread_id", None)
+        access_choice = operator_access_choice(text_for_ack)
+        if access_choice is not None:
+            command, family, index = access_choice
+            delivered = self._access_lists.get((str(chat_id_text), access_topic, family))
+            if delivered is not None:
+                view, view_message_id = delivered
+                replied_to = getattr(getattr(message, "reply_to_message", None), "message_id", None)
+                matching_reply = replied_to is None or str(replied_to) == view_message_id
+                if matching_reply and 0 <= index < len(view.records):
+                    reviewed = view.records[index]
+                    checkpoint = getattr(self.runtime, "checkpoint_path", None)
+                    if access_store is None and checkpoint is not None and Path(checkpoint).is_file():
+                        try:
+                            access_store = await asyncio.to_thread(read_runtime_access_store, checkpoint)
+                        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+                            logger.debug("Unable to verify numbered access review", exc_info=True)
+                    if family == "grant":
+                        record_id = reviewed.grant_id
+                        current = self.runtime.store.get_permission_grant(record_id)
+                        saved = access_store.get_permission_grant(record_id) if access_store is not None else None
+                    else:
+                        record_id = reviewed.approval_id
+                        current = self.runtime.store.get_approval_request(record_id)
+                        saved = access_store.get_approval_request(record_id) if access_store is not None else None
+                    if saved == reviewed:
+                        if access_state == "read":
+                            access_text_override = f"{command} {record_id}"
+                        elif (family == "approval" and current == reviewed
+                              and reviewed.request_kind != AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND):
+                            reviewed_approval = reviewed
+                            access_text_override = f"{command} {record_id}"
+            if access_text_override is None:
+                list_command = "/grants" if family == "grant" else "/approvals"
+                if message is not None:
+                    await _deliver_reply(
+                        message, f"I couldn't match that number to the saved review. Run {list_command} and choose again, or use the exact ID.",
+                        request_id=request_id, phase="telegram_access_review_changed",
+                    )
+                _log_turn_timing("access_review_changed")
+                return
         if is_stop_command_text(text_for_ack):
             _mark_timing("stop_check")
             stop_reply = "Unauthorized messaging identity."
@@ -5369,6 +5032,11 @@ class ChatOperatorService:
                     phase = "telegram_verbose_card" if decision_card is not None else phase
                 else:
                     reply = _run_fast_command_fallback()
+            elif status_summary or access_state == "read":
+                reply = await asyncio.to_thread(
+                    handle_operator_command, self.runtime, access_text_override or str(text_for_ack),
+                    access_store=access_store,
+                )
             elif command_head == "/restart":
                 reply = await asyncio.to_thread(_run_fast_command_fallback)
             else:
@@ -5378,14 +5046,27 @@ class ChatOperatorService:
                 self.runtime.store.add_conversation_ingress_id(conversation_id, dedupe_key)
             _mark_timing("fast_operator_command")
             if message is not None:
-                await _deliver_reply(
-                    update_message,
-                    str(reply or ""),
-                    decision_card=decision_card,
-                    request_id=request_id,
-                    turn_id=dedupe_key or message_id or request_id,
-                    phase=phase,
-                )
+                list_key = (str(chat_id_text), access_topic, reply.family) if isinstance(reply, OperatorAccessList) else None
+                list_lock = self._access_list_locks.setdefault(list_key, asyncio.Lock()) if list_key else nullcontext()
+                async with list_lock:
+                    if list_key:
+                        # An unconfirmed new list must never leave old numbers actionable.
+                        self._access_lists.pop(list_key, None)
+                    receipts = []
+                    await _deliver_reply(
+                        update_message,
+                        str(reply or ""),
+                        decision_card=decision_card,
+                        request_id=request_id,
+                        turn_id=dedupe_key or message_id or request_id,
+                        phase=phase,
+                        **({"receipt_callback": receipts.append} if list_key else {}),
+                    )
+                    if list_key:
+                        confirmed = next((receipt for receipt in receipts if receipt.status == "succeeded"
+                                          and receipt.text_delivered and receipt.message_id is not None), None)
+                        if confirmed is not None:
+                            self._access_lists[list_key] = (reply, confirmed.message_id)
             turn_outcome = "fast_operator_command"
             _log_turn_timing(turn_outcome)
             return
@@ -5417,7 +5098,7 @@ class ChatOperatorService:
         )
         own_paths = {item.get("path") for item in telegram_attachments if item.get("path")}
         telegram_attachments.extend(item for item in quoted_attachments if not item.get("path") or item["path"] not in own_paths)
-        text_override_for_handler = None
+        text_override_for_handler = access_text_override
         if text_for_ack is None and telegram_attachments:
             voice_transcript = _voice_instruction_transcript(
                 telegram_attachments,
@@ -5580,17 +5261,28 @@ class ChatOperatorService:
         reply_artifact_paths: tuple[str, ...] = ()
         reply_tool_results: tuple[object, ...] = ()
         table_delivery_state = None
+        reports = ScheduledReportPublication("telegram", chat_id_text)
+        primary_receipts: list[PlatformDeliveryReceipt] = []
         reply_already_sent = False
         decision_card = None
         _new_reminder_card = None
-        _suggestion_markup = None
         reply_activity_phase = RunActivityPhase.ACTIVE
         keep_typing_until_delivery = False
         text_streamer = None
         suppress_primary_reply_delivery = False
         ingress_checkpoint_deferred = False
+        conversation_checkpoint_only = False
         history_save_task = None
         planner_activity_notice_text: str | None = None
+
+        async def checkpoint_delivery_ingress() -> None:
+            await asyncio.to_thread(
+                checkpoint_request_completion,
+                self.runtime,
+                conversation_id=conversation_id,
+                conversation_only=conversation_checkpoint_only,
+            )
+            _cache_runtime_checkpoint_signature(self.runtime)
 
         try:
             async with turn_registration:
@@ -5700,11 +5392,12 @@ class ChatOperatorService:
                     # status pipeline.
                     activity_callback = _emit_activity_with_tool_ack
                     reply = await asyncio.to_thread(
-                        _call_handle_update_with_activity,
+                        reports.run, _call_handle_update_with_activity,
                         self,
                         update,
                         attachments=telegram_attachments,
                         text_override=text_override_for_handler,
+                        reviewed_approval=reviewed_approval,
                         **({"album_message": message} if media_group_messages is not None else {}),
                         activity_callback=activity_callback,
                         text_delta_callback=text_streamer.emit,
@@ -5720,6 +5413,7 @@ class ChatOperatorService:
                     _mark_timing("handler_completed")
                     if isinstance(reply, PlatformChatResponse):
                         reply_already_sent = reply.reply_already_sent
+                        conversation_checkpoint_only = reply.conversation_checkpoint_only
                         table_delivery_state = reply.table_delivery_state
                         reply_tool_results = tuple(reply.tool_results)
                         reply_artifact_paths = tuple(
@@ -5814,12 +5508,6 @@ class ChatOperatorService:
                         decision_card,
                         _new_reminder_card,
                     )
-                    # UX-9: detect safe-alternative suggestions in refusal replies.
-                    _suggestion_markup = None
-                    if decision_card is None and isinstance(reply, str):
-                        _alternatives = _extract_safe_alternatives(reply)
-                        if _alternatives:
-                            _suggestion_markup = _build_suggestion_markup(_alternatives)
                 reply_activity_phase = classify_run_activity_phase(reply=reply)
                 keep_typing_until_delivery = True
                 _mark_timing("handler_success")
@@ -5847,9 +5535,7 @@ class ChatOperatorService:
                 if text_streamer is not None:
                     await text_streamer.discard()
                 if ingress_checkpoint_deferred:
-                    await asyncio.to_thread(
-                        checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                    _cache_runtime_checkpoint_signature(self.runtime)
+                    await checkpoint_delivery_ingress()
                 turn_outcome = "superseded_by_revision"
                 _log_turn_timing(turn_outcome)
                 return
@@ -5952,9 +5638,7 @@ class ChatOperatorService:
                 if activity_finish_task is not None:
                     await activity_finish_task
                 if ingress_checkpoint_deferred:
-                    await asyncio.to_thread(
-                        checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                    _cache_runtime_checkpoint_signature(self.runtime)
+                    await checkpoint_delivery_ingress()
                 turn_outcome = "suppressed_by_planner_ack"
                 _log_turn_timing(turn_outcome)
                 return
@@ -5963,7 +5647,6 @@ class ChatOperatorService:
                 and isinstance(reply, str)
                 and (text_streamer.has_sent_message or text_streamer.has_unconfirmed_delivery)
                 and decision_card is None
-                and _suggestion_markup is None
                 and not reply_artifact_paths
                 and table_delivery_state is None
             )
@@ -5988,9 +5671,7 @@ class ChatOperatorService:
                         if activity_finish_task is not None:
                             await activity_finish_task
                         if ingress_checkpoint_deferred:
-                            await asyncio.to_thread(
-                                checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                            _cache_runtime_checkpoint_signature(self.runtime)
+                            await checkpoint_delivery_ingress()
                         turn_outcome = "delivery_unknown"
                         _mark_timing("delivery_complete")
                         _log_turn_timing(turn_outcome)
@@ -6009,13 +5690,14 @@ class ChatOperatorService:
                             delivery_contract=DeliveryContract.message_only(),
                             tool_results=reply_tool_results,
                         )
-                        _record_telegram_delivery_receipt(
-                            message,
-                            streamed_delivery,
-                            transport_ok=True,
-                            request_id=request_id,
-                            delivered_message=text_streamer.sent_message,
+                        target = getattr(getattr(message, "chat", None), "id", None)
+                        sent_id = getattr(text_streamer.sent_message, "message_id", None)
+                        record_acknowledged_text(
+                            streamed_delivery, channel="telegram", request_id=request_id,
+                            target_id=str(target) if target is not None else None,
+                            message_id=str(sent_id) if sent_id is not None else None,
                         )
+                        await reports.finish(accepted=True)
                         _mark_timing("final_text_acknowledged")
                 if not streamed_plain_reply and text_streamer is not None:
                     await text_streamer.finish(str(reply))
@@ -6029,9 +5711,7 @@ class ChatOperatorService:
                         await activity_finish_task
                         _mark_timing("status_cleanup_complete")
                     if ingress_checkpoint_deferred:
-                        await asyncio.to_thread(
-                            checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                        _cache_runtime_checkpoint_signature(self.runtime)
+                        await checkpoint_delivery_ingress()
                     turn_outcome = "streamed_reply"
                     _mark_timing("delivery_complete")
                     _log_turn_timing(turn_outcome)
@@ -6063,9 +5743,7 @@ class ChatOperatorService:
                     text,
                 )
                 if ingress_checkpoint_deferred:
-                    await asyncio.to_thread(
-                        checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                    _cache_runtime_checkpoint_signature(self.runtime)
+                    await checkpoint_delivery_ingress()
                 turn_outcome = "reply_dropped_missing_message"
                 _log_turn_timing(turn_outcome)
                 return
@@ -6086,7 +5764,6 @@ class ChatOperatorService:
                     runtime=self.runtime,
                     conversation_id=conversation_id,
                     decision_card=decision_card,
-                    suggestion_markup=_suggestion_markup,
                     stream_final_reply=stream_final_reply,
                     streaming_mode=_telegram_streaming_mode(self.runtime, chat_id=chat_id_text),
                     final_only_streaming_mode=ChatStreamingMode.FINAL_ONLY,
@@ -6100,26 +5777,25 @@ class ChatOperatorService:
                         [Path(path).name for path in reply_artifact_paths],
                         list(delivery_contract.required_attachment_extensions),
                     )
-                table_receipts: list[PlatformDeliveryReceipt] = []
                 await _deliver_reply(
                     message,
                     reply,
                     decision_card=delivery_plan.primary_card,
-                    additional_markup=delivery_plan.additional_markup,
                     streaming_mode=delivery_plan.streaming_mode,
                     principal_id=principal_id,
-                    delivery_contract=delivery_contract,
+                    delivery_contract=reports.delivery_contract(delivery_contract),
                     artifact_paths=reply_artifact_paths,
+                    **reports.upload_options,
                     request_id=request_id,
                     tool_results=reply_tool_results,
                     turn_id=turn_registration.turn_id,
                     phase="telegram_primary",
                     publication_gate=turn_registration.publication_gate,
-                    **({"receipt_callback": table_receipts.append} if table_delivery_state is not None
+                    **({"receipt_callback": primary_receipts.append} if (table_delivery_state is not None or reports.pending)
                         and delivery_plan.primary_card is None else {}),
                 )
-                if table_receipts:
-                    await asyncio.to_thread(settle_table_delivery, self.runtime, table_delivery_state, table_receipts[-1])
+                if table_delivery_state is not None and primary_receipts:
+                    await asyncio.to_thread(settle_table_delivery, self.runtime, table_delivery_state, primary_receipts[-1])
                     _cache_runtime_checkpoint_signature(self.runtime)
                 await _stop_typing_keepalive(typing_keepalive_task)
                 typing_keepalive_task = None
@@ -6143,9 +5819,7 @@ class ChatOperatorService:
                 typing_keepalive_task = None
                 await progress_delivery.finish()
                 if ingress_checkpoint_deferred:
-                    await asyncio.to_thread(
-                        checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                    _cache_runtime_checkpoint_signature(self.runtime)
+                    await checkpoint_delivery_ingress()
                 if activity_finish_task is not None:
                     # A normal reply can finish while the activity card still
                     # shows the last running phase (for example a long
@@ -6155,9 +5829,7 @@ class ChatOperatorService:
             except Exception:
                 if ingress_checkpoint_deferred:
                     try:
-                        await asyncio.to_thread(
-                            checkpoint_request_completion, self.runtime, conversation_id=conversation_id)
-                        _cache_runtime_checkpoint_signature(self.runtime)
+                        await checkpoint_delivery_ingress()
                     except Exception:
                         logger.debug("Failed to persist deferred Telegram ingress checkpoint", exc_info=True)
                 chat = getattr(message, "chat", None)
@@ -6201,6 +5873,7 @@ class ChatOperatorService:
         finally:
             await progress_delivery.finish()
             await turn_registration.finish()
+            await reports.finish(primary_receipts[-1] if primary_receipts else None)
             if "activity_finish_task" in locals() and activity_finish_task is not None and not activity_finish_task.done():
                 def _consume_activity_finish_error(task) -> None:  # noqa: ANN001
                     if task.cancelled():
@@ -6247,50 +5920,6 @@ class ChatOperatorService:
             await _answer_callback_query_safely(callback_query, "Admin approval required", show_alert=True)
             return
 
-        # UX-9: suggestion buttons — process the suggestion as a new user message.
-        if kind == "suggestion" and action == "send":
-            await _answer_callback_query_safely(callback_query, "On it!")
-            suggestion_text = record_id  # text stored directly in callback record_id
-            if suggestion_text and message is not None:
-                self.refresh_live_configuration()
-                typing_keepalive_task = asyncio.create_task(
-                    _run_typing_keepalive(message, runtime=self.runtime, text=suggestion_text)
-                )
-                try:
-                    suggestion_response = await asyncio.to_thread(
-                        self.handle_text_request,
-                        text=suggestion_text,
-                        chat_id=chat_id_text,
-                    )
-                    suggestion_reply = suggestion_response.text
-                    suggestion_artifact_paths = tuple(
-                        str(path)
-                        for path in suggestion_response.artifact_paths
-                        if str(path or "").strip()
-                    )
-                    if suggestion_reply:
-                        await _deliver_reply(
-                            message,
-                            suggestion_reply,
-                            principal_id=_principal_id_for_telegram_message(message, self.settings),
-                            delivery_contract=delivery_contract_for_turn(
-                                suggestion_text,
-                                reply=suggestion_reply,
-                                artifact_paths=suggestion_artifact_paths,
-                                requires_attachment_delivery=bool(suggestion_artifact_paths),
-                            ),
-                            artifact_paths=suggestion_artifact_paths,
-                            phase="telegram_suggestion",
-                        )
-                except Exception:
-                    logger.exception(
-                        "Failed to process suggestion callback (chat_id=%s, suggestion=%r)",
-                        chat_id_text,
-                        suggestion_text,
-                    )
-                finally:
-                    await _stop_typing_keepalive(typing_keepalive_task)
-            return
 
         typing_keepalive_task = (
             asyncio.create_task(
@@ -6300,6 +5929,8 @@ class ChatOperatorService:
             else None
         )
         approval_progress = None
+        scheduled_reports = ScheduledReportPublication("telegram", chat_id_text)
+        report_receipt = None
         try:
             decision_started = time.perf_counter()
             try:
@@ -6351,7 +5982,12 @@ class ChatOperatorService:
                 "extend_limit_10x",
             }
             try:
-                await _deliver_callback_action_result(message, acknowledgement, reply)
+                # A detached approval attachment has its review text in a
+                # separate message. Editing its caption must not repeat that card.
+                callback_reply = reply
+                if kind == "approval" and getattr(message, "document", None) and not getattr(message, "caption", None):
+                    callback_reply = acknowledgement
+                await _deliver_callback_action_result(message, acknowledgement, callback_reply)
             except Exception:
                 if not should_resume_approval:
                     raise
@@ -6371,6 +6007,16 @@ class ChatOperatorService:
             if should_resume_approval:
                 approval = self.runtime.store.get_approval_request(record_id)
                 resume_delivery_channel = _resume_delivery_channel_for_approval(self.runtime, approval)
+                original_reply_id = None
+                if (resume_delivery_channel == "telegram" and chat_id_text
+                        and isinstance((getattr(approval, "context", None) or {}).get("research_budget"), dict)):
+                    suspended = self.runtime.store.get_suspended_turn(record_id)
+                    source_id = getattr(suspended, "message_id", None)
+                    prefix = f"telegram-message:{chat_id_text}:"
+                    if isinstance(source_id, str) and source_id.startswith(prefix):
+                        native_id = source_id.removeprefix(prefix)
+                        if native_id.isascii() and native_id.isdecimal() and int(native_id) > 0:
+                            original_reply_id = int(native_id)
                 resumed_principal_id = (
                     approval.requested_by
                     if approval is not None
@@ -6405,7 +6051,7 @@ class ChatOperatorService:
                     if self.agent_orchestrator is not None:
                         resume_kwargs["agent_orchestrator"] = self.agent_orchestrator
                     resumed_reply = await asyncio.to_thread(
-                        resume_approved_telegram_request,
+                        scheduled_reports.run, resume_approved_telegram_request,
                         self.runtime,
                         approval_id=record_id,
                         chat_id=chat_id_text,
@@ -6458,13 +6104,15 @@ class ChatOperatorService:
                                 quote_reply=False,
                             )
                     elif resume_delivery_channel == "telegram":
-                        await _deliver_approval_resume_reply(
+                        report_receipt = await _deliver_approval_resume_reply(
                             self.runtime, message, resumed_reply,
                             principal_id=resumed_principal_id,
                             request_id=resume_request_id,
                             chat_id=chat_id_text,
                             actor_id=from_user_id_text,
                             table_source=table_sources[0] if table_sources else None,
+                            reply_to_message_id=original_reply_id,
+                            upload_options=scheduled_reports.upload_options,
                         )
                     else:
                         logger.info(
@@ -6489,6 +6137,7 @@ class ChatOperatorService:
                             quote_reply=False,
                         )
         finally:
+            await scheduled_reports.finish(report_receipt)
             if approval_progress is not None:
                 await approval_progress.finish()
             await _stop_typing_keepalive(typing_keepalive_task)
@@ -6590,6 +6239,7 @@ class ChatOperatorService:
                             task_card_store=_task_card_store, status_messages=_task_card_markers,
                             status_locks=_task_card_async_locks, planner_feed_enabled=planner_enabled,
                             include_activity=include_activity, terminal=bool(kwargs.get("terminal")),
+                            planner_card=kwargs.get("planner_card"),
                             send_new=publish, edit_existing=edit)
 
                     return await _deliver_status(True)
@@ -6598,8 +6248,10 @@ class ChatOperatorService:
                 group_id = str(kwargs.get("group_id") or "")
                 principal_id = principal_id_for_messaging_identity("telegram", chat_id, _service_ref.settings)
                 outbound_text = f"MEDIA:{text}" if kwargs.get("is_artifact") else text
+                from nullion.telegram_entrypoint import _send_operator_telegram_delivery
+
                 try:
-                    return await _send_operator_telegram_message(
+                    return await _send_operator_telegram_delivery(
                         bot_token, chat_id, outbound_text, principal_id=principal_id)
                 finally:
                     # A send beginning is not a delivery receipt. Keep group
@@ -6709,8 +6361,8 @@ class ChatOperatorService:
                     pass
             if monitor is not None:
                 await monitor.stop()
-            from nullion.runtime_checkpoints import wait_runtime_checkpoints
-            await asyncio.to_thread(wait_runtime_checkpoints, self.runtime, timeout=5)
+            from nullion.runtime_checkpoints import drain_runtime_writes
+            await drain_runtime_writes(self.runtime)
 
         if hasattr(app, "post_init"):
             app.post_init = _post_init

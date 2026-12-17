@@ -222,7 +222,7 @@ already running with remote debugging enabled. The default CDP endpoint is
 
 Use `playwright` for a clean headless Chromium session. To reuse an existing
 sign-in, open the configured managed browser from Nullion and sign in there.
-Its tabs share the managed session. The optional Stagehand worker uses that
+Its tabs share the managed session. The adaptive browser worker uses that
 session in Auto or CDP mode. See the [browser guide](../src/nullion/plugins/browser_plugin/README.md)
 for setup and troubleshooting.
 

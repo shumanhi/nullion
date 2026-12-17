@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, settings, strategies as st
 
 from nullion.retained_work_context import producer_context, inspect_retained, replace_runtime_context
 from nullion.tools import ToolResult
@@ -78,12 +79,13 @@ class BudgetClient:
 
 @pytest.mark.parametrize('module_name',['chat_operator','web_app'])
 def test_fast_profile_preserves_original_client_and_explicit_workflow_budget(monkeypatch,module_name):
-    from nullion import chat_operator, web_app
+    from nullion import chat_operator
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.tools import ToolRegistry
-    monkeypatch.setenv('NULLION_MESSAGING_INTERACTIVE_FAST_MAX_TOKENS','768')
-    monkeypatch.setenv('NULLION_WEB_INTERACTIVE_FAST_MAX_TOKENS','768')
-    module=chat_operator if module_name=='chat_operator' else web_app
+    monkeypatch.delenv('NULLION_MESSAGING_INTERACTIVE_FAST_MAX_TOKENS', raising=False)
+    variant = 'MESSAGING' if module_name == 'chat_operator' else 'WEB'
+    monkeypatch.setenv(f'NULLION_{variant}_INTERACTIVE_FAST_MAX_TOKENS','768')
+    module=chat_operator
     client=BudgetClient(12000)
     original=AgentOrchestrator(model_client=client)
     fast=module._orchestrator_with_interactive_fast_profile(original,enabled=True,tool_registry=ToolRegistry())
@@ -94,16 +96,19 @@ def test_fast_profile_preserves_original_client_and_explicit_workflow_budget(mon
     assert again.workflow_model_client is client
 
 
-@pytest.mark.parametrize('prompt',['Continue','続けて','تابع'])
-@pytest.mark.parametrize('first_truncated',[True,False])
-def test_first_response_truncation_promotes_once_and_plain_chat_stays_fast(prompt,first_truncated):
-    from nullion.agent_orchestrator import AgentOrchestrator, _agent_turn_model_node
+@given(st.sampled_from(['Continue','続けて','تابع']), st.booleans(), st.booleans())
+@settings(deadline=None)
+def test_first_response_truncation_promotes_once_and_plain_chat_stays_fast(prompt,first_truncated,streaming):
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.model_step import _agent_turn_model_node
     from nullion.tools import ToolRegistry
-    calls=[]
+    calls, deltas = [], []
     class Client:
         def __init__(self,budget): self.max_tokens=budget
         def create(self,**kwargs):
             calls.append(self.max_tokens)
+            if callback := kwargs.get("text_delta_callback"):
+                callback("回答")
             if self.max_tokens==768 and first_truncated:
                 return {'stop_reason':'tool_use','completion':{'status':'incomplete','reason':'max_output_tokens'},
                     'content':[{'type':'tool_use','name':'opaque','id':'cut','input':{},'input_error':{'code':'invalid_json'}}]}
@@ -112,7 +117,10 @@ def test_first_response_truncation_promotes_once_and_plain_chat_stays_fast(promp
     state={'orchestrator':AgentOrchestrator(model_client=Client(768),workflow_model_client=normal),
         'tool_registry':ToolRegistry(),'user_message':prompt,'messages':[{'role':'user','content':prompt}],
         'tool_results':[],'artifacts':[],'conversation_id':'test','principal_id':'test','max_iterations':10}
+    if streaming:
+        state["text_delta_callback"] = deltas.append
     update=_agent_turn_model_node(state)
+    assert deltas == (["回答"] if streaming else [])
     assert calls==([768,None] if first_truncated else [768])
     assert update['workflow_profile_required'] is first_truncated
     assert update['content']==[{'type':'text','text':'回答'}]
@@ -152,7 +160,7 @@ async def test_langchain_inherits_configured_budget_instead_of_adding_a_generati
 
 
 def test_shared_security_policies_reduce_small_context_without_shortening_source_or_new_batch():
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     results=[ToolResult(str(i),'opaque_read','completed',{'value':i,'body':'根拠 '*120}) for i in range(3)]
     messages=[{'role':'user','content':[{'type':'tool_result','tool_use_id':r.invocation_id,
         'content':[{'type':'text','text':_tool_result_message_payload(r)}]}]} for r in results]

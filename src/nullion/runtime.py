@@ -61,7 +61,7 @@ from nullion.assistant import (
     render_assistant_turn_for_telegram as render_assistant_turn_snapshot_for_telegram,
     render_tool_result_for_telegram as render_tool_result_for_telegram_read_model,
 )
-from nullion.audit import make_audit_record
+from nullion.audit import AuditRecord, make_audit_record
 from nullion.builder import (
     BuilderDecision,
     BuilderDecisionType,
@@ -87,13 +87,14 @@ from nullion.progress import (
     render_progress_update_for_telegram as render_progress_update_for_telegram_read_model,
     should_emit_nudge,
 )
-from nullion.events import make_event
+from nullion.events import Event, make_event
 from nullion.health import HealthIssueType, make_health_alert
 from nullion.intent import add_mini_agent, remove_mini_agent
 from nullion.live_information import classify_live_information_route, route_required_plugins
 from nullion.mini_agent_runs import (
     MiniAgentRun,
     MiniAgentRunStatus,
+    mini_agent_run_summary,
     create_mini_agent_run,
     transition_mini_agent_run_status,
 )
@@ -143,6 +144,9 @@ from nullion.intent_router import (
 )
 from nullion.runtime_store import RuntimeStore
 from nullion.runtime_persistence import (
+    get_latest_runtime_restore_metadata,
+    _record_identity,
+    CheckpointFileSignature,
     RUNTIME_SQLITE_SUFFIXES,
     build_runtime_store_payload,
     checkpoint_ordinary_approval_decision,
@@ -153,6 +157,7 @@ from nullion.runtime_persistence import (
     load_runtime_store,
     render_runtime_store_payload_json,
     restore_runtime_store_backup,
+    runtime_checkpoint_file_signature,
     runtime_store_file_lock,
     runtime_store_payload_fingerprint,
     save_runtime_store,
@@ -197,9 +202,15 @@ from nullion.skill_planner import (
     transition_skill_execution_plan_for_progress,
     transition_skill_execution_plan_for_step_completion as transition_skill_execution_plan_for_step_completion_read_model,
 )
-from nullion.skills import SkillRecord, SkillRevision, SkillWorkflowSignal, ensure_skill_write_delete_consent_step
+from nullion.skills import (
+    BrowserSkillSource,
+    SkillRecord,
+    SkillRevision,
+    SkillWorkflowSignal,
+    ensure_skill_write_delete_consent_step,
+)
 from nullion.system_context import (
-    CORE_FALLBACK_TOOL_NAMES,
+    _derive_core_fallback_tool_names as _core_fallback_tool_names,
     build_system_context_snapshot as build_system_context_snapshot_read_model,
     format_system_context_for_prompt as format_system_context_for_prompt_read_model,
 )
@@ -255,6 +266,8 @@ class ConversationMessageResult:
     disposition_reason: str | None = None
     active_task_frame_id: str | None = None
     task_frame_continuation: TaskFrameContinuationDecision | None = None
+    admission_events: tuple[Event, ...] = ()
+    admission_audit_records: tuple[AuditRecord, ...] = ()
 
 
 @dataclass(slots=True)
@@ -267,25 +280,20 @@ class WorkerResultCommitResult:
     reason: str | None = None
 
 
-def _runtime_checkpoint_file_signature(path: Path) -> tuple[int, int] | None:
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    return stat.st_mtime_ns, stat.st_size
-
-
 @dataclass(slots=True, weakref_slot=True, eq=False)
 class PersistentRuntime:
     store: RuntimeStore
     checkpoint_path: Path
     started_at: datetime
     last_checkpoint_fingerprint: str | None = None
-    last_checkpoint_file_signature: tuple[int, int] | None = None
+    last_checkpoint_file_signature: CheckpointFileSignature | None = None
     live_tool_registry: ToolRegistry | None = None
     model_client: Any | None = None
     scheduled_budget_runner: Any | None = None
     _checkpoint_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
+    _active_request_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
+    _active_requests: int = field(default=0, init=False, repr=False)
+    _request_generation: int = field(default=0, init=False, repr=False)
     _display_settings_lock: Any = field(default_factory=threading.Lock, init=False, repr=False)
     _reminder_mutation_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
 
@@ -340,7 +348,7 @@ class PersistentRuntime:
         # A targeted commit can arrive after the snapshot was built. Read the
         # disk version under the same lock used by the targeted and full writes.
         with runtime_store_file_lock(self.checkpoint_path):
-            current_file_signature = _runtime_checkpoint_file_signature(self.checkpoint_path)
+            current_file_signature = runtime_checkpoint_file_signature(self.checkpoint_path)
             merge_existing = (
                 current_file_signature is not None
                 and current_file_signature != self.last_checkpoint_file_signature
@@ -351,7 +359,7 @@ class PersistentRuntime:
                 merge_existing=merge_existing,
                 payload=payload,
             )
-            self.last_checkpoint_file_signature = _runtime_checkpoint_file_signature(saved_path)
+            self.last_checkpoint_file_signature = runtime_checkpoint_file_signature(saved_path)
         save_ms = (perf_counter() - save_started_at) * 1000
         self.last_checkpoint_fingerprint = fingerprint
         total_ms = (perf_counter() - started_at) * 1000
@@ -413,19 +421,6 @@ class PersistentRuntime:
     def list_conversation_chat_turns(self, conversation_id: str, limit: int | None = None) -> list[dict[str, str]]:
         return list_conversation_chat_turns(self.store, conversation_id, limit=limit)
 
-    def render_status_for_telegram(
-        self,
-        *,
-        capsule_id: str | None = None,
-        active_only: bool = False,
-    ) -> str:
-        return render_runtime_status(
-            self.store,
-            capsule_id=capsule_id,
-            active_only=active_only,
-            checkpoint_path=self.checkpoint_path,
-        )
-
     def render_status(
         self,
         *,
@@ -438,6 +433,8 @@ class PersistentRuntime:
             active_only=active_only,
             checkpoint_path=self.checkpoint_path,
         )
+
+    render_status_for_telegram = render_status
 
     def restore_from_backup(self, *, generation: int | str = 0) -> RuntimeStore:
         self.store = restore_runtime_store_checkpoint(self.checkpoint_path, generation=generation)
@@ -672,8 +669,15 @@ class PersistentRuntime:
         actor: str = "operator",
         reason: str | None = None,
     ) -> ApprovalRequest:
+        from nullion.approval_decisions import require_matching_approval_review
         from nullion.approval_resume import release_denied_approval_browser
-        from nullion.agent_turn_limits import finish_research_budget_notice
+        from nullion.agent_turn_limits import (
+            finish_research_budget_notice, hard_limit_checkpoint_matches, release_denied_hard_limit_session,
+        )
+
+        current_approval = self.store.get_approval_request(approval_id)
+        if current_approval is not None:
+            current_approval = require_matching_approval_review(current_approval)
 
         if self._uses_exact_research_decision(approval_id):
             def stop(store: RuntimeStore) -> ApprovalRequest:
@@ -696,19 +700,31 @@ class PersistentRuntime:
             return approval
 
         if self.checkpoint_path.suffix.lower() in RUNTIME_SQLITE_SUFFIXES:
-            expected = self.store.get_approval_request(approval_id)
+            expected = current_approval
             if expected is None:
                 raise KeyError(approval_id)
+            retired_hard_limit = None
             def deny_pending(store: RuntimeStore) -> ApprovalRequest:
-                return deny_approval_request(store, approval_id, actor=actor, reason=reason)
+                nonlocal retired_hard_limit
+                approval = deny_approval_request(store, approval_id, actor=actor, reason=reason)
+                turn = store.get_suspended_turn(approval_id)
+                if hard_limit_checkpoint_matches(approval, turn):
+                    retired_hard_limit = turn
+                    store.remove_suspended_turn(approval_id)
+                return approval
             approval, _ = checkpoint_ordinary_approval_decision(
                 self.store, self.checkpoint_path, expected, deny_pending)
             if approval.status is not ApprovalStatus.DENIED:
                 raise ApprovalDecisionConflict("This request was already approved.")
             release_denied_approval_browser(self.store, approval_id, self.active_tool_registry)
+            release_denied_hard_limit_session(self.store, approval, retired_hard_limit)
             return approval
         approval = deny_approval_request(self.store, approval_id, actor=actor, reason=reason)
         release_denied_approval_browser(self.store, approval_id, self.active_tool_registry)
+        turn = self.store.get_suspended_turn(approval_id)
+        if hard_limit_checkpoint_matches(approval, turn):
+            self.store.remove_suspended_turn(approval_id)
+            release_denied_hard_limit_session(self.store, approval, turn)
         finish_research_budget_notice(self.store, approval, stopped=True, registry=self.active_tool_registry)
         self.checkpoint()
         return approval
@@ -765,6 +781,26 @@ class PersistentRuntime:
         self.checkpoint()
         return grant
 
+    def _mutate_skills(self, operation, *args, **kwargs):
+        from nullion.runtime_persistence import commit_skill_mutation, _is_sqlite_runtime_path
+
+        with self._checkpoint_lock:
+            if _is_sqlite_runtime_path(self.checkpoint_path):
+                return commit_skill_mutation(self.store, self.checkpoint_path,
+                                             lambda store: operation(store, *args, **kwargs))
+            result = operation(self.store, *args, **kwargs)
+            self.checkpoint()
+            return result
+
+    def learn_builder_skill(self, proposal: BuilderProposal) -> SkillMutationResult | None:
+        def learn(store):
+            record = store_builder_proposal(store, proposal, actor="builder_reflector")
+            if record.status == "pending":
+                return accept_stored_builder_skill_proposal_result(store, record.proposal_id, actor="builder_auto")
+            return None
+
+        return self._mutate_skills(learn)
+
     def create_skill(
         self,
         *,
@@ -776,8 +812,7 @@ class PersistentRuntime:
         skill_id: str | None = None,
         actor: str = "runtime",
     ) -> SkillRecord:
-        skill = create_skill(
-            self.store,
+        return self._mutate_skills(create_skill,
             title=title,
             summary=summary,
             trigger=trigger,
@@ -786,8 +821,6 @@ class PersistentRuntime:
             skill_id=skill_id,
             actor=actor,
         )
-        self.checkpoint()
-        return skill
 
     def create_skill_result(
         self,
@@ -800,8 +833,7 @@ class PersistentRuntime:
         skill_id: str | None = None,
         actor: str = "runtime",
     ) -> SkillMutationResult:
-        result = create_skill_result(
-            self.store,
+        return self._mutate_skills(create_skill_result,
             title=title,
             summary=summary,
             trigger=trigger,
@@ -810,8 +842,6 @@ class PersistentRuntime:
             skill_id=skill_id,
             actor=actor,
         )
-        self.checkpoint()
-        return result
 
     def create_mission(
         self,
@@ -1031,8 +1061,7 @@ class PersistentRuntime:
         tags: list[str] | None = None,
         actor: str = "runtime",
     ) -> SkillRecord:
-        skill = update_skill(
-            self.store,
+        return self._mutate_skills(update_skill,
             skill_id,
             title=title,
             summary=summary,
@@ -1041,8 +1070,6 @@ class PersistentRuntime:
             tags=tags,
             actor=actor,
         )
-        self.checkpoint()
-        return skill
 
     def promote_skill_replacement(
         self,
@@ -1057,8 +1084,7 @@ class PersistentRuntime:
         replacement_tags: list[str] | None = None,
         actor: str = "builder_auto",
     ) -> SkillRecord:
-        skill = promote_skill_replacement(
-            self.store,
+        return self._mutate_skills(promote_skill_replacement,
             skill_id,
             replacement_summary=replacement_summary,
             replacement_trigger=replacement_trigger,
@@ -1069,8 +1095,6 @@ class PersistentRuntime:
             replacement_tags=replacement_tags,
             actor=actor,
         )
-        self.checkpoint()
-        return skill
 
     def accept_builder_skill_proposal(
         self,
@@ -1083,8 +1107,7 @@ class PersistentRuntime:
         skill_id: str | None = None,
         actor: str = "runtime",
     ) -> SkillRecord:
-        skill = accept_builder_skill_proposal(
-            self.store,
+        return self._mutate_skills(accept_builder_skill_proposal,
             proposal,
             trigger=trigger,
             steps=steps,
@@ -1093,8 +1116,6 @@ class PersistentRuntime:
             skill_id=skill_id,
             actor=actor,
         )
-        self.checkpoint()
-        return skill
 
     def accept_builder_skill_proposal_result(
         self,
@@ -1107,8 +1128,7 @@ class PersistentRuntime:
         skill_id: str | None = None,
         actor: str = "runtime",
     ) -> SkillMutationResult:
-        result = accept_builder_skill_proposal_result(
-            self.store,
+        return self._mutate_skills(accept_builder_skill_proposal_result,
             proposal,
             trigger=trigger,
             steps=steps,
@@ -1117,8 +1137,6 @@ class PersistentRuntime:
             skill_id=skill_id,
             actor=actor,
         )
-        self.checkpoint()
-        return result
 
     def store_builder_proposal(
         self,
@@ -1128,15 +1146,12 @@ class PersistentRuntime:
         context_key: str | None = None,
         actor: str = "runtime",
     ) -> BuilderProposalRecord:
-        record = store_builder_proposal(
-            self.store,
+        return self._mutate_skills(store_builder_proposal,
             proposal,
             proposal_id=proposal_id,
             context_key=context_key,
             actor=actor,
         )
-        self.checkpoint()
-        return record
 
     def get_builder_proposal(self, proposal_id: str) -> BuilderProposalRecord | None:
         return get_builder_proposal(self.store, proposal_id)
@@ -1148,9 +1163,7 @@ class PersistentRuntime:
         return list_pending_builder_proposals(self.store)
 
     def accept_stored_builder_skill_proposal(self, proposal_id: str, *, actor: str = "runtime") -> SkillRecord:
-        skill = accept_stored_builder_skill_proposal(self.store, proposal_id, actor=actor)
-        self.checkpoint()
-        return skill
+        return self._mutate_skills(accept_stored_builder_skill_proposal, proposal_id, actor=actor)
 
     def accept_stored_builder_skill_proposal_result(
         self,
@@ -1158,24 +1171,24 @@ class PersistentRuntime:
         *,
         actor: str = "runtime",
     ) -> SkillMutationResult:
-        result = accept_stored_builder_skill_proposal_result(self.store, proposal_id, actor=actor)
-        self.checkpoint()
-        return result
+        return self._mutate_skills(accept_stored_builder_skill_proposal_result, proposal_id, actor=actor)
 
     def accept_stored_builder_dependency_proposal(self, proposal_id: str, *, actor: str = "runtime") -> dict[str, object]:
-        result = accept_stored_builder_dependency_proposal(self.store, proposal_id, actor=actor)
-        self.checkpoint()
-        return result
+        from nullion.builder_capabilities import accept_dependency_builder_proposal
+
+        return accept_dependency_builder_proposal(self, proposal_id, actor=actor)
 
     def reject_stored_builder_proposal(self, proposal_id: str, *, actor: str = "runtime") -> BuilderProposalRecord:
-        proposal = reject_stored_builder_proposal(self.store, proposal_id, actor=actor)
-        self.checkpoint()
-        return proposal
+        from nullion.builder_capabilities import proposal_resolution
+
+        with proposal_resolution(self, proposal_id):
+            return self._mutate_skills(reject_stored_builder_proposal, proposal_id, actor=actor)
 
     def archive_stored_builder_proposal(self, proposal_id: str, *, actor: str = "runtime") -> BuilderProposalRecord:
-        proposal = archive_stored_builder_proposal(self.store, proposal_id, actor=actor)
-        self.checkpoint()
-        return proposal
+        from nullion.builder_capabilities import proposal_resolution
+
+        with proposal_resolution(self, proposal_id):
+            return self._mutate_skills(archive_stored_builder_proposal, proposal_id, actor=actor)
 
     def get_skill(self, skill_id: str) -> SkillRecord | None:
         return get_skill(self.store, skill_id)
@@ -1363,7 +1376,7 @@ def start_mini_agent_run(
     if capsule is not None:
         store.add_capsule(add_mini_agent(capsule, mini_agent_type))
 
-    payload = _mini_agent_run_payload(run)
+    payload = mini_agent_run_summary(run)
     store.add_event(make_event(event_type="mini_agent.run_started", actor="runtime", payload=payload))
     store.add_audit_record(make_audit_record(action="mini_agent.run_started", actor="runtime", details=payload))
 
@@ -1418,7 +1431,7 @@ def transition_mini_agent_run(
         MiniAgentRunStatus.COMPLETED: "mini_agent.run_completed",
         MiniAgentRunStatus.FAILED: "mini_agent.run_failed",
     }.get(updated.status, f"mini_agent.run_{updated.status.value}")
-    payload = _mini_agent_run_payload(updated)
+    payload = mini_agent_run_summary(updated)
     store.add_event(make_event(event_type=event_type, actor="runtime", payload=payload))
     store.add_audit_record(make_audit_record(action=event_type, actor="runtime", details=payload))
 
@@ -1527,6 +1540,7 @@ def reconcile_stale_mini_agent_runs(
         MiniAgentRunStatus.WAITING_INPUT,
     }
 
+    restorable = None
     for run in list(store.list_mini_agent_runs()):
         if run.status not in active_statuses or run.run_id in live_ids:
             continue
@@ -1540,6 +1554,12 @@ def reconcile_stale_mini_agent_runs(
         age = observed_at - created_at
         if age < stale_after:
             continue
+        if run.status != MiniAgentRunStatus.RUNNING:
+            if restorable is None:
+                from nullion.agent_turn.dispatch import restorable_run_ids
+                restorable = restorable_run_ids(store)
+            if (run.run_id, run.capsule_id) in restorable:
+                continue
         summary = _stale_mini_agent_repair_summary(run, age=age)
         try:
             repaired.append(fail_mini_agent_run(store, run.run_id, result_summary=summary))
@@ -1586,39 +1606,6 @@ def _mini_agent_run_is_scheduled_background(run: MiniAgentRun) -> bool:
     metadata = getattr(run, "metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
     return bool(metadata.get("scheduled_task_run"))
-
-
-def _record_stale_scheduled_background_run(
-    store: RuntimeStore,
-    *,
-    run: MiniAgentRun,
-    age: timedelta,
-) -> None:
-    reason = f"scheduled_background_mini_agent_stale:{run.run_id}"
-    summary = "Inspect long-running scheduled background work before cancelling or retrying."
-    action = create_doctor_action(
-        recommendation_code="investigate_stale_background_mini_agent",
-        summary=summary,
-        severity="medium",
-        owner="doctor",
-        route_target="doctor",
-        route_reason=reason,
-    )
-    action_record = _doctor_action_record(action, action_type="investigate")
-    existing_action = _find_open_matching_doctor_action(store, action_record)
-    if existing_action is None:
-        store.add_doctor_action(_uniquify_doctor_action_id(store, action_record))
-        store.add_event(make_event(
-            event_type="mini_agent.background_stale",
-            actor="runtime",
-            payload={
-                "run_id": run.run_id,
-                "capsule_id": run.capsule_id,
-                "status": run.status.value,
-                "age_seconds": str(int(age.total_seconds())),
-                "doctor_reason": reason,
-            },
-        ))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1792,21 +1779,6 @@ def _doctor_action_type_for_recommendation(recommendation_code: str) -> str:
     if recommendation_code.startswith("monitor_"):
         return "monitor"
     return "inspect"
-
-
-
-def _doctor_action_from_record(record: dict[str, Any]) -> DoctorAction:
-    return DoctorAction(
-        action_id=str(record["action_id"]),
-        recommendation_code=str(record["recommendation_code"]),
-        status=str(record["status"]),
-        summary=str(record["summary"]),
-        severity=str(record["severity"]),
-        owner=str(record["owner"]),
-        source_reason=record.get("source_reason"),
-        reason=record.get("reason"),
-        error=record.get("error"),
-    )
 
 
 
@@ -2470,13 +2442,18 @@ def _approval_decision_transition_node(state: _ApprovalDecisionState) -> dict[st
         updated = replace(updated, context={**(updated.context or {}), "settings_approved_by": settings_approver})
     from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
     if updated.status is ApprovalStatus.APPROVED and updated.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND:
-        from nullion.agent_turn_limits import (finish_research_budget_notice, has_research_budget_checkpoint,
+        from nullion.agent_turn_limits import (finish_research_budget_notice, hard_limit_checkpoint_matches,
+            has_research_budget_checkpoint, is_bound_hard_limit,
             max_iterations_from_resume_token, multiplier_for_limit_extension_mode, set_agent_turn_limit_resume_multiplier)
         suspended = state["store"].get_suspended_turn(updated.approval_id)
         multiplier = multiplier_for_limit_extension_mode(state.get("decision_mode"))
         is_research = isinstance((updated.context or {}).get("research_budget"), dict)
         if is_research and (multiplier is None or not has_research_budget_checkpoint(suspended)):
             raise ValueError("A saved research checkpoint and a budget choice are required.")
+        if is_bound_hard_limit(updated, suspended) and (
+                multiplier is None or not hard_limit_checkpoint_matches(updated, suspended)
+                or state.get("permissions") or state.get("boundary_kind") is not None):
+            raise ValueError("A matching saved request and a budget choice are required.")
         if suspended is not None and multiplier is not None:
             budget = set_agent_turn_limit_resume_multiplier(suspended, multiplier)
             state["store"].add_suspended_turn(suspended)
@@ -3106,13 +3083,6 @@ def _next_runtime_id(prefix: str) -> str:
     return f"{prefix}-{uuid4().hex[:12]}"
 
 
-def _core_fallback_tool_names(tool_registry: ToolRegistry | None) -> tuple[str, ...]:
-    if tool_registry is None:
-        return ()
-    spec_names = {spec.name for spec in tool_registry.list_specs()}
-    return tuple(name for name in CORE_FALLBACK_TOOL_NAMES if name in spec_names)
-
-
 def _build_request_builder_packet(
     store: RuntimeStore,
     *,
@@ -3448,9 +3418,7 @@ def _branch_spawned_task_ids(
 ) -> list[tuple[str, str | None]]:
     seen_task_ids: set[str] = set()
     linked_tasks: list[tuple[str, str | None]] = []
-    for event in store.list_conversation_events(conversation_id):
-        if event.get("event_type") != "conversation.task_spawned":
-            continue
+    for event in store.list_conversation_events(conversation_id, event_types=("conversation.task_spawned",)):
         if event.get("branch_id") != branch_id:
             continue
         task_id = event.get("task_id")
@@ -3468,12 +3436,8 @@ def _conversation_task_was_cancelled(
     conversation_id: str,
     task_id: str,
 ) -> bool:
-    for event in reversed(store.list_conversation_events(conversation_id)):
-        if event.get("task_id") != task_id:
-            continue
-        if event.get("event_type") == "conversation.task_cancelled":
-            return True
-    return False
+    return any(event.get("task_id") == task_id for event in store.list_conversation_events(
+        conversation_id, event_types=("conversation.task_cancelled",)))
 
 
 def _cancel_conversation_branch_tasks(
@@ -3860,6 +3824,16 @@ def process_conversation_message(
     conversation_id = conversation_id or _next_runtime_id("conv")
     received_at = received_at or datetime.now(UTC)
     turn_id = turn_id or _next_runtime_id("turn")
+    admission_events: list[Event] = []
+    admission_audit_records: list[AuditRecord] = []
+
+    def record_admission(event_type: str, payload: dict[str, object]) -> None:
+        event = make_event(event_type=event_type, actor="runtime", payload=payload)
+        audit = make_audit_record(action=event_type, actor="runtime", details=payload)
+        store.add_event(event)
+        store.add_audit_record(audit)
+        admission_events.append(event)
+        admission_audit_records.append(audit)
 
     active_branch, active_turn_id = _resolve_active_conversation_branch(store, conversation_id)
     normalized_dispatch_disposition = _normalize_dispatch_disposition(dispatch_disposition)
@@ -3912,11 +3886,13 @@ def process_conversation_message(
         dispatch_parent_turn=dispatch_parent_turn,
         dispatch_parent_branch=dispatch_parent_branch,
     )
-    active_task_frame = _active_frame_for_linked_branch(
-        store,
-        conversation_id=conversation_id,
-        branch=context_branch,
-    )
+    active_task_frame = None
+    if disposition is not ConversationTurnDisposition.BACKGROUND_FOLLOW_UP:
+        active_task_frame = _active_frame_for_linked_branch(
+            store,
+            conversation_id=conversation_id,
+            branch=context_branch,
+        )
     should_continue = disposition is ConversationTurnDisposition.CONTINUE and context_branch is not None
     task_frame_branch_continuous = (
         context_branch is not None
@@ -3952,7 +3928,8 @@ def process_conversation_message(
             status=ConversationBranchStatus.ACTIVE,
             created_from_turn_id=turn_id,
         )
-        parent_turn_id = None
+        parent_turn_id = (context_turn_id if disposition is ConversationTurnDisposition.BACKGROUND_FOLLOW_UP
+                          and context_branch is not None else None)
 
         branch_to_supersede = context_branch
         if disposition in {ConversationTurnDisposition.INTERRUPT, ConversationTurnDisposition.REVISE} and branch_to_supersede is not None:
@@ -3972,20 +3949,7 @@ def process_conversation_message(
                 "replacement_branch_id": resolved_branch_id,
                 "disposition": disposition.value,
             }
-            store.add_event(
-                make_event(
-                    event_type="conversation.branch_superseded",
-                    actor="runtime",
-                    payload=superseded_payload,
-                )
-            )
-            store.add_audit_record(
-                make_audit_record(
-                    action="conversation.branch_superseded",
-                    actor="runtime",
-                    details=superseded_payload,
-                )
-            )
+            record_admission("conversation.branch_superseded", superseded_payload)
             _append_conversation_event_log(
                 store,
                 conversation_id=conversation_id,
@@ -4051,20 +4015,7 @@ def process_conversation_message(
     message_received_payload = {
         key: value for key, value in message_received_payload.items() if value is not None
     }
-    store.add_event(
-        make_event(
-            event_type="conversation.message_received",
-            actor="runtime",
-            payload=message_received_payload,
-        )
-    )
-    store.add_audit_record(
-        make_audit_record(
-            action="conversation.message_received",
-            actor="runtime",
-            details=message_received_payload,
-        )
-    )
+    record_admission("conversation.message_received", message_received_payload)
     _append_conversation_event_log(
         store,
         conversation_id=conversation_id,
@@ -4091,20 +4042,7 @@ def process_conversation_message(
             "disposition_reason": disposition_reason,
             **dispatch_event_fields,
         }
-        store.add_event(
-            make_event(
-                event_type="conversation.branch_created",
-                actor="runtime",
-                payload=branch_created_payload,
-            )
-        )
-        store.add_audit_record(
-            make_audit_record(
-                action="conversation.branch_created",
-                actor="runtime",
-                details=branch_created_payload,
-            )
-        )
+        record_admission("conversation.branch_created", branch_created_payload)
         _append_conversation_event_log(
             store,
             conversation_id=conversation_id,
@@ -4159,20 +4097,7 @@ def process_conversation_message(
         **dispatch_event_fields,
     }
     payload = {key: value for key, value in payload.items() if value is not None}
-    store.add_event(
-        make_event(
-            event_type="conversation.turn_recorded",
-            actor="runtime",
-            payload=payload,
-        )
-    )
-    store.add_audit_record(
-        make_audit_record(
-            action="conversation.turn_recorded",
-            actor="runtime",
-            details=payload,
-        )
-    )
+    record_admission("conversation.turn_recorded", payload)
     _append_conversation_event_log(
         store,
         conversation_id=conversation_id,
@@ -4194,6 +4119,8 @@ def process_conversation_message(
         disposition_reason=disposition_reason,
         active_task_frame_id=resolved_active_task_frame_id,
         task_frame_continuation=task_frame_continuation,
+        admission_events=tuple(admission_events),
+        admission_audit_records=tuple(admission_audit_records),
     )
 
 
@@ -4604,19 +4531,6 @@ def list_runtime_store_backups(path: str | Path) -> list[dict[str, object]]:
 
 
 
-def get_latest_runtime_restore_metadata(store: RuntimeStore) -> dict[str, object] | None:
-    for event in reversed(store.list_events()):
-        if event.event_type != "runtime.store_restored":
-            continue
-        payload = dict(event.payload)
-        return {
-            "checkpoint_path": payload.get("checkpoint_path"),
-            "source": payload.get("source"),
-            "generation": payload.get("generation"),
-        }
-    return None
-
-
 
 def _restore_source_name(*, generation: int | str) -> str:
     if generation == 0 or generation == "0":
@@ -4653,52 +4567,11 @@ def restore_runtime_store_checkpoint(path: str | Path, *, generation: int | str 
 
 
 
-def _legacy_runtime_record_identity(record: object) -> str:
-    for attr in (
-        "event_id",
-        "audit_id",
-        "update_id",
-        "run_id",
-        "action_id",
-        "escalation_id",
-        "frame_id",
-        "turn_id",
-        "branch_id",
-        "proposal_id",
-        "skill_id",
-        "task_id",
-        "id",
-    ):
-        value = getattr(record, attr, None)
-        if isinstance(value, str) and value:
-            return f"{attr}:{value}"
-    if isinstance(record, dict):
-        for key in (
-            "event_id",
-            "audit_id",
-            "update_id",
-            "run_id",
-            "action_id",
-            "escalation_id",
-            "frame_id",
-            "turn_id",
-            "branch_id",
-            "proposal_id",
-            "skill_id",
-            "task_id",
-            "id",
-        ):
-            value = record.get(key)
-            if isinstance(value, str) and value:
-                return f"{key}:{value}"
-    return repr(record)
-
-
 def _merge_legacy_runtime_list(current: list, legacy: list) -> int:
     imported = 0
-    seen = {_legacy_runtime_record_identity(item) for item in current}
+    seen = {_record_identity(item) for item in current}
     for item in legacy:
-        identity = _legacy_runtime_record_identity(item)
+        identity = _record_identity(item)
         if identity in seen:
             continue
         current.append(deepcopy(item))
@@ -4851,7 +4724,7 @@ def bootstrap_persistent_runtime(path: str | Path) -> PersistentRuntime:
         checkpoint_path=checkpoint_path,
         started_at=datetime.now(UTC),
         last_checkpoint_fingerprint=fingerprint,
-        last_checkpoint_file_signature=_runtime_checkpoint_file_signature(checkpoint_path),
+        last_checkpoint_file_signature=runtime_checkpoint_file_signature(checkpoint_path),
     )
 
 
@@ -6261,7 +6134,9 @@ def _find_duplicate_skill_for_proposal(store: RuntimeStore, proposal: BuilderPro
     title, summary, trigger, steps, _tags = _builder_proposal_skill_fields(proposal)
     if not title or not summary or not trigger or not steps:
         return None
-    return _find_duplicate_skill(store, title=title, summary=summary, trigger=trigger)
+    return _find_duplicate_skill(
+        store, title=title, summary=summary, trigger=trigger, browser_source=proposal.browser_source,
+    )
 
 
 def _normalized_skill_text(value: str) -> str:
@@ -6287,12 +6162,13 @@ def _find_duplicate_skill(
     summary: str,
     trigger: str,
     exclude_skill_id: str | None = None,
+    browser_source: BrowserSkillSource | None = None,
 ) -> SkillRecord | None:
     key = _skill_duplicate_key(title=title, summary=summary, trigger=trigger)
     for skill in sorted(store.skills.values(), key=lambda s: ((s.created_at or datetime.min.replace(tzinfo=UTC)), s.skill_id)):
         if exclude_skill_id is not None and skill.skill_id == exclude_skill_id:
             continue
-        if _skill_record_duplicate_key(skill) == key:
+        if skill.browser_source == browser_source and _skill_record_duplicate_key(skill) == key:
             return skill
     return None
 
@@ -6354,9 +6230,9 @@ def _skill_candidate_from_fields(
 
 
 def deduplicate_skills(store: RuntimeStore, *, actor: str = "runtime") -> int:
-    groups: dict[str, list[SkillRecord]] = {}
+    groups: dict[tuple[str, BrowserSkillSource | None], list[SkillRecord]] = {}
     for skill in store.skills.values():
-        groups.setdefault(_skill_record_duplicate_key(skill), []).append(skill)
+        groups.setdefault((_skill_record_duplicate_key(skill), skill.browser_source), []).append(skill)
     removed = 0
     for records in groups.values():
         if len(records) < 2:
@@ -6384,6 +6260,7 @@ def create_skill_result(
     tags: list[str] | None = None,
     skill_id: str | None = None,
     actor: str = "runtime",
+    browser_source: BrowserSkillSource | None = None,
 ) -> SkillMutationResult:
     normalized_actor = _require_trusted_mutation_actor(actor=actor, action="create_skill")
     normalized_title = title.strip()
@@ -6407,6 +6284,7 @@ def create_skill_result(
         summary=normalized_summary,
         trigger=normalized_trigger,
         exclude_skill_id=skill_id,
+        browser_source=browser_source,
     )
     if duplicate is not None:
         _merge_skill_contents(
@@ -6434,6 +6312,7 @@ def create_skill_result(
         tags=normalized_tags,
         created_at=now,
         updated_at=now,
+        browser_source=browser_source,
     )
     store.skills[skill.skill_id] = skill
     payload = {
@@ -6497,6 +6376,7 @@ def accept_builder_skill_proposal_result(
         tags=resolved_tags,
         skill_id=skill_id,
         actor=normalized_actor,
+        browser_source=proposal.browser_source,
     )
     _append_skill_workflow_signal(
         result.skill,
@@ -6696,50 +6576,9 @@ def accept_stored_builder_dependency_proposal(
     *,
     actor: str = "runtime",
 ) -> dict[str, object]:
-    normalized_actor = _require_trusted_mutation_actor(actor=actor, action="accept_stored_builder_dependency_proposal")
-    record = get_builder_proposal(store, proposal_id)
-    if record is None:
-        raise KeyError(proposal_id)
-    _require_pending_builder_proposal(record, action="accepted")
-    proposal = record.proposal
-    if str(getattr(proposal, "approval_mode", "")) != "dependency":
-        raise ValueError(f"proposal {proposal_id} is not a dependency proposal")
-    from nullion.builder_capabilities import install_dependency
+    from nullion.builder_capabilities import accept_dependency_builder_proposal
 
-    dependency_payload = {
-        "dependency_id": proposal.dependency_id or proposal.dependency_package or proposal.title,
-        "package": proposal.dependency_package or proposal.dependency_id or proposal.title,
-        "import_name": proposal.dependency_import_name or proposal.dependency_package or proposal.title,
-        "summary": proposal.summary,
-        "usage_note": proposal.dependency_usage_note or proposal.summary,
-        "docs_url": proposal.dependency_docs_url,
-        "github_url": proposal.dependency_github_url,
-        "license": proposal.dependency_license,
-        "requirement": proposal.dependency_requirement,
-    }
-    result = install_dependency(dependency_payload)
-    store.builder_proposals[proposal_id] = BuilderProposalRecord(
-        proposal_id=record.proposal_id,
-        proposal=record.proposal,
-        status="accepted",
-        created_at=record.created_at,
-        accepted_skill_id=None,
-        resolved_at=datetime.now(UTC),
-        context_key=record.context_key,
-        result=result,
-    )
-    payload = {
-        "proposal_id": proposal_id,
-        "decision_type": record.proposal.decision_type.value,
-        "status": "accepted",
-        "installed": bool(result.get("installed")),
-        "installed_version": result.get("installed_version"),
-        "dependency_id": proposal.dependency_id,
-        "package": proposal.dependency_package,
-    }
-    store.add_event(make_event(event_type="builder.dependency_proposal_accepted", actor=normalized_actor, payload=payload))
-    store.add_audit_record(make_audit_record(action="builder.dependency_proposal_accepted", actor=normalized_actor, details=payload))
-    return result
+    return accept_dependency_builder_proposal(store, proposal_id, actor=actor)
 
 
 def reject_stored_builder_proposal(
@@ -6908,7 +6747,8 @@ def promote_skill_replacement(
         tags=replacement_tags,
         actor=normalized_actor,
     )
-    now = updated.updated_at or datetime.now(UTC)
+    now = datetime.now(UTC)
+    updated.updated_at = now
     _append_skill_workflow_signal(
         updated,
         source="skill_replacement",
@@ -7057,16 +6897,6 @@ def get_skill_execution_plan(store: RuntimeStore, capsule_id: str) -> SkillExecu
     return store.get_skill_execution_plan(capsule_id)
 
 
-
-
-def _mini_agent_run_payload(run: MiniAgentRun) -> dict[str, str | None]:
-    return {
-        "run_id": run.run_id,
-        "capsule_id": run.capsule_id,
-        "mini_agent_type": run.mini_agent_type,
-        "status": run.status.value,
-        "result_summary": run.result_summary,
-    }
 
 
 

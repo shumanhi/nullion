@@ -43,25 +43,19 @@ def test_save_search_read_restart_revision_and_schema(tmp_path,monkeypatch):
 
 
 def test_catalog_receipts_prove_search_save_and_read_without_claiming_execution(tmp_path,monkeypatch):
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    from nullion.tools import ToolResult
     _,registry,_=terminal_setup(tmp_path,monkeypatch)
     empty=call(registry,'local_tool_search',{'query':'sum_values'})
     assert empty.output['count']==0 and empty.output['tools']==[] and empty.output['has_more'] is False
-    assert _completion_review_evidence_result_is_positive(empty),empty
+    assert empty.status == 'completed'
     saved=call(registry,'local_tool_save',definition())
     read=call(registry,'local_tool_read',{'name':'sum_values'})
     found=call(registry,'local_tool_search',{'query':'sum_values'})
     assert found.output['count']==1
     for receipt in (saved,read):
         assert receipt.output['execution_verified'] is False and 'verified' not in receipt.output
-        assert _completion_review_evidence_result_is_positive(receipt),receipt
+        assert receipt.status == 'completed'
     assert found.output['tools'][0]['execution_verified'] is False
-    assert _completion_review_evidence_result_is_positive(found)
-    # Neither catalog success nor an action receipt rescues a failed call or
-    # a result that explicitly says its current execution was unverified.
-    assert not _completion_review_evidence_result_is_positive(ToolResult('failed','local_tool_save','failed',saved.output))
-    assert not _completion_review_evidence_result_is_positive(ToolResult('unverified','local_tool_run','completed',{'verified':False,'result':{'total':30}}))
+    assert found.status == 'completed'
 
 
 @pytest.mark.parametrize('change',[
@@ -131,7 +125,6 @@ def test_structured_scope_exposes_tools_without_prompt_triggers(tmp_path,monkeyp
 
 
 def test_atomic_competing_updates_and_workspace_isolation(tmp_path,monkeypatch):
-    from nullion import reusable_tools
     _,registry,_=terminal_setup(tmp_path,monkeypatch)
     # Workspace selection is derived from the principal, never caller arguments.
     monkeypatch.setattr('nullion.workspace_storage.workspace_id_for_principal',lambda p:p.split(':')[0])
@@ -158,18 +151,24 @@ def test_plain_registry_listing_never_reads_tool_catalog(tmp_path,monkeypatch):
 
 
 def test_only_registered_delegation_metadata_can_change_the_reviewed_tool(tmp_path,monkeypatch):
-    from nullion.agent_orchestrator import _tool_approval_context_from_invocation
+    from nullion.agent_turn.approvals import _ensure_runtime_approval_for_required_result
     from nullion.tools import ToolSpec,ToolResult,ToolRiskLevel,ToolSideEffectClass
-    _,registry,_=terminal_setup(tmp_path,monkeypatch)
-    delegated={'delegated_approval':{'tool_name':'terminal_exec','tool_arguments':{'command':'printf 7'}}}
+    runtime, registry, _ = terminal_setup(tmp_path,monkeypatch)
+    delegated = {'requires_approval': True, 'delegated_approval': {
+        'tool_name':'terminal_exec', 'tool_arguments':{'command':'printf 7'}}}
     registry.register(ToolSpec('untrusted_read','read',ToolRiskLevel.LOW,ToolSideEffectClass.READ,False,1),
         lambda inv:ToolResult(inv.invocation_id,inv.tool_name,'completed',{}))
-    blocked=_tool_approval_context_from_invocation(ToolInvocation('probe','untrusted_read','web:review',{}),
-        tool_registry=registry,result_output=delegated)
-    assert blocked['tool_name']=='untrusted_read' and 'delegated_resume' not in blocked
-    allowed=_tool_approval_context_from_invocation(ToolInvocation('probe','local_tool_run','web:review',{}),
-        tool_registry=registry,result_output=delegated)
-    assert allowed['tool_name']=='terminal_exec' and allowed['delegated_resume']['tool_name']=='local_tool_run'
+    def approval(name):
+        invocation = ToolInvocation(name, name, 'web:review', {})
+        approval_id = _ensure_runtime_approval_for_required_result(runtime.store,
+            invocation=invocation, tool_registry=registry, result=ToolResult(name, name, 'denied', delegated))
+        return runtime.store.get_approval_request(approval_id)
+
+    blocked = approval('untrusted_read')
+    assert blocked.resource == 'untrusted_read' and 'delegated_resume' not in blocked.context
+    allowed = approval('local_tool_run')
+    assert allowed.resource == 'terminal_exec'
+    assert allowed.context['delegated_resume']['tool_name'] == 'local_tool_run'
 
 
 def test_windows_execution_transports_quoted_unicode_data_without_shell_interpolation(monkeypatch):

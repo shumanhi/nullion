@@ -1,9 +1,8 @@
-import json
 from types import SimpleNamespace
 
 import pytest
 
-from nullion.agent_orchestrator import _completion_review_required, _completion_review_original_request
+from nullion.agent_turn.policy import _completion_review_original_request
 from nullion.cron_delivery import (_apply_cron_alert_delivery_policy, CronRunDeliveryCallbacks,
     run_cron_delivery_workflow, cron_delivery_block_reason, manual_cron_silent_delivery_text)
 from nullion.tools import ToolResult
@@ -29,7 +28,9 @@ def test_failed_matches_only_run_stays_failed_without_automatic_alert(task, manu
     assert result['cron_alert_delivery_reason']=='insufficient_evidence'
     assert result['cron_delivery_status']==('sent' if manual else 'silent')
     assert len(sent)==(1 if manual else 0)
-    assert not sent or 'Unverified date and checkout.' in sent[0]
+    if manual:
+        assert 'could not verify whether the saved alert conditions were met' in sent[0]
+        assert 'Unverified date and checkout.' not in sent[0]
     assert events[-1]==('cron.delivery.sent' if manual else 'cron.delivery.silent')
 
 
@@ -54,16 +55,11 @@ def test_unknown_alert_decision_never_becomes_a_verified_negative(reply):
     assert result['cron_report_failed'] and result['response_fulfilled'] is False
 
 
-def test_browser_monitor_requires_semantic_review_even_when_all_tools_complete():
-    results=[ToolResult('read','browser_extract_text','completed',{'text':'2026-10-16 exists as an option.'})]
-    state={'tool_flow_context':{'scheduled_task_run':True,'scheduled_alert_delivery_mode':'verified_matches_only',
-                               'scheduled_task_request':'指定日の条件を確認。'},'user_message':'Runtime wrapper'}
-    assert not _completion_review_required(state,tool_results=results)
-    assert _completion_review_original_request(state)=='指定日の条件を確認。'
-    assert not _completion_review_required({'user_message':'同じ質問。'},tool_results=results)
-    assert not _completion_review_required(state,tool_results=[])
-    state['tool_flow_context']['scheduled_alert_delivery_mode']='report_each_run'
-    assert not _completion_review_required(state,tool_results=results)
+@pytest.mark.parametrize('mode', ['verified_matches_only', 'report_each_run'])
+def test_browser_monitor_uses_the_original_task_under_both_notification_modes(mode):
+    state = {'tool_flow_context': {'scheduled_task_run': True, 'scheduled_alert_delivery_mode': mode,
+             'scheduled_task_request': '指定日の条件を確認。'}, 'user_message': 'Runtime wrapper'}
+    assert _completion_review_original_request(state) == '指定日の条件を確認。'
 
 
 def test_presentation_repair_cannot_override_unverified_source_scope():
@@ -74,35 +70,6 @@ def test_presentation_repair_cannot_override_unverified_source_scope():
     assert result['response_fulfilled'] is False
 
 
-
-
-@pytest.mark.parametrize('task', ['指定日の条件を確認。', 'Verifica la condición de la fecha.'])
-def test_scheduler_delivery_ownership_is_a_typed_phase_not_a_missing_source_receipt(task):
-    from nullion.agent_orchestrator import _parse_completion_requirement_contract
-    rows = [{'requirement': task, 'requirement_kind': 'fact', 'completion_owner': 'producer',
-             'evidence_subject_id': 'scope', 'eligible_evidence_tool_names': ['browser_extract_text']},
-            {'requirement': 'Conditional delivery', 'requirement_kind': 'action',
-             'completion_owner': 'cron_delivery', 'evidence_subject_id': 'delivery',
-             'eligible_evidence_tool_names': []}]
-    reply = {'content': [{'type': 'text', 'text': json.dumps({
-        'all_material_requirements_enumerated': True, 'material_requirements': rows})}]}
-    assert not _parse_completion_requirement_contract(reply, registered_tool_names={'browser_extract_text'})
-    parsed = _parse_completion_requirement_contract(reply, registered_tool_names={'browser_extract_text'}, scheduler_owns_delivery=True)
-    assert len(parsed) == 1 and parsed[0].requirement == task
-    rows[1]['requirement_kind'] = 'fact'
-    reply['content'][0]['text'] = json.dumps({'all_material_requirements_enumerated': True, 'material_requirements': rows})
-    assert not _parse_completion_requirement_contract(reply, scheduler_owns_delivery=True)
-
-
-def test_material_contract_preserves_constraints_in_long_requirement():
-    from nullion.agent_orchestrator import _parse_completion_requirement_contract
-    requirement = '対象の制約。' * 80 + '2026-10-16; venue Z; IMAX; working purchase flow.'
-    reply = {'content': [{'type': 'text', 'text': json.dumps({
-        'all_material_requirements_enumerated': True, 'material_requirements': [{
-            'requirement': requirement, 'requirement_kind': 'fact', 'evidence_subject_id': 'scope',
-            'eligible_evidence_tool_names': ['browser_extract_text']}]})}]}
-    parsed = _parse_completion_requirement_contract(reply, registered_tool_names={'browser_extract_text'})
-    assert parsed[0].requirement == requirement
 
 
 def test_manual_matches_only_failure_withholds_legacy_partial_findings():
@@ -117,7 +84,8 @@ def test_manual_matches_only_failure_withholds_legacy_partial_findings():
     outcome = run_cron_delivery_workflow(job(), label='Run', callbacks=callbacks)
     assert len(sent) == 1
     assert 'Source blocked; target-date seats unverified.' not in sent[0]
-    assert 'did not produce a complete report' in sent[0]
+    assert 'could not verify whether the saved alert conditions were met' in sent[0]
+    assert outcome['cron_alert_delivery_reason'] == 'insufficient_evidence'
     assert 'generic retry footer' not in sent[0]
     assert outcome['execution_outcome']['execution_succeeded'] is False
 

@@ -219,7 +219,7 @@ def test_shell_discovery_and_diagnostics_preserve_answer(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize('prompt', ['この端末は公開されている動作条件を満たしていますか？',
     '¿Este equipo cumple los requisitos publicados?'])
-@pytest.mark.parametrize('mode', ['native', 'code_mode', 'failed_program'])
+@pytest.mark.parametrize('mode', ['native', 'code_mode', 'failed_program', 'failed_optional_read'])
 def test_chat_verifies_local_observation_and_public_requirement_together(
         tmp_path, monkeypatch, prompt, mode, record_property):
     from fastapi.testclient import TestClient
@@ -291,11 +291,18 @@ def test_chat_verifies_local_observation_and_public_requirement_together(
                     ]})
             if self.calls == 2:
                 command = {'command': shlex.join(['cat', str(profile)]), 'network_mode': 'none'}
+                assert 'Run required observations separately from optional probes' in registry.get_spec('terminal_exec').description
                 if code_mode:
                     program = (f'local = call_tool("terminal_exec", {command!r})\n'
                                f'public = call_tool("browser_read_pages", {{"url": {source!r}}})\n')
-                    program += ('raise ValueError("fixture projection error")' if mode == 'failed_program'
-                                else '{"local":local,"public":public,"unused":"x" * 40000}')
+                    if mode == 'failed_optional_read':
+                        optional = {'command': shlex.join(['cat', str(tmp_path / 'missing-optional.txt')]),
+                                    'network_mode': 'none'}
+                        program += f'call_tool("terminal_exec", {optional!r})'
+                    elif mode == 'failed_program':
+                        program += 'raise ValueError("fixture projection error")'
+                    else:
+                        program += '{"local":local,"public":public,"unused":"x" * 40000}'
                     return call('code_mode', {'tool_names': ['terminal_exec', 'browser_read_pages'], 'code': program})
                 return call('terminal_exec', command)
             if self.calls == 3 and not code_mode:
@@ -337,11 +344,12 @@ def test_chat_verifies_local_observation_and_public_requirement_together(
     turn = next(event for event in reversed(runtime.store.list_conversation_events(conversation))
         if event.get('event_type') == 'conversation.chat_turn')
     assert turn['response_fulfilled'] is True
-    shell, = [result for result in turn['tool_results'] if result['tool_name'] == 'terminal_exec']
+    shell, *other_shell = [result for result in turn['tool_results'] if result['tool_name'] == 'terminal_exec']
     assert shell['status'] == 'completed' and shell['output']['stdout'] == local_data
+    assert [row['status'] for row in other_shell] == (['failed'] if mode == 'failed_optional_read' else [])
     if code_mode:
         program, = [result for result in turn['tool_results'] if result['tool_name'] == 'code_mode']
-        assert program['status'] == ('failed' if mode == 'failed_program' else 'completed')
+        assert program['status'] == ('failed' if mode in {'failed_program', 'failed_optional_read'} else 'completed')
     import sqlite3
     with sqlite3.connect(runtime.checkpoint_path) as conn:
         saved, = conn.execute('SELECT payload FROM workflow_checkpoints WHERE conversation_id=?', (conversation,)).fetchone()

@@ -327,10 +327,10 @@ def test_file_reference_matching_rejects_filename_prefixes():
 
 
 def test_history_candidate_dump_does_not_become_authoritative_memory():
-    from nullion.conversation_history_tools import _event_record, _event_text
+    from nullion.conversation_history_tools import _event_record, _history_fts_matches
     event={'user_message':'Find document','assistant_reply':'I found 112 files:\nTransforms.py',
            'tool_results':[{'tool_name':'file_search','status':'completed','output':{'matches':['Transforms.py']}}]}
-    assert 'Transforms' not in _event_text(event)
+    assert _history_fts_matches([event], 'Transforms', structured_limit=0) == ([], [])
     record=_event_record(event,index=0)
     assert record['evidence_kind']=='search_candidates_only'
     assert 'Transforms' not in record['assistant_reply']
@@ -384,14 +384,14 @@ def test_narrow_extraction_cannot_rewrite_explicit_preference(tmp_path):
 
 
 def test_history_accepts_string_paths_from_real_artifact_descriptors(tmp_path):
-    from nullion.conversation_history_tools import _event_record, _event_text
+    from nullion.conversation_history_tools import _event_record, _history_fts_matches
     from nullion.workspace_storage import workspace_storage_roots_for_workspace
     target=workspace_storage_roots_for_workspace('workspace_admin').artifacts/'cedar.pdf'
     target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(b'%PDF-1.4\n')
     event={'workspace_id':'workspace_admin','user_message':'Cedar','assistant_reply':'Attached document',
            'tool_results':[{'tool_name':'artifact_delivery','status':'completed','output':{
                'artifact_descriptors':[{'path':str(target),'role':'deliverable'}]}}]}
-    assert 'cedar.pdf' in _event_text(event)
+    assert _history_fts_matches([event], 'cedar.pdf', structured_limit=0)[0]
     assert _event_record(event,index=0)['artifact_refs'][0]['availability']=='available'
 
 
@@ -480,7 +480,7 @@ def test_history_selected_document_answer_survives_unrelated_file_search(prompt)
 @pytest.mark.parametrize('boundary',['model','web','telegram'])
 def test_large_history_keeps_ranked_document_references_typed_at_each_boundary(monkeypatch,boundary):
     import json
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     from nullion.chat_operator import _compact_tool_output_for_context
     from nullion.web_app import _compact_web_tool_output_for_context
     records=[{'index':index,'turn_id':f'previous-{index}','user_message':'Cedar itinerary '*60,'assistant_reply':'Trip details '*70,
@@ -502,7 +502,7 @@ def test_large_history_keeps_ranked_document_references_typed_at_each_boundary(m
 
 
 def test_retrieved_history_artifact_is_not_a_new_producer_receipt(tmp_path):
-    from nullion.agent_orchestrator import _stale_artifact_extensions_after_new_evidence
+    from nullion.agent_turn.artifacts import _stale_artifact_extensions_after_new_evidence
     from nullion.artifacts import register_selected_existing_source_artifacts
     path=tmp_path/'cedar.pdf';path.write_bytes(b'%PDF-1.4\n')
     history=ToolResult('history','chat_history_search','completed',{'matches':[{'artifact_refs':[

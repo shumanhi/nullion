@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from itertools import islice
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+from more_itertools import unique_everseen
 
 from nullion.connections import workspace_id_for_principal
 
@@ -24,6 +28,14 @@ class WorkspaceStorageRoots:
 
     def all_roots(self) -> tuple[Path, ...]:
         return (self.root, self.files, self.uploads, self.media, self.artifacts, self.scratch)
+
+
+def unique_workspace_files(files: Iterable[dict[str, object]], *, limit: int = 200) -> list[dict[str, object]]:
+    """Keep the first descriptor for each nonempty path without consuming later files."""
+    def path(item: dict[str, object]) -> str:
+        return str(item.get("path") or "").strip()
+
+    return list(islice(unique_everseen(filter(path, files), key=path), max(0, limit)))
 
 
 def workspace_storage_base() -> Path:

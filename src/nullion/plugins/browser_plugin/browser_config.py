@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from nullion.runtime_home import nullion_runtime_home
+
 
 DEFAULT_AGENT_BROWSER_SESSION_ID = "agent-browser-default"
 
@@ -75,24 +77,6 @@ def shared_browser_cdp_url() -> str | None:
     legacy = str(os.environ.get("NULLION_BROWSER_USE_CDP_URL") or "").strip()
     return (str(os.environ.get("NULLION_BROWSER_CDP_URL") or "").strip()
         or legacy or "http://127.0.0.1:9222")
-
-
-def nullion_runtime_home() -> Path:
-    """Return the active Nullion lane home used for browser state."""
-    configured_home = str(os.environ.get("NULLION_HOME") or "").strip()
-    if configured_home:
-        return Path(configured_home).expanduser()
-    data_dir = str(os.environ.get("NULLION_DATA_DIR") or "").strip()
-    if data_dir:
-        return Path(data_dir).expanduser()
-    checkpoint = str(
-        os.environ.get("NULLION_CHECKPOINT_PATH")
-        or os.environ.get("NULLION_CHECKPOINT")
-        or ""
-    ).strip()
-    if checkpoint:
-        return Path(checkpoint).expanduser().parent
-    return Path.home() / ".nullion"
 
 
 def browser_user_data_dir(browser_kind: str) -> Path:

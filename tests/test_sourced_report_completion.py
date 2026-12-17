@@ -2,15 +2,10 @@ from __future__ import annotations
 
 import html
 import json
-from pathlib import Path
 
 import pytest
 
-from nullion.agent_orchestrator import (
-    _compact_focused_artifact_source_history,
-    _completion_review_required,
-    _focus_tools_for_ready_artifact_production,
-)
+from nullion.agent_turn.recovery import _compact_focused_artifact_source_history, _focus_tools_for_ready_artifact_production
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
 
@@ -24,14 +19,13 @@ def registry(*names):
 @pytest.mark.parametrize('prompt', ['Compare every requested window in report.pdf', '比較対象をすべて report.pdf にまとめて', 'Compara todas las opciones en report.pdf'])
 @pytest.mark.parametrize('extension', ['.pdf', '.xlsx', '.html'])
 @pytest.mark.parametrize('source_tool', ['browser_extract_text', 'web_search'])
-def test_page_text_keeps_research_tools_and_requires_outcome_review(prompt, extension, source_tool):
+def test_page_text_keeps_research_tools_and_file_obligation(prompt, extension, source_tool):
     tools = registry('browser_navigate', 'browser_extract_text', 'browser_snapshot', 'browser_type_id', 'browser_click_id', 'pdf_create')
     results = [ToolResult('page', source_tool, 'completed', {'text': 'Generic landing page recommendations'})]
     state = {'user_message': prompt, 'tool_registry': tools, 'tool_flow_context': {'requires_artifact_delivery': True, 'required_artifact_extensions': [extension]}}
     assert _focus_tools_for_ready_artifact_production(state, tool_registry=tools, tool_results=results) is tools
-    # All tools returning success does not establish comparison coverage.
-    assert not _completion_review_required(state, tool_results=results)
-    assert not _completion_review_required({'user_message': prompt, 'tool_registry': tools}, tool_results=results)
+    from nullion.agent_turn.artifacts import _turn_has_artifact_delivery_contract
+    assert _turn_has_artifact_delivery_contract(state)
 
 
 def test_pdf_argument_error_survives_focused_history_compaction(tmp_path):
@@ -42,7 +36,10 @@ def test_pdf_argument_error_survives_focused_history_compaction(tmp_path):
     assert tool_repair_kind(error) == 'correct_arguments'
     schema = _default_input_schema_for_tool('pdf_create')
     assert {row['required'][0] for row in schema['anyOf']} == {'text_pages', 'html_pages', 'image_paths', 'screenshot_paths', 'card_pages'}
-    compact = _compact_focused_artifact_source_history([], state={'tool_flow_context': {'requires_artifact_delivery': True}}, tool_results=[error], model_tool_registry=registry('pdf_create'))
+    tools = registry('pdf_create')
+    compact = _compact_focused_artifact_source_history([],
+        state={'tool_flow_context': {'requires_artifact_delivery': True}, 'tool_registry': tools},
+        tool_results=[error], model_tool_registry=tools)
     packet = json.dumps(compact)
     assert error.error in packet
     assert 'correct_arguments' in packet
@@ -77,15 +74,13 @@ def test_pdf_markdown_cannot_load_inline_images_or_execute_link_protocols():
 
 @pytest.mark.parametrize('recovery_kind', ['semantic_retry', 'artifact_refresh'])
 def test_sourced_report_recovery_preserves_scoped_research_and_producer_tools(monkeypatch, recovery_kind):
-    from nullion.agent_orchestrator import _CompletionReviewDecision, _agent_turn_finalize_node
-    monkeypatch.setattr('nullion.agent_orchestrator._review_risky_agent_completion',
-                        lambda *args, **kwargs: _CompletionReviewDecision('retry', ('Missing comparison records',), ('browser_snapshot',)))
+    from nullion.agent_turn.finalize import _agent_turn_finalize_node
     tools = registry('browser_extract_text', 'browser_snapshot', 'browser_type_id', 'browser_click_id', 'pdf_create')
     results = [ToolResult('page', 'browser_extract_text', 'completed', {'text': 'Landing page'})]
     if recovery_kind == 'artifact_refresh':
         # A new source record after the partial report must not close unfinished discovery.
         results = [ToolResult('draft', 'pdf_create', 'completed', {'path': '/tmp/report.pdf'}), *results]
-        monkeypatch.setattr('nullion.agent_orchestrator._stale_artifact_extensions_after_new_evidence',
+        monkeypatch.setattr('nullion.agent_turn.finalize._stale_artifact_extensions_after_new_evidence',
                             lambda *args, **kwargs: {'.pdf'})
     update = _agent_turn_finalize_node({
         'conversation_id': 'telegram:report', 'principal_id': 'owner', 'user_message': '比較を report.pdf にまとめて',
@@ -113,11 +108,9 @@ def test_sourced_report_recovery_preserves_scoped_research_and_producer_tools(mo
     ('partial','','',False),
 ])
 def test_quoted_source_observations_are_fact_evidence_without_certifying_whole_task(status,quote,value,positive):
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
     observed=ToolResult('observed','browser_run_task','completed',{'result_kind':'source_observations',
         'report_status':status,'artifact_paths':[], 'artifact_descriptors':[],
         'observations':[{'value':value,'quote':quote}], 'unknowns':['Required account action not completed']})
-    assert _completion_review_evidence_result_is_positive(observed) is positive
-    state={'tool_registry':registry('browser_run_task'), 'tool_results':[observed]}
-    if status=='partial' and positive:
-        assert not _completion_review_required(state,tool_results=[observed])
+    from nullion.source_observation_contract import source_answer_context, source_report_status
+    facts = (source_answer_context([observed]) or {}).get("evidence", ())
+    assert (bool(facts) and source_report_status([observed]) != "blocked") is positive

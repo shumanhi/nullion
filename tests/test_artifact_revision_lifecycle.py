@@ -80,7 +80,7 @@ def test_binary_image_read_returns_metadata_without_claiming_visual_content(tmp_
 
 
 def test_filename_only_discovery_does_not_force_artifact_regeneration(tmp_path):
-    from nullion.agent_orchestrator import _stale_artifact_extensions_after_new_evidence
+    from nullion.agent_turn.artifacts import _stale_artifact_extensions_after_new_evidence
     path=str(tmp_path/'report.pdf');r=receipt(path)
     discovery=ToolResult('find','file_search','completed',{'matches':[path],'search_contents':False})
     assert not _stale_artifact_extensions_after_new_evidence([r,discovery],required_extensions=['.pdf'])
@@ -96,7 +96,7 @@ def test_html_image_markup_is_a_real_media_input(tmp_path):
 
 
 def test_reading_a_previous_revision_is_not_new_source_evidence(tmp_path):
-    from nullion.agent_orchestrator import _stale_artifact_extensions_after_new_evidence
+    from nullion.agent_turn.artifacts import _stale_artifact_extensions_after_new_evidence
     a,b=[str(tmp_path/n) for n in ['old.pdf','current.pdf']]
     rs=[receipt(a),receipt(b,'two'),ToolResult('inspect','file_read','completed',{'path':a,'content':'Old version'})]
     assert not _stale_artifact_extensions_after_new_evidence(rs,required_extensions=['.pdf'])
@@ -190,7 +190,7 @@ def test_pdf_output_validation_catches_missing_raster_embedding(tmp_path):
 
 
 def test_final_evidence_filters_custom_writers_but_keeps_downloaded_sources(tmp_path):
-    from nullion.agent_orchestrator import _selected_artifact_tool_results
+    from nullion.agent_turn.reports import _selected_artifact_tool_results
     from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass
     registry=ToolRegistry()
     registry.register(ToolSpec('custom_export','Export a file',ToolRiskLevel.LOW,ToolSideEffectClass.WRITE,False,10),lambda call:None)
@@ -241,7 +241,7 @@ def test_text_writer_cannot_turn_a_source_pdf_into_an_output_requirement():
 
 
 def test_scratch_verification_adds_only_permitted_completed_write_receipt_paths(tmp_path):
-    from nullion.agent_orchestrator import _artifact_verification_roots
+    from nullion.agent_turn.artifacts import _artifact_verification_roots
     from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass
     allowed=tmp_path/'scratch';allowed.mkdir()
     registry=ToolRegistry(filesystem_allowed_roots=[allowed])
@@ -277,3 +277,78 @@ def test_terminal_selection_outranks_ambiguous_prompt_filename_counts(tmp_path,m
     result=SimpleNamespace(tool_results=rows,artifacts=expected,final_text='Ready')
     assert _completed_requested_artifact_paths_for_turn_result(runtime,result=result,prompt=prompt,principal_id=principal,
         required_attachment_extensions=('.docx','.docx'),required_embedded_media_extensions=())==tuple(expected)
+
+
+def test_unchanged_local_rechecks_do_not_make_a_report_stale(tmp_path):
+    from nullion.agent_turn.artifacts import _artifact_evidence_counts_after_latest_producer
+    from nullion.retained_work_context import unchanged_local_read_ids
+    from nullion.tools import ToolResult
+
+    def source(identity, text, **extra):
+        return ToolResult(identity, 'file_read', 'completed', {
+            'path': str(tmp_path / 'source.json'), 'content': text, **extra,
+        })
+
+    report = ToolResult('write', 'file_write', 'completed', {
+        'artifact_path': str(tmp_path / 'report.html'),
+    })
+    rows = [source('original', '{"count": 7}'), report,
+            source('recheck', '{"count": 7}'), source('second-check', '{"count": 7}')]
+    assert _artifact_evidence_counts_after_latest_producer(rows, required_extensions=['.html']) == {}
+    rows += [source('updated', '{"count": 8}'), source('updated-check', '{"count": 8}')]
+    assert _artifact_evidence_counts_after_latest_producer(rows, required_extensions=['.html']) == {'.html': 1}
+    rows += [source('partial', '{"count": 8}', truncated=True)]
+    assert _artifact_evidence_counts_after_latest_producer(rows, required_extensions=['.html']) == {'.html': 2}
+    missing = ToolResult('unavailable', 'file_read', 'failed', {}, 'File not found')
+    recovered = [rows[0], report, missing, source('available-again', '{"count": 7}')]
+    assert _artifact_evidence_counts_after_latest_producer(recovered, required_extensions=['.html']) == {'.html': 1}
+
+    for flag in ('_retained_observation', '_native_reused_observation'):
+        parent = source('parent', '{"count": 7}')
+        parent.response_requirements = {flag: True}
+        changed = [source('current', '{"count": 8}'), report, parent, source('new', '{"count": 7}')]
+        counts = _artifact_evidence_counts_after_latest_producer(changed, required_extensions=['.html'])
+        assert 'new' not in unchanged_local_read_ids(changed)
+        assert counts == {'.html': 1}
+
+@pytest.mark.parametrize('case', ['ready', 'missing_csv', 'changed_bytes'])
+def test_scheduled_verification_trims_only_current_complete_files(tmp_path, case):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from nullion.agent_turn.recovery import _compact_completed_artifact_producer_history
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    report = tmp_path / 'report.html'
+    report.write_text('<html><body>観測</body></html>')
+    digest = sha256(report.read_bytes()).hexdigest()
+    if case == 'changed_bytes':
+        report.write_text('<html><body>未確認</body></html>')
+    producer = ToolResult('html', 'file_write', 'completed', {'artifact_path': str(report)},
+        response_requirements={'_scheduled_producer_bytes': {str(report): digest}})
+    tools = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+    tools.register(ToolSpec('file_write', 'Write report', ToolRiskLevel.LOW,
+        ToolSideEffectClass.WRITE, False, 5, produced_artifact_extensions=('.html',)), lambda _: producer)
+    tools.register(ToolSpec('file_read', 'Read source', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5), lambda _: None)
+    extensions = ('.html', '.csv') if case == 'missing_csv' else ('.html',)
+    outcomes = {
+        'report': {'kind': 'artifact', 'status': 'verified', 'required': True,
+                   'evidence': [{'invocation_id': 'html', 'json_pointer': '/artifact_path', 'value': str(report)}]},
+        'finding': {'kind': 'fact', 'status': 'pending', 'required': True, 'evidence': []},
+    }
+    state = {'tool_registry': tools, 'tool_results': [producer], 'artifacts': [str(report)],
+             'workflow_checkpoint': SimpleNamespace(outcomes=outcomes),
+             'tool_flow_context': {'scheduled_task_run': True, 'artifact_focus_min_source_results': 2,
+                 'requires_artifact_delivery': True, 'required_artifact_extensions': list(extensions),
+                 'scheduled_artifact_deliverables': [{'role': 'file', 'extension': ext, 'required': True}
+                                                     for ext in extensions]},
+             'invocation_metadata': {'html': {'tool_use_id': 'produce'}}}
+    messages = [{'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'produce',
+                 'name': 'file_write', 'input': {'content': '<html><body>観測</body></html>'}}]}]
+    compacted = _compact_completed_artifact_producer_history(messages, state=state,
+        tool_results=[producer], model_tool_registry=tools)
+    if case == 'ready':
+        assert compacted != messages and str(report) in str(compacted)
+    else:
+        assert compacted == messages

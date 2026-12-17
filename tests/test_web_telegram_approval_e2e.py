@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+# Load the publication consumer before replacing the store factory in tests.
+import nullion.web_cron_publication  # noqa: F401
 from nullion.approvals import create_approval_request
 from nullion.chat_operator import resume_approved_telegram_request
 from nullion.chat_store import ChatStore
@@ -113,6 +115,7 @@ def test_web_request_approved_from_telegram_reappears_in_web_history(tmp_path, m
             request_id=None,
             message_id=None,
             created_at=datetime(2026, 5, 2, tzinfo=UTC),
+            resume_token={"conversation_turn_id": "turn-test"},
             messages_snapshot=[
                 {
                     "role": "user",

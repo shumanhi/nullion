@@ -71,6 +71,45 @@ def test_regular_report_does_not_load_alert_delivery_history():
     assert _cron_delivery_history(SimpleNamespace(artifact_delivery_options={}),SimpleNamespace(store=Store()),'web:operator')==[]
 
 
+@pytest.mark.parametrize(('receipts', 'status', 'delivery_count', 'absence_verified'), [
+    (0, 'silent', 1, True),
+    (0, 'failed', 1, True),
+    (1, 'sent', 1, False),
+    (0, 'sent', 1, False),
+    (0, 'unknown', 1, False),
+    (0, 'partial', 1, False),
+    (1, 'sent', 2, False),
+    (6, 'sent', 6, False),
+])
+def test_alert_deduplication_requires_complete_current_day_history(
+        tmp_path, receipts, status, delivery_count, absence_verified):
+    from datetime import datetime
+
+    from nullion.cron_delivery import _cron_prior_delivery_context
+    from nullion.events import make_event
+    from nullion.runtime import bootstrap_persistent_runtime
+
+    runtime = bootstrap_persistent_runtime(tmp_path/'history.db')
+    job = SimpleNamespace(id='due', delivery_channel='telegram', delivery_target='123',
+                          artifact_delivery_options={'alert_delivery_mode':'verified_matches_only'})
+    for index in range(receipts):
+        runtime.store.add_conversation_event({'event_type':'conversation.chat_turn',
+            'conversation_id':'telegram:123', 'cron_id':'due', 'assistant_reply':f'Receipt {index}',
+            'created_at':f'2026-11-07T05:0{index}:00+00:00'})
+    for index in range(delivery_count):
+        event = make_event('cron.delivery.' + status, 'scheduler',
+                           {'cron_id':'due', 'conversation_id':'telegram:123'})
+        event.created_at = datetime.fromisoformat(f'2026-11-07T05:0{index}:00+00:00')
+        runtime.store.add_event(event)
+    runtime.checkpoint(force=True)
+    evidence = _cron_prior_delivery_context(job, runtime, 'web:operator', run_context={
+        'current_datetime':'2026-11-07T12:00:00+00:00', 'timezone':'America/New_York'})
+    assert evidence['current_local_day'] == {'date':'2026-11-07', 'timezone':'America/New_York',
+        'absence_verified':absence_verified}
+    assert evidence['no_prior_delivered_messages'] is absence_verified
+    assert len(evidence['receipts']) == min(receipts, 5)
+
+
 def test_interrupted_run_restores_unacknowledged_checkpoint(monkeypatch, tmp_path):
     monkeypatch.setattr('nullion.workspace_storage.workspace_storage_roots_for_principal', lambda *a, **k: SimpleNamespace(root=tmp_path))
     path=tmp_path/'state.json';path.write_text('original')

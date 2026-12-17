@@ -23,12 +23,6 @@ def test_real_producer_checkpoint_prevents_adapter_and_history_restart(tmp_path,
 
     runtime = setup_runtime(tmp_path, monkeypatch)
     import nullion.agent_orchestrator as agent
-    review_boundary_calls = []
-    actual_review = agent._review_risky_agent_completion
-    def observe_review(*args, **kwargs):
-        review_boundary_calls.append(kwargs.get("final_text"))
-        return actual_review(*args, **kwargs)
-    monkeypatch.setattr(agent, '_review_risky_agent_completion', observe_review)
     registry = ToolRegistry()
     reads = []
     def read(invocation):
@@ -52,7 +46,7 @@ def test_real_producer_checkpoint_prevents_adapter_and_history_restart(tmp_path,
         policy_store=runtime.store, approval_store=runtime.store, max_iterations=5)
     assert result.final_text == 'Observed value: 7.' and result.response_fulfilled is True
     assert published_completion(result, prompt) is not None
-    assert review_boundary_calls == []
+    assert not hasattr(agent, "_review_risky_agent_completion")
     calls_before = provider.producer_calls
     def retry(history, active_registry):
         return runner.run_turn(conversation_id=conversation, principal_id=conversation,
@@ -71,7 +65,6 @@ def test_real_producer_checkpoint_prevents_adapter_and_history_restart(tmp_path,
     assert runner.review_turn_result(result, conversation_id=conversation, principal_id=conversation,
         user_message=prompt, conversation_history=[], tool_registry=registry,
         policy_store=runtime.store, approval_store=runtime.store) is result
-    assert review_boundary_calls == []
     assert not runtime.store.list_recent_conversation_events(conversation, event_type='conversation.completion_review')
 
 
@@ -112,17 +105,13 @@ def test_budget_exit_uses_the_same_terminal_owner_without_starting_another_round
     from nullion.completion_pipeline import published_completion
     from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
     runtime = setup_runtime(tmp_path, monkeypatch)
-    registry = ToolRegistry(); calls = []; reviews = []
+    registry = ToolRegistry(); calls = []
     def read(invocation):
         calls.append(invocation)
         return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {'value': 7})
     registry.register(ToolSpec('sensor_read', 'Read selected value', ToolRiskLevel.LOW,
         ToolSideEffectClass.READ, False, 2), read)
-    actual_review = agent._review_risky_agent_completion
-    def observe_review(*args, **kwargs):
-        reviews.append(kwargs)
-        return actual_review(*args, **kwargs)
-    monkeypatch.setattr(agent, '_review_risky_agent_completion', observe_review)
+    assert not hasattr(agent, "_review_risky_agent_completion")
     class Provider:
         producer_calls = 0
         def create(self, **kwargs):
@@ -135,6 +124,6 @@ def test_budget_exit_uses_the_same_terminal_owner_without_starting_another_round
     result = AgentOrchestrator(model_client=provider).run_turn(conversation_id='web:limit',
         principal_id='web:limit', user_message='確認してください。', conversation_history=[],
         tool_registry=registry, policy_store=runtime.store, approval_store=runtime.store, max_iterations=1)
-    assert len(calls) == provider.producer_calls == 1 and not reviews
+    assert len(calls) == provider.producer_calls == 1
     assert result.reached_iteration_limit and published_completion(result, '確認してください。')
     assert result.response_fulfilled is False

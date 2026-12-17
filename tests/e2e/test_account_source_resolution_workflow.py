@@ -128,14 +128,16 @@ def test_named_source_resolution_continues_without_unrelated_account_choice(tmp_
         assert reads == ["calendar_list"] and scopes == ["discovery", "selected"]
 
 
-@pytest.mark.parametrize("prompt,quoted_choice,expected_routes", [
-    *[(prompt, quoted, ("email_search",))
+@pytest.mark.parametrize("prompt,quoted_choice,expected_routes,check_unavailable", [
+    *[(prompt, quoted, ("email_search",), False)
       for prompt in ("Check my emails", "Revisa mis correos", "私のメールを確認してください")
       for quoted in (False, True)],
-    ("Compara mi correo con mi calendario.", True, ("email_search", "calendar_list")),
+    ("Compara mi correo con mi calendario.", True, ("email_search", "calendar_list"), False),
+    ("予定表と最近のメールを照合してください。", True, ("email_search", "calendar_list"), "recover"),
+    ("Compara el correo reciente con mi calendario.", True, ("email_search", "calendar_list"), "repeat"),
 ])
 def test_context_discovery_turn_keeps_source_routes_without_extra_classifier(
-    tmp_path, monkeypatch, prompt, record_property, quoted_choice, expected_routes,
+    tmp_path, monkeypatch, prompt, record_property, quoted_choice, expected_routes, check_unavailable,
 ):
     from datetime import UTC,datetime
     from fastapi.testclient import TestClient
@@ -181,6 +183,7 @@ def test_context_discovery_turn_keeps_source_routes_without_extra_classifier(
     class Provider:
         phase="setup"
         ordinary_calls=0
+        source_checks=0
         attempted_source_choice=False
         attempted_unavailable_provider=False
         choice_prompt="先に情報源を選びます。"
@@ -191,6 +194,10 @@ def test_context_discovery_turn_keeps_source_routes_without_extra_classifier(
             system=str(kw.get("system") or "")
             if names == {"resolve_account_source_choice"}:
                 assert quoted_choice
+                self.source_checks += 1
+                if check_unavailable and self.phase != "choice":
+                    return {"stop_reason":"max_tokens","content":[],
+                            "completion":{"status":"incomplete","reason":"max_output_tokens"}}
                 return {"stop_reason":"tool_use","content":[{"type":"tool_use","id":"verify-source",
                     "name":"resolve_account_source_choice","input":{"selected_read_tools":[] if self.phase == "choice" else list(expected_routes)}}]}
             if system.startswith("You are a material-requirements planner"):
@@ -217,18 +224,20 @@ def test_context_discovery_turn_keeps_source_routes_without_extra_classifier(
                 if "Compact registered capability index" not in context:
                     return {"stop_reason":"end_turn","content":[{"type":"text","text":"1. Configured mailbox\n2. Another mailbox"}]}
                 assert 'account_read_routes' in context and "email_search" in context
-                if not self.attempted_source_choice:
+                if not self.attempted_source_choice or check_unavailable == "repeat":
                     self.attempted_source_choice=True
                     return {"stop_reason":"tool_use","content":[{"type":"tool_use","id":"bad-choice",
                         "name":"request_tool_scope","input":{"capabilities":["connector"],
                             "source_user_requested":False,"source_choice_requested":True,
                             "required_outcomes":[{"id":"unaccepted_choice","kind":"fact","description":"Unaccepted source proposal","required":True}],
                             **({"source_choice_evidence":prompt} if quoted_choice else {})}}]}
-                assert not quoted_choice, "Verified source scope required an extra model round"
-                assert "source_choice_evidence_required" in context
+                assert not quoted_choice or check_unavailable, "Verified source scope required an extra model round"
+                expected_recovery = ("source_choice_check_unavailable" if check_unavailable
+                                     else "source_choice_evidence_required")
+                assert expected_recovery in context
                 return {"stop_reason":"tool_use","content":[{"type":"tool_use","id":"scope",
                     "name":"request_tool_scope","input":{"capabilities":["connector"],
-                        "tool_names":["email_search"],"required_tool_names":["email_search"],
+                        "tool_names":list(expected_routes),"required_tool_names":list(expected_routes),
                         "source_user_requested":True,"source_evidence":prompt}}]}
             elif not reads:
                 arguments = {"query": "newer_than:7d", "limit": 5}
@@ -263,10 +272,17 @@ def test_context_discovery_turn_keeps_source_routes_without_extra_classifier(
         response=client.post("/api/chat",json={"text":prompt,"conversation_id":"web:source-context"})
         events=[e for e in runtime.store.list_conversation_events("web:source-context") if e.get("event_type")=="conversation.chat_turn"]
         results=events[-1]["tool_results"]
+        if check_unavailable == "repeat":
+            assert response.status_code == 200 and "source check couldn't complete" in response.json()["text"]
+            assert events[-1]["response_fulfilled"] is False and "1." not in response.json()["text"]
+            assert model.source_checks == 1 and not reads and not calendar_reads
+            assert [r["output"]["reason"] for r in results if r["tool_name"] == "request_tool_scope"] == [
+                "source_choice_check_unavailable", "source_choice_check_unavailable"]
+            return
         assert response.status_code==200 and "Project update" in response.json()["text"], (
             response.text, [(r["tool_name"], r["status"], r.get("error")) for r in results])
         scoped_results = [r for r in results if r["tool_name"] == "request_tool_scope"]
-        if quoted_choice:
+        if quoted_choice and not check_unavailable:
             assert len(scoped_results) == 1
             recovered_scope = scoped_results[0]
             assert recovered_scope["status"] == "completed"
@@ -274,7 +290,9 @@ def test_context_discovery_turn_keeps_source_routes_without_extra_classifier(
             assert set(recovered_scope["output"]["selected_tool_names"]) == set(expected_routes)
             assert set(recovered_scope["output"]["required_tool_names"]) == set(expected_routes)
         else:
-            assert any(r["status"] == "failed" and r["output"]["reason"] == "source_choice_evidence_required"
+            expected_recovery = ("source_choice_check_unavailable" if check_unavailable
+                                 else "source_choice_evidence_required")
+            assert any(r["status"] == "failed" and r["output"]["reason"] == expected_recovery
                        for r in scoped_results)
         assert not any("unaccepted_choice" in json.dumps(r.get("output", {}).get("request_outcomes", {}))
                        for r in results)

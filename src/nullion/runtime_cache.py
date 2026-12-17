@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from nullion.sqlite_connections import sqlite_connection
-
+from copy import deepcopy
+from functools import wraps
+from weakref import ref
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -16,14 +17,17 @@ import threading
 import time
 from typing import Any
 
+from cachetools import TLRUCache, TTLCache, cached
+
 from nullion.latency_tracing import latency_span
+from nullion.sqlite_connections import sqlite_connection
 
 
 logger = logging.getLogger(__name__)
 
 _CACHE_TABLE = "runtime_cache"
 _HOT_CACHE_MAX_ENTRIES = 256
-_HOT_CACHE: dict[str, dict[str, Any]] = {}
+_HOT_CACHE = TLRUCache(_HOT_CACHE_MAX_ENTRIES, ttu=lambda _key, row, now: now + row["lifetime"])
 _HOT_CACHE_LOCK = threading.RLock()
 
 
@@ -39,7 +43,7 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _runtime_db_path(db_path: str | Path | None = None) -> Path | None:
+def _runtime_db_path(db_path: str | Path | None = None) -> Path:
     if db_path is not None:
         candidate = Path(db_path).expanduser()
     else:
@@ -84,29 +88,24 @@ def cache_key(namespace: str, key_parts: Any, *, version: str = "v1", signature:
     return hashlib.sha256(_json_dumps(payload).encode("utf-8")).hexdigest()
 
 
-def _hot_get(cache_id: str, *, ttl_seconds: int | None) -> RuntimeCacheResult | None:
-    row = _HOT_CACHE.get(cache_id)
-    if not row:
+def _hot_get(key, *, ttl_seconds):
+    row = _HOT_CACHE.get(key)
+    if row is None:
         return None
-    created_at = float(row.get("created_monotonic", 0.0) or 0.0)
-    if ttl_seconds and ttl_seconds > 0 and created_at and time.monotonic() - created_at > ttl_seconds:
-        _HOT_CACHE.pop(cache_id, None)
+    if ttl_seconds and ttl_seconds > 0 and time.monotonic() - row["created"] >= ttl_seconds:
         return None
-    return RuntimeCacheResult(value=row.get("value"), hit=True, source="hot")
+    return RuntimeCacheResult(deepcopy(row["value"]), True, "hot")
 
 
-def _hot_set(cache_id: str, value: Any, *, namespace: str) -> None:
+def _hot_set(key, value, *, namespace, lifetime, age=0):
     with _HOT_CACHE_LOCK:
-        if len(_HOT_CACHE) >= _HOT_CACHE_MAX_ENTRIES:
-            oldest_key = min(_HOT_CACHE, key=lambda item: float(_HOT_CACHE[item].get("accessed_monotonic", 0.0) or 0.0))
-            _HOT_CACHE.pop(oldest_key, None)
-        now_monotonic = time.monotonic()
-        _HOT_CACHE[cache_id] = {
-            "namespace": namespace,
-            "value": value,
-            "created_monotonic": now_monotonic,
-            "accessed_monotonic": now_monotonic,
-        }
+        _HOT_CACHE[key] = {"namespace": namespace, "value": value,
+                           "created": time.monotonic() - age, "lifetime": lifetime}
+
+
+def _hot_key(cache_id, db_path):
+    # The same process can host independent runtimes, including staging and tests.
+    return (_runtime_db_path(db_path).absolute(), cache_id)
 
 
 def _ensure_table(conn: sqlite3.Connection) -> None:
@@ -162,42 +161,41 @@ def get_json(
     with latency_span("nullion.cache.get", namespace=namespace, persistent=persistent):
         started = time.perf_counter()
         cache_id = cache_key(namespace, key_parts, version=version, signature=signature)
+        hot_key = _hot_key(cache_id, db_path)
         with _HOT_CACHE_LOCK:
-            hot = _hot_get(cache_id, ttl_seconds=ttl_seconds)
+            hot = _hot_get(hot_key, ttl_seconds=ttl_seconds)
             if hot is not None:
                 return RuntimeCacheResult(hot.value, True, hot.source, (time.perf_counter() - started) * 1000)
         if not persistent:
             return RuntimeCacheResult(None, False, "miss", (time.perf_counter() - started) * 1000)
         target = _runtime_db_path(db_path)
-        if target is None:
-            return RuntimeCacheResult(None, False, "miss", (time.perf_counter() - started) * 1000)
         try:
             with sqlite_connection(str(target), timeout=1) as conn:
                 _ensure_table(conn)
                 row = conn.execute(
-                    f"SELECT value_json, expires_at FROM {_CACHE_TABLE} WHERE cache_id = ?",
+                    f"SELECT value_json, expires_at, updated_at FROM {_CACHE_TABLE} WHERE cache_id = ?",
                     (cache_id,),
                 ).fetchone()
                 if row is None:
                     return RuntimeCacheResult(None, False, "miss", (time.perf_counter() - started) * 1000)
-                expires_at = row[1]
-                if expires_at:
-                    try:
-                        expires = datetime.fromisoformat(str(expires_at))
-                        if expires.tzinfo is None:
-                            expires = expires.replace(tzinfo=UTC)
-                        if expires <= _now():
-                            conn.execute(f"DELETE FROM {_CACHE_TABLE} WHERE cache_id = ?", (cache_id,))
-                            return RuntimeCacheResult(None, False, "expired", (time.perf_counter() - started) * 1000)
-                    except ValueError:
-                        conn.execute(f"DELETE FROM {_CACHE_TABLE} WHERE cache_id = ?", (cache_id,))
-                        return RuntimeCacheResult(None, False, "invalid", (time.perf_counter() - started) * 1000)
+                now = _now()
+                try:
+                    updated = datetime.fromisoformat(row[2])
+                    age = max(0, (now - (updated if updated.tzinfo else updated.replace(tzinfo=UTC))).total_seconds())
+                    lifetime = float("inf")
+                    if row[1]:
+                        expires = datetime.fromisoformat(row[1])
+                        lifetime = ((expires if expires.tzinfo else expires.replace(tzinfo=UTC)) - now).total_seconds()
+                except (TypeError, ValueError):
+                    return RuntimeCacheResult(None, False, "invalid", (time.perf_counter() - started) * 1000)
+                if lifetime <= 0 or (ttl_seconds and ttl_seconds > 0 and age >= ttl_seconds):
+                    return RuntimeCacheResult(None, False, "expired", (time.perf_counter() - started) * 1000)
                 value = json.loads(str(row[0]))
                 conn.execute(
                     f"UPDATE {_CACHE_TABLE} SET accessed_at = ?, hit_count = hit_count + 1 WHERE cache_id = ?",
                     (_now().isoformat(), cache_id),
                 )
-                _hot_set(cache_id, value, namespace=namespace)
+                _hot_set(hot_key, deepcopy(value), namespace=namespace, lifetime=lifetime, age=age)
                 return RuntimeCacheResult(value, True, "persistent", (time.perf_counter() - started) * 1000)
         except Exception:
             logger.debug("runtime cache get failed namespace=%s", namespace, exc_info=True)
@@ -219,12 +217,11 @@ def set_json(
     with latency_span("nullion.cache.set", namespace=namespace, persistent=persistent):
         cache_id = cache_key(namespace, key_parts, version=version, signature=signature)
         safe_value = _json_safe(value)
-        _hot_set(cache_id, safe_value, namespace=namespace)
+        _hot_set(_hot_key(cache_id, db_path), safe_value, namespace=namespace,
+                 lifetime=ttl_seconds if ttl_seconds and ttl_seconds > 0 else float("inf"))
         if not persistent:
             return
         target = _runtime_db_path(db_path)
-        if target is None:
-            return
         now = _now()
         expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat() if ttl_seconds and ttl_seconds > 0 else None
         try:
@@ -255,7 +252,7 @@ def set_json(
                     cache_id,
                     namespace,
                     version,
-                    _json_dumps(key_parts),
+                    _json_dumps(cache_id if namespace.startswith("stable_context.") else key_parts),
                     _json_dumps(signature) if signature is not None else None,
                     _json_dumps(safe_value),
                     cache_id,
@@ -272,41 +269,160 @@ def set_json(
 
 
 def invalidate_namespace(namespace: str, *, db_path: str | Path | None = None) -> None:
-    with _HOT_CACHE_LOCK:
-        for cache_id, row in list(_HOT_CACHE.items()):
-            if row.get("namespace") == namespace:
-                _HOT_CACHE.pop(cache_id, None)
-    target = _runtime_db_path(db_path)
-    if target is None or not target.exists():
-        return
-    try:
-        with sqlite_connection(str(target), timeout=1) as conn:
-            _ensure_table(conn)
-            conn.execute(f"DELETE FROM {_CACHE_TABLE} WHERE namespace = ?", (namespace,))
-    except Exception:
-        logger.debug("runtime cache namespace invalidation failed namespace=%s", namespace, exc_info=True)
+    _invalidate(namespace, db_path, nested=False)
 
 
 def invalidate_prefix(prefix: str, *, db_path: str | Path | None = None) -> None:
-    with _HOT_CACHE_LOCK:
-        for cache_id, row in list(_HOT_CACHE.items()):
-            namespace = str(row.get("namespace") or "")
-            if namespace == prefix or namespace.startswith(prefix + "."):
-                _HOT_CACHE.pop(cache_id, None)
+    _invalidate(prefix, db_path, nested=True)
+
+
+def _invalidate(namespace, db_path, *, nested):
     target = _runtime_db_path(db_path)
-    if target is None or not target.exists():
+    scope = target.absolute() if db_path is not None else None
+    with _HOT_CACHE_LOCK:
+        for key, row in list(_HOT_CACHE.items()):
+            if scope is not None and key[0] != scope:
+                continue
+            name = row["namespace"]
+            if name == namespace or (nested and name.startswith(namespace + ".")):
+                _HOT_CACHE.pop(key, None)
+    if not target.exists():
         return
     try:
         with sqlite_connection(str(target), timeout=1) as conn:
             _ensure_table(conn)
-            conn.execute(
-                f"DELETE FROM {_CACHE_TABLE} WHERE namespace = ? OR namespace LIKE ?",
-                (prefix, f"{prefix}.%"),
-            )
+            where = "namespace = ?"
+            args = [namespace]
+            if nested:
+                where += " OR instr(namespace, ?) = 1"
+                args.append(namespace + ".")
+            conn.execute(f"DELETE FROM {_CACHE_TABLE} WHERE {where}", args)
     except Exception:
-        logger.debug("runtime cache prefix invalidation failed prefix=%s", prefix, exc_info=True)
+        logger.debug("runtime cache invalidation failed namespace=%s", namespace, exc_info=True)
 
 
 def clear_hot_cache() -> None:
     with _HOT_CACHE_LOCK:
         _HOT_CACHE.clear()
+
+
+def prompt_settings_signature(settings: object | None) -> tuple[object, ...]:
+    if settings is None:
+        return ("none",)
+    model = getattr(settings, "model", None)
+    provider_bindings = tuple(
+        sorted(
+            (
+                str(getattr(binding, "capability", "") or ""),
+                str(getattr(binding, "provider", "") or ""),
+            )
+            for binding in (getattr(settings, "provider_bindings", ()) or ())
+        )
+    )
+    return (
+        tuple(getattr(settings, "enabled_plugins", ()) or ()),
+        provider_bindings,
+        tuple(getattr(settings, "enabled_skill_packs", ()) or ()),
+        str(getattr(settings, "workspace_root", "") or ""),
+        tuple(getattr(settings, "allowed_roots", ()) or ()),
+        str(getattr(settings, "web_session_allow_duration", "") or ""),
+        str(getattr(model, "provider", "") or ""),
+        str(getattr(model, "openai_model", "") or ""),
+        str(getattr(model, "anthropic_model", "") or ""),
+        str(getattr(model, "openai_base_url", "") or ""),
+        str(getattr(model, "reasoning_effort", "") or ""),
+        bool(str(getattr(model, "openai_api_key", "") or "").strip()),
+        bool(str(getattr(model, "anthropic_api_key", "") or "").strip()),
+        bool(str(getattr(model, "codex_refresh_token", "") or "").strip()),
+        *(getattr(settings, flag, None) for flag in (
+            "web_access_enabled", "web_search_enabled", "terminal_access_enabled", "image_generation_enabled")),
+    )
+
+
+def registry_cached(build):
+    """Cache immutable projections only for versioned registries with identity semantics."""
+    @cached(cache=TTLCache(maxsize=32, ttl=60), lock=_HOT_CACHE_LOCK)
+    def project(registry_ref, revision):
+        return build(registry_ref())
+
+    @wraps(build)
+    def resolve(registry):
+        revision = getattr(registry, "registry_revision", None)
+        if type(revision) is not int or type(registry).__eq__ is not object.__eq__:
+            return build(registry)
+        try:
+            identity = ref(registry)
+            hash(identity)
+        except TypeError:
+            return build(registry)
+        return project(identity, revision)
+
+    resolve.cache_clear = project.cache_clear
+    return resolve
+
+
+def registered_tool_discovery_contracts(specs) -> list[dict[str, object]]:
+    """Small opt-in capability facts, projected from authoritative tool schemas."""
+    contracts = []
+    for spec in specs:
+        selected = getattr(spec, "discovery_parameters", ()) or ()
+        schema = getattr(spec, "input_schema", None)
+        if not selected or not isinstance(schema, dict):
+            continue
+        properties = schema.get("properties", {})
+        if not isinstance(properties, dict):
+            continue
+        parameters = {}
+        for name in selected:
+            prop = properties.get(name)
+            if not isinstance(prop, dict):
+                continue
+            # No nested schemas, arbitrary connector payloads or credentials.
+            facts = {key: prop[key] for key in
+                     ("type", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "default")
+                     if key in prop and type(prop[key]) in {str, int, float, bool}}
+            if facts:
+                parameters[name] = facts
+        if parameters:
+            contracts.append({"tool_name": spec.name,
+                "description": str(getattr(spec, "description", ""))[:240],
+                "capability_tags": list(getattr(spec, "capability_tags", ()) or ()),
+                "parameters": parameters,
+                "required_parameters": list(schema.get("required", ()))})
+    return contracts
+
+
+@registry_cached
+def tool_registry_signature(tool_registry):
+    """Share a digest of available tools, approval metadata and opt-in discovery fields."""
+    try:
+        definitions = tool_registry.list_tool_definitions()
+    except Exception:
+        try:
+            specs = tool_registry.list_specs()
+            definitions = [
+                {
+                    "name": getattr(spec, "name", ""),
+                    "description": getattr(spec, "description", ""),
+                    "capability_tags": tuple(getattr(spec, "capability_tags", ()) or ()),
+                    "side_effect_class": getattr(
+                        getattr(spec, "side_effect_class", None),
+                        "value",
+                        "",
+                    ),
+                    "risk_level": getattr(
+                        getattr(spec, "risk_level", None),
+                        "value",
+                        "",
+                    ),
+                    "requires_approval": bool(getattr(spec, "requires_approval", False)),
+                }
+                for spec in specs
+            ]
+        except Exception:
+            return (type(tool_registry).__name__, "unavailable")
+    try:
+        discovery_contracts = registered_tool_discovery_contracts(tool_registry.list_specs())
+    except (AttributeError, TypeError):
+        discovery_contracts = []
+    return cache_key("tool_schema", (definitions, discovery_contracts))

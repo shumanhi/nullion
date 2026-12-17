@@ -26,3 +26,11 @@ def sqlite_connection(*args: Any, **kwargs: Any) -> Iterator[sqlite3.Connection]
             yield transaction
     finally:
         connection.close()
+
+
+def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None

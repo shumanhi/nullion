@@ -25,7 +25,7 @@ async def test_delegated_report_preserves_findings_after_unsubstantiated_critiqu
     from nullion.task_queue import TaskRecord,TaskGroup,TaskRegistry,TaskStatus,TaskPriority,TaskResult
     from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass,ToolResult
     from nullion.result_aggregator import ResultAggregator
-    from nullion.telegram_app import _send_operator_telegram_message
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     from nullion.artifacts import artifact_path_for_generated_workspace_file
     runtime=setup_runtime(tmp_path,monkeypatch);registry=ToolRegistry();reads=[]
     monkeypatch.delenv('NULLION_DEEP_AGENTS_MODEL',raising=False)
@@ -75,7 +75,7 @@ async def test_delegated_report_preserves_findings_after_unsubstantiated_critiqu
     tasks=TaskRegistry();await tasks.add_group(group);deliveries,_=telegram_boundary(monkeypatch)
     async def deliver(conversation,text,**kw):
         if kw.get('is_status'):return True
-        receipt=await _send_operator_telegram_message('fixture-token','2222',
+        receipt=await _send_operator_telegram_delivery('fixture-token','2222',
             'MEDIA:'+text if kw.get('is_artifact') else text,principal_id=conversation)
         runtime.store.add_conversation_event({'event_type':'conversation.chat_turn','conversation_id':conversation,
             'created_at':datetime.now(UTC).isoformat(),'assistant_reply':text})
@@ -95,7 +95,7 @@ async def test_delegated_upload_failure_never_announces_complete_delivery(tmp_pa
     from nullion.task_queue import TaskRecord,TaskGroup,TaskRegistry,TaskStatus,TaskPriority,TaskResult
     from nullion.result_aggregator import ResultAggregator
     from nullion.mini_agent_runner import ProgressUpdate
-    from nullion.telegram_app import _send_operator_telegram_message
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     from nullion.artifacts import artifact_path_for_generated_workspace_file
     runtime=setup_runtime(tmp_path,monkeypatch);deliveries,_=telegram_boundary(monkeypatch)
     paths=[];tasks=[]
@@ -112,7 +112,7 @@ async def test_delegated_upload_failure_never_announces_complete_delivery(tmp_pa
         order.append(('file' if kw.get('is_artifact') else 'text',text))
         if kw.get('is_artifact') and text==paths[1]:return False
         payload='MEDIA:'+text if kw.get('is_artifact') else text
-        return await _send_operator_telegram_message('fixture-token','2222',payload,principal_id=conversation)
+        return await _send_operator_telegram_delivery('fixture-token','2222',payload,principal_id=conversation)
     aggregator=ResultAggregator(deliver_fn=deliver,task_registry=registry,min_progress_interval_s=0)
     await aggregator._handle(ProgressUpdate(agent_id='agent',task_id='file-1',group_id='uploads',kind='task_complete'))
     assert [kind for kind,_ in order]==['file','file','text']
@@ -136,7 +136,7 @@ async def test_scheduled_deep_agent_optional_image_failure_repairs_and_delivers_
     from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass,_build_spreadsheet_create_handler
     from nullion.artifacts import artifact_path_for_generated_workspace_file
     from nullion.result_aggregator import ResultAggregator
-    from nullion.telegram_app import _send_operator_telegram_message
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     runtime=setup_runtime(tmp_path,monkeypatch);monkeypatch.delenv('NULLION_DEEP_AGENTS_MODEL',raising=False)
     output=artifact_path_for_generated_workspace_file(principal_id='telegram:2222',suffix='.xlsx',stem='verified')
     registry=ToolRegistry(filesystem_allowed_roots=[tmp_path]);native=_build_spreadsheet_create_handler(tmp_path,allowed_roots=[tmp_path]);executed=[]
@@ -173,7 +173,7 @@ async def test_scheduled_deep_agent_optional_image_failure_repairs_and_delivers_
     tasks=TaskRegistry();await tasks.add_group(group);deliveries,_=telegram_boundary(monkeypatch)
     async def deliver(conversation,text,**kw):
         if kw.get('is_status'):return True
-        return await _send_operator_telegram_message('fixture-token','2222',
+        return await _send_operator_telegram_delivery('fixture-token','2222',
             'MEDIA:'+text if kw.get('is_artifact') else text,principal_id=conversation)
     class SummaryModel:
         def create(self,**kw):

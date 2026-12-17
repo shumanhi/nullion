@@ -4,9 +4,13 @@ This is part of the existing producer call, not a separate reviewer, intent
 classifier or permission grant.
 """
 from dataclasses import dataclass
+from typing import Annotated, Literal
+from typing_extensions import TypedDict
+from pydantic import StringConstraints, TypeAdapter, ValidationError
 from pathlib import Path
 from contextlib import contextmanager
 from contextvars import ContextVar
+import re
 
 _ACTION_REVIEWER = ContextVar("nullion_action_reviewer", default=None)
 REVIEW_INSPECTION_MAX_WINDOWS = 128
@@ -90,11 +94,8 @@ def selected_file_versions(artifacts):
             # no additional work.
             digest = None
             if source.is_file():
-                hasher = hashlib.sha256()
                 with source.open('rb') as stream:
-                    for block in iter(lambda: stream.read(1024 * 1024), b''):
-                        hasher.update(block)
-                digest = hasher.hexdigest()
+                    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
             files.append((str(name), stat.st_size, stat.st_mtime_ns, digest))
         except (OSError, ValueError, TypeError):
             files.append((str(name), None, None))
@@ -221,7 +222,8 @@ def compact_evidence_value(value, *, max_chars):
                             'provider_id', 'date', 'dateTime', 'next_page_token', 'inventory_version',
                             'invocation_id', 'task_id', 'frame_id', 'approval_id', 'request_id', 'artifact_id',
                             'cursor', 'next_cursor', 'path', 'artifact_path', 'output_path', 'sha256', 'timezone',
-                            'artifact_paths', 'source_urls', 'urls', 'task_ids', 'approval_ids', 'request_ids'}:
+                            'artifact_paths', 'source_urls', 'urls', 'task_ids', 'approval_ids', 'request_ids',
+                            'source_record_id', 'source_thread_id', 'source_pointer', 'also_observed_in'}:
                         return item
                     if len(item) <= text_cap:
                         return item
@@ -254,13 +256,13 @@ def review_response_schema(schema, *, inspection_invocation_ids=()):
     inspection = {"type": "object", "additionalProperties": False,
         "required": ["disposition", "evidence_requests"],
         "properties": {"disposition": {"const": "inspect_evidence"},
-            "evidence_requests": {"type": "array", "minItems": 1, "maxItems": REVIEW_INSPECTION_MAX_WINDOWS,
-                "items": {"type": "object", "additionalProperties": False,
+            "evidence_requests": {**INSPECTION_BATCH_SCHEMA,
+                "items": {**INSPECTION_REQUEST_SCHEMA,
                     "required": ["invocation_id", "json_pointer", "offset", "length"],
                     "properties": {"invocation_id": {"enum": identities},
-                        "json_pointer": {"type": "string", "maxLength": 1024, "pattern": "^(/|$)"},
-                        "offset": {"type": "integer", "minimum": 0},
-                        "length": {"type": "integer", "minimum": 1, "maximum": REVIEW_INSPECTION_MAX_WINDOW_CHARS}}}}}}
+                        **{key: {name: value for name, value in field.items() if name != "default"}
+                           for key, field in INSPECTION_REQUEST_SCHEMA["properties"].items()
+                           if key in {"json_pointer", "offset", "length"}}}}}}}
     return {"oneOf": [schema, inspection]}
 
 
@@ -277,6 +279,28 @@ def cursor_page_evidence(*, scope, cursor, next_cursor, result_count):
         raise ValueError("Invalid source page count")
     return {"type": "cursor_page", "scope_id": fingerprint(scope), "cursor": token(cursor),
             "next_cursor": token(next_cursor), "result_count": result_count}
+
+
+def native_read_page_request(result):
+    """Return the adapter-owned next arguments for a successful native page."""
+    from collections.abc import Mapping
+
+    output = result.output
+    requirements = result.response_requirements or {}
+    if (result.status != 'completed' or result.error or not isinstance(output, Mapping)
+            or any(requirements.get(key) for key in ('_retained_observation', '_native_reused_observation'))):
+        return None
+    page = output.get('source_pagination')
+    step = output.get('next_page_request')
+    if (not isinstance(page, Mapping) or page.get('type') != 'cursor_page'
+            or not isinstance(page.get('scope_id'), str) or not page['scope_id']
+            or not isinstance(step, Mapping) or step.get('tool_name', result.tool_name) != result.tool_name):
+        return None
+    arguments = step.get('arguments', step)
+    cursor = page.get('next_cursor')
+    if not isinstance(cursor, str) or not cursor or not isinstance(arguments, Mapping) or arguments.get('page_token') != cursor:
+        return None
+    return result.tool_name, dict(arguments), page['scope_id']
 
 
 def source_pagination_summary(results, *, references=None):
@@ -337,55 +361,88 @@ def source_pagination_summary(results, *, references=None):
     return summaries
 
 
-def inspect_review_evidence(requests, *, results, references, visible_ids, _char_budget=REVIEW_INSPECTION_CHAR_BUDGET):
-    """Resolve bounded, typed inspections of already-authorized turn results.
+INSPECTION_REQUEST_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["invocation_id", "json_pointer"],
+    "properties": {
+        "invocation_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "json_pointer": {"type": "string", "maxLength": 1024, "pattern": "^(/|$)"},
+        "contains": {"type": "string", "minLength": 1, "maxLength": 160},
+        "offset": {"type": "integer", "minimum": 0, "default": 0},
+        "length": {"type": "integer", "minimum": 1, "maximum": REVIEW_INSPECTION_MAX_WINDOW_CHARS,
+                   "default": 2000},
+    },
+}
+INSPECTION_BATCH_SCHEMA = {"type": "array", "minItems": 1, "maxItems": REVIEW_INSPECTION_MAX_WINDOWS}
 
-    This never invokes a tool, reads a file, accesses another request or changes
-    state. JSON pointers and character windows refer only to retained output.
-    """
+
+def inspect_review_evidence(requests, *, results, references, visible_ids,
+                            _char_budget=REVIEW_INSPECTION_CHAR_BUDGET, invalid_indexes=None, _redacted=None):
+    """Read visible receipts once. Callers accepting partial batches collect invalid positions."""
     import json
-    from jsonschema import validate
+    from jsonschema import Draft202012Validator, ValidationError
     from nullion.redaction import redact_value
-    validate(requests, {'type':'array','minItems':1,'maxItems':REVIEW_INSPECTION_MAX_WINDOWS,'items':{
-        'type':'object','additionalProperties':False,'required':['invocation_id','json_pointer'],
-        'properties':{'invocation_id':{'type':'string','minLength':1,'maxLength':256},
-            'json_pointer':{'type':'string','maxLength':1024,'pattern':'^(/|$)'},
-            'offset':{'type':'integer','minimum':0},'length':{'type':'integer','minimum':1,'maximum':REVIEW_INSPECTION_MAX_WINDOW_CHARS}}}})
-    by_id={result.invocation_id:result for result in results}
-    remaining=min(RETAINED_INSPECTION_CHAR_BUDGET, _char_budget); inspections=[]
-    for request in requests:
-        reference=request['invocation_id']
+    from nullion.source_json_pointer import resolve_source_pointer
+
+    Draft202012Validator(INSPECTION_BATCH_SCHEMA).validate(requests)
+    validate = Draft202012Validator(INSPECTION_REQUEST_SCHEMA).validate
+    by_id = {result.invocation_id: result for result in results}
+    redacted = {} if _redacted is None else _redacted
+    remaining = min(RETAINED_INSPECTION_CHAR_BUDGET, _char_budget)
+    inspections = []
+
+    def read_window(request):
+        validate(request)
+        reference = request["invocation_id"]
         if reference not in visible_ids:
-            raise ValueError('Inspection must reference visible current-turn evidence')
-        identity=references.get(reference,reference)
+            raise ValueError("Inspection must reference visible current-turn evidence")
+        identity = references.get(reference, reference)
         if identity not in by_id:
-            raise ValueError('Inspection evidence is not retained by this request')
-        value=redact_value(by_id[identity].output)
-        pointer=request['json_pointer']
-        for encoded in pointer.split('/')[1:] if pointer else ():
-            key=encoded.replace('~1','/').replace('~0','~')
-            if isinstance(value,dict) and key in value:
-                value=value[key]
-            elif (isinstance(value,list) and key.isascii() and key.isdecimal()
-                    and (key=='0' or not key.startswith('0')) and int(key)<len(value)):
-                value=value[int(key)]
-            else:
-                raise ValueError('Inspection pointer does not identify retained evidence')
-        encoded=value if isinstance(value,str) else json.dumps(value,ensure_ascii=False,sort_keys=True)
-        offset=request.get('offset',0); length=min(request.get('length',REVIEW_INSPECTION_MAX_WINDOW_CHARS),remaining)
-        if offset>len(encoded):
-            raise ValueError('Inspection window exceeds retained evidence budget')
+            raise ValueError("Inspection evidence is not retained by this request")
+        if identity not in redacted:
+            redacted[identity] = redact_value(by_id[identity].output)
+        pointer = request["json_pointer"]
+        try:
+            value = resolve_source_pointer(redacted[identity], pointer)
+        except (IndexError, KeyError, ValueError):
+            raise ValueError("Inspection pointer does not identify retained evidence") from None
+        encoded = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+        offset = int(request.get("offset", 0))
+        length = min(int(request.get("length", REVIEW_INSPECTION_MAX_WINDOW_CHARS)), remaining)
+        if offset > len(encoded):
+            raise ValueError("Inspection window exceeds retained evidence budget")
         if length<=0:
-            inspections.append({'invocation_id':reference,'json_pointer':pointer,'offset':offset,
+            return {'invocation_id':reference,'json_pointer':pointer,'offset':offset,
                 'total_chars':len(encoded),'shown_chars':0,'complete':False,
-                'inspection_status':'budget_exhausted'})
-            continue
+                'inspection_status':'budget_exhausted'}
+        # Match inside the same redacted representation used for offsets,
+        # paging and field receipts. JSON escapes belong to that window.
+        literal = request.get('contains')
+        encoding = 'text' if isinstance(value, str) else 'json'
+        if literal:
+            needle = literal if encoding == 'text' else json.dumps(literal, ensure_ascii=False)[1:-1]
+            match = re.compile(re.escape(needle), re.IGNORECASE).search(encoded, offset)
+            if match is None:
+                return {'invocation_id':reference,'json_pointer':pointer,'offset':offset,
+                    'total_chars':len(encoded),'shown_chars':0,'complete':False,'encoding':encoding,
+                    'content':'','inspection_status':'no_literal_match'}
+            context = min(length // 3, max(0, length - len(match[0])))
+            offset = max(offset, min(match.start() - context, len(encoded) - length))
         excerpt=encoded[offset:offset+length]
-        inspections.append({'invocation_id':reference,'json_pointer':pointer,'offset':offset,
+        return {'invocation_id':reference,'json_pointer':pointer,'offset':offset,
             'total_chars':len(encoded),'shown_chars':len(excerpt),
-            'complete':offset==0 and len(excerpt)==len(encoded),'encoding':'text' if isinstance(value,str) else 'json',
-            'content':excerpt})
-        remaining-=len(excerpt)
+            'complete':offset==0 and len(excerpt)==len(encoded),'encoding':encoding,
+            'content':excerpt, **({'matched_literal': literal} if literal else {})}
+
+    for index, request in enumerate(requests):
+        try:
+            window = read_window(request)
+        except (ValueError, TypeError, KeyError, ValidationError):
+            if invalid_indexes is None:
+                raise
+            invalid_indexes.add(index)
+            continue
+        remaining -= window["shown_chars"]
+        inspections.append(window)
     return inspections
 
 
@@ -454,6 +511,19 @@ def _coalesce_inspection_windows(entries):
     return selected
 
 
+def shared_evidence_lengths(lengths, max_chars):
+    """Charge smaller inputs at their actual size and share the rest in input order."""
+    sizes = list(lengths)
+    remaining = max(0, max_chars)
+    if sum(sizes) <= remaining:
+        return sizes
+    for position, index in enumerate(sorted(range(len(sizes)), key=sizes.__getitem__)):
+        share = remaining // (len(sizes) - position)
+        sizes[index] = min(sizes[index], share)
+        remaining -= sizes[index]
+    return sizes
+
+
 def retained_review_inspections(cache, *, results, references=None, max_chars=RETAINED_INSPECTION_CHAR_BUDGET,
                                 adjacent_starts=()):
     """Re-read same-request windows only while their complete source is unchanged.
@@ -494,12 +564,7 @@ def retained_review_inspections(cache, *, results, references=None, max_chars=RE
         # Carryover is a preview, not another full source dump. Share its
         # allowance across every retained window so late sources remain visible.
         # The exact offsets and incomplete flags still expose the omitted scope.
-        remaining = budget
-        lengths = {}
-        for position, index in enumerate(sorted(range(len(requests)), key=lambda i: requests[i]['length'])):
-            share = remaining // (len(requests) - position)
-            lengths[index] = min(requests[index]['length'], share)
-            remaining -= lengths[index]
+        lengths = shared_evidence_lengths((row['length'] for row in requests), budget)
         bounded = []
         adjacent_starts = set(adjacent_starts)
         for index, row in enumerate(requests):
@@ -625,6 +690,28 @@ def accepted_setup_only_contract(requirements, results, *, read_tool_names=()):
 
 
 
+_ReceiptText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class _ActionReceipt(TypedDict):
+    type: Literal["action_receipt"]
+    action: _ReceiptText
+    object_type: _ReceiptText
+    summary: _ReceiptText
+
+
+_receipt = TypeAdapter(_ActionReceipt)
+
+
+def structured_action_receipt(receipt):
+    """Require the complete native receipt before summarizing or reusing an uncertain action."""
+    try:
+        _receipt.validate_python(receipt, strict=True)
+    except ValidationError:
+        return False
+    return True
+
+
 def durable_action_receipt(spec, result):
     if spec is None or (spec.side_effect_class.value != 'account_write'
                         and not getattr(spec, 'replay_safe_after_completion', False)):
@@ -634,6 +721,4 @@ def durable_action_receipt(spec, result):
         return False
     if result.status == 'completed':
         return True
-    return receipt.get('type') == 'action_receipt' and all(
-        isinstance(receipt.get(key), str) and receipt[key].strip()
-        for key in ('action', 'object_type', 'summary'))
+    return structured_action_receipt(receipt)

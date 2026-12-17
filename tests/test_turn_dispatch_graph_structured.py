@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import pytest
+from hypothesis import given, strategies as st
 
 from nullion.conversation_runtime import ConversationTurnDisposition
 from nullion.turn_dispatch_graph import (
@@ -22,6 +23,7 @@ class StructuredDispatchModel:
         target_index: int | None = 0,
         target_is_explicit: bool | None = True,
         work_ack_recommended: bool = False,
+        background_reference: str | None = None,
     ) -> None:
         self.relationship = relationship
         self.confidence = confidence
@@ -29,6 +31,7 @@ class StructuredDispatchModel:
         self.target_index = target_index
         self.target_is_explicit = target_is_explicit
         self.work_ack_recommended = work_ack_recommended
+        self.background_reference = background_reference
         self.calls: list[dict[str, object]] = []
 
     def create(self, **kwargs):
@@ -38,6 +41,8 @@ class StructuredDispatchModel:
             "confidence": self.confidence,
             "work_ack_recommended": self.work_ack_recommended,
         }
+        if self.background_reference is not None:
+            payload["background_reference"] = self.background_reference
         if self.effect is not None:
             payload["effect"] = self.effect
         if self.target_index is not None:
@@ -85,7 +90,22 @@ def test_turn_dispatch_waits_only_on_model_structured_follow_up():
     assert decision.reason == "model_structured_follow_up"
     request_payload = json.loads(model.calls[0]["messages"][0]["content"][0]["text"])
     assert request_payload["active_requests"][0]["user_request"] == "https://example.com を .pdf で保存"
-    assert request_payload["allowed_effects"] == ["continue", "revise", "interrupt"]
+    assert request_payload["allowed_effects"] == ["continue", "revise", "interrupt", "background_follow_up"]
+
+
+def test_new_related_result_keeps_typed_parent_without_continuing_its_goal():
+    model = StructuredDispatchModel(relationship="follow_up", effect="background_follow_up",
+                                    background_reference="同じような別の展示")
+    decision = route_turn_dispatch_with_context(
+        "同じような別の展示も探して。",
+        active_turn_ids=("turn-1",),
+        active_turn_texts=("この展示はまだ開催されていますか？",),
+        model_client=model,
+    )
+    assert decision.disposition.value == "background_follow_up"
+    assert decision.dependency_turn_ids == ("turn-1",)
+    assert decision.reason == "model_structured_background_follow_up"
+    assert len(model.calls) == 1
 
 
 def test_turn_dispatch_does_not_attach_generic_compact_reply_without_structured_evidence():
@@ -507,3 +527,71 @@ def test_reasoning_budget_preserves_complete_structured_followup(message):
     idle = route_turn_dispatch_with_context(message, active_turn_ids=(), active_turn_texts=(), model_client=model)
     assert idle.dependency_turn_ids == ()
     assert len(model.calls) == 1, "Idle turns must not enter the relationship classifier"
+
+
+
+@pytest.mark.parametrize("reference", [None, "", "以前の予約"])
+def test_unanchored_background_request_runs_independently_when_reference_is_missing_or_invented(reference):
+    model = StructuredDispatchModel(relationship="follow_up", effect="background_follow_up",
+                                    background_reference=reference)
+    decision = route_turn_dispatch_with_context(
+        "近くの完全菜食レストランを探してください。",
+        active_turn_ids=("turn-1",), active_turn_texts=("以前の予約を確認してください。",), model_client=model,
+    )
+    assert decision.disposition is ConversationTurnDisposition.INDEPENDENT
+    assert not decision.dependency_turn_ids
+    assert len(model.calls) == 1
+
+
+
+
+@given(st.sampled_from(["telegram", "slack", "discord", "web"]), st.integers(1, 4),
+       st.sampled_from(["current", "menu", "stale", "other_workspace", "retired", "no_read"]))
+def test_recent_dispatch_uses_latest_turn_and_one_label_per_branch(surface, count, case):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from nullion.turn_dispatch_choices import completed_browser_dispatch_candidates, dispatch_candidates
+
+    conversation = f"{surface}:123"
+    now = datetime.now(UTC)
+    branches, turns, events = {}, {}, []
+
+    def record(identity, branch, label, *, read=False, reason=None):
+        branches.setdefault(branch, SimpleNamespace(created_from_turn_id=identity, status="active"))
+        turns[identity] = SimpleNamespace(turn_id=identity, branch_id=branch, conversation_id=conversation,
+                                          disposition_reason=reason, user_message=label, parent_turn_id=None)
+        events.append(dict(turn_id=identity, created_at=now.isoformat(), workspace_id="a",
+                           tool_results=[dict(tool_name="browser_read_pages", status="completed")] if read else []))
+
+    for i in range(count):
+        record(str(i), "b", str(i) if i else "展覧会", read=case != "no_read")
+        if case == "stale":
+            events[-1]["created_at"] = (now - timedelta(seconds=601)).isoformat()
+        if case == "other_workspace":
+            events[-1]["workspace_id"] = "b"
+    if case == "retired":
+        branches["b"].status = "cancelled"
+    record("q", "c", "قائمة")
+    parent = str(count - 1)
+    turns["q"].parent_turn_id = parent
+    events[-1]["assistant_reply"] = "فرع"
+    events[-2]["assistant_reply"] = "根"
+    if case == "menu":
+        record("m", "d", "?", reason="dispatch:dispatch_target_clarification")
+    store = SimpleNamespace(get_conversation_turn=turns.get, get_conversation_branch=branches.get,
+        list_recent_conversation_events_after_reset=lambda *args, **kwargs: events[-kwargs["limit"]:])
+    with patch("nullion.connections.workspace_id_for_principal", return_value="a"):
+        result = completed_browser_dispatch_candidates(store, conversation, now=now)
+    from nullion.turn_dispatch_choices import dispatch_candidate_contexts
+    contexts = dispatch_candidate_contexts(store, conversation, (parent, "q"), ())
+    assert [row["last_reply"] for row in contexts] == ["根", "فرع"]
+    turns["q"].parent_turn_id = "absent"
+    turns["absent"] = SimpleNamespace(branch_id="b")
+    assert not dispatch_candidate_contexts(store, conversation, ("absent",), ())[0]["last_reply"]
+    if case in {"current", "menu"}:
+        assert result == (("q", str(count-1)), ("قائمة", "展覧会"))
+    else:
+        assert result == ((), ())
+    assert dispatch_candidates(store, conversation, (str(count-1),), ("展覧会",)) == (
+        (str(count-1), "q"), ("展覧会", "قائمة"))

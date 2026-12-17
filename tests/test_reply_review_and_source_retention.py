@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import pytest
 
-from nullion.agent_orchestrator import _completion_review_request_context, _extract_completion_requirement_contract
+from nullion.agent_turn.reports import _completion_review_request_context
 from nullion.runtime_source_retention import retained_runtime_source_cleanup_result
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolSpec, ToolRiskLevel, ToolSideEffectClass
 

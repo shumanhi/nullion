@@ -11,7 +11,7 @@ def test_cron_runner_preserves_explicit_cancellation_interface():
 
 
 def test_execution_context_is_bound_to_scheduled_runs_only():
-    from nullion.agent_orchestrator import _completion_review_request_context
+    from nullion.agent_turn.reports import _completion_review_request_context
     descriptor = {'current_datetime': '2026-01-01T00:00:00+00:00', 'schedule': '5 * * * *',
         'enabled': True, 'schedule_changes_permitted': False}
     assert _completion_review_request_context({'tool_flow_context': {
@@ -92,7 +92,7 @@ def test_cron_repair_budget_retains_late_check_scope_and_identity():
     assert len(json.dumps(evidence)) < 32000
 
 
-@pytest.mark.parametrize('next_limit', [1, 10])
+@pytest.mark.parametrize('next_limit', [1, 10, 50])
 def test_connector_email_search_exposes_actual_page_coverage(monkeypatch, next_limit):
     from types import SimpleNamespace
     from nullion import tools
@@ -114,7 +114,7 @@ def test_connector_email_search_exposes_actual_page_coverage(monkeypatch, next_l
     continuation=first.output['next_page_request']
     assert continuation=={'tool_name':'email_search','arguments':{
         'query':'期限','limit':10,'provider_id':'selected','page_token':'opaque-next'}}
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context, _compact_tool_output_for_repair
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context, _compact_tool_output_for_repair
     for project in (_compact_tool_output_for_model_context, _compact_tool_output_for_repair):
         assert project('email_search',first.output)['next_page_request']==continuation
     second = handler(tools.ToolInvocation('b', 'email_search', 'web:選択', {'query': '期限', 'limit': next_limit,
@@ -127,7 +127,7 @@ def test_connector_email_search_exposes_actual_page_coverage(monkeypatch, next_l
     coverage = source_pagination_summary([first, second])[0]
     assert coverage['complete'] is True and coverage['linked_result_count'] == 2
     assert second.output['results'][0]['id'] == '二'
-    assert any(row.get('pageToken') == 'opaque-next' for row in calls)
+    assert any(row.get('pageToken') == 'opaque-next' and row.get('maxResults') == next_limit for row in calls)
     assert 'page_token' in tools._email_search_input_schema(supports_pagination=True)['properties']
     assert 'page_token' not in tools._email_search_input_schema()['properties']
 
@@ -154,7 +154,7 @@ def test_structured_checks_preserve_configured_model_and_profile(monkeypatch):
 
 def test_large_scheduler_inventory_stays_structured_and_pageable(monkeypatch):
     import json
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     from nullion.tools import ToolResult
     monkeypatch.setenv('NULLION_MODEL_TOOL_RESULT_MAX_CHARS', '10000')
     rows = [{'id': str(i), 'name': '項目' + str(i), 'enabled': True, 'task': 'Internal task details. ' * 1000,
@@ -170,7 +170,7 @@ def test_large_scheduler_inventory_stays_structured_and_pageable(monkeypatch):
 
 
 def test_review_projection_keeps_nested_record_with_text_receipt_and_source_scope():
-    from nullion.agent_orchestrator import _compact_tool_output_for_repair
+    from nullion.agent_turn.context import _compact_tool_output_for_repair
     output = {'id':'source', 'provider_id':'configured', 'message':{'id':'source','subject':'記録',
         'body':'支払い期限は2026-11-14。金額は41。'},
         'summary':'Read complete', 'evidence_scope':{'message_sent_at':'2026-10-26T10:00:00Z'}}
@@ -182,7 +182,7 @@ def test_review_projection_keeps_nested_record_with_text_receipt_and_source_scop
 
 def test_review_budget_keeps_typed_collections_and_marks_omitted_content():
     import json
-    from nullion.agent_orchestrator import _compact_tool_evidence_for_repair
+    from nullion.agent_turn.context import _compact_tool_evidence_for_repair
     from nullion.tools import ToolResult
     result = ToolResult('record', 'opaque_adapter_read', 'completed', {'result_count':1,
         'results':[{'id':'entry','summary':'記録'*1000,'start':{'dateTime':'2026-11-14T09:00:00Z'}}]})
@@ -205,7 +205,8 @@ def test_scheduler_history_sample_does_not_skip_unseen_page_rows():
 
 
 def test_review_projection_preserves_validated_source_consent():
-    from nullion.agent_orchestrator import _compact_tool_output_for_repair, _completion_review_scope_contract
+    from nullion.agent_turn.context import _compact_tool_output_for_repair
+    from nullion.agent_turn.policy import _completion_review_scope_contract
     from nullion.tools import ToolResult
     output={'message':'Scope updated', 'source_evidence_verified':True, 'connector_source_user_requested':True,
         'source_selection_required':False, 'source_resolution_required':False, 'available_tools':['email_read'],
@@ -221,9 +222,10 @@ def test_review_projection_preserves_validated_source_consent():
 
 def test_explicit_schedule_timezone_is_validated_without_language_routing():
     import pytest
-    from nullion.crons import _validated_schedule_timezone
+    from nullion.crons import _validated_schedule_timezone, preflight_cron_create_schedule
     assert _validated_schedule_timezone(' UTC ')=='UTC'
     assert _validated_schedule_timezone('Asia/Tokyo')=='Asia/Tokyo'
+    preflight_cron_create_schedule('15 12 * * *', True, 'Asia/Tokyo')
     for value in ('',None,17,'Missing/Invalid'):
         with pytest.raises(ValueError):_validated_schedule_timezone(value)
 
@@ -242,7 +244,7 @@ def test_bounded_evidence_never_changes_query_or_date_scope():
 
 def test_review_inventory_retains_every_observed_identity():
     import json
-    from nullion.agent_orchestrator import _compact_tool_evidence_for_repair
+    from nullion.agent_turn.context import _compact_tool_evidence_for_repair
     from nullion.tools import ToolResult
     rows=[{'id':str(i),'name':'記録'+str(i),'selection_index':i+1,'enabled':False,
         'task':'Saved internal instructions. '*200,'schedule_description':'Daily'} for i in range(62)]
@@ -288,7 +290,7 @@ def test_inspection_batches_small_records_within_one_shared_character_budget():
 
 
 def test_large_review_deadline_accounts_for_actual_input_without_slowing_small_turns(monkeypatch):
-    from nullion.agent_orchestrator import _completion_review_request_timeout
+    from nullion.agent_turn.reports import _completion_review_request_timeout
     monkeypatch.delenv('NULLION_COMPLETION_REVIEW_TIMEOUT_SECONDS',raising=False)
     assert _completion_review_request_timeout(1100,request_chars=7000)==20
     assert _completion_review_request_timeout(1100,request_chars=106000)==58

@@ -1,6 +1,6 @@
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from nullion.agent_orchestrator import _completion_review_artifact_text
+from nullion.agent_turn.reports import _completion_review_artifact_text
 from nullion.artifact_evidence import artifact_structure_evidence
 
 

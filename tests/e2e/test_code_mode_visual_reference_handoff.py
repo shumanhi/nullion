@@ -10,24 +10,28 @@ pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Doc
 
 
 def observe_render_counts(monkeypatch):
-    from nullion import agent_orchestrator
+    import nullion.agent_turn.context as turn_context
+    from nullion.agent_turn import execution
+    import nullion.agent_turn.reports as turn_reports
 
     visuals, payloads = [], []
-    render_visual = agent_orchestrator._tool_result_visual_reference_blocks
-    render_payload = agent_orchestrator._tool_result_message_payload
+    render_visual = turn_reports._tool_result_visual_reference_blocks
+    render_payload = turn_context._tool_result_message_payload
 
     def visual(receipt):
         if receipt.tool_name == 'file_read':
             visuals.append(receipt.invocation_id)
         return render_visual(receipt)
 
-    def payload(receipt):
+    def payload(receipt, **kwargs):
         if receipt.tool_name == 'code_mode':
             payloads.append(receipt.invocation_id)
-        return render_payload(receipt)
+        return render_payload(receipt, **kwargs)
 
-    monkeypatch.setattr(agent_orchestrator, '_tool_result_visual_reference_blocks', visual)
-    monkeypatch.setattr(agent_orchestrator, '_tool_result_message_payload', payload)
+    monkeypatch.setattr(turn_reports, '_tool_result_visual_reference_blocks', visual)
+    monkeypatch.setattr(execution, '_tool_result_visual_reference_blocks', visual)
+    monkeypatch.setattr(turn_context, '_tool_result_message_payload', payload)
+    monkeypatch.setattr(execution, '_tool_result_message_payload', payload)
     return visuals, payloads
 
 

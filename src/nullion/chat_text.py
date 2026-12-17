@@ -10,8 +10,11 @@ from __future__ import annotations
 import re
 import json
 from contextvars import ContextVar
-from dataclasses import dataclass
-from functools import wraps
+from dataclasses import dataclass, replace
+from functools import lru_cache, wraps
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 WORKING_ACK_SUMMARY = "On it! Feel free to send other tasks — I can handle multiple at once."
 WORKING_ACK_TEXT = "⌛ " + WORKING_ACK_SUMMARY
@@ -35,6 +38,8 @@ class ReplySection:
     heading: str = ''
     items: tuple[str, ...] = ()
     paragraphs: tuple[str, ...] = ()
+    lines: tuple[str, ...] = ()
+    unordered: bool = False  # Supporting facts are neither steps nor selectable options.
 
 
 @dataclass(frozen=True)
@@ -203,11 +208,19 @@ def report_delivery_context(*, artifact_delivery_required: bool = False) -> dict
     return {'delivery_role': 'artifact_summary' if artifact_delivery_required else 'standalone_report'}
 
 
-def report_presentation_instructions() -> str:
-    """Same contract for original reports and tools-disabled recovery calls."""
+def report_presentation_instructions(*, artifact_summary: bool = False) -> str:
+    """Shared report guidance for attachment captions and standalone reports."""
+    if artifact_summary:
+        return (
+            'Default to a concise plain-text caption. Honor any explicitly requested chat format or full chat report. '
+            'Carry the main outcome, essential figures, '
+            'material limitations, and any explicitly requested chat details into that caption. Put the '
+            'complete report and its source references in the requested artifact. Use exact, available '
+            'public links for any sources cited in the caption. Keep required facts and numbered consent '
+            'choices visible. Use the native file receipt to attach the artifact.'
+        )
     return (
         'For the final chat report, use the shared report message contract below. '
-        + REPORT_REVIEW_GUIDANCE +
         'Default to compact, with actionable findings first and secondary/history/optional findings '
         'grouped compactly afterward. Use inline only for short groups; use lists for readable separate entries. '
         'Use one short overview sentence and one concise outcome line per item. Put each outcome in summary; keep every requested field, '
@@ -219,9 +232,11 @@ def report_presentation_instructions() -> str:
         'Sources are user-facing provenance: put a short identifying label in label and the exact available '
         'public source URL in url. Keep direct links for recommended or compared options; a source name '
         'alone is not a clickable reference. Never invent a URL. Native records without a public URL remain labels. '
-        'Include sender, subject and received date when requested or necessary to identify that record, '
-        'using a short identifying subject unless the exact full title is requested; '
-        'when source records already supply a compact label, reuse that label rather than its '
+        'The renderer appends each source label automatically. When requested or needed, put sender, subject and received date '
+        'once in sources[].label only. Use a short subject unless the exact full title is requested. '
+        'Use item.source_ids to attach the label. Keep title, summary and required_details focused on '
+        'the finding and its exceptions. Never restate the source label there. '
+        'When source records already supply a compact label, reuse that label rather than its '
         'expanded_label. expanded_label may retain the full optional title, but never copy '
         'optional expanded titles into label or item details for compact output. '
         'Reuse source ids for the same source. '
@@ -324,15 +339,29 @@ def render_report_message(value: dict, *, diagnostics=None, preferences=None, fa
         items = []
         for item in section['items']:
             title = item['title'].strip(); summary = item['summary'].strip()
-            text = title + (' — ' if title and summary else '') + summary
             details = list(item['required_details']) + (item['extra_details'] if detailed else [])
-            text = ' '.join(part.strip() for part in [text, *details] if part and part.strip())
+            fields = [part.strip() for part in (title, summary, *details)]
             labels = []
             for ident in item['source_ids']:
                 if ident in used_sources: continue
                 source = sources[ident]
-                labels.append(_report_source_label(source, detailed))
+                label = _report_source_label(source, detailed)
+                if label in labels:
+                    used_sources.add(ident)
+                    continue
+                raw = source['label']
+                for index, field in enumerate(fields):
+                    if raw and field == raw:
+                        fields[index] = label
+                        break
+                    if raw and f'({raw})' in field:
+                        fields[index] = field.replace(f'({raw})', f'({label})', 1)
+                        break
+                else:
+                    labels.append(label)
                 used_sources.add(ident)
+            heading = ' — '.join(filter(None, fields[:2]))
+            text = ' '.join(filter(None, [heading, *fields[2:]]))
             if labels: text += ' (' + '; '.join(labels) + ')'
             items.append(text)
         inline = section['layout'] == 'inline' and not detailed
@@ -425,8 +454,50 @@ def _presentation_preferences(preferences=None):
     return presentation_policy(load_preferences())
 
 
-def render_tool_user_choice(output):
-    """Render the existing typed tool pause through the shared message contract."""
+class PresentUserChoices(BaseModel):
+    """Present an interactive choice and wait for the user.
+
+    Pause for necessary decisions. Use a question and unnumbered options
+    so the user can reply by number. Put findings before this call. Send no
+    other tool with it. Optional preferences belong after the answer.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    options: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]] = (
+        Field(min_length=2, max_length=8)
+    )
+
+    def user_message(self) -> UserMessage:
+        from nullion.workflow_reasoning import option_label
+
+        labels = tuple(option_label(option) for option in self.options)
+        if any(not label for label in labels) or len(set(labels)) != len(labels):
+            raise ValueError("Choice labels must be nonempty and distinct")
+        return UserMessage(paragraphs=(self.question,), choices=labels)
+
+
+@lru_cache(maxsize=1)
+def present_user_choices_definition():
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    definition = convert_to_openai_tool(PresentUserChoices)["function"]
+    return {"name": definition["name"], "description": definition["description"],
+            "input_schema": definition["parameters"]}
+
+
+def render_choice_reply(answer, payload, *, render_paragraphs=None):
+    """Use the same labels for display and numeric continuation."""
+    menu = PresentUserChoices.model_validate(payload).user_message()
+    if answer:
+        menu = replace(menu, paragraphs=(answer, *menu.paragraphs))
+    if render_paragraphs is not None:
+        menu = replace(menu, paragraphs=(render_paragraphs("\n\n".join(menu.paragraphs)),))
+    return render_user_message(menu), menu.choices
+
+
+def tool_user_choice(output):
+    """Build a shared message from a valid typed tool pause."""
     if not isinstance(output, dict) or output.get('result_kind') != 'user_choice_required' or output.get('requires_user_choice') is not True:
         return None
     question, options = output.get('user_question'), output.get('recovery_options')
@@ -435,7 +506,14 @@ def render_tool_user_choice(output):
     if any(not isinstance(row, dict) or row.get('number') != index or not isinstance(row.get('label'), str)
            or not row['label'].strip() for index, row in enumerate(options, 1)):
         return None
-    return render_user_message(UserMessage(paragraphs=(question,), choices=tuple(row['label'] for row in options)))
+    footer = output.get('choice_footer')
+    return UserMessage(paragraphs=(question,), choices=tuple(row['label'] for row in options),
+        footer=footer if isinstance(footer, str) else '')
+
+
+def render_tool_user_choice(output):
+    choice = tool_user_choice(output)
+    return render_user_message(choice) if choice is not None else None
 
 
 def render_user_message(message: UserMessage | str, *, preferences=None) -> str:
@@ -459,11 +537,15 @@ def render_user_message(message: UserMessage | str, *, preferences=None) -> str:
         items = list(section.items)
         if structure == 'prose':
             content = '\n\n'.join(items)
-        elif structure == 'numbered' and not message.choices:
+        elif structure == 'numbered' and not message.choices and not section.unordered:
             content = '\n'.join(item_text(item, f'{i}. ') for i, item in enumerate(items, 1))
         else:
             content = '\n'.join(item_text(item, bullet) for item in items)
-        section_groups.append('\n'.join(part for part in (heading(section.heading), content) if part))
+        # A section can carry compact rows without turning each row into a
+        # separate paragraph. Markdown hard breaks preserve rows in Web.
+        line_break = '\n' if markdown == 'plain' else '  \n'
+        rows = line_break.join(part for part in (heading(section.heading), *section.lines) if part)
+        section_groups.append('\n'.join(part for part in (rows, content) if part))
         section_groups.extend(section.paragraphs)
     for index, finding in enumerate(message.findings, 1):
         title = finding.title if markdown == 'plain' else '**' + finding.title + '**'
@@ -543,7 +625,7 @@ def structured_user_message(value: dict, *, diagnostics=None, preferences=None) 
         for section in sections) if valid else ()), preferences=preferences)
 
 
-_ROLE_ICONS = {'email':'✉️', 'calendar':'📅', 'update':'🔔', 'report':'📊',
+_ROLE_ICONS = {'email':'✉️', 'calendar':'📅', 'update':'🔔', 'report':'📊', 'research':'🔎',
                'success':'✅', 'warning':'⚠️', 'error':'❌', 'scheduled':'⏰', 'doctor':'🩺'}
 _ROLE_ICON_PREFIXES = tuple(icon + ' ' for icon in _ROLE_ICONS.values())
 
@@ -629,16 +711,21 @@ def strip_emoji_characters(text: str) -> str:
 
 def transform_markdown_prose(text: str, transform) -> str:
     """Apply presentation cleanup without changing literal Markdown code."""
-    parts = re.split(r"(```[\s\S]*?```|`[^`\n]+`)", text)
-    if len(parts) == 1:
+    from nullion.markdown_tables import markdown_code_spans
+
+    code = markdown_code_spans(text)
+    if not code:
         return transform(text)
-    for index in range(0, len(parts), 2):
-        part = parts[index]
-        if not part.strip():
-            continue
-        leading = part[:len(part) - len(part.lstrip())]
-        trailing = part[len(part.rstrip()):]
-        parts[index] = leading + transform(part).strip() + trailing
+    parts = []
+    cursor = 0
+    for start, stop in [*code, (len(text), len(text))]:
+        prose = text[cursor:start]
+        if prose.strip():
+            leading = prose[:len(prose) - len(prose.lstrip())]
+            trailing = prose[len(prose.rstrip()):]
+            prose = leading + transform(prose).strip() + trailing
+        parts.extend((prose, text[start:stop]))
+        cursor = stop
     return "".join(parts)
 
 
@@ -657,41 +744,18 @@ def _clean_cell(text: str) -> str:
     return " ".join(str(text or "").strip().split())
 
 
-def _split_table_row(line: str) -> list[str] | None:
-    stripped = line.strip()
-    if not (stripped.startswith("|") and stripped.endswith("|")):
-        return None
-    cells = [cell.strip() for cell in stripped[1:-1].split("|")]
-    if len(cells) < 2:
-        return None
-    return cells
-
-
-def _is_separator_row(cells: list[str]) -> bool:
-    for cell in cells:
-        normalized = cell.replace(":", "").replace("-", "").strip()
-        if normalized:
-            return False
-    return any("-" in cell for cell in cells)
-
-
 def _expand_compacted_table_lines(text: str) -> str:
-    lines: list[str] = []
-    in_fence = False
-    for line in str(text).splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-            lines.append(line)
-            continue
-        if in_fence:
-            lines.append(line)
-            continue
-        if "|" not in line or "---" not in line:
-            lines.append(line)
-            continue
-        expanded = re.sub(r"\|\s+(?=\|)", "|\n", line)
-        lines.extend(part for part in expanded.splitlines() if part.strip() != "|")
-    return "\n".join(lines)
+    lines = str(text).splitlines()
+    compact_pattern = r"\|\s+(?=\|)"
+    candidates = {index for index, line in enumerate(lines) if "---" in line and re.search(compact_pattern, line)}
+    if not candidates:
+        return "\n".join(lines)
+    from nullion.markdown_tables import markdown_code_rows
+
+    candidates.difference_update(markdown_code_rows("\n".join(lines)))
+    return "\n".join(part for index, line in enumerate(lines)
+                     for part in (re.sub(compact_pattern, "|\n", line).splitlines()
+                                  if index in candidates else [line]) if part.strip() != "|" or index not in candidates)
 
 
 def _render_table_as_list(header: list[str], rows: list[list[str]]) -> list[str]:
@@ -734,43 +798,16 @@ def render_captured_data_table(headers: tuple[str, str], rows: list[tuple[str, s
 
 def make_markdown_tables_chat_readable(text: str) -> str:
     """Convert Markdown table blocks into wrapped list text for chat delivery."""
-    lines = _expand_compacted_table_lines(str(text)).splitlines()
-    output: list[str] = []
-    index = 0
-    in_fence = False
-    while index < len(lines):
-        line = lines[index]
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
-            output.append(line)
-            index += 1
-            continue
-        if in_fence:
-            output.append(line)
-            index += 1
-            continue
+    text = _expand_compacted_table_lines(str(text))
+    if "|" not in text or "\n" not in text:
+        return text
+    from nullion.markdown_tables import markdown_tables
 
-        header = _split_table_row(line)
-        separator = _split_table_row(lines[index + 1]) if header is not None and index + 1 < len(lines) else None
-        if header is None or separator is None or len(header) != len(separator) or not _is_separator_row(separator):
-            output.append(line)
-            index += 1
-            continue
-
-        rows: list[list[str]] = []
-        index += 2
-        while index < len(lines):
-            row = _split_table_row(lines[index])
-            if row is None:
-                break
-            rows.append(row)
-            index += 1
-        if rows:
-            output.extend(_render_table_as_list(header, rows))
-        else:
-            output.append(line)
-            output.append(lines[index - 1])
-    return "\n".join(output)
+    lines = text.split("\n")
+    for table in reversed(markdown_tables(text, explicit_rows=True)):
+        lines[table.start:table.stop] = _render_table_as_list(
+            list(table.headers), [list(row) for row in table.rows])
+    return "\n".join(lines)
 
 
 __all__ = ['UserMessage','ReplySection','ReplyFinding','ReplyBlock','render_user_message',

@@ -19,7 +19,7 @@ from nullion.tools import ToolInvocation, ToolRegistry
     ('answered','report',True,False,False)])
 def test_validated_answered_record_is_terminal_without_another_model_decision(tmp_path,monkeypatch,
         goal,next_action,valid,nonempty,finished):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT',str(tmp_path/'workspaces'))
     evidence=PageEvidence('operator',BrowserPolicy())
     state=SimpleNamespace(url='https://example.com/',title='記録',
@@ -133,7 +133,7 @@ def test_admin_private_host_permission_is_scoped_to_worker_without_mutating_poli
         with pytest.raises(BrowserPolicyViolation):active.check_url('https://denied.example.test/')
         return {'artifact_paths':[],'report_status':'partial'}
     async def inline(task,**kwargs):return received(task,**kwargs)
-    monkeypatch.setattr('nullion.plugins.browser_plugin.stagehand_adapter.run_stagehand_task',inline)
+    monkeypatch.setattr('nullion.plugins.browser_plugin.adaptive_browser.run_adaptive_browser_task',inline)
     monkeypatch.setattr(worker,'run_isolated_browser_task',received)
     handle=browser_task_handler(lambda:object(),policy)
     result=handle(ToolInvocation('admin','browser_run_task','admin-fixture',{'task':'比較','url':'http://127.0.0.1/local'}))
@@ -309,7 +309,7 @@ def test_control_display_evidence_uses_exact_visible_text(property_name):
 
 
 def test_terminal_report_can_restore_redundant_fields_from_an_exact_capture():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
 
     url = "https://example.com/results"
     text = "選択肢 19:30\n第二候補  20:30\n重複\n重複"
@@ -348,7 +348,7 @@ def test_terminal_report_can_restore_redundant_fields_from_an_exact_capture():
 
 @pytest.mark.parametrize("view", ["disabled", "hidden", "sdk_only"])
 def test_quote_only_report_does_not_repair_from_unavailable_controls_or_sdk_text(view):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
 
     url = "https://example.com/results"
     display = "時間 19:30"
@@ -370,7 +370,6 @@ def test_quote_only_report_does_not_repair_from_unavailable_controls_or_sdk_text
 
 
 def test_isolated_worker_cleanup_does_not_wait_for_abandoned_model_request(tmp_path, monkeypatch):
-    import json
     import subprocess
     import sys
     import threading
@@ -404,7 +403,7 @@ os._exit(0)
     def launch(args, **kwargs):
         return original([sys.executable, str(program), *args[-2:], str(marker)], **kwargs)
     monkeypatch.setattr(worker.subprocess, 'Popen', launch)
-    monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', sys.executable)
+    monkeypatch.setenv('NULLION_BROWSER_WORKER_PYTHON', sys.executable)
     results = []
     failures = []
     def run():
@@ -461,60 +460,27 @@ def test_worker_cancellation_targets_only_its_owned_process_tree(monkeypatch):
     assert calls[-1][1]['timeout'] == 5 and calls[-1][1]['check'] is False
 
 
-def test_installer_environment_is_discovered_per_lane_without_model_calls(tmp_path, monkeypatch):
+def test_browser_worker_reuses_app_environment_without_model_calls(monkeypatch):
+    import sys
+
     from nullion.plugins.browser_plugin.browser_use_adapter import browser_use_available, browser_use_python
-    from nullion.plugins.browser_plugin.stagehand_setup import worker_python
-    monkeypatch.delenv('NULLION_STAGEHAND_PYTHON', raising=False)
-    monkeypatch.setenv('NULLION_HOME', str(tmp_path))
-    installed = worker_python(tmp_path)
-    installed.parent.mkdir(parents=True)
-    installed.write_text('installed interpreter')
-    installed.chmod(0o700)
-    assert browser_use_python() == str(installed)
+
+    monkeypatch.delenv('NULLION_BROWSER_WORKER_PYTHON', raising=False)
+    assert browser_use_python() == sys.executable
     assert browser_use_available()
-    monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', str(tmp_path / 'missing'))
-    assert not browser_use_available(), 'An explicit broken override must not silently change environments'
+    monkeypatch.setenv('NULLION_BROWSER_WORKER_PYTHON', '/missing/nullion-test-python')
+    assert not browser_use_available()
 
 
-def test_setup_installs_only_worker_dependencies_and_validates_browser(tmp_path, monkeypatch):
-    from nullion.plugins.browser_plugin import stagehand_setup as setup
-    calls = []
-    monkeypatch.setattr(setup.subprocess, 'run', lambda args, **kw: calls.append((args, kw)))
-    result = setup.install_worker(tmp_path)
-    assert result == setup.worker_python(tmp_path)
-    assert calls[0][0] == [setup.sys.executable, '-m', 'venv', str(result.parent.parent)]
-    assert all(call[0][0] == str(result) for call in calls[1:])
-    assert any(call[0][2:4] == ['pip', 'check'] for call in calls)
-    assert any(call[0][2:5] == ['playwright', 'install', 'chromium'] for call in calls)
-    assert all(call[1]['check'] and call[1]['timeout'] <= 1200 for call in calls)
-    result.parent.mkdir(parents=True, exist_ok=True)
-    result.write_text('existing')
-    calls.clear()
-    assert setup.install_worker(tmp_path) == result
-    assert all(call[0][0] == str(result) for call in calls), 'Existing worker must be reused'
-
-
-def test_partial_source_delivery_requires_facts_unknowns_and_completed_scope(monkeypatch):
-    from nullion import agent_orchestrator as agent
+def test_partial_source_delivery_requires_observations_and_preserves_disclosures():
     from nullion.source_observation_contract import partial_source_report_disclosures, partial_source_report_reply
     from nullion.tools import ToolResult
     result = ToolResult('observed', 'source_reader', 'completed', {
         'result_kind': 'source_observations', 'report_status': 'partial',
         'observations': [{'value': '$80', 'quote': '$80 Total'}],
         'unknowns': ['表示されていない項目', 'Dato no mostrado']})
-    scope = {'missing_callable_required_tool_names': [], 'unavailable_required_tool_names': [], 'connector_source_unavailable': False}
-    monkeypatch.setattr(agent, '_completion_review_scope_contract', lambda *a, **kw: scope)
-    monkeypatch.setattr(agent, '_scheduler_action_contract_missing', lambda **kw: None)
-    monkeypatch.setattr(agent, '_turn_has_artifact_delivery_contract', lambda state: False)
-    assert not agent._partial_source_report_delivery_ready({}, [result])
     assert partial_source_report_disclosures([result]) == ['表示されていない項目', 'Dato no mostrado']
     assert '$80 Total' in partial_source_report_reply([result],draft={'intro':'','points':[{'evidence_ids':['e0.0'],'detail':'$80 Total','relevance':'Requested price'}],'limitation_ids':['u0']})
-    scope['missing_callable_required_tool_names'] = ['send_receipt']
-    assert not agent._partial_source_report_delivery_ready({}, [result])
-    scope['missing_callable_required_tool_names'] = []
-    monkeypatch.setattr(agent, '_turn_has_artifact_delivery_contract', lambda state: True)
-    monkeypatch.setattr(agent, '_completed_required_artifact_paths_for_turn', lambda *args: [])
-    assert not agent._partial_source_report_delivery_ready({}, [result]), 'Missing required attachment must still be repaired'
     result.output['observations'] = []
     assert not partial_source_report_disclosures([result]), 'Unknowns alone are not a usable result'
 
@@ -546,12 +512,10 @@ def test_blocked_report_retains_exact_disabled_control_evidence_without_inventor
     context=source_answer_context([result])
     assert context['evidence'][0]['value']==detail
     assert context['evidence'][0]['evidence_kind']=='source_blocker'
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    assert _completion_review_evidence_result_is_positive(result), 'Captured closure is a fact, never an inventory result'
-    from nullion.agent_orchestrator import _project_tool_output_for_repair
+    from nullion.agent_turn.context import _project_tool_output_for_repair
     assert _project_tool_output_for_repair('browser_run_task',compact)['observations'][0]['evidence_kind']=='source_blocker'
-    assert not _completion_review_evidence_result_is_positive(type(result)('unquoted','browser_run_task','completed',
-        {**compact,'observations':[]}))
+    unquoted = type(result)('unquoted','browser_run_task','completed',{**compact,'observations':[]})
+    assert not (source_answer_context([unquoted]) or {}).get('evidence')
 
 
 def test_blocked_report_still_rejects_invented_quote_and_keeps_prior_facts():
@@ -584,7 +548,7 @@ def test_blocker_proof_requires_native_capture_provenance(mutation):
 
 
 def test_on_demand_visual_inspection_cannot_write_or_attach_an_extra_file():
-    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserVisualInspection, _register_visual_inspection
+    from tests.browser_sdk_comparison import BrowserVisualInspection, _register_visual_inspection
     with pytest.raises(ValidationError):
         BrowserVisualInspection(file_name='unrequested.png')
     actions = {}
@@ -700,7 +664,7 @@ def test_same_request_does_not_reopen_worker_after_page_capture_stalls(monkeypat
 
 
 def test_browser_snapshot_model_view_keeps_bounded_instructions():
-    from nullion.agent_orchestrator import _compact_browser_snapshot_for_model_context
+    from nullion.agent_turn.context import _compact_browser_snapshot_for_model_context
 
     prerequisites = "空き時間を見るには人数を選択してください。"
     snapshot = {"page_text_excerpt": prerequisites + "A" * 2500, "elements": []}
@@ -710,7 +674,7 @@ def test_browser_snapshot_model_view_keeps_bounded_instructions():
 
 
 def test_partial_report_does_not_finish_with_a_pending_required_control(tmp_path,monkeypatch):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT',str(tmp_path/'workspaces'))
     async def read():
         return {'url':'https://example.com/','text':'Cedar 37','controls':[
@@ -730,7 +694,7 @@ def test_partial_report_does_not_finish_with_a_pending_required_control(tmp_path
 @pytest.mark.parametrize('label', ['選択状態', 'Estado seleccionado', 'الحالة المحددة'])
 @pytest.mark.parametrize('checked', [False, True])
 def test_captured_url_and_control_property_finish_without_page_text_repair(label, checked):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
     from nullion.source_observation_contract import compact_source_observations
     url = 'https://example.com/results?date=2031-04-09&stops=0'
     evidence = PageEvidence('operator', BrowserPolicy())
@@ -781,10 +745,12 @@ def test_native_property_evidence_rejects_mismatches_and_keeps_text_claims_stric
             'source_id':0, 'value':url + ('?invented=1' if mutation == 'wrong_url' else '')}
     assert evidence.retain(BrowserReport(goal_status='answered', next_action='report', observations=[observation])) == 0
     assert evidence.last_rejections and not evidence.observations
+    for name in ("control_index", "control_property"):
+        assert evidence.last_rejections[-1].get(name) == observation.get(name)
 
 
 def test_page_read_keeps_exact_data_for_one_step_and_only_capture_id_in_history():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _page_state_action_result
+    from tests.browser_sdk_comparison import _page_state_action_result
 
     state = {'source_id': 0, 'text_lines': [{'index': 10, 'text': 'Verified 37'}]}
     result = _page_state_action_result(state, lambda **fields: SimpleNamespace(**fields))
@@ -796,7 +762,7 @@ def test_page_read_keeps_exact_data_for_one_step_and_only_capture_id_in_history(
 
 
 def test_implicit_repair_feedback_does_not_repeat_a_select_catalog():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _page_state_action_result
+    from tests.browser_sdk_comparison import _page_state_action_result
     import json
 
     control = {"control_index": 0, "tag": "SELECT", "text": "A B C",
@@ -812,7 +778,7 @@ def test_implicit_repair_feedback_does_not_repeat_a_select_catalog():
 
 
 def test_interaction_stall_resets_for_same_url_state_and_new_findings():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _BrowserStepProgress
+    from tests.browser_sdk_comparison import _BrowserStepProgress
 
     guard = _BrowserStepProgress()
     page = {'url': 'https://example.test/details', 'text': '確認',

@@ -22,6 +22,8 @@ class SuspendedTurn:
     group_id: str | None = None
     agent_id: str | None = None
     resume_token: dict[str, Any] | None = None
+    delegated_group: dict[str, Any] | None = None
+    group_revision: int = 0
 
 
 __all__ = ["SuspendedTurn"]

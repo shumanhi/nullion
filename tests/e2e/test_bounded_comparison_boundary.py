@@ -105,8 +105,8 @@ def test_comparison_finishes_useful_scope_but_checks_material_challengers(tmp_pa
                 assessment = {'conclusion': 'comparison', 'coverage_sufficient': True, 'scope_matches_request': True,
                     'discovery_evidence_invocation_ids': ctx['discovery_invocation_ids'],
                     'match_evidence_invocation_ids': [choice, benchmark], 'candidates': rows,
-                    'constraints': [{'constraint': c, 'verified': True, 'evidence_invocation_ids': [choice, benchmark]}
-                        for c in ctx['plan']['constraints']]}
+                    'constraints': [{'constraint_id': row['constraint_id'], 'verified': True,
+                        'evidence_invocation_ids': [choice, benchmark]} for row in ctx['constraint_definitions']]}
                 if mode != 'exhaustive':
                     assessment['comparison_scope'] = {'claim_extent': 'verified_options',
                         'scope_disclosed': mode != 'wording' or self.reviews > 1,

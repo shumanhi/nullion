@@ -2,58 +2,61 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Annotated, Literal, get_args
 
-ROLES = ("file", "embedded_html", "linked_html", "source_image", "derived_image")
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
+
+DeliveryRole = Literal["file", "embedded_html", "linked_html", "source_image", "derived_image"]
+ROLES = get_args(DeliveryRole)
 IMAGE_ROLES = frozenset({"source_image", "derived_image"})
 DERIVED_IMAGE_TOOLS = frozenset({"image_render", "image_generate", "image_edit"})
 
 
+class _Deliverable(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    role: DeliveryRole
+    extension: Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True,
+        pattern=r"^(\.[a-zA-Z0-9]{1,16})?$")]
+    required: bool = True
+
+    @model_validator(mode="after")
+    def compatible_format(self):
+        from nullion.attachment_format_graph import VALID_ATTACHMENT_EXTENSIONS
+        from nullion.response_fulfillment_contract import IMAGE_ATTACHMENT_EXTENSIONS
+
+        if self.extension == ".htm":
+            self.extension = ".html"
+        if self.role in IMAGE_ROLES:
+            valid = not self.extension or self.extension in IMAGE_ATTACHMENT_EXTENSIONS
+        elif self.role in {"embedded_html", "linked_html"}:
+            valid = self.extension == ".html"
+        else:
+            valid = self.extension in VALID_ATTACHMENT_EXTENSIONS
+        if not valid:
+            raise ValueError("Invalid scheduled artifact format for role")
+        return self
+
+
+_DELIVERABLES = TypeAdapter(Annotated[list[_Deliverable], Field(max_length=32,
+    json_schema_extra={"uniqueItems": True}, description=(
+        "Final scheduled attachments only. Use separate entries for embedded and linked HTML "
+        "and for sourced and derived images. Use an empty extension for an image in any format. "
+        "Use required=false when an attachment is explicitly conditional on availability."))])
+
+
 def deliverables_schema():
-    return {
-        "type": "array", "maxItems": 32, "uniqueItems": True,
-        "description": (
-            "Final scheduled attachments only. Use separate entries for embedded and linked HTML "
-            "and for sourced and derived images. Use an empty extension for an image in any format. "
-            "Use required=false when an attachment is explicitly conditional on availability."
-        ),
-        "items": {
-            "type": "object", "additionalProperties": False,
-            "required": ["role", "extension"],
-            "properties": {
-                "role": {"enum": list(ROLES)},
-                "extension": {"type": "string", "pattern": r"^(\.[a-zA-Z0-9]{1,16})?$"},
-                "required": {"type": "boolean"},
-            },
-        },
-    }
+    from langchain_core.utils.json_schema import dereference_refs
+
+    schema = dereference_refs(_DELIVERABLES.json_schema(), skip_keys=("$defs",))
+    schema.pop("$defs", None)
+    return schema
 
 
 def normalize_deliverables(value):
-    from nullion.attachment_format_graph import VALID_ATTACHMENT_EXTENSIONS
-    from nullion.response_fulfillment_contract import IMAGE_ATTACHMENT_EXTENSIONS
-
-    if not isinstance(value, list) or len(value) > 32:
-        raise ValueError("Scheduled artifact deliverables must be a list of at most 32 entries")
-    rows = {}
-    for item in value:
-        if not isinstance(item, Mapping) or set(item) - {"role", "extension", "required"}:
-            raise ValueError("Invalid scheduled artifact deliverable fields")
-        role, raw_extension, required = item.get("role"), item.get("extension"), item.get("required", True)
-        if role not in ROLES or not isinstance(raw_extension, str) or type(required) is not bool:
-            raise ValueError("Invalid scheduled artifact deliverable")
-        extension = raw_extension.strip().lower()
-        if extension == ".htm":
-            extension = ".html"
-        if role in IMAGE_ROLES:
-            valid = not extension or extension in IMAGE_ATTACHMENT_EXTENSIONS
-        elif role in {"embedded_html", "linked_html"}:
-            valid = extension == ".html"
-        else:
-            valid = extension in VALID_ATTACHMENT_EXTENSIONS
-        if not valid or (role, extension) in rows:
-            raise ValueError("Invalid or duplicate scheduled artifact format and role")
-        rows[role, extension] = {"role": role, "extension": extension, "required": required}
-    return tuple(rows.values())
+    rows = _DELIVERABLES.validate_python(value, strict=True)
+    if len({(row.role, row.extension) for row in rows}) != len(rows):
+        raise ValueError("Duplicate scheduled artifact format and role")
+    return tuple(_DELIVERABLES.dump_python(rows))
 
 
 def extension_requirements(deliverables):
@@ -79,6 +82,12 @@ def scoped_deliverables(state):
                 and isinstance(output, Mapping) and output.get("artifact_deliverables")):
             return tuple(output["artifact_deliverables"])
     return ()
+
+
+def sourced_scheduled_report(state):
+    flow = state.get("tool_flow_context") or {}
+    target = flow.get("artifact_focus_min_source_results")
+    return flow.get("scheduled_task_run") is True and type(target) is int and target > 0
 
 
 def single_html_report_role(state):

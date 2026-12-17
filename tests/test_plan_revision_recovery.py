@@ -2,10 +2,8 @@ from copy import deepcopy
 
 import pytest
 
-from nullion.agent_orchestrator import (
-    _should_block_failed_tool_during_recovery, _tool_failure_fingerprint,
-    _scope_request_stalled_after_completed_tool,
-)
+from nullion.agent_turn.recovery import _should_block_failed_tool_during_recovery
+from nullion.agent_turn.policy import _tool_failure_fingerprint, _scope_request_stalled_after_completed_tool
 from nullion.tools import ToolResult, ToolRegistry
 from nullion.tool_repair_contract import plan_revision_recovery, resolve_plan_revisions, tool_repair_kind
 from nullion.workflow_recovery import WorkflowCheckpoint, recovered_failure_ids
@@ -72,6 +70,21 @@ def test_scope_stall_compares_execution_contract_and_resets_on_real_work():
     assert not _scope_request_stalled_after_completed_tool([read,a,b,ToolResult('new','opaque_read','completed',{})])
     b.output['available_tools'].append('new_tool')
     assert not _scope_request_stalled_after_completed_tool([read,a,b])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("outcome_validation_error", "La description a changé."),
+    ("outcome_validation_errors", [{"id": "programme", "error": "説明が変更されました。"}]),
+])
+def test_rejected_outcome_update_does_not_count_as_a_scope_repeat(field, value):
+    read = ToolResult("read", "browser_read_pages", "completed", {})
+    scope = {"capabilities": ["web"], "available_tools": ["browser_read_pages"]}
+    rejected = ToolResult("rejected", "request_tool_scope", "completed", {**scope, field: value})
+    corrected = ToolResult("corrected", "request_tool_scope", "completed", dict(scope))
+    repeated = ToolResult("repeat", "request_tool_scope", "completed", dict(scope))
+
+    assert not _scope_request_stalled_after_completed_tool([read, rejected, corrected])
+    assert _scope_request_stalled_after_completed_tool([read, rejected, corrected, repeated])
 
 
 @pytest.mark.parametrize('decision',['revise','clarify','unavailable'])

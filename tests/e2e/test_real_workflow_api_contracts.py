@@ -4276,7 +4276,6 @@ async def _run_planner_unfinished_source_scenario(
     monkeypatch,
 ) -> None:
     from nullion.agent_orchestrator import AgentOrchestrator
-    from nullion.artifacts import artifact_root_for_principal
     from nullion.mini_agent_runs import MiniAgentRunStatus
     import nullion.mini_agent_runner as mini_agent_runner
     from nullion.runtime import bootstrap_persistent_runtime
@@ -4287,39 +4286,17 @@ async def _run_planner_unfinished_source_scenario(
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("NULLION_MINI_AGENT_SUPERVISION_INTERVAL_SECONDS", "0.1")
     monkeypatch.setenv("NULLION_PLANNER_MINI_AGENT_TIMEOUT_SECONDS", "240")
-    monkeypatch.setenv("NULLION_PLANNER_DEPENDENCY_RECOVERY_ATTEMPTS", "1")
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     deliveries: list[dict[str, object]] = []
-    runs: list[dict[str, object]] = []
+    runs: list[str] = []
 
     class FakeMiniAgentRunner:
         async def run(self, config, **_kwargs):  # noqa: ANN001, ANN003
-            runs.append({
-                "title": config.task.title,
-                "retry_count": config.task.retry_count,
-                "allowed_tools": tuple(config.task.allowed_tools),
-                "description": config.task.description,
-                "timeout_s": config.timeout_s,
-            })
-            if config.task.title == "Research source data":
-                return TaskResult(
-                    task_id=config.task.task_id,
-                    status="failure",
-                    error="Timed out after 180s without reaching a terminal state.",
-                )
-            artifact = artifact_root_for_principal("telegram_chat") / "nyc_promotional_recovered.pdf"
-            artifact.parent.mkdir(parents=True, exist_ok=True)
-            artifact.write_bytes(b"%PDF-1.4\n%planner recovery e2e\n")
-            return TaskResult(
-                task_id=config.task.task_id,
-                status="success",
-                output=(
-                    "Recovered and created the requested PDF.\n\n"
-                    "Saved file:\n"
-                    "`nyc_promotional_recovered.pdf`"
-                ),
-            )
+            runs.append(config.task.title)
+            assert config.task.title == "Research source data", "Never run a producer with failed prerequisites"
+            return TaskResult(task_id=config.task.task_id, status="failure",
+                error="Timed out after 180s without reaching a terminal state.")
 
     monkeypatch.setattr(mini_agent_runner, "MiniAgentRunner", FakeMiniAgentRunner)
 
@@ -4393,22 +4370,13 @@ async def _run_planner_unfinished_source_scenario(
         await orchestrator.shutdown_dispatcher()
 
     artifact_deliveries = [delivery for delivery in deliveries if delivery.get("is_artifact")]
-    # The recovery runner only writes a file; it never completes the failed
-    # research. File existence cannot certify the required source work.
     assert artifact_deliveries == []
     final_results = [str(delivery.get("text") or "") for delivery in deliveries
                      if not delivery.get("is_status")]
-    assert any("No report was published." in text for text in final_results)
-    assert all("Recovered and created" not in text for text in final_results)
-    assert [run["title"] for run in runs] == ["Research source data", "Create PDF"]
-    recovered_run = runs[-1]
-    assert recovered_run["retry_count"] == 1
-    assert set(recovered_run["allowed_tools"]) == {"pdf_create", "browser_navigate", "browser_extract_text"}
-    assert "Dependency recovery context" in str(recovered_run["description"])
-    assert recovered_run["timeout_s"] == 240
-    persisted_statuses = [run.status for run in runtime.store.list_mini_agent_runs()]
-    assert MiniAgentRunStatus.FAILED in persisted_statuses
-    assert MiniAgentRunStatus.COMPLETED in persisted_statuses
+    assert len(final_results) == 1 and "No report was published." in final_results[0]
+    assert runs == ["Research source data"]
+    persisted = runtime.store.list_mini_agent_runs()
+    assert {run.status for run in persisted} == {MiniAgentRunStatus.FAILED}
 
 
 def test_planner_research_scratch_html_is_not_delivered_as_attachment(

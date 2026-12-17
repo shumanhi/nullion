@@ -372,6 +372,8 @@ def test_service_control_restart_paths(monkeypatch, tmp_path) -> None:
 
     def fake_run(args, *, timeout=15.0):
         calls.append(args)
+        if args[:3] == ["systemctl", "--user", "show"]:
+            return subprocess.CompletedProcess(args, 0, stdout=str(services._active_nullion_home()), stderr="")
         if args[:4] == ["systemctl", "--user", "is-active", "--quiet"]:
             unit = args[4]
             active_checks[unit] = active_checks.get(unit, 0) + 1
@@ -391,7 +393,7 @@ def test_service_control_restart_paths(monkeypatch, tmp_path) -> None:
     assert services.successful_restart_message(results).startswith("Restarted the Web")
 
 
-def test_cli_restart_falls_back_when_service_control_import_is_missing(monkeypatch) -> None:
+def test_cli_restart_missing_service_module_never_starts_a_second_dispatcher(monkeypatch) -> None:
     from nullion import cli
 
     original_import = builtins.__import__
@@ -406,43 +408,30 @@ def test_cli_restart_falls_back_when_service_control_import_is_missing(monkeypat
 
     calls = []
     monkeypatch.setattr(builtins, "__import__", fake_import)
-    monkeypatch.setattr(cli, "_restart_managed_services_legacy", lambda **kwargs: calls.append(kwargs))
-
-    cli._restart_all_managed_services(manager="launchd")
-    cli._restart_launchd_chat_services()
-    cli._restart_systemd_chat_services()
-
-    assert calls == [
-        {"manager": "launchd"},
-        {"manager": "launchd", "names": ("telegram", "slack", "discord")},
-        {"manager": "systemd", "names": ("telegram", "slack", "discord")},
-    ]
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr("nullion.recovery.begin_gateway_restart_notice", lambda: calls.append("restart"))
+    with pytest.raises(SystemExit, match="Repair the Nullion installation"):
+        cli._service_cmd("launchd", "restart")
+    assert calls == []
 
 
-def test_cli_legacy_restart_uses_launchd_plist_labels(monkeypatch, tmp_path, capsys) -> None:
-    from nullion import cli
-
-    launch_agents = tmp_path / "Library" / "LaunchAgents"
-    launch_agents.mkdir(parents=True)
-    (launch_agents / "com.nullion.web.plist").write_text("", encoding="utf-8")
+@pytest.mark.parametrize("manager", ["launchd", "systemd", "windows"])
+def test_cli_restart_dispatches_once_through_service_control(manager, monkeypatch, capsys):
+    from nullion import cli, service_control
 
     calls = []
+    def restart(**kwargs):
+        calls.append(kwargs)
+        return [service_control.ServiceRestartResult("web", True, "web ready"),
+                service_control.ServiceRestartResult("telegram", False, "chat unavailable")]
 
-    def fake_run(args, **kwargs):  # noqa: ANN001, ARG001
-        calls.append(args)
-        return subprocess.CompletedProcess(args, 0)
-
-    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(cli.os, "getuid", lambda: 501)
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    cli._restart_managed_services_legacy(manager="launchd", names=("web",))
-
-    assert calls == [
-        ["launchctl", "bootout", "gui/501/com.nullion.web"],
-        ["launchctl", "kickstart", "-k", "gui/501/com.nullion.web"],
-    ]
-    assert "Service helper unavailable; using legacy restart path." in capsys.readouterr().out
+    monkeypatch.setattr(service_control, "restart_managed_services", restart)
+    monkeypatch.setattr("nullion.recovery.begin_gateway_restart_notice", lambda: calls.append("notice"))
+    monkeypatch.setattr(cli, "_open_desktop_entrypoint", lambda **kw: calls.append(kw["force_reload"]))
+    cli._service_cmd(manager, "restart")
+    assert calls == ["notice", {"manager": manager, "continue_on_error": True}, True]
+    visible = capsys.readouterr().out
+    assert "web ready" in visible and "chat unavailable" in visible and "Restarted." not in visible
 
 
 def test_detect_service_manager_prefers_windows_on_nt(monkeypatch) -> None:

@@ -62,13 +62,14 @@ def test_reopen_uses_exact_profile_and_port_without_environment_mutation(tmp_pat
 
 def test_image_candidate_selection_receives_labeled_current_pixels(tmp_path, monkeypatch):
     from PIL import Image
-    from nullion import agent_orchestrator as agent
-    monkeypatch.setattr(agent, '_artifact_roots_for_agent_turn', lambda *args: [tmp_path])
+    import nullion.agent_turn.reports as turn_reports
+    import nullion.agent_turn.selection as turn_selection
+    monkeypatch.setattr(turn_reports, '_artifact_roots_for_agent_turn', lambda *args: [tmp_path])
     paths=[]
     for name,color in [('a.png','red'),('b.png','blue')]:
         path=tmp_path/name;Image.new('RGB',(50,50),color).save(path);paths.append(str(path))
     state={'artifact_selection_candidates':paths,'user_message':'画像を一つ選んでください。','tool_results':[]}
-    request=agent._artifact_delivery_selection_request(state)
+    request=turn_selection._artifact_delivery_selection_request(state)
     content=request['messages'][0]['content']
     assert len([b for b in content if b.get('type')=='image'])==2
     assert any('candidate a0:' in b.get('text','') for b in content)

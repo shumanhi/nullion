@@ -84,7 +84,7 @@ unchanged; parallel inspections must not erase one another's findings.
 | `NULLION_BROWSER_BACKEND` | `auto`, `cdp`, or `playwright` for low-level browser tools |
 | `NULLION_BROWSER_PREFERRED` | Preferred visible browser app |
 | `NULLION_BROWSER_CDP_URL` | Managed browser CDP endpoint, when configured |
-| `NULLION_STAGEHAND_PYTHON` | Optional override for the isolated Stagehand worker interpreter |
+| `NULLION_BROWSER_WORKER_PYTHON` | Optional interpreter override for the browser worker subprocess |
 | `NULLION_DIRECT_WEB_FETCH_ENABLED` | Opt in to the direct fetch tool |
 
 `/verbose on`, `/verbose off`, and `/verbose status` control activity details.
@@ -100,10 +100,10 @@ See [Plugins](plugins.md), [Skill packs](skill-packs.md), and
 Live-tracker worker capacity and recurring-job capacity are separate persisted
 Web settings, not undocumented environment switches.
 
-On upgrades that used a custom adaptive browser environment, switch its
-interpreter override to `NULLION_STAGEHAND_PYTHON` and install the optional
-worker with the setup command in the browser guide. Managed browser profiles
-keep their existing sign-in state when used by the new worker.
+The browser worker uses Nullion’s application environment by default. If you
+set `NULLION_BROWSER_WORKER_PYTHON`, use an environment with Playwright and
+Crawl4AI installed. The worker can still access existing sign-in state through
+the configured browser profile.
 
 ### Research and chat settings
 
@@ -258,3 +258,22 @@ run in the saved user timezone.
 Media model, command and enable/disable changes take effect in Web after saving settings. Existing messaging services apply the same media adapter refresh when they next reload saved configuration; ordinary messages with unchanged settings reuse their registry. Configuring a model requires a usable credential and provider access, not just an enabled switch. A provider fallback artifact does not prove that the requested image was generated successfully.
 
 Errors from a configured image model or generation command remain generation failures. The caller receives the provider failure, including available HTTP status and retryability metadata, instead of a placeholder labelled as the requested image. Authentication or depleted-credit failures require fixing the provider configuration or billing before retrying.
+
+### Private research recordings
+
+Production and ordinary installs ship with recording off. The dedicated
+`~/.nullion-stage` installation defaults to recording fresh public web research.
+Set `NULLION_RESEARCH_RECORDING=0` to disable recording or explicitly set
+`NULLION_RESEARCH_RECORDING=1` to opt in. Restart the affected service after
+changing the setting. Do not share recordings or the key.
+
+Recording can include personal information in research prompts, preferences,
+model inputs and replies, browser content, and the final answer. Use a
+dedicated test profile. Recording excludes mixed account-tool workflows.
+The initial planning step records the public scope proposal. Writer exchanges
+preserve the original request messages, instructions, tools, responses and
+the evidence used for publication. The recorder stores encrypted files under
+`.research-replay` in the installation home. Its local encryption key is in
+the same private directory. Anyone with access to that account can decrypt
+the files. Old execution folders are removed after seven days when another
+recording starts. Disabling recording does not delete existing files.

@@ -48,6 +48,7 @@ def test_source_audit_answer_keeps_selected_composite_evidence_and_is_not_replac
     from nullion.tools import register_search_plugin
     def search(query,limit):
         return [{'title':'Primary source','url':'https://example.test/primary','snippet':'Venue primary source information.'}]
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv('NULLION_PROVIDER_BINDINGS','search_plugin=brave_search_provider')
     monkeypatch.setenv('NULLION_BRAVE_SEARCH_API_KEY','local-fixture-key')
     monkeypatch.setattr('nullion.providers.resolve_plugin_provider_kwargs',lambda **kwargs:{'web_searcher':search})

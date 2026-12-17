@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
-import inspect
 from types import SimpleNamespace
 import logging
 import os
@@ -13,20 +12,22 @@ from pathlib import Path
 import sys
 import time
 
+from nullion.approval_resume import ScheduledReportPublication
+from nullion.messaging_turn_graph import publish_approval_review
 from nullion.chat_attachments import is_supported_chat_file
 from nullion.run_activity import task_planner_feed_enabled
 from nullion.config import NullionSettings, load_settings
 from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint
 from nullion.events import make_event
-from nullion.latency_phases import record_surface_latency_timing
+from nullion.latency_phases import record_surface_latency_timing, threshold_ms, timing_recorder
 from nullion.messaging_adapters import (
+    VerifiedUploadChanged,
     DeliveryContract,
     MessagingAdapterConfigurationError,
     MessagingAdapterDependencyError,
     MessagingIngress,
     execute_platform_reply_delivery,
     handle_messaging_ingress_result,
-    platform_plain_format_fallback_text,
     principal_id_for_messaging_identity,
     require_authorized_ingress,
     retry_messaging_delivery_operation,
@@ -52,7 +53,7 @@ from nullion.turn_relationship_evidence import has_structured_turn_relationship_
 from nullion.users import load_user_registry, resolve_messaging_user
 
 
-from nullion.delivery_acknowledgement import UnconfirmedDelivery, deliver_attachment_batch
+from nullion.delivery_acknowledgement import UnconfirmedDelivery, deliver_attachment_batch, deliver_text_parts
 
 logger = logging.getLogger(__name__)
 
@@ -60,16 +61,6 @@ logger = logging.getLogger(__name__)
 _DEFAULT_ENV_PATH = Path.home() / ".nullion" / ".env"
 _DEFAULT_CHECKPOINT_PATH = Path.home() / ".nullion" / "runtime.db"
 _NULLION_DISCORD_TURN_SLOW_LOG_MS = "NULLION_DISCORD_TURN_SLOW_LOG_MS"
-
-
-def _float_env_ms(name: str, *, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return float(str(raw).strip())
-    except ValueError:
-        return default
 
 
 def _optional_message_text(value: object) -> str | None:
@@ -103,43 +94,8 @@ def _discord_reply_context(message, *, channel_id: str | None, bot_user_id: obje
     own_bot_id = _optional_message_text(bot_user_id)
     if (own_bot_id and getattr(author, "bot", False) is True
             and _optional_message_text(getattr(author, "id", None)) == own_bot_id):
-        context.update(reply_to_from_bot=True, reply_to_own_bot=True)
+        context.update(reply_to_from_bot=True, reply_to_own_bot=True, reply_to_channel_id=channel_id)
     return context
-
-
-def _handle_messaging_ingress_result_with_dispatch(
-    service,
-    ingress,
-    *,
-    turn_dispatch_decision=None,
-    text_delta_callback=None,
-    activity_callback=None,
-    cancellation_checker=None,
-):
-    try:
-        parameters = inspect.signature(handle_messaging_ingress_result).parameters
-    except (TypeError, ValueError):
-        return handle_messaging_ingress_result(service, ingress)
-    accepts_dispatch = (
-        "turn_dispatch_decision" in parameters
-        or any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
-    )
-    if accepts_dispatch:
-        kwargs = {"turn_dispatch_decision": turn_dispatch_decision}
-        if "text_delta_callback" in parameters or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-        ):
-            kwargs["text_delta_callback"] = text_delta_callback
-        if "activity_callback" in parameters or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-        ):
-            kwargs["activity_callback"] = activity_callback
-        if "cancellation_checker" in parameters or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-        ):
-            kwargs["cancellation_checker"] = cancellation_checker
-        return handle_messaging_ingress_result(service, ingress, **kwargs)
-    return handle_messaging_ingress_result(service, ingress)
 
 
 def _require_discord_settings(settings: NullionSettings) -> str:
@@ -214,10 +170,6 @@ def _discord_file_for_path(path: Path):
         return discord.File(str(path), filename=path.name)
     except Exception:
         return path.open("rb")
-
-
-def _discord_plain_format_fallback_text(plain_text: str) -> str:
-    return platform_plain_format_fallback_text("Discord", plain_text)
 
 
 async def _send_discord_text_with_plain_fallback(channel, text: str) -> None:
@@ -344,6 +296,7 @@ async def _deliver_discord_task_status(
     planner_feed_enabled: bool,
     include_activity: bool,
     terminal: bool = False,
+    planner_card=None,
 ) -> bool:
     if channel is None:
         return False
@@ -387,6 +340,7 @@ async def _deliver_discord_task_status(
         send_new=_send_new,
         edit_existing=_edit_existing,
         terminal=terminal,
+        planner_card=planner_card,
     )
 
 
@@ -438,10 +392,12 @@ async def send_discord_platform_delivery(
     principal_id: str | None = None,
     message_only: bool = False,
     exact_artifact_paths: tuple[str, ...] | None = None,
+    verified_artifact_digests: dict[str, str] | None = None,
 ) -> bool:
     """Send a platform delivery to Discord over REST, uploading MEDIA artifacts."""
     if not bot_token or not channel_id:
         return False
+    result = None
     try:
         import httpx
 
@@ -449,26 +405,23 @@ async def send_discord_platform_delivery(
         headers = {"Authorization": f"Bot {bot_token}"}
         async with httpx.AsyncClient(timeout=60.0) as client:
             async def _send_text(reply_text: str) -> bool:
-                async def _send_formatted(text: str):
-                    response = await client.post(url, headers=headers, json={"content": text or ""})
+                async def post(text):
+                    response = await client.post(url, headers=headers, json={"content": text})
                     response.raise_for_status()
+                    return response
 
-                async def _send_plain(text: str):
-                    response = await client.post(
-                        url,
-                        headers=headers,
-                        json={"content": text},
-                    )
-                    response.raise_for_status()
+                async def send_one(chunk):
+                    response = await send_with_plain_text_fallback(
+                        platform="Discord", formatted_text=chunk, plain_text=chunk, send_formatted=post)
+                    try:
+                        return response.json().get("id")
+                    except (AttributeError, ValueError):
+                        # The HTTP request already succeeded. An absent ID
+                        # cannot justify repeating the accepted message.
+                        return None
 
-                await send_with_plain_text_fallback(
-                    platform="Discord",
-                    formatted_text=reply_text or "",
-                    plain_text=reply_text or "",
-                    send_formatted=_send_formatted,
-                    send_plain=_send_plain,
-                )
-                return True
+                return await deliver_text_parts(
+                    split_reply_for_platform(sanitize_external_inline_markup(reply_text), limit=1900), send_one)
 
             async def _send_attachments(initial_text: str | None, paths: tuple[Path, ...]) -> bool:
                 async def send_one(index, attachment_path):
@@ -499,17 +452,19 @@ async def send_discord_platform_delivery(
                 principal_id=principal_id,
                 delivery_contract=DeliveryContract.message_only() if message_only else None,
                 exact_artifact_paths=exact_artifact_paths,
+                verified_artifact_digests=verified_artifact_digests,
                 send_text=_send_text,
+                attachment_caption_limit=1900,
                 send_attachments=_send_attachments,
             )
-            if result.unconfirmed is not None:
-                raise result.unconfirmed
-            return result.ok
-    except UnconfirmedDelivery:
-        raise
-    except Exception:
-        logger.warning("Discord platform delivery failed", exc_info=True)
-        return False
+    except Exception as exc:
+        if result is None:
+            if isinstance(exc, (UnconfirmedDelivery, VerifiedUploadChanged)):
+                raise
+            logger.warning("Discord platform delivery failed", exc_info=True)
+            return False
+        logger.debug("Discord client cleanup failed after the delivery result was recorded", exc_info=True)
+    return result.require_delivery_acknowledgement()
 
 
 async def _download_discord_attachments(
@@ -557,17 +512,12 @@ async def _download_discord_attachments(
 async def handle_discord_message(service, settings: NullionSettings, message, *, bot_user_id=None) -> None:
     started_at = time.perf_counter()
     timing_marks: list[str] = []
-    timing_last_at = started_at
+    _mark_timing = timing_recorder(timing_marks, started_at)
 
-    def _mark_timing(label: str) -> None:
-        nonlocal timing_last_at
-        now = time.perf_counter()
-        timing_marks.append(f"{label}:{round((now - timing_last_at) * 1000, 1)}ms")
-        timing_last_at = now
 
     def _log_turn_timing(outcome: str) -> None:
         total_ms = (time.perf_counter() - started_at) * 1000
-        if total_ms < _float_env_ms(_NULLION_DISCORD_TURN_SLOW_LOG_MS, default=1000.0):
+        if total_ms < threshold_ms(_NULLION_DISCORD_TURN_SLOW_LOG_MS, default=1000.0):
             return
         channel_id = str(getattr(getattr(message, "channel", None), "id", "") or "")
         request_id = str(getattr(message, "id", "") or "")
@@ -701,12 +651,14 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         can_publish=turn_registration.publication_gate.can_publish,
         on_published=lambda fact: _mark_timing('progress_'+fact['operation']+'_'+fact['phase_id']))
 
+    reports = ScheduledReportPublication("discord", ingress.delivery_target_id)
+    delivery = None
     try:
         await turn_registration.wait_for_dependencies()
         _mark_timing("wait_dependencies")
         async with _discord_typing(message.channel):
             turn_result = await asyncio.to_thread(
-                _handle_messaging_ingress_result_with_dispatch,
+                reports.run, handle_messaging_ingress_result,
                 service,
                 ingress,
                 turn_dispatch_decision=turn_registration.decision,
@@ -730,20 +682,30 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         principal_id = principal_id_for_messaging_identity("discord", user_id, settings)
         reply_already_sent = bool(getattr(turn_result, "reply_already_sent", False))
         table_state = getattr(turn_result, "table_delivery_state", None)
+        hard_limit_card = getattr(turn_result, "hard_limit_control", None)
         final_channel = delivery_channel
         outbound_message_id = None
         delivery_options = {}
-        if table_state is not None:
+        track_receipt = table_state is not None or getattr(turn_result, "access_review", None) is not None
+        if track_receipt or hard_limit_card:
             await text_streamer.supersede()
 
-            async def send_table_message(*args, **kwargs):
+        if track_receipt:
+            async def send_with_receipt(*args, **kwargs):
                 nonlocal outbound_message_id
                 sent = await delivery_channel.send(*args, **kwargs)
                 outbound_message_id = _optional_message_text(getattr(sent, "id", None)) or outbound_message_id
                 return sent
 
-            final_channel = SimpleNamespace(send=send_table_message)
+            final_channel = SimpleNamespace(send=send_with_receipt)
             delivery_options["delivered_message_id"] = lambda: outbound_message_id
+
+        async def _send_control(text: str) -> str:
+            sent = await delivery_channel.send(sanitize_external_inline_markup(text))
+            control_id = _optional_message_text(getattr(sent, "id", None))
+            if not control_id:
+                raise UnconfirmedDelivery()
+            return control_id
 
         async def _send_text(reply_text: str) -> bool:
             try:
@@ -759,19 +721,23 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
             return True
 
         delivery = await execute_platform_reply_delivery(
-            reply,
+            turn_result.reply_without_hard_limit_control if hard_limit_card else reply,
             channel="discord",
+            **reports.upload_options,
             tool_results=getattr(turn_result, "tool_results", ()),
             target_id=ingress.delivery_target_id,
             principal_id=principal_id,
-            delivery_contract=turn_result.delivery_contract,
+            delivery_contract=reports.delivery_contract(turn_result.delivery_contract),
             artifact_paths=getattr(turn_result, 'artifact_paths', ()),
             request_id=ingress.request_id,
             message_id=ingress.message_id,
-            reply_already_sent=reply_already_sent and table_state is None,
+            hard_limit_control=hard_limit_card,
+            send_control=_send_control if hard_limit_card else None,
+            attachment_caption_limit=1900,
+            reply_already_sent=reply_already_sent and table_state is None and not hard_limit_card,
             publication_gate=turn_registration.publication_gate,
             send_text=_send_text,
-            finalize_stream=text_streamer.finish if table_state is None else None,
+            finalize_stream=text_streamer.finish if not track_receipt and not hard_limit_card else None,
             send_attachments=lambda initial_text, paths: _send_discord_reply_files(
                 final_channel,
                 text=initial_text,
@@ -779,6 +745,7 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
             ),
             **delivery_options,
         )
+        publish_approval_review(service, ingress, turn_result, delivery.publication_receipt)
         if table_state is not None:
             from nullion.table_delivery import settle_table_delivery
 
@@ -788,6 +755,7 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
     finally:
         await progress_delivery.finish()
         await turn_registration.finish()
+        await reports.finish(delivery.publication_receipt if delivery is not None else None)
 
 
 async def send_discord_update_notice(client, target: str, text: str) -> bool:
@@ -923,6 +891,7 @@ async def run_discord_app(
                 planner_feed_enabled=task_planner_feed_enabled(),
                 include_activity=activity_trace_enabled_for_chat(service.runtime, chat_id=conversation_id),
                 terminal=bool(kwargs.get("terminal")),
+                planner_card=kwargs.get("planner_card"),
             )
         if kwargs.get("is_artifact"):
             path = Path(str(text or "")).expanduser()
@@ -938,6 +907,8 @@ async def run_discord_app(
 
     if getattr(service, "agent_orchestrator", None) is not None and hasattr(service.agent_orchestrator, "set_deliver_fn"):
         service.agent_orchestrator.set_deliver_fn(_discord_deliver_fn)
+        if hasattr(service.agent_orchestrator, "set_checkpoint_fn"):
+            service.agent_orchestrator.set_checkpoint_fn(service.runtime.checkpoint)
 
     logger.info("Starting Nullion Discord adapter")
     try:
@@ -954,18 +925,13 @@ async def run_discord_app(
             "Discord Developer Portal > your application > Bot > Privileged Gateway Intents, then restart Discord."
         ) from exc
     finally:
-        update_task = getattr(client, '_nullion_update_task', None)
-        if update_task is not None:
-            update_task.cancel()
-            await asyncio.gather(update_task, return_exceptions=True)
-        recovery = getattr(client, "_nullion_delivery_recovery_task", None)
-        if recovery is not None:
-            recovery.cancel()
-            await asyncio.gather(recovery, return_exceptions=True)
-        reminder_task = getattr(client, "_nullion_reminder_task", None)
-        if reminder_task is not None:
-            reminder_task.cancel()
-            await asyncio.gather(reminder_task, return_exceptions=True)
+        from nullion.runtime_checkpoints import drain_runtime_writes
+        await drain_runtime_writes(
+            service.runtime,
+            getattr(client, "_nullion_update_task", None),
+            getattr(client, "_nullion_delivery_recovery_task", None),
+            getattr(client, "_nullion_reminder_task", None),
+        )
 
 
 def main(

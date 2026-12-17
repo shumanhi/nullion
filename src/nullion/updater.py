@@ -34,6 +34,8 @@ from typing import Any, AsyncIterator, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from nullion.runtime_database_backup import backup_runtime_database
+
 log = logging.getLogger(__name__)
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
@@ -87,14 +89,28 @@ def _subprocess_cwd(preferred: Path | None = None) -> Path:
 
 def _verify_pdf_runtime_dependencies() -> None:
     result = subprocess.run(
-        [sys.executable, "-c", "import PIL; import pypdf"],
+        [sys.executable, "-c", "import PIL; import pypdf; import pypdfium2"],
         capture_output=True,
         text=True,
         cwd=_subprocess_cwd(),
     )
     if result.returncode != 0:
-        details = result.stderr.strip() or result.stdout.strip() or "missing PIL or pypdf"
+        details = result.stderr.strip() or result.stdout.strip() or "missing PIL, pypdf or pypdfium2"
         raise RuntimeError(f"PDF runtime dependency check failed: {details}")
+
+
+def _install_playwright_chromium() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "playwright", "install", "chromium"],
+        capture_output=True,
+        text=True,
+        cwd=_subprocess_cwd(),
+        env={**os.environ, "PLAYWRIGHT_SKIP_BROWSER_GC": "1"},
+        timeout=300,
+    )
+    if result.returncode != 0:
+        details = result.stderr.strip() or result.stdout.strip() or "Chromium installation failed"
+        raise RuntimeError(f"Playwright runtime installation failed: {details}")
 
 
 def _backup_dir() -> Path:
@@ -1119,6 +1135,13 @@ async def _update_snapshot_node(state: _UpdateWorkflowState) -> dict[str, object
                         f"Rollback target normalized to release {rollback_label}.",
                     )
         snap = await _update_run_blocking(lambda: snapshot(rollback_ref=rollback_ref, rollback_label=rollback_label))
+        checkpoint = state.get("checkpoint_path") or _default_checkpoint_path()
+        try:
+            await _update_run_blocking(lambda: backup_runtime_database(checkpoint))
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("Pre-update runtime database backup failed: %s", exc)
+            state = {**state, "steps": steps}
+            steps = _update_emit(state, "snapshot", f"Runtime database backup could not be saved: {exc}")
         state = {**state, "steps": steps}
         steps = _update_emit(state, "snapshot", f"Backup saved to {snap.name}")
     except Exception as exc:
@@ -1171,6 +1194,8 @@ async def _update_apply_node(state: _UpdateWorkflowState) -> dict[str, object]:
         if install_result.returncode != 0:
             raise RuntimeError(f"pip install failed: {install_result.stderr}")
         await _update_run_blocking(_verify_pdf_runtime_dependencies)
+        steps = _update_emit({**state, "steps": steps}, "apply", "Preparing browser runtime...")
+        await _update_run_blocking(_install_playwright_chromium)
 
         state = {**state, "steps": steps}
         steps = _update_emit(state, "apply", "Update installed.")

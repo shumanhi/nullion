@@ -29,6 +29,10 @@ FIXTURE_ROOT="$(mktemp -d "${STAGE_HOME}/workspaces/workspace_admin/artifacts/li
 cleanup() {
   local task_exit_code=$?
   docker cp "${CONTAINER}:/tmp/live-web-evidence/." "${OUTPUT}/" 2>/dev/null || true
+  if [[ -f "${OUTPUT}/case-results.jsonl" ]]; then
+    "${STAGE_HOME}/venv/bin/python" "${SUITE_ROOT}/scripts/live_stage_run_metrics.py" "${OUTPUT}" \
+      --database "${STAGE_HOME}/runtime.db" || echo 'Could not summarize live runtime metrics.' >&2
+  fi
   docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
   if [[ -n "${EVIDENCE_PID}" ]]; then
     kill "${EVIDENCE_PID}" 2>/dev/null || true
@@ -96,7 +100,8 @@ docker run -d --name "${CONTAINER}" \
   -v "${STAGE_HOME}:/stage:ro" --entrypoint sleep "${IMAGE}" infinity >/dev/null
 # Native read-only SQLite avoids Docker Desktop shared-file page races. The
 # private, ephemeral bridge serves only this probe's conversation prefixes.
-python3 "${SUITE_ROOT}/scripts/live_stage_evidence_server.py"   --bind 0.0.0.0 --connection-file "${EVIDENCE_DIR}/connection.json" &
+"${STAGE_HOME}/venv/bin/python" "${SUITE_ROOT}/scripts/live_stage_evidence_server.py" \
+  --bind 0.0.0.0 --connection-file "${EVIDENCE_DIR}/connection.json" &
 EVIDENCE_PID=$!
 for _ in {1..100}; do
   [[ -s "${EVIDENCE_DIR}/connection.json" ]] && break
@@ -106,6 +111,11 @@ done
 [[ -s "${EVIDENCE_DIR}/connection.json" ]]
 docker cp "${EVIDENCE_DIR}/connection.json" "${CONTAINER}:/tmp/native-stage-evidence.json"
 docker exec "${CONTAINER}" bash -e -o pipefail -c 'mkdir -p /tmp/live-candidate; tar -C /candidate --exclude="./.e2e-artifacts" -cf - . | tar -C /tmp/live-candidate -xf -; rm -rf /tmp/live-candidate/.e2e-artifacts; ln -s /candidate/.e2e-artifacts /tmp/live-candidate/.e2e-artifacts; rm -rf /tmp/live-candidate/tests; mkdir -p /tmp/live-candidate/tests /tmp/live-candidate/scripts; cp -a /suite/tests/. /tmp/live-candidate/tests/; cp -a /suite/scripts/. /tmp/live-candidate/scripts/; cp /suite/conftest.py /tmp/live-candidate/conftest.py; cd /tmp/live-candidate; python -m pip install -e ".[test]" --no-build-isolation'
+# Check source ownership and partial results locally before spending provider tokens.
+docker exec -w /tmp/live-candidate -e NULLION_RUN_E2E=0 "${CONTAINER}" \
+  python -m pytest -q --hypothesis-show-statistics \
+  tests/test_research_matching_properties.py \
+  tests/test_research_budget.py::test_first_publication_can_batch_requested_destinations
 docker exec -i "${CONTAINER}" sh -c 'cat > /tmp/stage_web_runner.py' <<'PY'
 import asyncio
 import os

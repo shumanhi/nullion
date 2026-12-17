@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from nullion.agent_orchestrator import _compact_focused_artifact_source_history, _compact_completed_artifact_producer_history
+from nullion.agent_turn.recovery import _compact_focused_artifact_source_history, _compact_completed_artifact_producer_history
 from nullion.retained_work_context import producer_context, inspect_retained
 from nullion.tools import ToolRegistry, ToolSpec, ToolResult, ToolRiskLevel, ToolSideEffectClass
 
@@ -16,7 +16,8 @@ def registry():
 
 
 def state():
-    return {'tool_flow_context':{'requires_artifact_delivery':True,'required_artifact_extensions':['.html']}}
+    return {'tool_registry': registry(), 'tool_flow_context': {
+        'requires_artifact_delivery': True, 'required_artifact_extensions': ['.html']}}
 
 
 @pytest.mark.parametrize('user_text', ['Use my saved location and keep the pending approval.',
@@ -58,7 +59,7 @@ def test_completed_producer_compaction_keeps_failed_attempt_of_same_tool():
 
 
 def test_large_archive_collection_keeps_exact_inventory_and_ready_manifest():
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     root='/workspace/extracted-actual-37'
     manifest='/workspace/manifest.xlsx'
     output={'record':{'archive_path':'/uploads/original.zip'},
@@ -175,7 +176,7 @@ def test_handle_arrays_do_not_turn_shortened_strings_into_executable_values(fiel
 
 @pytest.mark.parametrize('forms,controls',[(0,0),(1,2)])
 def test_large_page_projection_preserves_destination_control_facts(forms,controls):
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     output={'record':{'url':'https://source.test/record','details':'x'*30000},
         'source_record_collections':[{'path':['record'],'cardinality':'one','identity_fields':['url']}],
         'page_controls':{'form_count':forms,'editable_control_count':controls}}
@@ -186,7 +187,7 @@ def test_large_page_projection_preserves_destination_control_facts(forms,control
 
 
 def test_browser_snapshot_projection_keeps_destinations_and_control_state():
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     heading_links = [{"title": "商品", "url": "https://example.test/item"}]
     source = {'snapshot': {'url': 'https://example.test/start', 'element_count': 1,
         'heading_links': heading_links,
@@ -205,7 +206,7 @@ def test_browser_snapshot_projection_keeps_destinations_and_control_state():
 
 
 def test_navigation_projection_does_not_claim_loaded_controls_are_verified():
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     native = {'result_kind': 'browser_navigation', 'page_url': 'https://example.test/start',
         'session_id': 'owned', 'state_verification': {'navigation_completed': True, 'controls_verified': False},
         'next_step': 'Inspect actual controls'}

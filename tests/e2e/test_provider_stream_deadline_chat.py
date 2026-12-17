@@ -25,8 +25,6 @@ def test_real_chat_bounds_provider_chunks_without_complete_lines(tmp_path, monke
         monkeypatch.setenv(key, '0')
     monkeypatch.setenv('NULLION_HOME', str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE', str(tmp_path/'missing.env'))
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *args, **kwargs: None)
     # Accelerate only the adapter's budget clock; networking and product timings
     # remain real. The provider continuously sends an unfinished SSE line.
     monotonic = time.monotonic

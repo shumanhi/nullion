@@ -115,3 +115,85 @@ def test_generated_pdf_keeps_media_proof_after_native_read(tmp_path,monkeypatch,
     pdf_results = [r for r in turns[-1].get('tool_results', []) if r['tool_name'] == 'pdf_create']
     assert len(pdf_results) == (2 if plain_sibling else 1)
     assert not any(r.get('output', {}).get('last_mile_materialized') for r in pdf_results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("distinct_images", [False, True])
+async def test_mini_agent_verification_distinguishes_pdf_assets_from_placements(
+    tmp_path, monkeypatch, distinct_images,
+):
+    import asyncio
+
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.context_bus import ContextBus
+    from nullion.deep_agent_runner import DeepAgentMiniAgentRunner
+    from nullion.mini_agent_runner import MiniAgentConfig
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.task_queue import TaskPriority, TaskRecord, TaskStatus
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("NULLION_DEEP_AGENTS_MODEL", raising=False)
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    principal = "web:pdf-verifier"
+    root = artifact_root_for_principal(principal)
+    root.mkdir(parents=True, exist_ok=True)
+    report = root / "report.pdf"
+
+    first_page = tmp_path / "first.pdf"
+    second_page = tmp_path / "second.pdf"
+    Image.new("RGB", (24, 24), "blue").save(first_page)
+    Image.new("RGB", (24, 24), "red").save(second_page)
+    first_reader = PdfReader(first_page)
+    second_reader = PdfReader(second_page) if distinct_images else first_reader
+    writer = PdfWriter()
+    writer.add_page(first_reader.pages[0])
+    writer.add_page(second_reader.pages[0])
+    writer.write(report)
+
+    class Provider:
+        def create(self, **kwargs):
+            return workflow_provider_reply(kwargs) or {
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "The report is ready to check."}],
+            }
+
+    task = TaskRecord(
+        task_id="pdf-verification", group_id="illustrated-report",
+        conversation_id=principal, principal_id=principal,
+        title="Inspect report", description="Inspect the upstream report.",
+        status=TaskStatus.RUNNING, priority=TaskPriority.NORMAL,
+        allowed_tools=[], dependencies=[],
+        metadata={"artifact_role": "verify", "required_artifact_kind": "pdf"},
+    )
+    result = await DeepAgentMiniAgentRunner().run(
+        MiniAgentConfig(
+            agent_id="pdf-verifier", task=task, can_request_user_input=False,
+            context_in={
+                "artifact_paths": [str(report)],
+                "records": [
+                    {
+                        "title": f"Item {index}",
+                        "url": f"https://example.test/item/{index}",
+                        "image_url": f"https://example.test/image/{index}.jpg",
+                    }
+                    for index in (1, 2)
+                ],
+            },
+        ),
+        anthropic_client=Provider(),
+        tool_registry=ToolRegistry(filesystem_allowed_roots=[root]),
+        policy_store=runtime.store, approval_store=runtime.store,
+        context_bus=ContextBus(), progress_queue=asyncio.Queue(),
+    )
+
+    if distinct_images:
+        assert result.status == "success", result.error
+        assert "Verified current-run artifact: report.pdf" in result.output
+    else:
+        assert result.status == "failure"
+        assert "Expected at least 2 image item(s); found 1." in result.error

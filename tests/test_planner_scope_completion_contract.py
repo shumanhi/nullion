@@ -1,7 +1,7 @@
 import pytest
 from nullion.tools import ToolRegistry
 from nullion.turn_context_policy import TurnToolEvidence,TurnToolScopeDecision,_planner_materialized_registry
-from nullion.agent_orchestrator import _required_attachment_extensions_from_turn_state
+from nullion.agent_turn.artifacts import _required_attachment_extensions_from_turn_state
 
 
 @pytest.mark.parametrize('formats',[(),('.html',),('.pdf',),('.png','.html')])

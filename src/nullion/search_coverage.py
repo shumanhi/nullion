@@ -4,13 +4,27 @@ No vendor lists, prompt matching, URL rewrites, network requests or model calls.
 The model decides relevance and goal scope; runtime binds its claims to receipts.
 """
 from collections.abc import Mapping
+from functools import lru_cache
 import hashlib
 import json
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+BROWSER_PAGE_READERS = frozenset({'browser_read_pages', 'browser_run_task'})
+BROWSER_LISTING_TOOLS = BROWSER_PAGE_READERS | {'browser_extract_text', 'browser_extract_items'}
+PUBLIC_RESEARCH_TOOLS = BROWSER_LISTING_TOOLS | {'browser_extract_detail', 'browser_discover_urls', 'web_search'}
 
 MAX_CANDIDATES = 24
 MAX_SOURCE_REFERENCES = 32
 COVERAGE_PROTOCOL_ERRORS = frozenset({'invalid_coverage_assessment', 'constraint_set_mismatch', 'duplicate_candidate_decision'})
+
+
+def _protected_url_parameters(parsed):
+    sensitive = {'sig', 'signature', 'x-amz-signature', 'x-goog-signature',
+                 'serverstate', 'samlrequest', 'samlresponse', 'relaystate',
+                 'id_token', 'oauth_token', 'code_verifier'}
+    fragment = parsed.fragment.split('?', 1)[-1]
+    return any(key.casefold() in sensitive for component in (parsed.query, fragment)
+               for key, _ in parse_qsl(component, keep_blank_values=True))
 
 
 def _url(value):
@@ -18,9 +32,95 @@ def _url(value):
         return None
     try:
         parsed = urlsplit(value)
-        return value if parsed.scheme in {'http', 'https'} and parsed.hostname and not parsed.username and not parsed.password else None
+        return value if (parsed.scheme in {'http', 'https'} and parsed.hostname
+                         and parsed.username is None and parsed.password is None
+                         and not _protected_url_parameters(parsed)) else None
     except ValueError:
         return None
+
+
+def research_origin(parsed):
+    """Compare origins only. Keep the exact captured URLs for navigation receipts."""
+    import httpx
+
+    if parsed is None:
+        return None
+    try:
+        url = httpx.URL(parsed.geturl())
+        if url.raw_host and url.port != 0:
+            return url.scheme, url.raw_host, url.port
+    except (ValueError, httpx.InvalidURL):
+        pass
+    return None
+
+
+def public_source_url(value):
+    """Parse an exact source URL that can be shared in a user-visible reply."""
+    from nullion.redaction import redact_text
+
+    if (not isinstance(value, str) or any(char.isspace() or char in "<>" for char in value)
+            or redact_text(value) != value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme in {'http', 'https'} and parsed.hostname and not (
+                parsed.username is not None or parsed.password is not None or _protected_url_parameters(parsed)):
+            return parsed
+    except ValueError:
+        pass
+    return None
+
+
+def supplied_listing_urls(request):
+    """Exact HTTP(S) URLs that can be used for a title-only snapshot."""
+    return {url for token in (request or "").split() if "://" in token and (url := public_source_url(token))}
+
+
+def source_authentication_url(url):
+    authentication_segments = {'login', 'log-in', 'signin', 'sign-in', 'oauth', 'authorize', 'sso'}
+    try:
+        return bool(authentication_segments.intersection(unquote(urlsplit(url).path).casefold().split('/')))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def source_authentication_redirect(requested_url, observed_url):
+    """A redirect to an authentication page does not capture the requested source."""
+    return bool(requested_url and requested_url != observed_url and source_authentication_url(observed_url)
+                and not source_authentication_url(requested_url))
+
+
+def browser_navigation_destinations(results):
+    """Index direct and followed navigations by their exact captured origins."""
+    direct, followed = {}, {}
+    for result in results:
+        if not browser_page_collection(result):
+            continue
+        opened = set(observed_source_urls(result.output, tool_name=result.tool_name))
+        for page in result.output.get("pages") or ():
+            if (not isinstance(page, Mapping) or page.get("status") != "completed" or page.get("error")
+                    or page.get("reused_from")):
+                continue
+            target = page.get("page_url")
+            if not public_source_url(target) or target not in opened:
+                continue
+            link = page.get("followed_link")
+            if link:
+                if not isinstance(link, Mapping) or not public_source_url(origin := link.get("source_url")):
+                    continue
+                destination = link.get("destination_url")
+                if public_source_url(destination) and not source_authentication_redirect(destination, target):
+                    followed.setdefault((origin, destination), set()).add(target)
+                continue
+            requested = page.get("requested_url")
+            if public_source_url(requested) and not source_authentication_redirect(requested, target):
+                direct.setdefault(requested, set()).add(target)
+    return direct, followed
+
+
+def browser_item_landings(direct, followed, origin, url):
+    """Use the recorded address and the listing's exact followed-link receipt."""
+    return direct.get(url, set()) | followed.get((origin, url), set())
 
 
 def _declared_source_content(output, *, observed_urls=None):
@@ -65,9 +165,36 @@ def _declared_source_content(output, *, observed_urls=None):
     return captured
 
 
+def observed_browser_controls(output, tool_name):
+    """Only a completed native page capture can establish a displayed action."""
+    if not isinstance(tool_name, str) or not tool_name.startswith("browser_") or not isinstance(output, Mapping):
+        return
+    if tool_name != "browser_snapshot" and output.get("observation_status") != "completed":
+        return
+    snapshot = output.get("snapshot")
+    if (not isinstance(snapshot, Mapping) or snapshot.get("url") != output.get("page_url")
+            or not public_source_url(snapshot.get("url"))
+            or not isinstance(snapshot.get("elements"), list)
+            or output.get("observation_status", "completed") != "completed"
+            # Ordinary snapshots have no requested landmark, so verified=False
+            # alone cannot distinguish an actual failed readiness check.
+            or isinstance(ready := output.get("observation_readiness"), Mapping)
+            and ready.get("reason") == "source_not_ready"):
+        return
+    for index, element in enumerate(snapshot["elements"]):
+        if (isinstance(element, Mapping) and element.get("visible") is True and element.get("disabled") is False
+                and not element.get("editable") and element.get("role") in {"button", "link", "option"}):
+            # A form name is useful for navigation but does not describe a displayed choice.
+            for key in ("label", "text"):
+                value = element.get(key)
+                if isinstance(value, str) and value.strip() and (key == "text" or value != element.get("name")):
+                    yield index, key, value
+                    break
+
+
 def observed_source_urls(output, *, tool_name=None):
     """Return the exact containing resources identified by a native read."""
-    from nullion.source_context_projection import native_document_has_evidence
+    from nullion.source_context_projection import empty_atomic_text_capture, native_document_has_evidence
 
     captured_sources = {}
     observations = set()
@@ -76,6 +203,8 @@ def observed_source_urls(output, *, tool_name=None):
     url = _url(output.get('page_url') or output.get('source_url') or page.get('url') or record.get('url'))
     if not url and tool_name == 'web_fetch':
         url = _url(output.get('url'))
+    if url and next(observed_browser_controls(output, tool_name), None) is not None:
+        captured_sources[url] = None
     kind = output.get('result_kind')
     captured = output.get('observations') if kind == 'source_observations' else None
     if isinstance(captured, list):
@@ -101,21 +230,25 @@ def observed_source_urls(output, *, tool_name=None):
         # document rows link to their exact containing resource, not its links.
         pages = output.get('pages')
         pages = pages if isinstance(pages, (list, tuple)) else ()
+        documents = output.get('documents')
+        documents = documents if isinstance(documents, (list, tuple)) else ()
+        empty_text_urls = {_url(document.get('url')) for document in documents if empty_atomic_text_capture(document)}
         incomplete = set()
         for page in pages:
-            if not isinstance(page, Mapping):
+            if not isinstance(page, Mapping) or page.get('reused_from'):
                 continue
             url_found = _url(page.get('page_url')) or _url(page.get('requested_url'))
             if (page.get('status') == 'completed' and not page.get('error')
-                    and page.get('read_kind') in {'items', 'detail', 'text'}):
-                if observed := _url(page.get('page_url')):
+                    and (page.get('read_kind') in {'items', 'detail', 'text'}
+                         or (page.get('read_kind') == 'listing' and page.get('atomic_listing_capture') is True))):
+                if ((observed := _url(page.get('page_url')))
+                        and (page.get('read_kind') != 'text' or observed not in empty_text_urls)):
                     observations.add(observed)
             elif url_found:
                 incomplete.add(url_found)
-        documents = output.get('documents')
-        documents = documents if isinstance(documents, (list, tuple)) else ()
         for document in documents:
             if (isinstance(document, Mapping) and document.get('status', 'completed') == 'completed'
+                    and not document.get('reused_from')
                     and not document.get('error') and native_document_has_evidence(document, captured=False)
                     and (observed := _url(document.get('url'))) and observed not in incomplete):
                 observations.add(observed)
@@ -131,6 +264,129 @@ def observed_source_urls(output, *, tool_name=None):
         if canonical := _url(output.get('canonical_source_url')):
             captured_sources[canonical] = None
     return tuple(captured_sources)
+
+
+def search_term(url):
+    """Identify query-backed search results by the search provider's URL format."""
+    if not isinstance(url, str) or '?' not in url or not public_source_url(url):
+        return None
+    from referer_parser import Referer
+
+    try:
+        return Referer(url).search_term
+    except (ValueError, RecursionError):
+        return None
+
+
+def search_page_query(url, title):
+    """Recognize query-backed result headings without interpreting request prose."""
+    from nullion.evidence_alignment import title_span
+
+    term = search_term(url) if title else None
+    return term if term and title_span(term, title) else None
+
+
+def browser_search_hits(output):
+    """Expose rendered search hits as leads, never as opened destinations."""
+    from nullion.evidence_alignment import same_publisher
+
+    kind = output.get('result_kind')
+    single = kind == 'browser_rendered_text'
+    if single:
+        coverage = output.get('link_coverage')
+        if not isinstance(coverage, Mapping) or coverage.get('scope_found') is not True:
+            return
+        documents = (output,)
+    elif kind == 'browser_page_collection':
+        documents = output.get('documents')
+    else:
+        return
+    if not isinstance(documents, (list, tuple)):
+        return
+    observed = observed_source_urls(output)
+    for document in documents:
+        if not isinstance(document, Mapping) or document.get('reused_from') or document.get('error'):
+            continue
+        origin = document.get('page_url' if single else 'url')
+        if origin not in observed or document.get('status', 'completed') != 'completed':
+            continue
+        heading = document.get('document_title')
+        links = document.get('links')
+        if not isinstance(links, list):
+            continue
+        # Listing candidates are part of the capture. Extraction diagnostics
+        # are optional and cannot decide whether those links exist.
+        query = search_page_query(origin, heading) if single or document.get('publisher_collection') else None
+        directory = not single and not query
+        if directory:
+            query = heading or origin
+        if not isinstance(query, str) or not query.strip():
+            continue
+        for link in links:
+            if not isinstance(link, Mapping) or (not single and link.get('listing_content_link') is not True):
+                continue
+            title, url = link.get('text'), link.get('url')
+            if not isinstance(title, str) or not title.strip() or not public_source_url(url) or url == origin:
+                continue
+            if directory:
+                if link.get('listing_candidate') is not True or len(title.strip().splitlines()) != 1:
+                    continue
+            elif same_publisher(origin, url):
+                continue
+            if not search_page_query(url, title):
+                yield {'url': url, 'title': title, 'source_page_url': origin, 'query': query}
+
+
+def search_result_groups(result):
+    """Give destination selection the same indexed records for either discovery tool."""
+    output = result.output
+    if result.status != 'completed' or result.error or not isinstance(output, Mapping):
+        return (), ()
+    if result.tool_name == 'web_search':
+        rows = output.get('results')
+        return (output.get('queries') or (output.get('query'),),
+                [row for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else [])
+    if (result.tool_name not in BROWSER_LISTING_TOOLS
+            or output.get('terminal_user_action_required') or output.get('goal_status') == 'blocked'
+            or (result.tool_name in BROWSER_PAGE_READERS and output.get('result_kind') != 'browser_page_collection')):
+        return (), ()
+    page = output.get('page')
+    heading = page.get('title') or page.get('url') if isinstance(page, Mapping) else None
+    groups, records = {}, []
+    rows = discovered_source_rows(output)
+    for hit in rows if isinstance(rows, list) else ():
+        if not isinstance(hit, Mapping):
+            continue
+        query = hit.get('query') or heading or hit.get('source_page_url')
+        if not isinstance(query, str) or not query.strip():
+            continue
+        index = groups.setdefault(query, len(groups))
+        records.append({**hit, 'query_index': index})
+    return tuple(groups), records
+
+
+def browser_page_collection(row):
+    """Only page receipts may advance a page batch, regardless of who ran it."""
+    return (row.tool_name in BROWSER_PAGE_READERS and isinstance(row.output, Mapping)
+            and (row.output.get('result_kind') == 'browser_page_collection'
+                 or (row.tool_name == 'browser_read_pages' and 'result_kind' not in row.output
+                     and isinstance(row.output.get('pages'), (list, tuple))))
+            and not row.output.get('terminal_user_action_required')
+            and row.output.get('goal_status') != 'blocked')
+
+
+def discovered_source_rows(output):
+    """Return the adapter's typed discovery rows without reading its prose."""
+    if output.get('terminal_user_action_required') or output.get('goal_status') == 'blocked':
+        return ()
+    kind = output.get('result_kind')
+    if kind == 'public_search_results':
+        return output.get('results')
+    if kind in {'browser_item_collection', 'browser_page_collection', 'browser_rendered_text'}:
+        items = output.get('items')
+        hits = list(browser_search_hits(output))
+        return [*(items if isinstance(items, list) else ()), *hits] if hits else items
+    return output.get('source_candidates')
 
 
 def discovery_ledger(results, *, previous=None):
@@ -151,14 +407,7 @@ def discovery_ledger(results, *, previous=None):
         ident = value('invocation_id')
         if value('status') != 'completed' or value('error') or not ident or not isinstance(output, Mapping):
             continue
-        # These are adapter-owned collection schemas, not prose classification.
-        rows = output.get('source_candidates')
-        if output.get('result_kind') in {'browser_item_collection', 'browser_page_collection'}:
-            rows = output.get('items')
-        elif output.get('result_kind') == 'public_search_results':
-            # Native search uses results, not source_candidates. These are
-            # discovery receipts only; snippets do not observe linked pages.
-            rows = output.get('results')
+        rows = discovered_source_rows(output)
         if isinstance(rows, list):
             if (any(isinstance(row, Mapping) and _url(row.get('canonical_url') or row.get('url')) for row in rows)
                     or output.get('source_discovery_complete') is True):
@@ -226,10 +475,17 @@ def plan_schema(ledger=None):
     return schema
 
 
+@lru_cache(maxsize=1)
+def _plan_validator():
+    from jsonschema import Draft202012Validator
+
+    return Draft202012Validator(plan_schema())
+
+
 def validate_plan(value, ledger, *, request_text=None):
-    from jsonschema import validate, ValidationError
+    from jsonschema import ValidationError
     try:
-        validate(value, plan_schema())
+        _plan_validator().validate(value)
         known = {row['candidate_id'] for row in ledger['candidates']}
         selected = set(value['restricted_source_ids'])
         alternative = value.get('source_blocker_alternative')
@@ -290,10 +546,9 @@ def assessment_schema(context, *, model_contract=False):
                     'evidence_invocation_ids': refs}}},
             'constraints': {'type': 'array', 'maxItems': 16, 'items': {
                 'type': 'object', 'additionalProperties': False,
-                'required': ['verified', 'evidence_invocation_ids'],
-                'anyOf': [{'required': ['constraint_id']}, {'required': ['constraint']}],
+                'required': ['constraint_id', 'verified', 'evidence_invocation_ids'],
                 'properties': {'constraint_id': {'enum': [row['constraint_id'] for row in constraint_definitions(context['plan'])]},
-                    'constraint': {'type': 'string'}, 'verified': {'type': 'boolean'},
+                    'verified': {'type': 'boolean'},
                     'evidence_invocation_ids': refs}}}}}
     if context['plan'].get('comparison_mode') == 'bounded':
         schema['allOf'] = [{'if':{'properties':{'conclusion':{'enum':['positive','comparison']}}},
@@ -410,10 +665,7 @@ def assessment_result(value, *, context, positive_ids, references=None, evidence
             or decisions[ident]['disposition'] != 'irrelevant') for ident in frontier):
         problems.append('comparison_frontier_unchecked')
     definitions = constraint_definitions(plan)
-    legacy_ids = {row['description']: row['constraint_id'] for row in definitions}
-    # Old saved reviews may bind an unchanged description. New reviews bind ids;
-    # paraphrases and translated display text never determine their identity.
-    checks = {row.get('constraint_id') or legacy_ids.get(row.get('constraint')): row for row in value['constraints']}
+    checks = {row['constraint_id']: row for row in value['constraints']}
     if len(checks) != len(value['constraints']) or set(checks) != {row['constraint_id'] for row in definitions}:
         problems.append('constraint_set_mismatch')
     if value['coverage_sufficient']:

@@ -63,7 +63,7 @@ def test_unrequested_or_unproduced_format_cannot_supply_native_pack_selection():
 @pytest.mark.parametrize('case',['ready','new_target','missing_format','already_reviewed','executed_failure','missing_file'])
 @pytest.mark.parametrize('editor', ['file_write', 'file_patch', 'opaque_editor'])
 def test_rejected_retained_overwrite_enters_review_only_with_a_current_native_package(tmp_path,case,editor):
-    from nullion.agent_orchestrator import _retained_artifact_reproposal_paths
+    from nullion.agent_turn.selection import _retained_artifact_reproposal_paths
     from nullion.tool_repair_contract import plan_revision_recovery
     from nullion.tools import ToolInvocation, ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
     paths=[str(tmp_path/'a.csv'),str(tmp_path/'b.html')]
@@ -87,7 +87,7 @@ def test_rejected_retained_overwrite_enters_review_only_with_a_current_native_pa
 
 @pytest.mark.parametrize('effect', ['read', 'account_write', 'dangerous_exec'])
 def test_nonlocal_write_tools_cannot_enter_artifact_edit_recovery(tmp_path, effect):
-    from nullion.agent_orchestrator import _retained_artifact_reproposal_paths
+    from nullion.agent_turn.selection import _retained_artifact_reproposal_paths
     from nullion.tool_repair_contract import plan_revision_recovery
     from nullion.tools import ToolInvocation, ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
     path = tmp_path/'report.html'; path.write_text('<html>Existing report</html>')
@@ -103,7 +103,7 @@ def test_nonlocal_write_tools_cannot_enter_artifact_edit_recovery(tmp_path, effe
 
 @pytest.mark.parametrize('kind',['current','mapping','continuation','input','changed','symlink','valid'])
 def test_native_table_repair_requires_current_stable_write(tmp_path,kind):
-    from nullion.agent_orchestrator import _verified_delimited_artifact_repairs
+    from nullion.agent_turn.selection import _verified_delimited_artifact_repairs
     path=tmp_path/'table.csv'
     path.write_text('Name,Value\nRecord,12\n' if kind=='valid' else 'METADATA\nName,Value\nRecord,12\n')
     if kind=='symlink':

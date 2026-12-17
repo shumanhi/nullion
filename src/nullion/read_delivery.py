@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from math import isfinite
 from typing import TYPE_CHECKING, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -18,6 +19,51 @@ class ReadPresentation:
     # read. These pointers bind that result to the compatible outcome.
     complete_evidence: tuple[str, ...] = ()
     requires_direct_scope: bool = False
+    # A bounded, richer projection for recovery from retained native results.
+    retained_text: str | None = None
+    # A structured result can be useful on citation failure even when the
+    # model did not describe the request as a direct read.
+    citation_partial_without_direct_scope: bool = False
+
+
+def retained_read_spec(registry, name):
+    """Look up an observed read's schema even if recovery retired the tool."""
+    while registry is not None:
+        try:
+            spec = registry.get_spec(name)
+        except (KeyError, AttributeError):
+            registry = getattr(registry, '_delegate', None)
+        else:
+            return spec if getattr(spec.side_effect_class, 'value', None) == 'read' else None
+    return None
+
+
+def retained_native_read_findings(results, registry):
+    """Project current-run evidence through each native tool's public renderer."""
+    findings = []
+    for result in reversed(results):
+        if (result.status != 'completed' or result.error
+                or (result.response_requirements or {}).get('_retained_observation')):
+            continue
+        spec = retained_read_spec(registry, result.tool_name)
+        if spec is None or not spec.read_presentation:
+            continue
+        presentation = spec.read_presentation(result)
+        if presentation and not presentation.requires_direct_scope:
+            text = presentation.retained_text or presentation.text
+            if text not in findings:
+                findings.append(text)
+        if len(findings) == 3:
+            break
+    return list(reversed(findings))
+
+
+def has_current_account_reads(results, registry):
+    return any(row.status == 'completed' and not row.error
+               and not any((row.response_requirements or {}).get(key)
+                           for key in ('_retained_observation', '_native_reused_observation'))
+               and (spec := retained_read_spec(registry, row.tool_name)) is not None
+               and 'account_read' in spec.capability_tags for row in results)
 
 
 def _source_label(value: object) -> str:
@@ -25,6 +71,35 @@ def _source_label(value: object) -> str:
     from nullion.redaction import redact_text
 
     return literal_attachment_text(redact_text(' '.join(str(value or '').split()))[:180])
+
+
+def present_current_weather(result: ToolResult) -> ReadPresentation | None:
+    output = result.output
+    if output.get('show_current_summary') is not True:
+        return None
+    current = output.get('current') or {}
+    location = output.get('location') or {}
+    name = _source_label(location.get('name'))
+    conditions = _source_label(current.get('summary'))
+    temperature = current.get('temperature_2m')
+    if (not name or not conditions or type(current.get('weather_code')) is not int
+            or type(temperature) not in (float, int)
+            or not isfinite(temperature) or (output.get('units') or {}).get('temperature') != 'fahrenheit'):
+        return None
+    try:
+        observed = datetime.fromisoformat(current.get('time', ''))
+        tz = ZoneInfo(location.get('timezone', ''))
+    except (TypeError, ValueError, ZoneInfoNotFoundError):
+        return None
+    from nullion.preferences import format_user_datetime
+
+    observed = observed.replace(tzinfo=tz) if observed.tzinfo is None else observed.astimezone(tz)
+    as_of = format_user_datetime(observed, timezone_name=tz.key)
+    return ReadPresentation(
+        f'**{name}** · {temperature:g}°F · {conditions}\n\nObserved {as_of} · Open-Meteo',
+        ('/location/name', '/current/temperature_2m', '/current/summary', '/current/time'),
+        requires_direct_scope=True,
+    )
 
 
 def present_cron_inventory(result: ToolResult) -> ReadPresentation | None:
@@ -117,7 +192,17 @@ def present_market_quote(result: ToolResult) -> ReadPresentation | None:
     if not isinstance(quotes, list):
         return None
     visible = [{'price': row.get('price'), 'symbol': _source_label(str(row.get('symbol') or '').upper()),
-        **{field: _source_label(row.get(field)) for field in ('name', 'exchange', 'currency')}}
-        for row in quotes[:8] if isinstance(row, Mapping)]
+        **{field: _source_label(row.get(field)) for field in ('name', 'exchange', 'currency', 'regular_market_time')}}
+        for row in quotes if isinstance(row, Mapping)]
     text = _market_quote_summary({'quotes': visible})
-    return ReadPresentation(literal_attachment_text(text)) if text else None
+    retained = _market_quote_summary({'quotes': visible}, limit=len(visible), include_as_of=True)
+    if retained is None:
+        return None
+    if provider := _source_label(result.output.get('provider')):
+        retained += f'\n\nSource: {provider}'
+    if isinstance(errors := result.output.get('errors'), list):
+        missing = [_source_label(row.get('symbol')) for row in errors if isinstance(row, Mapping)]
+        if missing := ', '.join(dict.fromkeys(filter(None, missing))):
+            retained += f'\n\nQuote unavailable: {missing}.'
+    return ReadPresentation(literal_attachment_text(text or retained), retained_text=literal_attachment_text(retained),
+        citation_partial_without_direct_scope=True)

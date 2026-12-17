@@ -21,7 +21,7 @@ def test_producer_reports_partial_without_english_intent_rules(gap):
     assert generated_report_outcome(document(contract), contract)['status'] == 'complete'
 
 
-@pytest.mark.parametrize('failure', ['missing', 'foreign', 'duplicate', 'complete_with_gap', 'invalid_json'])
+@pytest.mark.parametrize('failure', ['missing', 'foreign', 'duplicate', 'complete_with_gap', 'invalid_json', 'script_text'])
 def test_invalid_or_absent_producer_receipt_never_certifies_completion(failure):
     contract = report_outcome_contract({'request': 'one'})
     doc = document(contract)
@@ -30,6 +30,10 @@ def test_invalid_or_absent_producer_receipt_never_certifies_completion(failure):
     if failure == 'duplicate': doc += doc
     if failure == 'complete_with_gap': doc = document(contract, remaining=['Missing current observations'])
     if failure == 'invalid_json': doc = '<!doctype html><html><!--'+MARKER+'{--></html>'
+    if failure == 'script_text':
+        marker, _, suffix = doc.partition('<!--')
+        comment, _, suffix = suffix.partition('-->')
+        doc = f'{marker}<script type="application/json"><!--{comment}--></script>{suffix}'
     assert generated_report_outcome(doc, contract)['status'] == 'unknown'
 
 
@@ -46,11 +50,11 @@ def test_partial_publication_receipt_is_bound_to_request_selection_and_bytes(tmp
 @pytest.mark.parametrize('blocker', ['suspended_for_approval', 'cron_run_cancelled', 'raw_tool_payload_blocked',
     'cron_delivery_failed', 'cron_verification_failed', 'verified_match'])
 def test_partial_report_does_not_bypass_execution_or_alert_boundaries(tmp_path, blocker):
-    from nullion.cron_delivery import _complete_typed_html_artifact_recovery, _partial_cron_report_available
+    from nullion.cron_delivery import _complete_typed_artifact_recovery, _partial_cron_report_available
     path = tmp_path/'report.html'; path.write_text('<!doctype html><html><body>one</body></html>')
     result = {'response_fulfilled': False}
     job = SimpleNamespace(task='request', artifact_delivery_options={})
-    _complete_typed_html_artifact_recovery(result, artifact_path=path, required_extensions=('.html',),
+    _complete_typed_artifact_recovery(result, artifact_path=path, required_extensions=('.html',),
         request=job.task, content_outcome={'status': 'partial', 'remaining_work': ['Missing source']})
     assert result['response_fulfilled'] is False and _partial_cron_report_available(job, result)
     if blocker == 'verified_match': result['cron_alert_delivery_mode'] = 'verified_matches_only'
@@ -59,22 +63,22 @@ def test_partial_report_does_not_bypass_execution_or_alert_boundaries(tmp_path, 
 
 
 def test_pending_source_choice_is_not_bypassed_by_a_partial_file(tmp_path):
-    from nullion.cron_delivery import _complete_typed_html_artifact_recovery, _partial_cron_report_available
+    from nullion.cron_delivery import _complete_typed_artifact_recovery, _partial_cron_report_available
     path = tmp_path/'report.html'; path.write_text('<!doctype html><html><body>one</body></html>')
     job = SimpleNamespace(task='request', artifact_delivery_options={})
     state = {'tool_results':[{'tool_name':'request_tool_scope', 'status':'completed',
         'output':{'source_selection_required':True}}]}
-    _complete_typed_html_artifact_recovery(state, artifact_path=path, required_extensions=('.html',),
+    _complete_typed_artifact_recovery(state, artifact_path=path, required_extensions=('.html',),
         request=job.task, content_outcome={'status':'partial', 'remaining_work':['Missing source']})
     assert not _partial_cron_report_available(job, state)
 
 
 def test_existing_unfinished_checks_survive_a_completed_file(tmp_path):
-    from nullion.cron_delivery import _complete_typed_html_artifact_recovery
+    from nullion.cron_delivery import _complete_typed_artifact_recovery
     path = tmp_path/'report.html'; path.write_text('<!doctype html><html><body>one</body></html>')
     result = {'response_fulfilled': True, 'cron_completion_required': True,
         'cron_remaining_work': ['Faltan datos actuales']}
-    _complete_typed_html_artifact_recovery(result, artifact_path=path, required_extensions=('.html',), request='request')
+    _complete_typed_artifact_recovery(result, artifact_path=path, required_extensions=('.html',), request='request')
     assert result['response_fulfilled'] is False
     assert result['cron_report_content_receipt']['status'] == 'partial'
     assert 'Faltan datos actuales' not in result['text'] and result['artifacts'] == [str(path)]
@@ -142,10 +146,10 @@ def test_missing_required_call_cannot_be_satisfied_by_a_generated_document():
 
 
 def test_completed_report_changed_before_delivery_loses_its_receipt(tmp_path):
-    from nullion.cron_delivery import _complete_typed_html_artifact_recovery, cron_artifact_validation_block_reason
+    from nullion.cron_delivery import _complete_typed_artifact_recovery, cron_artifact_validation_block_reason
     path = tmp_path/'report.html'; path.write_text('<!doctype html><html><body>one</body></html>')
     state = {'response_fulfilled': True}
-    _complete_typed_html_artifact_recovery(state, artifact_path=path, required_extensions=('.html',), request='request')
+    _complete_typed_artifact_recovery(state, artifact_path=path, required_extensions=('.html',), request='request')
     path.write_text('<!doctype html><html><body>unselected facts</body></html>')
     assert cron_artifact_validation_block_reason(state) == 'cron_report_content_receipt_changed'
 

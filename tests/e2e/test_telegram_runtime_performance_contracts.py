@@ -434,3 +434,246 @@ def test_shared_messaging_surfaces_coalesce_ingress_marker_into_chat_save(
     assert [event["user_message"] for event in loaded.list_conversation_events(f"{channel}:{user_id}") if event["event_type"] == "conversation.chat_turn"] == [
         "hola"
     ]
+
+
+@pytest.mark.parametrize("checkpoint_kind", ["sqlite", "json", "locked"])
+def test_status_reads_committed_state_without_reloading_conversation_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint_kind: str,
+) -> None:
+    from contextlib import nullcontext
+
+    from fastapi.testclient import TestClient
+
+    from nullion import telegram_app, web_app
+    from nullion.config import load_settings
+    from nullion.model_clients import AnthropicMessagesModelClient
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.runtime_persistence import save_runtime_store
+    from nullion.runtime_store import RuntimeStore
+    from nullion.sqlite_connections import sqlite_connection
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    env_path = tmp_path / ".env"
+    env_path.write_text("NULLION_TELEGRAM_OPERATOR_CHAT_ID=123\n", encoding="utf-8")
+    env_path.chmod(0o600)
+    monkeypatch.setenv("NULLION_ENV_FILE", str(env_path))
+    checkpoint = tmp_path / ("runtime.json" if checkpoint_kind == "json" else "runtime.db")
+    runtime = bootstrap_persistent_runtime(checkpoint)
+    runtime.model_client = AnthropicMessagesModelClient(client=None, model="configured-model")
+    monkeypatch.delenv("NULLION_MODEL_PROVIDER", raising=False)
+    monkeypatch.delenv("NULLION_MODEL", raising=False)
+    monkeypatch.setattr("nullion.runtime_config._CREDENTIALS_CACHE_KEY", None)
+    settings = load_settings(env={
+        "NULLION_TELEGRAM_BOT_TOKEN": "123456:abcdefghijklmnopqrstuvwxyz",
+        "NULLION_TELEGRAM_OPERATOR_CHAT_ID": "123",
+    })
+    service = telegram_app.ChatOperatorService(
+        runtime=runtime,
+        bot_token=settings.telegram.bot_token,
+        operator_chat_id="123",
+        settings=settings,
+    )
+
+    # Another service committed an action after this Telegram process started.
+    other = RuntimeStore()
+    other.add_doctor_action({
+        "action_id": "status-check",
+        "owner": "operator",
+        "status": "pending",
+        "action_type": "diagnosis",
+        "recommendation_code": "inspect",
+        "summary": "Check current runtime status",
+        "severity": "low",
+    })
+    save_runtime_store(other, runtime.checkpoint_path, merge_existing=False)
+    assert not runtime.store.list_doctor_actions()
+
+    def slow_history(*args, **kwargs):
+        time.sleep(5)
+        raise AssertionError("A status summary tried to load conversation history")
+
+    monkeypatch.setattr(telegram_app, "load_runtime_store", slow_history)
+    monkeypatch.setattr(RuntimeStore, "list_conversation_events", slow_history)
+    deliveries: list[str] = []
+
+    class Message:
+        caption = None
+        chat = SimpleNamespace(id=123)
+        from_user = SimpleNamespace(id=123, first_name="Ada", last_name="", username="ada")
+
+        def __init__(self, text, message_id):
+            self.text = text
+            self.message_id = message_id
+
+        async def reply_text(self, text, **kwargs):
+            deliveries.append(text)
+            return SimpleNamespace(message_id=self.message_id + 100, chat=self.chat)
+
+    async def submit_status_commands():
+        durations = []
+        for index, command in enumerate(("/status", "/status@NullionBot"), start=1):
+            update = SimpleNamespace(update_id=index, message=Message(command, index))
+            started = time.monotonic()
+            await service.on_message(update, SimpleNamespace(bot=None))
+            durations.append(time.monotonic() - started)
+        return durations
+
+    def unexpected_credentials():
+        raise AssertionError("A status summary tried to load model credentials")
+
+    lock = sqlite_connection(checkpoint) if checkpoint_kind == "locked" else nullcontext()
+    with lock as writer, monkeypatch.context() as status_context:
+        status_context.setattr("nullion.settings._load_credentials", unexpected_credentials)
+        if writer is not None:
+            writer.execute("PRAGMA journal_mode=DELETE")
+            writer.execute("BEGIN EXCLUSIVE")
+        durations = asyncio.run(submit_status_commands())
+    assert sum(durations) / len(durations) < 2, durations
+    assert len(deliveries) == 2
+    assert all("anthropic / configured-model" in message for message in deliveries), deliveries
+    expected = (
+        "Showing local status while the shared runtime snapshot is unavailable."
+        if checkpoint_kind == "locked" else "Doctor: 1 pending action"
+    )
+    assert all(expected in message for message in deliveries), deliveries
+    assert not runtime.store.list_doctor_actions(), "The read must not replace the live runtime store"
+
+    env_path.write_text("NULLION_TELEGRAM_OPERATOR_CHAT_ID=456\n", encoding="utf-8")
+    update = SimpleNamespace(update_id=3, message=Message("/status", 3))
+    asyncio.run(service.on_message(update, SimpleNamespace(bot=None)))
+    assert deliveries[-1] == "Unauthorized messaging identity."
+
+    with TestClient(web_app.create_app(runtime, None, ToolRegistry())) as client:
+        started = time.monotonic()
+        response = client.post("/api/chat", json={"text": "/status", "conversation_id": "web:status-summary"})
+        assert time.monotonic() - started < 2
+    assert response.status_code == 200
+    assert "Doctor: 1 pending action" in response.json()["text"]
+
+
+def test_telegram_access_commands_refresh_saved_records_without_loading_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from nullion import telegram_app
+    from nullion.approvals import ApprovalStatus, create_approval_request
+    from nullion.config import load_settings
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.runtime_persistence import read_runtime_status_store
+    from nullion.sqlite_connections import sqlite_connection
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    env_path = tmp_path / ".env"
+    env_path.write_text("NULLION_TELEGRAM_OPERATOR_CHAT_ID=123\n", encoding="utf-8")
+    env_path.chmod(0o600)
+    monkeypatch.setenv("NULLION_ENV_FILE", str(env_path))
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    settings = load_settings(env={
+        "NULLION_TELEGRAM_BOT_TOKEN": "123456:abcdefghijklmnopqrstuvwxyz",
+        "NULLION_TELEGRAM_OPERATOR_CHAT_ID": "123",
+    })
+    service = telegram_app.ChatOperatorService(
+        runtime=runtime,
+        bot_token=settings.telegram.bot_token,
+        operator_chat_id="123",
+        settings=settings,
+    )
+
+    other = bootstrap_persistent_runtime(runtime.checkpoint_path)
+    approval = create_approval_request("telegram:123", "use_tool", "fixture")
+    other.store.add_approval_request(approval)
+    other.checkpoint(force=True)
+    assert not runtime.store.list_approval_requests()
+
+    def slow_history(*args, **kwargs):
+        time.sleep(5)
+        raise AssertionError("Access controls must not load conversation history")
+
+    original_loader = telegram_app.load_runtime_store
+    monkeypatch.setattr(telegram_app, "load_runtime_store", slow_history)
+    deliveries: list[str] = []
+
+    class Message:
+        caption = None
+        chat = SimpleNamespace(id=123)
+        from_user = SimpleNamespace(id=123, first_name="Ada", last_name="", username="ada")
+
+        def __init__(self, text, message_id):
+            self.text = text
+            self.message_id = message_id
+
+        async def reply_text(self, text, **kwargs):
+            deliveries.append(text)
+            return SimpleNamespace(message_id=self.message_id + 100, chat=self.chat)
+
+    async def submit(commands, *, start=1):
+        durations = []
+        for index, text in enumerate(commands, start=start):
+            update = SimpleNamespace(update_id=index, message=Message(text, index))
+            started = time.monotonic()
+            await service.on_message(update, SimpleNamespace(bot=None))
+            durations.append(time.monotonic() - started)
+        return durations
+
+    durations = asyncio.run(submit(("/approvals@NullionBot", "/approval 1", "/grants", "/status")))
+    assert sum(durations) / len(durations) < 2, durations
+    assert "Approval inbox" in deliveries[0] and "fixture" in deliveries[0]
+    assert approval.approval_id in deliveries[1]
+    assert "No active permission grants" in deliveries[2]
+    assert "Nulliøn status" in deliveries[3]
+
+    with sqlite_connection(runtime.checkpoint_path) as writer:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("BEGIN EXCLUSIVE")
+        durations = asyncio.run(submit(("/approvals",), start=5))
+    assert max(durations) < 2, durations
+    assert "temporarily unavailable" in deliveries[-1]
+    assert read_runtime_status_store(runtime.checkpoint_path).get_approval_request(approval.approval_id).status is ApprovalStatus.PENDING
+
+    assert not runtime.store.list_approval_requests(), "Read-only commands replaced live authority state"
+    earlier = create_approval_request("a:another", "use_tool", "competing")
+    other.store.add_approval_request(earlier)
+    other.checkpoint(force=True)
+    monkeypatch.setattr(telegram_app, "load_runtime_store", original_loader)
+
+    asyncio.run(submit(("/deny 1", "/approvals"), start=6))
+    assert approval.approval_id in deliveries[-2]
+    assert "competing" in deliveries[-1]
+    current = read_runtime_status_store(runtime.checkpoint_path)
+    assert current.get_approval_request(approval.approval_id).status is ApprovalStatus.DENIED
+    assert current.get_approval_request(earlier.approval_id).status is ApprovalStatus.PENDING
+
+    call_handler = telegram_app._call_handle_update_with_activity
+
+    def changed_review_between_delivery_and_decision(*args, **kwargs):
+        with sqlite_connection(runtime.checkpoint_path) as writer:
+            writer.execute(
+                "UPDATE approvals SET payload=json_set(payload,'$.context',json(?)) "
+                "WHERE collection='approval_requests' AND item_key=?",
+                ('{"revision": "new-saved-content"}', earlier.approval_id),
+            )
+        runtime.store.add_approval_request(replace(earlier, context={"revision": "new-saved-content"}))
+        return call_handler(*args, **kwargs)
+
+    monkeypatch.setattr(telegram_app, "_call_handle_update_with_activity", changed_review_between_delivery_and_decision)
+    asyncio.run(submit(("/deny 1@NullionBot",), start=8))
+    assert "changed" in deliveries[-1].lower()
+    assert read_runtime_status_store(runtime.checkpoint_path).get_approval_request(
+        earlier.approval_id).status is ApprovalStatus.PENDING
+
+    await_list = ("/approvals",)
+    asyncio.run(submit(await_list, start=9))
+    list_key = ("123", None, "approval")
+    assert list_key in service._access_lists
+
+    async def unconfirmed_list(message, reply, *, receipt_callback=None, **kwargs):
+        receipt_callback(SimpleNamespace(status="partial", text_delivered=True, message_id="109"))
+
+    monkeypatch.setattr(telegram_app, "_deliver_reply", unconfirmed_list)
+    asyncio.run(submit(await_list, start=10))
+    assert list_key not in service._access_lists

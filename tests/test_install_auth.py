@@ -37,7 +37,7 @@ def test_installer_initializes_secure_storage_after_editable_install() -> None:
     repair_pos = install_sh.index('print_info "Repairing pydantic runtime..."')
     builder_import_pos = install_sh.index("import nullion.builder")
     web_import_pos = install_sh.index("import nullion.web_app")
-    playwright_pos = install_sh.index("install_playwright_runtime || true")
+    playwright_pos = install_sh.index("\ninstall_playwright_runtime\n")
     installed_pos = install_sh.index('print_ok "Nullion installed."')
     storage_pos = install_sh.index("initialize_key_storage\n\n# ── Step 3")
 

@@ -10,6 +10,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, tzinfo
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -99,6 +100,11 @@ def format_clock_time(hour: int, minute: int, *, second: int | None = None,
     return f'{hour % 12 or 12}:{minute:02d}{seconds} {"AM" if hour < 12 else "PM"}'
 
 
+def format_calendar_date(day, date_format: str) -> str:
+    return day.strftime({'YYYY-MM-DD': '%Y-%m-%d', 'MM/DD/YYYY': '%m/%d/%Y',
+                         'DD/MM/YYYY': '%d/%m/%Y'}[date_format])
+
+
 def format_user_datetime(value: datetime | str, *, prefs: Preferences | None = None,
                          timezone_name: str | None = None, date_style: str = 'short',
                          include_timezone: bool = True, include_seconds: bool = False,
@@ -115,8 +121,7 @@ def format_user_datetime(value: datetime | str, *, prefs: Preferences | None = N
     elif date_style == 'long':
         date = f'{local:%B} {local.day}, {local.year}'
     elif date_style == 'configured':
-        date = local.strftime({'YYYY-MM-DD': '%Y-%m-%d', 'MM/DD/YYYY': '%m/%d/%Y',
-                              'DD/MM/YYYY': '%d/%m/%Y'}[policy['date_format']])
+        date = format_calendar_date(local, policy['date_format'])
     else:
         date = f'{local:%b} {local.day}, {local.year}'
     clock = format_clock_time(local.hour, local.minute,
@@ -349,7 +354,11 @@ def presentation_policy(prefs) -> PresentationPolicy:
 
 def build_presentation_prompt(prefs: Preferences) -> str:
     """One style policy for user-visible content; no consent or task authority."""
-    policy = presentation_policy(prefs)
+    return _presentation_prompt(presentation_policy(prefs))
+
+
+@lru_cache(maxsize=64)
+def _presentation_prompt(policy: PresentationPolicy) -> str:
     get = lambda name, default: getattr(policy, name, default)
     lines = ["## Shared presentation policy (user-visible prose only):",
         _EMOJI_LINES.get(get('emoji_level', 'none'), _EMOJI_LINES['none']),
@@ -358,7 +367,8 @@ def build_presentation_prompt(prefs: Preferences) -> str:
         _MARKDOWN_LINES.get(get('markdown_style', 'light'), _MARKDOWN_LINES['light']),
         _TONE_LINES.get(get('tone', 'friendly'), _TONE_LINES['friendly']),
         _COMPLEXITY_LINES.get(get('language_complexity', 'standard'), _COMPLEXITY_LINES['standard']),
-        "Keep multiple findings readable with meaningful groups and one finding per item. "
+        "Lead with the answer. Group each subject’s details with its links. Keep headings short and descriptive when used. "
+        "For one simple result, use a direct sentence. For multiple findings, use one compact item per finding. "
         "Keep summaries short without dropping required facts. Present exactly one numbered options list for actual choices "
         "and accept numeric replies; keep recommendations, evidence, and explanatory steps outside that pick-list as bullets or prose. "
         "Confirmation and consent questions are choices too: offer numbered affirmative and decline options, "

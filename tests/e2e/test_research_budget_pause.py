@@ -8,7 +8,7 @@ import os
 import pytest
 
 from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
-from tests.workflow_provider_protocol import workflow_provider_reply
+from tests.workflow_provider_protocol import workflow_provider_reply, displayed_documents
 
 
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker E2E")
@@ -33,7 +33,6 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
     runtime = isolate(tmp_path, monkeypatch)
     attempts = []
     contended = malformed == "contended"
-    needs_answer_repair = malformed in {"schema", "link"}
     if contended:
         import threading
         from nullion import runtime_persistence
@@ -66,6 +65,7 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
 
         monkeypatch.setattr(runtime_persistence, "checkpoint_pending_approvals", contend)
 
+    timed_out = malformed == "timeout"
     monkeypatch.setenv("NULLION_RESEARCH_MODEL_CALLS", "3")
     monkeypatch.setenv("NULLION_DOCTOR_ENABLED", "true")
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
@@ -97,7 +97,15 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
     runtime.active_tool_registry = registry
 
     def ref(url, field, value):
-        return {"invocation_id": reads[url], "json_pointer": f"/documents/0/{field}", "value": value}
+        if url != source:
+            return {"invocation_id": reads[url], "json_pointer": f"/documents/0/{field}", "value": value}
+        if field == "text":
+            block = (document.get("text_windows") or document["evidence_blocks"])[0]
+            return {"evidence_ref": block["evidence_ref"], "quote": value}
+        return {"evidence_ref": next((link["evidence_ref"] for link in document["links"]
+                                     if link["url"] == value), "E0000000000000000")}
+
+    document = {}
 
     class Model:
         phases = 0
@@ -128,37 +136,31 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
             if self.phases == 2:
                 assert "browser_read_pages" in {row["name"] for row in kwargs["tools"]}, kwargs["system"][-1200:]
                 return tool("browser_read_pages", {"url": source})
-            if needs_answer_repair and self.phases == 3:
-                arguments = {"answer": title}
-                if malformed == "link":
-                    arguments = {"answer": f"[Directo]({invented})",
-                        "outcome_updates": [{"id": "time", "status": "verified", "evidence": [ref(source, "text", title)]}]}
-                return tool("present_research_answer", arguments)
-            phase = self.phases - int(needs_answer_repair and self.phases > 3)
+            if self.phases == 3:
+                document.update(displayed_documents(kwargs, reads[source])[0])
+                if timed_out:
+                    raise TimeoutError("Simulated provider timeout on publication")
+            phase = self.phases - int(timed_out)
             if phase == 3:
-                names = {row["name"] for row in kwargs["tools"]}
-                assert "present_research_answer" in names, (names, reads, kwargs["system"][-1200:])
-                if needs_answer_repair:
-                    assert "Final answer pass" in kwargs["system"]
+                assert "present_research_answer" in {row["name"] for row in kwargs["tools"]}
+                unsupported = ref(source, "links/0/url", invented)
+                if malformed == "schema":
+                    unsupported = {"invalid": True}
                 return tool("present_research_answer", {
-                    "answer": f"{title}\n\n- [Reserva]({destination})\n- [Directo]({invented})",
+                    "answer": f"{title}\n\n- [Reserva]({destination})" + (
+                        f"\n- [Directo]({invented})" if malformed == "link" else ""),
                     "findings": [{"text": f"{title} [Reserva]({destination})", "evidence": [
                         ref(source, "text", title), ref(source, "links/0/url", destination)]},
-                        {"text": unsupported_finding, "evidence": [ref(source, "links/0/url", invented)]}],
+                        {"text": unsupported_finding, "evidence": [unsupported]}],
                     "outcome_updates": [{"id": "time", "status": "verified", "evidence": [ref(source, "text", title)]},
-                        {"id": "booking", "status": "verified", "evidence": [ref(source, "links/0/url", invented)]}]})
+                        {"id": "booking", "status": "pending"}]})
             if phase == 4:
-                assert {row["name"] for row in kwargs["tools"]} == {"present_research_answer"}
-                if malformed == "timeout":
-                    raise TimeoutError("Simulated provider timeout during citation correction")
-                return tool("present_research_answer", {"answer": title, "outcome_updates": []})
-            if phase == 5:
                 assert reads[source] in json.dumps(kwargs["messages"])
                 return tool("browser_read_pages", {"url": destination})
-            if phase == 6:
+            if phase == 5:
                 return tool("request_tool_scope", {"capabilities": [], "outcome_updates": [
                     {"id": "booking", "status": "verified", "evidence": [ref(destination, "text", "open")]}]})
-            assert phase == 7
+            assert phase == 6
             return text(f"{title}\n[Reservas]({destination})")
 
     model = Model()
@@ -171,11 +173,22 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
             raise model.error
         elapsed = time.monotonic() - start
         data = response.json()
+        if timed_out:
+            # A recovered final attempt already delivered the supported answer.
+            # It must not be replaced by a budget approval or repeat the read.
+            assert data["type"] == "message" and not data.get("approval_id"), data
+            assert title in data["text"] and remaining in data["text"]
+            assert invented not in data["text"] and unsupported_finding not in data["text"]
+            assert "1." in data["text"] and "2." in data["text"]
+            assert list(reads) == [source] and model.phases == 4
+            failures = runtime.store.list_conversation_events(cid, event_types=("conversation.model_failure",))
+            assert [row["error_type"] for row in failures] == ["TimeoutError"]
+            return
         assert data["type"] == "approval_required", data
         assert destination in data["tool_detail"] and "destination unchecked" in data["tool_detail"], data
         assert invented not in data["tool_detail"] and title in data["tool_detail"]
         assert unsupported_finding not in data["tool_detail"]
-        assert model.phases == 4 + int(needs_answer_repair) and list(reads) == [source]
+        assert model.phases == 3 and list(reads) == [source]
         approval_id = data["approval_id"]
         if contended:
             assert attempts == [approval_id, approval_id]
@@ -187,15 +200,14 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
     assert approval.context["research_budget"]["remaining"] == [remaining]
     saved = reopened.store.get_suspended_turn(approval_id)
     checkpoint = saved.resume_token["research_execution"]
-    assert checkpoint["pause"]["findings"] == approval.context["research_budget"]["findings"] == [
-        f"{title} {source} [Link from the listing]({destination}) (destination unchecked)"]
+    assert checkpoint["pause"]["findings"] == approval.context["research_budget"]["findings"]
+    assert title in checkpoint["pause"]["findings"][0]
+    assert checkpoint["pause"]["findings"] == [
+        f"{title} [Link from the listing]({destination}) (destination unchecked)"]
     outcomes = checkpoint["result"]["workflow_checkpoint"]["outcomes"]
     assert outcomes["time"]["status"] == "verified"
     assert outcomes["time"]["evidence"][0]["invocation_id"] == reads[source]
     assert outcomes["booking"]["status"] == "pending" and not outcomes["booking"]["evidence"]
-    if malformed == "timeout":
-        failures = reopened.store.list_conversation_events(cid, event_types=("conversation.model_failure",))
-        assert [row["error_type"] for row in failures] == ["TimeoutError"]
     source_turn = next(row["turn_id"] for row in reopened.store.list_conversation_events(cid,
         event_types=("conversation.chat_turn",)) if row.get("user_message") == prompt)
     assert source_turn != "parallel-web-turn"
@@ -211,7 +223,7 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
         delivered = result.json()["resume"]
         assert delivered["type"] == "message" and title in delivered["text"] and destination in delivered["text"], delivered
         assert delivered["turn_id"] == source_turn
-    assert list(reads) == [source, destination] and model.phases == 7 + int(needs_answer_repair)
+    assert list(reads) == [source, destination] and model.phases == 6
 
 
 @pytest.mark.parametrize(("choice", "code_mode", "surface", "normal_approval", "table_mode"), [
@@ -409,7 +421,8 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                     if kwargs.get("reply_markup"):
                         markup.append(kwargs["reply_markup"])
                     sent = SimpleNamespace(message_id=800 + len(sent_messages), text=value, chat=self.chat,
-                        from_user=SimpleNamespace(id=888, is_bot=True), reply_markup=kwargs.get("reply_markup"))
+                        from_user=SimpleNamespace(id=888, is_bot=True), reply_markup=kwargs.get("reply_markup"),
+                        reply_parameters=kwargs.get("reply_parameters"))
                     sent_messages.append(sent)
                     if table_mode == "superseded" and "The results table has 24 rows" in value:
                         runtime.process_conversation_message(conversation_id="telegram:77", chat_id="77",
@@ -478,6 +491,7 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
             assert model.phase == (7 if choice else 4)
         elif surface == "telegram":
             card = Message()
+            card.message_id = 800
             card.from_user = SimpleNamespace(id=888, is_bot=True)
             card.reply_markup = markup[-1]
             assert [button.text for row in card.reply_markup.inline_keyboard for button in row] == choices
@@ -487,6 +501,23 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
 
                 tap = SimpleNamespace(message=card, from_user=first_message.from_user, answer=answer_callback,
                     data=card.reply_markup.inline_keyboard[0][0].callback_data)
+                if table_mode == "button":
+                    other_chat = Message()
+                    other_chat.chat = SimpleNamespace(id=88, send_action=lambda **kw: asyncio.sleep(0))
+                    alerts = []
+
+                    async def other_chat_notice(value, **kwargs):
+                        alerts.append(value)
+
+                    forwarded_tap = SimpleNamespace(message=other_chat, from_user=first_message.from_user,
+                        answer=other_chat_notice, data=tap.data)
+                    before = len(delivered)
+                    asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=forwarded_tap, update_id=705),
+                        SimpleNamespace(bot=bot)))
+                    assert alerts == ["Resume this research from its original Telegram chat."]
+                    assert len(delivered) == before
+                    assert runtime.store.get_suspended_turn(approval_id) is not None
+                    assert runtime.store.get_approval_request(approval_id).status.value == "pending"
                 asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=tap, update_id=703),
                     SimpleNamespace(bot=bot)))
             else:
@@ -497,6 +528,10 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                 asyncio.run(service.on_message(SimpleNamespace(message=reply, update_id=703), SimpleNamespace(bot=bot)))
             if model.error:
                 raise model.error
+            resume_reply = sent_messages[-1]
+            assert resume_reply.reply_parameters.message_id == first_message.message_id
+            assert resume_reply.reply_parameters.allow_sending_without_reply is True
+            assert all("`" not in message for message in delivered if "Doctor approved" in message)
             assert set(reads) == {"a", "b"} and model.phase == 7
             terminal = next(row for row in runtime.store.list_conversation_events("telegram:77",
                 event_types=("conversation.chat_turn",)) if row.get("history_state") == "terminal"
@@ -925,3 +960,70 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
         assert len(visits) == (2 if decision == "legacy" else 1)
         assert not browser._sessions_by_scope and not browser._paused_leases
         assert runtime.store.get_suspended_turn(approval_id) is None
+
+
+def test_research_budget_delivers_the_grounded_draft_when_it_is_the_only_output(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.web_app import create_app
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_RESEARCH_MODEL_CALLS", "3")
+    monkeypatch.setenv("NULLION_DOCTOR_ENABLED", "true")
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv("NULLION_TASK_DECOMPOSITION_ENABLED", "0")
+    url = "https://source.example.test/programme"
+    title = "Alborada llegó al catálogo el 29 de noviembre."
+    source_text = title + " La página incluye notas editoriales del estreno." * 18
+    popularity = "Confirmar la clasificación de audiencia"
+    reads = []
+    registry = ToolRegistry()
+
+    def read(invocation):
+        reads.append(invocation.invocation_id)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+            "result_kind": "browser_page_collection", "completed_pages": 1,
+            "pages": [{"status": "completed", "read_kind": "text", "page_url": url}],
+            "documents": [{"url": url, "text": source_text, "links": []}],
+        })
+
+    registry.register(ToolSpec("browser_read_pages", "Read an opened title page", ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 3, capability_tags=("web",),
+        input_schema={"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}), read)
+    runtime.active_tool_registry = registry
+
+    class Model:
+        steps = 0
+
+        def create(self, **kwargs):
+            if reply := workflow_provider_reply(kwargs, completion=False):
+                return reply
+            self.steps += 1
+            if self.steps == 1:
+                return call("request_tool_scope", {"capabilities": ["web"], "tool_names": ["browser_read_pages"],
+                    "required_tool_names": ["browser_read_pages"], "research_effort": "standard",
+                    "required_outcomes": [{"id": "title", "description": "Título y estreno"},
+                                          {"id": "popularity", "description": popularity}]})
+            if self.steps == 2:
+                return call("browser_read_pages", {"url": url})
+            doc, = displayed_documents(kwargs, reads[0])
+            block = (doc.get("text_windows") or doc["evidence_blocks"])[0]
+            return call("present_research_answer", {"answer": title, "outcome_updates": [{
+                "id": "title", "status": "verified", "evidence": [{"evidence_ref": block["evidence_ref"]}]}]})
+
+    model = Model()
+    conversation = "web:publish-draft-at-research-limit"
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+        response = client.post("/api/chat", json={"conversation_id": conversation,
+            "text": "Recomienda un documental reciente y confirma su popularidad."})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["type"] == "message" and not data.get("approval_id"), data
+    assert title in data["text"] and popularity in data["text"], data
+    assert len(reads) == 1 and model.steps == 3
+    events = runtime.store.list_conversation_events(conversation)
+    budget = next(row for row in events if row["event_type"] == "conversation.research_budget")
+    assert budget["reason"] == "model_call_limit"
+    delivered = next(row for row in events if row["event_type"] == "conversation.chat_turn")
+    assert delivered["response_fulfilled"] is False

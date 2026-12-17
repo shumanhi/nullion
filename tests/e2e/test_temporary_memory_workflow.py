@@ -27,7 +27,7 @@ def test_messaging_captures_temporary_context_web_reuses_it(tmp_path, monkeypatc
     monkeypatch.setenv("NULLION_MEMORY_NO_TOOL_MIN_USER_CHARS", "16")
     pending = []
     monkeypatch.setattr(builder_background, "schedule_builder_background_task",
-                        lambda label, worker: not pending.append(worker))
+                        lambda label, worker, **_kwargs: not pending.append(worker))
 
     class Provider(ScriptedProvider):
         def create(self, **kwargs):

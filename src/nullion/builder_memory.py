@@ -39,6 +39,7 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 
+from nullion.model_json import parse_model_json
 from nullion.memory import (
     UserMemoryEntry,
     UserMemoryKind,
@@ -203,6 +204,7 @@ class _BuilderMemoryState(TypedDict, total=False):
     assistant_reply: str | None
     tool_results: list[Any]
     existing: list[UserMemoryEntry]
+    baseline: tuple[UserMemoryEntry, ...] | None
     should_call_model: bool
     raw_json: str
     result: BuilderMemoryResult
@@ -332,6 +334,16 @@ def manage_turn_memory(
         return BuilderMemoryResult(skipped="failed")
 
 
+def memory_write_baseline(store, owner):
+    """Take an owner-only snapshot before queueing. Never put hidden entries in a prompt."""
+    entries = getattr(store, "list_user_memory_entries", None)
+    if not callable(entries):
+        return None
+    # RuntimeStore replaces memory records on mutation. Keep references to
+    # the observed versions without duplicating every value in the queue.
+    return tuple(entry for entry in entries() if entry.owner == owner)
+
+
 def capture_turn_memory_claims(
     runtime,
     model_client,
@@ -339,12 +351,18 @@ def capture_turn_memory_claims(
     owner: str,
     user_message: str,
     assistant_reply: str | None,
+    baseline: tuple[UserMemoryEntry, ...] | None = None,
+    admitted_at: datetime | None = None,
 ) -> BuilderMemoryResult:
     """Capture explicit memory claims from the current turn only."""
     try:
         store = getattr(runtime, "store", None)
         if store is None or model_client is None or not str(owner or "").strip():
             return BuilderMemoryResult(skipped="missing_context")
+        admitted_at = admitted_at or datetime.now(UTC)
+        existing = baseline if baseline is not None else memory_write_baseline(store, owner)
+        if existing is None:
+            existing = _entries_for_owner(store, owner)
         user_content = json.dumps(
             {
                 "workspace_owner": owner,
@@ -372,53 +390,19 @@ def capture_turn_memory_claims(
         parsed_entries = _parse_turn_memory_entries(_extract_text(response), policy=policy, user_message=user_message)[:4]
         if not parsed_entries:
             return BuilderMemoryResult(skipped="empty")
-        existing = _entries_for_owner(store, owner)
-        now = datetime.now(UTC)
+        store = _memory_edit_store(runtime, existing)
+        written = 0
         for item in parsed_entries:
-            store.add_user_memory_entry(
-                _replacement_memory_entry(owner=owner, item=item, existing=existing, now=now)
-            )
-        _checkpoint_runtime(runtime)
-        return BuilderMemoryResult(written=len(parsed_entries))
+            entry = _replacement_memory_entry(owner=owner, item=item, existing=existing, now=admitted_at)
+            if entry != store.get_user_memory_entry(entry.entry_id):
+                store.add_user_memory_entry(entry)
+                written += 1
+        if written:
+            return _commit_memory_edit(runtime, existing, store, BuilderMemoryResult(written=written), ordered=True)
+        return BuilderMemoryResult()
     except Exception as exc:
         logger.debug("builder_memory: explicit turn memory capture failed: %s", exc)
         return BuilderMemoryResult(skipped="failed")
-
-
-def capture_turn_memory_claims_verified(
-    runtime,
-    model_client,
-    *,
-    owner: str,
-    user_message: str,
-    assistant_reply: str | None,
-) -> BuilderMemoryResult:
-    """Capture durable turn memory, then fall back to the full memory graph if empty.
-
-    The first pass is a narrow structured extraction. If that pass returns no
-    durable entry, the full Builder memory graph gets one off-path chance to
-    reconcile the turn against existing memory before we give up.
-    """
-    result = capture_turn_memory_claims(
-        runtime,
-        model_client,
-        owner=owner,
-        user_message=user_message,
-        assistant_reply=assistant_reply,
-    )
-    if result.written or result.skipped != "empty":
-        return result
-    managed = manage_turn_memory(
-        runtime,
-        model_client,
-        owner=owner,
-        user_message=user_message,
-        assistant_reply=assistant_reply,
-        tool_results=[],
-    )
-    if managed.written or managed.skipped is None:
-        return managed
-    return result
 
 
 def record_turn_memory_capture_event(
@@ -459,6 +443,13 @@ def record_turn_memory_capture_event(
         event["error"] = str(error)
     try:
         store.add_conversation_event(event)
+        from nullion.runtime import PersistentRuntime
+        if (isinstance(runtime, PersistentRuntime)
+                and runtime.checkpoint_path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}):
+            from nullion.runtime_receipts import checkpoint_runtime_receipts
+
+            checkpoint_runtime_receipts(runtime, conversation_events=(event,))
+            return
         checkpoint = getattr(runtime, "checkpoint", None)
         if callable(checkpoint):
             checkpoint()
@@ -474,7 +465,7 @@ def _memory_precheck_node(state: _BuilderMemoryState) -> dict[str, object]:
     if store is None or model_client is None or not owner:
         return {"should_call_model": False, "result": BuilderMemoryResult(skipped="missing_context")}
     existing = _entries_for_owner(store, owner)
-    return {"existing": existing, "should_call_model": True}
+    return {"existing": existing, "baseline": memory_write_baseline(store, owner), "should_call_model": True}
 
 
 def _memory_route_after_precheck(state: _BuilderMemoryState) -> str:
@@ -521,9 +512,9 @@ def _memory_model_node(state: _BuilderMemoryState) -> dict[str, object]:
 
 def _memory_write_node(state: _BuilderMemoryState) -> dict[str, object]:
     runtime = state["runtime"]
-    store = runtime.store
     owner = str(state.get("owner") or "").strip()
     existing = list(state.get("existing") or [])
+    store = _memory_edit_store(runtime, existing)
     policy = memory_policy_from_env()
     parsed_entries = _parse_turn_memory_entries(
         state.get("raw_json") or "", policy=policy, user_message=state.get("user_message") or "",
@@ -532,8 +523,7 @@ def _memory_write_node(state: _BuilderMemoryState) -> dict[str, object]:
         if smart_cleanup_enabled():
             result = smart_cleanup_owner_memory(store, owner, policy=policy)
             if result.removed:
-                _checkpoint_runtime(runtime)
-                return {"result": result}
+                return {"result": _commit_memory_edit(runtime, state.get("baseline"), store, result)}
         return {"result": BuilderMemoryResult(skipped="empty_rewrite")}
     now = datetime.now(UTC)
     replacement_entries = [
@@ -551,8 +541,8 @@ def _memory_write_node(state: _BuilderMemoryState) -> dict[str, object]:
     cleanup_removed = 0
     if smart_cleanup_enabled() and _owner_memory_exceeds_limit(store, owner, policy=policy):
         cleanup_removed = smart_cleanup_owner_memory(store, owner, policy=policy).removed
-    _checkpoint_runtime(runtime)
-    return {"result": BuilderMemoryResult(written=len(replacement_entries), removed=removed + cleanup_removed)}
+    result = BuilderMemoryResult(written=len(replacement_entries), removed=removed + cleanup_removed)
+    return {"result": _commit_memory_edit(runtime, state.get("baseline"), store, result)}
 
 
 @lru_cache(maxsize=1)
@@ -568,44 +558,22 @@ def _compiled_builder_memory_graph():
     return graph.compile()
 
 
-def compact_memory(runtime, model_client) -> int:
-    """Compact user memory entries via LLM distillation.
-
-    Args:
-        runtime:      A PersistentRuntime whose store has a list_user_memory_entries method.
-        model_client: A model client with a .create(messages, tools, max_tokens) method.
-
-    Returns:
-        Number of entries written back (0 if compaction was skipped or failed).
-    """
-    try:
-        return _compact_memory_inner(runtime, model_client)
-    except Exception as exc:
-        logger.warning("builder_memory: compaction failed silently: %s", exc)
+def compact_memory(runtime, model_client, *, owner: str) -> int:
+    """Explicit maintenance of one workspace. Ordinary turns already manage their own memory."""
+    if not owner:
         return 0
-
-
-def _compact_memory_inner(runtime, model_client) -> int:
-    store = runtime.store
-    all_entries = store.list_user_memory_entries()
-
-    entries_by_owner: dict[str, list[UserMemoryEntry]] = defaultdict(list)
-    for entry in all_entries:
-        entries_by_owner[entry.owner].append(entry)
-
-    written = 0
-    for owner, owner_entries in entries_by_owner.items():
-        owner_entries = [entry for entry in _entries_for_owner(store, owner) if entry.expires_at is None]
-        if len(owner_entries) < COMPACTION_THRESHOLD:
-            logger.debug(
-                "builder_memory: skipping compaction for %s — %d entries < threshold %d",
-                owner,
-                len(owner_entries),
-                COMPACTION_THRESHOLD,
-            )
-            continue
-        written += _compact_memory_entries(store, owner, owner_entries, model_client)
-    return written
+    try:
+        entries = [row for row in _entries_for_owner(runtime.store, owner) if row.expires_at is None]
+        if len(entries) < COMPACTION_THRESHOLD:
+            return 0
+        store = _memory_edit_store(runtime, entries)
+        written = _compact_memory_entries(store, owner, entries, model_client)
+        if not written:
+            return 0
+        return _commit_memory_edit(runtime, entries, store, BuilderMemoryResult(written=written), atomic=True).written
+    except Exception:
+        logger.warning("Memory compaction could not be committed", exc_info=True)
+        return 0
 
 
 def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry], model_client) -> int:
@@ -629,25 +597,14 @@ def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry
         + json.dumps(payload, indent=2)
     )
 
-    try:
-        response = model_client.create(
-            messages=[
-                {"role": "user", "content": [{"type": "text", "text": user_content}]},
-            ],
-            tools=[],
-            max_tokens=1024,
-            system=_COMPACTION_SYSTEM_PROMPT,
-        )
-    except TypeError:
-        # Fallback: some model clients don't accept a system kwarg
-        response = model_client.create(
-            messages=[
-                {"role": "system", "content": [{"type": "text", "text": _COMPACTION_SYSTEM_PROMPT}]},
-                {"role": "user", "content": [{"type": "text", "text": user_content}]},
-            ],
-            tools=[],
-            max_tokens=1024,
-        )
+    response = model_client.create(
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": _COMPACTION_SYSTEM_PROMPT}]},
+            {"role": "user", "content": [{"type": "text", "text": user_content}]},
+        ],
+        tools=[],
+        max_tokens=1024,
+    )
 
     raw_text = _extract_text(response)
     compacted = _parse_compacted_entries(raw_text)
@@ -655,9 +612,9 @@ def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry
         logger.warning("builder_memory: LLM returned no compacted entries — skipping write-back")
         return 0
 
-    # Write compacted entries FIRST, then remove old ones.
-    # This ordering is crash-safe: if the process dies mid-compaction we end up
-    # with duplicates (recoverable) rather than data loss.
+    # SQLite stages all replacements and removals, committing them together.
+    if not all(str(item.get("value") or "").strip() for item in compacted):
+        return 0
     now = datetime.now(UTC)
     written = 0
     for item in compacted:
@@ -674,18 +631,11 @@ def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry
             created_at=now,
             updated_at=now,
         )
-        try:
-            store.add_user_memory_entry(entry)
-            written += 1
-        except Exception as exc:
-            logger.warning("builder_memory: failed to write compacted entry %r: %s", item.get("key"), exc)
+        store.add_user_memory_entry(entry)
+        written += 1
 
-    # Only remove originals after all compacted replacements are safely written.
     for entry in candidate_entries:
-        try:
-            _remove_memory_entry(store, entry.entry_id)
-        except Exception as exc:
-            logger.warning("builder_memory: failed to remove old entry %s: %s", entry.entry_id, exc)
+        _remove_memory_entry(store, entry.entry_id)
 
     logger.info(
         "builder_memory: compacted %d entries → %d (kept %d recent raw)",
@@ -707,38 +657,7 @@ def _extract_text(response: dict) -> str:
 
 
 def _parse_compacted_entries(raw: str) -> list[dict]:
-    """Extract a JSON array from the LLM response, tolerating markdown fences."""
-    if not raw:
-        return []
-    # Strip optional markdown code fences
-    text = raw
-    if "```" in text:
-        lines = text.splitlines()
-        inner = []
-        inside = False
-        for line in lines:
-            if line.strip().startswith("```"):
-                inside = not inside
-                continue
-            if inside:
-                inner.append(line)
-        text = "\n".join(inner).strip()
-
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        # Try to extract a [...] block
-        start = text.find("[")
-        end = text.rfind("]")
-        if start == -1 or end == -1:
-            return []
-        try:
-            parsed = json.loads(text[start : end + 1])
-        except (json.JSONDecodeError, ValueError):
-            return []
-
-    if not isinstance(parsed, list):
-        return []
+    parsed = parse_model_json(raw, container=list) or []
     return [item for item in parsed if isinstance(item, dict)]
 
 
@@ -1089,7 +1008,7 @@ def _parse_turn_memory_entries(
     raw: str, *, policy: MemoryPolicy | None = None, user_message: str = "",
 ) -> list[dict[str, object]]:
     policy = policy or memory_policy_from_env()
-    data = _parse_json_object(raw)
+    data = parse_model_json(raw, container=dict) or {}
     entries = data.get("entries") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         return []
@@ -1193,36 +1112,6 @@ def _has_email_address(value: str) -> bool:
     return bool(_EMAIL_ADDRESS_RE.search(value))
 
 
-def _parse_json_object(raw: str) -> dict[str, object]:
-    text = raw.strip()
-    if not text:
-        return {}
-    if "```" in text:
-        lines = text.splitlines()
-        inside = False
-        kept: list[str] = []
-        for line in lines:
-            if line.strip().startswith("```"):
-                inside = not inside
-                continue
-            if inside:
-                kept.append(line)
-        if kept:
-            text = "\n".join(kept).strip()
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end == -1:
-            return {}
-        try:
-            parsed = json.loads(text[start : end + 1])
-        except (json.JSONDecodeError, ValueError):
-            return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def _normalize_memory_key(value: str) -> str:
     from nullion.memory import _slug_key
 
@@ -1238,13 +1127,6 @@ def _trim_text(value: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)].rstrip() + "..."
-
-
-def _created_at_for_key(entries: list[UserMemoryEntry], key: str, fallback: datetime) -> datetime:
-    for entry in entries:
-        if entry.key == key and entry.created_at is not None:
-            return entry.created_at
-    return fallback
 
 
 def _replacement_memory_entry(
@@ -1305,13 +1187,35 @@ def _remove_memory_entry(store, entry_id: str) -> bool:
     return False
 
 
-def _checkpoint_runtime(runtime) -> None:
+def _memory_edit_store(runtime, existing):
+    from nullion.runtime import PersistentRuntime
+    from nullion.runtime_persistence import _is_sqlite_runtime_path
+    from nullion.runtime_store import RuntimeStore
+
+    if not isinstance(runtime, PersistentRuntime) or not _is_sqlite_runtime_path(runtime.checkpoint_path):
+        return runtime.store
+    staged = RuntimeStore()
+    for entry in existing:
+        staged._user_memory_collection_for_kind(entry.kind)[entry.entry_id] = entry
+    return staged
+
+
+def _commit_memory_edit(runtime, existing, store, result, *, ordered=False, atomic=False) -> BuilderMemoryResult:
+    if store is not runtime.store:
+        from nullion.runtime_persistence import commit_builder_memory
+
+        with runtime._checkpoint_lock:
+            written, removed = commit_builder_memory(
+                runtime.store, runtime.checkpoint_path, existing or [], store, ordered=ordered, atomic=atomic)
+        return BuilderMemoryResult(written=written, removed=removed)
     checkpoint = getattr(runtime, "checkpoint", None)
     if callable(checkpoint):
         try:
             checkpoint()
         except Exception:
             logger.debug("builder_memory: checkpoint failed", exc_info=True)
+            return BuilderMemoryResult(skipped="failed")
+    return result
 
 
 __all__ = [

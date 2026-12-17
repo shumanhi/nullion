@@ -1,8 +1,11 @@
 """Transactional scheduled-run claims, leases and runtime capacity settings."""
 from __future__ import annotations
 
-from nullion.sqlite_connections import sqlite_connection
+from nullion.sqlite_connections import is_storage_busy, sqlite_connection
+from tenacity import Retrying, retry_if_exception, stop_before_delay, wait_random_exponential
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from copy import copy
 from datetime import datetime,timedelta,timezone
 from functools import partial
@@ -56,10 +59,12 @@ def validate_limit(value):
 
 @contextmanager
 def connection(path, *, timeout_seconds=None):
-    from nullion.runtime_persistence import runtime_store_file_lock
+    from nullion.runtime_persistence import runtime_store_replacement_lock
     Path(path).parent.mkdir(parents=True,exist_ok=True)
     deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
-    with runtime_store_file_lock(path, timeout_seconds=timeout_seconds):
+    # The SQLite transaction serializes scheduler state. The file lock only
+    # needs to keep recovery from replacing the database during that write.
+    with runtime_store_replacement_lock(path, timeout_seconds=timeout_seconds):
         remaining = 10 if deadline is None else max(0.0, deadline - time.monotonic())
         with sqlite_connection(str(path), timeout=remaining) as conn:
             conn.execute('CREATE TABLE IF NOT EXISTS cron_execution_leases (cron_id TEXT PRIMARY KEY, token TEXT NOT NULL, expires_at TEXT NOT NULL)')
@@ -173,7 +178,8 @@ def claim_scheduled(path,job,limit):
         token='scheduler:'+str(os.getpid())+':'+uuid.uuid4().hex
         conn.execute('INSERT INTO cron_execution_leases VALUES (?,?,?)',(job.id,token,expiry()))
         current.last_run=stamp;current.next_run=_compute_job_next_run(current,after=now())
-        data.update(last_run=current.last_run,next_run=current.next_run)
+        current.last_result = 'running'
+        data.update(last_run=current.last_run, next_run=current.next_run, last_result=current.last_result)
         conn.execute('UPDATE reminders_crons SET payload=?,updated_at=? WHERE collection=? AND item_key=?',(json.dumps(data),stamp,_CRON_COLLECTION,job.id))
         return current,token
 
@@ -181,9 +187,11 @@ def release(path,job_id,token,*,timeout_seconds=None):
     with connection(path, timeout_seconds=timeout_seconds) as conn:
         conn.execute('DELETE FROM cron_execution_leases WHERE cron_id=? AND token=?',(job_id,token))
 
-def renew(path,job_id,token):
-    with connection(path) as conn:
-        return conn.execute('UPDATE cron_execution_leases SET expires_at=? WHERE cron_id=? AND token=?',(expiry(),job_id,token)).rowcount==1
+def renew(path, job_id, token, *, timeout_seconds=None):
+    with connection(path, timeout_seconds=timeout_seconds) as conn:
+        return conn.execute('UPDATE cron_execution_leases SET expires_at=? '
+                            'WHERE cron_id=? AND token=? AND expires_at>?',
+                            (expiry(), job_id, token, now().isoformat())).rowcount == 1
 
 def leases(path):
     try:
@@ -244,7 +252,7 @@ def begin_manual_run(path, job):
             except (ValueError, TypeError):
                 return None
         if any(data.get(key) != getattr(job, key) for key in
-               ('last_run', 'task', 'workspace_id', 'delivery_channel', 'delivery_target')):
+               ('last_run', *EXECUTION_FIELDS)):
             return None
         stamp = now().isoformat()
         data.update(last_run=stamp, last_result='running')
@@ -253,15 +261,92 @@ def begin_manual_run(path, job):
     return stamp
 
 
+# A schedule edit can keep the current result. Changing the work or its
+# delivery owner invalidates both the running marker and the old writer.
+EXECUTION_FIELDS = ("task", "workspace_id", "delivery_channel", "delivery_target")
+
+
 def save_result(path,job,result,*,timeout_seconds=None):
     from nullion.crons import _CRON_COLLECTION,_payload_is_deleted
     with connection(path, timeout_seconds=timeout_seconds) as conn:
         row=conn.execute('SELECT payload FROM reminders_crons WHERE collection=? AND item_key=?',(_CRON_COLLECTION,job.id)).fetchone()
         if not row or _payload_is_deleted(row[0]):return
         data=json.loads(row[0])
-        if data.get('last_run')!=job.last_run or any(data.get(k)!=getattr(job,k) for k in ('task','workspace_id','delivery_channel','delivery_target')):return
+        if data.get('last_run')!=job.last_run or any(data.get(k)!=getattr(job,k) for k in EXECUTION_FIELDS):return
+        if result == 'waiting_for_approval' and data.get('last_result') not in {None, 'running'}:
+            # Notification can complete the exact run before the scheduler unwinds.
+            return
         data['last_result']=result
         conn.execute('UPDATE reminders_crons SET payload=?,updated_at=? WHERE collection=? AND item_key=?',(json.dumps(data),now().isoformat(),_CRON_COLLECTION,job.id))
+
+
+def _bound_job(conn, job_id, binding):
+    from nullion.crons import CronJob, _CRON_COLLECTION, _payload_is_deleted
+    from nullion.scheduled_budget import job_binding
+
+    row = conn.execute("SELECT payload FROM reminders_crons WHERE collection=? AND item_key=?",
+                       (_CRON_COLLECTION, job_id)).fetchone()
+    if row and not _payload_is_deleted(row[0]):
+        data = json.loads(row[0])
+        if isinstance(data, dict) and data.get("id") == job_id and data.get("last_run"):
+            job = CronJob.from_dict(data)
+            if job_binding(job) == binding:
+                return job, data
+    return None
+
+
+def _record_bound_outcome(conn, job_id, data, outcome):
+    from nullion.crons import _CRON_COLLECTION
+
+    data["last_result"] = outcome
+    conn.execute("UPDATE reminders_crons SET payload=?, updated_at=? WHERE collection=? AND item_key=?",
+                 (json.dumps(data), now().isoformat(), _CRON_COLLECTION, job_id))
+
+
+def pause_scheduled_run(path, job, run_id):
+    """Make the exact check and job resumable before notifying any surface."""
+    from nullion.scheduled_budget import job_binding
+    from nullion.tracker_status import record_approval_state
+
+    with connection(path) as conn:
+        match = _bound_job(conn, job.id, job_binding(job))
+        if match is None:
+            return False
+        current, data = match
+        if not record_approval_state(conn, current, run_id, "waiting_for_approval"):
+            return False
+        _record_bound_outcome(conn, current.id, data, "waiting_for_approval")
+        return True
+
+
+def pending_approved_run(conn, job_id, binding, run_id):
+    from nullion.tracker_status import check_waiting_for_approval
+
+    match = _bound_job(conn, job_id, binding)
+    if (match is not None and match[1].get("last_result") == "waiting_for_approval"
+            and (not run_id or check_waiting_for_approval(conn, match[0], run_id))):
+        return match
+    return None
+
+
+def checkpoint_approved_run(path, job_id, binding, *, run_id=None, succeeded=True, report_missing=False):
+    """Finish only this paused execution, including an unconfirmed send."""
+    from nullion.tracker_status import record_approval_state
+
+    path = Path(path).resolve()
+
+    def write():
+        with connection(path, timeout_seconds=_STATUS_WRITE_SECONDS) as conn:
+            match = pending_approved_run(conn, job_id, binding, run_id)
+            if match is None:
+                return
+            job, data = match
+            if run_id:
+                record_approval_state(conn, job, run_id, "succeeded" if succeeded else "delivery_unknown")
+            reason = "email sent, chat report unconfirmed" if report_missing else "approved send unconfirmed"
+            _record_bound_outcome(conn, job_id, data, "ok" if succeeded else f"error: {reason}")
+
+    _checkpoint_status_write(path, ("approved", job_id, binding, run_id), write)
 
 
 def _try_status_write(write):
@@ -325,7 +410,7 @@ def checkpoint_run_outcome(path, job, outcome):
 
 
 _BROWSER_ACTION_REVISION_FIELDS = (
-    "task", "workspace_id", "creator_user_id", "delivery_channel", "delivery_target",
+    *EXECUTION_FIELDS, "creator_user_id",
     "artifact_delivery_options",
 )
 
@@ -418,6 +503,79 @@ def current_execution_token():
     return getattr(_local, "token", None)
 
 
+@dataclass
+class _Lease:
+    path: Path
+    job_id: str
+    token: str
+    lost: threading.Event = field(default_factory=threading.Event)
+    deadline: float = field(default_factory=lambda: time.monotonic() + LEASE_SECONDS)
+
+    def cancelled(self):
+        return self.lost.is_set() or time.monotonic() >= self.deadline
+
+    def owns_claim(self):
+        """Check at a write or delivery boundary, never on every model token."""
+        if self.cancelled():
+            return False
+        try:
+            with sqlite_connection(Path(self.path).resolve().as_uri() + "?mode=ro",
+                                   uri=True, timeout=1) as conn:
+                owned = conn.execute("SELECT 1 FROM cron_execution_leases "
+                    "WHERE cron_id=? AND token=? AND expires_at>?",
+                    (self.job_id, self.token, now().isoformat())).fetchone()
+        except sqlite3.Error:
+            logger.warning("Scheduled lease could not be read for %s", self.job_id, exc_info=True)
+            return False
+        if not owned:
+            self.lost.set()
+        return bool(owned) and not self.cancelled()
+
+
+_active_lease: ContextVar[_Lease | None] = ContextVar("cron_active_lease", default=None)
+
+
+def owns_current_execution():
+    lease = _active_lease.get()
+    return lease is None or lease.owns_claim()
+
+
+def execution_cancellation_checker(checker):
+    lease = _active_lease.get()
+    if lease is None:
+        return checker
+    return lambda: lease.cancelled() or bool(checker and checker())
+
+
+def _lease_heartbeat(done, path, job_id, token, lease=None):
+    lease = lease or _Lease(path, job_id, token)
+    interval = LEASE_SECONDS / 4
+    while not done.wait(interval):
+        # After one missed interval there can still be most of a lease left.
+        # Retry only contention, bounded by the last successful renewal.
+        def attempt():
+            if done.is_set() or lease.cancelled():
+                return False
+            started = time.monotonic()
+            if not renew(path, job_id, token, timeout_seconds=min(1, max(0, lease.deadline - started))):
+                return False
+            lease.deadline = started + LEASE_SECONDS
+            return True
+
+        retry = Retrying(retry=retry_if_exception(is_storage_busy), sleep=done.wait,
+                         wait=wait_random_exponential(multiplier=.1, max=1),
+                         stop=stop_before_delay(max(0, lease.deadline - time.monotonic())), reraise=True)
+        try:
+            if retry(attempt):
+                continue
+        except Exception:
+            logger.exception("Scheduled run could not renew its lease for %s", job_id)
+        if not done.is_set():
+            lease.lost.set()
+            logger.warning("Scheduled run lost its lease for %s", job_id)
+        return
+
+
 @contextmanager
 def execution_lease(path,job_id,*,timeout_seconds=None):
     """Share the scheduled claim; gate manual runs at the same workflow boundary."""
@@ -434,15 +592,23 @@ def execution_lease(path,job_id,*,timeout_seconds=None):
             yield False;return
     elif not renew(path,job_id,token):
         yield False;return
-    done=threading.Event()
-    def heartbeat():
-        while not done.wait(30):
-            if not renew(path,job_id,token):return
-    thread=threading.Thread(target=heartbeat,daemon=True,name='cron-lease-heartbeat');thread.start()
+    parent = _active_lease.get()
+    if parent and (parent.path, parent.job_id, parent.token) == (path, job_id, token):
+        yield parent.owns_claim()
+        return
+    lease = _Lease(path, job_id, token)
+    done = threading.Event()
+    thread = threading.Thread(target=_lease_heartbeat, args=(done, path, job_id, token, lease),
+                              daemon=True, name='cron-lease-heartbeat')
+    thread.start()
     previous = getattr(_local, "token", None)
     _local.token = token
-    try:yield True
+    binding = _active_lease.set(lease)
+    try:
+        yield True
     finally:
+        lease.lost.set()
+        _active_lease.reset(binding)
         _local.token = previous
         done.set();thread.join(timeout=2)
         if own:

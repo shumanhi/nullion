@@ -28,7 +28,7 @@ def test_declared_outputs_require_fresh_bytes_and_keep_their_role(tmp_path,monke
         assert result.status=='completed' and not result.output.get('artifact_paths')
         assert result.output['generated_outputs'][0]['path']==str(path)
         assert result.output['generated_outputs'][0]['role']=='intermediate'
-        view=__import__('nullion.agent_orchestrator',fromlist=['_compact_tool_output_for_model_context'])._compact_tool_output_for_model_context('terminal_exec',result.output)
+        view=__import__('nullion.agent_turn.context',fromlist=['_compact_tool_output_for_model_context'])._compact_tool_output_for_model_context('terminal_exec',result.output)
         assert view['generated_outputs']==result.output['generated_outputs']
     else:
         assert result.status=='completed' and result.output['artifact_paths']==[str(path)]

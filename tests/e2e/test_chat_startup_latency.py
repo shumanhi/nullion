@@ -90,5 +90,51 @@ def test_changed_memory_snapshot_has_bounded_pre_model_latency_and_owner_isolati
             turns=runtime.store.list_recent_conversation_events(cid,event_type='conversation.chat_turn')
             assert turns and not turns[-1].get('tool_results')
     assert sum(samples)/len(samples)<.8 and max(samples)<1.4,samples
+    # The last turn must stand on its own without a future Builder checkpoint.
+    from nullion.runtime_receipts import wait_runtime_receipts
+    assert wait_runtime_receipts(runtime, timeout=5)
+    saved = persistence.load_runtime_store(runtime.checkpoint_path)
+    assert saved.list_recent_conversation_events(cid, event_type="conversation.chat_turn")
+    assert saved.list_recent_conversation_events(cid, event_type="conversation.latency_timing")
     record_property(surface+'_startup_mean_seconds',sum(samples)/len(samples))
     record_property(surface+'_startup_max_seconds',max(samples))
+
+
+def test_background_learning_never_serializes_chat_history(tmp_path, monkeypatch, record_property):
+    from nullion import runtime as user_runtime
+    from nullion.builder_memory import capture_turn_memory_claims
+    from nullion.runtime_persistence import load_runtime_store
+    from nullion.builder import BuilderDecisionType, BuilderProposal
+
+    runtime = user_runtime.bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    runtime.checkpoint()
+    def slow_history(*args, **kwargs):
+        time.sleep(1.5)
+        pytest.fail("Learning must never read full conversation or tool history")
+    monkeypatch.setattr(user_runtime, "build_runtime_store_payload", slow_history)
+
+    samples = []
+    class Provider:
+        def create(self, **kwargs):
+            entry = dict(kind="preference", key="tone", value="Utiliser un ton formel.",
+                         confidence=.99, content_type="durable_memory")
+            return {"content": [{"type": "text", "text": json.dumps({"entries": [entry]})}]}
+
+    for step in ("記事を読む", "確認する", "確認する"):
+        before = time.perf_counter()
+        runtime.learn_builder_skill(BuilderProposal(
+            BuilderDecisionType.SKILL_PROPOSAL, "資料整理", "手順", .91,
+            "skill", "資料整理", "手順", (step,), ("skill",),
+        ))
+        result = capture_turn_memory_claims(runtime, Provider(), owner="workspace:fixture",
+            user_message="Utiliser un ton formel.", assistant_reply="Entendu.")
+        samples.append(time.perf_counter() - before)
+        assert result.written == 1
+    restored = load_runtime_store(runtime.checkpoint_path)
+    assert restored.get_user_memory_entry("workspace:fixture:tone").value == "Utiliser un ton formel."
+    assert len(restored.skills) == len(restored.builder_proposals) == 1
+    skill, = restored.skills.values()
+    assert {"記事を読む", "確認する"} <= set(skill.steps)
+    assert sum(samples) / len(samples) < .8 and max(samples) < 1.4, samples
+    record_property("background_learning_mean_seconds", sum(samples) / len(samples))
+    record_property("background_learning_max_seconds", max(samples))

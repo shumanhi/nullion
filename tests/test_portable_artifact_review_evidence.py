@@ -1,7 +1,7 @@
 import zipfile
 import pytest
 from nullion.artifact_evidence import artifact_structure_evidence
-from nullion.agent_orchestrator import _compact_tool_output_for_repair,_completion_review_required
+from nullion.agent_turn.context import _compact_tool_output_for_repair
 
 @pytest.mark.parametrize('broken',[False,True])
 @pytest.mark.parametrize('extra',[False,True])
@@ -28,12 +28,6 @@ def test_creation_contract_flags_survive_compaction():
     assert compact==output
 
 
-def test_successful_repair_keeps_pending_outcome_review():
-    from nullion.tools import ToolResult
-    assert not _completion_review_required({'completion_review_count':1},tool_results=[ToolResult('write','file_write','completed',{'artifact_path':'/workspace/report.html'})])
-    assert not _completion_review_required({},tool_results=[])
-
-
 def test_calendar_negative_retains_exact_query_window():
     output={'provider_id':'fixture','start':'2026-10-25T10:00:00Z','end':'2026-10-26T10:00:00Z','max':50,'result_count':0,'results':[]}
     compact=_compact_tool_output_for_repair('calendar_list',output)
@@ -48,7 +42,7 @@ def test_weather_review_retains_complete_forecast_extent():
 
 @pytest.mark.parametrize('hidden',[False,True])
 def test_review_uses_current_producer_for_selected_path_only(hidden):
-    from nullion.agent_orchestrator import _selected_artifact_tool_results
+    from nullion.agent_turn.reports import _selected_artifact_tool_results
     from nullion.tools import ToolResult
     old=ToolResult('old','spreadsheet_create','completed',{'artifact_path':'/workspace/report.xlsx','formulas_required':False})
     if hidden:old.output['artifact_delivery_manifest']={'version':1,'selected_paths':[],'candidate_paths':['/workspace/report.xlsx']}
@@ -63,7 +57,7 @@ def test_review_uses_current_producer_for_selected_path_only(hidden):
 
 @pytest.mark.parametrize('ready',[False,True])
 def test_complete_inventory_reference_survives_all_context_projections(ready):
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     from nullion.chat_operator import _compact_tool_output_for_context
     from nullion.response_fulfillment_contract import artifact_paths_from_tool_results
     from nullion.tools import ToolResult
@@ -75,41 +69,26 @@ def test_complete_inventory_reference_survives_all_context_projections(ready):
         assert '/workspace/inventory.json' not in artifact_paths_from_tool_results([ToolResult('extract','archive_extract','completed',compact)])
 
 
-@pytest.mark.parametrize('kind',['fact','deliverable','constraint'])
-def test_superseded_execution_cannot_prove_current_outcomes(kind):
-    from nullion import agent_orchestrator as a
-    from nullion.tools import ToolResult
-    record=ToolResult('past','pdf_create','completed',{'result_kind':'superseded_producer_execution','execution_succeeded':True,'summary':'Producer invocation completed.'})
-    contract=(a._CompletionRequirementContractRow('r','Current outcome',kind,('pdf_create',),'outcome'),)
-    decision=a._CompletionReviewDecision('complete',all_material_requirements_enumerated=True,
-        material_requirements=(a._CompletionReviewMaterialRequirement('r','Current outcome',kind,True,True,('past',)),))
-    assert not a._forced_completion_review_is_grounded(decision,tool_results=[record],requirement_contract=contract)
-
-
 @pytest.mark.parametrize('extension',['.pdf','.docx','.xlsx','.pptx','.html','.csv','.svg','.png','.zip'])
-@pytest.mark.parametrize('internal_kind',['constraint','action'])
-@pytest.mark.parametrize('problem',[None,'external_fact','public_constraint','selected_file','wrong_producer','unbound','missing_parent','failed_parent'])
-def test_current_internal_file_can_only_prove_an_eligible_execution_prerequisite(tmp_path,extension,problem,internal_kind):
-    from nullion import agent_orchestrator as a
+@pytest.mark.parametrize('status', ['completed', 'failed', 'denied'])
+def test_current_internal_file_needs_a_successful_producer(tmp_path,extension,status):
     from nullion.artifact_evidence import artifact_review_records
     from nullion.tools import ToolRegistry,ToolSpec,ToolResult,ToolRiskLevel,ToolSideEffectClass
     path=tmp_path/('working'+extension);path.write_bytes(b'Owned current artifact identity fixture.')
-    parent=ToolResult('write','writer','completed',{'artifact_path':str(path)})
+    parent=ToolResult('write','writer',status,{'artifact_path':str(path)})
     registry=ToolRegistry(filesystem_allowed_roots=[tmp_path])
     registry.register(ToolSpec('writer','Write artifact',ToolRiskLevel.LOW,ToolSideEffectClass.WRITE,False,30),lambda _:parent)
     records,fingerprints=artifact_review_records([path],[parent],registry=registry,allowed_roots=[tmp_path],include_unselected=True)
-    assert len(records)==1
-    record=records[0];record.output['artifact_record_binding']['delivery_role']='selected' if problem=='selected_file' else 'internal_not_selected'
-    kind='fact' if problem=='external_fact' else 'constraint' if problem=='public_constraint' else internal_kind
-    delivered=kind=='action' or problem in {'external_fact','public_constraint'}
-    contract=(a._CompletionRequirementContractRow('r','内部作業ファイル',kind,
-        ('other' if problem=='wrong_producer' else 'writer',),'working',delivery_required=delivered),)
-    decision=a._CompletionReviewDecision('complete',all_material_requirements_enumerated=True,
-        material_requirements=(a._CompletionReviewMaterialRequirement('r','内部作業ファイル',kind,True,
-            delivered,(record.invocation_id,)),))
-    evidence=[record] if problem=='missing_parent' else [ToolResult(parent.invocation_id,parent.tool_name,'failed',parent.output),record] if problem=='failed_parent' else [parent,record]
-    assert a._forced_completion_review_is_grounded(decision,tool_results=evidence,requirement_contract=contract,
-        source_record_fingerprints={} if problem=='unbound' else fingerprints) is (problem is None or (problem=='selected_file' and internal_kind=='action'))
+    if status == 'completed':
+        record, = records
+        assert record.invocation_id in fingerprints
+        from hashlib import sha256
+        binding = record.output['artifact_record_binding']
+        assert binding['parent_invocation_id'] == parent.invocation_id
+        assert binding['sha256'] == sha256(path.read_bytes()).hexdigest()
+        assert binding['filename'] == path.name
+    else:
+        assert not records and not fingerprints
 
 
 @pytest.mark.parametrize('extension',['.pdf','.docx','.xlsx','.pptx','.html','.csv','.svg','.png','.zip'])

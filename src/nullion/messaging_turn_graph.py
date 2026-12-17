@@ -21,7 +21,9 @@ from nullion.approval_markers import (
 )
 from nullion.attachment_format_graph import VALID_ATTACHMENT_EXTENSIONS
 from nullion import messaging_adapters as adapters
-from nullion.response_fulfillment_contract import strip_unselected_artifact_references
+from nullion.response_fulfillment_contract import (
+    _path_identity_variants, _pathlike_lines_from_text, scheduler_only_delivery, strip_unselected_artifact_references,
+)
 from nullion.artifacts import filter_source_artifact_paths
 from nullion.chat_text import preserve_markdown_tables
 from nullion.table_delivery import TableDeliveryScope, TableDeliveryState
@@ -33,7 +35,6 @@ logger = logging.getLogger(__name__)
 _INTERNAL_STATE_ATTACHMENT_SUFFIXES = frozenset({".json", ".jsonl", ".db", ".sqlite", ".sqlite3"})
 _IMAGE_ATTACHMENT_SUFFIXES = frozenset({".apng", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"})
 _LOCAL_DISCOVERY_TOOL_NAMES = frozenset({"file_search", "file_read", "workspace_summary", "request_tool_scope"})
-_SCHEDULER_MUTATION_TOOL_NAMES = frozenset({"create_cron", "delete_cron", "toggle_cron", "update_cron"})
 _LOCAL_DISCOVERY_CLEANUP_TOOL_NAMES = frozenset({
     "archive_create",
     "document_create",
@@ -89,10 +90,13 @@ class PlatformChatResponse:
     mini_agent_dispatch_terminal: bool = False
     task_group_id: str | None = None
     planner_status_text: str | None = None
+    planner_card: dict[str, object] | None = None
     progress_status_text: str | None = None
     planner_status_owned_by_background: bool = False
     native_table_markdown: str | None = None
     table_delivery_state: TableDeliveryState | None = None
+    conversation_checkpoint_only: bool = False
+    access_review: object | None = None
 
 
 def platform_chat_id(platform: str, conversation_id: str | None = None, chat_id: str | None = None) -> str | None:
@@ -126,72 +130,9 @@ def platform_conversation_id(platform: str, principal_id: str | None, conversati
     return f"{normalized_platform}:{raw_id}"
 
 
-def _coerce_stored_tool_results(raw_results: object) -> list[object]:
-    if not isinstance(raw_results, list):
-        return []
-    from nullion.tools import ToolResult
-
-    results: list[object] = []
-    for item in raw_results:
-        if isinstance(item, ToolResult):
-            results.append(item)
-            continue
-        if not isinstance(item, dict):
-            continue
-        output = item.get("output")
-        results.append(
-            ToolResult(
-                str(item.get("invocation_id") or ""),
-                str(item.get("tool_name") or item.get("name") or ""),
-                str(item.get("status") or ""),
-                output if isinstance(output, dict) else {},
-                str(item.get("error")) if item.get("error") is not None else None,
-                response_requirements=item.get("response_requirements") if isinstance(item.get("response_requirements"), dict) else None,
-            )
-        )
-    return results
-
-
-def _path_identity_variants(path: object) -> tuple[str, ...]:
-    raw_path = str(path or "").strip()
-    if not raw_path:
-        return ()
-    path_obj = Path(raw_path).expanduser()
-    variants = [str(path_obj)]
-    for marker in ("workspaces", "artifacts"):
-        if marker not in path_obj.parts:
-            continue
-        marker_index = path_obj.parts.index(marker)
-        if marker_index < len(path_obj.parts) - 1:
-            variants.append(str(Path(*path_obj.parts[marker_index:])))
-    try:
-        variants.append(str(path_obj.resolve()))
-    except OSError:
-        pass
-    return tuple(dict.fromkeys(variants))
-
-
 _TERMINAL_STDOUT_PATH_RE = re.compile(
     r"(?<![\w./~-])(?P<path>(?:~|/)[^\s`'\"<>]+?\.[A-Za-z0-9]{1,16})(?![\w/-])"
 )
-_BARE_FILENAME_LISTING_RE = re.compile(r"^[^\s/\\\x00]{1,255}\.[A-Za-z0-9]{1,16}$")
-_RELATIVE_PATH_LISTING_RE = re.compile(r"^(?![A-Za-z][A-Za-z0-9+.-]*:)[^\s\x00]{1,512}\.[A-Za-z0-9]{1,16}$")
-
-
-def _pathlike_stdout_listing_lines(text: object) -> tuple[str, ...]:
-    paths: list[str] = []
-    for raw_line in str(text or "").splitlines():
-        candidate = raw_line.strip().strip("`'\"<>")
-        if not candidate or "\x00" in candidate:
-            continue
-        expanded = Path(candidate.removeprefix("file:")).expanduser()
-        if candidate.startswith(("~", "/", "file:")) or expanded.is_absolute():
-            paths.append(candidate.removeprefix("file:"))
-        elif _BARE_FILENAME_LISTING_RE.match(candidate):
-            paths.append(candidate)
-        elif ("/" in candidate or "\\" in candidate) and _RELATIVE_PATH_LISTING_RE.match(candidate):
-            paths.append(candidate)
-    return tuple(dict.fromkeys(paths))
 
 
 def _terminal_stdout_paths_from_tool_results(tool_results: list[object]) -> tuple[str, ...]:
@@ -208,8 +149,9 @@ def _terminal_stdout_paths_from_tool_results(tool_results: list[object]) -> tupl
         if not isinstance(stdout, str) or not stdout.strip():
             continue
         lines = [line.strip().strip("`'\"<>") for line in stdout.splitlines() if line.strip()]
-        if lines and len(_pathlike_stdout_listing_lines(stdout)) == len(lines):
-            paths.extend(_pathlike_stdout_listing_lines(stdout))
+        listed = _pathlike_lines_from_text(stdout, allow_bare_filenames=True)
+        if lines and len(listed) == len(lines):
+            paths.extend(listed)
             continue
         for match in _TERMINAL_STDOUT_PATH_RE.finditer(stdout):
             raw_path = match.group("path").strip().rstrip(".,;:)]}")
@@ -250,17 +192,6 @@ def _requested_output_filenames(*texts: str | None) -> set[str]:
         return {name.lower() for name in _requested_output_filenames_from_texts(*texts)}
     except Exception:
         return set()
-
-
-def _single_filename_delivery_descriptor(text: str | None) -> set[str]:
-    value = str(text or "").strip()
-    if not value or "\n" in value:
-        return set()
-    filenames = _requested_output_filenames(value)
-    if len(filenames) != 1:
-        return set()
-    filename = next(iter(filenames))
-    return {filename} if value.strip("`'\"<> ").lower() == filename else set()
 
 
 def _requested_attachment_output_extensions(text: str | None) -> tuple[str, ...]:
@@ -741,73 +672,6 @@ def _filter_last_mile_helper_artifact_paths(
     ]
 
 
-def _line_is_artifact_filename_only(line: str, names: set[str]) -> bool:
-    stripped = str(line or "").strip()
-    if not stripped:
-        return False
-    stripped = re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", stripped).strip()
-    stripped = stripped.strip("`'\" ")
-    return stripped in names
-
-
-def _artifact_delivery_label_for_path(path: str) -> str:
-    suffix = Path(str(path or "")).suffix.lower()
-    return {
-        ".csv": "CSV",
-        ".docx": "DOCX document",
-        ".html": "HTML file",
-        ".htm": "HTML file",
-        ".json": "JSON",
-        ".pdf": "PDF",
-        ".pptx": "PPTX deck",
-        ".svg": "SVG",
-        ".txt": "text file",
-        ".xlsx": "XLSX workbook",
-    }.get(suffix, suffix.lstrip(".").upper() or "file")
-
-
-def _strip_suppressed_artifact_names_from_line(line: str, suppressed_names: set[str]) -> str | None:
-    if not suppressed_names or not any(name in line for name in suppressed_names):
-        return line
-    marker = re.search(r"\bFiles:\s*", line)
-    if not marker:
-        return None if _line_is_artifact_filename_only(line, suppressed_names) else line
-    prefix = line[: marker.end()]
-    suffix = line[marker.end() :]
-    terminal = "." if suffix.rstrip().endswith(".") else ""
-    items = [
-        item.strip()
-        for item in suffix.rstrip(".").split(",")
-        if item.strip()
-    ]
-    kept = [item for item in items if not any(name in item for name in suppressed_names)]
-    if not kept:
-        return None
-    return f"{prefix}{', '.join(kept)}{terminal}"
-
-
-def _strip_suppressed_artifact_labels_from_line(line: str, suppressed_labels: set[str]) -> str:
-    if not suppressed_labels or "attached the requested artifacts:" not in line.lower():
-        return line
-    pattern = re.compile(
-        r"(?P<prefix>attached the requested artifacts:\s*)(?P<labels>[^.\n]+)(?P<suffix>\.?)",
-        re.IGNORECASE,
-    )
-
-    def _replace(match: re.Match[str]) -> str:
-        labels = [label.strip() for label in match.group("labels").split(",") if label.strip()]
-        kept = [
-            label
-            for label in labels
-            if label.strip().casefold() not in {item.casefold() for item in suppressed_labels}
-        ]
-        if not kept:
-            return match.group(0)
-        return f"{match.group('prefix')}{', '.join(kept)}{match.group('suffix')}"
-
-    return pattern.sub(_replace, line)
-
-
 def _strip_unselected_artifact_filename_lines(
     text: str | None,
     *,
@@ -962,7 +826,7 @@ def _tool_results_are_unrequested_local_discovery_cleanup(
             continue
         if tool_name == "terminal_exec" and isinstance(output, dict):
             lines = [line.strip() for line in str(output.get("stdout") or "").splitlines() if line.strip()]
-            if lines and len(_pathlike_stdout_listing_lines(output.get("stdout"))) == len(lines):
+            if lines and len(_pathlike_lines_from_text(output.get("stdout"), allow_bare_filenames=True)) == len(lines):
                 saw_local_discovery = True
                 continue
         return False
@@ -1082,22 +946,6 @@ def _supporting_artifact_candidate_paths_from_tool_results(tool_results: list[ob
         if tool_name in {"browser_screenshot", "browser_image_collect", "file_download"}:
             paths.extend(_artifact_path_values_from_output(output))
     return tuple(dict.fromkeys(path for path in paths if str(path or "").strip()))
-
-
-def _completed_file_write_html_artifact_paths(tool_results: list[object]) -> tuple[str, ...]:
-    paths: list[str] = []
-    for result in tool_results:
-        if str(getattr(result, "tool_name", "") or "").strip() != "file_write":
-            continue
-        if str(getattr(result, "status", "") or "").strip().lower() != "completed":
-            continue
-        output = getattr(result, "output", None)
-        if not isinstance(output, dict):
-            continue
-        for path in _artifact_path_values_from_output(output):
-            if Path(str(path or "")).suffix.lower() in {".html", ".htm"}:
-                paths.append(path)
-    return tuple(dict.fromkeys(paths))
 
 
 def _completed_file_write_artifact_paths(tool_results: list[object]) -> tuple[str, ...]:
@@ -1252,6 +1100,8 @@ def _delivery_metadata_from_tool_results(tool_results: list[object]) -> dict[str
                 "planner_status_owned_by_background": True,
             }
         )
+        if isinstance(card := getattr(dispatch, "planner_card", None), dict):
+            metadata["planner_card"] = card
         if bool(getattr(dispatch, "should_suppress_foreground_reply", False)) and not status_text.strip():
             metadata["reply_already_sent"] = True
     try:
@@ -1278,6 +1128,8 @@ def _delivery_metadata_from_reply(reply: object) -> dict[str, object]:
         value = str(getattr(reply, key, "") or "").strip()
         if value:
             metadata[key] = value
+    if isinstance(card := getattr(reply, "planner_card", None), dict):
+        metadata["planner_card"] = card
     if bool(getattr(reply, "planner_status_owned_by_background", False)):
         metadata["planner_status_owned_by_background"] = True
     return metadata
@@ -1289,6 +1141,7 @@ def _latest_stored_turn_delivery_evidence(
     *,
     request_text: str | None = None,
     turn_id: str | None = None,
+    delivery_context: dict[str, Any] | None = None,
 ) -> tuple[str | None, list[str], list[object], list[str]]:
     if not conversation_id:
         return None, [], [], []
@@ -1358,7 +1211,10 @@ def _latest_stored_turn_delivery_evidence(
         artifact_paths_from_tool_results,
     )
 
-    tool_results = _coerce_stored_tool_results(event.get("tool_results"))
+    if delivery_context is not None:
+        delivery_context["manual_cron_independent_outcomes"] = event.get("manual_cron_independent_outcomes") is True
+    from nullion.execution_outcome import stored_tool_results
+    tool_results = stored_tool_results(event.get("tool_results"))
     assistant_reply = event.get("assistant_reply")
     stored_reply = assistant_reply if isinstance(assistant_reply, str) else None
     stored_event_artifact_paths = [
@@ -1377,7 +1233,6 @@ def _latest_stored_turn_delivery_evidence(
             *stored_event_artifact_paths,
             *artifact_paths_from_tool_results(tool_results),
             *_completed_file_write_artifact_paths(tool_results),
-            *_completed_file_write_html_artifact_paths(tool_results),
             *artifact_completed_embedded_media_paths(tool_results),
             *reply_media_paths,
         )
@@ -1682,34 +1537,6 @@ def _required_attachment_extensions_for_platform_delivery(
     return tuple(requested_extensions)
 
 
-def _completed_scheduler_mutation_without_artifact_evidence(
-    tool_results: list[object],
-    *,
-    raw_artifact_paths: list[str],
-) -> bool:
-    if raw_artifact_paths:
-        return False
-    completed_tool_names = {
-        str(getattr(result, "tool_name", "") or "").strip()
-        for result in tool_results or ()
-        if str(getattr(result, "status", "") or "").strip().lower() == "completed"
-    }
-    if not completed_tool_names.intersection(_SCHEDULER_MUTATION_TOOL_NAMES):
-        return False
-    artifact_tool_names = {
-        "archive_create",
-        "document_create",
-        "file_write",
-        "html_create",
-        "image_generate",
-        "pdf_create",
-        "presentation_create",
-        "spreadsheet_create",
-        "terminal_exec",
-    }
-    return not bool(completed_tool_names.intersection(artifact_tool_names))
-
-
 def _restore_same_stem_file_write_package_artifacts(
     artifact_paths: list[str],
     *,
@@ -1856,6 +1683,23 @@ def _latest_pending_runtime_approval_for_turn(
 @preserve_markdown_tables
 def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> PlatformChatResponse:
     """Execute a platform chat turn through the one shared chat-operator path."""
+    from nullion.chat_operator import performance_display_enabled_for_chat
+    from nullion.operator_commands import normalize_operator_command_head
+    from nullion.turn_performance import measure_turn_performance
+
+    principal_id = platform_chat_id(request.platform, request.conversation_id, request.chat_id)
+    head = request.text.split(maxsplit=1)
+    changing_setting = bool(head and normalize_operator_command_head(head[0]) == "/performance")
+    if changing_setting or not performance_display_enabled_for_chat(runtime, chat_id=principal_id):
+        return _run_platform_chat_request(runtime, request)
+    with measure_turn_performance() as measurement:
+        response = _run_platform_chat_request(runtime, request)
+    if response.text and not response.reply_already_sent and not response.suspended_for_approval:
+        response.text = f"{response.text.rstrip()}\n\n{measurement.footer()}"
+    return response
+
+
+def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> PlatformChatResponse:
     from nullion.chat_operator import handle_chat_operator_message as _handle_chat_operator_message
 
     principal_id = platform_chat_id(request.platform, request.conversation_id, request.chat_id)
@@ -1893,8 +1737,12 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
         cancellation_checker=request.cancellation_checker,
         conversation_ingress_id=request.conversation_ingress_id,
         reply_context=request.reply_context,
+        **({"delivery_scope": request.table_delivery_scope} if request.table_delivery_scope is not None else {}),
         **({"shared_location": request.shared_location} if request.shared_location is not None else {}),
     )
+    from nullion.operator_commands import OperatorAccessList
+
+    access_review = text if isinstance(text, OperatorAccessList) else None
     marker = split_tool_approval_marker(text)
     approval_id = marker.approval_id if marker is not None else None
     suspended_for_approval = bool(approval_id and _pending_runtime_approval_exists(runtime, approval_id))
@@ -1918,11 +1766,13 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
     # used by the producer's current-turn artifact/history receipts.
     evidence_request_text = getattr(request.turn_dispatch_decision, "resolved_message", None) or request.text
 
+    stored_delivery_context = {}
     stored_reply, stored_artifact_paths, stored_tool_results, raw_stored_artifact_paths = _latest_stored_turn_delivery_evidence(
         runtime,
         evidence_conversation_id,
         request_text=evidence_request_text,
         turn_id=request.turn_id,
+        delivery_context=stored_delivery_context,
     )
     if (
         not stored_artifact_paths
@@ -1942,25 +1792,32 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
                     evidence_conversation_id,
                     request_text=evidence_request_text,
                     turn_id=request.turn_id,
+                    delivery_context=stored_delivery_context,
                 )
             )
             if stored_artifact_paths or stored_tool_results:
                 break
+    mixed_manual_cron = stored_delivery_context.get("manual_cron_independent_outcomes") is True
     delivery_metadata = _delivery_metadata_from_reply(text)
-    tool_delivery_metadata = _delivery_metadata_from_tool_results(stored_tool_results)
+    # The scheduler already owns its background card and acknowledgements.
+    # Keep its dispatch metadata out of the independent foreground reply.
+    tool_delivery_metadata = _delivery_metadata_from_tool_results(
+        [row for row in stored_tool_results if row.tool_name != "run_cron"]
+        if mixed_manual_cron else stored_tool_results)
     delivery_metadata.update(tool_delivery_metadata)
     delivery_text = (
         stored_reply
         if isinstance(stored_reply, str) and stored_reply.strip()
         else text
     )
-    if (delivery_metadata.get("mini_agent_dispatch")
+    if (not mixed_manual_cron and delivery_metadata.get("mini_agent_dispatch")
             and not delivery_metadata.get("mini_agent_dispatch_terminal")):
         from nullion.run_activity import task_planner_feed_enabled
         if not task_planner_feed_enabled():
             from nullion.chat_text import WORKING_ACK_TEXT
             delivery_text = WORKING_ACK_TEXT
-    completed_run_cron_reply = _completed_run_cron_receipt_reply(stored_tool_results)
+    completed_run_cron_reply = (None if mixed_manual_cron
+        else _completed_run_cron_receipt_reply(stored_tool_results))
     if completed_run_cron_reply:
         delivery_text = completed_run_cron_reply
         stored_artifact_paths = []
@@ -2088,10 +1945,7 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
     if (
         required_attachment_extensions
         and not stored_artifact_paths
-        and _completed_scheduler_mutation_without_artifact_evidence(
-            stored_tool_results,
-            raw_artifact_paths=raw_stored_artifact_paths,
-        )
+        and scheduler_only_delivery(stored_tool_results, user_message=request.text)
     ):
         required_attachment_extensions = ()
     if required_attachment_extensions and stored_artifact_paths:
@@ -2236,6 +2090,7 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
                 runtime, chat_id=request.chat_id or request.conversation_id)))
     return PlatformChatResponse(
         text=response_text,
+        access_review=access_review if not suspended_for_approval else None,
         suspended_for_approval=suspended_for_approval,
         approval_id=approval_id if suspended_for_approval else None,
         artifact_paths=attachment_paths,
@@ -2245,9 +2100,11 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
         mini_agent_dispatch_terminal=bool(delivery_metadata.get("mini_agent_dispatch_terminal", False)),
         task_group_id=str(delivery_metadata.get("task_group_id") or "") or None,
         planner_status_text=str(delivery_metadata.get("planner_status_text") or "") or None,
+        planner_card=delivery_metadata.get("planner_card"),
         progress_status_text=str(delivery_metadata.get("progress_status_text") or "") or None,
         planner_status_owned_by_background=bool(delivery_metadata.get("planner_status_owned_by_background", False)),
         tool_results=list(stored_tool_results),
+        conversation_checkpoint_only=bool(getattr(text, "conversation_checkpoint_only", False)),
     )
 
 
@@ -2323,9 +2180,11 @@ class MessagingTurnState(TypedDict, total=False):
     service: Any
     ingress: adapters.MessagingIngress
     before_decision_snapshot: Any
+    access_review: object | None
     raw_reply: str | None
     raw_artifact_paths: tuple[str, ...]
     raw_reply_already_sent: bool
+    conversation_checkpoint_only: bool
     native_table_markdown: str | None
     table_delivery_state: TableDeliveryState | None
     tool_results: tuple[object, ...]
@@ -2333,6 +2192,7 @@ class MessagingTurnState(TypedDict, total=False):
     reply: str | None
     artifact_paths: tuple[str, ...]
     reply_already_sent: bool
+    hard_limit_control: adapters.HardLimitControl | None
     delivery_contract: adapters.DeliveryContract
     status: Literal["running", "reply_ready", "no_reply"]
     turn_dispatch_decision: Any
@@ -2351,6 +2211,27 @@ class MessagingTurnResult:
     tool_results: tuple[object, ...] = ()
     native_table_markdown: str | None = None
     table_delivery_state: TableDeliveryState | None = None
+    hard_limit_control: adapters.HardLimitControl | None = None
+    reply_without_hard_limit_control: str | None = None
+    access_review: object | None = None
+
+
+def _approval_inbox(ingress):
+    return (ingress.channel, ingress.user_id, ingress.delivery_target_id, ingress.delivery_topic_id, "approval")
+
+
+def publish_approval_review(service, ingress, result, receipt=None, *, accepted=False):
+    """Bind a number only to the last acknowledged review for this actor and chat."""
+    review = getattr(result, "access_review", None)
+    if review is None or review.family != "approval" or not hasattr(service, "_access_lists"):
+        return
+    key = _approval_inbox(ingress)
+    service._access_lists.pop(key, None)
+    if receipt is not None:
+        accepted = (receipt.status == "succeeded" and receipt.text_delivered
+                    and receipt.channel == ingress.channel and receipt.target_id == ingress.delivery_target_id)
+    if accepted:
+        service._access_lists[key] = (review, str(getattr(receipt, "message_id", None) or ""))
 
 
 def _capture_decision_snapshot_node(state: MessagingTurnState) -> dict[str, object]:
@@ -2408,7 +2289,23 @@ def _run_service_node(state: MessagingTurnState) -> dict[str, object]:
     from nullion.admin_settings import messaging_settings_actor, settings_actor_scope
     actor = (messaging_settings_actor(ingress.channel, ingress.user_id, getattr(service, "settings", None))
              if ingress.channel in {"slack", "discord"} else None)
-    with settings_actor_scope(actor):
+    from nullion.approval_decisions import reviewed_approval_scope
+    from nullion.operator_commands import operator_access_choice
+
+    reviewed = None
+    choice = operator_access_choice(ingress.text) if ingress.channel in {"slack", "discord"} else None
+    if choice and choice[1] == "approval":
+        command, _, index = choice
+        saved = getattr(service, "_access_lists", {}).get(_approval_inbox(ingress))
+        quoted_id = (ingress.reply_context or {}).get("reply_to_message_id")
+        if (saved and 0 <= index < len(saved[0].records)
+                and (quoted_id is None or str(quoted_id) == saved[1])):
+            reviewed = saved[0].records[index]
+        if reviewed is not None:
+            kwargs["text"] = f"{command} {reviewed.approval_id}"
+        elif command != "/approval":
+            return {"raw_reply": "Open /approvals again to review the numbered requests, then choose a number."}
+    with settings_actor_scope(actor), reviewed_approval_scope(reviewed):
         raw_reply = handler(**kwargs)
     artifact_paths = tuple(
         str(path)
@@ -2418,9 +2315,11 @@ def _run_service_node(state: MessagingTurnState) -> dict[str, object]:
     reply = getattr(raw_reply, "text", raw_reply)
     return {
         "raw_reply": reply,
+        "access_review": getattr(raw_reply, "access_review", None),
         "tool_results": tuple(getattr(raw_reply, "tool_results", ()) or ()),
         "raw_artifact_paths": artifact_paths,
         "raw_reply_already_sent": bool(getattr(raw_reply, "reply_already_sent", False)),
+        "conversation_checkpoint_only": bool(getattr(raw_reply, "conversation_checkpoint_only", False)),
         "native_table_markdown": getattr(raw_reply, "native_table_markdown", None),
         "table_delivery_state": getattr(raw_reply, "table_delivery_state", None),
     }
@@ -2433,6 +2332,7 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
     visible_reply = strip_tool_approval_marker(raw_reply)
     before_decision_snapshot = state["before_decision_snapshot"]
     runtime = getattr(state["service"], "runtime", None)
+    hard_limit_control = None
     if (
         marker is not None
         and marker.approval_id
@@ -2446,15 +2346,19 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
         or marker.approval_id in before_decision_snapshot.pending_approval_ids
         or _pending_runtime_approval_exists(runtime, marker.approval_id)
     ):
-        fallbacks = (
-            *fallbacks,
-            *adapters._approval_text_fallback_for_marker(runtime, marker.approval_id),
-        )
+        hard_limit_control = adapters.owned_hard_limit_control(runtime, marker.approval_id, ingress)
+        if hard_limit_control is None:
+            fallbacks = (*fallbacks, *adapters._approval_text_fallback_for_marker(
+                runtime, marker.approval_id, conversation_id=ingress.operator_chat_id))
+        elif hard_limit_control.progress:
+            visible_reply = adapters._append_decision_fallbacks(visible_reply, (hard_limit_control.progress,))
     reply = adapters._append_decision_fallbacks(visible_reply, fallbacks)
     # Slack can publish its native table or a transport-rejection fallback.
     # The transport persists the history after it knows which one was visible.
     if not (state.get("native_table_markdown") and reply == raw_reply):
-        adapters.save_messaging_chat_history(ingress, reply)
+        history_reply = (adapters._append_decision_fallbacks(reply, (hard_limit_control.render(explicit_only=True),))
+                         if hard_limit_control else reply)
+        adapters.save_messaging_chat_history(ingress, history_reply)
     if runtime is not None:
         try:
             if marker is not None or fallbacks:
@@ -2462,7 +2366,10 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
                 runtime.checkpoint(force=True)
             else:
                 from nullion.runtime_checkpoints import checkpoint_request_completion
-                checkpoint_request_completion(runtime, conversation_id=ingress.operator_chat_id)
+                checkpoint_request_completion(
+                    runtime, conversation_id=ingress.operator_chat_id,
+                    conversation_only=state.get("conversation_checkpoint_only", False),
+                )
         except Exception:
             logger.debug("Unable to checkpoint messaging turn graph final state", exc_info=True)
     raw_reply_already_sent = bool(state.get("raw_reply_already_sent"))
@@ -2473,10 +2380,11 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
         if str(path or "").strip()
     )
     table_state = state.get("table_delivery_state")
-    if fallbacks and table_state is not None and table_state.extension is None:
+    if (fallbacks or hard_limit_control) and table_state is not None and table_state.extension is None:
         # A concurrent control prompt must keep its own selection semantics.
         table_state = None
-        reply = fallbacks[0] if len(fallbacks) == 1 else "\n\n".join(fallbacks)
+        if fallbacks:
+            reply = "\n\n".join(fallbacks)
     if table_state is not None:
         from nullion.table_delivery import table_delivery_contract
         contract = table_delivery_contract(table_state)
@@ -2491,8 +2399,9 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
         "table_delivery_state": table_state,
         "artifact_paths": artifact_paths,
         "reply_already_sent": reply_already_sent,
+        "hard_limit_control": hard_limit_control,
         "delivery_contract": contract,
-        "status": "reply_ready" if reply is not None else "no_reply",
+        "status": "reply_ready" if reply is not None or hard_limit_control is not None else "no_reply",
     }
 
 
@@ -2535,13 +2444,19 @@ def run_messaging_turn_graph(
     status = final_state.get("status")
     if status not in {"reply_ready", "no_reply"}:
         status = "no_reply"
+    reply = final_state.get("reply")
+    hard_limit_control = final_state.get("hard_limit_control")
     return MessagingTurnResult(
-        reply=final_state.get("reply"),
+        access_review=final_state.get("access_review"),
+        reply=(adapters._append_decision_fallbacks(reply, (hard_limit_control.render(explicit_only=True),))
+               if hard_limit_control else reply),
         native_table_markdown=final_state.get("native_table_markdown"),
         table_delivery_state=final_state.get("table_delivery_state"),
         delivery_contract=delivery_contract,
         status=status,
         reply_already_sent=bool(final_state.get("reply_already_sent")),
+        hard_limit_control=hard_limit_control,
+        reply_without_hard_limit_control=reply if hard_limit_control else None,
         tool_results=tuple(final_state.get("tool_results") or ()),
         artifact_paths=tuple(
             str(path)

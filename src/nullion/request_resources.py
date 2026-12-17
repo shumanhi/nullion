@@ -1,4 +1,5 @@
 """Own transient tool resources across all recovery passes of one request."""
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 import logging
@@ -12,6 +13,24 @@ def current_request_resource_scope() -> str | None:
     return _scope.get()
 
 
+@contextmanager
+def _request_store(runtime):
+    """Pin the store across nested tool calls and the final receipt."""
+    lock = getattr(runtime, "_active_request_lock", None)
+    if lock is None:
+        yield getattr(runtime, "store", None)
+        return
+    with lock:
+        runtime._active_requests += 1
+        runtime._request_generation += 1
+        store = runtime.store
+    try:
+        yield store
+    finally:
+        with lock:
+            runtime._active_requests -= 1
+
+
 def request_resource_scope(function):
     """Release request-owned resources on every exit, independently of Code Mode."""
     @wraps(function)
@@ -19,9 +38,12 @@ def request_resource_scope(function):
         if _scope.get() is not None:
             return function(runtime, *args, **kwargs)
         owner = "request:" + uuid4().hex
+        from nullion.runtime_store import observe_runtime_records
+
         token = _scope.set(owner)
         try:
-            return function(runtime, *args, **kwargs)
+            with _request_store(runtime) as store, observe_runtime_records(store):
+                return function(runtime, *args, **kwargs)
         finally:
             try:
                 registry = getattr(runtime, "active_tool_registry", None)

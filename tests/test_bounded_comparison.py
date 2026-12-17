@@ -1,6 +1,6 @@
 from copy import deepcopy
 import pytest
-from nullion.search_coverage import discovery_ledger,assessment_result,validate_plan,MAX_CANDIDATES
+from nullion.search_coverage import discovery_ledger,assessment_result,validate_plan,MAX_CANDIDATES,constraint_definitions
 from nullion.tools import ToolResult
 
 
@@ -14,7 +14,7 @@ def fixture(extra=13,read_challenger=False):
         'restricted_source_ids':[]}}
     value={'conclusion':'comparison','coverage_sufficient':True,'scope_matches_request':True,
         'match_evidence_invocation_ids':['a','b'],'discovery_evidence_invocation_ids':['discover'],
-        'constraints':[{'constraint':'条件','verified':True,'evidence_invocation_ids':['a','b']}],
+        'constraints':[{'constraint_id':constraint_definitions(context['plan'])[0]['constraint_id'],'verified':True,'evidence_invocation_ids':['a','b']}],
         'comparison_scope':{'claim_extent':'verified_options','scope_disclosed':True,'ranking_complete':True,
             'selected_evidence_invocation_ids':['a','b'],'frontier_candidate_ids':[]},
         'candidates':[{'candidate_id':r['candidate_id'],'disposition':'checked' if r['observation_invocation_ids'] else 'pending',
@@ -86,7 +86,7 @@ def test_late_observed_winner_can_be_compared_after_discovery_inventory_fills():
 
 @pytest.mark.parametrize('count',[1,2])
 def test_public_gap_counts_shortlisted_unchecked_candidates_without_leaking_private_notes(count):
-    from nullion.agent_orchestrator import _CompletionReviewDecision as Review, _CompletionReviewSupportedFinding as Finding
+    from nullion.agent_turn.state import _CompletionReviewDecision as Review, _CompletionReviewSupportedFinding as Finding
     from nullion.review_publication import render_incomplete_review
     context,value,_=fixture()
     value['comparison_scope']['frontier_candidate_ids']=[row['candidate_id'] for row in context['candidates'][2:2+count]]
@@ -100,7 +100,7 @@ def test_public_gap_counts_shortlisted_unchecked_candidates_without_leaking_priv
 
 
 def test_unresolved_ranking_does_not_invent_an_undiscovered_better_alternative():
-    from nullion.agent_orchestrator import _CompletionReviewDecision as Review
+    from nullion.agent_turn.state import _CompletionReviewDecision as Review
     from nullion.review_publication import render_incomplete_review
     _,value,_=fixture()
     reply=render_incomplete_review(Review('blocked',runtime_failure_code='search_coverage_incomplete',

@@ -24,7 +24,7 @@ PHASE_PREPARE_ARTIFACTS = ("phase-prepare-artifacts", "Preparing artifacts")
 PHASE_SAVE_CONVERSATION = ("phase-save-conversation", "Saving conversation")
 
 
-def _threshold_ms(env_name: str, default: float) -> float:
+def threshold_ms(env_name: str, default: float) -> float:
     raw = os.environ.get(env_name, "")
     if raw.strip():
         try:
@@ -200,7 +200,7 @@ class TurnLatencyRecorder:
                     for item in phase_timings
                     if isinstance(item, dict) and item.get("phase") == "save"
                 )
-            if save_ms is not None and save_ms >= _threshold_ms("NULLION_SLOW_SAVE_LOG_MS", 750.0):
+            if save_ms is not None and save_ms >= threshold_ms("NULLION_SLOW_SAVE_LOG_MS", 750.0):
                 self.logger.warning(
                     "turn slow save surface=%s conversation_id=%s turn_id=%s save_ms=%.1f outcome=%s",
                     self.surface,
@@ -270,7 +270,7 @@ def record_surface_latency_timing(
             name = str(mark.get("name") or "")
             if "delivery" in name and isinstance(mark.get("delta_ms"), (int, float)):
                 delivery_ms += float(mark["delta_ms"])
-        if delivery_ms >= _threshold_ms("NULLION_SLOW_DELIVERY_LOG_MS", 1000.0):
+        if delivery_ms >= threshold_ms("NULLION_SLOW_DELIVERY_LOG_MS", 1000.0):
             logger.warning(
                 "surface slow delivery surface=%s conversation_id=%s turn_id=%s delivery_ms=%.1f outcome=%s",
                 surface,
@@ -284,3 +284,16 @@ def record_surface_latency_timing(
     except Exception:
         if logger is not None:
             logger.debug("Surface latency timing event recording failed", exc_info=True)
+
+
+def timing_recorder(marks: list[str], started_at: float) -> Callable[[str], None]:
+    """Capture the time since the previous step in one surface delivery."""
+    previous = started_at
+
+    def mark(label: str) -> None:
+        nonlocal previous
+        now = time.perf_counter()
+        marks.append(f"{label}:{round((now - previous) * 1000, 1)}ms")
+        previous = now
+
+    return mark

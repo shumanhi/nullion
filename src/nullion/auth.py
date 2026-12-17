@@ -5,12 +5,12 @@ Run: uv run nullion-auth   (from the project directory)
 """
 from __future__ import annotations
 
+from nullion.runtime_home import default_credentials_path as _default_credentials_path
 import getpass
 import http.server
 import argparse
 import contextlib
 import json
-import os
 import socket
 import sys
 import threading
@@ -31,13 +31,6 @@ from nullion.credential_store import (
     migrate_credentials_json_to_db,
     save_encrypted_credentials,
 )
-
-def _default_credentials_path() -> Path:
-    configured_home = os.environ.get("NULLION_HOME")
-    if configured_home and configured_home.strip():
-        return Path(configured_home).expanduser() / "credentials.json"
-    return Path.home() / ".nullion" / "credentials.json"
-
 
 CREDENTIALS_PATH = _default_credentials_path()
 _DEFAULT_CREDENTIALS_PATH = CREDENTIALS_PATH
@@ -513,6 +506,11 @@ def reauthenticate_codex_oauth() -> Path:
 
 def load_stored_credentials() -> dict[str, Any] | None:
     credentials_path = _credentials_path()
+    if not credentials_path.exists():
+        from nullion.runtime_config import _load_credentials
+
+        return _load_credentials(credentials_path) or None
+    # Existing installations prefer the encrypted row to an older JSON export.
     stored = load_encrypted_credentials(db_path=credentials_path.with_name("runtime.db"))
     if stored:
         return stored

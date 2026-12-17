@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from nullion.agent_orchestrator import _completion_review_request_context, _completion_review_required
+from nullion.agent_turn.reports import _completion_review_request_context
 from nullion.chat_operator import _selected_pending_request
 from nullion.conversation_runtime import ConversationTurnDisposition
 
@@ -11,7 +11,6 @@ def test_review_receives_profile_defaults_without_replacing_memory_or_current_re
     context = _completion_review_request_context(state)
     assert 'Region A' in context['user_profile_context']
     assert 'Ask before' in context['known_user_context']
-    assert not _completion_review_required(state, tool_results=[])
 
 
 def test_plain_turns_never_load_pending_parent_history():
@@ -22,12 +21,6 @@ def test_plain_turns_never_load_pending_parent_history():
         result = SimpleNamespace(turn=SimpleNamespace(parent_turn_id=parent,
             disposition=ConversationTurnDisposition.INDEPENDENT))
         assert _selected_pending_request(runtime, result) is None
-
-
-def test_only_a_selected_pending_parent_activates_no_tool_review():
-    assert not _completion_review_required({'tool_flow_context': {'pending_request': {}}}, tool_results=[])
-    assert not _completion_review_required({'tool_flow_context': {'pending_request': {
-        'parent_turn_id': 'selected', 'original_request': '調査して報告してください。'}}}, tool_results=[])
 
 
 def test_pending_state_requires_same_workspace_and_typed_clarification(monkeypatch):
@@ -62,7 +55,6 @@ def test_selected_partial_parent_restores_execution_without_parsing_its_words(mo
     context=_selected_pending_request(runtime,SimpleNamespace(turn=turn),selected)
     assert context['original_request']==selected['original_request']
     assert context['tool_names']==['opaque_read']
-    assert not _completion_review_required({'tool_flow_context':{'pending_request':context}},tool_results=[])
     for replacement in (True,None):
         event['response_fulfilled']=replacement
         assert _selected_pending_request(runtime,SimpleNamespace(turn=turn),selected) is None

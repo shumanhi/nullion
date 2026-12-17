@@ -223,30 +223,33 @@ def _cdp_owner_browser_kind() -> str | None:
     return _cdp_owner_browser_kind_for_port(port)
 
 
-def _cdp_owner_browser_kind_for_port(port: int) -> str | None:
-    """Best-effort local process owner check for a CDP port."""
-    system = platform.system()
-    if system not in {"Darwin", "Linux"}:
-        return None
+def _cdp_listener_pids(port: int, *, ipv4_only: bool = False) -> set[int]:
+    address = f"-i{'4' if ipv4_only else ''}TCP:{port}"
     try:
         lsof = subprocess.run(
-            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
+            ["lsof", "-nP", address, "-sTCP:LISTEN", "-Fp"],
             check=False,
             capture_output=True,
             text=True,
             timeout=1,
         )
     except Exception:
-        return None
-    pids = [
-        line[1:].strip()
+        return set()
+    return {
+        int(line[1:].strip())
         for line in lsof.stdout.splitlines()
         if line.startswith("p") and line[1:].strip().isdigit()
-    ]
-    for pid in pids:
+    }
+
+
+def _cdp_owner_browser_kind_for_port(port: int) -> str | None:
+    """Best-effort local process owner check for a CDP port."""
+    if platform.system() not in {"Darwin", "Linux"}:
+        return None
+    for pid in sorted(_cdp_listener_pids(port)):
         try:
             ps = subprocess.run(
-                ["ps", "-p", pid, "-o", "comm="],
+                ["ps", "-p", str(pid), "-o", "comm="],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -318,43 +321,64 @@ def _browser_profile_dir(chrome_path: str) -> str:
     return str(browser_user_data_dir(kind))
 
 
+def _desktop_browser_commands(chrome_path: str):
+    system = platform.system()
+    if system == "Linux":
+        expected_kind = _browser_kind_from_text(chrome_path)
+        for process in Path("/proc").iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                args = (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            except OSError:
+                continue
+            # Distribution launchers can exec the installed binary at a different path.
+            if args[0] == chrome_path or (expected_kind and _browser_kind_from_text(args[0]) == expected_kind):
+                yield int(process.name), args[1:]
+    elif system == "Darwin":
+        try:
+            processes = subprocess.run(
+                ["ps", "-axww", "-o", "pid=", "-o", "command="],
+                capture_output=True, text=True, timeout=1, check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        for line in processes.stdout.splitlines():
+            parts = line.strip().split(maxsplit=1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].startswith(chrome_path + " "):
+                yield int(parts[0]), ["--" + flag for flag in parts[1].split(" --")[1:]]
+
+
+def _managed_profile_processes(chrome_path: str) -> list[tuple[int, int]]:
+    expected_profile = Path(_browser_profile_dir(chrome_path)).resolve()
+    matching = []
+    for pid, arguments in _desktop_browser_commands(chrome_path):
+        switches = {}
+        for argument in arguments:
+            name, separator, value = argument.partition("=")
+            if separator and name.startswith("--"):
+                switches[name[2:]] = value
+        profile = switches.get("user-data-dir")
+        port = switches.get("remote-debugging-port", "")
+        if "type" in switches or not profile or Path(profile).resolve() != expected_profile or not port.isdigit():
+            continue
+        number = int(port)
+        if 1024 <= number <= 65535:
+            matching.append((pid, number))
+    return matching
+
+
 def _managed_profile_cdp_port(chrome_path: str) -> int | None:
     """Find the selected local application's exact saved profile, not a nearby login."""
     host, _port = _cdp_endpoint()
-    if host not in {"127.0.0.1", "localhost", "::1"} or platform.system() not in {"Darwin", "Linux"}:
+    if host not in {"127.0.0.1", "localhost", "::1"}:
         return None
-    try:
-        processes = subprocess.run(
-            ["ps", "-axww", "-o", "command="], capture_output=True, text=True, timeout=1, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    expected_profile = Path(_browser_profile_dir(chrome_path)).resolve()
-    ports = set()
-    for command in processes.stdout.splitlines():
-        if not command.strip().startswith(chrome_path + " "):
-            continue
-        switches = {}
-        for part in command.split(" --")[1:]:
-            name, separator, value = part.partition("=")
-            if separator:
-                switches[name] = value
-        profile = switches.get("user-data-dir")
-        port = switches.get("remote-debugging-port", "")
-        if not profile or Path(profile).resolve() != expected_profile or not port.isdigit():
-            continue
-        number = int(port)
-        if 1024 <= number <= 65535 and _is_cdp_reachable_at(host, number):
-            ports.add(number)
+    ports = {port for _, port in _managed_profile_processes(chrome_path) if _is_cdp_reachable_at(host, port)}
     return next(iter(ports)) if len(ports) == 1 else None
 
 
-def _stagehand_launch_flags(host: str) -> list[str]:
-    if host not in {"127.0.0.1", "localhost", "::1"}:
-        return []
-    from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
-    from nullion.plugins.browser_plugin.stagehand_setup import browser_launch_flags
-    return browser_launch_flags(nullion_runtime_home())
+def _managed_cdp_launch_flags(host: str) -> list[str]:
+    return ["--remote-debugging-address=127.0.0.1"] if host in {"127.0.0.1", "localhost", "::1"} else []
 
 
 def _launch_chrome(chrome_path: str) -> None:
@@ -381,7 +405,7 @@ def _launch_chrome(chrome_path: str) -> None:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-default-apps",
-        *_stagehand_launch_flags(_cdp_endpoint()[0]),
+        *_managed_cdp_launch_flags(_cdp_endpoint()[0]),
     ]
 
     _launched_proc = subprocess.Popen(
@@ -433,7 +457,7 @@ def reopen_configured_desktop_browser(endpoint: str) -> bool:
         if _is_cdp_reachable_at(host, port):
             return True
         subprocess.Popen([executable, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
-            "--no-first-run", "--no-default-browser-check", "--disable-default-apps", *_stagehand_launch_flags(host)],
+            "--no-first-run", "--no-default-browser-check", "--disable-default-apps", *_managed_cdp_launch_flags(host)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         for _ in range(25):
             if _is_cdp_reachable_at(host, port):
@@ -608,6 +632,11 @@ class AutoBackend:
 
     async def run_js(self, session_id: str, script: str) -> Any:
         return await self._call("run_js", session_id, script)
+
+    async def select_native_option(self, session_id: str, element_id: str, expected_text: str, *, page=None):
+        backend = await self._ensure_backend()
+        select = getattr(backend, "select_native_option", None)
+        return await select(session_id, element_id, expected_text, page=page) if callable(select) else None
 
     async def post_saved_form(self, session_id, source_url, submission, option_value):
         return await self._call("post_saved_form", session_id, source_url, submission, option_value)

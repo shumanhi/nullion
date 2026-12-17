@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+from contextvars import ContextVar
+from uuid import NAMESPACE_URL, uuid5
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -13,9 +15,12 @@ from pathlib import Path
 import tempfile
 import threading
 import time as _time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, ClassVar, Iterator
+
+from tenacity import Retrying, retry_if_exception, stop_after_attempt
 
 from nullion.http_transport import SharedHttpClient, http_pool_limits
+from nullion.turn_performance import measure_model_usage
 
 try:  # pragma: no cover - import guard
     from openai import OpenAI
@@ -383,11 +388,6 @@ def _refresh_codex_oauth_with_recovery(
         raise ModelClientConfigurationError("Codex OAuth has no refresh token available.")
 
 
-def _persist_codex_access_token(access_token: str) -> None:
-    """Backward-compatible wrapper for older tests/extensions."""
-    _persist_codex_oauth_tokens(access_token)
-
-
 class ModelClientConfigurationError(RuntimeError):
     """Raised when model client configuration cannot be resolved."""
 
@@ -497,75 +497,149 @@ def _chat_completions_input_budget_chars() -> int:
 
 
 def _trim_text_to_budget(text: str, max_chars: int) -> str:
-    if max_chars <= 0:
-        return ""
-    if len(text) <= max_chars:
+    """Fit the serialized value, including escapes, into the transport limit."""
+    from bisect import bisect_right
+    if _json_size(text) - 2 <= max_chars:
         return text
-    if max_chars <= len(_TRIMMED_TEXT_MARKER) + 20:
-        return text[:max_chars]
-    head_chars = max_chars // 2
-    tail_chars = max_chars - head_chars - len(_TRIMMED_TEXT_MARKER)
-    return f"{text[:head_chars].rstrip()}{_TRIMMED_TEXT_MARKER}{text[-tail_chars:].lstrip()}"
+    marker = _TRIMMED_TEXT_MARKER if max_chars >= _json_size(_TRIMMED_TEXT_MARKER) else ""
+
+    def window(length):
+        half = length // 2
+        return text[:length - half] + marker + (text[-half:] if half else "")
+
+    count = bisect_right(range(min(len(text), max_chars) + 1), max_chars,
+                         key=lambda n: _json_size(window(n)) - 2) - 1
+    return window(max(0, count))
 
 
-def _trim_serialized_message_text(message: dict[str, Any], max_text_chars: int) -> dict[str, Any]:
-    trimmed = dict(message)
-    content = trimmed.get("content")
+def select_history_rows(rows, *, max_chars, strategy="last"):
+    """LangChain selects complete rows. Never deserialize or edit the retained originals."""
+    if not rows or max_chars <= 0:
+        return []
+    if _json_size(rows) <= max_chars:
+        return rows
+    from langchain_core.messages import HumanMessage, trim_messages
+
+    # A row can be an entire tool exchange, including parallel results.
+    # Count its serialized cost once, including the JSON array separator.
+    weights = [_json_size(row) + 2 for row in rows]
+    markers = [HumanMessage(content="", id=str(i)) for i in range(len(rows))]
+    chosen = trim_messages(markers, strategy=strategy, max_tokens=max_chars,
+                           token_counter=lambda batch: sum(weights[int(m.id)] for m in batch))
+    return [rows[int(marker.id)] for marker in chosen]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _PromptBinding:
+    owner: str
+    profile: dict | None
+    completed_history: tuple[dict, ...] | None
+
+
+_prompt_context: ContextVar[_PromptBinding | None] = ContextVar("nullion_prompt", default=None)
+_profile_secret = os.urandom(32)
+
+
+@contextmanager
+def model_prompt_context(principal, *, workspace=None, profile=None, completed_history=None):
+    """Scope run-local diagnostics and history. The routing key contains only owner identity."""
+    from nullion.runtime_home import nullion_runtime_home
+    from nullion.users import prompt_owner
+
+    parent = _prompt_context.get()
+    owner = json.dumps([str(nullion_runtime_home()), str(workspace or ""), prompt_owner(principal),
+                        parent.owner if parent else ""], ensure_ascii=True) if principal else ""
+    token = _prompt_context.set(_PromptBinding(owner, profile, completed_history) if owner else None)
+    try:
+        yield
+    finally:
+        _prompt_context.reset(token)
+
+
+def _prompt_profile(provider, model, system, tools, *, account=None):
+    """Measure the provider projection. Only usage returned by the provider proves a cache hit."""
+    bound = _prompt_context.get()
+    if bound is None:
+        return None
+    owner, profile = bound.owner, bound.profile
+    if profile is not None:
+        def digest(data):
+            return hashlib.blake2s(data, key=_profile_secret, digest_size=12).hexdigest()
+
+        instructions = (system or "").encode("utf-8", errors="replace")
+        schema = json.dumps(tools, ensure_ascii=False, separators=(",", ":"), default=str).encode(
+            "utf-8", errors="replace")
+        profile.update(provider=provider, model=model, system_bytes=len(instructions),
+                       system_head=digest(instructions[:4096]), system_digest=digest(instructions),
+                       tool_bytes=len(schema), tool_digest=digest(schema))
+    if account is not None:
+        # This is a routing hint. The provider still matches exact input prefixes.
+        return str(uuid5(NAMESPACE_URL, json.dumps([owner, provider, model, account])))
+
+
+def _profile_payload(payload):
+    """SDK adapters own final serialization. Report only an estimate there."""
+    bound = _prompt_context.get()
+    if bound and bound.profile is not None:
+        bound.profile["estimated_payload_bytes"] = len(json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8", errors="replace"))
+
+
+def _starts_exchange(row, previous):
+    if row.get("role") != "user":
+        return False
+    content = row.get("content")
     if isinstance(content, str):
-        trimmed["content"] = _trim_text_to_budget(content, max_text_chars)
-        return trimmed
-    if not isinstance(content, list):
-        return trimmed
-    content_parts: list[Any] = []
-    for part in content:
-        if not isinstance(part, dict):
-            content_parts.append(part)
-            continue
-        block = dict(part)
-        if isinstance(block.get("text"), str):
-            block["text"] = _trim_text_to_budget(block["text"], max_text_chars)
-        if isinstance(block.get("content"), str):
-            block["content"] = _trim_text_to_budget(block["content"], max_text_chars)
-        content_parts.append(block)
-    trimmed["content"] = content_parts
-    return trimmed
+        return True
+    # A typed user turn after a completed assistant response starts a new
+    # exchange. Never separate tool receipts, captured evidence or follow-up
+    # instructions from the action that requested them.
+    if not isinstance(content, list) or not content or previous.get("role") != "assistant":
+        return False
+    if previous.get("tool_calls") or previous.get("function_call"):
+        return False
+    response = previous.get("content")
+    if isinstance(response, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in response):
+        return False
+    return bool(response) and all(isinstance(b, dict) and b.get("type") in
+                                  {"text", "image", "image_url", "document", "input_text", "input_image"}
+                                  for b in content)
 
 
-def _trim_serialized_messages_for_budget(messages: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+def _model_history(messages, *, max_chars=_DEFAULT_CHAT_COMPLETIONS_INPUT_BUDGET_CHARS,
+                   hard_text_limit=False, serialize=list):
+    """Trim complete older exchanges only. Repairs and continuations belong to the live request."""
+    messages = serialize(messages)
     if max_chars <= 0 or _json_size(messages) <= max_chars:
         return messages
-
-    system_messages = [message for message in messages if message.get("role") == "system"]
-    conversation_messages = [message for message in messages if message.get("role") != "system"]
-
-    system_budget = min(80_000, max(200, max_chars // 4))
-    system_budget = min(system_budget, max(0, max_chars // 2))
-    if system_messages:
-        per_system_message = max(500, system_budget // len(system_messages))
-        system_messages = [_trim_serialized_message_text(message, per_system_message) for message in system_messages]
-        while _json_size(system_messages) > system_budget and per_system_message > 250:
-            per_system_message //= 2
-            system_messages = [_trim_serialized_message_text(message, per_system_message) for message in system_messages]
-
-    remaining_budget = max(1_000, max_chars - _json_size(system_messages) - 2)
-    kept_reversed: list[dict[str, Any]] = []
-    for message in reversed(conversation_messages):
-        message_size = _json_size(message)
-        if message_size <= remaining_budget:
-            kept_reversed.append(message)
-            remaining_budget -= message_size
-            continue
-        if remaining_budget > 300:
-            kept_reversed.append(_trim_serialized_message_text(message, remaining_budget - 100))
-        break
-
-    result = [*system_messages, *reversed(kept_reversed)]
-    while _json_size(result) > max_chars and len(result) > len(system_messages) + 1:
-        result.pop(len(system_messages))
-    if _json_size(result) > max_chars:
-        per_message = max(200, (max_chars // max(1, len(result))) - 200)
-        result = [_trim_serialized_message_text(message, per_message) for message in result]
-    return result
+    system = [row for row in messages if row.get("role") in ("system", "developer")]
+    history = [row for row in messages if row.get("role") not in ("system", "developer")]
+    bound = _prompt_context.get()
+    completed = bound.completed_history if bound else None
+    if completed is not None:
+        # The provider projection may expand a tool block into several rows.
+        # Never apply an old offset to a focused or rebuilt prompt.
+        previous = serialize(completed)
+        cut = len(previous) if len(previous) < len(history) and history[:len(previous)] == previous else 0
+        history, current = history[:cut], history[cut:]
+    groups = []
+    for row in history:
+        if not groups or _starts_exchange(row, groups[-1][-1]):
+            groups.append([])
+        groups[-1].append(row)
+    if completed is None:
+        current = groups.pop() if groups else []
+    if (hard_text_limit and _json_size(system + current) > max_chars and len(current) == 1
+            and current[0].get("role") == "user"
+            and all(isinstance(m.get("content"), str) for m in system + current)):
+        # Preserve the explicit text-only Chat Completions transport setting.
+        rows = system + current
+        space = max(0, max_chars - _json_size([{**m, "content": ""} for m in rows]))
+        share = space // len(rows)
+        return [{**m, "content": _trim_text_to_budget(m["content"], share)} for m in rows]
+    older = select_history_rows(groups, max_chars=max_chars - _json_size(system + current))
+    return [*system, *(row for group in older for row in group), *current]
 
 
 def _coerce_tool_input(value: Any) -> dict[str, Any]:
@@ -849,6 +923,7 @@ class OpenAIChatCompletionsModelClient:
         text_blocks = [{"type": "text", "text": text_value}] if text_value else []
         return "end_turn", [*thinking_blocks, *text_blocks]
 
+    @measure_model_usage
     def create(
         self,
         *,
@@ -872,11 +947,8 @@ class OpenAIChatCompletionsModelClient:
         messages_list = list(messages)
         if system:
             messages_list.insert(0, {"role": "system", "content": system})
-        serialized_messages = self._serialize_messages(messages_list)
-        serialized_messages = _trim_serialized_messages_for_budget(
-            serialized_messages,
-            _chat_completions_input_budget_chars(),
-        )
+        serialized_messages = _model_history(messages_list, serialize=self._serialize_messages,
+            max_chars=_chat_completions_input_budget_chars(), hard_text_limit=True)
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": serialized_messages,
@@ -889,10 +961,26 @@ class OpenAIChatCompletionsModelClient:
             kwargs["tools"] = serialized_tools
             kwargs["tool_choice"] = "auto"
         client = self.client.with_options(timeout=timeout) if timeout and hasattr(self.client, "with_options") else self.client
+        direct = getattr(getattr(self.client, "base_url", None), "host", None) == "api.openai.com"
+        key = _prompt_profile(self.provider or "chat_completions", self.model,
+            "\n".join(str(m["content"]) for m in serialized_messages if m["role"] == "system"),
+            serialized_tools, account=[getattr(self.client, "organization", None), getattr(self.client, "project", None)]
+            if direct else None)
+        if key:
+            kwargs["prompt_cache_key"] = key
+        _profile_payload(kwargs)
         response = client.chat.completions.create(**kwargs)
         choice = response.choices[0]
         stop_reason, content = self._content_blocks_from_choice(choice)
         result = {"stop_reason": stop_reason, "content": content}
+        if usage := getattr(response, "usage", None):
+            details = getattr(usage, "prompt_tokens_details", None)
+            result["usage"] = {
+                "input_tokens": getattr(usage, "prompt_tokens", None),
+                "output_tokens": getattr(usage, "completion_tokens", None),
+                "total_tokens": getattr(usage, "total_tokens", None),
+                "cached_input_tokens": getattr(details, "cached_tokens", None),
+            }
         if getattr(choice, "finish_reason", None) == "length":
             result["completion"] = {"status": "incomplete", "reason": "max_output_tokens"}
         return result
@@ -901,6 +989,8 @@ class OpenAIChatCompletionsModelClient:
 @dataclass(slots=True)
 class AnthropicMessagesModelClient:
     """Anthropic Messages API adapter that speaks the internal orchestrator protocol."""
+
+    provider: ClassVar[str] = "anthropic"
 
     client: Any
     model: str
@@ -985,8 +1075,22 @@ class AnthropicMessagesModelClient:
         }
         if getattr(response, "stop_reason", None) == "max_tokens":
             result["completion"] = {"status": "incomplete", "reason": "max_output_tokens"}
+        if usage := getattr(response, "usage", None):
+            # The provider reports fresh input, reads and writes separately.
+            # An absent counter does not establish a zero cache hit count.
+            counts = {target: count for target, attr in (
+                ("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
+                ("cached_input_tokens", "cache_read_input_tokens"),
+                ("cache_write_tokens", "cache_creation_input_tokens"),
+            ) if type(count := getattr(usage, attr, None)) is int and count >= 0}
+            if "input_tokens" in counts:
+                counts["input_tokens"] += counts.get("cached_input_tokens", 0) + counts.get("cache_write_tokens", 0)
+                if "output_tokens" in counts:
+                    counts["total_tokens"] = counts["input_tokens"] + counts["output_tokens"]
+            result["usage"] = counts
         return result
 
+    @measure_model_usage
     def create(
         self,
         *,
@@ -999,8 +1103,8 @@ class AnthropicMessagesModelClient:
     ):
         if text_delta_callback is not None:
             logger.debug("streaming_unavailable provider=anthropic_messages model=%s", self.model)
-        extracted_system, serialized_messages = self._serialize_messages(list(messages))
-        system_text = system or extracted_system
+        extracted_system, serialized_messages = self._serialize_messages(_model_history(messages))
+        system_text = "\n\n".join(dict.fromkeys(text for text in (system, extracted_system) if text))
         final_max_tokens = self.max_tokens if max_tokens is None else max_tokens
         effective_max_tokens = 4096 if not isinstance(final_max_tokens, int) else max(final_max_tokens, 0)
         kwargs: dict[str, Any] = {
@@ -1015,6 +1119,8 @@ class AnthropicMessagesModelClient:
         if serialized_tools:
             kwargs["tools"] = serialized_tools
         client = self.client.with_options(timeout=timeout) if timeout and hasattr(self.client, "with_options") else self.client
+        _prompt_profile(self.provider, self.model, system_text, serialized_tools)
+        _profile_payload(kwargs)
         return self._parse_response(client.messages.create(**kwargs))
 
 
@@ -1026,6 +1132,8 @@ class CodexResponsesModelClient:
     Calls chatgpt.com/backend-api/codex/responses using a Codex OAuth JWT.
     Uses ChatGPT Plus/Pro quota instead of OpenAI API billing credits.
     """
+
+    provider: ClassVar[str] = "codex"
 
     api_key: str          # Codex OAuth JWT
     account_id: str       # chatgpt_account_id from the JWT
@@ -1193,7 +1301,9 @@ class CodexResponsesModelClient:
                 "strict": False,
                 "parameters": schema,
             })
-        return out
+        # Registry iteration order can change across requests. Keep the
+        # provider's tool prefix deterministic without modifying any schema.
+        return sorted(out, key=lambda tool: tool["name"])
 
     @staticmethod
     def _parse(data: dict[str, Any]) -> dict[str, Any]:
@@ -1243,11 +1353,20 @@ class CodexResponsesModelClient:
         if isinstance(usage, dict):
             metadata["usage"] = {key: usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")
                                  if isinstance(usage.get(key), int)}
+            input_details = usage.get("input_tokens_details")
+            if isinstance(input_details, dict):
+                # Provider cache writes are included in input, never add them to the total.
+                for source, target in (("cached_tokens", "cached_input_tokens"),
+                                       ("cache_write_tokens", "cache_write_tokens")):
+                    count = input_details.get(source)
+                    if type(count) is int and count >= 0:
+                        metadata["usage"][target] = count
             output_details = usage.get("output_tokens_details")
             if isinstance(output_details, dict) and isinstance(output_details.get("reasoning_tokens"), int):
                 metadata["usage"]["reasoning_tokens"] = output_details["reasoning_tokens"]
         return metadata
 
+    @measure_model_usage
     def create(
         self,
         *,
@@ -1263,7 +1382,7 @@ class CodexResponsesModelClient:
             raise ModelClientConfigurationError("httpx package is not installed")
 
         # Extract system message → instructions; pass the rest as input
-        messages_list = list(messages)
+        messages_list = _model_history(messages)
         instructions_parts: list[str] = []
         if system:
             instructions_parts.append(system)
@@ -1312,7 +1431,10 @@ class CodexResponsesModelClient:
                 raise ModelClientTimeoutError("Codex Responses request exceeded timeout budget.")
             return remaining
 
+        received_output = False
+
         def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal received_output
             for attempt in range(2):
                 text_parts: list[str] = []
                 thinking_parts: list[str] = []
@@ -1324,7 +1446,18 @@ class CodexResponsesModelClient:
                 fn_calls: dict[int, dict[str, Any]] = {}
                 client = self._http.get(lambda: _httpx.Client(timeout=remaining_budget(), limits=http_pool_limits()))
                 request_started = _time.monotonic()
-                with client.stream("POST", self._ENDPOINT, json=payload, headers=self._headers(), timeout=remaining_budget()) as resp:
+                headers = self._headers()
+                key = _prompt_profile(self.provider, self.model, instructions, converted_tools,
+                                      account=headers["ChatGPT-Account-Id"])
+                if key:
+                    headers["session-id"] = key
+                    payload = {**payload, "prompt_cache_key": key}
+                with client.stream("POST", self._ENDPOINT, json=payload, headers=headers, timeout=remaining_budget()) as resp:
+                    bound = _prompt_context.get()
+                    if bound and bound.profile is not None:
+                        length = getattr(getattr(resp, "request", None), "headers", {}).get("content-length")
+                        if isinstance(length, str) and length.isdecimal():
+                            bound.profile["payload_bytes"] = int(length)
                     if resp.status_code >= 400:
                         detail = resp.read().decode("utf-8", errors="replace")
                         detail = " ".join(detail.split())
@@ -1374,6 +1507,7 @@ class CodexResponsesModelClient:
                         if etype == "response.output_text.delta":
                             delta = ev.get("delta", "")
                             text_parts.append(delta)
+                            received_output |= bool(delta)
                             if text_delta_callback is not None and delta:
                                 try:
                                     text_delta_callback(delta)
@@ -1388,6 +1522,7 @@ class CodexResponsesModelClient:
                         elif etype == "response.output_item.added":
                             item = ev.get("item", {})
                             if item.get("type") == "function_call":
+                                received_output = True
                                 idx = ev.get("output_index", len(fn_calls))
                                 fn_calls[idx] = {
                                     "id": item.get("call_id") or item.get("id", ""),
@@ -1407,13 +1542,17 @@ class CodexResponsesModelClient:
                         elif etype == "response.output_item.done":
                             item = ev.get("item", {})
                             if item.get("type") == "function_call":
+                                received_output = True
                                 call_id = item.get("call_id") or item.get("id", "")
                                 args_str = item.get("arguments", "{}")
                                 tool_blocks.append(_tool_use_block(call_id, item.get("name", ""), args_str))
                 if completion.get("status") in {"failed", "cancelled"}:
                     code = str(completion.get("error_code") or completion["status"])
-                    retryable = code in {"failed", "server_error", "temporarily_unavailable", "overloaded_error"}
-                    if retryable and attempt == 0 and not text_parts and not tool_blocks and not fn_calls:
+                    retryable = (
+                        code in {"failed", "server_error", "temporarily_unavailable", "overloaded_error"}
+                        and not received_output and not terminal_content
+                    )
+                    if retryable and attempt == 0:
                         logger.warning("Model stream failed before output; retrying once (code=%s)", code)
                         continue
                     raise ModelClientResponseError(code, retryable=retryable)
@@ -1465,20 +1604,28 @@ class CodexResponsesModelClient:
                 **({"time_to_first_output_ms": first_output_ms} if first_output_ms is not None else {}),
             }
 
+        transient = _httpx_transient_exception_types()
+
+        def retry_before_output(exc):
+            return (isinstance(exc, transient) and not received_output
+                    and _time.monotonic() < request_deadline)
+
         try:
             try:
-                return _invoke(body)
-            except _httpx_transient_exception_types() as exc:
-                logger.warning(
-                    "Codex Responses request hit a transient transport error; retrying once: %s",
-                    exc,
-                )
-                try:
-                    return _invoke(body)
-                except _httpx_transient_exception_types() as retry_exc:
-                    raise ModelClientConfigurationError(
-                        "Codex Responses request failed while waiting for model response."
-                    ) from retry_exc
+                return Retrying(
+                    reraise=True,
+                    retry=retry_if_exception(retry_before_output),
+                    stop=stop_after_attempt(2),
+                    before_sleep=lambda _: logger.warning(
+                        "Codex Responses transport failed before output; retrying once"),
+                )(_invoke, body)
+            except transient as exc:
+                # Tenacity will not start another attempt after the deadline.
+                # Keep an exhausted deadline distinct from a transport failure.
+                remaining_budget()
+                raise ModelClientConfigurationError(
+                    "Codex Responses request failed while waiting for model response."
+                ) from exc
         except ModelClientConfigurationError as exc:
             if "max_output_tokens" in body and _codex_max_output_tokens_unsupported(str(exc)):
                 retry_body = dict(body)
@@ -1506,8 +1653,7 @@ def build_model_client_from_settings(
         raw_codex_token = api_key.strip() if isinstance(api_key, str) and api_key.strip() else ""
         # OPENAI_API_KEY / NULLION_OPENAI_API_KEY may hold a platform API key
         # even when the selected provider is Codex. A platform key is not a
-        # Codex OAuth token, so do not treat it as one and leave room for the
-        # caller to fall back to the platform OpenAI client.
+        # Codex OAuth token. Never substitute one provider for the other.
         codex_token = "" if raw_codex_token.startswith("sk-") else raw_codex_token
         refresh_token = getattr(model_cfg, "codex_refresh_token", None) if model_cfg is not None else None
         refresh_token = refresh_token.strip() if isinstance(refresh_token, str) else ""

@@ -22,7 +22,7 @@ This docs folder is written for a mixed audience:
 - For commands and setup, use [Commands](commands.md) and
   [Configuration](configuration.md).
 - For time-sensitive monitoring, use [Live tracking](live-tracking.md).
-- For release highlights, see [v0.12.0 release notes](releases/v0.12.0.md).
+- For release highlights, see [v0.12.1 release notes](releases/v0.12.1.md).
 - For contributors, use [Architecture](architecture.md) and
   [Testing](e2e-testing.md).
 
@@ -132,6 +132,7 @@ bash install.sh
 /approvals
 /tools
 /verbose
+/performance on
 /thinking
 /planner <message>
 /stop
@@ -185,7 +186,7 @@ runtime.
 | [Architecture](architecture.md) | Routing, follow-ups, delivery, persistence and source map |
 | [Testing](e2e-testing.md) | Repository-local suites, Docker and local operations |
 | [Security](../SECURITY.md) | Vulnerability reporting and local-data protection |
-| [Browser tasks](../src/nullion/plugins/browser_plugin/README.md) | Low-level sessions and the optional Stagehand worker |
+| [Browser tasks](../src/nullion/plugins/browser_plugin/README.md) | Low-level sessions and the adaptive browser worker |
 
 The [online guide](https://www.nullion.ai/docs/) is maintained in the separate
 `nullion-website` repository. This app repository owns the guides listed above;

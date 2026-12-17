@@ -210,29 +210,6 @@ def normalize_outbound_network_selector(target: str) -> str:
     return _policy_domain_for_host(host)
 
 
-def _selector_matches(rule: BoundaryPolicyRule, request: BoundaryPolicyRequest) -> bool:
-    if rule.selector == "*":
-        return True
-    if request.boundary.kind is BoundaryKind.OUTBOUND_NETWORK:
-        return normalize_outbound_network_selector(rule.selector) == normalize_outbound_network_selector(
-            request.boundary.target
-        )
-    target = request.boundary.target
-    if rule.selector == target:
-        return True
-    if request.boundary.kind is BoundaryKind.ACCOUNT_ACCESS and rule.selector.endswith(":*"):
-        base_selector = rule.selector[:-2]
-        if target == base_selector or target.startswith(f"{base_selector}:"):
-            return True
-    if fnmatch(target, rule.selector):
-        return True
-    if rule.selector.endswith("/*") and target == rule.selector[:-2]:
-        return True
-    if _selector_matches_www_family(selector=rule.selector, target=target):
-        return True
-    return False
-
-
 def _selector_specificity(rule: BoundaryPolicyRule, request: BoundaryPolicyRequest) -> int:
     if rule.selector == "*":
         return 1

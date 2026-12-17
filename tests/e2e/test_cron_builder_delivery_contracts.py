@@ -300,9 +300,9 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
         run_single_agent_cron_turn,
     )
     from nullion.crons import CronJob
-    from nullion.messaging_adapters import prepare_reply_for_platform_delivery
     from nullion.runtime_store import RuntimeStore
     from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from tests.e2e.test_scheduled_report_completion import telegram_boundary
 
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
 
@@ -487,7 +487,7 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
             "required_artifact_content_tokens": ["GitHub Traffic Trend", "X / Twitter", "Reddit"],
         },
     )
-    deliveries: list[object] = []
+    deliveries, send = telegram_boundary(monkeypatch)
 
     callbacks = CronRunDeliveryCallbacks(
         effective_channel=lambda _job: "telegram",
@@ -505,19 +505,17 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
         record_event=lambda *_args, **_kwargs: None,
         block_reason=lambda result, text, artifacts: cron_delivery_block_reason(result, text, artifacts),
         save_web_delivery=lambda *_args, **_kwargs: False,
-        send_platform_delivery=lambda _job, _channel, _target, text: deliveries.append(
-            prepare_reply_for_platform_delivery(text, principal_id="telegram:514132807")
-        )
-        or True,
+        send_platform_delivery=send,
     )
 
     result = run_cron_delivery_workflow(job, label="Scheduled task", callbacks=callbacks)
 
     assert set(model.tool_sets[2]) == {"request_tool_scope", "browser_assert_page_state", "browser_extract_items", "file_write"}
     assert result.get("cron_delivery_failed") is not True
-    assert len(deliveries) == 1
-    assert deliveries[0].attachments == (report_path,)
-    delivered_html = report_path.read_text(encoding="utf-8")
+    delivery, = deliveries
+    assert result['execution_outcome']['artifacts_delivered'] == [str(report_path)]
+    assert delivery['bytes'] == report_path.read_bytes()
+    delivered_html = delivery['bytes'].decode('utf-8')
     assert "nullion-responsive-delivery-guard-v2" in delivered_html
     assert all(token in delivered_html for token in ("GitHub Traffic Trend", "X / Twitter", "Reddit"))
 
@@ -526,6 +524,7 @@ def test_telegram_background_artifact_delivery_awaits_document_upload_and_record
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     from nullion import telegram_app
 
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
@@ -568,7 +567,7 @@ def test_telegram_background_artifact_delivery_awaits_document_upload_and_record
     monkeypatch.setattr(telegram_sdk, "Bot", FakeBot)
 
     delivered = asyncio.run(
-        telegram_app._send_operator_telegram_message(
+        _send_operator_telegram_delivery(
             "token",
             "514132807",
             f"MEDIA:{artifact.name}",
@@ -743,7 +742,9 @@ def test_telegram_file_delivery_followup_does_not_reattach_existing_artifact(
         model_client = None
 
         def run_turn(self, **kwargs):  # noqa: ANN003
-            return SimpleNamespace(final_text="Handled as a normal follow-up.", tool_results=[])
+            from nullion.agent_orchestrator import TurnResult
+
+            return TurnResult(turn_id="fixture-followup", final_text="Handled as a normal follow-up.")
 
     monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -834,7 +835,9 @@ def test_telegram_bug_report_followup_does_not_reattach_stale_artifacts(
         model_client = None
 
         def run_turn(self, **kwargs):  # noqa: ANN003
-            return SimpleNamespace(final_text="Handled as a normal bug-report follow-up.", tool_results=[])
+            from nullion.agent_orchestrator import TurnResult
+
+            return TurnResult(turn_id="fixture-followup", final_text="Handled as a normal bug-report follow-up.")
 
     monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
     monkeypatch.setattr(

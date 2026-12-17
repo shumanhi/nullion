@@ -8,8 +8,8 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Docker E2E')
 
 
-@pytest.mark.parametrize('followup', ['And tomorrow?', '明日は？', '¿Y mañana?'])
-def test_weather_followup_answers_requested_day_instead_of_current_template(tmp_path, monkeypatch, followup):
+@pytest.mark.parametrize('followup,missing_location', [('And tomorrow?', False), ('明日は？', True), ('¿Y mañana?', True)])
+def test_weather_followup_answers_requested_day_instead_of_current_template(tmp_path, monkeypatch, followup, missing_location):
     from fastapi.testclient import TestClient
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.tools import ToolRegistry, register_weather_forecast_tool
@@ -19,6 +19,7 @@ def test_weather_followup_answers_requested_day_instead_of_current_template(tmp_
     runtime = isolate(tmp_path, monkeypatch)
     from nullion.preferences import save_preferences
     save_preferences({'timezone':'America/Chicago'})
+    monkeypatch.setattr('nullion.preferences.load_profile', lambda: {})
     today = datetime.now(ZoneInfo('America/Chicago')).date()
     dates = [(today+timedelta(days=offset)).isoformat() for offset in range(3)]
     registry = ToolRegistry(); fetched = []
@@ -33,7 +34,7 @@ def test_weather_followup_answers_requested_day_instead_of_current_template(tmp_
                 'precipitation_probability_max':[72,10,5], 'weather_code':[73,3,0]}}
     register_weather_forecast_tool(registry, json_get=network)
     class Model:
-        phase = 0; answers = 0
+        phase = 0; answers = 0; missing_location_sent = False
         def create(self, **kwargs):
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol is not None: return protocol
@@ -45,6 +46,15 @@ def test_weather_followup_answers_requested_day_instead_of_current_template(tmp_
                 return call('request_tool_scope', {'capabilities':['weather'], 'tool_names':['weather_forecast'],
                     'required_tool_names':['weather_forecast'], 'direct_read_complete_request':True})
             if stage == 1:
+                if missing_location and not self.missing_location_sent:
+                    self.missing_location_sent = True
+                    self.phase -= 1
+                    invalid = call('weather_forecast', {})
+                    invalid['content'][0]['id'] = 'missing-weather-location'
+                    return invalid
+                if missing_location and self.answers == 0:
+                    assert not fetched
+                    assert 'correct_arguments' in json.dumps(kwargs['messages'])
                 return call('weather_forecast', {'location_text':'Harbor City', 'forecast_days':3})
             context = json.dumps(kwargs['messages'], ensure_ascii=False)
             assert dates[1] in context and '69' in context
@@ -63,6 +73,9 @@ def test_weather_followup_answers_requested_day_instead_of_current_template(tmp_
     assert model.answers == 2 and model.phase == 6
     turns = [e for e in runtime.store.list_conversation_events('web:period') if e.get('event_type') == 'conversation.chat_turn']
     assert len(turns) == 2 and all(any(r['tool_name']=='weather_forecast' for r in e['tool_results']) for e in turns)
+    if missing_location:
+        outcomes = [row['status'] for row in turns[0]['tool_results'] if row['tool_name'] == 'weather_forecast']
+        assert outcomes == ['failed', 'completed']
 
 
 def test_quote_question_keeps_requested_volume_field_in_primary_answer(tmp_path, monkeypatch):

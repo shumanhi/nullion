@@ -117,29 +117,10 @@ class NullionSettings:
 
 
 
-def _parse_env_line(raw_line: str) -> tuple[str, str] | None:
-    line = raw_line.strip()
-    if not line or line.startswith("#") or "=" not in line:
-        return None
-    if line.startswith("export "):
-        line = line.removeprefix("export ").lstrip()
-        if "=" not in line:
-            return None
-    key, value = line.split("=", 1)
-    key = key.strip()
-    if not key:
-        return None
-    normalized_value = value.strip()
-    if len(normalized_value) >= 2 and normalized_value[0] == normalized_value[-1] and normalized_value[0] in {'"', "'"}:
-        normalized_value = normalized_value[1:-1]
-    return key, normalized_value
-
-
 def _read_env_file(path: str | Path) -> dict[str, str]:
-    env_values: dict[str, str] = {}
     env_path = Path(path)
     if not env_path.exists():
-        return env_values
+        return {}
     if os.name != "nt":
         mode = stat.S_IMODE(env_path.stat().st_mode)
         if mode & 0o077:
@@ -148,13 +129,11 @@ def _read_env_file(path: str | Path) -> dict[str, str]:
                 "Run chmod 600 on this file before starting Nullion."
             )
 
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        parsed = _parse_env_line(raw_line)
-        if parsed is None:
-            continue
-        key, normalized_value = parsed
-        env_values[key] = normalized_value
-    return env_values
+    from dotenv import dotenv_values
+
+    return {key: value for key, value in dotenv_values(
+        env_path, encoding="utf-8", interpolate=False,
+    ).items() if value is not None}
 
 
 def read_env_file_values(path: str | Path) -> dict[str, str]:

@@ -1,8 +1,8 @@
 <div align="center">
   <img src="src/nullion/assets/nullion-assistant-avatar.svg" width="88" alt="Nullion assistant">
   <h1>Nulliøn</h1>
-  <p><strong>Hand off the work. Keep the controls.</strong></p>
-  <p>Your personal AI assistant for browser research, useful files, and work that keeps running after you ask.</p>
+  <p><strong>A browser agent that runs on your computer.</strong></p>
+  <p>Give Nullion a task in chat. It can visit sites, compare what it finds, make a file, and check back later.</p>
   <p>
     <a href="#get-started"><strong>Get started</strong></a> ·
     <a href="https://www.nullion.ai/#demo">Watch the demo</a> ·
@@ -12,23 +12,29 @@
   <p>Open source · Runs on your computer · Bring your own model · macOS, Windows &amp; Linux</p>
 </div>
 
-Nullion connects the model you choose to your browser, files, and enabled tools.
-Ask from the local Web console, Telegram, Slack, or Discord. Get an answer, a
-file you can use, or an update when a scheduled job or temporary watch has news.
-You choose the capabilities, connected accounts, and approval rules.
+Ask from the local Web console, Telegram, Slack, or Discord. Nullion uses
+the browser and model you choose on the computer where you installed it.
+You can follow its work in chat, review a proposed action, and open the
+report when it's ready.
 
 ## What would you hand off?
 
-| You ask | Nullion can help you get |
+| Try asking | What Nullion can do |
 | --- | --- |
-| “Compare these three options, explain the tradeoffs, and attach a PDF.” | A comparison with findings, sources, and a downloadable report. |
-| “Turn these attached notes into a project brief.” | A useful document built from the material you supplied. |
-| “Every weekday at 8 AM, send me a briefing on these topics.” | Recurring research delivered to the chat you selected. |
-| “Watch this page for two hours. Tell me once tickets become available.” | A temporary, read-only tracker with a defined end time. |
-| “What did we decide about this earlier?” | Relevant saved conversation history and memory, when available. |
+| “Find a quiet restaurant near the theater with a table for two after 7. Show me the times before booking.” | Open reservation pages, check the date and party size, and bring back available times with booking links. |
+| “Compare these three printers. Which one prints on both sides automatically? Send me a PDF.” | Read product pages and manuals, compare the specifications, and attach a report with sources. |
+| “What's in my shopping cart? Just give me the quantities and prices.” | Read the cart in your signed-in browser profile without placing an order. |
+| “Watch this ticket page for two hours and tell me if a seat opens up.” | Run a temporary, read-only check and notify you when the condition is met. |
+| “Every weekday at 8, check my inbox for upcoming deadlines and flag anything missing from my calendar.” | Run a recurring job using the accounts you enable and deliver a briefing to the chat you choose. |
 
-Capabilities depend on the tools and providers you enable. Websites can restrict
-access, and account integrations need their own setup and permission.
+**Sign in on the site itself.** Open the [configured browser profile](src/nullion/plugins/browser_plugin/README.md),
+sign in yourself, and complete any two-step verification there. Nullion can
+reuse that session on sites you allow. You don't have to put a password or a
+login code in chat. A site may ask you to sign in again or limit automation.
+
+A signed-in page can contain private information. Relevant page content may
+go to your selected model provider. Limit site access to the accounts you
+want Nullion to use. Keep the host awake and connected for scheduled work.
 
 <!-- This is the real Web UI with explicitly labeled example data, not a live customer workspace. -->
 ![Nullion Web console with an example comparison and a downloadable file](docs/assets/nullion-readme-example.png)
@@ -110,24 +116,21 @@ permissions, then add the tools you want to trust.
 
 ## Local first, with clear boundaries
 
-- **Local state.** History, memory, schedules, skills, and runtime state are
-  stored on the machine running Nullion. Your selected model and connected
-  services receive the data needed for the work you authorize; local storage
-  does not make cloud processing local.
-- **Explicit access.** Tool permissions are separate from allowed files,
-  destinations, and accounts. Sensitive actions can pause for your approval;
-  you can inspect and revoke grants. Review the approval mode you select.
-- **Workspace ownership.** Member workspaces keep their own context and account
-  connections. Access to one workspace does not automatically grant another
-  member access to your accounts.
-- **Honest costs.** Nullion is open-source software under Apache 2.0. Model
-  providers, APIs, and other connected services may charge for usage.
+- **Choose what it can reach.** Enable the tools you need, then limit their
+  file locations, accounts and network destinations. Member workspaces keep
+  separate context and connections.
+- **Review sensitive actions.** Start with strict approvals. Check the proposed
+  action before you allow it, and revoke saved grants when you no longer need them.
+- **Protect the computer that runs it.** Nullion encrypts chat text, titles and
+  artifact metadata in `chat_history.db` and protects saved provider credentials.
+  By default, keys are local files. You can use the operating system's key store.
+  The runtime database (`runtime.db`), generated files, logs, backups and browser
+  profile can still contain private information. Protect the whole instance directory.
+- **Choose your providers.** Nullion is open source under Apache 2.0.
+  Your model, search and other connected services may charge for use.
 
-Chat history and saved provider credentials support local encryption, including
-optional operating-system key storage. This is **not encryption of every file**
-in the instance directory: generated files, logs, runtime records, and browser
-profiles can contain private data. Read [Security and data handling](SECURITY.md)
-before connecting sensitive accounts.
+Read [Security and data handling](SECURITY.md) and the
+[configuration guide](docs/CONFIGURATION.md) before connecting accounts.
 
 ## Make it yours
 
@@ -146,8 +149,8 @@ itself grant account-level messaging access.
 
 ## Updates and help
 
-See [release highlights](docs/releases/v0.12.0.md) for browser, report, and
-scheduled-work improvements in v0.12.0.
+See [release highlights](docs/releases/v0.12.1.md) for more reliable research,
+scheduled reports, and chat delivery in v0.12.1.
 
 Update an installed copy to the latest release:
 

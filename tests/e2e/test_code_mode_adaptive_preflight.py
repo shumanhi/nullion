@@ -76,7 +76,8 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
             finally:browser.close()
         return {'result_kind':'source_observations','report_status':'completed','goal_status':'answered',
             'observations':[{'label':'Flight','value':finding,'quote':finding,'source_url':result_url}],
-            'page_url':result_url,'artifact_paths':[]}
+            'page_url':result_url,'artifact_paths':[],
+            'browser_tab_cleanup':{'verified':True,'closed_count':1}}
     monkeypatch.setattr(browser_use_adapter,'browser_use_python',lambda:sys.executable)
     monkeypatch.setattr(browser_use_worker,'run_isolated_browser_task',worker)
     class Model:
@@ -119,7 +120,7 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
                     assert response.status_code==200,response.text
                     visible=response.json()['text']
                 else:
-                    message_number[0]+=1;sent=[]
+                    message_number[0]+=2;sent=[]
                     class Message:
                         text=prompt+' '+url;message_id=message_number[0];reply_to_message=None
                         chat=SimpleNamespace(id=123,send_action=lambda **kw:asyncio.sleep(0))
@@ -135,7 +136,15 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
                             record(value)
                             return SimpleNamespace(message_id=message_number[0]+100, edit_text=edit_text,
                                 delete=lambda: asyncio.sleep(0))
-                    asyncio.run(service.on_message(SimpleNamespace(update_id=message_number[0],message=Message()),SimpleNamespace(bot=None)))
+                    async def send_case():
+                        if n:
+                            reset = Message()
+                            reset.text, reset.message_id = '/new', message_number[0] - 1
+                            await service.on_message(SimpleNamespace(update_id=reset.message_id, message=reset),
+                                                     SimpleNamespace(bot=None))
+                        await service.on_message(SimpleNamespace(update_id=message_number[0], message=Message()),
+                                                 SimpleNamespace(bot=None))
+                    asyncio.run(send_case())
                     assert sent
                     visible=sent[-1]
                 samples.append(time.monotonic()-started)
@@ -151,7 +160,14 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
                 assert native[1]['output']['goal_status']=='answered'
                 assert all(r['status']=='completed' for r in results),results
                 assert not any(r['tool_name'] in {'browser_navigate','browser_extract_text','browser_read_pages'} for r in results),results
-                assert len([r for r in results if r['tool_name']=='code_mode'])==1
+                program, = [r for r in results if r['tool_name']=='code_mode']
+                preflight, = [step for step in program['output']['operations']
+                              if step['tool_name'] == 'browser_run_task' and 'native_step' in step]
+                assert preflight['operation_kind'] == 'read'
+                assert preflight['interaction_performed'] is False
+                performed, = [step for step in program['output']['operations']
+                               if step['tool_name'] == 'browser_run_task' and step.get('worker_tab_closed')]
+                assert performed['invocation_id'] == native[1]['invocation_id']
                 assert model.phase==3
         assert len(workers)==len(submitted)==3
         assert all(q=={'origin':['EWR'],'destination':['LAX'],'date':['2031-04-08']} for q in submitted)

@@ -3,7 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion import agent_orchestrator as agent, chat_operator
+from nullion import chat_operator
+import nullion.agent_turn.completion as turn_completion
+import nullion.agent_turn.listings as turn_listings
 from nullion.conversation_history_tools import with_conversation_history_tool
 from nullion.runtime import bootstrap_persistent_runtime
 from nullion.tools import ToolRegistry, ToolResult
@@ -39,8 +41,8 @@ def test_real_store_terminal_preserves_pending_source_input(runtime, prompt, sin
     state = {'runtime_store': runtime.store, 'tool_registry': ToolRegistry(),
         'conversation_id': 'web:selection', 'principal_id': 'web:selection',
         'user_message': prompt, 'tool_results': results, 'artifacts': []}
-    question = agent._account_source_selection_reply_from_scope_results(results)
-    completed = agent._complete_agent_turn(state, final_text=question)['result']
+    question = turn_listings._account_source_selection_reply_from_scope_results(results)
+    completed = turn_completion._complete_agent_turn(state, final_text=question)['result']
     assert '1.' in completed.final_text and '2.' in completed.final_text
     assert 'required step' not in completed.final_text
     assert completed.response_fulfilled is not True
@@ -57,7 +59,7 @@ def test_later_authorized_scope_resolves_pending_source(runtime):
         'source_selection_required': False, 'source_evidence_verified': True,
         'available_tools': ['email_search'], 'required_tool_names': ['email_search']}),
         ToolResult('read', 'email_search', 'completed', {'results': []})]
-    assert agent._account_source_selection_reply_from_scope_results(results) is None
+    assert turn_listings._account_source_selection_reply_from_scope_results(results) is None
     assert chat_operator._account_source_selection_reply_from_scope_results(results) is None
 
 
@@ -80,11 +82,11 @@ def test_independent_turn_exposes_recall_without_search_or_classifier(runtime, m
 def test_alternative_scope_clears_pending_question_without_granting_account_access(runtime):
     results=[source_result(), ToolResult('browser-scope','request_tool_scope','completed',{
         'capabilities':['web'],'available_tools':['browser_navigate'],'unavailable_required_tool_names':[]})]
-    assert agent._account_source_selection_reply_from_scope_results(results) is None
+    assert turn_listings._account_source_selection_reply_from_scope_results(results) is None
     # A denied/empty alternative scope cannot erase the unresolved question.
     results[-1]=ToolResult('denied','request_tool_scope','completed',{
         'capabilities':['web'],'available_tools':[],'unavailable_required_tool_names':['browser_navigate']})
-    assert agent._account_source_selection_reply_from_scope_results(results)
+    assert turn_listings._account_source_selection_reply_from_scope_results(results)
 
 
 def test_explicit_source_choice_survives_unrelated_scope():
@@ -93,7 +95,7 @@ def test_explicit_source_choice_survives_unrelated_scope():
     later = ToolResult('support', 'request_tool_scope', 'completed', {
         'capabilities': ['web'], 'available_tools': ['browser_navigate'],
     })
-    assert agent._account_source_selection_reply_from_scope_results([pending, later])
+    assert turn_listings._account_source_selection_reply_from_scope_results([pending, later])
 
 
 def test_nested_scope_registry_has_unique_tool_schemas(runtime):
@@ -128,7 +130,7 @@ def test_history_scope_alone_does_not_discharge_source_selection():
     results=[source_result(),ToolResult('history-scope','request_tool_scope','completed',{
         'capabilities':['conversation_history'],'available_tools':['chat_history_search'],
         'unavailable_required_tool_names':[]})]
-    assert agent._account_source_selection_reply_from_scope_results(results)
+    assert turn_listings._account_source_selection_reply_from_scope_results(results)
 
 
 @pytest.mark.parametrize('selected,new_capability,retain',[(False,'web',False),(True,'web',True),(False,'conversation_history',True)])

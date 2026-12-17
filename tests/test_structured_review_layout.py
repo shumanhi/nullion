@@ -1,9 +1,6 @@
-import json
-from dataclasses import replace
 import pytest
-from nullion.agent_orchestrator import (_CompletionReviewDecision as Review,
-    _CompletionReviewSupportedFinding as Finding,_parse_completion_review_decision,
-    _resolve_completion_review_references,_completion_review_open_task_reply)
+from nullion.agent_turn.state import _CompletionReviewDecision as Review, _CompletionReviewSupportedFinding as Finding
+from nullion.agent_turn.reports import _completion_review_open_task_reply
 from nullion.review_publication import render_supported_findings,finding_layout
 
 
@@ -36,13 +33,11 @@ def test_legacy_and_explicit_prose_are_preserved_without_interpreting_punctuatio
 
 @pytest.mark.parametrize('presentation,section',[(None,None),('wrong','x\ny'),([],{}),('item','x'*81)])
 def test_malformed_layout_hints_cannot_discard_grounded_text(presentation,section):
-    payload={'disposition':'blocked','unresolved_requirements':['private'],'retry_tool_names':[],
-        'supported_findings':[{'text':'A: 7.','evidence_invocation_ids':['e001'],'presentation':presentation,'section':section}]}
-    decision=_parse_completion_review_decision({'content':[{'type':'text','text':json.dumps(payload)}]},registered_tool_names=set())
-    assert decision is not None and decision.supported_findings[0].text=='A: 7.'
-    resolved=_resolve_completion_review_references(decision,{'e001':'runtime-source'})
-    assert resolved.supported_findings[0].evidence_invocation_ids==('runtime-source',)
-    assert (resolved.supported_findings[0].presentation,resolved.supported_findings[0].section)==finding_layout(payload['supported_findings'][0])
+    style, label = finding_layout({'presentation':presentation, 'section':section})
+    row = Finding('A: 7.', ('runtime-source',), presentation=style, section=label)
+    assert render_supported_findings([row]).endswith('A: 7.')
+    assert label is None
+
 
 
 def test_clarification_stays_numbered_after_structured_findings():
@@ -59,25 +54,10 @@ def test_unavailable_review_still_cannot_publish_layout_or_findings():
 
 @pytest.mark.parametrize('covered',[True,False])
 def test_a_limitation_cannot_hide_a_different_missing_requirement(covered):
-    from nullion.agent_orchestrator import _CompletionReviewMaterialRequirement as Requirement
+    from nullion.agent_turn.state import _CompletionReviewMaterialRequirement as Requirement
     row=Finding('B remains unconfirmed.',('b',),'limitation','paragraph','Pending',('missing',) if covered else ('other',))
     review=Review('blocked',supported_findings=(row,),material_requirements=(Requirement('missing','Private diagnostic','fact',False,False),))
     result=_completion_review_open_task_reply(review)
     assert result.startswith('**Pending**\n\nB remains unconfirmed.')
     assert ('Some requested information remains unconfirmed.' in result) is (not covered)
     assert 'Private diagnostic' not in result
-
-
-def test_public_limitations_bind_only_current_requirement_ids():
-    from nullion.agent_orchestrator import _CompletionRequirementContractRow
-    payload={'disposition':'blocked','all_material_requirements_enumerated':True,
-        'unresolved_requirements':['Private diagnostic'],'retry_tool_names':[],
-        'material_requirements':[{'requirement_id':'r','satisfied':False,'draft_covered':False,'evidence_invocation_ids':[]}],
-        'supported_findings':[{'text':'The value remains unavailable.','kind':'limitation','presentation':'item',
-            'evidence_invocation_ids':['e001'],'requirement_ids':['r','other',7]}]}
-    decision=_parse_completion_review_decision({'content':[{'type':'text','text':json.dumps(payload)}]},registered_tool_names=set(),
-        requirement_contract=(_CompletionRequirementContractRow('r','Value','fact',('opaque_read',)),))
-    assert decision is not None and decision.supported_findings[0].requirement_ids==('r',)
-    resolved=_resolve_completion_review_references(decision,{'e001':'runtime-source'})
-    assert resolved.supported_findings[0].requirement_ids==('r',)
-    assert 'Some requested information' not in _completion_review_open_task_reply(resolved)

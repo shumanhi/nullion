@@ -165,6 +165,24 @@ def _coerce_user(raw: object) -> NullionUser | None:
     )
 
 
+def prompt_owner(principal_id: str | None) -> str:
+    """Web conversation IDs identify chats for the authenticated local operator."""
+    principal = str(principal_id or "")
+    if principal.startswith("web:") and (owner := user_id_for_authenticated_principal(principal)):
+        return f"web:{owner}"
+    return principal
+
+
+def registry_revision() -> tuple:
+    """Detect edits, replacements and removals without reloading user data on a cache hit."""
+    path = Path(_USERS_PATH)
+    try:
+        info = path.stat()
+    except OSError as error:
+        return (str(path), error.errno)
+    return (str(path), info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+
+
 def load_user_registry(
     *,
     path: Path | str | None = None,

@@ -105,7 +105,7 @@ def test_web_http_chat_filters_shared_payload_to_final_media_receipt(tmp_path, m
     monkeypatch.setattr(
         web_app,
         "_web_artifact_descriptors",
-        lambda runtime, paths, principal_id=None: [
+        lambda runtime, paths, *, principal_id=None, verified_digests=None, requested_extensions=(): [
             {"path": str(path), "name": Path(str(path)).name, "url": f"/api/artifacts/{Path(str(path)).name}"}
             for path in paths
         ],
@@ -860,7 +860,7 @@ def test_web_approval_route_preserves_preapproval_artifact_evidence(tmp_path, mo
     monkeypatch.setattr(
         web_app,
         "_web_artifact_descriptors",
-        lambda runtime, paths, principal_id=None: [
+        lambda runtime, paths, *, principal_id=None, verified_digests=None, requested_extensions=(): [
             {"path": str(path), "name": Path(str(path)).name, "url": f"/api/artifacts/{Path(str(path)).name}"}
             for path in paths
         ],
@@ -983,7 +983,7 @@ def test_web_direct_email_resume_delivers_actual_email_attachments(tmp_path, mon
     monkeypatch.setattr(
         web_app,
         "_web_artifact_descriptors",
-        lambda runtime, paths, principal_id=None: [
+        lambda runtime, paths, *, principal_id=None, verified_digests=None, requested_extensions=(): [
             {"path": str(path), "name": Path(str(path)).name, "url": f"/api/artifacts/{Path(str(path)).name}"}
             for path in paths
         ],
@@ -2044,7 +2044,7 @@ def test_web_delivery_prefers_embedded_media_contract_over_side_artifact(
     monkeypatch.setattr(
         web_app,
         "_web_artifact_descriptors",
-        lambda runtime, paths, principal_id=None: [
+        lambda runtime, paths, *, principal_id=None, verified_digests=None, requested_extensions=(): [
             {"path": str(path), "name": Path(str(path)).name}
             for path in paths
         ],
@@ -2172,7 +2172,9 @@ def test_platform_chat_prefers_browser_text_over_unrequested_screenshot(
                             "invocation_id": "extract-1",
                             "tool_name": "browser_extract_text",
                             "status": "completed",
-                            "output": {"text": extracted_text},
+                            "output": {"text": extracted_text, "selector": "#pull-request-results",
+                                       "rendered_text_verified": True, "result_kind": "browser_rendered_text",
+                                       "page_url": "https://github.com/sample-team/sample-app/pulls"},
                         },
                         {
                             "invocation_id": "shot-1",
@@ -3705,28 +3707,21 @@ def test_memory_delete_all_rerenders_open_memory_modal() -> None:
     assert "body.innerHTML = '<div class=\"empty\"><strong>Memory quiet</strong>Facts, preferences, and project context will collect here.</div>';" in _HTML
 
 
-def test_web_builder_reflection_skips_scheduler_only_tool_turns() -> None:
+def test_web_builder_reflection_skips_scheduler_only_tool_turns(monkeypatch) -> None:
+    from nullion import chat_operator, builder_capabilities
+    from nullion.builder_observer import TurnOutcome
     from nullion.tools import ToolResult
 
-    result = web_app._try_web_builder_reflection(
-        SimpleNamespace(),
-        SimpleNamespace(model_client=object()),
-        user_message="request from chat",
-        assistant_reply="Ran cron.",
-        tool_results=[
-            ToolResult(
-                invocation_id="tool-1",
-                tool_name="run_cron",
-                status="completed",
-                output={"delivery_status": "saved"},
-            )
-        ],
-        conversation_id="web:test",
-        memory_owner="workspace:workspace_admin",
+    calls = []
+    monkeypatch.setattr(builder_capabilities, "propose_missing_dependencies_from_tool_results",
+                        lambda *args: calls.append(args))
+    chat_operator._try_builder_reflection(
+        SimpleNamespace(), SimpleNamespace(model_client=object()),
+        user_message="表示", assistant_reply="完了", tool_names=["run_cron"], tool_error_count=0,
+        outcome=TurnOutcome.SUCCESS, tool_results=[ToolResult("1", "run_cron", "completed", {"delivery_status": "saved"})],
+        conversation_id="web:test", memory_owner="workspace:workspace_admin",
     )
-
-    assert result.learned_skill_titles == []
-    assert result.detail == "skipped: operational scheduler tools"
+    assert not calls
 
 
 def test_web_config_persists_memory_bucket_caps(monkeypatch, tmp_path) -> None:
@@ -4164,20 +4159,16 @@ def test_task_status_card_drops_stale_activity_when_group_changes() -> None:
     assert "const keepGroupActivity = existingGroupId === groupId;" in body
     assert "const staleActivity = detachRunActivity(bubble);" in body
     assert "if (staleActivity) staleActivity.remove();" in body
-    assert "const mergedText = keepGroupActivity ? mergeTaskStatusText(previousText, text) : String(text || '');" in body
+    assert "mergePlannerCard(keepGroupActivity ? plannerCardsByBubble.get(bubble) : null, data.planner_card)" in body
 
 
 def test_web_builder_notices_use_grouped_structured_marker() -> None:
-    notice = web_app._append_web_builder_notice("Done", ["Track payment reminders", "Run requested cron"])
-
-    assert notice == "Done\n\n::builder-skill::Track payment reminders\n::builder-skill::Run requested cron"
     assert "function renderBuilderNotice(skills)" in _HTML
     assert "const BUILDER_SKILL_MARKER = '::builder-skill::';" in _HTML
     assert '<div class="builder-notice">' in _HTML
     assert '<span class="builder-notice-icon">${NI.wrench()}</span>' in _HTML
     assert ".builder-notice {\n    margin-top: 13px;" in _HTML
     assert "font-size: 11px;" in _HTML
-    assert "Builder learned a new skill:" not in inspect.getsource(web_app._append_web_builder_notice)
 
 
 def test_resolved_approval_failure_state_wraps_without_squashing_title() -> None:
@@ -4861,7 +4852,7 @@ def test_web_mini_agent_artifact_delivery_broadcasts_download_card(monkeypatch, 
     }
     fake_store = FakeChatStore()
     monkeypatch.setattr("nullion.chat_store.get_chat_store", lambda: fake_store)
-    monkeypatch.setattr(web_app, "_web_artifact_descriptors", lambda runtime, paths, principal_id=None: [artifact])
+    monkeypatch.setattr(web_app, "_web_artifact_descriptors", lambda runtime, paths, *, principal_id=None, verified_digests=None, requested_extensions=(): [artifact])
     orchestrator = CapturingOrchestrator()
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     app = create_app(runtime, orchestrator=orchestrator, registry=ToolRegistry())
@@ -4918,7 +4909,7 @@ def test_web_mini_agent_artifact_delivery_refuses_invalid_paths(monkeypatch) -> 
 
     fake_store = FakeChatStore()
     monkeypatch.setattr("nullion.chat_store.get_chat_store", lambda: fake_store)
-    monkeypatch.setattr(web_app, "_web_artifact_descriptors", lambda runtime, paths, principal_id=None: [])
+    monkeypatch.setattr(web_app, "_web_artifact_descriptors", lambda runtime, paths, *, principal_id=None, verified_digests=None, requested_extensions=(): [])
     orchestrator = CapturingOrchestrator()
     app = create_app(SimpleNamespace(store=None), orchestrator=orchestrator, registry=ToolRegistry())
 
@@ -4948,21 +4939,15 @@ def test_web_download_click_does_not_bubble_into_chat_controls() -> None:
     assert "renderServerDeliveredBackgroundReply(data)" in _HTML
 
 
-def test_delegated_runs_do_not_mark_writing_response_done_early() -> None:
-    assert 'if not result.get("mini_agent_dispatch"):' in _SOURCE
-    dispatch_branch = _SOURCE[
-        _SOURCE.index('if dispatch_result is not None and getattr(dispatch_result, "dispatched", True):'):
-        _SOURCE.index('try:\n        streaming_safe = (')
-    ]
-    assert '"mini-agents", "Mini-Agents", "running"' in dispatch_branch
-    assert '"respond", "Writing response"' not in dispatch_branch
+# Delegation and completion events are checked on /ws/chat by
+# test_websocket_slash_planner_forces_single_task_planner_card.
 
 
 def test_task_status_cards_use_structured_checklist_renderer() -> None:
-    assert "function renderTaskStatusText(text)" in _HTML
-    assert "function mergeTaskStatusText(previousText, nextText)" in _HTML
+    assert "function renderTaskStatusText(text, card)" in _HTML
+    assert "function mergePlannerCard(previous, next)" in _HTML
     assert "taskStatusRank(previousGlyph) > taskStatusRank(row.glyph)" in _HTML
-    assert "bubble.innerHTML = renderTaskStatusText(mergedText);" in _HTML
+    assert "bubble.innerHTML = renderTaskStatusText(text, card);" in _HTML
     assert ".task-status-row {\n    display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; align-items: start;\n    margin-left: 18px;" in _HTML
     assert ".task-status-icon {\n    width: 12px; height: 12px;" in _HTML
     assert "const states = {" in _HTML
@@ -5133,7 +5118,8 @@ def test_web_approval_cards_show_tool_context_and_stale_clicks_do_not_say_denied
     assert "That approval is no longer pending. I refreshed approvals." in _HTML
 
 
-def test_web_approval_resume_returns_new_structured_approval_when_delegated_task_pauses_again(tmp_path) -> None:
+@pytest.mark.parametrize('paused_again', [False, True])
+def test_web_delegated_resume_acknowledges_admission_and_preserves_the_new_pause(tmp_path, paused_again) -> None:
     from datetime import UTC, datetime
 
     from fastapi.testclient import TestClient
@@ -5166,13 +5152,13 @@ def test_web_approval_resume_returns_new_structured_approval_when_delegated_task
     )
 
     class Orchestrator:
-        def resume_paused_task_sync(self, **kwargs):  # noqa: ANN003
-            assert kwargs["task_id"] == "delegated-task"
-            return SimpleNamespace(
-                status="partial",
-                output="Approval required before the delegated task can continue.",
-                resume_token={"approval_id": "approval-next"},
-            )
+        def resume_paused_task_background_sync(self, **kwargs):
+            from dataclasses import replace
+            assert kwargs['task_id'] == 'delegated-task'
+            if paused_again:
+                previous = runtime.store.get_suspended_turn(approval.approval_id)
+                runtime.store.add_suspended_turn(replace(previous, resume_token={'reason': 'user_input'}))
+            return True
 
     app = create_app(runtime, orchestrator=Orchestrator(), registry=ToolRegistry())
     response = TestClient(app).post(f"/api/approve/{approval.approval_id}", json={"mode": "once"})
@@ -5180,15 +5166,13 @@ def test_web_approval_resume_returns_new_structured_approval_when_delegated_task
     assert response.status_code == 200
     data = response.json()
     assert data["ok"] is True
-    assert data["resume"] == {
-        "type": "approval_required",
-        "approval_id": "approval-next",
-        "tool_name": "delegated task",
-        "tool_detail": "Approval required before the delegated task can continue.",
-        "is_web_request": True,
-        "text": "Approval required before the delegated task can continue.",
-    }
-    assert runtime.store.get_suspended_turn(approval.approval_id) is None
+    assert data["resume"] == {"type": "message", "text": "Continuing the paused planner task."}
+    saved = runtime.store.get_suspended_turn(approval.approval_id)
+    if paused_again:
+        assert saved.resume_token['reason'] == 'user_input'
+    else:
+        # The admission receipt must not race the worker that reads the checkpoint.
+        assert saved is not None and saved.task_id == "delegated-task"
 
 
 def test_web_approval_rejects_suspended_turn_when_approval_row_is_gone(tmp_path) -> None:
@@ -5906,9 +5890,10 @@ def test_doctor_diagnose_endpoint_returns_report(tmp_path) -> None:
     assert data["report"]["summary"]
 
 
-def test_status_refresh_does_not_replace_store_while_web_turn_is_active(tmp_path) -> None:
+def test_status_refresh_does_not_read_checkpoint_while_web_turn_is_active(tmp_path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
 
+    from nullion import web_app
     from nullion.approvals import create_approval_request
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
@@ -5926,15 +5911,54 @@ def test_status_refresh_does_not_replace_store_while_web_turn_is_active(tmp_path
 
     app = create_app(runtime, orchestrator=None, registry=ToolRegistry())
     client = TestClient(app)
+    read_checkpoints = []
+    original_connection = web_app.sqlite_connection
+
+    def observe_connection(path, *args, **kwargs):
+        if path == str(runtime.checkpoint_path) and kwargs.get("timeout") == 1:
+            read_checkpoints.append(app.state.nullion_runtime_turns_active())
+        return original_connection(path, *args, **kwargs)
+
+    monkeypatch.setattr(web_app, "sqlite_connection", observe_connection)
 
     with app.state.nullion_runtime_turn_guard():
         response = client.get("/api/status?full=1")
 
     assert response.status_code == 200
+    assert not read_checkpoints
     assert runtime.store.get_approval_request(approval.approval_id) is not None
 
     client.get("/api/status?full=1")
     assert runtime.store.get_approval_request(approval.approval_id) is not None
+
+
+def test_idle_full_status_refreshes_a_commit_deferred_during_active_chat(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from nullion.approvals import create_approval_request
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setenv("NULLION_WEB_STATUS_CACHE_TTL_S", "0")
+    checkpoint = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(checkpoint)
+    runtime.checkpoint()
+    app = create_app(runtime, orchestrator=None, registry=ToolRegistry())
+    client = TestClient(app)
+    assert client.get("/api/status?full=1").status_code == 200
+
+    other_runtime = bootstrap_persistent_runtime(checkpoint)
+    approval = create_approval_request(requested_by="telegram:test", action="use_tool", resource="file_write")
+    with app.state.nullion_runtime_turn_guard():
+        other_runtime.store.add_approval_request(approval)
+        other_runtime.checkpoint(force=True)
+        active = client.get("/api/status?full=1")
+        assert active.status_code == 200
+        assert all(row["approval_id"] != approval.approval_id for row in active.json()["approvals"])
+
+    idle = client.get("/api/status?full=1")
+    assert idle.status_code == 200
+    assert any(row["approval_id"] == approval.approval_id for row in idle.json()["approvals"])
 
 
 def test_restart_endpoint_reports_chat_service_failure_after_gateway_notice_without_live_restart(tmp_path, monkeypatch) -> None:
@@ -6474,14 +6498,7 @@ def test_websocket_chat_streams_tool_activity_before_final_reply(tmp_path, monke
 
     monkeypatch.setattr(web_app, "_try_dispatch_web_mini_agents", lambda **kwargs: None)
     monkeypatch.setattr(web_app, "_orchestrator_for_admin_forced_model", lambda orchestrator, runtime: orchestrator)
-    monkeypatch.setattr(web_app, "_build_web_skill_hint", lambda runtime, user_text: None)
     monkeypatch.setattr(web_app, "_recent_web_tool_context_prompt", lambda runtime, conv_id: None)
-    monkeypatch.setattr(
-        web_app,
-        "_try_web_builder_reflection",
-        lambda *args, **kwargs: SimpleNamespace(detail="Skipped: test", learned_skill_titles=()),
-    )
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         web_app,
         "_enforce_web_response_fulfillment",
@@ -6555,14 +6572,7 @@ def test_websocket_tool_use_decision_does_not_send_working_notice_before_final_r
 
     monkeypatch.setattr(web_app, "_try_dispatch_web_mini_agents", lambda **kwargs: None)
     monkeypatch.setattr(web_app, "_orchestrator_for_admin_forced_model", lambda orchestrator, runtime: orchestrator)
-    monkeypatch.setattr(web_app, "_build_web_skill_hint", lambda runtime, user_text: None)
     monkeypatch.setattr(web_app, "_recent_web_tool_context_prompt", lambda runtime, conv_id: None)
-    monkeypatch.setattr(
-        web_app,
-        "_try_web_builder_reflection",
-        lambda *args, **kwargs: SimpleNamespace(detail="Skipped: test", learned_skill_titles=()),
-    )
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         web_app,
         "_enforce_web_response_fulfillment",

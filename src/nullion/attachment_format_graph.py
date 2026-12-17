@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import inspect
-import json
 import logging
 import os
 import re
@@ -15,6 +14,7 @@ from urllib.parse import urlparse
 
 from langgraph.graph import END, START, StateGraph
 
+from nullion.model_json import parse_model_json, structured_tool_payload
 
 ATTACHMENT_TOKEN_EXTENSIONS: dict[str, str] = {
     "zip": ".zip",
@@ -116,38 +116,6 @@ def _text_from_model_response(response: object) -> str:
     return "\n".join(parts).strip()
 
 
-def _structured_payload_from_model_response(response: object) -> dict[str, object] | None:
-    if not isinstance(response, dict):
-        return None
-    for block in response.get("content") or ():
-        if not isinstance(block, dict):
-            continue
-        if block.get("type") != "tool_use" or block.get("name") != "select_attachment_format":
-            continue
-        payload = block.get("input")
-        if isinstance(payload, dict):
-            return payload
-    return None
-
-
-def _parse_json_object(text: str) -> dict[str, object] | None:
-    stripped = str(text or "").strip()
-    if not stripped:
-        return None
-    try:
-        parsed = json.loads(stripped)
-    except json.JSONDecodeError:
-        start = stripped.find("{")
-        end = stripped.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            parsed = json.loads(stripped[start : end + 1])
-        except json.JSONDecodeError:
-            return None
-    return parsed if isinstance(parsed, dict) else None
-
-
 def _model_attachment_format_plan(text: str, model_client: object | None) -> AttachmentFormatPlan | None:
     create = getattr(model_client, "create", None)
     if create is None:
@@ -237,7 +205,12 @@ def _model_attachment_format_plan(text: str, model_client: object | None) -> Att
     except Exception as exc:
         logger.debug("Attachment format model planner failed: %s", exc)
         return None
-    payload = _structured_payload_from_model_response(response) or _parse_json_object(_text_from_model_response(response))
+    try:
+        payload = structured_tool_payload(response, "select_attachment_format")
+    except ValueError:
+        return None
+    if payload is None:
+        payload = parse_model_json(_text_from_model_response(response), container=dict)
     if payload is None:
         return None
     output_kind = payload.get("output_kind")
@@ -348,6 +321,19 @@ def _is_hidden_path_component_extension(token: str, raw_extension: str) -> bool:
         return False
     basename = parts[-1].split("=", 1)[-1]
     return basename.lower() == f".{raw_extension.lower()}"
+
+
+def extension_for_artifact_kind(artifact_kind: object) -> str | None:
+    normalized = str(artifact_kind or "").strip().lower().removeprefix(".")
+    if not normalized or normalized == "file":
+        return None
+    extension = ATTACHMENT_TOKEN_EXTENSIONS.get(normalized)
+    if extension is not None:
+        return extension
+    direct_extension = f".{normalized}"
+    if re.fullmatch(r"\.[a-z0-9]{1,16}", direct_extension):
+        return direct_extension
+    return None
 
 
 def _extension_from_match(token: str, raw_extension: str, *, allow_filename_tokens: bool = False) -> str | None:
@@ -493,6 +479,7 @@ def plan_attachment_format(
 
 __all__ = [
     "ATTACHMENT_TOKEN_EXTENSIONS",
+    "extension_for_artifact_kind",
     "EMBEDDED_MEDIA_ATTACHMENT_EXTENSIONS",
     "AttachmentFormatPlan",
     "AttachmentFormatState",

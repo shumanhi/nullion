@@ -21,7 +21,6 @@ from nullion.task_decomposer import (
     DecomposedTask,
     TaskDecomposer,
     _has_cycle,
-    _parse_decomposed_tasks,
     _parse_dag_plan,
     _response_text,
     _validate_dag_plan,
@@ -985,9 +984,12 @@ def test_task_decomposer_uses_scheduled_preview_system_override() -> None:
 
 
 def test_task_decomposer_parsing_and_validation_edges() -> None:
-    legacy = _parse_dag_plan('[{"title":"A","description":"A","tool_scope":[]},{"title":"B","description":"B","dependencies":[0]}]')
-    assert legacy.disposition == "sequential_mission"
-    assert _parse_decomposed_tasks("```json\n[{\"title\":\"A\",\"description\":\"A\"}]\n```")[0].title == "A"
+    tasks = '[{"title":"調査","description":"資料を探す"},{"title":"要約","dependencies":[0]}]'
+    assert _parse_dag_plan(tasks) is None
+    assert _parse_dag_plan('{"tasks":' + tasks + '}') is None
+    plan = _parse_dag_plan('{"disposition":"sequential_mission","tasks":' + tasks + '}')
+    assert plan is not None and plan.disposition == "sequential_mission"
+    assert plan.tasks[1].dep_indices == [0]
     assert _parse_dag_plan("no json") is None
     assert _response_text({"content": "text"}) == "text"
     assert _response_text({"content": [{"type": "output_text", "text": "a"}, "b", SimpleNamespace(text="c")]}) == "abc"

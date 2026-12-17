@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion.agent_orchestrator import _completed_alternative_artifact_methods
+from nullion.agent_turn.artifacts import _completed_alternative_artifact_methods
 from nullion.runtime_store import RuntimeStore
 from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision

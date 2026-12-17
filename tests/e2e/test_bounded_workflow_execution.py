@@ -123,7 +123,8 @@ def test_large_saved_report_finishes_once_with_bounded_context_and_no_source_rer
 
 @pytest.mark.parametrize('prompt', ['全記録を確認。', 'Revisa todos los registros.'])
 def test_large_batch_and_same_request_recovery_ignore_removed_quotas(tmp_path, monkeypatch, prompt):
-    from nullion.agent_orchestrator import AgentOrchestrator, _serialize_pending_tool_calls
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.state import _serialize_pending_tool_calls
     from nullion.chat_operator import _registry_with_request_retry_evidence
     runtime = setup_runtime(tmp_path, monkeypatch)
     registry, executed = account_registry()
@@ -292,7 +293,8 @@ def test_scheduled_large_report_delivers_result_without_work_limit_notice(tmp_pa
     assert 'work limit' not in deliveries[0]['text']
 
 
-def test_native_long_email_survives_adapter_and_per_result_compaction_without_rereading(tmp_path, monkeypatch):
+@pytest.mark.parametrize("multipart", [False, True])
+def test_native_long_email_survives_adapter_and_per_result_compaction_without_rereading(tmp_path, monkeypatch, multipart):
     import base64
     from types import SimpleNamespace
     from nullion import tools
@@ -307,8 +309,18 @@ def test_native_long_email_survives_adapter_and_per_result_compaction_without_re
             principal_id=GLOBAL_PERMISSION_PRINCIPAL, kind=kind, mode=PolicyMode.ALLOW,
             selector='*', created_by='fixture', created_at=datetime.now(UTC)))
     body = 'Source context. ' * 7000 + 'EXACT_DEADLINE=2028-04-09'
+    def encoded(value):
+        return base64.urlsafe_b64encode(value.encode()).decode()
     raw = {'id': 'native-message', 'payload': {'mimeType': 'text/plain',
-        'body': {'data': base64.urlsafe_b64encode(body.encode()).decode()}}}
+        'body': {'data': encoded(body)}}}
+    if multipart:
+        raw["payload"] = {"mimeType": "multipart/mixed", "parts": [
+            {"mimeType": "message/rfc822", "filename": "forwarded.eml", "parts": [
+                {"mimeType": "text/plain", "body": {"data": encoded("FORWARDED_ONLY=2027-10-14")}},
+            ]},
+            None,  # A malformed part cannot erase the usable body.
+            {"mimeType": "text/html", "body": {"data": encoded("<p>" + body + "</p>")}},
+        ]}
     network = []
     monkeypatch.setattr(tools, '_default_email_connector_provider_id', lambda principal: 'fixture')
     monkeypatch.setattr(tools, '_connector_connection_for_invocation', lambda *a: SimpleNamespace())
@@ -348,6 +360,9 @@ def test_native_long_email_survives_adapter_and_per_result_compaction_without_re
     assert len(network) == 1
     native = next(r for r in result.tool_results if r.tool_name == 'email_read')
     assert native.output['message']['body'].endswith('EXACT_DEADLINE=2028-04-09')
+    if multipart:
+        assert 'FORWARDED_ONLY' not in native.output['message']['body']
+        assert native.output['message']['attachments'][0]['filename'] == 'forwarded.eml'
 
 
 @pytest.mark.parametrize('owned', [True, False])

@@ -54,6 +54,10 @@
       "category": "research",
       "kind": "live_workflow"
     },
+    "test_live_stage_candidate_publication.py": {
+      "category": "research",
+      "kind": "live_workflow"
+    },
     "test_live_stage_bounded_comparison.py": {
       "category": "research",
       "kind": "live_workflow"
@@ -376,6 +380,9 @@
     "tests/e2e/test_live_stage_web_batched_research.py::test_live_history_lookup_updates_the_shared_card_without_fresh_source_work": {
       "category": "context"
     },
+    "tests/e2e/test_live_stage_web_batched_research.py::test_live_native_form_action_captures_verified_rows_in_one_program": {
+      "category": "browser"
+    },
     "tests/e2e/test_live_stage_web_batched_research.py::test_live_native_reads_show_meaningful_shared_progress": {
       "category": "presentation"
     },
@@ -465,6 +472,12 @@
       "category": "context"
     },
     "tests/e2e/test_live_stage_web_followups.py::test_live_web_browser_facts_can_become_a_local_png": {
+      "category": "artifacts"
+    },
+    "tests/e2e/test_live_stage_code_mode.py::test_live_stage_recommendation_followup_reads_destinations": {
+      "category": "research"
+    },
+    "tests/e2e/test_live_stage_code_mode.py::test_live_stage_summarizes_the_most_recently_created_fixture_pdf": {
       "category": "artifacts"
     }
   },
@@ -641,6 +654,12 @@
     "test_live_stage_api_scenarios.py": [
       "test_live_stage_api_scenario"
     ],
+    "test_live_stage_candidate_publication.py": [
+      "test_live_vegan_shortlist_preserves_supported_candidates",
+      "test_live_recommendation_requirements",
+      "test_live_browser_only_nearby_shops_open_the_destinations",
+      "test_live_hp_comparison_keeps_duplex_and_links_for_both_products"
+    ],
     "test_live_stage_bounded_comparison.py": [
       "test_live_scoped_recommendation_resolves_real_contenders_without_exhaustive_listing_reads"
     ],
@@ -694,13 +713,16 @@
       "test_live_stage_delegation_runs_native_preflight_without_repair_program",
       "test_live_stage_local_request_keeps_profile_after_separate_trip",
       "test_live_stage_quote_keeps_billing_period_separate_from_elapsed_duration",
-      "test_live_stage_terminal_timeout_retains_partial_output_without_rescan"
+      "test_live_stage_terminal_timeout_retains_partial_output_without_rescan",
+      "test_live_stage_recommendation_followup_reads_destinations",
+      "test_live_stage_summarizes_the_most_recently_created_fixture_pdf"
     ],
     "test_live_stage_compaction_integrity.py": [
       "test_large_uploaded_source_preserves_middle_record_in_delivered_report"
     ],
     "test_live_stage_cron_execution_contract.py": [
-      "test_live_stage_saved_cron_has_valid_scope_and_visible_terminal_outcome"
+      "test_live_stage_saved_cron_has_valid_scope_and_visible_terminal_outcome",
+      "test_live_stage_cron_handoff_keeps_independent_foreground_result"
     ],
     "test_live_stage_dispatch_handoff.py": [
       "test_live_vague_followup_does_not_cancel_generated_file"
@@ -767,6 +789,7 @@
       "test_live_history_lookup_updates_the_shared_card_without_fresh_source_work",
       "test_live_comparison_uses_visible_quantities_without_an_extra_tool_round",
       "test_live_availability_reconsiders_sources_before_giving_up",
+      "test_live_native_form_action_captures_verified_rows_in_one_program",
       "test_live_compact_plain_turns_keep_one_model_call_and_fast_feedback",
       "test_live_source_audit_uses_retained_native_composite_reads",
       "test_live_screenshot_followup_keeps_the_current_page_context",
@@ -811,7 +834,8 @@
       "test_live_web_browser_facts_do_not_block_raster_image_generation",
       "test_live_web_browser_facts_can_become_a_local_png",
       "test_live_web_local_read_does_not_append_activity_when_verbose_is_off",
-      "test_live_web_rejected_image_provider_does_not_publish_a_placeholder"
+      "test_live_web_rejected_image_provider_does_not_publish_a_placeholder",
+      "test_live_web_numeric_choice_resumes_only_the_selected_public_page"
     ],
     "test_live_stage_web_matrix.py": [
       "test_live_stage_web_catalogue",
@@ -842,7 +866,11 @@
       "test_live_stage_research_releases_only_its_desktop_tabs",
       "test_live_stage_bounded_research_delivers_without_unnecessary_expansion",
       "test_live_stage_readonly_deadline_summary_keeps_account_findings",
-      "test_live_stage_research_then_artifact_preserves_source_and_delivers_file"
+      "test_live_stage_research_then_artifact_preserves_source_and_delivers_file",
+      "test_live_stage_otto_assessment_uses_bounded_research",
+      "test_live_stage_cnn_headlines_uses_native_listing_without_citation_retry",
+      "test_live_catalog_recommendation_reaches_the_requested_provider",
+      "test_live_stage_partial_research_delivers_supported_facts"
     ],
     "test_live_stage_web_response_proof.py": [
       "test_live_web_forecast_and_composed_question_use_different_proof"
@@ -863,7 +891,8 @@
       "test_live_public_followup_retained_source_and_ui_after_optional_review_outage"
     ],
     "test_live_stage_web_shopping.py": [
-      "test_live_web_amazon_powder_comparison_uses_profile_marketplace"
+      "test_live_web_amazon_powder_comparison_uses_profile_marketplace",
+      "test_live_named_cart_checks_agent_browser_when_no_connector"
     ],
     "test_live_stage_web_socket_delivery.py": [
       "test_live_socket_returns_a_matching_terminal_result"

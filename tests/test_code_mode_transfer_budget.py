@@ -92,7 +92,7 @@ def test_oversized_uncertain_write_still_stops_and_cannot_be_replayed(monkeypatc
 
 
 def test_overflow_keeps_all_completed_source_views_and_saved_values_without_replay(monkeypatch):
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     monkeypatch.setenv('NULLION_CODE_MODE','on')
     monkeypatch.setenv('NULLION_CODE_MODE_MAX_TRANSFER_BYTES','64000')
     calls=[]

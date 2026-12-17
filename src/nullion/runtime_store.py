@@ -7,6 +7,29 @@ from pathlib import Path
 from typing import Any
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import RLock
+
+_SUSPENSIONS = RLock()
+
+_REQUEST_RECORDS = ContextVar("request_runtime_records", default=None)
+
+
+@contextmanager
+def observe_runtime_records(store):
+    """Collect the current request's events without rescanning shared history."""
+    token = _REQUEST_RECORDS.set((store, [], []))
+    try:
+        yield
+    finally:
+        _REQUEST_RECORDS.reset(token)
+
+
+def request_runtime_records(store):
+    current = _REQUEST_RECORDS.get()
+    if current is None or current[0] is not store:
+        return (), ()
+    return current[1], current[2]
+
 
 _CONVERSATION_EVENT_OBSERVER = ContextVar("conversation_event_observer", default=None)
 
@@ -71,6 +94,7 @@ _CONVERSATION_SESSION_SETTING_FIELDS = frozenset({
     "activity_trace_enabled",
     "chat_streaming_enabled",
     "thinking_display_enabled",
+    "performance_display_enabled",
 })
 
 
@@ -246,12 +270,18 @@ class RuntimeStore:
 
     def add_event(self, event: Event) -> None:
         self.events.append(event)
+        current = _REQUEST_RECORDS.get()
+        if current is not None and current[0] is self:
+            current[1].append(event)
 
     def list_events(self) -> list[Event]:
         return list(self.events)
 
     def add_audit_record(self, record: AuditRecord) -> None:
         self.audit_records.append(record)
+        current = _REQUEST_RECORDS.get()
+        if current is not None and current[0] is self:
+            current[2].append(record)
 
     def list_audit_records(self) -> list[AuditRecord]:
         return list(self.audit_records)
@@ -285,16 +315,23 @@ class RuntimeStore:
         return self.reminders.pop(task_id, None) is not None
 
     def add_suspended_turn(self, suspended_turn: SuspendedTurn) -> None:
-        self.suspended_turns[suspended_turn.approval_id] = suspended_turn
+        with _SUSPENSIONS:
+            self.suspended_turns[suspended_turn.approval_id] = suspended_turn
 
     def get_suspended_turn(self, approval_id: str) -> SuspendedTurn | None:
-        return self.suspended_turns.get(approval_id)
+        with _SUSPENSIONS:
+            return self.suspended_turns.get(approval_id)
 
-    def remove_suspended_turn(self, approval_id: str) -> None:
-        self.suspended_turns.pop(approval_id, None)
+    def remove_suspended_turn(self, approval_id: str, *, expected: SuspendedTurn | None = None) -> None:
+        # A synchronous caller can receive the admission receipt after the
+        # worker has already asked the next question under the same key.
+        with _SUSPENSIONS:
+            if expected is None or self.suspended_turns.get(approval_id) == expected:
+                self.suspended_turns.pop(approval_id, None)
 
     def list_suspended_turns(self) -> list[SuspendedTurn]:
-        return list(self.suspended_turns.values())
+        with _SUSPENSIONS:
+            return list(self.suspended_turns.values())
 
     def add_doctor_signal(self, route: SignalRoute) -> None:
         self.doctor_signals.append(route)

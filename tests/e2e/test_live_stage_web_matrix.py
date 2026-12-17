@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(
     reason="Explicit live stage acceptance only",
 )
 
-APP = Path(os.environ.get("NULLION_APP_REPO", "/tmp/nullion-src"))
+APP = Path(os.environ.get("NULLION_APP_REPO") or Path(__file__).resolve().parents[2])
 spec = importlib.util.spec_from_file_location(
     "stage_web_contract_catalogue", APP / "scripts/live_stage_chat_contract_probe.py"
 )
@@ -190,6 +190,7 @@ def approve_owned_cron_delete(page, approval, base, cron_id, *, conversation, de
     approval_id = approval["approval_id"]
     connection = os.environ.get("NULLION_LIVE_NATIVE_EVIDENCE_CONNECTION")
     if connection:
+        from urllib.error import HTTPError
         from urllib.parse import urlencode
         from urllib.request import Request, urlopen
         from scripts.live_stage_http import read_json
@@ -198,7 +199,16 @@ def approve_owned_cron_delete(page, approval, base, cron_id, *, conversation, de
         params = urlencode({"conversation_id": conversation, "approval_id": approval_id})
         request = Request(f"http://host.docker.internal:{settings['port']}/scheduler-approval?{params}",
             headers={"Authorization": "Bearer " + settings["token"]})
-        record = read_json(request, timeout=max(.1, deadline - time.monotonic()), opener=urlopen)
+        while True:
+            try:
+                record = read_json(request, timeout=max(.1, deadline - time.monotonic()), opener=urlopen)
+                break
+            except HTTPError as error:
+                if error.code != 404 or time.monotonic() >= deadline:
+                    raise
+                # The approval card can precede the separate SQLite audit flush.
+                # Do not click until the persisted owned target has been verified.
+                page.wait_for_timeout(200)
         assert (record["resource"], record["status"], record["target_id"]) == ("delete_cron", "pending", cron_id)
     else:
         response = page.request.get(f"{base}/api/status?full=1",
@@ -238,7 +248,8 @@ def _terminal_for_submission(frames, prompt, conversation, *, audit_prompt=None)
     return terminal[-1] if terminal else None
 
 
-def _submit(live_web, prompt, timeout=240, poll_full_status=False, audit_prompt=None):
+def _submit(live_web, prompt, timeout=240, poll_full_status=False, audit_prompt=None, *,
+            require_native_receipt=False):
     from playwright.sync_api import expect
     from scripts.live_stage_provider_guard import process_provider_guard
     # The real composer submits input.value.trim(); audit that same message.
@@ -286,14 +297,21 @@ def _submit(live_web, prompt, timeout=240, poll_full_status=False, audit_prompt=
     # Runtime audit persistence is asynchronous; terminal UI timing above is
     # already captured. Waiting for evidence must not inflate product latency
     # or replace a completed tool run with a synthetic empty tool list.
-    deadline = time.monotonic() + catalogue._native_receipt_wait_seconds(terminal)
+    receipt_wait = 45 if require_native_receipt else catalogue._native_receipt_wait_seconds(terminal)
+    deadline = time.monotonic() + receipt_wait
     while time.monotonic() < deadline:
-        turn = catalogue._select_new_chat_turn(_turns(database, conversation), audit_prompt if audit_prompt is not None else prompt,
-            turn_id=terminal.get('turn_id'), prior_turn_ids=prior_turn_ids)
+        try:
+            events = _turns(database, conversation)
+        except (TimeoutError, ConnectionError):
+            page.wait_for_timeout(250)
+            continue
+        turn = catalogue._select_new_chat_turn(events, audit_prompt if audit_prompt is not None else prompt,
+                                               turn_id=terminal.get('turn_id'), prior_turn_ids=prior_turn_ids)
         if turn:
             break
         page.wait_for_timeout(200)
     if turn is None:
+        assert not require_native_receipt, 'No persisted native turn receipt within the evidence window'
         assert not terminal.get('artifacts'), 'Delivered artifacts lack a persisted native turn receipt'
         # Plain turns deliberately defer the large runtime checkpoint. Their
         # canonical visible history is still synchronously persisted.
@@ -380,7 +398,12 @@ def _submit_with_durable_tool_turn(live_web, prompt, **kwargs):
         page,_,_,database,conversation,_=live_web
         deadline=time.monotonic()+60
         while time.monotonic()<deadline:
-            saved=next((row for row in _turns(database,conversation) if row.get('turn_id')==turn['turn_id']),None)
+            try:
+                events = _turns(database, conversation)
+            except (TimeoutError, ConnectionError):
+                page.wait_for_timeout(250)
+                continue
+            saved=next((row for row in events if row.get('turn_id')==turn['turn_id']),None)
             if saved:
                 return response,{**saved,'delivered_reply':turn.get('delivered_reply',saved.get('assistant_reply'))},elapsed
             page.wait_for_timeout(250)
@@ -422,7 +445,9 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
     page, frames, errors, database, conversation, base = live_web
     scenario = catalogue.SCENARIOS[name]
     if ('image_generate' in scenario.required_tool_all or scenario.required_tool_any == ('image_generate',)):
-        config=catalogue._get_json(base+'/api/config',timeout=15)
+        config_response = page.request.get(base + "/api/config", timeout=15000)
+        assert config_response.ok, config_response.status
+        config = config_response.json()
         if not config.get('image_generate_enabled') or not config.get('image_generate_available'):
             pytest.skip('Stage image_generate is disabled or unavailable; media configuration is unchanged')
     if name == "browser_flight_live_records":
@@ -471,6 +496,10 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
     output.mkdir(parents=True, exist_ok=True)
     responses, turns, samples = [], [], []
     proof = {"scenario": name, "conversation_id": conversation, "transport": "web-composer"}
+    calendar_scenario = name in {
+        "calendar", "calendar_tomorrow_live_access", "calendar_weekend_live_access", "calendar_answer_not_raw_listing",
+    }
+    submit = _submit_with_durable_tool_turn if calendar_scenario else _submit
     (output / "result.json").write_text(json.dumps({**proof, "status": "running"}, indent=2))
     try:
         for prompt in (scenario.prompt, *scenario.followups):
@@ -479,10 +508,20 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
             # target. Closing its client early would discard the diagnosis.
             timeout = 720 if name in {"browser_rental_live_records", "browser_flight_live_records", "browser_filter_followup", "html_research_real_images", "random_website_artifact_bundle", "complex_artifact_pack", "kids_playbook_artifact_pack", "executive_personal_briefing_pack"} else max(
                 90, (scenario.max_single_ms or 180000) / 1000 + 30)
-            response, turn, elapsed = _submit(live_web, catalogue._materialized_prompt(
+            response, turn, elapsed = submit(live_web, catalogue._materialized_prompt(
                 prompt, scenario_name=name, index=1), timeout=timeout)
             catalogue._assert_turn_tools(scenario, turn)
             responses.append(response); turns.append(turn); samples.append(elapsed)
+            if name == 'market_quote_live_records':
+                import re
+
+                [receipt] = [row['output'] for row in turn['tool_results']
+                             if row['tool_name'] == 'market_quote' and row['status'] == 'completed']
+                assert len(receipt['quotes']) == 4, receipt
+                prices = [float(value.replace(',', '')) for value in re.findall(r'\$\s*([\d,]+(?:\.\d+)?)', response['text'])]
+                for quote in receipt['quotes']:
+                    assert quote['symbol'] in response['text'] and quote['name'] in response['text'], response
+                    assert any(abs(price - quote['price']) <= 0.005000001 for price in prices), response
             if name in {'chat_history_memory_recall_artifact', 'recent_context_artifact_reuse_chain', 'artifact_context_followup'} and response.get('artifacts'):
                 # Do not spend more provider calls transforming an unfulfilled
                 # intermediate artifact. Keep its failed request evidence here.
@@ -514,7 +553,7 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
                 assert len(options) >= 2 and options[0] == "1", responses[-1]
                 response, turn, elapsed = _submit(live_web, "1", timeout=max(90, (scenario.max_single_ms or 180000) / 1000 + 30))
                 responses.append(response); turns.append(turn); samples.append(elapsed)
-        if name in {"calendar", "calendar_tomorrow_live_access", "calendar_weekend_live_access", "calendar_answer_not_raw_listing"}:
+        if calendar_scenario:
             from nullion.source_selection import pending_source_selection
             selection=pending_source_selection([row for item in turns for row in item.get('tool_results',[])])
             if selection is not None:
@@ -522,7 +561,7 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
                 # Complete the numbered UI exchange, then demand a final read.
                 choices=re.findall(r'(?m)^\s*(\d+)[.)]\s+', responses[-1]['text'])
                 assert len(choices)>=2 and choices[0]=='1', responses[-1]
-                response,turn,elapsed=_submit(live_web,'1',timeout=90)
+                response,turn,elapsed=submit(live_web,'1',timeout=90)
                 responses.append(response);turns.append(turn);samples.append(elapsed)
                 assert any(r['tool_name']=='calendar_list' and r['status']=='completed'
                     for r in turn.get('tool_results',[])), 'Selected calendar was not read'
@@ -598,7 +637,9 @@ def test_live_stage_web_catalogue(name, live_web, record_property):
             explicit_worker_selected |= "browser_run_task" in selected
             if not explicit_worker_selected:
                 assert "browser_run_task" not in scope.get("available_tools", ()), scope
-        contract = catalogue._scenario_for_config(scenario, catalogue._get_json(base + "/api/config", timeout=15))
+        config_response = page.request.get(base + "/api/config", timeout=15000)
+        assert config_response.ok, config_response.status
+        contract = catalogue._scenario_for_config(scenario, config_response.json())
         if name == "recent_context_artifact_reuse_chain":
             # The request names Summary, but does not prescribe the data
             # worksheet's title. Check actual values instead of inventing one.

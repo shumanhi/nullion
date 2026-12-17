@@ -23,7 +23,7 @@ def test_multi_file_media_receipt_does_not_credit_plain_or_linked_siblings(tmp_p
 
 
 def test_missing_html_variant_cannot_publish_a_complete_turn(tmp_path):
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
     from nullion.artifact_evidence import verified_html_delivery_variant
 
     plain = tmp_path / 'report.html'

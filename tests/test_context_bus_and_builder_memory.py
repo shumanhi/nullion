@@ -150,7 +150,7 @@ def test_compact_memory_skips_owners_below_threshold() -> None:
     store = MemoryStore([_entry(index) for index in range(builder_memory.COMPACTION_THRESHOLD - 1)])
     client = ModelClient('[{"key":"merged","value":"value","kind":"fact"}]')
 
-    assert builder_memory.compact_memory(Runtime(store), client) == 0
+    assert builder_memory.compact_memory(Runtime(store), client, owner="workspace:one") == 0
     assert client.calls == []
     assert store.written == []
 
@@ -167,7 +167,7 @@ def test_compact_memory_writes_replacements_and_removes_candidates() -> None:
         ```"""
     )
 
-    written = builder_memory.compact_memory(Runtime(store), client)
+    written = builder_memory.compact_memory(Runtime(store), client, owner="workspace:one")
 
     assert written == 2
     assert [entry.key for entry in store.written] == ["editor", "bad_kind"]
@@ -184,7 +184,7 @@ def test_compact_memory_supports_model_clients_without_system_kwarg() -> None:
     store = MemoryStore(entries)
     client = ModelClient('[{"key":"merged","value":"value","kind":"fact"}]', reject_system_kwarg=True)
 
-    assert builder_memory.compact_memory(Runtime(store), client) == 1
+    assert builder_memory.compact_memory(Runtime(store), client, owner="workspace:one") == 1
     assert client.calls[0]["messages"][0]["role"] == "system"
 
 
@@ -643,7 +643,7 @@ def test_compact_memory_fails_silently_when_store_raises() -> None:
         def list_user_memory_entries(self):
             raise RuntimeError("boom")
 
-    assert builder_memory.compact_memory(Runtime(BrokenStore()), ModelClient("[]")) == 0
+    assert builder_memory.compact_memory(Runtime(BrokenStore()), ModelClient("[]"), owner="workspace:one") == 0
 
 
 def test_manage_turn_memory_rewrites_one_workspace_with_structured_model_output() -> None:

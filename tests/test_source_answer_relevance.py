@@ -86,7 +86,7 @@ def test_one_point_cannot_attribute_another_product_claim_to_its_title():
 
 
 def test_source_summary_keeps_existing_system_memory_and_delivery_context():
-    from nullion.agent_orchestrator import _agent_turn_model_node
+    from nullion.agent_turn.model_step import _agent_turn_model_node
     from nullion.tools import ToolRegistry,ToolResult
     captured=[]
     class Provider:

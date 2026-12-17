@@ -80,3 +80,44 @@ async def test_telegram_long_reply_receipts_track_accepted_parts(tmp_path, monke
     assert quote(sent[-1]) == (request_id,)
     assert not quote(sent[-1], "43")
     assert not quote(sent[-1] + 1)
+
+
+@pytest.mark.asyncio
+async def test_telegram_delivers_research_rows_without_paragraph_gaps(tmp_path, monkeypatch):
+    from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
+    from nullion.telegram_formatting import telegram_html_to_plain
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path))
+    sent = []
+
+    class Message:
+        chat = SimpleNamespace(id=42)
+        message_id = 8
+
+        async def reply_text(self, text, **kwargs):
+            sent.append((text, kwargs))
+            return SimpleNamespace(message_id=108, text=text)
+
+    north = "https://museum.test/north"
+    south = "https://museum.test/south"
+    shared_fields = (
+        ResearchItemField("開館時間", "fact", "12:00–18:00"),
+        ResearchItemField("入場料", "fact", None),
+    )
+    reply = render_research_items((
+        ResearchItem("北の展示", north, shared_fields, ""),
+        ResearchItem("南の展示", south, shared_fields, ""),
+    ))
+    await _deliver_reply(Message(), reply, request_id="telegram-update:22")
+    (html, options), = sent
+    assert options["parse_mode"] == "HTML"
+    visible = telegram_html_to_plain(html)
+    sections = visible.split("\n\n")
+    assert len(sections) == 2, visible
+    for section, title, url in zip(sections, ("北の展示", "南の展示"), (north, south), strict=True):
+        heading, hours, source = section.splitlines()
+        assert title in heading
+        assert hours == "開館時間 — 12:00–18:00"
+        assert source == "museum.test" and f'href="{url}"' in html
+    assert "Still to confirm" not in visible and "入場料" not in visible

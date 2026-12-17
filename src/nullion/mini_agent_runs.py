@@ -30,6 +30,16 @@ class MiniAgentRun:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def mini_agent_run_summary(run: MiniAgentRun) -> dict[str, str | None]:
+    return {
+        "run_id": run.run_id,
+        "capsule_id": run.capsule_id,
+        "mini_agent_type": run.mini_agent_type,
+        "status": run.status.value,
+        "result_summary": run.result_summary,
+    }
+
+
 _ALLOWED_TRANSITIONS: dict[MiniAgentRunStatus, set[MiniAgentRunStatus]] = {
     MiniAgentRunStatus.PENDING: {MiniAgentRunStatus.RUNNING, MiniAgentRunStatus.CANCELLED},
     MiniAgentRunStatus.RUNNING: {

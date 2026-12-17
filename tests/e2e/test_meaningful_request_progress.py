@@ -1,7 +1,6 @@
 """Real shared runtime, Web UI and platform ingress; fake external endpoints only."""
 import asyncio
 from datetime import UTC, datetime
-import json
 import os
 import time
 import threading
@@ -50,6 +49,7 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
     def search(query, limit):
         time.sleep(2 if tool_family=='calendar_then_search' else .08)
         return [{'title':'選択肢','url':'https://example.test/option','snippet':'Displayed price $17'}]
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv('NULLION_PROVIDER_BINDINGS','search_plugin=brave_search_provider')
     monkeypatch.setenv('NULLION_BRAVE_SEARCH_API_KEY','local-fixture-not-a-real-key')
     monkeypatch.setattr('nullion.providers.resolve_plugin_provider_kwargs',lambda **kwargs:{'web_searcher':search})

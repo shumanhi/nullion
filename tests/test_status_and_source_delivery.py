@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from pathlib import Path
 import pytest
 from nullion.telegram_app import _send_or_edit_telegram_status_message
-from nullion.agent_orchestrator import _artifact_paths_from_tool_result
+from nullion.agent_turn.artifacts import _artifact_paths_from_tool_result
 from nullion.plugins.browser_plugin.browser_use_adapter import browser_task_handler
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
 from nullion.source_observation_contract import compact_source_observations, pending_source_continuation

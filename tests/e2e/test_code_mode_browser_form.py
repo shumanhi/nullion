@@ -118,7 +118,8 @@ def test_native_form_interactions_compose_without_booking_or_extra_model_turns(t
         registry.run_cleanup_hooks();site.shutdown();site.server_close()
 
 
-def test_failed_blank_page_capture_can_navigate_and_deliver_png_in_same_session(tmp_path,monkeypatch):
+@pytest.mark.parametrize("explicit_format", [True, False])
+def test_failed_blank_page_capture_can_navigate_and_deliver_png_in_same_session(tmp_path,monkeypatch,explicit_format):
     from fastapi.testclient import TestClient
     from PIL import Image
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -139,7 +140,7 @@ def test_failed_blank_page_capture_can_navigate_and_deliver_png_in_same_session(
         def log_message(self,*args):pass
     site=ThreadingHTTPServer(('127.0.0.1',0),Site);threading.Thread(target=site.serve_forever,daemon=True).start()
     url=f'http://localhost:{site.server_port}/'
-    prompt=f'Capture {url} as a .png image.'
+    prompt=f'Capture {url} as a .png image.' if explicit_format else 'Envoie une capture de la page.'
     names=['browser_open','browser_snapshot','browser_navigate','browser_screenshot']
     class Model:
         phase=0
@@ -151,7 +152,7 @@ def test_failed_blank_page_capture_can_navigate_and_deliver_png_in_same_session(
             if not kwargs.get('tools'):return text('{}')
             self.phase+=1
             if self.phase==1:return call('request_tool_scope',{'capabilities':['web'],'tool_names':names,
-                'required_tool_names':names,'artifact_extensions':['.png'],
+                'required_tool_names':names,**({'artifact_extensions':['.png']} if explicit_format else {}),
                 'source_artifact_delivery_requested':True,'source_artifact_request_evidence':prompt})
             if self.phase==2:
                 offered = next(t for t in kwargs['tools'] if t['name']=='code_mode')['input_schema']['properties']['tool_names']['items']['enum']
@@ -182,6 +183,8 @@ def test_failed_blank_page_capture_can_navigate_and_deliver_png_in_same_session(
             assert [r['status'] for r in programs]==['failed','completed']
             assert programs[0]['output']['session_id']==programs[1]['output']['session_id']
             assert programs[0]['output']['failures'][0]['required_tool_names']==['browser_navigate']
+            assert programs[1]['output']['native_artifact_receipts'][0]['artifact']['role'] == 'deliverable'
+            assert not any(row['tool_name'] == 'file_read' for row in results)
             assert model.phase==4
     finally:
         reg.run_cleanup_hooks();site.shutdown();site.server_close()

@@ -1,4 +1,4 @@
-"""Runtime-owned outcome evidence for legacy delivery/status boundaries.
+"""Runtime-owned outcome evidence for delivery/status boundaries.
 
 Provider output cannot carry this authority. A receipt is tied to the exact
 request, final text and current tool evidence; it grants neither consent nor
@@ -7,7 +7,7 @@ permission to bypass file, action, cancellation or delivery validation.
 from dataclasses import dataclass
 from collections.abc import Mapping
 
-from nullion.workflow_recovery import fingerprint, result_value
+from nullion.workflow_recovery import result_value
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,13 +29,6 @@ def _file_versions(paths):
     from nullion.workflow_reasoning import selected_file_versions
     versions = selected_file_versions(paths)
     return [list(row) for row in versions] if all(len(row) == 4 and row[3] for row in versions) else None
-
-
-def _legacy_binding(results, request, reply, files):
-    return fingerprint([request, reply, files, [
-        [result_value(r, 'invocation_id'), result_value(r, 'tool_name'), result_value(r, 'status'),
-         result_value(r, 'output'), result_value(r, 'error'), result_value(r, 'recovered_by', ())]
-        for r in results]])
 
 
 def _binding(results, request, reply, files):
@@ -79,8 +72,7 @@ def reviewed_execution_evidence(results, request, reply):
         if record is None:
             continue
         files = record.get('files') if isinstance(record, Mapping) else None
-        legacy_inline = isinstance(record, Mapping) and record.get('version') == 1 and files == []
-        if (not isinstance(record, Mapping) or (record.get('version') != 2 and not legacy_inline)
+        if (not isinstance(record, Mapping) or record.get('version') != 2
                 or type(record.get('complete')) is not bool
                 or type(record.get('preserve_reply')) is not bool
                 or not isinstance(record.get('blocking_failure_ids'), list)
@@ -88,7 +80,7 @@ def reviewed_execution_evidence(results, request, reply):
                 or not isinstance(files, list)
                 or any(not isinstance(row, list) or len(row) != 4 or not isinstance(row[0], str) for row in files)
                 or _file_versions([row[0] for row in files]) != files
-                or record.get('binding') != (_legacy_binding if legacy_inline else _binding)(rows, request, reply, files)):
+                or record.get('binding') != _binding(rows, request, reply, files)):
             return None
         failures = {result_value(r, 'invocation_id') for r in rows if is_failure_or_user_action(r)}
         if not set(record['blocking_failure_ids']) <= failures:

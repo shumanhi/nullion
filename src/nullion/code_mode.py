@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
+import sqlite3
 from pathlib import Path
 import sysconfig
 import time
@@ -24,7 +26,6 @@ TOOL_NAME = 'code_mode'
 MAX_CALLS = 16
 MAX_RESULT_BYTES = 64_000
 MAX_MULTI_SOURCE_RESULT_BYTES = 256_000
-EMAIL_OBSERVATION_CHARS = 2_500
 MAX_UNSUPPORTED_IMPORTS = 2
 MAX_PYTHON_REPAIRS = 3
 MAX_VALIDATION_FAILURES = 3
@@ -32,6 +33,8 @@ MAX_HANDLED_FAILURES = 3
 MAX_ORCHESTRATION_SECONDS = 90
 DEFAULT_TRANSFER_BYTES = 4_000_000
 DEFAULT_MEMORY_BYTES = 64_000_000
+TERMINAL_SESSION_CLEANUP_TIMEOUT_SECONDS = 0.1
+logger = logging.getLogger(__name__)
 _request_sessions = ContextVar('code_mode_request_sessions', default=None)
 TERMINAL_REASONS = frozenset({'code_mode_session_blocked','code_mode_import_recovery_exhausted',
     'code_mode_resource_limit','code_mode_checkpoint_unavailable','code_mode_worker_lost',
@@ -187,6 +190,37 @@ def unconfirmed_write_retry(invocation, arguments, prior_results):
     return None
 
 
+def _completed_local_writers(operations):
+    from nullion.tools import normalize_tool_status
+
+    return {row['tool_name'] for row in operations
+            if row.get('operation_kind') == 'write' and not row.get('reused')
+            and normalize_tool_status(row.get('status')) == 'completed' and row.get('tool_name')}
+
+
+def _scheduled_report_writers_after_python_error(state, registry):
+    if (state.get('tool_flow_context') or {}).get('scheduled_task_run') is not True:
+        return set()
+    results = state.get('tool_results') or ()
+    failed_writers = set()
+    for row in results:
+        if (row.response_requirements or {}).get('_unconfirmed_write'):
+            return set()
+        if (row.tool_name == TOOL_NAME and isinstance(row.output, dict)
+                and row.output.get('reason') == 'code_mode_python_error'):
+            failed_writers.update(_completed_local_writers(row.output.get('operations') or ()))
+    if not failed_writers:
+        return set()
+
+    from nullion.agent_turn.recovery import _scheduled_recovery_artifact_slots
+    from nullion.scheduled_artifact_contract import missing_deliverables, producer_names
+
+    required_slots = tuple(slot for slot in _scheduled_recovery_artifact_slots(state)
+                           if slot['required'] and slot['role'] in {'file', 'embedded_html'})
+    missing = missing_deliverables(required_slots, state.get('artifacts') or (), results, registry)
+    return failed_writers.intersection(producer_names(missing, registry))
+
+
 def offer_code_mode(definitions, registry, *, state=None, defer_control_visibility=False):
     from nullion.reasoning_guidance import ARTIFACT_PRODUCER_SELECTION_GUIDANCE, RESEARCH_STOPPING_GUIDANCE
     cache = state.setdefault("completion_requirement_contract_cache", {}) if state is not None else None
@@ -220,23 +254,71 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
             return [d for d in definitions if d['name'] not in unavailable
                 and (d['name'] not in specs or specs[d['name']].side_effect_class is ToolSideEffectClass.READ)
                 and (defer_control_visibility or observation_ready(registry, d['name'], (state or {}).get('tool_results')))]
+    from nullion.tools import ToolSideEffectClass, normalize_tool_status
+    results = (state or {}).get('tool_results') or ()
+    selection = next((result.output for result in reversed(results)
+        if result.tool_name == 'request_tool_scope' and normalize_tool_status(result.status) == 'completed'
+        and isinstance(result.output, dict) and 'selected_tool_names' in result.output), None)
+    selected = set(selection['selected_tool_names']) if selection is not None else requested
+    if not has_session and selection is not None:
+        from nullion.turn_context_policy import _SCHEDULER_READ_TOOLS, _scheduler_tools_allowed_for_action
+
+        scheduler_action = selection.get('scheduler_action')
+        action_tools = _scheduler_tools_allowed_for_action(scheduler_action) - _SCHEDULER_READ_TOOLS
+        selected_actions = selected & action_tools
+        scheduler_tools = _SCHEDULER_READ_TOOLS | selected_actions
+        callable_tools = set(selection.get('available_tools') or ())
+        if (selected_actions in ({'run_cron'}, {'update_cron'})
+                and selected_actions <= set(selection.get('required_tool_names') or ())
+                and (selected | callable_tools) <= scheduler_tools
+                and set(selection.get('capabilities') or ()) <= {'scheduler', 'scheduler_read',
+                    'scheduler_run', 'scheduler_mutate', 'scheduler_inspect'}):
+            # The scoped scheduler tools already resolve targets and return
+            # action receipts. Keep the ordinary executor and control tools.
+            return [definition for definition in definitions if definition['name'] not in unavailable
+                    and (definition['name'] in scheduler_tools or definition['name'] not in names)
+                    and (defer_control_visibility or observation_ready(registry, definition['name'], results))]
     from nullion.code_mode_modules import module_manifest
     if cache is not None:
         cache['_code_mode_offered'] = names
         cache['_code_mode_schemas'] = {d['name']: {'name':d['name'],
             'description':d.get('description',''), 'input_schema':d.get('input_schema')}
             for d in definitions if d['name'] in names}
-    signatures = {d['name']: {'description':d.get('description','')[:200],
-        'input_schema':_compact_schema(d.get('input_schema') or {})}
-        for d in definitions if d['name'] in names}
-    from nullion.tools import ToolSideEffectClass, normalize_tool_status
-    selection = next((result.output for result in reversed((state or {}).get('tool_results') or ())
-        if result.tool_name == 'request_tool_scope' and normalize_tool_status(result.status) == 'completed'
-        and isinstance(result.output, dict) and 'selected_tool_names' in result.output), None)
-    selected = set(selection['selected_tool_names']) if selection is not None else requested
+    # An unselected scheduled tool remains callable. Its complete schema is
+    # available locally via describe_tool in the same program, without a model turn.
+    scheduled = bool(((state or {}).get('tool_flow_context') or {}).get('scheduled_task_run'))
+    focused = requested | required | selected
+    if scheduled:
+        from nullion.agent_turn.recovery import _scheduled_recovery_artifact_slots
+        from nullion.scheduled_artifact_contract import extension_requirements
+
+        # Keep the nested schema of a requested document available on the
+        # first write, even when the latest selection only names reads.
+        formats = set(extension_requirements(_scheduled_recovery_artifact_slots(state)))
+        focused.update(name for name, spec in specs.items()
+                       if formats.intersection(getattr(spec, 'produced_artifact_extensions', ())))
+    signatures = {}
+    for definition in definitions:
+        name = definition['name']
+        if name not in specs:
+            continue
+        schema = definition.get('input_schema') or {}
+        signature = {'description': definition.get('description', '')[:200]}
+        if scheduled and name not in focused and schema.get('properties'):
+            signature['arguments'] = list(schema['properties'])
+            signature['required'] = schema.get('required', [])
+        else:
+            signature['input_schema'] = _compact_schema(schema)
+        signatures[name] = signature
     single_tool_scope = getattr(scope, 'valid', False) and len(selected) == 1 and required <= selected
     direct_selection = selected if single_tool_scope else set()
-    native_choices = set()
+    from nullion.scheduled_artifact_contract import sourced_scheduled_report
+
+    recovery_writers = _scheduled_report_writers_after_python_error(state or {}, registry).intersection(names)
+    scheduled_file_writer = ('file_write' in specs and sourced_scheduled_report(state or {}) and not any(
+        (receipt.response_requirements or {}).get('_unconfirmed_write')
+        for receipt in (state or {}).get('tool_results') or ()))
+    native_choices = recovery_writers | ({'file_write'} if scheduled_file_writer else set())
     for name, signature in signatures.items():
         spec = specs[name]
         if getattr(spec, 'code_mode_keep_native', False) is True or (
@@ -256,19 +338,25 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
         and d['name'] not in unavailable and (defer_control_visibility
         or observation_ready(registry,d['name'],(state or {}).get('tool_results')))]
     single_native_available = any(d['name'] in direct_selection for d in direct)
+    if scheduled_file_writer and any(d['name'] == 'file_write' for d in direct):
+        signatures['file_write'] = {'schema': 'See the native file_write tool'}
     return [*direct, {
         'name': TOOL_NAME,
         'description': (
             'Execute Python in this request-owned Code Mode session. Variables persist between programs in this request. '
             'Compose scoped tool calls, dependent steps, loops, filtering and artifact creation in one program when the sequence is understood. '
             + ('Call a directly offered native tool for a single ready invocation. ' if single_native_available else '')
+            + ('Use native file_write for the report and any assigned history path. Use Code Mode for reads and calculations. '
+               if scheduled_file_writer else
+               'Use the directly offered report writer when the evidence is ready. ' if recovery_writers else '')
             + 'Use call_tool(name, arguments) for structured {status, output, invocation_id, error} native receipts. '
             "Receipts are dictionaries; access fields as receipt['status'] and receipt['output']. "
             'For tracker setup, pass the ready observation_preparation probe_ref directly. A discovery controller, navigation, or '
             'arbitrary browser script cannot prepare source data. Use the scoped source_read_tools to prepare a bounded read. '
             'If a probe is not ready, return its preparation receipt for the next step; do not raise a Python error. '
             'Pass exact returned paths and identifiers into dependent calls; do not reconstruct them from requested names. '
-            'native_artifact_receipts preserves native file identities even when the Python value is compacted. '
+            'For artifact outcomes, cite the exact artifact.path field in native_artifact_receipts. '
+            'When more coverage is needed, copy exact arguments from native_source_continuations. '
             'An artifact with role=reference is an available saved source, not proof of new production or delivery. '
             'When the user requests that file, reuse artifact.path for attachment; final native delivery validates it. '
             'Select the existing file in the final reply with MEDIA:<exact artifact.path>, not only a filename or download label. '
@@ -278,20 +366,32 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
             'so Python can branch on status and choose a different scoped tool/source without another model call. '
             'Check status before dependent extraction or writes; an error page is not source evidence. '
             'At most three handled failures per program; approvals, denials and uncertain writes always pause or stop. '
-            'describe_tool(name) returns the exact scoped input schema and, after a native receipt, '
+            + ('For arguments listed by name only, inspect describe_tool(name) in the same program. '
+               if any('arguments' in sig for sig in signatures.values()) else '')
+            + 'describe_tool(name) returns the exact scoped input schema and, after a native receipt, '
             'its observed output_contract and copyable inspection_request. These fields describe actual retained output, '
             'not every possible response. Select tool_names from the enum. '
             'requires_observation_any declares prerequisites: complete one of those scoped native reads before calling that tool. '
             'Use tool_names=[] for programs that only process saved data or use host helpers. '
             'End data-only programs with the value to return; printed output is not returned. '
-            'Send a single Code Mode call at a time; request_tool_scope is a separate native control. '
+            + ("For command facts, return short, exact stdout quotes as "
+               "{'result_kind':'source_observations','observations':"
+               "[{'stdout_invocation_id': receipt['invocation_id'], 'quote': exact_quote}]}. "
+               "Use the returned evidence_ref when recording the fact. " if 'terminal_exec' in specs else '')
+            + 'Send a single Code Mode call at a time; request_tool_scope is a separate native control. '
             'Use the existing request source/consent contract. This interface adds no extra source-selection or approval stage. '
             'Native source consent, security, action review and approval policy apply to every call, including writes. '
             'An approval pauses this exact program; the runtime resumes it after approval without repeating completed effects. '
             'Return to the model when reasoning, visual judgment, clarification or a new scope is needed; then continue using saved variables. '
             'Finish research and validation before producing a final artifact when its content depends on those findings. '
             'Search for actual source URLs. Use browser_read_pages with independent_pages=true for independent URLs. '
-            'Keep dependent page steps in order. When browser_run_task returns native_interaction, '
+            'Keep dependent page steps in order. A browser_run_task receipt with interaction_performed=false '
+            'only captured the page. For required interaction, use native_step and the observed controls, or '
+            'call browser_run_task with execution_kind=adaptive_interaction and an interaction_reason tied to '
+            'the captured page when native controls cannot complete the task. Repeating the text read will '
+            'return the same evidence. A completed browser_run_task with worker_tab_closed=true has already '
+            'captured the result. Use its observations to answer or assess what remains. A page assertion in '
+            'the parent browser cannot inspect the closed worker tab. When browser_run_task returns native_interaction, '
             'use its action_tools with the observed element_id and session_id for the next needed control. '
             'Use observe_after to read the resulting page in the same call. For asynchronous results, '
             'use observe_after.ready_any with fresh visible result, empty, or error landmarks. '
@@ -329,7 +429,7 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
             'completed effects are retained and never automatically replayed. '
             + ('This deployment currently permits reads and adapter-approved UI controls only. '
                if os.environ.get('NULLION_CODE_MODE') == 'read_only' else '')
-            + 'Compact scoped signatures: ' + json.dumps(signatures, ensure_ascii=False, separators=(',', ':'))),
+            + 'Compact scoped signatures: ' + json.dumps(signatures, ensure_ascii=False, sort_keys=True, separators=(',', ':'))),
         'input_schema': {'type': 'object', 'additionalProperties': False,
             'required': ['code', 'tool_names'], 'properties': {
                 'code': {'type': 'string', 'minLength': 1, 'maxLength': 16000},
@@ -395,7 +495,7 @@ def project_program_value(value, pointers):
     return selected
 
 
-def _native_artifact_receipts(results, *, max_chars=4000):
+def _native_artifact_receipts(results, *, requested_extensions=(), max_chars=4000):
     """Keep bounded native file identities outside arbitrary Python projections."""
     from nullion.artifacts import history_artifact_reference_paths
     rows, omitted, size = [], 0, 0
@@ -415,8 +515,10 @@ def _native_artifact_receipts(results, *, max_chars=4000):
         if (not candidates and descriptors is None and isinstance(path, str) and Path(path).is_absolute()
                 and isinstance(action, dict) and action.get('type') == 'action_receipt'
                 and action.get('action') == result.tool_name and action.get('object_id') == path
-                and isinstance(media, dict) and media.get('version') == 1
-                and media.get('extension') == Path(path).suffix.lower()):
+                and ((isinstance(media, dict) and media.get('version') == 1
+                      and media.get('extension') == Path(path).suffix.lower())
+                     or (result.tool_name == 'file_write' and action.get('object_type') == 'file'
+                         and Path(path).suffix.lower() in requested_extensions))):
             candidates.append(({'path': path, 'name': Path(path).name, 'role': 'deliverable'}, '/artifact_path'))
         # Native history references exist before final selection registers
         # delivery descriptors. Keep that distinction, including availability.
@@ -449,8 +551,37 @@ def _native_artifact_receipts(results, *, max_chars=4000):
     return rows, omitted
 
 
+def _native_source_continuations(program_results, turn_results, registry, state):
+    """Expose native next pages separately from compacted Python values."""
+    from nullion.redaction import redact_value
+    from nullion.workflow_reasoning import native_read_page_request, source_pagination_summary
+
+    fresh_requests = [(row, step) for row in program_results if (step := native_read_page_request(row))]
+    if not fresh_requests:
+        return []
+    current = [row for row in turn_results if not row.error and not any(
+        (row.response_requirements or {}).get(key) for key in ('_retained_observation', '_native_reused_observation'))]
+    pending = {identity for chain in source_pagination_summary(current)
+               for identity in chain['pending_after_invocation_ids']}
+    continuations = {}
+    for row, (tool_name, arguments, scope_id) in reversed(fresh_requests):
+        if row.invocation_id not in pending or (tool_name, scope_id) in continuations:
+            continue
+        spec, _ = _native_spec(registry, tool_name, state)
+        if not spec or getattr(spec.side_effect_class, 'value', None) != 'read':
+            continue
+        candidate = {'invocation_id': row.invocation_id, 'tool_name': tool_name, 'arguments': arguments}
+        if redact_value(candidate) != candidate:
+            continue
+        if len(json.dumps([*continuations.values(), candidate], ensure_ascii=False)) <= 1600:
+            continuations[tool_name, scope_id] = candidate
+        if len(continuations) == 4:
+            break
+    return list(continuations.values())
+
+
 def _project_browser_snapshot(output, *, budget):
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
 
     # Keep full native values in Python; project only this model view.
     # Omit whole optional control rows, never part of a URL or id.
@@ -480,9 +611,20 @@ def _project_browser_snapshot(output, *, budget):
     return view
 
 
-def _default_observations(results, *, max_chars=48_000, compact_mail_refs=False):
+def _program_observations(results, *, final_value=False):
+    """Size the host view once, including programs with no return expression."""
+    from nullion.source_context_projection import mail_observation_budget
+
+    source_count = sum(isinstance(r.output, dict) and r.output.get('result_kind') == 'source_observations'
+                       for r in results)
+    source_chars = 48_000 if final_value else min(48_000, 16_000 * max(1, source_count))
+    mail_chars = mail_observation_budget(r.output for r in results if r.tool_name == 'email_read')
+    return _default_observations(results, max_chars=max(source_chars, mail_chars))
+
+
+def _default_observations(results, *, max_chars=48_000, previous=None):
     """A program without a final expression still returns useful native facts."""
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     from nullion.workflow_reasoning import compact_evidence_value
     from nullion.redaction import redact_value
     from nullion.source_observation_contract import compact_source_observations, with_source_observation_refs
@@ -496,17 +638,28 @@ def _default_observations(results, *, max_chars=48_000, compact_mail_refs=False)
         and result.output.get('result_kind') == 'source_observations' else 1,
         email_evidence_count(result.output) if result.tool_name == 'email_read' else 0)
         for identity,result in unique.items()}
-    observations=[]
     envelopes = {}
     for identity, result in unique.items():
+        # Prior omission paths are part of the actual receipt cost. Adding
+        # them after dividing the space can evict a whole sibling receipt.
+        prior = (previous or {}).get(identity, {}).get('omitted_paths') or []
         row = {'invocation_id': identity, 'tool_name': result.tool_name, 'status': result.status,
-               'output': {}, 'omitted_paths': [], 'inspection_request': inspection_request(identity)}
-        if not compact_mail_refs or result.tool_name != 'email_read' or not is_email_message_evidence(result.output):
+               'output': {}, 'omitted_paths': prior, 'inspection_request': inspection_request(identity)}
+        if previous is None or result.tool_name != 'email_read' or not is_email_message_evidence(result.output):
             row['inspection_reference'] = {'invocation_id': identity, 'json_pointer': ''}
         envelopes[identity] = row
     available_chars = max(0, max_chars - len(json.dumps(list(envelopes.values()), ensure_ascii=False)))
-    for result in unique.values():
-        budget = max(300, available_chars * weights[result.invocation_id] // max(1,sum(weights.values())))
+    # Allocate the shortest weighted views first so a small calendar or
+    # mail receipt returns spare space to the rest. Keep envelope order.
+    ordered = unique.values()
+    remaining_weight = sum(weights.values())
+    share_mail_space = len(unique) > 1 and any(r.tool_name == 'email_read' for r in ordered)
+    if share_mail_space:
+        ordered = sorted(ordered, key=lambda r: len(json.dumps(r.output, ensure_ascii=False, default=str))
+                         / weights[r.invocation_id])
+    for result in ordered:
+        weight = weights[result.invocation_id]
+        budget = max(300, available_chars * weight // remaining_weight)
         native = with_source_observation_refs(result, redact_value(result.output))
         pointer = ''
         output = compact_source_observations(native, max_chars=budget)
@@ -536,12 +689,20 @@ def _default_observations(results, *, max_chars=48_000, compact_mail_refs=False)
             # generic leaf clipping can change a quote or its control state.
             omitted = []
         row = envelopes[result.invocation_id]
+        if share_mail_space:
+            # The empty envelope was already charged. Replace that charge
+            # with the whole row, including its exact inspection pointers.
+            available_chars += len(json.dumps(row, ensure_ascii=False))
+        if row['omitted_paths']:
+            omitted = list({json.dumps(path): path for path in [*row['omitted_paths'], *omitted]}.values())
         row.update(output=output, omitted_paths=omitted,
                    inspection_request=inspection_request(result.invocation_id, pointer))
         if 'inspection_reference' in row:
             row['inspection_reference']['json_pointer'] = pointer
-        observations.append(row)
-    return {'observations':observations}
+        if share_mail_space:
+            remaining_weight -= weight
+            available_chars -= len(json.dumps(row, ensure_ascii=False, default=str))
+    return {'observations':list(envelopes.values())}
 
 
 def _bounded_native_payload(result, *, remaining, per_call):
@@ -561,17 +722,22 @@ def _bounded_native_payload(result, *, remaining, per_call):
         from nullion.source_observation_contract import compact_source_observations
         from nullion.retained_work_context import inspection_request
         target = max(300, min(48_000, remaining//4-1000))
+        projection = {'partial':True, 'original_bytes':raw_bytes,
+            'inspection_request':inspection_request(result.invocation_id),
+            'instruction':'Full native output is retained. Omitted captures are not missing source facts.'}
         if result.tool_name == 'email_read' and isinstance(output, dict) and output.get('result_kind') == 'email_message_batch':
-            from nullion.source_context_projection import compact_email_batch
+            from nullion.source_context_projection import compact_email_batch, mail_observation_budget
 
-            view = compact_email_batch(output, max_chars=min(target, max(300, per_call//4-1000)))
+            # The VM limits bytes. Count the actual encoded envelope and
+            # body instead of assuming four bytes per character for all mail.
+            envelope = {**payload, 'output': None, 'output_projection': projection}
+            room = min(remaining, per_call) - len(json.dumps(envelope, ensure_ascii=False).encode())
+            limit = min(max(target, mail_observation_budget((output,))), room)
+            view = compact_email_batch(output, max_chars=limit, utf8=True)
         else:
             view = compact_source_observations(output, max_chars=target)
         if view is not None:
-            candidate = {**payload,'output':view,'output_projection':{
-                'partial':True,'original_bytes':raw_bytes,
-                'inspection_request':inspection_request(result.invocation_id),
-                'instruction':'Full native output is retained. Omitted captures are not missing source facts.'}}
+            candidate = {**payload, 'output': view, 'output_projection': projection}
             if len(json.dumps(candidate, ensure_ascii=False).encode()) <= remaining:
                 payload = candidate
     return payload, raw_bytes
@@ -580,7 +746,7 @@ def _bounded_native_payload(result, *, remaining, per_call):
 def _new_visual_reference_blocks(results, messages, prior_visuals=()):
     """Keep authorized native image previews when replacing nested tool messages."""
     import hashlib
-    from nullion.agent_orchestrator import _tool_result_visual_reference_blocks
+    from nullion.agent_turn.reports import _tool_result_visual_reference_blocks
     def identity(block):
         return hashlib.sha256(json.dumps(block.get('source'),sort_keys=True).encode()).hexdigest()
     seen=set()
@@ -631,6 +797,8 @@ def _stop_python_feed(snapshot, payload=None):
 
 def execute_if_selected(state, content, *, execute, render_model_message=True):
     """Run or resume a program; the native executor is the sole effect boundary."""
+    if (state.get('scheduled_artifact_recovery') or {}).get('native_only'):
+        return None
     selected = [b for b in content if isinstance(b, dict)
                 and b.get('type') == 'tool_use' and b.get('name') == TOOL_NAME]
     if not selected:
@@ -646,7 +814,11 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
     failures = []
     handled_failures = 0
     stopped_native_operation_id = None
+    uncertain_write = None
     program_results = []
+    native_view = None
+    projected_mail = {}
+    command_references, quoted_stdout = [], {}
     execution_error = None
     validation_errors = []
     host_calls = {}
@@ -712,7 +884,7 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
 
     def invoke(name, arguments, child_id, *, on_error='stop'):
         nonlocal attempts, transferred, halted, handled_failures, native_wait_seconds, inspection_chars, transfer_overflow
-        nonlocal stopped_native_operation_id
+        nonlocal stopped_native_operation_id, uncertain_write
         guard()
         attempts += 1
         if attempts > MAX_CALLS:
@@ -734,6 +906,13 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
             raise RuntimeError(halted)
         if signature in unsafe_writes:
             halted = 'code_mode_unknown_write_outcome'
+            uncertain_write = {'tool_name': name, 'executed': False}
+            digest = _write_signature_digest(signature)
+            prior = next((row for row in reversed(current.get('tool_results') or ())
+                          if row.tool_name == name
+                          and (row.response_requirements or {}).get('_unconfirmed_write') == digest), None)
+            if prior is not None:
+                uncertain_write['original_invocation_id'] = prior.invocation_id
             raise RuntimeError(halted)
         denial = observation_denial(current['tool_registry'], name, child_id, current.get('tool_results'))
         if denial is not None:
@@ -802,7 +981,12 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
                        'operation_kind': _operation_kind(current['tool_registry'], native_result.tool_name, current)}
             if native_result.tool_name == 'browser_run_task' and normalize_tool_status(native_result.status) == 'completed':
                 if step := native_browser_step(native_result.output):
-                    receipt['native_step'] = step
+                    receipt.update(operation_kind='read', native_step=step, interaction_performed=False)
+                elif isinstance(native_result.output, dict):
+                    cleanup = native_result.output.get('browser_tab_cleanup')
+                    if (isinstance(cleanup, dict) and cleanup.get('verified') is True
+                            and cleanup.get('closed_count', 0) > 0):
+                        receipt['worker_tab_closed'] = True
             receipts.append(receipt)
         result = owned[-1]
         if name == 'inspect_retained_evidence' and normalize_tool_status(result.status) == 'completed':
@@ -823,12 +1007,15 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
         # Async harnesses use the same native approval contract but do not
         # return an orchestrator TurnResult. Give their pause the same owner.
         if 'result' not in current and normalize_tool_status(result.status) != 'completed':
-            from nullion.agent_orchestrator import _ensure_runtime_approval_for_required_result, TurnResult
+            from nullion.agent_turn.approvals import _ensure_runtime_approval_for_required_result
+            from nullion.agent_orchestrator import TurnResult
             from nullion.tools import ToolInvocation
             approval = _ensure_runtime_approval_for_required_result(current.get('runtime_store'),
-                invocation=ToolInvocation(result.invocation_id, name, current.get('principal_id',''), arguments),
+                invocation=ToolInvocation(result.invocation_id, name, current.get('principal_id',''), arguments,
+                    capsule_id=current.get('cleanup_scope'), flow_context=current.get('tool_flow_context')),
                 result=result, tool_registry=current['tool_registry'])
             if approval:
+                result.output = {**result.output, "requires_approval": True, "approval_id": approval}
                 current['result'] = TurnResult('code-pause-'+uuid4().hex, None,
                     suspended_for_approval=True, approval_id=approval)
         from nullion.tools import ToolSideEffectClass
@@ -867,6 +1054,8 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
         payload_bytes = len(json.dumps(payload, ensure_ascii=False).encode())
         if 'output_projection' in payload:
             current['retained_inspection_available'] = True
+            if result.tool_name == 'email_read' and isinstance(payload.get('output'), dict):
+                projected_mail[result.invocation_id] = payload
         failed = normalize_tool_status(result.status) != 'completed'
         safe_failure = (normalize_tool_status(result.status) == 'failed'
             and (native_spec.side_effect_class is ToolSideEffectClass.READ
@@ -1041,14 +1230,20 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
                             if not halted:
                                 value = snap.output
                                 if value is None and program_results:
-                                    value = _default_observations(program_results)
+                                    native_view = _program_observations(program_results, final_value=True)
+                                    value = native_view
                                 checkpoint = base64.b64encode(session.dump()).decode()
                                 if len(checkpoint) > checkpoint_bytes:
                                     raise RuntimeError('code_mode_checkpoint_limit')
                                 journal.save(record, phase='idle', snapshot=checkpoint, pending=None,
                                     consumed=[*record['consumed'], block['id']], unsafe_writes=unsafe_writes, unavailable_tools=sorted(unavailable),unsupported_imports=unsupported_imports,python_failures=0)
                                 value = _program_result_value(value)
-                                value_bytes = len(json.dumps(value, ensure_ascii=False).encode())
+                                serialized_value = json.dumps(value, ensure_ascii=False)
+                                if '"stdout_invocation_id"' in serialized_value:
+                                    value, command_references, quoted_stdout = _project_program_quotes(
+                                        value, program_results, include_files=False)
+                                    serialized_value = json.dumps(value, ensure_ascii=False)
+                                value_bytes = len(serialized_value.encode())
                                 result_budget = _program_result_budget(value, program_results)
                                 if value_bytes > result_budget:
                                     # Elide only schema-declared optional captures
@@ -1175,6 +1370,17 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
               'Approval resumes the saved program. Failed or unknown effects require inspection, not automatic replay.'}
     if halted == 'code_mode_operation_stopped' and stopped_native_operation_id:
         output['stopped_native_operation_id'] = stopped_native_operation_id
+    if uncertain_write:
+        output['uncertain_write'] = uncertain_write
+        output['recovery'] = ('Check the previous effect using an available read-only tool. '
+                              'Keep confirmed results and report unresolved effects. Do not resubmit this action.')
+    if halted == 'code_mode_operation_stopped' and stopped_native_operation_id:
+        from nullion.tool_partial_capture import BLOCKED_CAPTURE_GUIDANCE, partial_capture_blocker
+
+        stopped = next((row for row in program_results if row.invocation_id == stopped_native_operation_id), None)
+        if stopped is not None and (capture := partial_capture_blocker(stopped)):
+            output['partial_capture'] = capture
+            output['recovery'] += ' ' + BLOCKED_CAPTURE_GUIDANCE
     output['execution_timing']={'native_wait_seconds':round(native_wait_seconds,3),
         'orchestration_seconds':round(max(0.0,time.monotonic()-started-native_wait_seconds),3)}
     output['transfer_usage'] = {'transferred_bytes':transferred,'limit_bytes':limits['transfer_bytes']}
@@ -1186,11 +1392,21 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
     ]
     if preparations:
         output['observation_preparations'] = preparations[-6:]
-    artifact_receipts, omitted_artifact_receipts = _native_artifact_receipts(program_results)
-    if artifact_receipts:
-        output['native_artifact_receipts'] = artifact_receipts
-    if omitted_artifact_receipts:
-        output['omitted_native_artifact_receipt_count'] = omitted_artifact_receipts
+    if program_results:
+        requested_extensions = ()
+        if any(row.tool_name == 'file_write' and row.status == 'completed' for row in program_results):
+            from nullion.agent_turn.artifacts import _required_attachment_extensions_from_turn_state
+
+            requested_extensions = _required_attachment_extensions_from_turn_state(current)
+        artifact_receipts, omitted_artifact_receipts = _native_artifact_receipts(
+            program_results, requested_extensions=requested_extensions)
+        if artifact_receipts:
+            output['native_artifact_receipts'] = artifact_receipts
+        if omitted_artifact_receipts:
+            output['omitted_native_artifact_receipt_count'] = omitted_artifact_receipts
+        if continuations := _native_source_continuations(
+                program_results, current.get('tool_results') or (), current['tool_registry'], current):
+            output['native_source_continuations'] = continuations
     if transfer_overflow:
         output['transfer_overflow'] = transfer_overflow
     if status == 'completed' and isinstance(arguments, dict) and 'output_fields' in arguments:
@@ -1216,7 +1432,10 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
             browser_text_reference, browser_snapshot_title_reference, terminal_stdout_reference,
         )
 
-        references = _program_file_quote_references(output['value'], program_results) if status == 'completed' else []
+        references = []
+        if status == 'completed':
+            _, references, _ = _project_program_quotes(output['value'], program_results, include_stdout=False)
+            references.extend(command_references)
         snapshot_titles = set()
         scoped_regions = set()
         has_stdout = False
@@ -1231,23 +1450,49 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
                 if key not in snapshot_titles:
                     snapshot_titles.add(key)
                     references.append(reference)
-            if not has_stdout and receipt.tool_name == 'terminal_exec' and (reference := terminal_stdout_reference(receipt)):
-                references.append(reference)
+            if not has_stdout and (reference := terminal_stdout_reference(receipt)):
+                excerpts = quoted_stdout.get(receipt.invocation_id, ())
+                if reference['local_command_output'] not in excerpts:
+                    references.append(reference)
                 has_stdout = True
         if references:
             output['native_evidence_refs'] = references
-    if program_results and (value is None or 'projection_error' in output
+    from nullion.retained_work_context import INSPECT_TOOL
+
+    # A program returning an unchanged inspector receipt already carries
+    # every native window. A second truncated copy only obscures which
+    # portions were read. Keep the original child in the execution journal.
+    exact_inspection = (len(program_results) == 1 and program_results[0].tool_name == INSPECT_TOOL
+                        and program_results[0].status == 'completed'
+                        and output.get('value') == program_results[0].output)
+    if program_results and not exact_inspection and (value is None or 'projection_error' in output
             or len(json.dumps(output, ensure_ascii=False, default=str)) > 8_000):
         # The Python return value is arbitrary and can be huge. Retain a
         # separate host-owned view of actual native results before the model
         # and history budgets discard that value. It cannot certify invented
         # Python claims, authorize writes, or replace exact native receipts.
-        from nullion.source_context_projection import email_evidence_count
-        source_count = sum(isinstance(r.output,dict) and r.output.get('result_kind') == 'source_observations'
-            for r in program_results)
-        email_count = sum(email_evidence_count(r.output) for r in program_results if r.tool_name == 'email_read')
-        output['native_observations'] = _default_observations(program_results,
-            max_chars=min(48_000, max(16_000*max(1,source_count), EMAIL_OBSERVATION_CHARS*email_count)))['observations']
+        if native_view is None:
+            native_view = _program_observations(program_results)
+        output['native_observations'] = native_view['observations']
+        # If the program returns a byte-limited read verbatim, retain its
+        # correspondence to the original observation across history trimming.
+        # A custom result or explicit field projection always remains its own value.
+        if projected_mail and 'projection' not in output:
+            from nullion.source_context_projection import native_mail_messages, email_body_field
+
+            def body_lengths(view):
+                return {key: len(msg[email_body_field(msg)]) for key, record in native_mail_messages(view)
+                        if (msg := record['message'])}
+
+            for row in output['native_observations']:
+                projected = projected_mail.get(row['invocation_id'])
+                if not projected or output.get('value') not in (projected, projected['output']):
+                    continue
+                full = body_lengths(row['output'])
+                sent = body_lengths(projected['output'])
+                if full and full != sent and all(full.get(k, -1) >= n for k, n in sent.items()):
+                    output['projected_value_receipt'] = row['invocation_id']
+                    break
     if execution_error:
         output['execution_error'] = execution_error
     if validation_errors:
@@ -1255,6 +1500,31 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
             recovery={'kind':'correct_arguments','retry_tool_name':TOOL_NAME,'approval_bypass':False,
                 'argument_constraints':{'validation_errors':validation_errors,'empty_tool_names_allowed':True},
                 'instruction':'Correct the rejected fields. Use an empty tool_names list to process saved values without native calls. Never replay completed actions.'})
+    from nullion.scheduled_artifact_contract import sourced_scheduled_report
+
+    if program_results and sourced_scheduled_report(current):
+        from nullion.retained_work_context import public_search_references, with_public_search_references
+
+        # Search-only programs use the 8 KiB model envelope. Do not crowd out
+        # the returned value or other native evidence with optional references.
+        spare = min(3000, 8000 - len(json.dumps(output, ensure_ascii=False, default=str)) - 100)
+        observed = set()
+        by_id = {row.invocation_id: row for row in program_results}
+        for observation in output.get('native_observations', ()):
+            native = by_id.get(observation['invocation_id'])
+            if native is not None and native.tool_name == 'web_search':
+                observed.add(native.invocation_id)
+                if spare < 180:
+                    continue
+                original = observation['output']
+                projected = with_public_search_references(native, original, max_chars=spare)
+                extra = len(json.dumps(projected, ensure_ascii=False)) - len(json.dumps(original, ensure_ascii=False))
+                if extra <= spare:
+                    observation['output'] = projected
+                    spare -= extra
+        if spare >= 180 and (records := public_search_references(
+                (row for row in program_results if row.invocation_id not in observed), max_chars=spare)):
+            output['native_search_records'] = records
     result = ToolResult('code-mode-'+uuid4().hex, TOOL_NAME, status, output)
     current['tool_results'] = [*(current.get('tool_results') or []), result]
     current.setdefault('invocation_metadata', {})[result.invocation_id] = {
@@ -1266,8 +1536,8 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
         current['tool_visual_reference_blocks'] = [
             *(current.get('tool_visual_reference_blocks') or ()), *visual_blocks][-16:]
     if render_model_message:
-        from nullion.agent_orchestrator import _tool_result_message_payload
-        model_payload = _tool_result_message_payload(result)
+        from nullion.agent_turn.context import _tool_result_message_payload
+        model_payload = _tool_result_message_payload(result, native_results=program_results)
         current['messages'] = [*original_messages, {'role':'user', 'content':[
             {'type':'tool_result', 'tool_use_id':b.get('id'), 'content':[
                 {'type':'text','text':model_payload}]} for b in calls] + visual_blocks}]
@@ -1290,15 +1560,29 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
             suspended.messages_snapshot = original_messages if original_messages else [
                 {'role':'user','content':[{'type':'text','text':current.get('user_message','')}]},
                 {'role':'assistant','content':[block]}]
-            from nullion.agent_orchestrator import _serialize_pending_tool_calls
+            from nullion.agent_turn.state import _serialize_pending_tool_calls
             checkpoint = current.get('workflow_checkpoint')
             suspended.pending_tool_calls = _serialize_pending_tool_calls(
                 current['tool_results'], current['invocation_metadata'], work_usage=current.get('work_usage'),
                 workflow_checkpoint=checkpoint.to_dict() if checkpoint is not None else None,
                 tool_registry=current['tool_registry'])
             suspended.pending_tool_calls[0]['_code_mode_session_id'] = record['id']
+    if (reason in {'code_mode_python_error', 'code_mode_python_recovery_exhausted'}
+            and 'result' not in current and not unsafe_writes
+            and (current.get('tool_flow_context') or {}).get('scheduled_task_run') is True):
+        from nullion.agent_turn.recovery import _scheduled_artifact_recovery_update
+
+        # A local producer that ran successfully can finish via its native
+        # tool. Leave earlier Python failures on the ordinary correction path.
+        completed_writers = _completed_local_writers(receipts) if reason == 'code_mode_python_error' else frozenset()
+        if reason == 'code_mode_python_recovery_exhausted' or completed_writers:
+            recovery = _scheduled_artifact_recovery_update(
+                current, after_python_failure=True, completed_writers=completed_writers)
+            if recovery:
+                current.update(recovery)
+                return {key: val for key, val in current.items() if key not in {'content', 'code_mode_active'}}
     if reason in TERMINAL_REASONS and 'result' not in current and current.get('orchestrator') is not None:
-        from nullion.agent_orchestrator import _complete_agent_turn
+        from nullion.agent_turn.completion import _complete_agent_turn
         text = ("This run stopped after repeated unsupported Python imports. The requested output has not been confirmed. Completed actions were retained."
             if reason=='code_mode_import_recovery_exhausted' else
             "This run stopped after repeated Python errors. The requested output has not been confirmed. Completed actions were retained."
@@ -1314,7 +1598,7 @@ def execute_if_selected(state, content, *, execute, render_model_message=True):
             }
         current.update(_complete_agent_turn(current, final_text=text,response_fulfilled=False))
     if unavailable:
-        from nullion.agent_orchestrator import _block_tools_for_recovery
+        from nullion.agent_turn.recovery import _block_tools_for_recovery
         current['tool_registry'] = _block_tools_for_recovery(current['tool_registry'], unavailable)
     return {key:val for key,val in current.items() if key not in {'content','code_mode_active'}}
 
@@ -1336,12 +1620,23 @@ def _close_request_session(state):
     if identity and not any(getattr(terminal, key, False) for key in (
             'suspended_for_approval', 'reached_iteration_limit', 'model_timed_out', 'research_budget_pause')):
         from nullion.code_mode_sessions import CodeModeSessionMissing, SessionJournal
+        from nullion.sqlite_connections import is_storage_busy
+
         try:
-            SessionJournal(state).close(identity)
+            SessionJournal(state, sqlite_timeout=TERMINAL_SESSION_CLEANUP_TIMEOUT_SECONDS).close(identity)
         except CodeModeSessionMissing:
             # Cleanup has no executable state to release. Preserve the
             # result (or the original error) produced by the turn itself.
             pass
+        except sqlite3.OperationalError as exc:
+            if not is_storage_busy(exc):
+                raise
+            # A competing transaction can delay heap cleanup after native effects
+            # have committed. The scheduler still needs the original turn result.
+            logger.warning(
+                "Code Mode terminal session cleanup blocked [session_id=%s, sqlite_error=%s]",
+                identity, exc.sqlite_errorname,
+            )
 
 
 def request_session_scope(function):
@@ -1454,11 +1749,15 @@ def _compact_source_values(value, *, max_chars):
     return replace(value, project)
 
 
+def program_mail_observations(output):
+    return (row.get('output') for row in output.get('native_observations') or ()
+            if isinstance(row, dict) and row.get('tool_name') == 'email_read')
+
+
 def email_observation_count(output):
     from nullion.source_context_projection import email_evidence_count
 
-    return sum(email_evidence_count(row.get('output')) for row in output.get('native_observations', ())
-               if isinstance(row, dict) and row.get('tool_name') == 'email_read')
+    return sum(map(email_evidence_count, program_mail_observations(output)))
 
 
 def source_observation_paths(output):
@@ -1471,69 +1770,129 @@ def source_observation_paths(output):
     return paths
 
 
-def _program_file_quote_references(value, results):
-    """Bind displayed quotes to this program's exact native file reads."""
-    files = {r.invocation_id: r for r in results if r.tool_name == 'file_read' and r.status == 'completed'
-             and not r.error and isinstance(r.output, dict) and isinstance(r.output.get('content'), str)}
-    if not 1 <= len(files) <= 8 or not (paths := _source_value_paths(value)):
-        return []
+def _project_program_quotes(value, results, *, include_files=True, include_stdout=True):
+    """Bind selected excerpts to native text and withhold invalid stdout quotes."""
+    from nullion.request_outcomes import terminal_stdout_observed
+
+    commands = {row.invocation_id: row for row in results if row.tool_name == 'terminal_exec'} if include_stdout else {}
+    files = {row.invocation_id: row for row in results if row.tool_name == 'file_read' and row.status == 'completed'
+             and not row.error and isinstance(row.output, dict)
+             and isinstance(row.output.get('content'), str)} if include_files else {}
+    file_sources = [
+        (row, ('content', 'logical_content') if row.output.get('type') == 'pdf' else ('content',))
+        for row in files.values()
+    ] if len(files) <= 8 else []
+    if (not include_stdout and not file_sources) or not (paths := _source_value_paths(value)):
+        return value, [], {}
 
     from nullion.redaction import redact_text
     from nullion.request_outcomes import MAX_CITABLE_EXCERPT, _receipt, register_excerpt_reference
 
     quotes = {}
-    for path in paths[:8]:
+    stdout_paths = {}
+    for path in paths:
         source = value
         for part in path:
             source = source[part]
-        for observation in source['observations'][:32]:
-            quote = observation.get('quote') if isinstance(observation, dict) else None
-            if isinstance(quote, str) and 0 < len(quote) <= MAX_CITABLE_EXCERPT and redact_text(quote) == quote:
-                quotes[quote] = None
+        for index, observation in enumerate(source['observations']):
+            if not isinstance(observation, dict):
+                continue
+            quote = observation.get('quote')
+            owner = observation.get('stdout_invocation_id')
+            if 'stdout_invocation_id' in observation:
+                if not include_stdout:
+                    continue
+                if not isinstance(owner, str):
+                    owner = ''
+                stdout_paths[(*path, 'observations', index)] = (owner, quote)
+                if owner not in commands:
+                    continue
+            elif not file_sources:
+                continue
+            if (len(quotes) < 24 and isinstance(quote, str)
+                    and 0 < len(quote) <= MAX_CITABLE_EXCERPT and redact_text(quote) == quote):
+                quotes[owner, quote] = None
 
     references = []
+    quoted_stdout = {}
     receipts = {}
     redacted_contents = {}
     remaining_chars = 2798  # Leave space for the enclosing array.
-    for quote in list(quotes)[:24]:
+    for owner, quote in quotes:
         row_chars = len(json.dumps({'quote': quote, 'evidence_ref': 'E' + '0' * 16}, ensure_ascii=False)) + 2
         if row_chars > remaining_chars:
             continue
+        sources = file_sources
+        if owner is not None:
+            command = commands.get(owner)
+            if command is None or not terminal_stdout_observed(command):
+                continue
+            sources = [(command, ('stdout',))]
         candidates = []
-        for file in files.values():
-            for field in ('content', 'logical_content') if file.output.get('type') == 'pdf' else ('content',):
-                content = file.output.get(field)
+        for result, fields in sources:
+            for field in fields:
+                content = result.output.get(field)
                 if isinstance(content, str) and (offset := content.find(quote)) >= 0:
-                    logical = file.output.get('logical_content') if file.output.get('type') == 'pdf' else None
+                    logical = result.output.get('logical_content') if len(fields) > 1 else None
                     first = logical.find(quote) if isinstance(logical, str) else -1
                     if first >= 0 and logical.find(quote, first + 1) >= 0:
                         candidates.append(None)
                     else:
-                        candidates.append((file, field, content, offset))
+                        candidates.append((result, field, content, offset))
                     break
         if len(candidates) != 1 or candidates[0] is None:
             continue
-        file, field, content, offset = candidates[0]
+        result, field, content, offset = candidates[0]
         if content.find(quote, offset + 1) >= 0:
             continue
-        field_key = (file.invocation_id, field)
+        field_key = (result.invocation_id, field)
         if field_key not in redacted_contents:
             redacted_contents[field_key] = redact_text(content)
         # Check the whole field for sensitive context surrounding the quote.
         if redacted_contents[field_key].count(quote) != 1:
             continue
-        if file.invocation_id not in receipts:
-            receipts[file.invocation_id] = _receipt(file)
-        identity = register_excerpt_reference(file, f'/{field}', offset, quote, receipt=receipts[file.invocation_id])
+        if result.invocation_id not in receipts:
+            receipts[result.invocation_id] = _receipt(result)
+        identity = register_excerpt_reference(result, f'/{field}', offset, quote, receipt=receipts[result.invocation_id])
         if identity:
             references.append({'quote': quote, 'evidence_ref': identity})
+            if field == 'stdout':
+                quoted_stdout.setdefault(result.invocation_id, set()).add(quote)
             remaining_chars -= row_chars
-    return references
+    omitted = [path for path, (owner, quote) in stdout_paths.items()
+               if not isinstance(quote, str) or quote not in quoted_stdout.get(owner, ())]
+    if omitted:
+        from copy import deepcopy
+
+        value = deepcopy(value)
+        for path in omitted:
+            observation = value
+            for part in path:
+                observation = observation[part]
+            observation.pop('quote', None)
+    return value, references, quoted_stdout
 
 
 def completed_read_program(operations):
     return bool(operations) and all(isinstance(row, dict) and row.get('operation_kind') == 'read'
                                     and row.get('status') == 'completed' for row in operations)
+
+
+def archived_read_output(output):
+    """Keep evidence ahead of duplicate operation inventories when archiving a read."""
+    if (not isinstance(output, dict) or not completed_read_program(output.get('operations'))
+            or any(output.get(key) for key in (
+                'native_evidence_refs', 'native_artifact_receipts', 'observation_preparations'))):
+        return output
+    value = output.get('value')
+    if value is not None and not output.get('native_observations'):
+        return {key: item for key, item in output.items() if key not in {
+            'operations', 'reads', 'execution_timing', 'transfer_usage'}}
+    if isinstance(value, dict) and value.get('omitted') is True and email_observation_count(output):
+        return {**{key: output[key] for key in (
+            'native_observations', 'omitted_native_observation_count') if key in output},
+            'value': {'omitted': True}}
+    return output
 
 
 def compact_output(output, *, max_chars):
@@ -1546,7 +1905,18 @@ def compact_output(output, *, max_chars):
     from nullion.source_context_projection import (
         compact_email_message, email_body_field, email_evidence_count, is_email_message_evidence,
     )
-    operations = output.get('operations', ()) if isinstance(output, dict) else ()
+    if not isinstance(output, dict):
+        return output
+    operations = output.get('operations') or ()
+    observations = output.get('native_observations') or ()
+    # Keep one host-owned copy before computing either the fresh or the
+    # archived view. Only an exact host echo may replace the program value.
+    # This also preserves sibling calendar receipts after a later inspection.
+    echoed = output.get('projected_value_receipt')
+    if observations and ((echoed and any(isinstance(r, dict) and r.get('invocation_id') == echoed
+                                        for r in observations))
+                         or (output.get('value') == {'observations': observations} and email_observation_count(output))):
+        output = {**output, 'value': {'omitted': True}}
     source_count = 0
     value_paths = []
     if any(isinstance(row, dict) and row.get('tool_name') != INSPECT_TOOL for row in operations):
@@ -1563,13 +1933,15 @@ def compact_output(output, *, max_chars):
                                         'browser_click_id', 'browser_select_combobox'}
             and isinstance(row.get('output'), dict) and isinstance(row['output'].get('snapshot'), dict)
             for row in output.get('native_observations', ()))
-        email_count = email_observation_count(output)
+        from nullion.source_context_projection import mail_observation_budget
+
+        mail_chars = mail_observation_budget(program_mail_observations(output))
         # Browser controls need a structured index, not a clipped serialized
         # page followed by more inspection/model rounds. Keep the existing
         # overall ceiling; compact full native snapshots before generic leaves.
-        max_chars = min(max_chars, 48_000 if has_snapshot else
-            max(8_000, min(48_000, 16_000*source_count), EMAIL_OBSERVATION_CHARS*email_count))
-    if not isinstance(output, dict) or len(json.dumps(output, ensure_ascii=False, default=str)) <= max_chars:
+        max_chars = min(max_chars, max(mail_chars, 48_000 if has_snapshot else
+            max(8_000, min(48_000, 16_000 * source_count))))
+    if len(json.dumps(output, ensure_ascii=False, default=str)) <= max_chars:
         return output
     # Native operations already contain these read receipts. Do not let that
     # duplicate inventory displace the program's deliberately compact answer.
@@ -1603,11 +1975,8 @@ def compact_output(output, *, max_chars):
             and all(key in row for key in ('invocation_id', 'tool_name', 'status', 'output'))]
         envelope = {key:value for key,value in compact.items() if key != 'native_observations'}
         remaining = max(500, max_chars - len(json.dumps(envelope, ensure_ascii=False, default=str)) - 100)
-        bounded = _default_observations(native, max_chars=remaining, compact_mail_refs=True)['observations']
         by_id = {row['invocation_id']:row for row in observations if isinstance(row,dict) and row.get('invocation_id')}
-        for row in bounded:
-            prior = by_id[row['invocation_id']].get('omitted_paths') or []
-            row['omitted_paths'] = list({json.dumps(path):path for path in [*prior,*row['omitted_paths']]}.values())
+        bounded = _default_observations(native, max_chars=remaining, previous=by_id)['observations']
         compact['native_observations'] = bounded
         omitted = int(output.get('omitted_native_observation_count') or 0)
         while bounded and len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars:

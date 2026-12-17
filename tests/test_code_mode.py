@@ -248,6 +248,81 @@ def test_partial_evidence_survives_python_error(monkeypatch):
     assert update['tool_results'][-1].output['automatic_replay'] is False
 
 
+@pytest.mark.parametrize('case', [
+    'exact', 'invented', 'duplicate', 'incomplete', 'nonzero_exit', 'redacted', 'wrong_receipt',
+])
+def test_projected_command_quotes_only_bind_exact_safe_completed_stdout(case):
+    quote = '確認した件数 47'
+    output = {'stdout': f'以前の観測\n{quote}\n', 'exit_code': 0}
+    if case == 'invented':
+        output['stdout'] = '確認した件数 48'
+    elif case == 'duplicate':
+        output['stdout'] += quote
+    elif case == 'incomplete':
+        output['output_complete'] = False
+    elif case == 'nonzero_exit':
+        output['exit_code'] = 1
+    elif case == 'redacted':
+        quote = 'fake_example_password'
+        output['stdout'] = f'password={quote}'
+    receipt = ToolResult('command', 'terminal_exec', 'completed', output)
+    owner = 'other' if case == 'wrong_receipt' else receipt.invocation_id
+    value = {'result_kind': 'source_observations', 'observations': [{'stdout_invocation_id': owner, 'quote': quote}]}
+    projected, references, quoted_stdout = code_mode._project_program_quotes(value, [receipt])
+    if case == 'exact':
+        reference, = references
+        assert reference['quote'] == quote and reference['evidence_ref']
+        assert quoted_stdout == {'command': {quote}}
+    else:
+        assert not references and not quoted_stdout
+        assert 'quote' not in projected['observations'][0]
+
+
+@pytest.mark.parametrize('project_fields', [False, True])
+def test_data_only_program_withholds_unowned_stdout_quote_before_projection(monkeypatch, project_fields):
+    secret = 'fake_example_password'
+    first = run(f"saved = {{'stdout_invocation_id': 'prior-command', 'quote': {secret!r}}}",
+                monkeypatch, [])
+    arguments = {'tool_names': [], 'code': "{'result_kind': 'source_observations', 'observations': [saved]}"}
+    if project_fields:
+        arguments['output_fields'] = ['/observations/0/quote']
+    second = code_mode.execute_if_selected(first,
+        [{'type': 'tool_use', 'name': 'code_mode', 'id': 'project', 'input': arguments}], execute=execute)
+    reply = second['tool_results'][-1]
+    assert reply.status == 'completed'
+    assert reply.output['executed_calls'] == 0
+    assert 'quote' not in reply.output['value']['observations'][0]
+    assert secret not in str(reply.output)
+    assert bool(reply.output.get('projection_error')) is project_fields
+
+
+def test_unowned_command_quotes_do_not_displace_file_quotes():
+    quote = '確認した件数 47'
+    file = ToolResult('original-file', 'file_read', 'completed', {'content': quote})
+    invalid = [{'stdout_invocation_id': 'unknown-command', 'quote': f'候補 {i}'} for i in range(24)]
+    value = {'result_kind': 'source_observations', 'observations': [*invalid, {'quote': quote}]}
+    _, refs, _ = code_mode._project_program_quotes(value, [file, file], include_stdout=False)
+    reference, = refs
+    assert reference['quote'] == quote
+
+
+def test_file_quotes_do_not_displace_owned_command_quote_after_projection():
+    quote = '確認した件数 47'
+    command = ToolResult('command', 'terminal_exec', 'completed', {'stdout': quote, 'exit_code': 0})
+    unrelated = [{'quote': f'候補 {i}'} for i in range(32)]
+    value = {'result_kind': 'source_observations', 'observations': [
+        *unrelated, {'stdout_invocation_id': command.invocation_id, 'quote': quote},
+    ]}
+    projected, refs, _ = code_mode._project_program_quotes(value, [command], include_files=False)
+    reference, = refs
+    assert reference['quote'] == quote
+    compacted = code_mode._compact_source_values(projected, max_chars=8000)
+    assert compacted['observations'][-1]['stdout_invocation_id'] == command.invocation_id
+    other = ToolResult('another-file', 'file_read', 'completed', {'content': quote})
+    _, refs, _ = code_mode._project_program_quotes(compacted, [other], include_stdout=False)
+    assert not refs
+
+
 def test_program_can_handle_read_failure_and_branch_without_model_reentry(monkeypatch):
     called = []
     def native(state, blocks):
@@ -582,7 +657,7 @@ def test_session_journal_claims_and_owner_are_durable(tmp_path):
     with pytest.raises(ValueError):SessionJournal({**state,'principal_id':'another'}).read(record['id'])
 
 
-def test_terminal_session_cleanup_ignores_only_an_absent_record():
+def test_terminal_session_cleanup_checks_session_ownership():
     from nullion.code_mode_sessions import SessionJournal
 
     state = {'principal_id': 'owner', 'conversation_id': 'web:owned', 'user_message': '確認'}
@@ -592,6 +667,48 @@ def test_terminal_session_cleanup_ignores_only_an_absent_record():
     with pytest.raises(ValueError, match='code_mode_session_owner_mismatch'):
         code_mode.finish_request({**state, 'principal_id': 'foreign', 'code_mode_session_id': record['id']})
     assert SessionJournal(state).read(record['id']) == record
+
+
+def test_terminal_session_cleanup_preserves_result_during_sqlite_contention(tmp_path, caplog):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from nullion.code_mode_sessions import SessionJournal
+
+    path = tmp_path / 'runtime.db'
+    state = {'principal_id': 'owner', 'conversation_id': 'web:owned', 'user_message': '確認',
+             'runtime_store': SimpleNamespace(_memory_checkpoint_path=path)}
+    journal = SessionJournal(state)
+    record = journal.create()
+    journal.save(record, snapshot='retained-bytes')
+    terminal = {**state, 'code_mode_session_id': record['id'], 'result': SimpleNamespace()}
+
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute('BEGIN IMMEDIATE')
+        code_mode.finish_request(terminal)
+        writer.rollback()
+
+    assert 'SQLITE_BUSY' in caplog.text
+    assert journal.read(record['id']) == record
+    code_mode.finish_request(terminal)
+    final = journal.read(record['id'])
+    assert final['phase'] == 'closed' and final['snapshot'] is None
+
+
+def test_terminal_session_cleanup_surfaces_other_sqlite_failures(monkeypatch):
+    import sqlite3
+
+    from nullion.code_mode_sessions import SessionJournal
+
+    def fail(*args):
+        error = sqlite3.OperationalError('disk I/O error')
+        error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        raise error
+
+    monkeypatch.setattr(SessionJournal, 'close', fail)
+    with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
+        code_mode.finish_request({'code_mode_session_id': 'cms-1'})
 
 
 @pytest.mark.parametrize("status, principal, context, kept", [
@@ -765,7 +882,10 @@ def test_missing_write_receipt_cannot_be_replayed_and_preserves_prior_reads(monk
     assert denied.output['reason'] == 'code_mode_unknown_write_outcome'
     retried = code_mode.execute_if_selected(first, [{'type': 'tool_use', 'name': 'code_mode', 'id': 'repeat',
         'input': {'tool_names': ['write'], 'code': "call_tool('write', {})"}}], execute=dispatch)
-    assert retried['tool_results'][-1].output['reason'] == 'code_mode_unknown_write_outcome'
+    rejection = retried['tool_results'][-1].output
+    assert rejection['reason'] == 'code_mode_unknown_write_outcome'
+    assert rejection['uncertain_write'] == {
+        'tool_name': 'write', 'executed': False, 'original_invocation_id': lost.invocation_id}
     repaired = code_mode.execute_if_selected(retried, [{'type': 'tool_use', 'name': 'code_mode', 'id': 'continue',
         'input': {'tool_names': [], 'code': "saved['output']['number']"}}], execute=dispatch)
     assert repaired['tool_results'][-1].output['value'] == 7
@@ -1287,3 +1407,47 @@ def test_native_producer_path_is_citable_before_delivery_descriptors_exist():
         "artifact": {"path": path, "name": "成果.pdf", "role": "deliverable"},
         "inspection_reference": {"invocation_id": "producer", "json_pointer": "/artifact_path"},
     }]
+
+
+def test_plain_csv_write_is_projected_only_for_its_typed_requested_format():
+    from nullion.code_mode import _native_artifact_receipts
+
+    path = '/workspace/結果.csv'
+    producer = ToolResult('native-write', 'file_write', 'completed', {'artifact_path': path,
+        'action_receipt': {'type': 'action_receipt', 'action': 'file_write', 'object_type': 'file', 'object_id': path}},
+        response_requirements={'_native_artifact_media': {'version': 1, 'extension': '.html'}})
+    assert _native_artifact_receipts([producer], requested_extensions=['.zip']) == ([], 0)
+    rows, omitted = _native_artifact_receipts([producer], requested_extensions=['.csv'])
+    assert omitted == 0 and rows[0]['artifact']['path'] == path
+    assert rows[0]['inspection_reference'] == {'invocation_id': 'native-write', 'json_pointer': '/artifact_path'}
+    producer.output['artifact_descriptors'] = [{'path': path, 'role': 'source'}]
+    assert _native_artifact_receipts([producer], requested_extensions=['.csv']) == ([], 0)
+
+
+def test_code_mode_next_page_projection_uses_open_native_scope_only():
+    from nullion.code_mode import _native_source_continuations
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.workflow_reasoning import cursor_page_evidence
+
+    registry = ToolRegistry()
+    for name, effect in (('scan', ToolSideEffectClass.READ), ('write', ToolSideEffectClass.WRITE)):
+        registry.register(ToolSpec(name, name, ToolRiskLevel.LOW, effect, False, 10), lambda _: None)
+
+    def page(ident, query, following, *, cursor=None, tool='scan', hint=None, retained=False):
+        return ToolResult(ident, tool, 'completed', {
+            'source_pagination': cursor_page_evidence(scope={'query': query},
+                cursor=cursor, next_cursor=following, result_count=2),
+            'next_page_request': {'tool_name': tool, 'arguments': {
+                'query': query, 'page_token': following if hint is None else hint}},
+        }, response_requirements={'_retained_observation': retained})
+
+    current = page('current', '今月', 'next-current')
+    closed = page('closed', '先月', 'next-closed')
+    current_rows = [current, closed, page('last', '先月', None, cursor='next-closed'),
+                    page('mismatch', '来月', 'native', hint='other'),
+                    page('retained', '古い', 'stale', retained=True),
+                    page('write', '更新済み', 'write-token', tool='write')]
+    assert _native_source_continuations(current_rows, current_rows, registry, {}) == [
+        {'invocation_id': 'current', 'tool_name': 'scan',
+         'arguments': {'query': '今月', 'page_token': 'next-current'}}]
+    assert _native_source_continuations([closed], current_rows, registry, {}) == []

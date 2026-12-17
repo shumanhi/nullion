@@ -163,7 +163,7 @@ def test_group_attachment_cleanup_preserves_shared_paragraphs_and_lists():
 
 
 def test_reviewers_receive_same_report_policy_without_affecting_plain_turn_context():
-    from nullion.agent_orchestrator import _completion_review_request_context
+    from nullion.agent_turn.reports import _completion_review_request_context
     assert 'report_presentation_contract' not in _completion_review_request_context({})
     state = {'tool_flow_context': {'scheduled_task_run': True},
              'response_presentation': {'report_presentation': 'structured', 'report_detail_level': 'compact'}}

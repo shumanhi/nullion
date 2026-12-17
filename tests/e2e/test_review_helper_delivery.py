@@ -171,9 +171,8 @@ async def test_group_helper_cannot_revoke_an_acknowledged_result_or_valid_file(t
         if kwargs.get('is_artifact'):assert Path(value).read_bytes()==content.encode()
         return True
     registry=TaskRegistry();await registry.add_group(group)
-    async def forbidden_rework(*args):pytest.fail('A grading verdict alone cannot dispatch more execution')
     aggregator=ResultAggregator(deliver_fn=deliver,task_registry=registry,model_client=Provider(),
-        outbox_path=tmp_path/'outbox.db',recover_outcome=forbidden_rework)
+        outbox_path=tmp_path/'outbox.db')
     await aggregator._on_group_complete(GroupState('group','web:group-helper',group.original_message),group)
     assert len([row for row in wire if row[1].get('is_artifact')])==1
     assert any('49 views' in row[0] for row in wire if not row[1].get('is_artifact'))
@@ -203,15 +202,14 @@ async def test_stop_after_children_finish_prevents_helper_from_restarting_execut
                 'evaluated_task_ids':['child'],'missing_outcomes':['Unit missing.'],
                 'assistance_plan':{'kind':'execution_improvement',
                     'task_ids':['child'],'tool_names':['resource_read']}})
-    async def forbidden_rework(*args):pytest.fail('Stopped group restarted execution')
     wire=[]
     async def deliver(_conversation,value,**kw):wire.append(value);return True
     aggregator=ResultAggregator(deliver_fn=deliver,task_registry=registry,model_client=Provider(),
-        outbox_path=tmp_path/'outbox.db',recover_outcome=forbidden_rework)
+        outbox_path=tmp_path/'outbox.db')
     await aggregator._on_group_complete(GroupState('group','web:stop',group.original_message),group)
     assert not group.planner_metadata.get('outcome_recovery_attempted')
     assert any('Observed value: 7.' in value for value in wire)
-    assert await runner._recover_group_outcome(group,'Observed value: 7.',[]) is None
+    assert task.status == TaskStatus.COMPLETE and task.result.output == 'Observed value: 7.'
 
 
 @pytest.mark.parametrize('prompt',['選択した値を報告してください。','Informa del valor seleccionado.'])

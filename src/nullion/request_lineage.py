@@ -36,6 +36,35 @@ def execution_request(context, current_request):
         + json.dumps(details, ensure_ascii=False) if amendments or response or references else '')
 
 
+def deduplicate_research_lineage(context):
+    """Keep linked text once when the selected lineage supplies the same parent."""
+    selected = context.get('selected_request_context') or {}
+    background = context.get('request_context') or {}
+    if not selected.get('parent_turn_id') or not selected.get('turns'):
+        return context
+    pending = context.get('pending_request')
+    if isinstance(pending, Mapping) and pending.get('parent_turn_id') == selected['parent_turn_id']:
+        pending = dict(pending)
+        if pending.get('original_request') == selected.get('original_request'):
+            pending.pop('original_request', None)
+        if any(isinstance(row, Mapping) and row.get('turn_id') == selected['parent_turn_id']
+               and row.get('assistant') == pending.get('question') for row in selected['turns']):
+            pending.pop('question', None)
+        context = {**context, 'pending_request': pending}
+    if background.get('reference_kind') == 'saved_chat_lookup':
+        return {key: value for key, value in context.items() if key != 'request_context'}
+    if (background.get('reference_kind') != 'linked_turns'
+            or background.get('parent_turn_id') != selected['parent_turn_id']):
+        return context
+    selected_text = {(row.get('user'), row.get('assistant')) for row in selected['turns']
+                     if isinstance(row, Mapping) and all(isinstance(row.get(key), str) for key in ('user', 'assistant'))}
+    linked = [row for row in background.get('linked_turns', ())
+              if (row.get('user'), row.get('assistant')) not in selected_text]
+    if linked or background.get('quoted_message'):
+        return {**context, 'request_context': {**background, 'linked_turns': linked}}
+    return {key: value for key, value in context.items() if key != 'request_context'}
+
+
 def recent_context_only_turns(store, turn, workspace_id, *, exclude_ids=()):
     """Recover source facts behind an older broken root, never its task/consent."""
     recent = getattr(store, 'list_recent_conversation_events_after_reset', None)
@@ -184,7 +213,7 @@ def selected_request_context(store, turn, workspace_id):
 
     approval_lookup = getattr(store, 'get_approval_request', None)
     selected, seen, identity, truncated = [], set(), parent, False
-    reference_only = disposition == 'interrupt'
+    reference_only = disposition in {'interrupt', 'background_follow_up'}
     original = getattr(turn, 'user_message', None) if reference_only else None
     text_truncated, remaining = False, 12000
     for _ in range(8):
@@ -217,7 +246,7 @@ def selected_request_context(store, turn, workspace_id):
         relationship = getattr(ancestor,'disposition',None)
         if relationship not in {'continue','revise','background_follow_up','interrupt'}:
             break
-        if relationship == 'interrupt':
+        if relationship in {'interrupt', 'background_follow_up'}:
             reference_only = True
         identity = ancestor.parent_turn_id
         if not identity:
@@ -248,7 +277,7 @@ def selected_request_context(store, turn, workspace_id):
                             for row in selected)
     if disposition == 'continue' and parent in indexed and not parent_is_receipt:
         from nullion.request_outcomes import unfinished_event_outcomes
-        obligations = unfinished_event_outcomes(indexed[parent])
+        obligations = unfinished_event_outcomes(indexed[parent], original_request=result['original_request'])
         if obligations:
             result['required_outcomes'] = obligations
     if disposition in {'continue', 'revise'}:

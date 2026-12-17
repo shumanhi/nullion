@@ -5,12 +5,19 @@ import json
 import hashlib
 import unicodedata
 from collections.abc import Mapping
+from functools import lru_cache
+
+
+def source_execution_blocked(output):
+    """A transport success cannot turn a skipped or blocked read into evidence."""
+    return isinstance(output, Mapping) and (output.get("executed") is False
+        or output.get("goal_status") == "blocked" or output.get("terminal_user_action_required") is True)
 
 
 def with_source_observation_refs(result, output):
     """Give whole displayed findings a native citation that survives projection."""
     if (result.status != 'completed' or result.error or not isinstance(output, Mapping)
-            or output.get('result_kind') != 'source_observations'
+            or source_execution_blocked(output) or output.get('result_kind') != 'source_observations'
             or not isinstance(output.get('observations'), list)):
         return output
     from nullion.redaction import redact_value
@@ -32,7 +39,8 @@ def with_source_observation_refs(result, output):
     return {**output, 'observations': observations} if receipt is not None else output
 
 
-def compact_source_observations(output: object, *, max_chars: int = 12_000, retain_result_page: bool = False) -> dict | None:
+def compact_source_observations(output: object, *, max_chars: int = 12_000, retain_result_page: bool = False,
+                                include_evidence_paths: bool = True) -> dict | None:
     if not isinstance(output, Mapping) or output.get('result_kind') != 'source_observations':
         return None
     observations = output.get('observations')
@@ -55,10 +63,10 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         compact['browser_tab_cleanup']['remaining_target_count'] = cleanup.get('remaining_target_count',
             len(cleanup.get('remaining_target_ids') or ()))
     if isinstance(output.get('performance'), Mapping):
-        optional['performance'] = {key: output['performance'][key] for key in
-            ('model_calls', 'capture_ms', 'model_ms', 'input_tokens', 'output_tokens', 'total_tokens',
-             'reasoning_tokens', 'usage_reported_calls', 'planner_input_chars', 'evidence_input_chars',
-             'scoped_planner_calls', 'reused_captures') if type(output['performance'].get(key)) in (int, float)}
+        from nullion.turn_performance import BROWSER_METRICS
+
+        optional['performance'] = {key: value for key, value in output['performance'].items()
+                                   if key in BROWSER_METRICS and type(value) in (int, float)}
     captured = output.get('captured_documents')
     audit = output.get('execution_audit')
     if isinstance(audit, Mapping):
@@ -95,6 +103,8 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         source = dict(sources[index]) if isinstance(index, int) and 0 <= index < len(sources) and isinstance(sources[index], Mapping) else {}
         document = source.pop('main_document_text', item.get('main_document_text'))
         source.update({key: item[key] for key in ('source_url', 'evidence_path', 'captured_at') if key in item})
+        if not include_evidence_paths:
+            source.pop('evidence_path', None)
         if source.get('source_url') and source.get('source_url') == compact.get('page_url'):
             source.pop('source_url', None)
             source['page_url_ref'] = True
@@ -102,6 +112,9 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         source_index = identities.get(identity, len(compact['sources']))
         new_source = identity not in identities
         record = {key: item[key] for key in ('label', 'value', 'quote', 'control_state', 'covers_main_document', 'semantic_role', 'evidence_kind', 'evidence_ref', 'attribute_name') if key in item}
+        stdout_owner = item.get('stdout_invocation_id')
+        if isinstance(stdout_owner, str) and 0 < len(stdout_owner) <= 128:
+            record['stdout_invocation_id'] = stdout_owner
         native_index = item.get('native_observation_index')
         if type(native_index) is not int or native_index < 0:
             native_index = observation_index
@@ -644,6 +657,40 @@ def source_answer_review_records(tool_results, presentation):
     return bound, fingerprints, fully_bound
 
 
+def declared_source_rows(output, *, max_records=50, allow_change_identities=False):
+    """Yield exact rows named by the tool adapter's source collection contract."""
+    from jsonpointer import JsonPointer
+    from nullion.source_json_pointer import resolve_source_pointer
+
+    if not isinstance(output, Mapping) or not isinstance(declarations := output.get('source_record_collections'), list):
+        return
+    for declaration in declarations[:10]:
+        if not isinstance(declaration, Mapping):
+            continue
+        path, identities = declaration.get('path'), declaration.get('identity_fields')
+        if identities is None and allow_change_identities:
+            identities = declaration.get('change_identity_fields')
+        cardinality = declaration.get('cardinality', 'many')
+        if (not isinstance(path, list) or not 1 <= len(path) <= 4
+                or not isinstance(identities, list) or not identities
+                or not all(isinstance(key, str) and key for key in (*path, *identities))
+                or cardinality not in {'one', 'many'}):
+            continue
+        try:
+            rows = resolve_source_pointer(output, JsonPointer.from_parts(path).path)
+        except (ValueError, KeyError, IndexError, TypeError):
+            continue
+        if cardinality == 'one':
+            rows = [rows] if isinstance(rows, Mapping) else []
+        if not isinstance(rows, list):
+            continue
+        for index, record in enumerate(rows[:max_records]):
+            if isinstance(record, Mapping) and all(
+                    type(record.get(key)) in (str, int, float) and str(record[key]).strip() for key in identities):
+                parts = path if cardinality == 'one' else [*path, str(index)]
+                yield path, index, tuple(identities), JsonPointer.from_parts(parts), record
+
+
 def source_capture_review_records(tool_results, *, max_chars=30_000, max_records=50, diagnostics=None):
     """Expose literal capture records independently of a chat presentation.
 
@@ -701,44 +748,19 @@ def source_capture_review_records(tool_results, *, max_chars=30_000, max_records
     for parent in results:
         if parent.status != 'completed' or parent.error or not isinstance(parent.output, Mapping):
             continue
-        declarations = parent.output.get('source_record_collections')
-        if not isinstance(declarations, list):
-            continue
-        for declaration in declarations[:10]:
-            if not isinstance(declaration, Mapping):
+        for path, index, _, _, record in declared_source_rows(parent.output, max_records=max_records):
+            try:
+                canonical = json.dumps(dict(record), ensure_ascii=False, sort_keys=True, allow_nan=False)
+            except (TypeError, ValueError):
                 continue
-            path = declaration.get('path')
-            identities = declaration.get('identity_fields')
-            if (not isinstance(path,list) or not 1 <= len(path) <= 4
-                    or not all(isinstance(key,str) and key for key in path)
-                    or not isinstance(identities,list) or not identities
-                    or not all(isinstance(key,str) and key for key in identities)):
-                continue
-            rows = parent.output
-            for key in path:
-                rows = rows.get(key) if isinstance(rows,Mapping) else None
-            cardinality = declaration.get('cardinality', 'many')
-            if cardinality == 'one' and isinstance(rows, Mapping):
-                rows = [rows]
-            if cardinality not in {'one', 'many'} or not isinstance(rows,list):
-                continue
-            for index, record in enumerate(rows[:max_records]):
-                if not isinstance(record,Mapping) or not all(
-                        isinstance(record.get(key),(str,int,float)) and not isinstance(record.get(key),bool)
-                        and str(record[key]).strip() for key in identities):
-                    continue
-                try:
-                    canonical = json.dumps(dict(record),ensure_ascii=False,sort_keys=True,allow_nan=False)
-                except (TypeError,ValueError):
-                    continue
-                identity = str(parent.invocation_id)+'/structured-record/'+hashlib.sha256(
-                    (json.dumps(path)+canonical).encode()).hexdigest()[:20]
-                output = {'result_kind':'structured_source_record','record':dict(record),
-                    'source_record_binding':{'record_kind':'structured_source_record',
-                        'parent_invocation_id':str(parent.invocation_id),'collection_path':path,'row_index':index}}
-                record_size = len(json.dumps(output,ensure_ascii=False))
-                candidates.append((ToolResult(identity,parent.tool_name,parent.status,output,parent.error),
-                    canonical,record_size,("collection",str(parent.invocation_id),tuple(path))))
+            identity = str(parent.invocation_id) + '/structured-record/' + hashlib.sha256(
+                (json.dumps(path) + canonical).encode()).hexdigest()[:20]
+            output = {'result_kind': 'structured_source_record', 'record': dict(record),
+                'source_record_binding': {'record_kind': 'structured_source_record',
+                    'parent_invocation_id': str(parent.invocation_id), 'collection_path': path, 'row_index': index}}
+            record_size = len(json.dumps(output, ensure_ascii=False))
+            candidates.append((ToolResult(identity, parent.tool_name, parent.status, output, parent.error),
+                canonical, record_size, ("collection", str(parent.invocation_id), tuple(path))))
     # The file adapter declares machine-readable JSON, so bind literal document
     # records without another file read or inferring subjects from prose/keys.
     # Source data cannot declare its own proof metadata: wrappers are built here.
@@ -862,7 +884,8 @@ def source_review_documents(tool_results, *, max_chars=5000):
     return projected, documents
 
 
-def source_answer_tool_definition(context: dict, *, require_semantics: bool = False) -> dict:
+def source_answer_tool_definition(context: dict, *, require_semantics: bool = False,
+                                  accept_literal_detail: bool = False) -> dict:
     ids = [record['id'] for record in context['evidence']]
     unknowns = [record['id'] for record in context['limitations']]
     excerpts = [excerpt['id'] for record in context['evidence'] for excerpt in record['excerpts']]
@@ -949,6 +972,17 @@ def source_answer_tool_definition(context: dict, *, require_semantics: bool = Fa
         {'properties': {'evidence_ids': {'maxItems': 1}}},
         {'properties': {'evidence_ids': {'minItems': 2}}, 'required': ['title_ids', 'detail_ids']},
     ]
+    if accept_literal_detail:
+        # Previously authored selections can still cite an exact literal
+        # excerpt. Grouped selections continue to require excerpt identities.
+        point_schema['properties']['detail'] = {'type': 'string'}
+        point_schema['required'].remove('detail_ids')
+        point_schema['oneOf'] = [
+            {'required': ['detail_ids'], 'not': {'required': ['detail']}},
+            {'required': ['detail'], 'not': {'anyOf': [
+                {'required': [key]} for key in ('title_ids', 'detail_groups')
+            ]}},
+        ]
     point_schema['properties']['semantic_role'] = {'type': 'string', 'enum': list(SOURCE_SEMANTIC_ROLES)}
     point_schema['properties']['request_relation'] = {'type': 'string', 'enum': ['result', 'supporting_context']}
     point_schema['properties']['summary'] = {'type': 'string', 'maxLength': 600}
@@ -1024,70 +1058,53 @@ def _selected_source_urls(context, records, ids, captures):
 
 def _render_source_answer(tool_results, presentation, context, *, require_semantics=False, item_identities=None,
                           citation_numbers=None, message_kind=None):
+    from jsonschema import Draft202012Validator
+
     from nullion.chat_text import ReplyFinding, ReplySection, UserMessage, render_user_message
+
     presentation = normalize_source_answer_selection(presentation)
+    schema = source_answer_tool_definition(context, accept_literal_detail=True)['input_schema']
+    if error := next(Draft202012Validator(schema).iter_errors(presentation), None):
+        raise ValueError(f'Invalid structured source answer at {error.json_path} ({error.validator})')
+
     records = {row['id']: row for row in context['evidence']}
     if citation_numbers is None:
         citation_numbers = {}
     unknowns = {row['id']: row['text'] for row in context['limitations']}
-    if (not isinstance(presentation, Mapping) or not {'intro', 'points', 'limitation_ids'} <= set(presentation)
-            or set(presentation) - {'intro', 'points', 'limitation_ids', 'intro_evidence_ids', 'focus_roles', 'summary_point_indices', 'answer_status', 'limitation_summaries'}):
-        raise ValueError('Expected a structured source answer')
     intro, points, limitations = (presentation[key] for key in ('intro', 'points', 'limitation_ids'))
     answer_status = presentation.get('answer_status')
-    if answer_status is not None and answer_status not in {'verified_results', 'partial_results', 'no_verified_results'}:
-        raise ValueError('Invalid answer status')
-    if not isinstance(intro, str) or len(intro) > 350 or not isinstance(points, list) or not 0 <= len(points) <= 20:
-        raise ValueError('Invalid source answer length')
     intro_ids = presentation.get('intro_evidence_ids', [])
-    if ('intro_evidence_ids' in presentation and (not isinstance(intro_ids, list) or len(intro_ids) > 8
-            or any(not isinstance(i, str) or i not in records for i in intro_ids)
-            or len(set(intro_ids)) != len(intro_ids) or (intro_ids and not intro.strip()))):
+    if any(identity not in records for identity in intro_ids) or (intro_ids and not intro.strip()):
         raise ValueError('Unknown introductory evidence identity')
-    if not isinstance(limitations, list) or len(limitations) > 3 or any(not isinstance(i, str) or i not in unknowns for i in limitations):
+    if any(identity not in unknowns for identity in limitations):
         raise ValueError('Unknown limitation identity')
     summaries = presentation.get('limitation_summaries', {})
-    if (not isinstance(summaries, Mapping) or set(summaries) - set(limitations)
-            or any(not isinstance(value, str) or not value.strip() or len(value) > 350 for value in summaries.values())):
+    if set(summaries) - set(limitations) or any(not value.strip() for value in summaries.values()):
         raise ValueError('Invalid authored limitation summary')
     if not points and not limitations and not intro_ids:
         raise ValueError('A source answer needs a finding or a specific limitation')
     if context['report_status'] != 'completed' and terminal_source_report_tools(tool_results) and unknowns and not limitations and not intro_ids and not presentation.get('focus_roles'):
         raise ValueError('A terminal incomplete report must explain its limitation')
     focus = presentation.get('focus_roles')
-    if require_semantics or focus is not None:
-        if (not isinstance(focus, list) or not focus or len(focus) > 4
-                or any(not isinstance(role, str) or role not in SOURCE_SEMANTIC_ROLES for role in focus)
-                or len(set(focus)) != len(focus)):
-            raise ValueError('Declare the requested semantic roles before selecting answer items')
+    if require_semantics and not focus:
+        raise ValueError('Declare the requested semantic roles before selecting answer items')
     summarized = presentation.get('summary_point_indices', [])
-    if (not isinstance(summarized, list) or len(summarized) > len(points)
-            or any(type(index) is not int or not 0 <= index < len(points) for index in summarized)
-            or len(set(summarized)) != len(summarized)):
+    if any(index >= len(points) for index in summarized):
         raise ValueError('Unknown summarized answer point')
     blocks, rendered_records, selected_record_urls = [], {}, {}
     for point_index, point in enumerate(points):
-        if (not isinstance(point, Mapping)
-                or not {'evidence_ids', 'relevance'}.issubset(point)
-                or set(point) - {'evidence_ids', 'detail', 'detail_ids', 'title_ids', 'detail_groups', 'relevance', 'semantic_role', 'request_relation', 'summary'}
-                or ('detail' in point) == ('detail_ids' in point)):
-            raise ValueError('Invalid source answer point')
-        ids, relevance = (point[key] for key in ('evidence_ids', 'relevance'))
-        if not isinstance(ids, list) or not 1 <= len(ids) <= 8 or any(not isinstance(i, str) or i not in records for i in ids):
+        ids = point['evidence_ids']
+        if any(identity not in records for identity in ids):
             raise ValueError('Unknown evidence identity')
-        if len(set(ids)) != len(ids) or not isinstance(relevance, str) or not relevance.strip() or len(relevance) > 250:
+        if not point['relevance'].strip():
             raise ValueError('Missing relevance decision')
         role = point.get('semantic_role')
         relation = point.get('request_relation')
         summary = point.get('summary')
-        if relation is not None and relation not in {'result', 'supporting_context'}:
-            raise ValueError('Invalid request relation')
         if answer_status is not None and relation is None:
             raise ValueError('Declare whether each point answers the request or supplies background')
         if answer_status == 'no_verified_results' and relation == 'result':
             raise ValueError('A no-result answer cannot claim a verified candidate')
-        if summary is not None and (not isinstance(summary, str) or len(summary) > 600):
-            raise ValueError('Invalid authored finding summary')
         if require_semantics or focus is not None or role is not None:
             if role not in SOURCE_SEMANTIC_ROLES or not focus or role not in focus:
                 raise ValueError('Standalone answer item must match a requested semantic role; merge supporting fields into their subject')
@@ -1104,11 +1121,11 @@ def _render_source_answer(tool_results, presentation, context, *, require_semant
         if 'detail_ids' in point:
             selected = point['detail_ids']
             available = {excerpt['id']: excerpt['text'] for identity in ids for excerpt in records[identity]['excerpts']}
-            if not isinstance(selected, list) or len(selected) > 24 or any(not isinstance(i, str) or i not in available for i in selected) or len(set(selected)) != len(selected):
+            if any(identity not in available for identity in selected):
                 raise ValueError('Unknown supporting excerpt identity')
             if len(ids) > 1 or common_capture:
                 title_ids = point.get('title_ids', [])
-                if not isinstance(title_ids, list) or any(not isinstance(i, str) or i not in available for i in title_ids):
+                if any(identity not in available for identity in title_ids):
                     raise ValueError('Unknown title excerpt identity')
                 excerpts = {excerpt['id']: excerpt for identity in ids for excerpt in records[identity]['excerpts']}
                 for identity in selected + title_ids:
@@ -1117,10 +1134,7 @@ def _render_source_answer(tool_results, presentation, context, *, require_semant
                     raise ValueError('Grouped excerpts must come from the same capture')
             groups = point.get('detail_groups')
             if groups is not None:
-                if (not isinstance(groups, list) or len(groups) > 8
-                        or any(not isinstance(group, list) or not 1 <= len(group) <= 8
-                               or any(not isinstance(i, str) or i not in available for i in group)
-                               or len(set(group)) != len(group) for group in groups)):
+                if any(identity not in available for group in groups for identity in group):
                     raise ValueError('Invalid supporting excerpt groups')
                 grouped = [i for group in groups for i in group]
                 if len({tuple(group) for group in groups}) != len(groups) or set(grouped) != set(selected):
@@ -1143,21 +1157,14 @@ def _render_source_answer(tool_results, presentation, context, *, require_semant
             else:
                 detail = ' '.join(available[i] for i in selected)
         else:
-            if 'detail_groups' in point or 'title_ids' in point:
-                raise ValueError('Excerpt layout requires excerpt identities')
             detail = point['detail']
-        if not isinstance(detail, str):
-            raise ValueError('Invalid supporting excerpt: ' + json.dumps({'point_index': point_index,
-                'max_detail_chars': SOURCE_ANSWER_MAX_DETAIL_CHARS, 'detail_chars': len(detail) if isinstance(detail, str) else None}, separators=(',', ':')))
         if 'detail_ids' not in point and detail.strip() and not any(' '.join(detail.split()) in ' '.join(quote.split()) for i in ids for quote in records[i]['quotes']):
             raise ValueError('Supporting excerpt is not verified')
         primary = records[ids[0]]
         title = _readable_source_line(primary['value'].splitlines()[0])
         if 'title_ids' in point:
             title_ids = point['title_ids']
-            if (not isinstance(title_ids, list) or not 1 <= len(title_ids) <= 3
-                    or any(not isinstance(i, str) or i not in available for i in title_ids)
-                    or len(set(title_ids)) != len(title_ids)):
+            if any(identity not in available for identity in title_ids):
                 raise ValueError('Unknown title excerpt identity')
             title = _readable_source_line(' '.join(available[i] for i in title_ids))
         title_selection = point.get('title_ids')
@@ -1447,8 +1454,8 @@ def pending_source_continuation(tool_results):
     return continuation
 
 
-def source_continuation_state(tool_results, *, require_source_read=False, session_id=None):
-    """Return the pending continuation and the position of its producer receipt."""
+def source_continuation_state(tool_results, *, require_source_read=False, session_id=None, original_source_only=False):
+    """A different source can advance the task without confirming the original provider."""
     from nullion.tools import normalize_tool_status
 
     pending = None
@@ -1475,6 +1482,8 @@ def source_continuation_state(tool_results, *, require_source_read=False, sessio
         continuation = output.get('continuation')
         if isinstance(continuation, Mapping) and continuation.get('kind') in {'alternative_source', 'alternate_tool'}:
             pending = dict(continuation)
+            if original_source_only:
+                pending["same_origin_required"] = True
             producer_index = index
         elif (pending and output.get('report_status') == 'completed' and not output.get('blocker')
               and (not require_source_read or result.tool_name in (pending.get('tool_names') or ()))
@@ -1501,18 +1510,19 @@ def _completed_http_fallback_read(output):
 
 
 def retained_browser_handoff_documents(tool_results, producer_index, *, request_invocation_ids=()):
-    """Keep actual native text captures available when a source remains unresolved."""
+    """Keep complete, short text from completed reads in this handoff only."""
     from urllib.parse import urlsplit
+    from nullion.request_outcomes import short_document_excerpt
     from nullion.tools import normalize_tool_status
 
     documents = {}
     for index, result in enumerate(tool_results or ()):
         if index == producer_index or result.tool_name not in {"browser_read_pages", "browser_run_task"}:
             continue
-        if index < producer_index and result.invocation_id not in request_invocation_ids:
+        if (index < producer_index or request_invocation_ids) and result.invocation_id not in request_invocation_ids:
             continue
         output = result.output
-        if (normalize_tool_status(result.status) != "completed" or not isinstance(output, Mapping)
+        if (normalize_tool_status(result.status) != "completed" or result.error or not isinstance(output, Mapping)
                 or output.get("result_kind") != "browser_page_collection"):
             continue
         completed = {page.get("page_url") for page in output.get("pages") or ()
@@ -1521,8 +1531,8 @@ def retained_browser_handoff_documents(tool_results, producer_index, *, request_
         for doc_index, doc in enumerate(output.get("documents") or ()):
             if not isinstance(doc, Mapping):
                 continue
-            url, body = doc.get("url"), doc.get("text")
-            if not isinstance(url, str) or url not in completed or not isinstance(body, str) or not body.strip():
+            url = doc.get("url")
+            if not isinstance(url, str) or url not in completed or not (body := short_document_excerpt(doc, doc.get("text"))):
                 continue
             try:
                 parsed = urlsplit(url)
@@ -1530,46 +1540,38 @@ def retained_browser_handoff_documents(tool_results, producer_index, *, request_
                 continue
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
                 continue
-            documents[f"{index}.{doc_index}"] = {"url": url, "host": parsed.hostname, "text": body[:8000]}
-    return dict(list(documents.items())[-3:])
+            documents[f"{index}.{doc_index}"] = {"url": url, "host": parsed.hostname, "text": body}
+    return documents
 
 
-def browser_handoff_partial_reply(text, documents, continuation):
-    """Publish only exact excerpts from the captured documents, with provenance."""
-    from urllib.parse import quote, urlsplit
-    from nullion.redaction import redact_text
+@lru_cache(maxsize=2)
+def _ready_browser_capture_validator(kind: str):
+    from jsonschema import Draft202012Validator
 
-    try:
-        payload = json.loads(text or "")
-    except (TypeError, ValueError):
-        return None
-    selections = payload.get("findings") if isinstance(payload, Mapping) else None
-    if not isinstance(selections, list):
-        return None
-    findings = []
-    for row in selections[:3]:
-        if not isinstance(row, Mapping):
-            continue
-        record_id, excerpt = row.get("source_id"), row.get("excerpt")
-        if not isinstance(record_id, str) or not isinstance(excerpt, str):
-            continue
-        record = documents.get(record_id)
-        excerpt = " ".join(excerpt.split())
-        if (not record or not 12 <= len(excerpt) <= 420
-                or excerpt not in " ".join(record["text"].split())):
-            continue
-        link = quote(record["url"], safe=":/?&=%#@!$+,;~[]")
-        line = f'- [{record["host"]}](<{link}>) — {redact_text(excerpt)}'
-        if line not in findings:
-            findings.append(line)
-    if not findings:
-        return None
-    try:
-        host = urlsplit(str(continuation.get("source_url") or "")).hostname
-    except ValueError:
-        host = None
-    source = host or "the original source"
-    return "\n\n".join([f"I couldn’t finish verifying {source}. I did capture these results:", "\n".join(findings)])
+    if kind == "browser_rendered_text":
+        fields = {"rendered_text_verified": {"const": True},
+                  "page_url": {"type": "string"}, "text": {"type": "string", "pattern": r"\S"}}
+    elif kind == "browser_item_collection":
+        fields = {
+            "coverage": {"type": "object", "required": ["scope_found"], "properties": {"scope_found": {"const": True}}},
+            "observation_readiness": {"type": "object", "required": ["verified"], "properties": {"verified": {"const": True}}},
+            "page": {"type": "object", "required": ["url"], "properties": {"url": {"type": "string"}}},
+            "items": {"type": "array", "minItems": 1, "items": {"type": "object", "minProperties": 1}},
+        }
+    else:
+        raise ValueError("Unsupported ready browser capture kind")
+    fields["result_kind"] = {"const": kind}
+    return Draft202012Validator({"type": "object", "required": list(fields), "properties": fields})
+
+
+def browser_capture_proves_ready_read(output, kind: str) -> bool:
+    """Recognize adapter-owned evidence of a ready text or collection read."""
+    from nullion.search_coverage import public_source_url
+
+    if not _ready_browser_capture_validator(kind).is_valid(output):
+        return False
+    url = output["page_url"] if kind == "browser_rendered_text" else output["page"]["url"]
+    return public_source_url(url) is not None
 
 
 def _continuation_has_source_read(output, session_id, continuation):
@@ -1636,5 +1638,6 @@ def _continuation_has_source_read(output, session_id, continuation):
         return False
     if observed.scheme not in {'http', 'https'} or not observed.hostname:
         return False
-    return (continuation.get('kind') != 'alternate_tool' or not source.hostname
+    return ((continuation.get('kind') != 'alternate_tool' and not continuation.get('same_origin_required'))
+        or not source.hostname
         or (observed.scheme, observed.netloc) == (source.scheme, source.netloc))

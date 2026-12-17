@@ -9,6 +9,44 @@ CAPTURE_TOOLS = frozenset({"browser_navigate", "browser_open", "browser_wait_for
 
 
 
+NATIVE_CLICK_ROLES = frozenset({"button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "gridcell", "option"})
+
+
+def actionable_browser_control(control: Mapping) -> bool:
+    """Transparent selects are operable only when the browser paired a rendered selection."""
+    if control.get("disabled") is True:
+        return False
+    selected = control.get("selected_option_text")
+    return control.get("visible") is True or (
+        control.get("tag") == "select" and control.get("role") == "combobox"
+        and isinstance(selected, str) and bool(selected.strip())
+    )
+
+
+def native_browser_control_priority(control: dict[str, object]) -> int:
+    role = control.get("role")
+    if not actionable_browser_control(control) or role in {"dialog", "grid", "group", "menu", "listbox", "row"}:
+        return 6
+    if not (control.get("label") or control.get("text") or control.get("placeholder")):
+        return 6
+    if control.get("in_interaction_group") is True:
+        return 0 if role in {"gridcell", "option"} else 1
+    if role in {"gridcell", "option"}:
+        return 2
+    if (
+        role == "combobox"
+        or control.get("expanded") in (True, "true")
+        or control.get("in_primary_form") is True
+        and (control.get("editable") is True or control.get("native_type") == "submit")
+    ):
+        return 3
+    if role in {"button", "link"} and (
+        control.get("aria_controls") or control.get("aria_haspopup") not in (None, "", "false")
+    ):
+        return 4
+    return 5
+
+
 def _capture_results(tool_results: object) -> tuple:
     from nullion.tools import ToolResult
 
@@ -253,3 +291,24 @@ def verified_capture_paths(tool_results: object, *, decision: object = None) -> 
     if not verified_capture_png(path, output, extent):
         return ()
     return (str(path),)
+
+def captured_supplied_page(expected, screenshot) -> bool:
+    """Check the capture's URL, including path, query and fragment, before it can become a file."""
+    from nullion.plugins.browser_plugin.browser_session import BrowserScreenshotResult
+
+    return isinstance(screenshot, BrowserScreenshotResult) and supplied_page_matches(expected, screenshot.page_url)
+
+
+def supplied_page_matches(expected, observed) -> bool:
+    """Compare the URL returned by the capture itself, without broadening its scope."""
+    from httpx import InvalidURL, URL
+    from nullion.search_coverage import public_source_url
+
+    if not public_source_url(expected) or not public_source_url(observed):
+        return False
+    try:
+        original, actual = URL(expected), URL(observed)
+        # Browsers add a slash to bare HTTP origins.
+        return original.copy_with(raw_path=original.raw_path) == actual.copy_with(raw_path=actual.raw_path)
+    except (InvalidURL, ValueError):
+        return False

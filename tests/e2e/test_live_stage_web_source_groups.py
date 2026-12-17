@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit, catalogue
+from tests.e2e.test_live_stage_web_matrix import live_web, _submit_with_durable_tool_turn, catalogue
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_LIVE_STAGE_E2E') != '1'
     or not os.environ.get('NULLION_LIVE_BOUNDED_COMPARISON_SOURCE'), reason='Explicit stage source acceptance')
@@ -32,7 +32,7 @@ def test_live_browser_groups_subject_fields_and_delivers_only_specific_limitatio
     out.mkdir(parents=True, exist_ok=True)
     evidence = {'conversation_id': conversation, 'prompt': prompt}
     try:
-        response, turn, elapsed = _submit(live_web, prompt, timeout=360)
+        response, turn, elapsed = _submit_with_durable_tool_turn(live_web, prompt, timeout=360)
         evidence.update(response=response, turn=turn, elapsed_ms=elapsed)
         reply = response['text']
         assert all(value in reply for value in expected), reply

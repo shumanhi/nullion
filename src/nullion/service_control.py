@@ -2,16 +2,22 @@
 from __future__ import annotations
 
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from tenacity import Retrying, retry_if_result, stop_after_attempt, stop_before_delay, wait_fixed
+
+
+from nullion.runtime_home import check_installation, launchd_namespace, nullion_runtime_home as _active_nullion_home
 
 
 ServiceGroup = Literal["core", "chat", "support"]
@@ -23,10 +29,18 @@ class ManagedService:
     name: str
     display_name: str
     group: ServiceGroup
-    launchd_labels: tuple[str, ...] = ()
+    launchd_prefixes: tuple[str, ...] = ()
     systemd_units: tuple[str, ...] = ()
     windows_tasks: tuple[str, ...] = ()
     command_hint: str | None = None
+
+    @property
+    def launchd_labels(self) -> tuple[str, ...]:
+        return self.launchd_labels_for_home(_active_nullion_home())
+
+    def launchd_labels_for_home(self, home: Path) -> tuple[str, ...]:
+        namespace = launchd_namespace(home)
+        return tuple(f"{prefix}.nullion.{namespace}{self.name}" for prefix in self.launchd_prefixes)
 
 
 @dataclass(frozen=True)
@@ -41,7 +55,7 @@ MANAGED_SERVICES: tuple[ManagedService, ...] = (
         name="web",
         display_name="Web",
         group="core",
-        launchd_labels=("com.nullion.web",),
+        launchd_prefixes=('com',),
         systemd_units=("nullion.service",),
         windows_tasks=("Nullion Web Dashboard",),
         command_hint="nullion-web",
@@ -50,7 +64,7 @@ MANAGED_SERVICES: tuple[ManagedService, ...] = (
         name="tray",
         display_name="Tray",
         group="core",
-        launchd_labels=("com.nullion.tray",),
+        launchd_prefixes=('com',),
         systemd_units=("nullion-tray.service",),
         windows_tasks=("Nullion Tray",),
         command_hint="nullion-tray",
@@ -59,7 +73,7 @@ MANAGED_SERVICES: tuple[ManagedService, ...] = (
         name="slack",
         display_name="Slack",
         group="chat",
-        launchd_labels=("ai.nullion.slack", "com.nullion.slack"),
+        launchd_prefixes=('ai', 'com'),
         systemd_units=("nullion-slack.service",),
         windows_tasks=("Nullion Slack",),
         command_hint="nullion-slack",
@@ -68,7 +82,7 @@ MANAGED_SERVICES: tuple[ManagedService, ...] = (
         name="discord",
         display_name="Discord",
         group="chat",
-        launchd_labels=("ai.nullion.discord", "com.nullion.discord"),
+        launchd_prefixes=('ai', 'com'),
         systemd_units=("nullion-discord.service",),
         windows_tasks=("Nullion Discord",),
         command_hint="nullion-discord",
@@ -77,7 +91,7 @@ MANAGED_SERVICES: tuple[ManagedService, ...] = (
         name="recovery",
         display_name="Recovery",
         group="support",
-        launchd_labels=("ai.nullion.recovery",),
+        launchd_prefixes=('ai',),
         systemd_units=("nullion-recovery.service",),
         windows_tasks=("Nullion Recovery",),
         command_hint="nullion-recovery",
@@ -89,7 +103,7 @@ MANAGED_SERVICES: tuple[ManagedService, ...] = (
         name="telegram",
         display_name="Telegram",
         group="chat",
-        launchd_labels=("ai.nullion.telegram", "com.nullion.telegram"),
+        launchd_prefixes=('ai', 'com'),
         systemd_units=("nullion-telegram.service",),
         windows_tasks=("Nullion Telegram",),
         command_hint="nullion-telegram",
@@ -141,51 +155,55 @@ def _launchd_print(label: str) -> subprocess.CompletedProcess[str]:
 
 
 def _launchd_service_running(label: str) -> bool:
-    printed = _launchd_print(label)
-    return printed.returncode == 0 and "state = running" in (printed.stdout or "")
+    return launchd_job_running(_launchd_print(label))
+
+
+def launchd_job_running(printed: subprocess.CompletedProcess[str]) -> bool:
+    # launchctl also prints nested resource-coalition states for the same job.
+    lines = (printed.stdout or "").splitlines()
+    state = next((line.strip() for line in lines if line.strip().startswith("state = ")), "")
+    pid = next((line.strip().removeprefix("pid = ") for line in lines if line.strip().startswith("pid = ")), "")
+    return printed.returncode == 0 and state == "state = running" and pid.isdecimal() and int(pid) > 0
+
+
+def wait_for_readiness(check: Callable[[], bool], *, timeout: float, interval: float) -> bool:
+    """Poll a read-only readiness probe within a single wait allowance."""
+    if timeout <= 0:
+        return False
+    retry = Retrying(
+        retry=retry_if_result(lambda ready: not ready),
+        stop=stop_before_delay(timeout),
+        wait=wait_fixed(interval),
+        retry_error_callback=lambda _: False,
+        sleep=time.sleep,
+    )
+    return retry(check)
 
 
 def _wait_for_launchd_stopped(label: str, *, timeout: float = 10.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    def is_stopped():
         printed = _launchd_print(label)
         if printed.returncode != 0:
             return True
         output = printed.stdout or ""
-        if "state = running" not in output and "pid =" not in output:
-            return True
-        time.sleep(0.2)
-    return False
+        return "state = running" not in output and "pid =" not in output
+
+    return wait_for_readiness(is_stopped, timeout=timeout, interval=0.2)
 
 
 def _wait_for_launchd_running(label: str, *, timeout: float = 10.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if _launchd_service_running(label):
-            return True
-        time.sleep(0.2)
-    return False
-
-
-def _active_nullion_home() -> Path:
-    configured = os.environ.get("NULLION_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    configured = os.environ.get("NULLION_ENV_FILE")
-    if configured:
-        return Path(configured).expanduser().parent
-    return Path.home() / ".nullion"
+    return wait_for_readiness(lambda: _launchd_service_running(label), timeout=timeout, interval=0.2)
 
 
 def _launchd_bootstrap(uid: int, plist: Path, label: str) -> subprocess.CompletedProcess[str]:
-    last = subprocess.CompletedProcess(["launchctl", "bootstrap"], 1, stdout="", stderr="launchctl bootstrap failed")
-    for attempt in range(4):
-        last = _run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], timeout=15)
-        if last.returncode == 0 or _launchd_print(label).returncode == 0:
-            return last
-        if attempt < 3:
-            time.sleep(0.4)
-    return last
+    def unloaded(result: subprocess.CompletedProcess[str]) -> bool:
+        return result.returncode != 0 and _launchd_print(label).returncode != 0
+
+    retry = Retrying(
+        retry=retry_if_result(unloaded), stop=stop_after_attempt(4), wait=wait_fixed(0.4),
+        retry_error_callback=lambda state: state.outcome.result(), sleep=time.sleep,
+    )
+    return retry(_run, ["launchctl", "bootstrap", f"gui/{uid}", str(plist)], timeout=15)
 
 
 def _stale_launchd_process_matchers(service: ManagedService) -> tuple[str, ...]:
@@ -232,14 +250,32 @@ def _terminate_stale_launchd_processes(service: ManagedService) -> None:
         return
     for pid in pids:
         _run(["kill", "-TERM", str(pid)], timeout=3)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        remaining = set(_stale_launchd_process_pids(service))
-        if not remaining.intersection(pids):
+
+    def stopped() -> bool:
+        return set(pids).isdisjoint(_stale_launchd_process_pids(service))
+
+    if not wait_for_readiness(stopped, timeout=5, interval=0.2):
+        # A process may have exited while a different worker remained alive.
+        for pid in set(pids).intersection(_stale_launchd_process_pids(service)):
+            _run(["kill", "-KILL", str(pid)], timeout=3)
+
+
+def _check_launchd_owner(plist: Path, label: str, *, home: Path | None = None) -> None:
+    """Never stop a job belonging to a different installation."""
+    home = home or _active_nullion_home()
+    check_installation(home)
+    try:
+        job = plistlib.loads(plist.read_bytes())
+        env = job.get("EnvironmentVariables", {})
+        owner = env.get("NULLION_HOME") or job.get("WorkingDirectory")
+        if (job.get("Label") == label and isinstance(owner, str) and owner
+                and Path(owner).expanduser().resolve() == home.resolve()
+                and Path(job.get("WorkingDirectory", owner)).expanduser().resolve() == home.resolve()
+                and Path(env.get("NULLION_ENV_FILE", home / ".env")).expanduser().parent.resolve() == home.resolve()):
             return
-        time.sleep(0.2)
-    for pid in pids:
-        _run(["kill", "-KILL", str(pid)], timeout=3)
+    except (OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException):
+        pass
+    raise RuntimeError(f"Cannot confirm that {label} belongs to this Nullion installation.")
 
 
 def _restart_launchd_service(service: ManagedService) -> str | None:
@@ -248,6 +284,7 @@ def _restart_launchd_service(service: ManagedService) -> str | None:
         plist = launchd_plist_for_label(label)
         if not plist.exists():
             continue
+        _check_launchd_owner(plist, label)
         target = f"gui/{uid}/{label}"
         if os.environ.get("XPC_SERVICE_NAME") == label:
             # bootout removes the very job executing this code. Its process
@@ -288,77 +325,63 @@ def _systemd_unit_active(unit: str) -> bool:
 
 
 def _wait_for_systemd_inactive(unit: str, *, timeout: float = 10.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not _systemd_unit_active(unit):
-            return True
-        time.sleep(0.2)
-    return False
+    return wait_for_readiness(lambda: not _systemd_unit_active(unit), timeout=timeout, interval=0.2)
 
 
 def _wait_for_systemd_active(unit: str, *, timeout: float = 10.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if _systemd_unit_active(unit):
-            return True
-        time.sleep(0.2)
-    return False
+    return wait_for_readiness(lambda: _systemd_unit_active(unit), timeout=timeout, interval=0.2)
 
 
 def _restart_systemd_service(service: ManagedService) -> str | None:
     for unit in service.systemd_units:
+        info = _run(["systemctl", "--user", "show", "--property=WorkingDirectory",
+                     "--value", unit], timeout=10)
+        if info.returncode and not systemd_unit_path(unit).exists():
+            continue
+        directory = info.stdout.strip()
+        if info.returncode or not directory or Path(directory).resolve() != _active_nullion_home().resolve():
+            raise RuntimeError(f"Cannot verify ownership of the {service.display_name} systemd service.")
         stopped = _run(["systemctl", "--user", "stop", unit], timeout=20)
-        if stopped.returncode != 0:
-            error = (stopped.stderr or stopped.stdout or "systemctl stop failed").strip()
-            lowered = error.lower()
-            if (
-                not systemd_unit_path(unit).exists()
-                and (
-                    "not found" in lowered
-                    or "could not be found" in lowered
-                    or "does not exist" in lowered
-                    or "not loaded" in lowered
-                )
-            ):
-                continue
-            raise RuntimeError(f"{service.display_name} systemd stop failed for {unit}: {error}")
+        if stopped.returncode:
+            raise RuntimeError(f"Could not stop the {service.display_name} systemd service.")
         if not _wait_for_systemd_inactive(unit, timeout=10):
             raise RuntimeError(f"{service.display_name} systemd service did not stop before restart ({unit}).")
         result = _run(["systemctl", "--user", "start", unit], timeout=20)
         if result.returncode == 0 and _wait_for_systemd_active(unit, timeout=10):
             return f"Restarted the {service.display_name} service ({unit})."
-        error = (result.stderr or result.stdout or "systemctl restart failed").strip()
-        lowered = error.lower()
-        if (
-            not systemd_unit_path(unit).exists()
-            and (
-                "not found" in lowered
-                or "could not be found" in lowered
-                or "does not exist" in lowered
-                or "not loaded" in lowered
-            )
-        ):
-            continue
-        raise RuntimeError(f"{service.display_name} systemd restart failed for {unit}: {error}")
+        raise RuntimeError(f"Could not start the {service.display_name} systemd service.")
     return None
 
 
 def _restart_windows_service(service: ManagedService) -> str | None:
+    from xml.etree import ElementTree
+
     for task in service.windows_tasks:
-        query = _run(["schtasks", "/Query", "/TN", task], timeout=10)
+        query = _run(["schtasks", "/Query", "/TN", task, "/XML"], timeout=10)
         if query.returncode != 0:
             continue
+        try:
+            actions = ElementTree.fromstring(query.stdout).findall("./{*}Actions/*")
+        except ElementTree.ParseError:
+            actions = []
+        command = actions[0].findtext("{*}Command", "") if len(actions) == 1 else ""
+        wrapper = "start-nullion.bat" if service.name == "web" else f"start-nullion-{service.name}.bat"
+        expected = _active_nullion_home().resolve() / wrapper
+        if not command or Path(command.strip().strip('"')).resolve() != expected:
+            raise RuntimeError(f"Cannot verify ownership of the {service.display_name} Windows task.")
         _run(["schtasks", "/End", "/TN", task], timeout=10)
         started = _run(["schtasks", "/Run", "/TN", task], timeout=10)
         if started.returncode == 0:
             return f"Restarted the {service.display_name} service ({task})."
-        error = (started.stderr or started.stdout or "schtasks /Run failed").strip()
-        raise RuntimeError(f"{service.display_name} Windows task restart failed for {task}: {error}")
+        raise RuntimeError(f"Could not start the {service.display_name} Windows task.")
     return None
 
 
 def restart_managed_service(name: str, *, manager: ServiceManager = "auto") -> str:
+    check_installation(_active_nullion_home())
     service = service_for_name(name)
+    if not service_enabled(service):
+        raise RuntimeError(f"{service.display_name} is disabled or incomplete.")
     message: str | None = None
     if manager == "launchd" or (manager == "auto" and launchd_available()):
         message = _restart_launchd_service(service)
@@ -382,10 +405,57 @@ class _ManagedServicesRestartState(TypedDict, total=False):
     results: list[ServiceRestartResult]
 
 
+def _chat_service_enabled_from_env(name: str) -> bool:
+    if name == "telegram":
+        return bool(os.environ.get("NULLION_TELEGRAM_BOT_TOKEN", "").strip())
+    if name == "slack":
+        enabled = os.environ.get("NULLION_SLACK_ENABLED", "false").strip().lower() not in {"0", "false", "no", "off"}
+        return enabled and bool(os.environ.get("NULLION_SLACK_BOT_TOKEN", "").strip() and os.environ.get("NULLION_SLACK_APP_TOKEN", "").strip())
+    if name == "discord":
+        enabled = os.environ.get("NULLION_DISCORD_ENABLED", "false").strip().lower() not in {"0", "false", "no", "off"}
+        return enabled and bool(os.environ.get("NULLION_DISCORD_BOT_TOKEN", "").strip())
+    return False
+
+
+def _discord_access_configured_from_env() -> bool:
+    from nullion.config import DiscordSettings, NullionSettings
+    from nullion.discord_app import discord_authorized_user_configured
+    settings = NullionSettings(discord=DiscordSettings(
+        operator_user_id=os.environ.get("NULLION_DISCORD_OPERATOR_USER_ID", "").strip() or None))
+    return discord_authorized_user_configured(settings)
+
+
+def _chat_service_configured_from_env(name: str) -> tuple[bool, str]:
+    if name == "telegram":
+        if os.environ.get("NULLION_TELEGRAM_BOT_TOKEN", "").strip() and os.environ.get("NULLION_TELEGRAM_OPERATOR_CHAT_ID", "").strip():
+            return True, "Configured"
+        return False, "Not configured"
+    if name == "slack":
+        enabled = os.environ.get("NULLION_SLACK_ENABLED", "false").strip().lower() not in {"0", "false", "no", "off"}
+        has_tokens = bool(os.environ.get("NULLION_SLACK_BOT_TOKEN", "").strip() and os.environ.get("NULLION_SLACK_APP_TOKEN", "").strip())
+        if enabled and has_tokens:
+            return True, "Configured"
+        return False, "Needs tokens" if enabled else "Disabled"
+    if name == "discord":
+        enabled = os.environ.get("NULLION_DISCORD_ENABLED", "false").strip().lower() not in {"0", "false", "no", "off"}
+        has_token = bool(os.environ.get("NULLION_DISCORD_BOT_TOKEN", "").strip())
+        if enabled and has_token:
+            if not _discord_access_configured_from_env():
+                return False, "Needs authorized user"
+            return True, "Configured"
+        return False, "Needs token" if enabled else "Disabled"
+    return False, "Disabled"
+
+
+def service_enabled(service: ManagedService) -> bool:
+    return service.group != "chat" or _chat_service_configured_from_env(service.name)[0]
+
+
 def _managed_services_restart_prepare_node(state: _ManagedServicesRestartState) -> dict[str, object]:
     names = state.get("names")
     groups = state.get("groups")
     targets = list(names) if names is not None else service_names(groups=groups)
+    targets = [name for name in targets if service_enabled(service_for_name(name))]
     return {"names": targets, "index": 0, "results": []}
 
 
@@ -404,10 +474,6 @@ def _managed_services_restart_one_node(state: _ManagedServicesRestartState) -> d
     continue_on_error = bool(state.get("continue_on_error", True))
     try:
         message = restart_managed_service(name, manager=manager)
-    except FileNotFoundError as exc:
-        if not continue_on_error:
-            raise
-        results.append(ServiceRestartResult(service=name, ok=False, message=str(exc)))
     except Exception as exc:
         if not continue_on_error:
             raise
@@ -435,6 +501,8 @@ def restart_managed_services(
     continue_on_error: bool = True,
     manager: ServiceManager = "auto",
 ) -> list[ServiceRestartResult]:
+    check_installation(_active_nullion_home())
+    browser = restart_browser_for_full_restart() if names is None and groups is None else None
     final_state = _compiled_managed_services_restart_graph().invoke(
         {
             "names": list(names) if names is not None else None,
@@ -444,11 +512,31 @@ def restart_managed_services(
         },
         config={"configurable": {"thread_id": "managed-services-restart"}},
     )
-    return list(final_state.get("results") or [])
+    results = list(final_state.get("results") or [])
+    return [browser, *results] if browser is not None else results
+
+
+def restart_browser_for_full_restart() -> ServiceRestartResult | None:
+    from nullion.plugins.browser_plugin.desktop_restart import restart_managed_desktop_browser
+
+    try:
+        check_installation(_active_nullion_home())
+        restarted = restart_managed_desktop_browser()
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning("Managed browser restart failed", exc_info=True)
+        message = str(exc) if isinstance(exc, RuntimeError) else ""
+        return ServiceRestartResult("browser", False, message or "Could not complete the managed browser restart.")
+    if restarted:
+        return ServiceRestartResult("browser", True, "Restarted the managed browser with its old tabs closed.")
+    return None
 
 
 def successful_restart_message(results: list[ServiceRestartResult]) -> str:
-    return " ".join(result.message for result in results if result.ok)
+    if not any(result.ok and result.service != "browser" for result in results):
+        return ""
+    return " ".join(result.message if result.ok else f"{result.service} — {result.message}" for result in results)
 
 
 __all__ = [

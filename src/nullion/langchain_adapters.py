@@ -60,7 +60,8 @@ def nullion_tools_as_langchain_tools(
     state = {"tool_registry":tool_registry, "messages":[], "principal_id":principal_id,
              "conversation_id":(tool_flow_context or {}).get("conversation_id",cleanup_scope),
              "user_message":(tool_flow_context or {}).get("original_user_message", ""),
-             "runtime_store":policy_store,
+             "runtime_store":policy_store, "cleanup_scope":cleanup_scope,
+             "tool_flow_context":dict(tool_flow_context or {}),
              "code_mode_session_id":(tool_flow_context or {}).get("code_mode_session_id")}
     offered = code_mode.offer_code_mode(definitions, tool_registry, state=state, defer_control_visibility=True)
     composing = any(d['name'] == code_mode.TOOL_NAME for d in offered)
@@ -95,7 +96,7 @@ def nullion_tools_as_langchain_tools(
                 definition = next(d for d in definitions if d['name'] == block['name'])
                 selected = set((saved_selection['input'] if saved_selection else arguments).get('tool_names') or ())
                 scoped_call = _make_langchain_tool_coroutine(name=block['name'],
-                    fallback_tools=[tool for tool in fallbacks(definition) if tool in selected],
+                    fallback_tools=[] if resumed_invocation else [tool for tool in fallbacks(definition) if tool in selected],
                     principal_id=principal_id, cleanup_scope=cleanup_scope, tool_registry=tool_registry,
                     policy_store=policy_store, tool_result_callback=tool_result_callback,
                     prior_tool_results=shared_tool_results, tool_flow_context=tool_flow_context,
@@ -110,7 +111,7 @@ def nullion_tools_as_langchain_tools(
         shared_tool_results.append(summary)
         if tool_result_callback is not None:
             tool_result_callback(summary)
-        from nullion.agent_orchestrator import _tool_result_message_payload
+        from nullion.agent_turn.context import _tool_result_message_payload
         payload = _tool_result_message_payload(summary)
         visuals = update.get('code_mode_visual_reference_blocks') or []
         return [{'type':'text','text':payload}, *visuals] if visuals else payload
@@ -132,7 +133,7 @@ def nullion_tools_as_langchain_tools(
             run._nullion_code_mode_visible = lambda: not code_mode.enabled() or code_mode.observation_ready(tool_registry,name,shared_tool_results)
         return run
 
-    async def resume_program():
+    async def resume_program(suspension=None):
         identity = state.get('code_mode_session_id')
         if not identity:
             return
@@ -146,32 +147,37 @@ def nullion_tools_as_langchain_tools(
         approval = policy_store.get_approval_request(saved['approval_id']) if policy_store else None
         if approval is None or approval.status is not ApprovalStatus.APPROVED or approval.requested_by != principal_id:
             raise RuntimeError('Saved Code Mode program is awaiting its approval')
-        suspended = policy_store.get_suspended_turn(approval.approval_id)
+        if suspension is not None and suspension.approval_id != approval.approval_id:
+            raise RuntimeError("Saved program belongs to another approval")
+        suspended = suspension or policy_store.get_suspended_turn(approval.approval_id)
+        from nullion.execution_outcome import latest_invocation_receipts, stored_tool_results
         rows = (suspended.pending_tool_calls if suspended else ()) or ()
+        journal_id = checkpoint_reference(rows)
+        rows = latest_invocation_receipts(rows)
         approved_call = None
-        if requires_exact_tool_review(approval):
-            context = approval.context or {}
-            if checkpoint_reference(rows) == identity:
+        if suspension is not None or requires_exact_tool_review(approval):
+            context = (approval.context or {}).get("delegated_resume") or approval.context or {}
+            if journal_id == identity:
                 approved_call = next((row for row in rows
                     if row.get('tool_use_id') == saved['pending']['id']
                     and row.get('status') == 'denied'
                     and row.get('output', {}).get('approval_id') == approval.approval_id
-                    and row.get('invocation_id') == context.get('approval_invocation_id')
+                    and row.get('invocation_id') == (context.get('approval_invocation_id') or context.get('invocation_id'))
                     and row.get('tool_name') == (context.get('tool_name') or approval.resource)
                     and isinstance(row.get('arguments'), dict)
-                    and redact_value(row['arguments']) == context.get('tool_arguments')), None)
+                    and (approval.action == "allow_boundary" or
+                         redact_value(row['arguments']) == context.get('tool_arguments'))), None)
             if approved_call is None:
                 raise RuntimeError('Saved Code Mode program has no matching approved action')
-        for row in rows:
-            if not any(r.invocation_id == row.get('invocation_id') for r in shared_tool_results):
-                retained = ToolResult(row['invocation_id'], row['tool_name'], row['status'], row['output'],
-                    row.get('error'), recovered_by=tuple(row.get('recovered_by') or ()),
-                    response_requirements=row.get('response_requirements'))
-                shared_tool_results.append(retained)
-                state.setdefault('invocation_metadata', {})[retained.invocation_id] = {
-                    'tool_use_id': row.get('tool_use_id'), 'arguments': row.get('arguments')}
-                if tool_result_callback is not None:
-                    tool_result_callback(retained)
+        known = {(r.tool_name, r.invocation_id) for r in shared_tool_results}
+        for row, retained in zip(rows, stored_tool_results(rows), strict=True):
+            if (retained.tool_name, retained.invocation_id) in known:
+                continue
+            shared_tool_results.append(retained)
+            state.setdefault('invocation_metadata', {})[retained.invocation_id] = {
+                'tool_use_id': row.get('tool_use_id'), 'arguments': row.get('arguments')}
+            if tool_result_callback is not None:
+                tool_result_callback(retained)
         await execute_program({}, saved_selection=saved['selected'], approved_call=approved_call)
 
     run_program._nullion_code_mode_resume = resume_program
@@ -258,12 +264,15 @@ def nullion_client_as_langchain_chat_model(client: Any, *, default_max_tokens: i
 def _scoped_tool_definitions(tool_registry: Any, *, allowed_tools: list[str]) -> list[dict[str, Any]]:
     if not allowed_tools:
         return []
+    from nullion.tools import project_tool_definitions, supports_tool_projection
+    from inspect import signature
+
     try:
-        return list(tool_registry.list_tool_definitions(allowed=allowed_tools))
-    except TypeError:
-        definitions = list(tool_registry.list_tool_definitions())
-        allowed = set(allowed_tools)
-        return [definition for definition in definitions if definition.get("name") in allowed]
+        kwargs = {}
+        if (not supports_tool_projection(tool_registry)
+                and "allowed" in signature(tool_registry.list_tool_definitions).parameters):
+            kwargs["allowed"] = allowed_tools
+        return project_tool_definitions(tool_registry, set(allowed_tools), **kwargs)
     except Exception:
         return []
 
@@ -315,6 +324,7 @@ def _make_langchain_tool_coroutine(
             result = await asyncio.to_thread(_invoke_nullion_tool, invocation,
                 tool_registry=tool_registry, policy_store=policy_store)
         result = _with_replayable_artifact_arguments(result, invocation.arguments)
+        effective = invocation
         emitted_results = [result]
         unknown_write = code_mode_enabled() and remember_unconfirmed_write(result, tool_registry.get_spec(name), kwargs)
         if not unknown_write and _result_allows_fallback(result):
@@ -344,9 +354,14 @@ def _make_langchain_tool_coroutine(
                     if fallback_result.status == 'completed':
                         result.recovered_by = tuple(dict.fromkeys([*result.recovered_by,fallback_result.invocation_id]))
                     result = fallback_result
+                    effective = fallback_invocation
                     break
-        content = _tool_result_content(result) if render_model_result else ''
         prior_tool_results.extend(emitted_results)
+        if render_model_result:
+            from nullion.agent_turn.approvals import capture_delegated_approval
+
+            capture_delegated_approval(policy_store, tool_registry, effective, result)
+        content = _tool_result_content(result) if render_model_result else ""
         if tool_result_callback is not None:
             for emitted_result in emitted_results:
                 tool_result_callback(emitted_result)
@@ -356,6 +371,60 @@ def _make_langchain_tool_coroutine(
         return await _run_direct(**kwargs)
 
     return _run_nullion_tool
+
+
+async def resume_delegated_invocation(suspension, *, registry, store, task, flow, callback):
+    """Replay the saved, scoped call only. No model may select a different action."""
+    from nullion.agent_turn.approvals import _restore_suspended_receipts
+    from nullion.execution_outcome import tool_output_failed
+    from nullion.code_mode_sessions import checkpoint_reference
+
+    key = suspension.approval_id
+    rows = suspension.pending_tool_calls or ()
+    state = dict(tool_registry=registry, runtime_store=store, tool_flow_context=flow,
+                 conversation_id=task.conversation_id, principal_id=task.principal_id,
+                 tool_results=[], invocation_metadata={})
+    selected = _restore_suspended_receipts(state, rows, key)
+    if selected is None:
+        raise RuntimeError("The approved action did not match the saved task.")
+    name = selected["name"]
+    meta = state["pending_approval_invocations"][selected["id"]]
+    allowed = list(task.allowed_tools)
+    if name not in allowed:
+        raise RuntimeError("The approved tool is no longer in scope for this task.")
+    common = dict(principal_id=task.principal_id, cleanup_scope=task.task_id, policy_store=store,
+                  tool_result_callback=callback, tool_flow_context=flow)
+    if identity := checkpoint_reference(rows):
+        if identity != flow.get("code_mode_session_id"):
+            raise RuntimeError("The saved program does not match this task.")
+        tools = nullion_tools_as_langchain_tools(registry, allowed_tools=allowed, **common)
+        program = next((tool.coroutine for tool in tools
+                        if hasattr(getattr(tool, "coroutine", None), "_nullion_code_mode_resume")), None)
+        if program is None:
+            raise RuntimeError("The saved program is unavailable.")
+        try:
+            await program._nullion_code_mode_resume(suspension)
+        finally:
+            program._nullion_code_mode_finish()
+    else:
+        if flow.get("code_mode_session_id"):
+            raise RuntimeError("The saved program is incomplete.")
+        # Only the selected invocation can execute. Other pauses are retained
+        # as receipts so the runner promotes the next one for separate consent.
+        prior = [row for row in state["tool_results"] if row.status == "completed"]
+        for row in prior:
+            callback(row)
+        execute = _make_langchain_tool_coroutine(
+            name=name, tool_registry=registry, fallback_tools=[], prior_tool_results=prior,
+            invocation_id=meta["invocation_id"], **common)
+        await execute(**meta["arguments"])
+        selected_result = next((row for row in reversed(prior)
+                                if (row.tool_name, row.invocation_id) == (name, meta["invocation_id"])), None)
+        if selected_result and selected_result.status == "completed" and not tool_output_failed(selected_result.output):
+            for row in state["tool_results"]:
+                if row.status == "denied" and row.invocation_id != meta["invocation_id"]:
+                    callback(row)
+    return meta["invocation_id"]
 
 
 def _with_replayable_artifact_arguments(result: ToolResult, arguments: dict[str, Any]) -> ToolResult:
@@ -373,6 +442,15 @@ def _with_replayable_artifact_arguments(result: ToolResult, arguments: dict[str,
     return replace(result, output=enriched_output)
 
 
+def invoke_scoped_tool(invocation: ToolInvocation, *, tool_registry: Any, policy_store: Any) -> ToolResult:
+    """Execute an already scoped invocation through the common runtime boundary."""
+    if policy_store is None:
+        return tool_registry.invoke(invocation)
+    from nullion.runtime import invoke_tool_with_boundary_policy
+
+    return invoke_tool_with_boundary_policy(policy_store, invocation, registry=tool_registry)
+
+
 def _invoke_nullion_tool(
     invocation: ToolInvocation,
     *,
@@ -385,26 +463,23 @@ def _invoke_nullion_tool(
     except (AttributeError, KeyError):
         read = False
     attempts = max(1, _tool_retry_attempts()) if read else 1
-    last_exc: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            if policy_store is None:
-                return tool_registry.invoke(invocation)
-            from nullion.runtime import invoke_tool
 
-            return invoke_tool(policy_store, invocation, registry=tool_registry)
-        except Exception as exc:
-            last_exc = exc
-            if attempt >= attempts:
-                break
-    error = str(last_exc) if last_exc is not None else "tool invocation failed"
-    return ToolResult(
-        invocation.invocation_id,
-        invocation.tool_name,
-        "failed",
-        {"error": error or last_exc.__class__.__name__},
-        error=error or last_exc.__class__.__name__,
-    )
+    def invoke(call: ToolInvocation) -> ToolResult:
+        return invoke_scoped_tool(call, tool_registry=tool_registry, policy_store=policy_store)
+
+    try:
+        if attempts == 1:
+            return invoke(invocation)
+
+        from langchain_core.runnables import RunnableLambda
+
+        return RunnableLambda(invoke).with_retry(
+            stop_after_attempt=attempts, wait_exponential_jitter=False,
+        ).invoke(invocation)
+    except Exception as error:
+        detail = str(error) or type(error).__name__
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                          {"error": detail}, error=detail)
 
 
 def _tool_retry_attempts() -> int:
@@ -446,7 +521,7 @@ def _tool_result_text(result: ToolResult) -> str:
 
 
 def _tool_result_content(result: ToolResult) -> str | list[dict[str, Any]]:
-    from nullion.agent_orchestrator import _tool_result_visual_reference_blocks
+    from nullion.agent_turn.reports import _tool_result_visual_reference_blocks
     visuals = _tool_result_visual_reference_blocks(result)
     if visuals:
         result.output['visual_preview_delivered'] = True
@@ -476,38 +551,49 @@ async def _call_nullion_model(
         "max_tokens": default_max_tokens,
         "system": system,
     }
+    from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, stop_before_delay
+    from nullion.model_clients import ModelClientResponseError
+    from nullion.research_budget import current_budget, prepare_model_request
+
     create = getattr(client, "create")
     attempts = max(1, _model_retry_attempts())
-    last_exc: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            from nullion.research_budget import prepare_model_request, current_budget
-            budget = current_budget()
-            if budget is not None and budget.exhausted_writer():
-                budget.writer_forced_stop = True
-                return {'content': [{'type': 'text', 'text':
-                    'The research allowance was reached. Completed source evidence was retained; unresolved facts remain unverified.'}],
-                    'stop_reason': 'end_turn'}
-            options = dict(create_kwargs)
-            model_attempt = prepare_model_request(options)
-            timeout = _model_call_timeout_seconds()
-            if model_attempt is not None and model_attempt.time_limit is not None:
-                timeout = min(timeout, model_attempt.time_limit)
-            return await asyncio.wait_for(_call_create(create, options), timeout=max(.1, timeout))
-        except Exception as exc:
-            last_exc = exc
-            if attempt >= attempts:
-                break
-            await asyncio.sleep(min(0.25 * attempt, 1.0))
-    assert last_exc is not None
-    raise last_exc
+    loop = asyncio.get_running_loop()
+    request_timeout = max(.1, _model_call_timeout_seconds())
+    deadline = loop.time() + request_timeout
+
+    async def invoke() -> dict[str, Any]:
+        budget = current_budget()
+        if budget is not None and budget.exhausted_writer():
+            budget.writer_forced_stop = True
+            return {'content': [{'type': 'text', 'text':
+                'The research allowance was reached. Completed source evidence was retained; unresolved facts remain unverified.'}],
+                'stop_reason': 'end_turn'}
+        timeout = deadline - loop.time()
+        if timeout <= 0:
+            raise TimeoutError("Model call deadline expired")
+        options = dict(create_kwargs)
+        model_attempt = prepare_model_request(options)
+        if model_attempt is not None and model_attempt.time_limit is not None:
+            timeout = min(timeout, max(.1, model_attempt.time_limit))
+        return await asyncio.wait_for(call_model_create(create, options), timeout=timeout)
+
+    # A timed-out executor worker can still be running. Retry only when
+    # the provider has explicitly completed the attempt with a transient failure.
+    retry = AsyncRetrying(
+        retry=retry_if_exception(lambda error: isinstance(error, ModelClientResponseError) and error.retryable),
+        stop=stop_after_attempt(attempts) | stop_before_delay(request_timeout),
+        wait=lambda state: min(0.25 * state.attempt_number, 1.0),
+        reraise=True,
+    )
+    return await retry(invoke)
 
 
-async def _call_create(create: Any, create_kwargs: dict[str, Any]) -> dict[str, Any]:
+async def call_model_create(create: Any, create_kwargs: dict[str, Any]) -> Any:
+    """Invoke one SDK call under the caller's context and timeout."""
     if inspect.iscoroutinefunction(create):
         return await create(**create_kwargs)
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, lambda: create(**create_kwargs))
+    result = await asyncio.to_thread(create, **create_kwargs)
+    return await result if inspect.isawaitable(result) else result
 
 
 def _model_retry_attempts() -> int:
@@ -605,38 +691,21 @@ def _message_text(content: Any) -> str:
 
 
 def _tool_definition_from_langchain_tool(tool: Any) -> dict[str, Any]:
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
     if isinstance(tool, dict):
         if "input_schema" in tool:
-            return dict(tool)
-        function = tool.get("function")
-        if isinstance(function, dict):
-            return {
-                "name": str(function.get("name") or tool.get("name") or ""),
-                "description": str(function.get("description") or ""),
-                "input_schema": function.get("parameters") or {"type": "object", "properties": {}},
-            }
-        return {
-            "name": str(tool.get("name") or ""),
-            "description": str(tool.get("description") or ""),
-            "input_schema": tool.get("args_schema") or tool.get("input_schema") or {"type": "object", "properties": {}},
-        }
+            return dict(tool)  # Already in the runtime format, including scope metadata.
+        if "args_schema" in tool:
+            tool = {**tool, "parameters": tool["args_schema"]}
+        elif "function" in tool and "type" not in tool:
+            tool = {"type": "function", **tool}
+    function = convert_to_openai_tool(tool)["function"]
     return {
-        "name": str(getattr(tool, "name", "")),
-        "description": str(getattr(tool, "description", "") or ""),
-        "input_schema": _args_schema_from_langchain_tool(tool),
+        "name": function["name"],
+        "description": function.get("description") or "",
+        "input_schema": function.get("parameters") or {"type": "object", "properties": {}},
     }
-
-
-def _args_schema_from_langchain_tool(tool: Any) -> dict[str, Any]:
-    args_schema = getattr(tool, "args_schema", None)
-    if isinstance(args_schema, dict):
-        return args_schema
-    if args_schema is not None and hasattr(args_schema, "model_json_schema"):
-        return args_schema.model_json_schema()
-    args = getattr(tool, "args", None)
-    if isinstance(args, dict):
-        return {"type": "object", "properties": args}
-    return {"type": "object", "properties": {}}
 
 
 def _enhanced_tool_description(tool_definition: dict[str, Any]) -> str:

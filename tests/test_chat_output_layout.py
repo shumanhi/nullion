@@ -55,6 +55,8 @@ def test_emphasis_across_a_soft_wrap_is_rendered(label):
     ('[**Source**](https://example.com/a)', '<a href="https://example.com/a"><b>Source</b></a>'),
     ('> **引用**\n> next', '<blockquote><b>引用</b>\nnext</blockquote>'),
     ('`**literal** <b>`', '<code>**literal** &lt;b&gt;</code>'),
+    ('~~~~text\n```literal```\n~~~~\n**続き**', '<pre><code class="language-text">```literal```\n</code></pre>\n<b>続き</b>'),
+    ('````text\n```\n````', '<pre><code class="language-text">```\n</code></pre>'),
 ])
 def test_markdown_is_parsed_as_syntax(source, expected):
     rendered, options = format_telegram_text(source)
@@ -150,3 +152,11 @@ def test_large_link_prefix_cannot_split_an_entity_or_stall(label):
 def test_plain_fallback_retains_source_urls_without_markdown_wrappers():
     from nullion.telegram_formatting import telegram_plain_text
     assert telegram_plain_text('**Result** [Source](https://example.com/?a=1&b=2)') == 'Result Source (https://example.com/?a=1&b=2)'
+
+
+
+def test_chat_table_preserves_adjacent_prose_with_pipes():
+    from nullion.chat_text import make_markdown_tables_chat_readable
+
+    raw = "| Name | Value |\n| --- | --- |\n| A | B |\nKeep X | or Y | and Z."
+    assert make_markdown_tables_chat_readable(raw) == "- A: B\nKeep X | or Y | and Z."

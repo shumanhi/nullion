@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 import os
-import zipfile
+from dataclasses import asdict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -412,26 +413,18 @@ def test_mini_agent_launch_policy_covers_hold_deny_launch_and_safe_routes() -> N
     assert decide_mini_agent_launch(capsule("unknown")).reason == "intent_state=unknown;decision=deny"
 
 
-def test_orchestrator_partial_task_results_map_to_waiting_input() -> None:
-    from nullion.agent_orchestrator import (
-        _mini_agent_run_status_for_task_result,
-        _progress_kind_for_task_result,
-        _task_status_for_task_result,
-    )
+@pytest.mark.parametrize('reason,kind', [('user_input','input_needed'), ('approval','approval_needed')])
+@pytest.mark.parametrize('output', ['Which one?', '選択', 'Requête', ''])
+def test_orchestrator_pauses_use_typed_input_metadata(reason,kind,output):
+    from nullion.agent_turn.dispatch import _task_disposition
     from nullion.mini_agent_runs import MiniAgentRunStatus
 
-    user_input = TaskResult("t1", "partial", output="Waiting for user input: Pick one")
-    approval = TaskResult("t2", "partial", output="Approval required before this delegated task can continue.")
-
-    assert _task_status_for_task_result(user_input) is TaskStatus.WAITING_INPUT
-    assert _mini_agent_run_status_for_task_result(user_input) is MiniAgentRunStatus.WAITING_INPUT
-    assert _progress_kind_for_task_result(user_input) == "input_needed"
-    assert _task_status_for_task_result(approval) is TaskStatus.WAITING_INPUT
-    assert _progress_kind_for_task_result(approval) == "approval_needed"
+    result = TaskResult('paused', 'partial', output=output, resume_token={'reason': reason})
+    assert _task_disposition(result) == (TaskStatus.WAITING_INPUT, MiniAgentRunStatus.WAITING_INPUT, kind)
 
 
 def test_delegated_pause_persists_resume_token_for_approval() -> None:
-    from nullion.agent_orchestrator import _store_delegated_pause_suspended_turn
+    from nullion.agent_turn.dispatch import _store_delegated_pause_suspended_turn
     from nullion.runtime_store import RuntimeStore
 
     store = RuntimeStore()
@@ -528,7 +521,6 @@ def test_delegated_resume_uses_waiting_task_state_without_text_phrases() -> None
         agent_orchestrator=Orchestrator(),
         tool_registry=ToolRegistry(),
         user_response="arbitrary non-command response",
-        background=True,
     )
 
     assert reply == "Continuing the paused planner task."
@@ -665,7 +657,7 @@ async def test_result_aggregator_delivers_status_summary_final_and_artifacts(tmp
         "📊 **PLANNER RESULT**\n\nFor: Do work\n\nCompleted 2/2 task(s). • Task t1: alpha • Task t2: beta",
         {"group_id": "g1"},
     ) in deliveries
-    assert ("c1", str(prepared), {"group_id": "g1", "is_artifact": True}) in deliveries
+    assert ("c1", str(prepared), {"group_id": "g1", "is_artifact": True, "artifact_digest": sha256(prepared.read_bytes()).hexdigest()}) in deliveries
 
     deliveries.clear()
     await aggregator._handle(ProgressUpdate(agent_id="a1", task_id="t1", group_id="g1", kind="task_complete"))
@@ -769,7 +761,7 @@ async def test_result_aggregator_fallback_hides_raw_tool_payloads() -> None:
     final_messages = [text for _, text, kwargs in deliveries if kwargs == {"group_id": "g-raw"}]
     assert final_messages
     final = final_messages[-1]
-    assert "No report was published" in final
+    assert "Some requested work remains unfinished" in final
     assert "stdout" not in final
     assert "stderr" not in final
     assert "exit_code" not in final
@@ -908,7 +900,7 @@ async def test_scheduled_result_aggregator_keeps_structured_artifact_delivery(tm
         ProgressUpdate(agent_id="a1", task_id="deliver", group_id="g-scheduled", kind="task_complete")
     )
 
-    assert ("telegram:123", str(html), {"group_id": "g-scheduled", "is_artifact": True}) in deliveries
+    assert ("telegram:123", str(html), {"group_id": "g-scheduled", "is_artifact": True, "artifact_digest": sha256(html.read_bytes()).hexdigest()}) in deliveries
 
 
 @pytest.mark.asyncio
@@ -1406,7 +1398,7 @@ async def test_result_aggregator_delivers_terminal_failure_after_visible_task_ca
         "📊 **PLANNER RESULT**\n\nFor: Plan the trip and report back\n\n"
         "Completed 0/2 task(s). 2 failed. Failure reasons: "
         "Task research: Timed out without reaching a terminal state.; "
-        "Task write: Dependency failed: research. No report was published."
+        "Task write: Dependency failed: research. Some requested work remains unfinished."
     ]
 
 
@@ -1479,7 +1471,7 @@ async def test_result_aggregator_materializes_missing_text_artifact(monkeypatch,
     assert (
         "telegram:123",
         str(output_path),
-        {"group_id": "g-file", "is_artifact": True},
+        {"group_id": "g-file", "is_artifact": True, "artifact_digest": sha256(output_path.read_bytes()).hexdigest()},
     ) in deliveries
     assert all("Review warning:" not in text for _, text, kwargs in deliveries if kwargs == {"group_id": "g-file"})
     assert finalize_delegated_artifacts(group) == [str(output_path)]
@@ -1534,7 +1526,7 @@ async def test_result_aggregator_delivers_existing_artifact_named_in_task_output
     assert (
         "telegram:123",
         str(pdf_path),
-        {"group_id": "g-pdf", "is_artifact": True},
+        {"group_id": "g-pdf", "is_artifact": True, "artifact_digest": sha256(pdf_path.read_bytes()).hexdigest()},
     ) in deliveries
 
 
@@ -1853,7 +1845,7 @@ async def test_result_aggregator_delivers_failure_summary_when_task_feed_visible
         "telegram:123",
         "📊 **PLANNER RESULT**\n\nFor: make a report\n\n"
         "Completed 0/2 task(s). 2 failed. Failure reasons: "
-        "Task fetch: fetch failed; Task pdf: pdf failed. No report was published.",
+        "Task fetch: fetch failed; Task pdf: pdf failed. Some requested work remains unfinished.",
         {"group_id": "g-failed"},
     ) in deliveries
 
@@ -1888,7 +1880,7 @@ async def test_result_aggregator_keeps_failure_summary_when_task_feed_hidden() -
     assert (
         "telegram:123",
         "📊 **PLANNER RESULT**\n\nFor: make a report\n\n"
-        "Completed 0/1 task(s). 1 failed. Failure reasons: Task fetch: fetch failed. No report was published.",
+        "Completed 0/1 task(s). 1 failed. Failure reasons: Task fetch: fetch failed. Some requested work remains unfinished.",
         {"group_id": "g-hidden"},
     ) in deliveries
 
@@ -2019,7 +2011,7 @@ async def test_result_aggregator_keeps_failed_source_and_verifier_rows_when_a_fi
 
 
 @pytest.mark.asyncio
-async def test_result_aggregator_hides_recoverable_artifact_x_while_producer_runs() -> None:
+async def test_result_aggregator_never_marks_failed_inputs_as_complete_while_producer_runs() -> None:
     deliveries: list[tuple[str, str, dict]] = []
     collect = task(
         "collect",
@@ -2083,12 +2075,12 @@ async def test_result_aggregator_hides_recoverable_artifact_x_while_producer_run
     status_messages = [text for _, text, kwargs in deliveries if kwargs.get("status_kind") == "task_summary"]
     assert status_messages
     active_status = status_messages[-1]
-    assert "☑ Collect product links" in active_status
-    assert "☑ Extract product data" in active_status
+    assert "✕ Collect product links" in active_status
+    assert "✕ Extract product data" in active_status
     assert "◐ Create Excel file" in active_status
-    assert "☐ Verify artifact" in active_status
-    assert "☐ Deliver receipt" in active_status
-    assert "✕" not in active_status
+    assert "✕ Verify artifact" in active_status
+    assert "✕ Deliver receipt" in active_status
+    assert "☑" not in active_status
 
 
 @pytest.mark.asyncio
@@ -2098,7 +2090,11 @@ async def test_deep_agent_fallback_creates_spreadsheet_from_browser_items(tmp_pa
 
     output_path = tmp_path / "collected_items.xlsx"
     local_image = tmp_path / "product.png"
-    local_image.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as SheetImage
+    from PIL import Image
+
+    Image.effect_noise((64, 64), 30).save(local_image)
     calls: list[tuple[str, dict[str, object]]] = []
 
     class FakeToolRegistry:
@@ -2122,12 +2118,11 @@ async def test_deep_agent_fallback_creates_spreadsheet_from_browser_items(tmp_pa
                     },
                 )
             if invocation.tool_name == "spreadsheet_create":
-                with zipfile.ZipFile(output_path, "w") as workbook:
-                    workbook.writestr(
-                        "xl/worksheets/sheet1.xml",
-                        "<worksheet><sheetData><row r=\"2\"><c r=\"A2\"><v>1</v></c></row></sheetData></worksheet>",
-                    )
-                    workbook.writestr("xl/media/image1.png", b"\x89PNG\r\n\x1a\n" + b"0" * 1024)
+                workbook = Workbook()
+                workbook.active.append(["商品"])
+                workbook.active.append(["Example Pendant"])
+                workbook.active.add_image(SheetImage(local_image), "B2")
+                workbook.save(output_path)
                 return ToolResult(
                     invocation.invocation_id,
                     invocation.tool_name,
@@ -2221,12 +2216,6 @@ async def test_result_aggregator_progress_input_failure_cancel_and_model_summary
 
     await aggregator._handle(ProgressUpdate(agent_id="a", task_id="t1", group_id="g1", kind="progress_note", message="halfway"))
     await aggregator._handle(ProgressUpdate(agent_id="a", task_id="t1", group_id="g1", kind="input_needed", message="Pick one"))
-    await aggregator._handle(ProgressUpdate(agent_id="a", task_id="t1", group_id="g1", kind="task_failed", message="bad"))
-
-    assert any(text == "→ [Task t1] halfway" for _, text, _ in deliveries)
-    assert any(text == "? Pick one" and kwargs["is_question"] for _, text, kwargs in deliveries)
-    assert any("Failure reasons: Task t1: bad" in text and "No report was published" in text for _,text,_ in deliveries)
-
     await aggregator._handle(
         ProgressUpdate(
             agent_id="a",
@@ -2241,6 +2230,12 @@ async def test_result_aggregator_progress_input_failure_cancel_and_model_summary
         and kwargs == {"is_status": True, "group_id": "g1", "status_kind": "approval_needed"}
         for _, text, kwargs in deliveries
     )
+
+    await aggregator._handle(ProgressUpdate(agent_id="a", task_id="t1", group_id="g1", kind="task_failed", message="bad"))
+
+    assert any(text == "→ [Task t1] halfway" for _, text, _ in deliveries)
+    assert any(text == "Pick one" and kwargs["is_question"] for _, text, kwargs in deliveries)
+    assert any("Failure reasons: Task t1: bad" in text and "Some requested work remains unfinished" in text for _,text,_ in deliveries)
 
     deliveries.clear()
     group2 = TaskGroup(group_id="g2", conversation_id="c2", original_message="Cancel", tasks=[task("t2", TaskStatus.CANCELLED)])
@@ -2282,7 +2277,7 @@ async def test_result_aggregator_dedupes_replayed_input_needed_question() -> Non
         for _, text, kwargs in deliveries
         if kwargs.get("is_question")
     ]
-    assert question_deliveries == [("? Need one decision", {"is_question": True})]
+    assert question_deliveries == [("Need one decision", {"is_question": True})]
 
 
 def test_result_aggregator_requested_attachment_detection_avoids_model_call() -> None:
@@ -2499,11 +2494,14 @@ async def test_dispatch_request_delivers_initial_task_card_from_structured_plan(
     )
 
     assert result.status_delivered is True
+    card = deliveries[0][2]["planner_card"]
+    assert asdict(card) == result.planner_card
+    assert card.render_text() == result.acknowledgment
     assert deliveries == [
         (
             "telegram:123",
             result.acknowledgment,
-            {"is_status": True, "group_id": "g-card", "status_kind": "task_summary"},
+            {"planner_card": card, "is_status": True, "group_id": "g-card", "status_kind": "task_summary"},
         )
     ]
     assert "Planner: Sequential Mission" in result.acknowledgment
@@ -2569,11 +2567,14 @@ async def test_dispatch_request_delivers_requested_single_task_card(monkeypatch)
     assert result.is_single_task is True
     assert result.task_count == 1
     assert "Planner: Single Turn" in result.acknowledgment
+    card = deliveries[0][2]["planner_card"]
+    assert asdict(card) == result.planner_card
+    assert card.render_text() == result.acknowledgment
     assert deliveries == [
         (
             "telegram:123",
             result.acknowledgment,
-            {"is_status": True, "group_id": result.group_id, "status_kind": "task_summary"},
+            {"planner_card": card, "is_status": True, "group_id": result.group_id, "status_kind": "task_summary"},
         )
     ]
     for pending in list(orchestrator._supervisor_tasks or ()):
@@ -2637,6 +2638,8 @@ async def test_mini_agent_task_runner_times_out_and_emits_terminal_failure() -> 
 async def test_scheduled_background_task_runner_is_not_cut_off_by_interactive_timeout() -> None:
     registry = TaskRegistry()
     queued = task("scheduled", TaskStatus.QUEUED)
+    queued.group_id = "g-scheduled"
+    queued.conversation_id = "telegram:123"
     queued.timeout_s = 0.01
     queued.metadata["scheduled_task_run"] = True
     group = TaskGroup(
@@ -2950,7 +2953,7 @@ async def test_result_aggregator_delivers_verified_media_from_completed_non_leaf
         )
     )
 
-    assert ("telegram:123", str(report), {"group_id": "g-cron-report", "is_artifact": True}) in deliveries
+    assert ("telegram:123", str(report), {"group_id": "g-cron-report", "is_artifact": True, "artifact_digest": sha256(report.read_bytes()).hexdigest()}) in deliveries
     final_messages = [text for _, text, kwargs in deliveries if kwargs == {"group_id": "g-cron-report"}]
     assert final_messages
     assert all("MEDIA" not in message and str(report) not in message for message in final_messages)

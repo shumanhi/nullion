@@ -1,22 +1,17 @@
 import json
-from types import SimpleNamespace
 import pytest
-from nullion.tools import ToolResult,ToolRegistry
-from nullion import agent_orchestrator as a
+from nullion.tools import ToolResult
 from nullion.source_observation_contract import source_capture_review_records
 
 
 
 
-@pytest.mark.parametrize('kind',['fact','constraint','comparison_side','action','deliverable'])
-def test_only_bound_factual_source_records_can_supply_new_adapter_proof(kind):
+def test_only_bound_factual_source_records_can_supply_new_adapter_proof():
     source=ToolResult('native','new_reader','completed',{'record':{'key':'記録','value':37},'source_record_collections':[{'path':['record'],'identity_fields':['key'],'cardinality':'one'}]})
     records,fingerprints=source_capture_review_records([source]);assert len(records)==1
-    row=a._CompletionRequirementContractRow('r1','Verify outcome',kind,('old_reader',),'one')
-    review=a._CompletionReviewDecision('complete',all_material_requirements_enumerated=True,material_requirements=(a._CompletionReviewMaterialRequirement('r1','Verify outcome',kind,True,True,(records[0].invocation_id,)),))
-    valid=a._forced_completion_review_is_grounded(review,tool_results=records,requirement_contract=(row,),source_record_fingerprints=fingerprints)
-    assert valid is (kind in {'fact','constraint','comparison_side'})
-    assert not a._forced_completion_review_is_grounded(review,tool_results=records,requirement_contract=(row,),source_record_fingerprints={})
+    record, = records
+    assert record.invocation_id in fingerprints
+    assert record.output['record'] == source.output['record']
 
 
 @pytest.mark.parametrize('cardinality',['one','many','invalid'])
@@ -53,7 +48,7 @@ def test_reviewed_parallel_manifest_formats_merge_but_parent_selection_supersede
 
 
 @pytest.mark.parametrize('change',[{}, {'completion_review_owner':'producer'}, {'required_artifact_extensions':['.pdf']}, {'scheduled_task_run':False}])
-def test_old_scheduler_owner_hint_cannot_bypass_common_outcome_review(change):
+def test_old_scheduler_owner_hint_cannot_bypass_file_delivery(change):
     context={'scheduled_task_run':True,'requires_artifact_delivery':True,'completion_review_owner':'cron_delivery','required_artifact_extensions':['.html'],**change}
-    assert not a._completion_review_required({'tool_flow_context': context},
-        tool_results=[ToolResult('source', 'sensor_read', 'completed', {'value': 7})])
+    from nullion.agent_turn.artifacts import _turn_has_artifact_delivery_contract
+    assert _turn_has_artifact_delivery_contract({'tool_flow_context':context})

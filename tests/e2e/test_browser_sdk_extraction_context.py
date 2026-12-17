@@ -14,7 +14,7 @@ def test_real_sdk_extraction_values_reach_next_step_without_a_repeated_query(tmp
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     worker = sys.executable
     for key, value in {"NULLION_HOME":str(tmp_path), "NULLION_BROWSER_BLOCK_PRIVATE":"false", "NULLION_BROWSER_HEADLESS":"true", "NULLION_BROWSER_USE_SANDBOX":"false", "ANONYMIZED_TELEMETRY":"false"}.items(): monkeypatch.setenv(key, value)
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')

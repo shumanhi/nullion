@@ -111,7 +111,8 @@ def test_dispatch_terminal_fact_survives_shared_reply_metadata(terminal):
 
 
 def test_doctor_async_notice_uses_persistent_callback_owner_loop():
-    from nullion.agent_orchestrator import AgentOrchestrator, _notify_long_running_tool_loop
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.telemetry import _notify_long_running_tool_loop
     from nullion.tools import ToolResult
     orchestrator = AgentOrchestrator(model_client=object())
     loop = orchestrator._ensure_dispatcher_loop()
@@ -127,7 +128,7 @@ def test_doctor_async_notice_uses_persistent_callback_owner_loop():
 
 @pytest.mark.parametrize("emoji_level,marker", [("minimal", "🩺 "), ("none", "")])
 def test_doctor_progress_names_scheduled_task_in_shared_message(monkeypatch, emoji_level, marker):
-    from nullion.agent_orchestrator import _notify_long_running_tool_loop
+    from nullion.agent_turn.telemetry import _notify_long_running_tool_loop
     from nullion.preferences import Preferences
     from nullion.tools import ToolResult
 
@@ -147,7 +148,8 @@ def test_doctor_progress_names_scheduled_task_in_shared_message(monkeypatch, emo
 
 def test_timed_out_doctor_notice_does_not_publish_after_terminal_reply():
     import time
-    from nullion.agent_orchestrator import AgentOrchestrator, _notify_long_running_tool_loop
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.telemetry import _notify_long_running_tool_loop
     from nullion.tools import ToolResult
     orchestrator = AgentOrchestrator(model_client=object())
     loop = orchestrator._ensure_dispatcher_loop()

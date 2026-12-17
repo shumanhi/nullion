@@ -92,6 +92,11 @@ def test_native_aggregator_renders_current_work_and_preserves_quiet_final(tmp_pa
                 update('task_started')
                 expect(card.locator('.run-activity')).to_have_count(0)
                 expect(card).to_contain_text('確認')
+                assert owner.deliver_fn(conversation, '確認待ち\n  ☑ 画面上の文字',
+                    is_status=True, group_id='text-status', status_kind='task_summary') is True
+                text_status = page.locator('.task-status-bubble[data-task-group-id="text-status"]')
+                expect(text_status).to_contain_text('画面上の文字')
+                expect(text_status.locator('.task-status-row')).to_have_count(0)
             monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'off')
             assert owner.deliver_fn(conversation, 'Planner: Sequential Mission\n  ◐ 隠す',
                 is_status=True,group_id='hidden',status_kind='task_summary') is True

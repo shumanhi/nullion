@@ -72,6 +72,8 @@ def test_read_policy_is_enforced_even_when_primary_selects_adaptive_browser_firs
                 print(self.errors[-1])
                 raise
         def respond(self, **kwargs):
+            if any(tool['name'] == 'SelectTurnRelationship' for tool in kwargs.get('tools', [])):
+                return call('SelectTurnRelationship', {'relationship': 'separate', 'confidence': 1.0})
             if any(tool['name'] == 'browser_decision' for tool in kwargs.get('tools', [])):
                 self.inner_calls += 1
                 time.sleep(2)
@@ -111,6 +113,7 @@ def test_read_policy_is_enforced_even_when_primary_selects_adaptive_browser_firs
         finally:
             with search_lock:searching -= 1
     register_search_plugin(registry,web_searcher=public_search)
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv('NULLION_PROVIDER_BINDINGS', 'search_plugin=brave_search_provider')
     monkeypatch.setenv('NULLION_BRAVE_SEARCH_API_KEY', 'local-fixture-not-a-real-key')
     monkeypatch.setattr('nullion.providers.resolve_plugin_provider_kwargs',

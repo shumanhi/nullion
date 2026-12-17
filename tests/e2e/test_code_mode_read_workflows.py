@@ -145,6 +145,7 @@ def test_large_email_batch_preserves_deadline_comparison_through_chat(tmp_path, 
         phase = 0
         evidence_received = False
         evidence_checks = None
+        missing_ranges = {}
 
         def create(self, **kwargs):
             protocol = workflow_provider_reply(kwargs, completion=True)
@@ -171,8 +172,16 @@ def test_large_email_batch_preserves_deadline_comparison_through_chat(tmp_path, 
                     for part in block['content'] if part.get('type') == 'text' and part['text'].startswith('{')]
                 observations = [row for payload in payloads
                     for row in (payload.get('output') or {}).get('native_observations', [])]
-                self.native_ids = {(row.get('output') or {}).get('id'): row['invocation_id'] for row in observations}
-                self.calendar_id = next(row['invocation_id'] for row in observations if row['tool_name'] == 'calendar_list')
+                self.bodies = {}
+                for row in observations:
+                    if row['tool_name'] != 'email_read':
+                        continue
+                    message = row['output']['message']
+                    self.bodies[row['output']['id']] = [
+                        {**ref, "shown": message['body'][ref['offset']:ref['offset'] + ref['length']]}
+                        for ref in message['evidence_blocks']]
+                self.calendar_ref = next(row['output']['results'][0]['evidence_refs']['start']
+                                         for row in observations if row['tool_name'] == 'calendar_list')
             if self.phase == 3 and late_body:
                 assert 'Easement renewal: 2027-02-07, 73 USD.' not in evidence
                 observation = next(row for row in observations if (row.get('output') or {}).get('id') == 'mail-9')
@@ -195,19 +204,38 @@ def test_large_email_batch_preserves_deadline_comparison_through_chat(tmp_path, 
             if not self.evidence_received:
                 return text('The evidence needed to compare the account records was unavailable.')
             final_tool = next(tool for tool in kwargs['tools'] if tool['name'] == 'present_research_answer')
-            assert 'invocation_id, json_pointer and the exact value' in final_tool['description']
-            references = [
-                {'invocation_id': self.native_ids[identity], 'json_pointer': '/message/body',
-                 'text_match': 'unique_substring', 'value': quote}
-                for identity, quote in (
-                    ('mail-8', 'Observatory permit: 2027-02-04, 42 USD.'),
-                    ('mail-9', 'Easement renewal: 2027-02-07, 73 USD.'))
-            ]
-            references.append({'invocation_id': self.calendar_id, 'json_pointer': '/results/0/start', 'value': '2027-02-04'})
+            assert 'evidence_ref' in final_tool['description']
+            assert 'source_groups' not in final_tool['input_schema']['properties']
+            if late_body:
+                inspected = next(json.loads(part['text'])['output']['value']
+                    for message in kwargs['messages'] for block in message.get('content', [])
+                    if block.get('tool_use_id') == 'deadline-inspection-program'
+                    for part in block['content'] if part.get('type') == 'text')
+                window = inspected['windows'][0]
+                self.bodies['mail-9'] = [
+                    {**row, "shown": window['content'][row['offset']:row['offset'] + row['length']]}
+                    for row in window['evidence_blocks']]
+            references = []
+            for identity, quote in (
+                ('mail-8', 'Observatory permit: 2027-02-04, 42 USD.'),
+                ('mail-9', 'Easement renewal: 2027-02-07, 73 USD.'),
+            ):
+                candidates = self.bodies[identity]
+                match = next((block for block in candidates if quote in block['shown']), None)
+                if match is None:
+                    self.missing_ranges = {identity: [(b['offset'], b['length']) for b in candidates]}
+                    self.evidence_received = False
+                    return text('The comparison had no usable source reference.')
+                references.append({'evidence_ref': match['evidence_ref'], 'quote': quote})
+            references.append({'evidence_ref': self.calendar_ref})
             return call('present_research_answer', {
                 'answer': ('Observatory permit, 2027-02-04, 42 USD: calendar match. '
                            'Easement renewal, 2027-02-07, 73 USD: no calendar match.'),
                 'outcome_updates': [{'id': 'comparison', 'status': 'verified', 'evidence': references}],
+                'source_groups': [{'subject': 'Registro interno', 'fields': [
+                    {'label': 'Extracto sin resumir', 'evidence': references[0]},
+                    {'label': 'Fecha original', 'evidence': references[2]},
+                ]}],
             })
 
     model = Model()
@@ -216,9 +244,12 @@ def test_large_email_batch_preserves_deadline_comparison_through_chat(tmp_path, 
         response = client.post('/api/chat', json={'text': prompt, 'conversation_id': conversation})
 
     assert response.status_code == 200
-    assert model.evidence_received, (model.evidence_checks, response.text)
-    assert '2027-02-04, 42 USD: calendar match' in response.json()['text']
-    assert '2027-02-07, 73 USD: no calendar match' in response.json()['text']
+    assert model.evidence_received, (model.missing_ranges, model.evidence_checks, response.text)
+    reply = response.json()['text']
+    assert '2027-02-04, 42 USD: calendar match' in reply
+    assert '2027-02-07, 73 USD: no calendar match' in reply
+    assert 'Registro interno' not in reply and 'Extracto sin resumir' not in reply
+    assert reply.count('Observatory permit') == 1
     assert not response.json()['artifacts']
     assert calls == ['search', 'calendar', *records]
     turn = next(event for event in runtime.store.list_conversation_events(conversation)
@@ -234,8 +265,11 @@ def test_large_email_batch_preserves_deadline_comparison_through_chat(tmp_path, 
     assert turn['response_fulfilled'] is True
 
 
-@pytest.mark.parametrize('execution_layer', ['off', 'read_only'])
-def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch, record_property, execution_layer):
+@pytest.mark.parametrize('execution_layer,fits,layout', [
+    (layer, fits, 'standard') for layer in ('off', 'read_only') for fits in (True, False)
+] + [('read_only', True, 'mixed'), ('read_only', True, 'unicode'), ('read_only', True, 'receipt')])
+def test_selected_mail_batch_completes_as_one_bounded_read(
+        tmp_path, monkeypatch, record_property, execution_layer, fits, layout):
     import base64
     from threading import Lock
     from types import SimpleNamespace
@@ -257,7 +291,8 @@ def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch
     monkeypatch.setattr(tools, '_connector_request_headers', lambda *args: {'Authorization': 'Bearer fixture'})
     monkeypatch.setattr(tools, '_email_messages_endpoint_for_provider', lambda *args: 'https://provider.invalid/messages')
     monkeypatch.setattr(tools, '_calendar_events_endpoint_for_provider', lambda *args: 'https://provider.invalid/calendar')
-    ids = [f'first-mail-{i}' for i in range(10)]
+    count = 10 if layout == 'standard' else 2
+    ids = [f'first-mail-{i}' for i in range(count)]
     calls, owners, starts, samples = [], [], [], []
     active = peak = 0
     mutex = Lock()
@@ -270,7 +305,7 @@ def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch
             return {'messages': [{'id': key} for key in ids]}
         identifier = url.rsplit('/', 1)[-1]
         with mutex:
-            if active == 0 and len(calls) % 10 == 0:
+            if active == 0 and len(calls) % count == 0:
                 starts.append(time.monotonic())
             calls.append(identifier)
             owners.append((tools.tool_execution_owner()['invocation_id'], invocation.invocation_id))
@@ -278,9 +313,13 @@ def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch
             peak = max(peak, active)
         try:
             time.sleep(.34)
-            prefix = 4100 if execution_layer == 'off' and identifier == ids[-1] else 120
+            prefix = 4100 if (execution_layer == 'off' or fits) and identifier == ids[-1] else 120
             body = f'Checked message {identifier}. ' + 'a' * prefix + (
-                ' Garden permit, 2027-07-14, 42 USD.' if identifier == ids[-1] else '') + 'z'*6500
+                ' Garden permit, 2027-07-14, 42 USD.' if identifier == ids[-1] else '') + 'z'*(3700 if fits else 6500)
+            if layout != 'standard':
+                fill = '日' * 25000 if layout in {'unicode', 'receipt'} else 'a' * (49000 if identifier == ids[-1] else 2000)
+                body = f'Checked message {identifier}. ' + fill + (
+                    ' Garden permit, 2027-07-14, 42 USD.' if identifier == ids[-1] else '')
             return {'id': identifier, 'payload': {'mimeType': 'text/plain', 'body': {
                 'data': base64.urlsafe_b64encode(body.encode()).decode(),
             }}}
@@ -311,6 +350,10 @@ def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch
                     calendar = call('calendar_list', {'start': '2027-07-01', 'end': '2027-08-01'})
                     searches['content'].extend(calendar['content'])
                     return searches
+                if layout == 'mixed':
+                    return call('code_mode', {'tool_names': ['email_search'], 'code':
+                        "hits = call_tool('email_search', {'query':'fixture','limit':10})['output']['results']\n"
+                        "[row['id'] for row in hits]"})
                 return call('code_mode', {'tool_names': ['email_search', 'calendar_list'], 'code':
                     "hits = call_tool('email_search', {'query':'fixture','limit':10})['output']['results']\n"
                     "calendar = call_tool('calendar_list', {'start':'2027-07-01','end':'2027-08-01'})['output']\n"
@@ -322,13 +365,18 @@ def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch
                     return call('email_read', {'ids': ids, 'independent_messages': True})
                 batch = call('code_mode', {'tool_names': ['email_read'], 'code':
                     "call_tool('email_read', {'ids':[row['id'] for row in hits],"
-                    "'independent_messages':True}, on_error='return')['output']"})
+                    "'independent_messages':True}, on_error='return')" + ("" if layout == 'receipt' else "['output']")})
+                if layout == 'mixed':
+                    batch = call('code_mode', {'tool_names': ['email_read', 'calendar_list'], 'code':
+                        "mail = call_tool('email_read', {'ids':[row['id'] for row in hits],"
+                        "'independent_messages':True})['output']\n"
+                        "calendar = call_tool('calendar_list', {'start':'2027-07-01','end':'2027-08-01'})['output']"})
                 batch['content'][0]['id'] = 'independent-mail-program'
                 return batch
             if self.phase == 4:
                 samples.append(time.monotonic() - starts[-1])
             evidence = json.dumps(kwargs['messages'], ensure_ascii=False)
-            if execution_layer == 'off' and self.phase == 4:
+            if execution_layer == 'off' and not fits and self.phase == 4:
                 assert 'inspect_retained_evidence' in {tool['name'] for tool in kwargs['tools']}
                 assert 'Garden permit, 2027-07-14, 42 USD.' not in evidence
                 payloads = [json.loads(part['text']) for message in kwargs['messages']
@@ -338,9 +386,10 @@ def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch
                     if isinstance(payload.get('output'), dict) and payload['output'].get('result_kind') == 'email_message_batch')
                 retained = batch_view['messages'][-1]['inspection_request']
                 return call('inspect_retained_evidence', {'requests': [{**retained, 'offset': 4000, 'length': 500}]})
-            assert self.phase == (5 if execution_layer == 'off' else 4)
-            assert all(f'Checked message {identifier}.' in evidence for identifier in ids)
-            assert 'Garden permit, 2027-07-14, 42 USD.' in evidence and 'entry-42' in evidence
+            assert self.phase == (5 if execution_layer == 'off' and not fits else 4)
+            self.missing = [fact for fact in [*(f'Checked message {identifier}.' for identifier in ids),
+                'Garden permit, 2027-07-14, 42 USD.', 'entry-42'] if fact not in evidence]
+            assert not self.missing
             return text('Garden permit, 2027-07-14, 42 USD: calendar match.')
 
     model = Model()
@@ -350,6 +399,7 @@ def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch
             model.prompt = prompt
             conversation = f'web:selected-mail-batch-{index}'
             result = client.post('/api/chat', json={'text': prompt, 'conversation_id': conversation})
+            assert not getattr(model, 'missing', []), model.missing
             assert result.status_code == 200 and '42 USD: calendar match' in result.json()['text'], result.text
             events = runtime.store.list_conversation_events(conversation)
             turn = next(e for e in events if e['event_type'] == 'conversation.chat_turn')
@@ -359,18 +409,18 @@ def test_selected_mail_batch_completes_as_one_bounded_read(tmp_path, monkeypatch
             assert batch['status'] == 'completed' and batch['output']['complete'] is True
             assert [row['id'] for row in rows] == ids and all(row['status'] == 'completed' for row in rows)
             inspections = [r for r in turn['tool_results'] if r['tool_name'] == 'inspect_retained_evidence']
-            assert len(inspections) == int(execution_layer == 'off')
+            assert len(inspections) == int(execution_layer == 'off' and not fits)
             if inspections:
                 assert inspections[0]['status'] == 'completed'
-            else:
+            elif execution_layer != 'off':
                 programs = [r['output'] for r in turn['tool_results'] if r['tool_name'] == 'code_mode']
                 assert programs[-1]['transfer_usage']['transferred_bytes'] < 64000
-            assert [child for owner, child in sorted(owners[-10:], key=lambda p: int(p[1].rsplit(':', 1)[-1]))] == [
-                f"{batch['invocation_id']}:message:{i}" for i in range(10)]
-            assert {owner for owner, _ in owners[-10:]} == {batch['invocation_id']}
+            assert [child for owner, child in sorted(owners[-count:], key=lambda p: int(p[1].rsplit(':', 1)[-1]))] == [
+                f"{batch['invocation_id']}:message:{i}" for i in range(count)]
+            assert {owner for owner, _ in owners[-count:]} == {batch['invocation_id']}
             budget = next(e for e in events if e['event_type'] == 'conversation.research_budget')
-            assert budget['usage']['research_native_calls'] == 12
-    assert len(calls) == 20 and peak == 3
+            assert budget['usage']['research_native_calls'] == count + 2
+    assert len(calls) == 2 * count and peak == min(count, 3)
     assert len(samples) == 2 and sum(samples) / 2 < 2.5 and max(samples) < 3, samples
     record_property('mean_selected_mail_batch_seconds', sum(samples) / len(samples))
 
