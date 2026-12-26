@@ -35,12 +35,12 @@ def test_background_inventory_is_never_rendered_as_requested_results():
 @pytest.mark.parametrize('prompt', ['残りの予定を確認。', 'Comprueba el horario solicitado.'])
 def test_one_prepared_answer_survives_review_failure_with_exact_layout(prompt):
     from nullion.execution_outcome import prepare_answer
-    from nullion.agent_orchestrator import _preserved_source_answer_on_failure
+    from nullion.agent_turn.completion import _preserved_source_answer_on_failure
     results = [context_result()]
     text = 'I could not verify the requested-date screening.\n\nThe calendar did not expose that date.'
     prepared = prepare_answer(prompt, text, results)
     state = {'user_message': prompt, 'tool_registry': ToolRegistry(), 'tool_results': results,
-        'source_answer_checkpoint': {'tool_result_count': 1, 'presentation': {}, 'composed_answer': prepared}}
+        'completion_prepared_answer': prepared}
     reply, _ = _preserved_source_answer_on_failure(state, 'Reviewer unavailable')
     assert reply == text and 'Here are the findings' not in reply
     state['user_message'] = 'Different prompt'
@@ -49,13 +49,12 @@ def test_one_prepared_answer_survives_review_failure_with_exact_layout(prompt):
 
 def test_new_evidence_invalidates_the_prepared_answer_instead_of_reconstructing_it():
     from nullion.execution_outcome import prepare_answer
-    from nullion.agent_orchestrator import _preserved_source_answer_on_failure
+    from nullion.agent_turn.completion import _preserved_source_answer_on_failure
     results = [context_result()]
     prepared = prepare_answer('確認。', 'Earlier finding.', results)
     state = {'user_message': '確認。', 'tool_registry': ToolRegistry(),
         'tool_results': [*results, ToolResult('new-capture', 'browser_run_task', 'completed', {'changed': True})],
-        'source_answer_checkpoint': {'tool_result_count': 1, 'presentation_reviewed': True,
-            'presentation': {}, 'composed_answer': prepared}}
+        'completion_prepared_answer': prepared}
     assert _preserved_source_answer_on_failure(state, 'Reviewer unavailable') is None
 
 

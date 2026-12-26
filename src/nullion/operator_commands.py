@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from nullion.runtime_home import default_credentials_path as _credentials_path
 from collections import Counter
 import asyncio
 from dataclasses import dataclass
@@ -12,10 +13,11 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -36,18 +38,18 @@ from nullion.doctor_playbooks import execute_doctor_playbook_command
 from nullion.health_action_notices import health_action_notice
 from nullion.runtime import (
     PersistentRuntime,
-    archive_stored_builder_proposal,
     build_runtime_status_snapshot,
     format_doctor_diagnosis_for_operator,
     get_builder_proposal,
     get_skill,
     list_builder_proposals,
     list_skills,
-    reject_stored_builder_proposal,
     render_skill_for_telegram,
 )
 from nullion.run_activity import set_verbose_mode, verbose_mode_status_text
-from nullion.runtime_status import compute_approval_pressure
+from nullion.runtime_persistence import read_runtime_status_store
+from nullion.runtime_store import RuntimeStore
+from nullion.runtime_status import build_runtime_status_snapshot as build_status_snapshot, compute_approval_pressure
 from nullion.runtime_config import current_runtime_config, persist_model_name
 from nullion.thinking_display import (
     set_thinking_display_enabled,
@@ -74,6 +76,7 @@ class OperatorCommandSpec:
     description: str
     telegram_command: str | None = None
     hidden_from_suggestions: bool = False
+    access_state: Literal["read", "write"] | None = None
 
     @property
     def head(self) -> str:
@@ -94,6 +97,7 @@ _OPERATOR_COMMAND_SPECS: tuple[OperatorCommandSpec, ...] = (
     OperatorCommandSpec("/stop", "Stop active work in this session", "stop"),
     OperatorCommandSpec("/new", "Start fresh while keeping saved history", "new"),
     OperatorCommandSpec("/verbose [on|off|status]", "Toggle activity details", "verbose"),
+    OperatorCommandSpec("/performance [on|off]", "Toggle timing and token usage on replies", "performance"),
     OperatorCommandSpec("/thinking [on|off|status]", "Show or hide provider reasoning summaries separately", "thinking"),
     OperatorCommandSpec("/streaming [on|off|status]", "Toggle streamed chat replies where supported", "streaming"),
     OperatorCommandSpec("/update [--ignore-checks|--force]", "Update Nullion safely with automatic rollback", "update"),
@@ -102,13 +106,13 @@ _OPERATOR_COMMAND_SPECS: tuple[OperatorCommandSpec, ...] = (
     OperatorCommandSpec("/model [provider] <model_name>", "Switch to a different model", "model"),
     OperatorCommandSpec("/memory [all]", "Show saved memory", "memory"),
     OperatorCommandSpec("/memory delete <n|entry_id|last-hour|24h|all>", "Delete saved memory", None),
-    OperatorCommandSpec("/approvals", "List pending approval requests", "approvals"),
-    OperatorCommandSpec("/approval <n|approval_id>", "Show one approval request", "approval"),
-    OperatorCommandSpec("/approve <n|approval_id>", "Approve one pending request", "approve"),
-    OperatorCommandSpec("/deny <n|approval_id>", "Deny one pending request", "deny"),
-    OperatorCommandSpec("/grants", "List active permission grants", "grants"),
-    OperatorCommandSpec("/grant <n|grant_id>", "Show one permission grant", "grant"),
-    OperatorCommandSpec("/revoke-grant <n|grant_id>", "Revoke one permission grant", "revoke_grant"),
+    OperatorCommandSpec("/approvals", "List pending approval requests", "approvals", access_state="read"),
+    OperatorCommandSpec("/approval <n|approval_id>", "Show one approval request", "approval", access_state="read"),
+    OperatorCommandSpec("/approve <n|approval_id>", "Approve one pending request", "approve", access_state="write"),
+    OperatorCommandSpec("/deny <n|approval_id>", "Deny one pending request", "deny", access_state="write"),
+    OperatorCommandSpec("/grants", "List active permission grants", "grants", access_state="read"),
+    OperatorCommandSpec("/grant <n|grant_id>", "Show one permission grant", "grant", access_state="read"),
+    OperatorCommandSpec("/revoke-grant <n|grant_id>", "Revoke one permission grant", "revoke_grant", access_state="write"),
     OperatorCommandSpec("/proposals", "List Builder proposals", "proposals"),
     OperatorCommandSpec("/proposal <n|proposal_id>", "Show one Builder proposal", "proposal"),
     OperatorCommandSpec("/accept-proposal <n|proposal_id>", "Accept a saved skill proposal", "accept_proposal"),
@@ -152,6 +156,31 @@ _TELEGRAM_COMMAND_ALIASES = {
     for spec in _OPERATOR_COMMAND_SPECS
     if spec.telegram_command and f"/{spec.telegram_command}" != spec.head
 }
+
+
+_ACCESS_STATE_BY_COMMAND = {
+    spec.head: spec.access_state for spec in _OPERATOR_COMMAND_SPECS if spec.access_state is not None
+}
+
+
+def operator_access_state(text: object) -> Literal["read", "write"] | None:
+    parts = str(text or "").split(maxsplit=1)
+    return _ACCESS_STATE_BY_COMMAND.get(normalize_operator_command_head(parts[0])) if parts else None
+
+
+def operator_access_choice(text: object) -> tuple[str, str, int] | None:
+    parts = str(text or "").split()
+    if len(parts) != 2:
+        return None
+    command = normalize_operator_command_head(parts[0])
+    if command not in {"/approval", "/approve", "/deny", "/grant", "/revoke-grant"}:
+        return None
+    number = _normalize_mention_suffix(parts[1])
+    if not number.isdigit():
+        return None
+    family = "grant" if command in {"/grant", "/revoke-grant"} else "approval"
+    index = int(number) - 1 if len(number) <= 3 and number.isdecimal() else -1
+    return command, family, index
 
 
 def operator_command_catalog() -> tuple[OperatorCommandSpec, ...]:
@@ -202,6 +231,11 @@ def is_operator_command_text(text: object) -> bool:
         return False
     head = command.split(maxsplit=1)[0]
     return normalize_operator_command_head(head) in _operator_command_heads()
+
+
+def is_status_summary_command(text: object) -> bool:
+    parts = str(text or "").split()
+    return len(parts) == 1 and normalize_operator_command_head(parts[0]) == "/status"
 
 
 def is_operator_control_text(text: object) -> bool:
@@ -372,10 +406,19 @@ def _render_active_status(runtime: PersistentRuntime) -> str:
 
 
 def _render_status(runtime: PersistentRuntime) -> str:
-    snapshot = build_runtime_status_snapshot(runtime.store)
+    store = runtime.store
+    checkpoint = getattr(runtime, "checkpoint_path", None)
+    latest_unavailable = False
+    if checkpoint is not None and Path(checkpoint).is_file():
+        try:
+            store = read_runtime_status_store(checkpoint)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+            logger.debug("Unable to read the committed runtime status", exc_info=True)
+            latest_unavailable = True
+    snapshot = build_status_snapshot(store, include_history=False)
     counts = snapshot["counts"]
     pressure = compute_approval_pressure(snapshot)
-    cfg = current_runtime_config(model_client=getattr(runtime, "model_client", None))
+    cfg = current_runtime_config(model_client=getattr(runtime, "model_client", None), status_read=True)
     active_missions = sum(1 for mission in snapshot.get("missions", []) if str(mission.get("status")) in {"running", "waiting_approval", "blocked"})
     active_mini_agents = int(counts.get("active_mini_agent_runs", 0) or 0)
     pending_approvals = pressure["pending_approval_requests"]
@@ -393,6 +436,8 @@ def _render_status(runtime: PersistentRuntime) -> str:
         f"Tools: web {'on' if cfg.web_access else 'off'}, browser {'on' if cfg.browser_enabled else 'off'}, files {'on' if cfg.file_access else 'off'}, terminal {'on' if cfg.terminal_enabled else 'off'}",
         f"Telegram: {'configured' if cfg.telegram_configured else 'not configured'}",
     ]
+    if latest_unavailable:
+        lines.extend(["", "Showing local status while the shared runtime snapshot is unavailable."])
     if pending_approvals:
         lines.extend(["", "Use /approvals to review pending requests."])
     lines.extend(["", "Use /status active for detailed active work."])
@@ -1272,7 +1317,17 @@ def _approval_permissions_for_request(request: ApprovalRequest) -> list[str]:
     return [f"{request.action}:{request.resource}"]
 
 
+def _waiting_member_name(approval: ApprovalRequest) -> str | None:
+    """A member's paused request holds what Nullion found for them. Only they decide on it."""
+    from nullion.member_approvals import is_member_limit_card, member_display_name
+    from nullion.users import member_principal
+
+    return member_display_name(member_principal(approval.requested_by)) if is_member_limit_card(approval) else None
+
+
 def _approval_list_line(approval: ApprovalRequest) -> str:
+    if name := _waiting_member_name(approval):
+        return f"{approval.approval_id} — {name} has a paused request [{approval.status.value}]"
     context = approval.context if isinstance(approval.context, dict) else {}
     is_structured_tool_request = bool(context) or approval.action in {"use_tool", "allow_boundary"} or approval.request_kind == "boundary_policy"
     if not is_structured_tool_request:
@@ -1346,45 +1401,57 @@ def _grant_sort_key(grant: PermissionGrant) -> tuple[object, ...]:
     )
 
 
-def _sorted_approval_requests(runtime: PersistentRuntime) -> list[ApprovalRequest]:
-    return sorted(runtime.store.list_approval_requests(), key=_approval_sort_key)
-
-
-def _resolve_approval_token(runtime: PersistentRuntime, token: str | None) -> ApprovalRequest | None:
+def _resolve_approval_token(runtime: PersistentRuntime, token: str | None, *, access_store=None) -> ApprovalRequest | None:
     if token is None:
         return None
     normalized_token = _normalize_mention_suffix(token)
-    direct = runtime.store.get_approval_request(normalized_token)
+    store = access_store if access_store is not None else runtime.store
+    direct = store.get_approval_request(normalized_token)
     if direct is not None:
         return direct
     if normalized_token.isdigit():
         index = int(normalized_token)
-        approvals = _sorted_approval_requests(runtime)
+        approvals = sorted(store.list_approval_requests(), key=_approval_sort_key)
         if 1 <= index <= len(approvals):
             return approvals[index - 1]
     return None
 
 
-def _resolve_grant_token(runtime: PersistentRuntime, token: str | None) -> PermissionGrant | None:
+def _resolve_grant_token(runtime: PersistentRuntime, token: str | None, *, access_store=None) -> PermissionGrant | None:
     if token is None:
         return None
     normalized_token = _normalize_mention_suffix(token)
-    direct = runtime.store.get_permission_grant(normalized_token)
+    store = access_store if access_store is not None else runtime.store
+    direct = store.get_permission_grant(normalized_token)
     if direct is not None:
         return direct
     if normalized_token.isdigit():
         index = int(normalized_token)
-        grants = sorted(runtime.store.list_permission_grants(), key=_grant_sort_key)
+        grants = sorted(store.list_permission_grants(), key=_grant_sort_key)
         if 1 <= index <= len(grants):
             return grants[index - 1]
     return None
 
 
 
-def _render_approvals(runtime: PersistentRuntime, tokens: list[str] | None = None) -> str:
-    reconcile = getattr(runtime, "reconcile_effectively_approved_pending_approvals", None)
-    if callable(reconcile):
-        reconcile(actor="operator_command")
+class OperatorAccessList(str):
+    """Displayed rows with their exact saved records for a subsequent numeric choice."""
+
+    def __new__(cls, text, family, records=()):
+        reply = super().__new__(cls, text)
+        reply.family = family
+        reply.records = tuple(records)
+        return reply
+
+
+def _render_approvals(
+    runtime: PersistentRuntime, tokens: list[str] | None = None, *, access_store: RuntimeStore | None = None,
+) -> str:
+    if access_store is None:
+        reconcile = getattr(runtime, "reconcile_effectively_approved_pending_approvals", None)
+        if callable(reconcile):
+            reconcile(actor="operator_command")
+    store = access_store if access_store is not None else runtime.store
     filter_tokens = tokens or []
     filters = _parse_filter_tokens(filter_tokens)
     if filters is None:
@@ -1405,7 +1472,7 @@ def _render_approvals(runtime: PersistentRuntime, tokens: list[str] | None = Non
             "[principal=<principal_id>] [permission=<action:resource>]"
         )
 
-    approvals = list(runtime.store.list_approval_requests())
+    approvals = list(store.list_approval_requests())
     if status_filter != "all":
         approvals = [approval for approval in approvals if approval.status.value == status_filter]
     principal_filter = filters.get("principal")
@@ -1421,8 +1488,8 @@ def _render_approvals(runtime: PersistentRuntime, tokens: list[str] | None = Non
 
     if not approvals:
         if not filter_tokens:
-            return "✅ Approval inbox\n\nNo pending approval requests."
-        return "✅ Approval inbox\n\nNo approval requests matched filters."
+            return OperatorAccessList("✅ Approval inbox\n\nNo pending approval requests.", "approval")
+        return OperatorAccessList("✅ Approval inbox\n\nNo approval requests matched filters.", "approval")
 
     approvals = sorted(approvals, key=_approval_sort_key)
     if len(approvals) <= _DENSE_LIST_LIMIT:
@@ -1430,7 +1497,7 @@ def _render_approvals(runtime: PersistentRuntime, tokens: list[str] | None = Non
         for index, approval in enumerate(approvals, start=1):
             lines.append(_display_ref(_approval_list_line(approval), index))
         _append_next(lines, "Use /approval <n>, /approve <n>, or /deny <n>.")
-        return "\n".join(lines)
+        return OperatorAccessList("\n".join(lines), "approval", approvals)
 
     status_counts = Counter(approval.status.value for approval in approvals)
     lines = [
@@ -1449,17 +1516,21 @@ def _render_approvals(runtime: PersistentRuntime, tokens: list[str] | None = Non
     label = "approval request" if remaining == 1 else "approval requests"
     lines.append(f"... and {remaining} more {label}.")
     _append_next(lines, "Use /approval <n>, /approve <n>, or /deny <n> for the numbered rows shown.")
-    return "\n".join(lines)
+    return OperatorAccessList("\n".join(lines), "approval", shown)
 
 
 
-def _render_approval(runtime: PersistentRuntime, token: str | None) -> str:
+def _render_approval(runtime: PersistentRuntime, token: str | None, *, access_store=None) -> str:
     if token is None:
         return "Usage: /approval <n|approval_id>"
     normalized_token = _normalize_mention_suffix(token)
-    approval = _resolve_approval_token(runtime, token)
+    approval = _resolve_approval_token(runtime, token, access_store=access_store)
     if approval is None:
         return f"Approval request not found: {normalized_token}"
+    if name := _waiting_member_name(approval):
+        return "\n".join(("✅ Approval request", f"ID: {approval.approval_id}", f"Requested by: {name}",
+                          "This request is paused. Only they can continue or stop it.",
+                          f"Status: {approval.status.value}"))
     lines = [
         "✅ Approval request",
         f"ID: {approval.approval_id}",
@@ -1489,17 +1560,37 @@ def _render_approval(runtime: PersistentRuntime, token: str | None) -> str:
 
 
 
+class ApprovalCommandSuccess(str):
+    """Keep the ID that was actually approved, including numbered choices."""
+
+    def __new__(cls, text, approval_id):
+        reply = super().__new__(cls, text)
+        reply.approval_id = approval_id
+        return reply
+
+
 class ApprovalCommandFailure(str):
     """A user-visible decision error that does not authorize a continuation."""
 
 
-def _approve_request(runtime: PersistentRuntime, token: str | None) -> str:
+def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str | None = None) -> str:
     if token is None:
         return "Usage: /approve <n|approval_id>"
     normalized_token = _normalize_mention_suffix(token)
     approval = _resolve_approval_token(runtime, token)
     if approval is None:
         return f"Approval request not found: {normalized_token}"
+    from nullion.approvals import is_calendar_change_approval
+
+    calendar = is_calendar_change_approval(approval)
+    if choice is not None:
+        if not calendar:
+            return "Usage: /approve <n|approval_id>"
+        if choice not in {"1", "2", "3"}:
+            return (f"Use /approve {approval.approval_id} followed by a number. "
+                    "1. Allow once · 2. Always allow · 3. Deny")
+        if choice == "3":
+            return _deny_request(runtime, approval.approval_id)
     from nullion.approval_decisions import approve_request_with_mode, approval_tool_permissions, is_outbound_boundary_approval
 
     if is_outbound_boundary_approval(approval):
@@ -1519,26 +1610,36 @@ def _approve_request(runtime: PersistentRuntime, token: str | None) -> str:
         if decision.mode != "run":
             return ApprovalCommandFailure("This request already has an approval with a different scope.")
         updated = decision.approval
-        return (
+        return ApprovalCommandSuccess(
             f"Approved request {approval.approval_id}.\n"
             f"Allowed all web domains ({label}).\n"
-            f"Principal: {updated.requested_by}"
+            f"Principal: {updated.requested_by}", updated.approval_id,
         )
     try:
         decision = approve_request_with_mode(
             runtime,
             approval.approval_id,
-            mode="once",
+            mode="always" if calendar and choice == "2" else "once",
             source="operator command",
         )
     except ValueError as exc:
         return ApprovalCommandFailure(str(exc))
     updated = decision.approval
+    if calendar:
+        if decision.mode != ("always" if choice == "2" else "once"):
+            return ApprovalCommandFailure("This request already has an approval with a different scope.")
+        from nullion.approval_display import approval_label_for_tool
+
+        label = approval_label_for_tool(updated.resource)
+        return ApprovalCommandSuccess(
+            f"Always allowed: {label}. This lasts until you revoke it." if choice == "2" else f"Allowed once: {label}.",
+            updated.approval_id,
+        )
     granted = approval_tool_permissions(updated)
-    return (
+    return ApprovalCommandSuccess(
         f"Approved request {approval.approval_id}.\n"
         f"Granted: {', '.join(granted)}\n"
-        f"Principal: {updated.requested_by}"
+        f"Principal: {updated.requested_by}", updated.approval_id,
     )
 
 
@@ -1554,11 +1655,17 @@ def _deny_request(runtime: PersistentRuntime, token: str | None) -> str:
         runtime.deny_approval_request(approval.approval_id, actor="operator")
     except ValueError as exc:
         return ApprovalCommandFailure(str(exc))
+    from nullion.member_approvals import tell_member_denied
+
+    tell_member_denied(approval)
     return f"Denied request {approval.approval_id}."
 
 
 
-def _render_grants(runtime: PersistentRuntime, tokens: list[str] | None = None) -> str:
+def _render_grants(
+    runtime: PersistentRuntime, tokens: list[str] | None = None, *, access_store: RuntimeStore | None = None,
+) -> str:
+    store = access_store if access_store is not None else runtime.store
     filter_tokens = tokens or []
     filters = _parse_filter_tokens(filter_tokens)
     if filters is None:
@@ -1580,7 +1687,7 @@ def _render_grants(runtime: PersistentRuntime, tokens: list[str] | None = None) 
             "[principal=<principal_id>] [permission=<action:resource>]"
         )
 
-    grants = sorted(runtime.store.list_permission_grants(), key=_grant_sort_key)
+    grants = sorted(store.list_permission_grants(), key=_grant_sort_key)
     if status_filter == "active":
         grants = [grant for grant in grants if is_permission_grant_active(grant)]
     elif status_filter == "inactive":
@@ -1596,8 +1703,8 @@ def _render_grants(runtime: PersistentRuntime, tokens: list[str] | None = None) 
 
     if not grants:
         if not filter_tokens:
-            return "🛡️ Permission grants\n\nNo active permission grants."
-        return "🛡️ Permission grants\n\nNo permission grants matched filters."
+            return OperatorAccessList("🛡️ Permission grants\n\nNo active permission grants.", "grant")
+        return OperatorAccessList("🛡️ Permission grants\n\nNo permission grants matched filters.", "grant")
 
     if len(grants) <= _DENSE_LIST_LIMIT:
         lines = ["🛡️ Permission grants", ""]
@@ -1608,8 +1715,8 @@ def _render_grants(runtime: PersistentRuntime, tokens: list[str] | None = None) 
                     index,
                 )
             )
-        _append_next(lines, "Use /grant <n> to inspect or /revoke-grant <n> to revoke.")
-        return "\n".join(lines)
+        _append_next(lines, "Use /grant <n> to inspect or /revoke-grant <grant_id> to revoke.")
+        return OperatorAccessList("\n".join(lines), "grant", grants)
 
     state_counts = Counter(_grant_state(grant) for grant in grants)
     lines = [
@@ -1632,16 +1739,16 @@ def _render_grants(runtime: PersistentRuntime, tokens: list[str] | None = None) 
     remaining = len(grants) - len(shown)
     label = "permission grant" if remaining == 1 else "permission grants"
     lines.append(f"... and {remaining} more {label}.")
-    _append_next(lines, "Use /grant <n> or /revoke-grant <n> for the numbered rows shown.")
-    return "\n".join(lines)
+    _append_next(lines, "Use /grant <n> to inspect or /revoke-grant <grant_id> to revoke.")
+    return OperatorAccessList("\n".join(lines), "grant", shown)
 
 
 
-def _render_grant(runtime: PersistentRuntime, token: str | None) -> str:
+def _render_grant(runtime: PersistentRuntime, token: str | None, *, access_store=None) -> str:
     if token is None:
         return "Usage: /grant <n|grant_id>"
     normalized_token = _normalize_mention_suffix(token)
-    grant = _resolve_grant_token(runtime, token)
+    grant = _resolve_grant_token(runtime, token, access_store=access_store)
     if grant is None:
         return f"Permission grant not found: {normalized_token}"
     expires = "never" if grant.expires_at is None else grant.expires_at.isoformat()
@@ -1828,12 +1935,11 @@ def _reject_builder_proposal(runtime: PersistentRuntime, token: str | None) -> s
     if record is None:
         return f"Builder proposal not found: {normalized_token}"
     try:
-        reject_stored_builder_proposal(runtime.store, record.proposal_id, actor="operator")
+        runtime.reject_stored_builder_proposal(record.proposal_id, actor="operator")
     except KeyError:
         return f"Builder proposal not found: {normalized_token}"
     except ValueError as exc:
         return str(exc)
-    runtime.checkpoint()
     return f"Rejected Builder proposal: {record.proposal.title}."
 
 
@@ -1845,12 +1951,11 @@ def _archive_builder_proposal(runtime: PersistentRuntime, token: str | None) -> 
     if record is None:
         return f"Builder proposal not found: {normalized_token}"
     try:
-        archive_stored_builder_proposal(runtime.store, record.proposal_id, actor="operator")
+        runtime.archive_stored_builder_proposal(record.proposal_id, actor="operator")
     except KeyError:
         return f"Builder proposal not found: {normalized_token}"
     except ValueError as exc:
         return str(exc)
-    runtime.checkpoint()
     return f"Archived Builder proposal: {record.proposal.title}."
 
 
@@ -1979,27 +2084,6 @@ def _delete_memory(runtime: PersistentRuntime, args: list[str], *, owner: str | 
 
 
 _MODEL_PREFERENCE_KEY = "operator.model_preference"
-_CREDENTIALS_CACHE_KEY: tuple[str, tuple[int, int] | None, str, tuple[int, int] | None] | None = None
-_CREDENTIALS_CACHE_VALUE: dict[str, object] | None = None
-
-
-def _file_signature(path: Path) -> tuple[int, int] | None:
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    return (stat.st_mtime_ns, stat.st_size)
-
-
-def _credential_cache_key() -> tuple[str, tuple[int, int] | None, str, tuple[int, int] | None]:
-    path = _credentials_path()
-    db_path = path.with_name("runtime.db")
-    return (
-        str(path),
-        _file_signature(path),
-        str(db_path),
-        _file_signature(db_path),
-    )
 
 
 def _do_restart() -> None:
@@ -2203,47 +2287,9 @@ def _render_models(runtime: PersistentRuntime) -> str:
     return "\n".join(lines)
 
 
-def _credentials_path() -> Path:
-    configured_home = os.environ.get("NULLION_HOME")
-    if configured_home and configured_home.strip():
-        return Path(configured_home).expanduser() / "credentials.json"
-    return Path.home() / ".nullion" / "credentials.json"
-
-
 def _read_credentials() -> dict[str, object]:
-    global _CREDENTIALS_CACHE_KEY
-    global _CREDENTIALS_CACHE_VALUE
-    cache_key = _credential_cache_key()
-    if cache_key == _CREDENTIALS_CACHE_KEY and _CREDENTIALS_CACHE_VALUE is not None:
-        return _CREDENTIALS_CACHE_VALUE
-    try:
-        from nullion.credential_store import migrate_credentials_json_to_db
-
-        payload = migrate_credentials_json_to_db(_credentials_path(), db_path=_credentials_path().with_name("runtime.db"))
-    except Exception:
-        return {}
-    credentials = payload if isinstance(payload, dict) else {}
-    _CREDENTIALS_CACHE_KEY = cache_key
-    _CREDENTIALS_CACHE_VALUE = credentials
-    return credentials
-
-
-def _write_credentials(creds: dict[str, object]) -> None:
-    global _CREDENTIALS_CACHE_KEY
-    global _CREDENTIALS_CACHE_VALUE
-    from nullion.credential_store import save_encrypted_credentials
-
-    path = _credentials_path()
-    db_path = path.with_name("runtime.db")
-    save_encrypted_credentials(dict(creds), db_path=db_path)
-    _CREDENTIALS_CACHE_KEY = _credential_cache_key()
-    _CREDENTIALS_CACHE_VALUE = dict(creds)
-    try:
-        from nullion import runtime_cache
-
-        runtime_cache.invalidate_prefix("stable_context")
-    except Exception:
-        pass
+    from nullion.runtime_config import _load_credentials
+    return _load_credentials(_credentials_path())
 
 
 def _split_model_entries(value: object) -> list[str]:
@@ -2310,20 +2356,13 @@ def chat_model_option_for_token(token: str, *, current_provider: str | None = No
 
 def _persist_provider_model(provider: str | None, model_name: str) -> None:
     if provider:
-        creds = _read_credentials()
-        creds["provider"] = provider
-        creds["model"] = model_name
-        models_map = creds.get("models")
-        if not isinstance(models_map, dict):
-            models_map = {}
-        existing = _split_model_entries(models_map.get(provider, ""))
-        if model_name not in existing:
-            existing.insert(0, model_name)
-        models_map[provider] = ",".join(existing)
-        creds["models"] = models_map
-        _write_credentials(creds)
-        os.environ["NULLION_MODEL_PROVIDER"] = provider
-        os.environ["NULLION_MODEL"] = model_name
+        from nullion.live_model import save_active_model
+
+        def with_model(saved):
+            existing = _split_model_entries(saved)
+            return ",".join(existing if model_name in existing else [model_name, *existing])
+
+        save_active_model(provider, model_name, models=with_model)
     else:
         persist_model_name(model_name)
 
@@ -2333,7 +2372,11 @@ def _switch_model(runtime: PersistentRuntime, model_name: str, *, provider: str 
     import logging as _logging
     _log = _logging.getLogger(__name__)
 
-    _persist_provider_model(provider, model_name)
+    from nullion.live_model import cannot_use
+    chosen_provider = (provider or current_runtime_config().provider or "").strip().lower()
+    if chosen_provider and (problem := cannot_use(chosen_provider, model_name)):
+        return f"The model was not changed. {problem}"
+    _persist_provider_model(chosen_provider, model_name)
     from nullion.memory import UserMemoryEntry, UserMemoryKind
     now = datetime.now(UTC)
     existing = runtime.store.get_user_memory_entry(_MODEL_PREFERENCE_KEY)
@@ -2369,7 +2412,7 @@ def _switch_model(runtime: PersistentRuntime, model_name: str, *, provider: str 
             _log.warning("Hot-swap provider/model client failed: %s", exc)
             return (
                 f"Model preference saved as {display_name}{override_note}, "
-                f"but live swap failed ({exc}). Restart to apply."
+                f"but live swap failed ({exc}). It is tried again with your next message."
             )
     if service is not None and hasattr(service, "swap_model_client"):
         try:
@@ -2379,10 +2422,10 @@ def _switch_model(runtime: PersistentRuntime, model_name: str, *, provider: str 
             _log.warning("Hot-swap model client failed: %s", exc)
             return (
                 f"Model preference saved as {display_name}{override_note}, "
-                f"but live swap failed ({exc}). Restart to apply."
+                f"but live swap failed ({exc}). It is tried again with your next message."
             )
 
-    return f"Model set to {display_name}{override_note}.\nRestart this process to apply it live."
+    return f"✓ Switched to {display_name}{override_note}. It answers from your next question."
 
 
 # ── Auto-skill helpers ────────────────────────────────────────────────────────
@@ -2484,6 +2527,7 @@ def _dispatch_operator_command(
     service: object = None,
     memory_owner: str | None = None,
     activity_callback=None,
+    access_store: RuntimeStore | None = None,
 ) -> str:
     command = text.strip()
     if not command:
@@ -2509,6 +2553,10 @@ def _dispatch_operator_command(
     if head == "/verbose":
         return _handle_verbose_command(parts)
 
+    if head == "/performance":
+        from nullion.chat_operator import handle_performance_command
+        return handle_performance_command(runtime, parts[1:], chat_id=None)
+
     if head == "/thinking":
         return _handle_thinking_command(parts)
 
@@ -2516,19 +2564,19 @@ def _dispatch_operator_command(
         return "Pong."
 
     if head == "/approvals":
-        return _render_approvals(runtime, parts[1:])
+        return _render_approvals(runtime, parts[1:], access_store=access_store)
 
     if head == "/approval":
         if len(parts) > 2:
             return "Usage: /approval <n|approval_id>"
         token = parts[1] if len(parts) > 1 else None
-        return _render_approval(runtime, token)
+        return _render_approval(runtime, token, access_store=access_store)
 
     if head == "/approve":
-        if len(parts) > 2:
+        if len(parts) > 3:
             return "Usage: /approve <n|approval_id>"
         token = parts[1] if len(parts) > 1 else None
-        return _approve_request(runtime, token)
+        return _approve_request(runtime, token, parts[2] if len(parts) > 2 else None)
 
     if head == "/deny":
         if len(parts) > 2:
@@ -2537,13 +2585,13 @@ def _dispatch_operator_command(
         return _deny_request(runtime, token)
 
     if head == "/grants":
-        return _render_grants(runtime, parts[1:])
+        return _render_grants(runtime, parts[1:], access_store=access_store)
 
     if head == "/grant":
         if len(parts) > 2:
             return "Usage: /grant <n|grant_id>"
         token = parts[1] if len(parts) > 1 else None
-        return _render_grant(runtime, token)
+        return _render_grant(runtime, token, access_store=access_store)
 
     if head == "/revoke-grant":
         if len(parts) > 2:
@@ -2701,7 +2749,9 @@ def _dispatch_operator_command(
             return "Usage: /model <provider> <model_name> or /model <model_name>"
         provider = None
         model_name = " ".join(parts[1:]).strip()
-        known_providers = {option["provider"] for option in chat_model_options()} | {"anthropic", "openai", "codex", "openrouter", "openrouter-key"}
+        from nullion.config import OPENAI_COMPAT_PROVIDER_BASE_URLS
+        known_providers = {option["provider"] for option in chat_model_options()} | set(OPENAI_COMPAT_PROVIDER_BASE_URLS) | {
+            "anthropic", "openai", "codex", "openrouter", "openrouter-key"}
         if len(parts) >= 3 and parts[1] in known_providers:
             provider = parts[1]
             model_name = " ".join(parts[2:]).strip()
@@ -2736,6 +2786,7 @@ class _OperatorCommandState(TypedDict, total=False):
     parts: list[str]
     head: str
     response: str
+    access_store: RuntimeStore | None
 
 
 def _operator_command_parse_node(state: _OperatorCommandState) -> dict[str, object]:
@@ -2763,6 +2814,7 @@ def _operator_command_dispatch_node(state: _OperatorCommandState) -> dict[str, o
             service=state.get("service"),
             memory_owner=state.get("memory_owner"),
             activity_callback=state.get("activity_callback"),
+            access_store=state.get("access_store"),
         )
     }
 
@@ -2778,6 +2830,22 @@ def _compiled_operator_command_graph():
     return graph.compile()
 
 
+# Everything else changes Nullion itself or shows other people's work.
+MEMBER_COMMANDS = frozenset({
+    "/help", "/chat", "/planner", "/stop", "/new", "/verbose", "/performance", "/thinking", "/stream", "/streaming",
+    "/memory", "/reminder", "/models", "/skills", "/skill", "/tools", "/ping", "/version", "/health", "/uptime",
+})
+ADMIN_ONLY_COMMAND_REPLY = "Only the admin can use this command."
+# Other people read the answer here, so nothing that lists saved state, settings or other work.
+SHARED_CHAT_COMMANDS = frozenset({
+    "/help", "/chat", "/planner", "/stop", "/new", "/verbose", "/thinking", "/stream", "/streaming",
+    "/ping", "/version", "/uptime", "/approve", "/deny",
+})
+PRIVATE_CHAT_COMMAND_REPLY = "Other people can read this channel. Please use this command in your private chat with Nullion."
+SLACK_COMMAND_CHAT_REPLY = "Only you would see that answer here. Please write me a normal message in this channel or use our private chat."
+SHARED_CHAT_DECISION_REPLY = "This request wasn't made in this conversation. Please decide it in the chat it came from or in the app."
+
+
 def handle_operator_command(
     runtime: PersistentRuntime,
     text: str,
@@ -2786,6 +2854,7 @@ def handle_operator_command(
     service: object = None,
     memory_owner: str | None = None,
     activity_callback=None,
+    access_store: RuntimeStore | None = None,
 ) -> str:
     command = str(text or "").strip()
     head = _normalize_command_head(command.split()[0]) if command else "empty"
@@ -2797,6 +2866,7 @@ def handle_operator_command(
             "service": service,
             "memory_owner": memory_owner,
             "activity_callback": activity_callback,
+            "access_store": access_store,
         },
         config={"configurable": {"thread_id": f"operator-command:{head}"}},
     )
@@ -2805,6 +2875,8 @@ def handle_operator_command(
 
 
 __all__ = [
+    "ADMIN_ONLY_COMMAND_REPLY",
+    "MEMBER_COMMANDS",
     "handle_operator_command",
     "is_operator_command_text",
     "is_stop_command_text",

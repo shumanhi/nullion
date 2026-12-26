@@ -27,9 +27,11 @@ def seed(runtime, action_id='alert-1', *, summary='要確認', code='investigate
 
 
 @contextmanager
-def telegram_boundary():
+def telegram_boundary(*, polls=None, peers=None):
     calls = []
     class Telegram(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1" if polls is not None else "HTTP/1.0"
+
         def log_message(self, *args): pass
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
@@ -40,13 +42,19 @@ def telegram_boundary():
             method = self.path.rsplit('/', 1)[-1]
             calls.append((method, payload))
             result = True
-            if method == 'getMe':
+            if method == 'getUpdates':
+                peers.append(self.client_address)
+                result = next(polls)
+            elif method == 'getMe':
                 result = {'id': 700, 'is_bot': True, 'first_name': 'Test', 'username': 'test_bot'}
             elif method in {'editMessageText', 'sendMessage'}:
                 result = {'message_id': int(payload.get('message_id', len(calls)+900)), 'date': 1,
                     'chat': {'id': 42, 'type': 'private'}, 'text': payload['text']}
-            response = json.dumps({'ok': True, 'result': result}).encode()
-            self.send_response(200)
+            failure = result == 409
+            envelope = ({"ok": False, "error_code": 409, "description": "Conflicting poll"}
+                        if failure else {"ok": True, "result": result})
+            response = json.dumps(envelope).encode()
+            self.send_response(409 if failure else 200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(response)))
             self.end_headers()
@@ -253,7 +261,7 @@ def test_telegram_finished_turn_does_not_publish_a_stall_for_its_progress_milest
     runtime = isolate(tmp_path, monkeypatch)
     monkeypatch.setenv('NULLION_TOOL_LOOP_DOCTOR_THRESHOLD', '1')
     monkeypatch.setenv('NULLION_CODE_MODE', 'off')
-    registry = ToolRegistry()
+    registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
     registry.register(ToolSpec('file_read', 'Read a fixture record', ToolRiskLevel.LOW,
                                ToolSideEffectClass.READ, False, 5),
                       lambda inv: ToolResult(inv.invocation_id, inv.tool_name, 'completed', {'content': '42'}))
@@ -273,7 +281,7 @@ def test_telegram_finished_turn_does_not_publish_a_stall_for_its_progress_milest
                 return tool_response('request_tool_scope', {'capabilities': ['local_files'],
                     'tool_names': ['file_read'], 'required_tool_names': ['file_read']})
             if self.phase == 2:
-                return tool_response('file_read', {'path': 'fixture.txt'})
+                return tool_response('file_read', {'path': str(tmp_path / 'fixture.txt')})
             return text_response('確認結果は42です。')
 
     wire = TelegramWire()
@@ -309,3 +317,155 @@ def test_telegram_finished_turn_does_not_publish_a_stall_for_its_progress_milest
                and row['last_status'] == 'completed' for row in milestones), milestones
     assert not runtime.store.list_doctor_actions()
     assert wire.texts == ['確認結果は42です。']
+
+
+@pytest.mark.asyncio
+async def test_poll_evidence_avoids_idle_network_calls_and_recovers_in_doctor(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from telegram.error import Conflict
+    from nullion.config import NullionSettings
+    from nullion.model_clients import OpenAIChatCompletionsModelClient
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.telegram_app import ChatOperatorService
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    poll_peers = []
+    requests = Mock(side_effect=AssertionError("No generation while idle"))
+    model = OpenAIChatCompletionsModelClient(
+        client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=requests))), model="offline")
+    service = ChatOperatorService(runtime, "1:offline", "42", NullionSettings(), model_client=model)
+    polls = iter([[], [{"update_id": 31}], [], [], 409, 409, []])
+    restart = Mock()
+    monkeypatch.setattr(os, "kill", restart)
+    monkeypatch.setenv("NULLION_DOCTOR_ENABLED", "true")
+    with telegram_boundary(polls=polls, peers=poll_peers) as (url, calls):
+        monkeypatch.setenv("NULLION_TELEGRAM_BOT_API_BASE_URL", url)
+        application = service.build_application()
+        monitor = service._build_health_monitor(application)
+        async with application:
+            calls.clear()
+            for index in range(4):
+                updates = await application.bot.get_updates(timeout=0)
+                assert [u.update_id for u in updates] == ([31] if index == 1 else [])
+                await monitor._run_all_probes()
+            assert [name for name, _ in calls] == ["getUpdates"] * 4
+            assert len(set(poll_peers)) == 1
+            for _ in range(2):
+                with pytest.raises(Conflict):
+                    await application.bot.get_updates(timeout=0)
+                await monitor._run_all_probes()
+                await monitor._run_all_probes()
+            restart.assert_not_called()
+            alerts = runtime.store.list_doctor_actions()
+            assert len(alerts) == 1 and alerts[0]["status"] == "pending"
+            assert alerts[0]["recommendation_code"] == "telegram_bot_unreachable"
+            assert [name for name, _ in calls] == ["getUpdates"] * 6
+            await application.bot.get_updates(timeout=0)
+            await monitor._run_all_probes()
+            assert runtime.store.get_doctor_action(alerts[0]["action_id"])["status"] == "cancelled"
+            await monitor._run_all_probes()  # No fresh poll, one isolated getMe.
+            assert [name for name, _ in calls] == ["getUpdates"] * 7 + ["getMe"]
+            assert len(set(poll_peers)) == 1
+            requests.assert_not_called()
+
+
+@pytest.mark.parametrize("category,diagnostic", [
+    ("quota", 'HTTP 429: {"type":"usage_limit_reached","code":"private-data"}'),
+    ("auth", 'HTTP 401: {"code":"token_invalidated","type":"private-data"}'),
+])
+@pytest.mark.asyncio
+async def test_model_warning_and_new_client_recovery_survive_sqlite(tmp_path, monkeypatch, category, diagnostic):
+    from nullion.chat_operator import _chat_model_issue_reply, _model_issue_reply_for_doctor_record
+    from nullion.config import NullionSettings
+    from nullion.health_probes import recorded_model_error_details
+    from nullion.model_clients import OpenAIChatCompletionsModelClient
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.telegram_app import ChatOperatorService, _doctor_title_text
+    from nullion.health_monitor import HealthMonitor
+
+    path = tmp_path / "runtime.db"
+    monkeypatch.setenv("NULLION_DOCTOR_ENABLED", "true")
+    runtime = bootstrap_persistent_runtime(path)
+    calls = []
+
+    def send(**kwargs):
+        calls.append(kwargs["model"])
+        if len(calls) == 1:
+            raise RuntimeError(diagnostic)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="完了", tool_calls=[]),
+                                                        finish_reason="stop")])
+
+    def client():
+        return OpenAIChatCompletionsModelClient(
+            client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=send))), model="same")
+
+    service = ChatOperatorService(runtime, "1:offline", "42", NullionSettings(), model_client=client())
+    monitor = HealthMonitor(runtime=runtime)
+    monitor.watch_model(lambda: service.model_client)
+    request = dict(messages=[{"role": "user", "content": "確認"}], tools=[])
+    with pytest.raises(RuntimeError):
+        service.model_client.create(**request)
+    await monitor._run_all_probes()
+    await monitor._run_all_probes()
+    assert calls == ["same"]
+    reopened = bootstrap_persistent_runtime(path)
+    alert, = reopened.store.list_doctor_actions()
+    assert alert["status"] == "pending"
+    for record in [alert, *reopened.store.list_doctor_recommendations()]:
+        assert recorded_model_error_details(record)["category"] == category
+        assert "private-data" not in repr(record)
+        assert category in _model_issue_reply_for_doctor_record(record).lower()
+        assert category in _doctor_title_text(record).lower()
+    seed(runtime, "old-format", code="review_doctor_route")
+    legacy = runtime.store.get_doctor_action("old-format")
+    legacy["reason"] = "source=telegram_chat;detail=Codex Responses request failed: token_invalidated"
+    runtime.store.update_doctor_action(legacy)
+    seed(runtime, "unrelated", code="telegram_bot_unreachable")
+    service.model_client = client()
+    await monitor._run_all_probes()
+    assert runtime.store.get_doctor_action(alert["action_id"])["status"] == "pending"
+    service.model_client.create(**request)
+    await monitor._run_all_probes()
+    recovered = bootstrap_persistent_runtime(path).store.get_doctor_action(alert["action_id"])
+    assert recovered["status"] == "cancelled"
+    assert runtime.store.get_doctor_action("old-format")["status"] == "cancelled"
+    assert runtime.store.get_doctor_action("unrelated")["status"] == "pending"
+    assert _chat_model_issue_reply(runtime, message="تابع", model_client=service.model_client) is None
+    assert calls == ["same", "same"]
+
+
+@pytest.mark.asyncio
+async def test_updater_owns_poll_retries_and_keeps_receiving_updates(tmp_path, monkeypatch):
+    from itertools import chain, repeat
+    from telegram.error import Conflict
+    from nullion.config import NullionSettings
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.telegram_app import ChatOperatorService
+
+    service = ChatOperatorService(bootstrap_persistent_runtime(tmp_path / "runtime.db"),
+                                  "1:offline", "42", NullionSettings())
+    polls = chain([409, [{"update_id": 77}]], repeat([]))
+    errors = asyncio.Queue()
+    with telegram_boundary(polls=polls, peers=[]) as (url, calls):
+        monkeypatch.setenv("NULLION_TELEGRAM_BOT_API_BASE_URL", url)
+        application = service.build_application()
+        monitor = service._build_health_monitor(application)
+        async with application:
+            calls.clear()
+            queue = await application.updater.start_polling(
+                poll_interval=0.1, timeout=0, error_callback=errors.put_nowait)
+            try:
+                assert isinstance(await asyncio.wait_for(errors.get(), timeout=5), Conflict)
+                await monitor._run_all_probes()
+                assert monitor._failure_counts == {"telegram_bot": 1}
+                update = await asyncio.wait_for(queue.get(), timeout=6)
+                queue.task_done()
+                assert update.update_id == 77
+                await monitor._run_all_probes()
+                assert not monitor._failure_counts
+                assert not service.runtime.store.list_doctor_actions()
+            finally:
+                await application.updater.stop()
+            methods = [name for name, _ in calls]
+            assert "getMe" not in methods
+            assert methods.count("getUpdates") >= 2

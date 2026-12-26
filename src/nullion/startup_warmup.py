@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import importlib.util
 import logging
 import os
 import threading
@@ -27,6 +28,10 @@ class StartupWarmupResult:
     warmed: tuple[str, ...]
     errors: tuple[str, ...] = ()
 
+
+# After each part of the language data, rest this many times as long as it took, up to a second.
+_WARMUP_REST_SHARE = 4
+_WARMUP_REST_SECONDS = 1.0
 
 _WARMUP_LOCK = threading.Lock()
 _WARMED_KEYS: set[tuple[str, str]] = set()
@@ -90,15 +95,8 @@ def run_chat_startup_warmup(
     step("settings", lambda: __import__("nullion.config", fromlist=["load_settings"]).load_settings())
     step("chat_history_store", lambda: __import__("nullion.chat_store", fromlist=["get_chat_store"]).get_chat_store().list_channels())
 
-    if registry is not None:
-        step("tool_registry", lambda: registry.list_tool_definitions())
-        step(
-            "system_context",
-            lambda: __import__("nullion.system_context", fromlist=["build_system_context_snapshot"]).build_system_context_snapshot(
-                tool_registry=registry
-            ),
-        )
-
+    # The shared chat context below warms the effective tool signature and
+    # system context. Rebuilding an unscoped inventory here bypasses both caches.
     step(
         "connector_context",
         lambda: __import__(
@@ -113,14 +111,15 @@ def run_chat_startup_warmup(
         chat_operator._compact_tool_scope_awareness_prompt(registry)
         chat_operator._chat_capability_inventory_prompt(runtime, tool_registry=registry)
         chat_operator._enabled_skill_pack_index_prompt(settings)
-        chat_operator._chat_delivery_contract_prompt(runtime, principal_id=None)
+        chat_operator._chat_delivery_contract_prompt(runtime, principal_id=None, owner_details_allowed=True)
         seen_principals: set[str] = set()
         for principal_id in principal_ids or ():
             normalized = str(principal_id or "").strip()
             if not normalized or normalized in seen_principals:
                 continue
             seen_principals.add(normalized)
-            chat_operator._chat_delivery_contract_prompt(runtime, principal_id=normalized)
+            chat_operator._chat_delivery_contract_prompt(
+                runtime, principal_id=normalized, owner_details_allowed=not normalized.startswith("user:"))
 
     step("chat_context", warm_chat_contexts)
 
@@ -166,6 +165,51 @@ def run_chat_startup_warmup(
         import nullion.telegram_turn_graph  # noqa: F401
 
     step("graph_modules", warm_graph_modules)
+
+    def warm_research_modules() -> None:
+        # Chat apps run this whole warm-up in a thread. Import in the same order as a
+        # request does, because two threads that enter these packages from different
+        # sides can fail each other's import.
+        import nullion.research_evidence_nodes  # noqa: F401  isort: skip
+        import llama_index.core.utils  # noqa: F401
+
+        import nullion.agent_turn.provider  # noqa: F401
+        import nullion.llama_research_writer  # noqa: F401
+        import nullion.research_dates  # noqa: F401
+
+    step("research_modules", warm_research_modules)
+
+    def research_language_data():
+        """The language data that the first public search would otherwise wait for, in small parts."""
+        from nullion.research_dates import listing_schedule, load_date_languages, parse_research_date
+
+        yield from load_date_languages()
+        today = datetime.now(UTC).date().isoformat()
+        parse_research_date(today)
+        yield
+        listing_schedule(f"{today} 19:30\nResearch", "Research")
+        yield
+        for module in ("scipy.sparse", "scipy.stats", "nltk"):
+            # Only the last one is needed. It brings the others along when they are installed.
+            # Keep this order: a request that imports them meanwhile starts with scipy.sparse too.
+            if module == "nltk" or importlib.util.find_spec(module.partition(".")[0]):
+                importlib.import_module(module)
+            yield
+        from nullion.llama_research import native_sentence_spans
+
+        list(native_sentence_spans("One. Two."))
+
+    def warm_research_language_data() -> None:
+        started = time.perf_counter()
+        for _ in research_language_data():
+            # Python runs one thread at a time. Resting leaves most of it to a message that arrives now.
+            time.sleep(min(_WARMUP_REST_SECONDS, _WARMUP_REST_SHARE * (time.perf_counter() - started)))
+            started = time.perf_counter()
+
+    if "research_modules" in warmed:
+        # A web server waits for this function, so the slower part runs beside startup.
+        threading.Thread(target=step, args=("research_language_data", warm_research_language_data),
+                         name="nullion-research-warmup", daemon=True).start()
 
     elapsed_ms = round((time.perf_counter() - started_at) * 1000, 1)
     result = StartupWarmupResult(

@@ -28,6 +28,8 @@ def test_dependent_native_reads_and_artifact_delivery_cost(tmp_path, monkeypatch
     from telegram import Bot, Chat, Document, Message, Update, User
 
     from nullion import agent_orchestrator, telegram_app
+    import nullion.agent_turn.context as turn_context
+    from nullion.agent_turn import execution
     from nullion.artifacts import artifact_root_for_principal
     from nullion.config import NullionSettings, TelegramSettings
     from nullion.runtime_checkpoints import wait_runtime_checkpoints
@@ -53,13 +55,14 @@ def test_dependent_native_reads_and_artifact_delivery_cost(tmp_path, monkeypatch
     runtime.active_tool_registry = registry
 
     rendered = []
-    render = agent_orchestrator._tool_result_message_payload
+    render = turn_context._tool_result_message_payload
 
-    def record_render(receipt):
+    def record_render(receipt, **kwargs):
         rendered.append(receipt.tool_name)
-        return render(receipt)
+        return render(receipt, **kwargs)
 
-    monkeypatch.setattr(agent_orchestrator, "_tool_result_message_payload", record_render)
+    monkeypatch.setattr(turn_context, "_tool_result_message_payload", record_render)
+    monkeypatch.setattr(execution, "_tool_result_message_payload", record_render)
     names = ["file_read", "file_write"]
     expected = "Lima 37\nCusco 47\n".encode()
 

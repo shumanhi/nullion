@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from nullion.sqlite_connections import table_exists as _table_exists
+from nullion.runtime_home import feature_enabled as _env_flag
 from nullion.sqlite_connections import sqlite_connection
 
 from dataclasses import dataclass, asdict
@@ -129,13 +131,6 @@ def run_startup_maintenance(checkpoint_path: str | Path) -> dict[str, object]:
     return result.as_dict()
 
 
-def _env_flag(name: str, *, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
-
-
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
@@ -144,14 +139,6 @@ def _env_float(name: str, default: float) -> float:
         return max(0.1, float(raw))
     except ValueError:
         return default
-
-
-def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table_name,),
-    ).fetchone()
-    return row is not None
 
 
 def _marker_exists(conn: sqlite3.Connection) -> bool:

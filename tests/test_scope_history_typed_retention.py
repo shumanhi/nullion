@@ -16,7 +16,8 @@ def test_oversized_scope_keeps_control_state_without_catalogue_prose(surface,sou
         'connector_source_evidence':source,'available_tools':[],'required_tool_names':[],
         'capabilities':['connector'],'connector_app_ids':[],
         'artifact_extensions':['.html','.zip'],'excluded_artifact_extensions':['.png'],
-        'scheduler_action':'none','tracking_mode':'unspecified','suppress_activity':True}
+        'scheduler_action':'none','tracking_mode':'unspecified','suppress_activity':True,
+        'outcome_validation_error':'Changed fields: description, itemized. Use a new ID for additional work.'}
     output={**deepcopy(controls),'active_connector_providers':[{'reference_paths':['x'*200000],
         'active_app_ids':['catalogue-only-id'],'app_inventory_kind':'supported_catalogue'}],
         'available_sources':[{'provider_id':'example','display_name':'Example','read_tools':['email_search','calendar_list'],

@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 import json
 import pytest
+from hypothesis import given, strategies as st
 from datetime import datetime,UTC,timedelta
 
 from nullion.request_lineage import selected_request_context
@@ -88,7 +89,7 @@ def test_inflight_parent_goal_survives_before_any_assistant_reply_is_saved():
 
 
 def test_review_keeps_ancestry_even_when_a_formatted_quote_has_no_text_match():
-    from nullion.agent_orchestrator import _completion_review_request_context
+    from nullion.agent_turn.reports import _completion_review_request_context
     store,turn,rows=fixture();lineage=selected_request_context(store,turn,'workspace-a')
     context=_completion_review_request_context({'tool_flow_context':{
         'selected_request_context':lineage,
@@ -114,6 +115,33 @@ def test_replacement_goal_keeps_linked_receipt_facts_without_restoring_the_old_g
     assert not context.get('original_request','').startswith('Analyze')
 
 
+@pytest.mark.parametrize("current", ["background_follow_up", "continue"])
+def test_new_related_research_keeps_prior_results_without_inheriting_their_goal(current):
+    from nullion.request_lineage import execution_request
+
+    store, turn, rows = fixture()
+    first = store.get_conversation_turn("root")
+    first.user_message = "この展示はまだ開催されていますか？"
+    rows[0]["assistant_reply"] = "対象の展示は終了しました。"
+    next_request = "同じような別の展示も探して。"
+    if current == "background_follow_up":
+        turn.parent_turn_id = "root"
+        turn.disposition = D.BACKGROUND_FOLLOW_UP
+        turn.user_message = next_request
+    else:
+        related = store.get_conversation_turn("units")
+        related.disposition = D.BACKGROUND_FOLLOW_UP
+        related.user_message = next_request
+        turn.user_message = "入場料も教えてください。"
+    selected = selected_request_context(store, turn, "workspace-a")
+    assert selected["original_request"] == next_request
+    assert selected["turns"][0]["context_only"] is True
+    assert selected["turns"][0]["assistant"] == "対象の展示は終了しました。"
+    assert "required_outcomes" not in selected and not selected.get("goal_replaced")
+    goal = execution_request({"selected_request_context": selected}, turn.user_message)
+    assert goal.startswith(next_request) and first.user_message not in goal
+
+
 def test_recovery_references_are_post_reset_owned_bounded_and_never_goals():
     store, turn, rows = fixture()
     rows.extend([
@@ -134,7 +162,7 @@ def test_recovery_references_are_post_reset_owned_bounded_and_never_goals():
 
 @pytest.mark.parametrize('original',['出演者の音楽を調べて','Investiga la música de estos artistas','Research these artists and their music'])
 def test_completion_review_uses_same_verified_goal_as_native_execution(original):
-    from nullion.agent_orchestrator import _completion_review_original_request
+    from nullion.agent_turn.policy import _completion_review_original_request
     from nullion.request_lineage import execution_request
     context={'selected_request_context':{'parent_turn_id':'owned','original_request':original,
         'turns':[{'user':original,'assistant':'1. Provide the source URL.'}]}}
@@ -212,3 +240,104 @@ def test_receiptless_repeat_requires_the_same_bot_chat_and_topic():
     assert matched(quote, 'telegram:456') is None
     reference['reply_context'] = {**quote, 'reply_to_own_bot': False}
     assert matched(quote) is None
+
+
+@given(st.integers(1, 10), st.sampled_from(['日付', 'Fecha', 'موعد']), st.booleans(), st.booleans())
+def test_pending_list_continuation_preserves_the_plan_without_parent_evidence(count, label, terminal, malformed):
+    from nullion.request_outcomes import apply_scope, snapshot
+    from nullion.workflow_recovery import checkpoint_for_state
+    from nullion.tools import ToolRegistry
+
+    store, turn, rows = fixture()
+    outcomes = apply_scope({}, {'required_outcomes': [
+        {'id': 'x', 'description': label, 'itemized': {
+            'minimum': count, 'allow_alternative_items': True, 'fields': [
+                {'id': 'a', 'label': label, 'kind': 'fact', 'presentation': 'item_identity'},
+                {'id': 'b', 'label': '時間', 'kind': 'fact', 'required': True, 'qualifies_item': True,
+                 'date_window': {'start': '2026-12-17', 'end': '2026-12-17', 'match': 'schedule'}},
+                {'id': 'c', 'label': '予告', 'kind': 'source_link', 'required': False}]}},
+        {'id': 'y', 'description': '添付', 'kind': 'artifact'}]}, [])
+    recorded = snapshot(outcomes)
+    recorded['outcomes'][0]['evidence'] = [{'value': 'old observation'}]
+    if malformed:
+        recorded['outcomes'][0]['itemized'] = {'fields': 'bad'}
+    key = 'terminal_request_outcomes' if terminal else 'request_outcomes'
+    rows[-1].update(response_fulfilled=False, tool_results=[
+        {'tool_name': 'request_tool_scope', 'output': {key: recorded}}])
+    selected = selected_request_context(store, turn, 'workspace-a')
+    checkpoint = checkpoint_for_state(dict(tool_flow_context={'selected_request_context': selected},
+        principal_id='u', conversation_id=turn.conversation_id, cleanup_scope='fresh',
+        user_message='1', tool_registry=ToolRegistry()))
+    assert checkpoint.outcomes['y']['status'] == 'pending'
+    row = checkpoint.outcomes['x']
+    assert row['status'] == 'pending' and not row['evidence']
+    if malformed:
+        assert 'itemized' not in row
+    else:
+        assert row['itemized'] == outcomes['x']['itemized']
+
+
+@given(st.sampled_from(['cursor', 'file_read', 'browser']), st.booleans(), st.booleans())
+def test_linked_coverage_preserves_scope_without_parent_evidence(source, fulfilled, required):
+    from nullion.workflow_recovery import checkpoint_for_state
+
+    store, turn, rows = fixture()
+    scope = {'coverage_source': source} if source != 'browser' else {}
+    if source == 'cursor':
+        scope['coverage_tools'] = {'alpha': True, 'beta': False}
+    outcome = {'id': 'open', 'kind': 'read_coverage', 'required': required, 'description': '全件',
+               'status': 'pending', 'evidence': [{'invocation_id': 'old'}], **scope}
+    rows[-1].update(response_fulfilled=fulfilled, tool_results=[
+        {'tool_name': 'request_tool_scope', 'output': {'terminal_request_outcomes': {
+            'version': 1, 'outcomes': [outcome]}}}])
+    context = selected_request_context(store, turn, 'workspace-a')
+    if fulfilled or not required:
+        assert 'coverage_scopes' not in context and 'required_outcomes' not in context
+        return
+    state = {'tool_flow_context': {'selected_request_context': context}, 'cleanup_scope': 'new',
+             'principal_id': 'a', 'conversation_id': 'web:a', 'user_message': '2',
+             'tool_registry': SimpleNamespace(get_spec={}.get)}
+    restored = checkpoint_for_state(state).outcomes['open']
+    assert restored == {k: v for k, v in {**outcome, 'evidence': []}.items() if k != 'id'}
+
+
+@given(st.sampled_from(["عرض", "歌舞伎", "palco"]), st.booleans(), st.booleans(), st.booleans())
+def test_linked_search_subject_survives_only_an_unchanged_public_goal(topic, changed, private, fulfilled):
+    store, turn, rows = fixture()
+    for index, row in enumerate(rows):
+        goal = {"kind": "fact", "required": True, "id": "other" if changed and index else "goal",
+                "description": topic}
+        output = {"capabilities": ["account"] if private and index else ["web"],
+                  "selected_tool_names": ["browser_read_pages"], "evidence_policy": "fresh",
+                  "request_outcomes": {"outcomes": [goal]}}
+        if not index:
+            output["initial_public_search"] = [topic + " unrelated"]
+        row.update(response_fulfilled=fulfilled, tool_results=[
+            {"tool_name": "request_tool_scope", "status": "completed", "output": output}])
+    result = selected_request_context(store, turn, "workspace-a")
+    assert result.get("public_search_subject", ()) == (() if changed or private or fulfilled else (topic,))
+
+
+@pytest.mark.parametrize("reference_only", [True, False])
+def test_linked_search_cannot_skip_a_missing_or_reference_only_turn(reference_only, monkeypatch):
+    from copy import copy
+
+    store, turn, rows = fixture()
+    middle = copy(store.get_conversation_turn("units"))
+    middle.turn_id = "middle"
+    store.get_conversation_turn.__self__["middle"] = middle
+    store.get_conversation_turn("units").parent_turn_id = "middle"
+    rows[1]["parent_turn_id"] = "middle"
+    for index, event in enumerate(rows):
+        scope = {"capabilities": ["web"], "evidence_policy": "fresh", "selected_tool_names": ["browser_read_pages"],
+                 "request_outcomes": {"outcomes": [{"id": "goal", "description": "東京", "kind": "fact", "required": True}]}}
+        if not index:
+            scope["initial_public_search"] = ["東京"]
+        event.update(response_fulfilled=False, tool_results=[
+            {"tool_name": "request_tool_scope", "status": "completed", "output": scope}])
+    if reference_only:
+        rows.insert(1, dict(rows[1], turn_id="middle", parent_turn_id="root", approval_resume=True))
+        monkeypatch.setattr("nullion.chat_history_projection.model_history_user_message", lambda *a, **kw: "receipt")
+    result = selected_request_context(store, turn, "workspace-a")
+    assert len(result["turns"]) == 3
+    assert "public_search_subject" not in result

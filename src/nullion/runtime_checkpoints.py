@@ -4,6 +4,7 @@ Primary actions and approvals retain their synchronous native commits. This
 coordinator never performs tools or changes delivery ownership.
 """
 from __future__ import annotations
+import asyncio
 import inspect
 import logging
 import threading
@@ -81,24 +82,45 @@ def schedule_runtime_checkpoint(runtime, *, force: bool = False) -> None:
 
 
 def wait_runtime_checkpoints(runtime, *, timeout=5.0):
-    """Bound graceful shutdown without moving snapshot waits into chat turns."""
+    """Bound graceful shutdown while outstanding runtime writes finish."""
+    from nullion.builder_background import wait_builder_tasks
+    from nullion.runtime_receipts import wait_runtime_receipts
+
     deadline = time.monotonic() + timeout
+    if not wait_builder_tasks(runtime, timeout=timeout):
+        return False
     while True:
         with _CHECKPOINT_LOCK:
             owner = _CHECKPOINT_INFLIGHT.get(id(runtime))
         if owner is None:
-            return True
+            return wait_runtime_receipts(runtime, timeout=max(0.0, deadline - time.monotonic()))
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not owner[1].wait(remaining):
             return False
 
 
-def checkpoint_request_completion(runtime, *, conversation_id=None):
-    """Persist the current conversation incrementally; coalesce full snapshots."""
+async def drain_runtime_writes(runtime, *producers, scheduler=None):
+    """Stop delivery producers before draining Builder work, receipts and checkpoints."""
+    running = [task for task in producers if task is not None]
+    for task in running:
+        task.cancel()
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)
+    deadline = time.monotonic() + 5
+    if scheduler is not None and not await asyncio.to_thread(scheduler.wait_stopped, timeout=5):
+        logger.warning("Scheduler still active at shutdown deadline")
+    remaining = max(0.0, deadline - time.monotonic()) if scheduler is not None else 5.0
+    if not await asyncio.to_thread(wait_runtime_checkpoints, runtime, timeout=remaining):
+        logger.warning("Shutdown deadline elapsed with background work still pending")
+
+
+def checkpoint_request_completion(runtime, *, conversation_id=None, conversation_only=False):
+    """Persist delivery receipts and checkpoint state not covered by the producer."""
     from nullion.runtime import PersistentRuntime
     if not isinstance(runtime, PersistentRuntime):
         return runtime.checkpoint()
     from nullion.runtime_receipts import checkpoint_runtime_receipts
     checkpoint_runtime_receipts(runtime, conversation_id=conversation_id)
-    schedule_runtime_checkpoint(runtime)
+    if not conversation_only or conversation_id is None:
+        schedule_runtime_checkpoint(runtime)
     return runtime.checkpoint_path

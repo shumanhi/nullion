@@ -148,6 +148,160 @@ def test_browser_source_delivery_and_alternative_lookup_through_api(tmp_path, mo
     assert bool(paths) is requested, paths
 
 
+@pytest.mark.parametrize(('authority', 'required', 'listed'), [
+    ('item_page', False, True),
+    ('item_page', False, False),
+    ('item_page', True, True),
+    ('publisher', False, True),
+])
+def test_telegram_keeps_listing_link_without_repeating_missing_labels(
+        tmp_path, monkeypatch, authority, required, listed):
+    from nullion.request_outcomes import _project_itemized_research, register_field_reference
+    from nullion.research_evidence_nodes import PublicationEvidence
+    from nullion.research_presentation import render_research_items
+    from nullion.telegram_app import _deliver_reply
+    from nullion.tools import ToolResult
+
+    monkeypatch.setenv('NULLION_DATA_DIR', str(tmp_path))
+    source = 'https://museum.example/agenda'
+    destination = 'https://museum.example/exposition'
+    title = 'Exposición de grabados'
+    capture = ToolResult('capture', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'page_url': source, 'status': 'completed', 'read_kind': 'text'}],
+        'documents': [{'url': source, 'atomic_text_capture': True, 'text': title,
+                       'section_records': [{'title': title, 'detail': 'Abierto el sábado.',
+                                           **({'url': destination} if listed else {})}]}],
+    })
+    evidence = PublicationEvidence()
+    title_id = register_field_reference(capture, '/documents/0/section_records/0/title', title,
+                                        publication=evidence)
+    assert title_id
+    evidence.admit([title_id])
+    outcomes = {'events': {'itemized': {'fields': [
+        {'id': 'link', 'label': 'Enlace directo', 'kind': 'source_link',
+         'link_authority': authority, 'required': required},
+    ]}}}
+    item, = _project_itemized_research(
+        [{'outcome': 'events', 'title': {'evidence_ref': title_id}, 'fields': []}],
+        outcomes, {'capture': capture}, publication=evidence)
+    assert item.presentation.fields[0].value is None
+    assert item.eligible is not required
+    reply = render_research_items((item.presentation,))
+    sent = []
+
+    class Message:
+        chat = SimpleNamespace(id=100)
+        message_id = 1
+
+        async def reply_text(self, text, **kwargs):
+            sent.append(text)
+            return SimpleNamespace(message_id=2)
+
+    asyncio.run(_deliver_reply(Message(), reply, principal_id='telegram:100'))
+
+    (body,) = sent
+    assert (f'<a href="{destination}">' in body and '(not opened)' in body) is listed
+    assert 'Enlace directo' not in body and 'Still to confirm' not in body
+
+
+def test_telegram_labels_a_catalog_as_evidence_and_links_captured_item_pages(tmp_path, monkeypatch):
+    from nullion.research_evidence_nodes import PublicationEvidence
+    from nullion.research_presentation import render_research_items
+    from nullion.request_outcomes import _project_itemized_research, register_field_reference
+    from nullion.telegram_app import _deliver_reply
+    from nullion.tools import ToolResult
+
+    monkeypatch.setenv('NULLION_DATA_DIR', str(tmp_path))
+    catalog = 'https://publisher.test/browse?query=ink'
+    product = 'https://publisher.test/collections/ink-a'
+    documents = [
+        {'url': catalog, 'document_title': 'Catálogo de impresoras', 'text': '4.1 de 5 estrellas', 'atomic_text_capture': True},
+        {'url': product, 'observed_title': '機種 A', 'observed_text': '価格 200 USD',
+         'text': '機種 A 価格 200 USD', 'atomic_text_capture': True},
+    ]
+    capture = ToolResult('catalog', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'page_url': doc['url'], 'status': 'completed', 'read_kind': 'text'} for doc in documents],
+        'documents': documents,
+    })
+    publication = PublicationEvidence()
+    candidates = []
+    for index, (doc, title_field) in enumerate(zip(documents, ('document_title', 'observed_title'), strict=True)):
+        pointer = f'/documents/{index}'
+        title = register_field_reference(capture, f'{pointer}/{title_field}', doc[title_field], publication=publication)
+        url = register_field_reference(capture, f'{pointer}/url', doc['url'], publication=publication)
+        assert title and url
+        publication.admit([title, url], extend=True)
+        candidates.append({'outcome': 'products', 'title': {'evidence_ref': title},
+                           'fields': [{'id': 'direct', 'evidence': {'evidence_ref': url}}]})
+    items = _project_itemized_research(candidates,
+        {'products': {'itemized': {'fields': [
+            {'id': 'direct', 'label': '商品ページ', 'kind': 'source_link',
+             'link_authority': 'item_page', 'required': False},
+        ]}}}, {'catalog': capture}, publication=publication)
+    assert len(items) == 2, items
+    sent = []
+
+    class Message:
+        chat = SimpleNamespace(id=100)
+        message_id = 1
+
+        async def reply_text(self, text, **kwargs):
+            sent.append(text)
+            return SimpleNamespace(message_id=2)
+
+    asyncio.run(_deliver_reply(Message(), render_research_items(tuple(item.presentation for item in items)),
+                               principal_id='telegram:100'))
+    body, = sent
+    assert f'<a href="{catalog}">' in body
+    # A captured detail page proves the destination, not the publisher.
+    # All surfaces show the actual host for this same item_page contract.
+    assert f'<a href="{product}">publisher.test</a>' in body
+    assert '商品ページ' not in body and body.count(product) == 1
+    assert 'Still to confirm' not in body
+
+
+def test_telegram_research_delivery_keeps_citations_without_a_gap_section(tmp_path, monkeypatch):
+    from nullion.request_outcomes import _answer_research_urls
+    from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
+    from nullion.telegram_app import _deliver_reply
+
+    monkeypatch.setenv('NULLION_DATA_DIR', str(tmp_path))
+    sent = []
+
+    class Message:
+        chat = SimpleNamespace(id=100)
+        message_id = 1
+
+        async def reply_text(self, text, **kwargs):
+            sent.append((text, kwargs))
+            return SimpleNamespace(message_id=2)
+
+    direct_url = 'https://museum.example/event(open'
+    common_gap = ResearchItemField('Video oficial', 'source_link', None)
+    first = ResearchItem('Exposición [A]', direct_url,
+                         (ResearchItemField('Entradas', 'source_link', direct_url), common_gap),
+                         'Abierto el sábado')
+    second = ResearchItem('Exposición B', 'https://museum.example/b',
+                          (ResearchItemField('Precio', 'fact', None), common_gap), 'Domingo')
+    other = ('https://museum.example/c', 'https://press.example/c')
+    visible = render_research_items((first, second, *(ResearchItem('展覧会', url, (), '') for url in other)))
+    assert _answer_research_urls(visible) == {direct_url, second.source_url, *other}
+
+    asyncio.run(_deliver_reply(Message(), visible, principal_id='telegram:100'))
+
+    (body, options), = sent
+    assert options['parse_mode'] == 'HTML'
+    assert '<b>Exposición [A]</b>' in body
+    # Independent records sharing a label cannot be merged by display text.
+    assert body.count('<b>展覧会</b>') == len(other)
+    assert all(body.count(f'href="{url}"') == 1 for url in other)
+    assert '<a href="https://museum.example/event(open">Entradas</a>' in body
+    assert all(label not in body for label in ('Video oficial', 'Precio', 'Still to confirm'))
+    assert 'Could not verify' not in body
+
+
 def test_telegram_delivery_preserves_code_literals_through_real_adapter(tmp_path,monkeypatch):
     from nullion.telegram_app import _deliver_reply
     monkeypatch.setenv('NULLION_DATA_DIR',str(tmp_path))
@@ -354,3 +508,66 @@ def test_validated_scope_clears_stale_capture_requirement_in_real_turn(tmp_path,
     output = next(row.output for row in result.tool_results if row.tool_name == 'browser_run_task')
     assert output['artifact_descriptors'][0]['role'] == 'source', output
     assert model.calls <= 3
+
+
+@pytest.mark.parametrize("trailer_available, requested", [(True, False), (False, True), (False, False)])
+def test_telegram_combines_best_pick_and_shortlist_and_keeps_specific_missing_link(
+        tmp_path, monkeypatch, trailer_available, requested):
+    from nullion.request_outcomes import apply_research_answer, apply_scope, register_excerpt_reference, register_field_reference
+    from nullion.research_evidence_nodes import PublicationEvidence
+    from nullion.telegram_app import _deliver_reply
+    from nullion.tools import ToolResult
+    from nullion.workflow_recovery import WorkflowCheckpoint
+
+    monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path))
+    url, title = "https://publisher.test/item/1", "冬の記録"
+    details = "評者33人が採点しました。"
+    trailer = url
+    receipt = ToolResult("page", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"page_url": url, "read_kind": "text", "status": "completed"}],
+        "documents": [{"url": url, "document_title": title, "text": details}],
+    })
+    publication = PublicationEvidence()
+    item_ref = register_field_reference(receipt, "/documents/0/document_title", title, publication=publication)
+    fact_ref = register_excerpt_reference(receipt, "/documents/0/text", 0, details, publication=publication)
+    trailer_ref = register_field_reference(receipt, "/documents/0/url", trailer, publication=publication)
+    publication.admit([item_ref, fact_ref, trailer_ref])
+    request = "見つかれば公式予告編" if requested else None
+    link = {"id": "trailer", "label": "公式予告編", "kind": "source_link", "link_authority": "publisher",
+            **({"role": "optional_if_available", "request_excerpt": request} if requested else {"required": False})}
+    outcomes = apply_scope({}, {"required_outcomes": [
+        {"id": "picks", "description": "候補一覧", "itemized": {"fields": [
+            {"id": "rating", "label": "評価"},
+            link,
+        ]}},
+        {"id": "best", "description": "一番のおすすめ", "itemized": {"fields": [
+            {"id": "reason", "label": "おすすめの理由"},
+            link,
+        ]}},
+    ]}, [], user_message=request)
+    checkpoint = WorkflowCheckpoint("run", "chat", "goal", outcomes=outcomes)
+    items = [{"outcome": identity, "title": {"evidence_ref": item_ref},
+              "fields": [{"id": field, "evidence": {"evidence_ref": fact_ref}}]}
+             for identity, field in (("picks", "rating"), ("best", "reason"))]
+    if trailer_available:
+        items[0]["fields"].append({"id": "trailer", "evidence": {"evidence_ref": trailer_ref}})
+    visible = apply_research_answer({"items": items}, checkpoint, [receipt], None,
+                                    lambda row: row.status == "completed", publication=publication)
+    sent = []
+
+    class Message:
+        chat = SimpleNamespace(id=100)
+        message_id = 1
+
+        async def reply_text(self, text, **kwargs):
+            sent.append(text)
+            return SimpleNamespace(message_id=2)
+
+    asyncio.run(_deliver_reply(Message(), visible, principal_id="telegram:100"))
+    body, = sent
+    assert body.count(title) == 1 and body.count(url) == 1
+    assert "評価 / おすすめの理由" in body and details in body
+    assert ("公式予告編" in body) is (requested or trailer_available)
+    assert "Still to confirm" not in body
+    assert ("Links I couldn’t find" in body) is (requested and not trailer_available)

@@ -10,7 +10,9 @@ turn routing and delivery workflows, Deep Agents mini-agent execution, model
 fallback settings, default PDF/document skill packs, Builder-managed capability
 dependencies, browser-backed web research fallback, and cleaner activity traces. Linked follow-ups can reuse verified observations.
 Telegram accepts one-time location shares, and chat can offer a choice of
-formats for large tables.
+formats for large tables. Each member has their own permissions, saved memory
+can be corrected in the app, and a question that reaches its limit asks whether
+to continue or stop.
 
 This docs folder is written for a mixed audience:
 
@@ -22,7 +24,7 @@ This docs folder is written for a mixed audience:
 - For commands and setup, use [Commands](commands.md) and
   [Configuration](configuration.md).
 - For time-sensitive monitoring, use [Live tracking](live-tracking.md).
-- For release highlights, see [v0.12.0 release notes](releases/v0.12.0.md).
+- For release highlights, see the [v0.13.0 release notes](releases/v0.13.0.md).
 - For contributors, use [Architecture](architecture.md) and
   [Testing](e2e-testing.md).
 
@@ -42,6 +44,10 @@ Core systems:
 
 - Sentinel approval, grants, and boundary policy
 - Workspace-scoped grants, crons, provider connections, and delivery targets
+- Permissions per member, approved by the admin
+- Saved memory with preferences and facts that you can correct or delete
+- A limit for each question, with a choice to continue or stop
+- A record of changes to scheduled jobs, live trackers and reminders
 - Doctor health actions and safe recovery
 - Recovery control plane for service restart, config snapshots, runtime restore,
   and Telegram takeover when the normal adapter is down
@@ -68,8 +74,8 @@ Capability status:
 
 - Available: search, web fetch, browser automation, workspace files, local
   media tools, reminders, crons, temporary live trackers, Telegram, Slack, Discord, Web UI.
-- Preview: email search/read and provider-supported calendar reads and writes
-  through explicit provider bindings. Calendar writes remain approval-bound.
+- Preview: email search/read through explicit provider bindings, and calendar
+  reads and writes through a connector. Calendar writes remain approval-bound.
 - Planned: account-level messaging plugins. Telegram, Slack, and Discord are
   chat adapters today, not messaging account tools.
 
@@ -132,6 +138,7 @@ bash install.sh
 /approvals
 /tools
 /verbose
+/performance on
 /thinking
 /planner <message>
 /stop
@@ -182,10 +189,11 @@ runtime.
 | [Plugins](plugins.md) | Capability registration, provider setup and account connections |
 | [Skill packs](skill-packs.md) | Instruction packs, dependencies and authoring |
 | [Support](support.md) | Diagnosis, recovery, updates and reporting |
-| [Architecture](architecture.md) | Routing, follow-ups, delivery, persistence and source map |
+| [Architecture](architecture.md) | One job per stage, routing, follow-ups, delivery and persistence |
+| [Browser](architecture-browser.md), [files](architecture-files.md), [reports](architecture-reports.md), [recovery](architecture-recovery.md) and [code map](architecture-code-map.md) | Architecture details by area |
 | [Testing](e2e-testing.md) | Repository-local suites, Docker and local operations |
 | [Security](../SECURITY.md) | Vulnerability reporting and local-data protection |
-| [Browser tasks](../src/nullion/plugins/browser_plugin/README.md) | Low-level sessions and the optional Stagehand worker |
+| [Browser tasks](../src/nullion/plugins/browser_plugin/README.md) | Low-level sessions and the adaptive browser worker |
 
 The [online guide](https://www.nullion.ai/docs/) is maintained in the separate
 `nullion-website` repository. This app repository owns the guides listed above;
@@ -268,7 +276,8 @@ a reviewable Builder proposal instead of installing silently.
 
 Use a live tracker for frequent bounded observations, a cron for continuing
 recurring work, and a reminder for a known notification time. Live trackers
-reuse prepared source state and stop on a match or deadline. The agent asks
+reuse prepared source state and run until their deadline, or stop at the first
+match if you ask for that. The agent asks
 numbered questions when it cannot choose confidently. The Web service must
 remain running for live checks and alerts. See [Live tracking](live-tracking.md).
 

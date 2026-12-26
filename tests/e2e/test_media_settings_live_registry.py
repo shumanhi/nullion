@@ -199,3 +199,103 @@ def test_saved_media_change_refreshes_the_existing_messaging_registry(tmp_path, 
         assert saved.status_code == 200 and saved.json()['ok']
         assert service.refresh_live_configuration() is True
         assert 'image_generate' not in {s.name for s in messaging_registry.list_specs()}
+
+
+@pytest.mark.parametrize('channel', ['telegram', 'slack', 'discord'])
+def test_access_changes_revoke_and_restore_registered_handlers_without_restart(tmp_path, monkeypatch, channel):
+    from fastapi.testclient import TestClient
+    from nullion import web_app
+    from nullion.config import load_settings
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.telegram_app import ChatOperatorService
+    from nullion.tools import create_plugin_tool_registry
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    env_path = tmp_path/'.env'
+    env_path.write_text('NULLION_WEB_ACCESS_ENABLED=true\nNULLION_ENABLED_PLUGINS=workspace_plugin\n'
+                        f'NULLION_WORKSPACE_ROOT={tmp_path}\n')
+    env_path.chmod(0o600)
+    for key, value in {
+        'NULLION_ENV_FILE': str(env_path), 'NULLION_BROWSER_ENABLED': 'false',
+        'NULLION_KEY_STORAGE': 'local', 'NULLION_WEB_ACCESS_ENABLED': 'true',
+        'NULLION_TERMINAL_ENABLED': 'true', 'NULLION_FILE_ACCESS_ENABLED': 'true',
+        'NULLION_WORKSPACE_ROOT': str(tmp_path), 'NULLION_ENABLED_PLUGINS': 'workspace_plugin',
+        'NULLION_TELEGRAM_CHAT_ENABLED': 'false', 'NULLION_SLACK_ENABLED': 'false',
+        'NULLION_DISCORD_ENABLED': 'false', 'NULLION_CHAT_STARTUP_WARMUP': '0',
+    }.items():
+        monkeypatch.setenv(key, value)
+    messaging = bootstrap_persistent_runtime(tmp_path/'messaging.db')
+    registries = [create_plugin_tool_registry(allowed_roots=(tmp_path,)) for _ in range(2)]
+    from nullion.tools import register_workspace_plugin
+    for registry in registries:
+        register_workspace_plugin(registry, workspace_root=tmp_path)
+    runtime.active_tool_registry, messaging.active_tool_registry = registries
+    service = ChatOperatorService(messaging, '', None, load_settings(env_path=env_path), chat_channels=(channel,))
+    with TestClient(web_app.create_app(runtime, None, registries[0])) as client:
+        for web, files, shell in ((False, False, False), (True, False, False), (True, True, True)):
+            saved = client.post('/api/config', json={
+                'web_access': web, 'file_access': files, 'terminal_enabled': shell,
+            })
+            assert saved.status_code == 200 and saved.json()['ok'], saved.text
+            assert 'access_reload_error' not in saved.json(), saved.text
+            assert service.refresh_live_configuration()
+            assert not service.refresh_live_configuration()
+            for registry in registries:
+                names = {spec.name for spec in registry.list_specs()}
+                for name, enabled in {'file_read': files, 'spreadsheet_create': files, 'file_search': files,
+                    'weather_forecast': web, 'market_quote': web, 'terminal_exec': shell,
+                    'browser_image_collect': web and files}.items():
+                    assert (name in names) == enabled, name
+                    assert (name in registry._handlers) == enabled, name
+
+
+def test_history_writes_do_not_reopen_the_key_store_for_each_web_command(tmp_path, monkeypatch):
+    import sqlite3
+    import time
+    from contextlib import closing
+    from fastapi.testclient import TestClient
+    from nullion import credential_store, runtime_config, web_app
+    from nullion.tools import ToolRegistry
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_KEY_STORAGE', 'local')
+    monkeypatch.setenv('NULLION_CREDENTIALS_KEY_PATH', str(tmp_path/'credentials.key'))
+    monkeypatch.setenv('NULLION_CHAT_STARTUP_WARMUP', '0')
+    monkeypatch.setenv('NULLION_HOME', str(tmp_path))
+    monkeypatch.setenv('NULLION_DATA_DIR', str(tmp_path))
+    db = tmp_path/'runtime.db'
+    monkeypatch.setenv('NULLION_CREDENTIALS_DB_PATH', str(db))
+    credential_store.save_encrypted_credentials({'provider': 'openai'}, db_path=db)
+    calls = []
+    real_cipher = credential_store._cipher_for
+
+    def slow_cipher(path):
+        calls.append(path)
+        time.sleep(.4)
+        return real_cipher(path)
+
+    with TestClient(web_app.create_app(runtime, None, ToolRegistry())) as client, \
+            closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        connection.execute('CREATE TABLE unrelated_events(event_id INTEGER)')
+        command = {'text': '/models', 'conversation_id': 'web:recent-model'}
+        assert 'Active:' in client.post('/api/chat', json=command).json()['text']
+        assert runtime_config._load_credentials()['provider'] == 'openai'
+        from nullion.telegram_app import ChatOperatorService
+        from nullion.config import load_settings
+        service = ChatOperatorService(runtime, '', None, load_settings())
+        baseline = service._live_config_signature()
+        monkeypatch.setattr(credential_store, '_cipher_for', slow_cipher)
+        elapsed = []
+        for i in range(5):
+            connection.execute('INSERT INTO unrelated_events VALUES (?)', (i,))
+            start = time.perf_counter()
+            result = client.post('/api/chat', json=command)
+            assert service._live_config_signature() == baseline
+            elapsed.append(time.perf_counter() - start)
+            assert result.status_code == 200 and 'Active:' in result.json()['text']
+        assert not calls, (calls, elapsed)
+        assert sum(elapsed)/len(elapsed) < .35 and max(elapsed) < .75, elapsed
+        monkeypatch.setattr(credential_store, '_cipher_for', real_cipher)
+        credential_store.save_encrypted_credentials({'provider': 'other'}, db_path=db)
+        assert service._live_config_signature() != baseline
+        assert runtime_config._load_credentials()['provider'] == 'other'

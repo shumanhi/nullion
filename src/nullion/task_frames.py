@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from functools import lru_cache
+from ipaddress import ip_address
 from typing import Any, TypedDict
 from urllib.parse import urlparse
 
@@ -142,7 +143,12 @@ def _normalize_url(url: str, *, preserve_fragment: bool = False) -> str:
 
 
 def _strip_url_enclosing_chars(raw_token: str) -> str:
-    return raw_token.strip(_URL_DISALLOWED_EDGE_CHARS)
+    token = raw_token.lstrip(_URL_DISALLOWED_EDGE_CHARS)
+    if "://[" in token:
+        authority, bracket, rest = token.partition("]")
+        if bracket:
+            return authority + bracket + rest.rstrip(_URL_DISALLOWED_EDGE_CHARS)
+    return token.rstrip(_URL_DISALLOWED_EDGE_CHARS)
 
 
 def _looks_like_domain(hostname: str) -> bool:
@@ -180,7 +186,14 @@ def _to_url_if_hosted(raw_candidate: str, *, has_explicit_scheme: bool,
         return None
     hostname = parsed.hostname or ""
     if not _looks_like_domain(hostname):
-        return None
+        # A literal address is a target only in an explicit URL. Access to the
+        # destination still goes through the normal browser and network policy.
+        if not has_explicit_scheme:
+            return None
+        try:
+            ip_address(hostname)
+        except ValueError:
+            return None
     normalized = parsed if preserve_fragment else parsed._replace(fragment="")
     if has_explicit_scheme and not parsed.scheme:
         # Defensive: if someone gave //example.com
@@ -247,13 +260,6 @@ def _detect_output_override(text: str, current: TaskFrameOutputContract) -> Task
             response_shape=current.response_shape,
         )
     return None
-
-
-
-def _is_referential_task_follow_up(text: str) -> bool:
-    """Free-form referential language is handled by the model, not local keywords."""
-
-    return False
 
 
 

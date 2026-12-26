@@ -11,7 +11,7 @@ def _settings(provider: str | None = None):
     bindings = []
     if provider is not None:
         bindings.append(SimpleNamespace(capability="search_plugin", provider=provider))
-    return SimpleNamespace(provider_bindings=bindings)
+    return SimpleNamespace(provider_bindings=bindings, enabled_plugins=("search_plugin",))
 
 
 class _Registry:
@@ -94,7 +94,7 @@ def test_web_research_guidance_distinguishes_api_search_from_browser_fallback(mo
     assert "without usable API credentials" in fallback_guidance
     assert "browser_navigate" in fallback_guidance
     assert "💡 Setup tip:" in fallback_guidance
-    assert "Brave Search API" in fallback_guidance
+    assert "selected search provider" in fallback_guidance
 
 
 @pytest.mark.parametrize(
@@ -103,6 +103,9 @@ def test_web_research_guidance_distinguishes_api_search_from_browser_fallback(mo
         ("../local", None, "PyPI package name"),
         ("safe-package", "other-package>=1", "must match"),
         ("safe-package", "safe-package; rm -rf /", "PyPI requirement"),
+        ("safe-package", 'safe-package; python_version >= "3.11"', "PyPI requirement"),
+        ("safe-package", "safe-package @ https://example.test/package.whl", "PyPI requirement"),
+        ("safe-package", "safe-package===unsafe'command", "PyPI requirement"),
     ],
 )
 def test_custom_capability_dependency_rejects_unsafe_package_specs(
@@ -114,6 +117,14 @@ def test_custom_capability_dependency_rejects_unsafe_package_specs(
 
     with pytest.raises(ValueError, match=message):
         normalize_custom_dependency(package=package, requirement=requirement)
+
+
+def test_custom_capability_dependency_accepts_pep_508_specifier_and_normalized_name() -> None:
+    from nullion.capability_dependencies import normalize_custom_dependency
+
+    requirement = "Safe_Package[feature] >= 1, < 2"
+    assert normalize_custom_dependency(package="safe.package", requirement=requirement,
+                                       import_name="safe_package").requirement == requirement
 
 
 def test_custom_github_dependency_is_normalized_without_credentials_or_path_escape() -> None:

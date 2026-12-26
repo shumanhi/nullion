@@ -15,7 +15,7 @@ def test_fetch_artifact_workflow_writes_text_artifact(tmp_path, monkeypatch) -> 
         runtime,
         prompt="fetch cnn.com headlines and attach report.txt",
         tool_results=[ToolResult("fetch", "web_fetch", "completed", {"body": "headline one"})],
-        principal_id="workspace:demo",
+        principal_id="workspace:workspace_admin",
     )
 
     assert result.completed is True
@@ -53,7 +53,7 @@ def test_fetch_artifact_workflow_creates_pdf_with_normalized_text_pages(tmp_path
         prompt="fetch bbc.com latest news and attach report.pdf",
         tool_results=[ToolResult("fetch", "web_fetch", "completed", {"text": "story one"})],
         registry=registry,
-        principal_id="workspace:demo",
+        principal_id="workspace:workspace_admin",
     )
 
     assert result.completed is True

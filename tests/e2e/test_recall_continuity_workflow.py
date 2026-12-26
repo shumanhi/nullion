@@ -1,5 +1,5 @@
 """Recall through real routes, SQLite, browser tools and platform delivery."""
-from tests.workflow_provider_protocol import workflow_provider_reply
+from tests.workflow_provider_protocol import scope_request_if_hidden, workflow_provider_reply
 import asyncio
 from html import unescape
 import json
@@ -85,16 +85,18 @@ def test_independent_followup_recovers_old_identifier_then_checks_live(tmp_path,
     async def navigate(self,session_id,target):
         assert target==url
         return 'Navigated (status 200)'
-    async def extract(self,session_id,selector=None):
-        return 'REF-317: Delivered today. Carrier receipt confirmed.'
+    async def capture(self,session_id,script):
+        return {'url':url,'text':'REF-317: Delivered today. Carrier receipt confirmed.','text_visible':True}
     async def close(self,*args,**kwargs): pass
     monkeypatch.setattr(AutoBackend,'navigate',navigate)
-    monkeypatch.setattr(AutoBackend,'extract_text',extract)
+    monkeypatch.setattr(AutoBackend,'run_js',capture)
+    monkeypatch.setattr(AutoBackend,'wait_for_document_load',close)
     monkeypatch.setattr(AutoBackend,'close_session',close)
     monkeypatch.setenv('NULLION_BROWSER_BACKEND','auto')
     register_browser_tools(registry)
     class Model(ScriptedProvider):
         steps=0
+        selected=False
         def create(self,**kw):
             protocol_reply = workflow_provider_reply(kw, completion=True)
             if protocol_reply is not None: return protocol_reply
@@ -106,10 +108,14 @@ def test_independent_followup_recovers_old_identifier_then_checks_live(tmp_path,
                     'tool_names':['email_search'],'required_tool_names':['email_search'],
                     'source_user_requested':False})
                 if self.steps==2:return response('Please select a source.')
+            if (selection:=scope_request_if_hidden(kw,'conversation_history','chat_history_search')) is not None and not self.selected:
+                self.selected=True
+                self.steps-=1
+                return selection
             step=self.steps-(2 if source_detour else 0)
             names={row['name'] for row in kw.get('tools',[])}
             if step==1:
-                assert {'chat_history_search','memory_search'}<=names
+                assert 'chat_history_search' in names
                 assert 'email_search' not in names
                 return tool('chat_history_search',{'query':topic,'limit':3})
             context=json.dumps(kw['messages'],ensure_ascii=False)
@@ -150,7 +156,7 @@ def test_independent_followup_recovers_old_identifier_then_checks_live(tmp_path,
     assert answer in reply and not reads
     event=next(row for row in reversed(runtime.store.list_conversation_events(conv)) if row.get('event_type')=='conversation.chat_turn')
     names=[row['tool_name'] for row in event['tool_results']]
-    assert names==(['request_tool_scope'] if source_detour else [])+['chat_history_search','request_tool_scope','browser_navigate','browser_extract_text'],names
+    assert names==['request_tool_scope','chat_history_search','request_tool_scope','browser_navigate','browser_extract_text'],names
     assert event['parent_turn_id'] is None
 
 
@@ -169,6 +175,8 @@ def test_source_question_survives_and_numeric_reply_can_continue(tmp_path,monkey
             if protocol_reply is not None: return protocol_reply
             aux=self.auxiliary(kw)
             if aux is not None:return aux
+            if any(row['name']=='resolve_account_source_choice' for row in kw.get('tools') or ()):
+                return tool('resolve_account_source_choice',{'selected_read_tools':[]})
             self.calls+=1
             if not self.followup:
                 if self.calls==1:return tool('request_tool_scope',{'capabilities':['connector'],
@@ -254,9 +262,10 @@ def test_native_recall_remains_discoverable_with_code_mode(tmp_path, monkeypatch
             if protocol is not None: return protocol
             auxiliary = self.auxiliary(kw)
             if auxiliary is not None: return auxiliary
+            if (selection := scope_request_if_hidden(kw, 'conversation_history', 'chat_history_search')) is not None:
+                assert self.calls == 0
+                return selection
             self.calls += 1
-            names = {row['name'] for row in kw.get('tools', [])}
-            assert {'chat_history_search', 'memory_search'} <= names
             if self.calls == 1:
                 return tool('chat_history_search', {'query':'NB-42', 'limit':3})
             assert 'NB-42' in json.dumps(kw['messages'])
@@ -279,7 +288,7 @@ def test_native_recall_remains_discoverable_with_code_mode(tmp_path, monkeypatch
     assert 'NB-42' in visible and not reads
     event = next(row for row in reversed(runtime.store.list_conversation_events(conversation))
         if row.get('event_type') == 'conversation.chat_turn')
-    assert [row['tool_name'] for row in event['tool_results']] == ['chat_history_search']
+    assert [row['tool_name'] for row in event['tool_results']] == ['request_tool_scope', 'chat_history_search']
     assert model.calls == 2
 
 

@@ -11,6 +11,7 @@ import argparse
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +28,22 @@ KEYCHAIN_ACCOUNT = "chat_history"
 
 class KeyStorageError(RuntimeError):
     """Raised when a configured key storage backend cannot provide a key."""
+
+
+def database_key_storage(db_path: Path, default_home: Path) -> str | None:
+    """Read only the owning install's key selection, preserving first binding wins."""
+    if raw := os.environ.get(KEY_STORAGE_ENV):
+        return raw
+    if db_path.parent != default_home:
+        return None
+    from dotenv.parser import parse_stream
+
+    try:
+        with (default_home / ".env").open(encoding="utf-8") as stream:
+            return next((binding.value for binding in parse_stream(stream)
+                         if binding.key == KEY_STORAGE_ENV and binding.value is not None), None)
+    except OSError:
+        return None
 
 
 def configured_key_storage() -> str:
@@ -90,8 +107,15 @@ def _validate_key(key: bytes) -> bytes:
 
 def _load_or_create_local_key(path: Path) -> bytes:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        os.chmod(path, 0o600)
+    try:
+        permissions = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        pass
+    else:
+        # chmod also advances ctime when the permissions are unchanged. Do
+        # not invalidate the credential owner on each read of the same key.
+        if permissions != 0o600:
+            os.chmod(path, 0o600)
         return _validate_key(path.read_bytes())
     key = Fernet.generate_key()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

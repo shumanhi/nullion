@@ -110,6 +110,7 @@ class RequestProgress:
         self.operation_facts = {}
         self.observations = {}
         self.phase = ''
+        self.skill_titles = []
         self.phase_id = 'prepare'
         self.completion_fact = ''
         self.last_text = ''
@@ -129,6 +130,11 @@ class RequestProgress:
             self.closed = True
         if self.closed:
             return
+        titles = event.get('skill_titles')
+        if isinstance(titles, (tuple, list)):
+            for title in titles:
+                if isinstance(title, str) and (label := ' '.join(title.split())[:80]) and label not in self.skill_titles:
+                    self.skill_titles.append(label)
         progress = event.get('source_progress')
         if isinstance(progress, dict):
             values = [progress.get(k) for k in ('completed', 'failed', 'total', 'records')]
@@ -218,7 +224,7 @@ class RequestProgress:
             self.phase_id = event['id']
             if event['id'] != 'phase-process-results':
                 self.completion_fact = ''
-        if not self.phase and not self.operations:
+        if not self.phase and not self.operations and not self.skill_titles:
             return
         from nullion.chat_text import UserMessage, render_user_message
         facts = []
@@ -246,8 +252,9 @@ class RequestProgress:
             completed = sum(v == 'completed' for v in self.operations.values())
             if completed:
                 facts.append(f'{completed} step' + ('s' if completed != 1 else '') + ' completed')
+        skill_status = f'Using skill: {", ".join(self.skill_titles[-3:])}' if self.skill_titles else ''
         text = render_user_message(UserMessage(summary=' · '.join(
-            [part for part in (self.phase.removesuffix('.'), *facts[:4]) if part])
+            [part for part in (self.phase.removesuffix('.'), skill_status, *facts[:4]) if part])
             or 'Working on your request', kind='update'))
         if text != self.last_text:
             self.last_text = text

@@ -218,7 +218,7 @@ def test_prepared_answer_crosses_transports_only_with_current_proof(tmp_path, ch
 
 
 def test_scope_retry_refreshes_latest_work_without_nesting_or_resetting_recovery():
-    from nullion.agent_orchestrator import _CompletionReviewHandoff
+    from nullion.agent_turn.state import _CompletionReviewHandoff
     from nullion.chat_operator import _registry_with_request_retry_evidence
     from nullion.completion_pipeline import capture_recovery
     registry = SimpleNamespace()
@@ -232,7 +232,7 @@ def test_scope_retry_refreshes_latest_work_without_nesting_or_resetting_recovery
     checkpoint = capture_recovery(state, request)
     second = TurnResult('second-turn', '7 and 8', tool_results=[row,
         ToolResult('second', 'sensor_read', 'completed', {'value': 8})],
-        completion_review_handoff=_CompletionReviewHandoff({}, None, None, checkpoint))
+        completion_review_handoff=_CompletionReviewHandoff({}, recovery_checkpoint=checkpoint))
     refreshed = _registry_with_request_retry_evidence(wrapped, result=second, **kwargs)
     assert refreshed._registry is registry
     assert len(refreshed.turn_continuation_evidence.tool_results) == 2
@@ -242,16 +242,14 @@ def test_scope_retry_refreshes_latest_work_without_nesting_or_resetting_recovery
 
 @pytest.mark.parametrize('change', ['read', 'failed_read', 'write', 'denied', 'changed_source', 'duplicate_id', 'file'])
 def test_retained_answer_is_only_valid_across_unchanged_or_new_read_evidence(tmp_path, change):
-    from nullion.completion_pipeline import retain_completion_answer, retained_completion_answer
-    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
-    registry = ToolRegistry()
-    registry.register(ToolSpec('sensor_read', 'Read selected records', ToolRiskLevel.LOW,
-        ToolSideEffectClass.READ, False, 2), lambda inv: None)
+    from nullion.completion_pipeline import receipt_versions, retained_read_evidence_matches
+    from nullion.execution_outcome import prepare_answer, prepared_answer_matches
     path = tmp_path / 'report.txt'
     path.write_text('Observed 7')
     row = ToolResult('original', 'sensor_read', 'completed', {'value': 7})
-    state = {'tool_registry': registry, 'tool_results': [row], 'artifacts': [str(path)]}
-    retained = retain_completion_answer(state, '確認', 'Observed 7. No changes made.')
+    prior = receipt_versions([row])
+    answer = prepare_answer('確認', 'Observed 7. No changes made.', [row], [str(path)])
+    assert prepared_answer_matches(answer, '確認', [row], [str(path)])
     rows = [row]
     if change == 'read': rows.append(ToolResult('new', 'sensor_read', 'completed', {'value': 8}))
     elif change == 'failed_read': rows.append(ToolResult('new', 'sensor_read', 'failed', {}, 'Unavailable'))
@@ -260,5 +258,20 @@ def test_retained_answer_is_only_valid_across_unchanged_or_new_read_evidence(tmp
     elif change == 'changed_source': row.output['value'] = 8
     elif change == 'duplicate_id': rows.append(ToolResult('original', 'sensor_read', 'completed', {'value': 8}))
     else: path.write_text('Observed 8')
-    actual = retained_completion_answer(retained, '確認', rows, [str(path)])
-    assert (actual is not None) is (change in {'read', 'failed_read'})
+    assert retained_read_evidence_matches(prior, rows, {'sensor_read'}) is (change in {'read', 'failed_read', 'file'})
+    assert not prepared_answer_matches(answer, '確認', rows, [str(path)])
+
+
+@pytest.mark.parametrize('change', [
+    {'reason': '任意の値'}, {'binding': ''}, {'principal_id': 7}, {'unknown': 1}, {},
+])
+def test_invalid_serialized_checkpoint_cannot_close_recovery_through_old_flags(change):
+    result = {'final_text': 'Elige una opción.', 'response_presentation': {'needs_input': True}}
+    publish_completion(result, '¿Cuál?')
+    assert recovery_closed(result, '¿Cuál?')
+    if change:
+        result['completion_checkpoint'].update(change)
+    else:
+        del result['completion_checkpoint']['reason']
+    assert published_completion(result, '¿Cuál?') is None
+    assert not recovery_closed(result, '¿Cuál?')

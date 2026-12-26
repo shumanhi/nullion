@@ -4,7 +4,7 @@ import zipfile
 from pathlib import Path
 import pytest
 from nullion.tools import ToolInvocation,_build_archive_extract_handler
-from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+from nullion.agent_turn.context import _compact_tool_output_for_model_context
 from nullion.conversation_history_tools import _event_record,compact_history_search_output
 
 

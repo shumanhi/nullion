@@ -1,0 +1,309 @@
+"""At its limit a request asks once. Continue adds one portion and repeats no finished action."""
+import asyncio
+import os
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from tests.workflow_provider_protocol import workflow_provider_reply
+
+pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Container E2E")
+PARTIAL = "Le rappel Météo est créé. Le deuxième point reste à vérifier."
+FINAL = "Le rappel Météo est créé et tout est vérifié."
+MESSAGE = "Crée le rappel Météo et vérifie le reste"
+
+
+SCOPES = {
+    "set_reminder": {"capabilities": ["scheduler_mutate"], "scheduler_action": "mutate"},
+    "personal_task_save": {"capabilities": ["personal_tasks"]},
+}
+
+
+class Model:
+    """Does the action, keeps checking, and tries the same action again after every Continue."""
+
+    def __init__(self, action="set_reminder"):
+        self.action = action
+        self.read = "list_crons" if action == "set_reminder" else "personal_tasks_list"
+        self.calls = self.portion = self.creates = self.reads = 0
+        self.finish = self.scoped = self.tried = False
+
+    def create(self, **request):
+        from tests.e2e.test_quoted_reply_review_and_cleanup import call, text
+
+        protocol = workflow_provider_reply(request, completion=True)
+        if protocol is not None:
+            return protocol
+        self.calls += 1
+
+        def tool(name, args):
+            reply = call(name, args)
+            reply["content"][0]["id"] = f"{name}-{self.calls}"
+            return reply
+
+        names = {tool["name"] for tool in request.get("tools") or ()}
+        if not self.scoped:
+            self.scoped = True
+            return tool("request_tool_scope", {
+                **SCOPES[self.action], "tool_names": [self.action, self.read], "required_tool_names": [self.action],
+                "required_outcomes": [{"id": "job", "kind": "action", "description": "Météo"},
+                                      {"id": "rest", "kind": "fact", "description": "Le reste"}]})
+        if self.action in names and not self.tried:
+            self.tried = True
+            self.creates += 1
+            return tool(self.action, {"text": "Météo", "due_at": "2030-06-10T09:00:00+00:00"}
+                        if self.action == "set_reminder" else {"operation": "create", "title": "Météo"})
+        if self.finish:
+            return text(FINAL)
+        if self.read in names:
+            self.reads += 1
+            return tool(self.read, {"limit": self.reads} if self.read == "list_crons"
+                        else {"status": ("pending", "completed", "archived", "all")[self.reads % 4]})
+        return text(PARTIAL)
+
+
+def _app(tmp_path, monkeypatch, action="set_reminder"):
+    from nullion import research_budget, web_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.tools import create_core_tool_registry, register_cron_tools, register_reminder_tools
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setitem(research_budget.QUESTION_LIMITS, "calls", 6)
+    registry = create_core_tool_registry()
+    register_cron_tools(registry)
+    register_reminder_tools(registry, runtime, default_chat_id="77")
+    runtime.active_tool_registry = registry
+    model = Model(action)
+    orchestrator = AgentOrchestrator(model_client=model)
+    return runtime, model, orchestrator, web_app.create_app(runtime, orchestrator=orchestrator, registry=registry)
+
+
+def _effects(runtime, model):
+    if model.action == "set_reminder":
+        return [row for row in runtime.store.list_reminders() if row.text == "Météo"]
+    with sqlite3.connect(runtime.checkpoint_path) as connection:
+        return connection.execute("SELECT payload FROM conversation_events WHERE json_extract(payload, '$.event_type') = "
+                                  "'workspace.personal_task'").fetchall()
+
+
+@pytest.mark.parametrize("action", ["set_reminder", "personal_task_save"])
+def test_web_continue_adds_one_portion_each_time_and_never_repeats_the_action(tmp_path, monkeypatch, action):
+    from fastapi.testclient import TestClient
+
+    runtime, model, _, app = _app(tmp_path, monkeypatch, action)
+    with TestClient(app) as client:
+        first = client.post("/api/chat", json={"text": MESSAGE, "conversation_id": "web:limit"}).json()
+        assert first["type"] == "approval_required"
+        assert first["display_choices"] == ["Continue", "Stop"]
+        assert PARTIAL in first["tool_detail"] and len(_effects(runtime, model)) == 1
+        used, seen = model.calls, set()
+        for portion in (1, 2):
+            card = first["approval_id"]
+            assert card not in seen
+            seen.add(card)
+            assert model.calls == used, "Nothing runs before the tap"
+            model.tried, model.finish = False, portion == 2
+            result = client.post(f"/api/approve/{card}", json={"mode": "limit_1x"}).json()
+            assert result["ok"] and len(_effects(runtime, model)) == 1 and model.creates == portion + 1
+            again = client.post(f"/api/approve/{card}", json={"mode": "limit_1x"}).json()
+            assert again.get("already_handled") or not again.get("ok") or not again.get("resume")
+            if portion == 1:
+                first = result["resume"]
+                assert first["type"] == "approval_required"
+                saved = runtime.store.get_suspended_turn(first["approval_id"])
+                usage = saved.resume_token["research_execution"]["result"]["work_usage"]
+                assert usage["research_continued_from_calls"] == used
+                assert 6 <= model.calls - used <= 6 + 8 + 2
+                used = model.calls
+            else:
+                assert FINAL in result["resume"]["text"]
+        assert len(_effects(runtime, model)) == 1
+
+
+@pytest.mark.parametrize("old_mode", ["limit_2x", "limit_10x"])
+def test_an_older_button_also_allows_just_one_portion(tmp_path, monkeypatch, old_mode):
+    from fastapi.testclient import TestClient
+
+    runtime, model, _, app = _app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        card = client.post("/api/chat", json={"text": MESSAGE, "conversation_id": "web:old"}).json()["approval_id"]
+        assert client.post(f"/api/approve/{card}", json={"mode": old_mode}).json()["ok"]
+    assert runtime.store.get_approval_request(card).context["approved_multiplier"] == 1
+
+
+@pytest.mark.parametrize("member", [False, True])
+def test_web_stop_keeps_what_was_done_and_runs_nothing(tmp_path, monkeypatch, member):
+    from fastapi.testclient import TestClient
+
+    from nullion import source_observation_contract as sources, users
+
+    monkeypatch.setattr(sources, "failed_sites", lambda results: [("a.test", sources.POSSIBLY_SUBMITTED)])
+    warning = "Please check there before you try again."
+    runtime, model, _, app = _app(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        paused = client.post("/api/chat", json={"text": MESSAGE, "conversation_id": "web:stop"}).json()
+        card, used = paused["approval_id"], model.calls
+        assert paused["tool_detail"].count(warning) == 1
+
+        with monkeypatch.context() as patch:
+            if member:
+                patch.setattr(users, "member_principal", lambda who, **_: "user:ana")
+            listed = [row["approval_id"] for row in client.get("/api/status?full=1").json()["approvals"]]
+        assert (card in listed) is not member, "A member's answer stays out of the admin's list"
+        stopped = client.post(f"/api/reject/{card}").json()
+        assert PARTIAL in stopped["confirmation_text"] and stopped["confirmation_text"].count(warning) == 1
+        client.post(f"/api/approve/{card}", json={"mode": "limit_1x"})
+    assert model.calls == used and len(_effects(runtime, model)) == 1
+    assert runtime.store.get_suspended_turn(card) is None
+
+
+@pytest.mark.parametrize("command", ["/deny {}", "/approve {} 2"])
+def test_slack_stop_shows_the_full_text(tmp_path, monkeypatch, command):
+    from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_ACTION, AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
+    from nullion.approvals import create_approval_request
+    from nullion.chat_operator import handle_chat_operator_message
+    from nullion.config import load_settings
+
+    runtime, _, _, _ = _app(tmp_path, monkeypatch)
+    answer = "\n".join(f"Ligne {n}" for n in range(600))
+    card = create_approval_request(requested_by="slack:U1", action=AGENT_TURN_LIMIT_EXTENSION_ACTION, resource="slack:U1",
+        request_kind=AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND, context={"research_budget": {
+            "reason": "question_limit", "limits": {"model_calls": 16, "native_calls": 48}, "remaining": ["Reste"],
+            "answer": answer}})
+    runtime.store.add_approval_request(card)
+    runtime.checkpoint(force=True)
+    settings = load_settings(env={"NULLION_SLACK_OPERATOR_USER_ID": "U1", "NULLION_SLACK_ENABLED": "true"})
+    reply = handle_chat_operator_message(runtime, command.format(card.approval_id), chat_id="slack:U1", settings=settings)
+    assert reply == f"Stopped.\n\n{answer}"
+    assert runtime.store.get_approval_request(card.approval_id).status.value == "denied"
+
+
+@pytest.mark.parametrize("choice", ["Continue", "Stop"])
+def test_telegram_buttons_continue_once_or_stop(tmp_path, monkeypatch, choice):
+    from nullion import telegram_app
+    from nullion.config import load_settings
+
+    runtime, model, orchestrator, _ = _app(tmp_path, monkeypatch)
+    settings = load_settings(env={"NULLION_TELEGRAM_OPERATOR_CHAT_ID": "77", "NULLION_TELEGRAM_CHAT_ENABLED": "true",
+                                  "NULLION_TELEGRAM_BOT_TOKEN": "123456:abcdefghijklmnopqrstuvwxyz"})
+    service = telegram_app.ChatOperatorService(runtime=runtime, settings=settings, bot_token="888:fixture",
+        operator_chat_id="77", model_client=model, agent_orchestrator=orchestrator)
+    sent, markup = [], []
+
+    class Message:
+        chat_id, message_id, caption, document = 77, 701, None, None
+        from_user = SimpleNamespace(id=77)
+        reply_to_message = None
+        text = MESSAGE
+        chat = SimpleNamespace(id=77, send_action=lambda **kw: asyncio.sleep(0))
+
+        async def reply_text(self, value, **kwargs):
+            sent.append(value)
+            if kwargs.get("reply_markup"):
+                markup.append(kwargs["reply_markup"])
+            return SimpleNamespace(message_id=800 + len(sent), text=value, chat=self.chat,
+                                   from_user=SimpleNamespace(id=888, is_bot=True))
+
+        async def edit_text(self, value, **kwargs):
+            sent.append(value)
+
+    context = SimpleNamespace(bot=SimpleNamespace(id=888))
+
+    async def tap(button, update_id):
+        async def answer(*args, **kwargs):
+            return None
+
+        query = SimpleNamespace(data=button.callback_data, from_user=SimpleNamespace(id=77), message=Message(),
+                                answer=answer, id=str(update_id))
+        await service.on_callback_query(SimpleNamespace(callback_query=query, update_id=update_id), context)
+
+    asyncio.run(service.on_message(SimpleNamespace(message=Message(), update_id=701), context))
+    buttons = [button for card in markup for row in card.inline_keyboard for button in row
+               if button.text in {"Continue", "Stop"}]
+    assert [button.text for button in buttons] == ["Continue", "Stop"]
+    assert any(PARTIAL in text and "1. Continue" in text and "2. Stop" in text for text in sent)
+    used = model.calls
+    model.tried, model.finish = False, True
+    button = next(row for row in buttons if row.text == choice)
+    asyncio.run(tap(button, 702))
+    asyncio.run(tap(button, 703))
+    assert len(_effects(runtime, model)) == 1
+    if choice == "Stop":
+        assert model.calls == used and any("Stopped" in text and PARTIAL in text for text in sent)
+    else:
+        assert model.creates == 2 and sum(FINAL in text for text in sent) == 1
+
+
+@pytest.mark.parametrize("ending", ["handed_in", "text", "broken_form", "text_beside_tools", "cut_off"])
+def test_a_call_limit_card_shows_the_answer_that_was_written(tmp_path, monkeypatch, ending):
+    """The reads ran out, the answer did not. The card must not keep it back."""
+    from fastapi.testclient import TestClient
+
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.request_outcomes import register_field_reference
+    from nullion.research_budget import ResearchBudget
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv("NULLION_RESEARCH_TOOL_CALLS", "2")
+    if ending != "text_beside_tools":  # No time for more tools: the next call may only answer.
+        monkeypatch.setattr(ResearchBudget, "discretionary_writing_seconds", lambda self, *args, **options: None)
+    refs, calls, phases = [], [], []
+    written = "Reçu 1 : 41 €\nReçu 2 : 42 €\nLe reçu 3 n’a pas pu être ouvert."
+
+    def read(invocation):
+        number = len(refs) + 1
+        quote = f"Reçu {number} : 4{number} €"
+        result = ToolResult(invocation.invocation_id, invocation.tool_name, "completed",
+                            {"text": f"{quote}, payé."})
+        refs.append((register_field_reference(result, "/text", quote), quote))
+        return result
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec("letters_read", "Read one letter", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 2,
+                               capability_tags=("web",)), read)
+
+    class Reader:
+        def create(self, **request):
+            if reply := workflow_provider_reply(request, completion=False):
+                return reply
+            calls.append(1)
+            assert len(calls) < 12, "The request never ended"
+            names = {tool["name"] for tool in request.get("tools") or ()}
+            if len(calls) == 1:
+                reply = call("request_tool_scope", {"capabilities": ["web"], "tool_names": ["letters_read"],
+                    "required_tool_names": ["letters_read"], "required_outcomes": [
+                        {"id": "one", "description": "Reçu 1"}, {"id": "all", "description": "Tous les reçus " + "du mois " * 30}]})
+            elif len(calls) < 5 and "letters_read" in names:
+                reply = call("letters_read", {"number": len(calls)})
+                reply["content"].append({"type": "text", "text": "J’ouvre la suite."})
+            elif ending == "handed_in":
+                reply = call("present_research_answer", {
+                    "answer": written,
+                    "findings": [{"text": refs[0][1], "evidence": [{"evidence_ref": refs[0][0]}]}],
+                    "outcome_updates": [{"id": "one", "status": "verified", "evidence": [{"evidence_ref": refs[0][0]}]}]})
+            else:
+                phases.append(names == {"present_research_answer"})
+                ended = text('{"answer": "' + written if ending == "broken_form" else written)
+                if ending == "cut_off":
+                    ended["completion"] = {"status": "incomplete", "reason": "max_output_tokens"}
+                return ended
+            reply["content"][0]["id"] += str(len(calls))
+            return reply
+
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=Reader()), registry)) as client:
+        card = client.post("/api/chat", json={"text": "Fais un tableau des reçus", "conversation_id": "web:letters"}).json()
+        assert card["type"] == "approval_required" and len(refs) == 2
+        stopped = client.post(f"/api/reject/{card['approval_id']}").json()["confirmation_text"]
+    for shown in (card["tool_detail"], stopped):
+        assert all(line in shown for line in ("Reçu 1 : 41 €", "Reçu 2 : 42 €", "Le reçu 3")) is (ending not in ("broken_form", "cut_off")), shown
+        assert "ouvre la suite" not in shown, "A note beside another step is not the answer"
+        assert ("not confirmed" in shown) is ending.startswith("text") and '"answer"' not in shown, shown
+    assert "Tous les reçus" in card["tool_detail"] and "mois…" in card["tool_detail"], "It says what is still missing"
+    assert all(only_answer is (ending != "text_beside_tools") for only_answer in phases)

@@ -41,7 +41,7 @@ async def test_batch_children_reuse_headless_context_without_shutting_the_parent
 
 
 def test_batch_source_projection_retains_all_structured_rows_and_links():
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     output = {'result_kind':'browser_page_collection',
         'items':[{'source_index':i, 'title':f'項目 {i}', 'url':f'https://example.test/{i}',
                   'source_page_url':'https://example.test/list'} for i in range(20)],
@@ -75,7 +75,8 @@ def test_native_composite_receipts_cannot_claim_writes_or_read_proof_from_page_o
     assert completed_runtime_tool_names([raw]) == {'source'}
 
 
-def test_failed_batch_tab_close_is_retained_for_exact_scope_cleanup():
+@pytest.mark.parametrize("transient_location_error", [False, True])
+def test_failed_batch_tab_close_is_retained_for_exact_scope_cleanup(transient_location_error):
     from nullion.plugins.browser_plugin.browser_tools import BrowserTools
     from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
@@ -84,9 +85,17 @@ def test_failed_batch_tab_close_is_retained_for_exact_scope_cleanup():
     class Browser:
         BACKEND_NAME = 'cdp'
         closes = []
-        async def navigate(self, session, url): return url
+        navigations = []
+        locations = []
+        async def navigate(self, session, url):
+            self.navigations.append(session)
+            return url
         async def run_js(self, session, script):
-            if script == '() => location.href': return 'https://example.test/'
+            if script == '() => location.href':
+                self.locations.append(session)
+                if transient_location_error and len(self.locations) == 1:
+                    raise ConnectionResetError()
+                return 'https://example.test/'
             return {'url':'https://example.test/', 'items':[{'source_index':0,'title':'Observed row'}]}
         async def close_session(self, session):
             self.closes.append(session)
@@ -97,11 +106,30 @@ def test_failed_batch_tab_close_is_retained_for_exact_scope_cleanup():
         {'pages':[{'url':'https://example.test/'}]}, capsule_id='owner',
         flow_context={'browser_session_id':DEFAULT_AGENT_BROWSER_SESSION_ID}))
     assert result.status == 'completed'
+    assert backend.locations == backend.navigations * (2 if transient_location_error else 1)
     assert len(tools._sessions_by_scope['owner']) == 1
     tools.close_tracked_sessions('owner')
     assert len(backend.closes)==2 and backend.closes[0]==backend.closes[1]
     assert DEFAULT_AGENT_BROWSER_SESSION_ID not in backend.closes
     assert not tools._sessions_by_scope
+
+
+def test_browser_capture_readiness_comes_from_the_adapter():
+    from nullion.source_observation_contract import browser_capture_proves_ready_read
+
+    kind = 'browser_rendered_text'
+    dated_text = {'result_kind': kind, 'page_url': 'https://example.test/',
+                  'text': '検査結果を確認しました。', 'rendered_text_verified': True}
+    assert browser_capture_proves_ready_read(dated_text, kind)
+    assert not browser_capture_proves_ready_read({'text': '価格は $70 です。'}, kind)
+    assert not browser_capture_proves_ready_read({**dated_text, 'rendered_text_verified': False}, kind)
+    kind = 'browser_item_collection'
+    records = {'result_kind': kind, 'page': {'url': 'https://example.test/'},
+               'observation_readiness': {'verified': True}, 'coverage': {'scope_found': True},
+               'items': [{'title': '検査報告'}]}
+    assert browser_capture_proves_ready_read(records, kind)
+    assert not browser_capture_proves_ready_read({**records, 'items': [{}]}, kind)
+    assert not browser_capture_proves_ready_read({'items': [{'price': 70}]}, kind)
 
 
 def test_shared_preflight_cannot_be_bypassed_by_client_or_history_and_invalidates_amendments(monkeypatch):
@@ -175,6 +203,7 @@ def test_shared_preflight_cannot_be_bypassed_by_client_or_history_and_invalidate
         changed = handler(replace(guarded, arguments={**guarded.arguments, 'ready_text': '別の値'}))
         backend.capture_url = None
         assert changed.status == 'failed' and changed.output['pages'][0]['failure_reason'] == 'source_context_unverified'
+        assert changed.output['pages'][0]['failure_scope'] == 'invocation'
         assert not changed.output['documents']
         owner.close_tracked_sessions(client)
         assert not owner._read_first_policy.contains(invocation, invocation.arguments['url'])
@@ -268,7 +297,7 @@ def test_interactive_entry_uses_exact_native_or_user_url():
 
 
 def test_embedded_document_is_an_exact_native_destination_after_compaction():
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     from nullion.plugins.browser_plugin.browser_reads import observed_interaction_url
     from nullion.tools import ToolResult
 

@@ -21,9 +21,18 @@ def pytest_collection_finish(session):
             {'nodeid':item.nodeid,'path':str(item.path)} for item in session.items]))
 
 
+def shard(value):
+    """One part of the test files, such as 2/6. Every file belongs to exactly one part."""
+    part,_,total=value.partition('/')
+    if not (part.isdecimal() and total.isdecimal() and 1<=int(part)<=int(total)):
+        raise argparse.ArgumentTypeError('use a part and a total, such as 2/6')
+    return int(part),int(total)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--batch-files',type=int,default=40)
+    parser.add_argument('--shard',type=shard,default=(1,1),metavar='1/6',help='Run only this part of the test files')
     parser.add_argument('pytest_args',nargs=argparse.REMAINDER)
     args=parser.parse_args(argv)
     if args.batch_files<1:parser.error('batch-files must be positive')
@@ -50,7 +59,10 @@ def main(argv=None):
         raise RuntimeError('Collection must contain nonempty, unique test identities')
     modules=OrderedDict()
     for row in records:modules.setdefault(row['path'],[]).append(row['nodeid'])
-    paths=list(modules);results=[]
+    part,total=args.shard
+    paths=list(modules)[part-1::total];results=[]
+    if not paths:raise RuntimeError('This part holds no test files')
+    if total>1:print(f'E2E part {part} of {total}: {len(paths)} of {len(modules)} modules',flush=True)
     run_id=os.environ.get('NULLION_TEST_RUN_ID') or uuid4().hex
     for index in range(0,len(paths),args.batch_files):
         files=paths[index:index+args.batch_files]
@@ -76,7 +88,7 @@ def main(argv=None):
             if not actual.is_file() or [r['nodeid'] for r in json.loads(actual.read_text())]!=expected:
                 raise RuntimeError('Batch collection differs from the original native collection')
         results.append({'batch':number,'nodeids':expected,'exit_code':status})
-        (run/'results.json').write_text(json.dumps({'collected':len(records),
+        (run/'results.json').write_text(json.dumps({'collected':sum(len(modules[path]) for path in paths),
             'collection_only':'--collect-only' in options,'batches':results},indent=2))
         if status:return status
     return 0

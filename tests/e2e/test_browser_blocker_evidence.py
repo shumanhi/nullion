@@ -25,8 +25,6 @@ def test_disabled_requested_choice_reaches_web_as_grounded_blocker(tmp_path,monk
         'NULLION_WORKSPACE_STORAGE_ROOT':str(tmp_path/'workspaces'),'NULLION_MEMORY_ENABLED':'0',
         'NULLION_TASK_PLANNER_FEED_MODE':'off','ANONYMIZED_TELEMETRY':'false'}.items():monkeypatch.setenv(k,v)
     monkeypatch.delenv('NULLION_BROWSER_USE_CDP_URL',raising=False);monkeypatch.setattr(chat_store,'_store',None)
-    for name in ('_schedule_web_builder_reflection','_schedule_web_no_tool_memory_capture'):
-        monkeypatch.setattr(web_app,name,lambda *a,**kw:None)
     class Page(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers()

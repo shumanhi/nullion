@@ -63,12 +63,12 @@ def test_browser_timeout_cancels_coroutine_and_releases_session_lock():
     cancelled = threading.Event()
     class Backend(PlaywrightBackend):
         async def run_js(self, session_id, script):
+            if cancelled.is_set():
+                return {'text': 'Recovered page', 'url': 'https://example.test/recovered'}
             try:
                 await asyncio.sleep(10)
             finally:
                 cancelled.set()
-        async def extract_text(self, session_id, selector=None):
-            return 'Recovered page'
     registry = ToolRegistry()
     register_browser_tools(registry)
     registry._handlers['browser_assert_page_state'].__self__._backend = Backend()

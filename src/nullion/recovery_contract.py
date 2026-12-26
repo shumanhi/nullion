@@ -7,10 +7,34 @@ about a command's effects.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+import re
 from pathlib import Path
 
+from nullion.execution_outcome import normalized_tool_result_status, tool_result_name, tool_result_output
 from nullion.tools import ToolResult, ToolSideEffectClass
+
+
+# Compatibility for failed reads whose older adapter omitted the source.
+READ_PREREQUISITES = {"email_read": "email_search", "email_attachment_read": "email_read"}
+
+
+def required_read_source(result: ToolResult | Mapping) -> str:
+    """Resolve the missing prerequisite once for graph and chat recovery."""
+    status = normalized_tool_result_status(result)
+    if status not in {"completed", "failed"}:
+        return ""
+    output = tool_result_output(result)
+    source = str(output.get("required_source_tool") or "").strip()
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}", source):
+        return source
+    correction = output.get("recovery")
+    if isinstance(correction, Mapping) and correction.get("kind") == "correct_arguments":
+        return ""
+    if status == "failed" and str(output.get("reason") or "").strip().startswith("invalid_"):
+        return READ_PREREQUISITES.get(tool_result_name(result), "")
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,8 +86,9 @@ class RequestRecoveryContract:
             if path.suffix.lower() not in {".html", ".htm"} or not path.is_file():
                 return self
             evidence = artifact_structure_evidence(path)
-            assets = evidence.get("linked_local_image_assets")
-            if not assets or evidence.get("linked_local_image_assets_complete") is not True:
+            assets = [*(evidence.get("linked_local_image_assets") or ()), *(evidence.get("linked_local_page_assets") or ())]
+            if (not assets or evidence.get("linked_local_image_assets_complete") is not True
+                    or evidence.get("linked_local_page_assets_complete", True) is not True):
                 return self
             sources.add(str(path))
             for asset in assets:

@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+import base64
+import json
+
 import pytest
 
 from nullion.config import load_settings
+
+
+def _chatgpt_token() -> str:
+    claims = json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": "acct"}}).encode()
+    return f"h.{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.s"
 
 
 OPENAI_COMPAT_PROVIDERS = {
@@ -56,27 +64,29 @@ def test_anthropic_provider_uses_anthropic_key_env() -> None:
     assert settings.model.openai_model == "claude-opus-4-6"
 
 
-def test_openai_non_sk_token_is_migrated_to_codex_for_legacy_oauth_installs() -> None:
+def test_openai_chatgpt_token_is_migrated_to_codex_for_legacy_oauth_installs() -> None:
+    token = _chatgpt_token()
     settings = load_settings(
         env={
             "NULLION_MODEL_PROVIDER": "openai",
-            "OPENAI_API_KEY": "oauth-access-token",
+            "OPENAI_API_KEY": token,
             "NULLION_MODEL": "gpt-5.5",
         }
     )
 
     assert settings.model.provider == "codex"
-    assert settings.model.openai_api_key == "oauth-access-token"
+    assert settings.model.openai_api_key == token
 
 
 def test_legacy_oauth_installs_use_stored_codex_model_when_env_model_is_missing(
     monkeypatch,
     tmp_path,
 ) -> None:
+    token = _chatgpt_token()
     env_file = tmp_path / ".env"
     env_file.write_text(
         'NULLION_MODEL_PROVIDER="openai"\n'
-        'OPENAI_API_KEY="oauth-access-token"\n'
+        f'OPENAI_API_KEY="{token}"\n'
         'NULLION_MODEL=""\n',
         encoding="utf-8",
     )
@@ -85,7 +95,7 @@ def test_legacy_oauth_installs_use_stored_codex_model_when_env_model_is_missing(
         "nullion.auth.load_stored_credentials",
         lambda: {
             "provider": "openai",
-            "keys": {"codex": "oauth-access-token"},
+            "keys": {"codex": token},
             "models": {"codex": "gpt-5.5, gpt-5.3-codex-spark"},
         },
     )
@@ -93,7 +103,7 @@ def test_legacy_oauth_installs_use_stored_codex_model_when_env_model_is_missing(
     settings = load_settings(env_path=env_file)
 
     assert settings.model.provider == "codex"
-    assert settings.model.openai_api_key == "oauth-access-token"
+    assert settings.model.openai_api_key == token
     assert settings.model.openai_model == "gpt-5.5"
 
 

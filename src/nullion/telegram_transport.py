@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from nullion.runtime_home import integer_setting
+
 
 _DEFAULT_CONNECT_TIMEOUT_SECONDS = 20.0
 _DEFAULT_READ_TIMEOUT_SECONDS = 30.0
@@ -38,17 +40,6 @@ def _float_env(name: str, default: float) -> float:
     return max(1.0, value)
 
 
-def _int_env(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return max(1, value)
-
-
 def telegram_request_timeout_kwargs() -> dict[str, float | int]:
     """Return conservative Telegram API timeout settings for production delivery."""
 
@@ -73,9 +64,10 @@ def telegram_request_timeout_kwargs() -> dict[str, float | int]:
             "NULLION_TELEGRAM_MEDIA_WRITE_TIMEOUT_SECONDS",
             _DEFAULT_MEDIA_WRITE_TIMEOUT_SECONDS,
         ),
-        "connection_pool_size": _int_env(
+        "connection_pool_size": integer_setting(
             "NULLION_TELEGRAM_CONNECTION_POOL_SIZE",
             _DEFAULT_CONNECTION_POOL_SIZE,
+            minimum=1,
         ),
     }
 
@@ -159,43 +151,49 @@ def build_telegram_bot(bot_cls: type[Any], token: str):
             return bot_cls(token)
 
 
-def configure_telegram_application_builder(builder):
-    endpoint_kwargs = telegram_bot_api_endpoint_kwargs()
-    for method_name in ("base_url", "base_file_url", "local_mode"):
-        if method_name not in endpoint_kwargs:
-            continue
-        method = getattr(builder, method_name, None)
-        if callable(method):
-            builder = method(endpoint_kwargs[method_name]) or builder
+def build_telegram_polling_bot(token: str):
+    """Keep the polling and sending request pools separate, as PTB does."""
+    from telegram.ext import ExtBot
+    from telegram.request import HTTPXRequest
+    from nullion.health_probes import ProbeResult
 
-    request_kwargs = telegram_request_timeout_kwargs()
-    for method_name in (
-        "connect_timeout",
-        "read_timeout",
-        "write_timeout",
-        "pool_timeout",
-        "get_updates_connect_timeout",
-        "get_updates_write_timeout",
-        "get_updates_pool_timeout",
-    ):
-        method = getattr(builder, method_name, None)
-        value = request_kwargs.get(method_name.removeprefix("get_updates_"))
-        if callable(method) and value is not None:
-            builder = method(value) or builder
-    get_updates_read_timeout = _float_env(
+    class PollingBot(ExtBot):
+        __slots__ = ("_poll_observation",)
+
+        @property
+        def last_poll_observation(self):
+            return getattr(self, "_poll_observation", None)
+
+        async def get_updates(self, *args, **kwargs):
+            try:
+                updates = await super().get_updates(*args, **kwargs)
+            except Exception as exc:
+                self._poll_observation = ProbeResult(
+                    "telegram_bot", False, error=type(exc).__name__, details={"phase": "poll"},
+                )
+                raise
+            self._poll_observation = ProbeResult("telegram_bot", True)
+            return updates
+
+    configured = telegram_request_timeout_kwargs()
+    timeouts = {key: configured[key] for key in ("connect_timeout", "read_timeout", "write_timeout", "pool_timeout")}
+    request = HTTPXRequest(**timeouts)
+    timeouts["read_timeout"] = _float_env(
         "NULLION_TELEGRAM_GET_UPDATES_READ_TIMEOUT_SECONDS",
         _DEFAULT_GET_UPDATES_READ_TIMEOUT_SECONDS,
     )
-    method = getattr(builder, "get_updates_read_timeout", None)
-    if callable(method):
-        builder = method(get_updates_read_timeout) or builder
-    return builder
+    return PollingBot(
+        token,
+        request=request,
+        get_updates_request=HTTPXRequest(connection_pool_size=1, **timeouts),
+        **telegram_bot_api_endpoint_kwargs(),
+    )
 
 
 __all__ = [
     "build_telegram_bot",
     "build_telegram_httpx_request",
-    "configure_telegram_application_builder",
+    "build_telegram_polling_bot",
     "telegram_bot_api_endpoint_kwargs",
     "telegram_media_read_timeout_seconds",
     "telegram_uses_local_bot_api",

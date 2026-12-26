@@ -168,6 +168,22 @@ def test_repair_keeps_hydrated_sources_and_dedupe_after_many_search_previews(sou
     assert len(evidence) < 9300
 
 
+def test_checkpoint_receipts_do_not_displace_current_listing_text():
+    source = "公演 ABC — 2028-04-09, Venue Q, USD 25, https://example.test/tickets/abc"
+    checkpoints = [
+        result("file_read", {"content": f"Previous checkpoint {index}: " + ("unrelated state " * 300)})
+        for index in range(22)
+    ]
+    evidence = _cron_final_repair_tool_evidence(
+        [*checkpoints, result("web_fetch", {"text": source, "url": "https://example.test/listings"})]
+    )
+    rows = json.loads(evidence)
+    listing, = [row for row in rows if row["tool_name"] == "web_fetch"]
+    assert listing["source_excerpt"] == source
+    assert sum(row["tool_name"] == "file_read" for row in rows) == 22
+    assert len(evidence) <= 9000
+
+
 @pytest.mark.parametrize('prompt', ['Run my saved report.', '保存済みのレポートを実行して。', 'Ejecuta mi informe guardado.'])
 @pytest.mark.parametrize('dispatch_status', ['completed', 'failed'])
 def test_completed_background_dispatch_is_not_replaced_by_unfulfilled_foreground_history(tmp_path, monkeypatch, prompt, dispatch_status):
@@ -209,7 +225,7 @@ def test_repair_preserves_complete_structured_watchlist_before_search_previews()
               for i, symbol in enumerate(symbols)]
     previews = [result('web_search', {'results': [{'title': f'News preview {i}',
                 'snippet': 'Context ' * 90, 'url': f'https://example.test/news/{i}'}]}) for i in range(16)]
-    evidence = json.loads(_cron_final_repair_tool_evidence([result('market_quote', {'quotes': quotes}), *previews]))
+    evidence = json.loads(_cron_final_repair_tool_evidence([result('market_quote', {"source_record_collections": [{"path": ["quotes"], "identity_fields": ["symbol"]}], 'quotes': quotes}), *previews]))
     source_records = evidence[0]['source_records']
     assert {row['symbol'] for row in source_records if row.get('symbol')} == set(symbols)
     assert all(row['regular_market_time'] == '2026-10-05T19:23:00Z' for row in source_records if row.get('symbol'))

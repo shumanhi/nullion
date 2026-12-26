@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from nullion.search_coverage import discovery_ledger, validate_plan, assess, MAX_CANDIDATES
+from nullion.search_coverage import constraint_definitions, discovery_ledger, validate_plan, assess, MAX_CANDIDATES
 from nullion.tools import ToolResult
 
 
@@ -28,8 +28,8 @@ def assessment(ctx, *, conclusion='negative', complete=True):
     return {'conclusion': conclusion, 'coverage_sufficient': complete, 'scope_matches_request': True,
         'discovery_evidence_invocation_ids': ctx.get('discovery_invocation_ids', []),
         'match_evidence_invocation_ids': ['first'] if conclusion == 'positive' else [],
-        'constraints': [{'constraint': c, 'verified': True, 'evidence_invocation_ids': ['first']}
-                        for c in ctx['plan']['constraints']],
+        'constraints': [{'constraint_id': row['constraint_id'], 'verified': True, 'evidence_invocation_ids': ['first']}
+                        for row in constraint_definitions(ctx['plan'])],
         'candidates': [{'candidate_id': row['candidate_id'],
             'disposition': 'checked' if row['observation_invocation_ids'] else 'pending',
             'reason': '観測済み' if row['observation_invocation_ids'] else '未確認',
@@ -127,7 +127,7 @@ def test_relevance_is_model_selected_not_inferred_from_title_words(title):
 
 
 def test_request_checkpoint_retains_discovered_alternatives_but_not_old_observation_authority(tmp_path):
-    from nullion.workflow_recovery import WorkflowCheckpoint, WorkflowCheckpointStore
+    from nullion.workflow_recovery import WorkflowCheckpoint
     from nullion.tools import ToolRegistry
     cp = WorkflowCheckpoint('task', 'chat', 'goal'); cp.observe(results(), {}, ToolRegistry())
     restored = WorkflowCheckpoint.restore(cp.to_dict(), workflow_id='task', conversation_id='chat', goal_digest='goal')
@@ -214,9 +214,22 @@ def test_explicit_comparison_sources_do_not_require_extra_catalog_discovery():
     assert assess(value, context=ctx, positive_ids={'first','second'}) == []
 
 
-def test_over_budget_discovered_url_is_explicitly_incomplete_not_silently_ignored():
+def test_long_public_destination_keeps_its_id_and_private_urls_stay_out():
     rows = results()
-    rows[0].output['source_candidates'].append({'url': 'https://catalog.example/item?token='+'x'*1200})
+    url = 'https://catalog.example/item?filter=' + 'x'*1200
+    rows[0].output['source_candidates'].extend([{'url': url}, {'url': url.replace('filter=', 'token=')}])
+    ledger = discovery_ledger(rows)
+    assert len(ledger['candidates']) == 3 and not ledger['truncated']
+    assert ledger['candidates'][-1]['url'] == url
+    receipt = ToolResult('long', 'opaque_read', 'completed', {'source_url': url, 'text': '確認'})
+    item = discovery_ledger([receipt], previous=ledger)['candidates'][-1]
+    assert item['candidate_id'] == ledger['candidates'][-1]['candidate_id']
+    assert item['observation_invocation_ids'] == ['long']
+
+
+def test_over_budget_discovery_is_explicitly_incomplete_not_silently_ignored():
+    rows = results()
+    rows[0].output['source_candidates'].extend({'url': f'https://catalog.example/{i}'} for i in range(MAX_CANDIDATES))
     ledger = discovery_ledger(rows)
     assert ledger['truncated']
     ctx = {**ledger, 'plan': {'scope': 'find_any', 'constraints': [], 'restricted_source_ids': []}}
@@ -224,24 +237,25 @@ def test_over_budget_discovered_url_is_explicitly_incomplete_not_silently_ignore
 
 
 def test_recovery_receives_typed_coverage_errors_and_candidate_decisions():
-    from nullion.agent_orchestrator import _CompletionReviewDecision, _completion_review_retry_nudge
+    from nullion.agent_turn.state import _CompletionReviewDecision
     from nullion.cron_delivery import _cron_outcome_review_feedback
     value = {'conclusion': 'negative', 'candidates': [{'candidate_id': 's-selected', 'disposition': 'pending',
         'reason': '未確認'}]}
     decision = _CompletionReviewDecision('retry', ('対象を確認',), search_coverage=value,
         search_coverage_errors=('unobserved_candidate',), runtime_failure_code='search_coverage_incomplete')
-    assert 'unobserved_candidate' in _completion_review_retry_nudge(decision)
-    assert 's-selected' in _completion_review_retry_nudge(decision)
     feedback = _cron_outcome_review_feedback(decision)
     assert feedback['search_coverage'] == value and feedback['search_coverage_errors'] == ['unobserved_candidate']
 
 
 @pytest.mark.parametrize('description', ['La fecha y el formato solicitados.', '指定した日の対象形式。', 'الموعد والنوع المطلوبان'])
-def test_constraint_identity_survives_paraphrased_or_translated_display_text(description):
-    from nullion.search_coverage import constraint_definitions
-    ctx = context(); value = assessment(ctx, conclusion='positive')
-    value['constraints'][0].update(constraint_id=constraint_definitions(ctx['plan'])[0]['constraint_id'], constraint=description)
+def test_constraint_review_requires_id_for_any_plan_language(description):
+    ctx = context()
+    ctx['plan']['constraints'] = [description]
+    value = assessment(ctx, conclusion='positive')
     assert assess(value, context=ctx, positive_ids={'first','discover'}) == []
+    value['constraints'][0].pop('constraint_id')
+    value['constraints'][0]['constraint'] = description
+    assert assess(value, context=ctx, positive_ids={'first','discover'}) == ['invalid_coverage_assessment']
 
 
 @pytest.mark.parametrize('mutation', ['missing', 'duplicate', 'foreign', 'unverified', 'foreign_proof'])
@@ -337,7 +351,7 @@ def test_observation_wrapper_does_not_certify_an_unobserved_last_page():
     ('relevant_alternatives_unchecked','Some requested source checks remain unfinished'),
 ])
 def test_real_search_gaps_publish_a_specific_typed_limitation_without_reviewer_prose(code,notice):
-    from nullion.agent_orchestrator import _CompletionReviewDecision, _CompletionReviewSupportedFinding
+    from nullion.agent_turn.state import _CompletionReviewDecision, _CompletionReviewSupportedFinding
     from nullion.review_publication import render_incomplete_review
     decision=_CompletionReviewDecision('retry',('private recovery instructions',),
         runtime_failure_code='search_coverage_incomplete',search_coverage_errors=(code,),
@@ -370,7 +384,7 @@ def test_typed_discovery_receipt_proves_discovery_without_claiming_inventory_fac
 
 @pytest.mark.parametrize('error',['constraint_set_mismatch','invalid_coverage_assessment','duplicate_candidate_decision'])
 def test_legacy_review_binding_failures_do_not_claim_requested_work_is_missing(error):
-    from nullion.agent_orchestrator import _CompletionReviewDecision, _CompletionReviewSupportedFinding
+    from nullion.agent_turn.state import _CompletionReviewDecision, _CompletionReviewSupportedFinding
     from nullion.review_publication import render_incomplete_review
     decision=_CompletionReviewDecision('retry',('private review correction',),
         runtime_failure_code='search_coverage_incomplete',search_coverage_errors=(error,),
@@ -505,17 +519,12 @@ def test_blocker_permission_quote_must_belong_to_original_request():
     assert not validate_plan(plan,ctx)
 
 
-@pytest.mark.parametrize('kind',['current','selected_parent','linked_parent','unlinked_background','assistant_quote'])
-def test_fallback_permission_can_follow_owned_ancestry_but_not_background_or_assistant_text(kind):
-    from nullion.agent_orchestrator import _completion_review_owned_user_requests
-    quote='明確な問題があれば説明してください'
-    payload={'original_request':quote if kind=='current' else '3'}
-    if kind=='selected_parent':payload['selected_request_context']={'parent_turn_id':'parent','turns':[{'user':quote}]}
-    if kind=='linked_parent':payload['request_context']={'parent_turn_id':'parent','linked_turns':[{'user':quote}]}
-    if kind=='unlinked_background':payload['request_context']={'reference_kind':'conversation_background','linked_turns':[{'user':quote}]}
-    if kind=='assistant_quote':payload['selected_request_context']={'parent_turn_id':'parent','turns':[{'user':'探してください','assistant':quote}]}
-    ctx=context(scope='restricted');ctx['plan']['source_blocker_alternative']={'request_quote':quote}
-    assert validate_plan(ctx['plan'],ctx,request_text=_completion_review_owned_user_requests(payload)) is (kind in {'current','selected_parent','linked_parent'})
+@pytest.mark.parametrize('owned',[True, False])
+def test_fallback_permission_requires_a_quote_from_the_supplied_request_history(owned):
+    quote = '明確な問題があれば説明してください'
+    ctx = context(scope='restricted')
+    ctx['plan']['source_blocker_alternative'] = {'request_quote': quote}
+    assert validate_plan(ctx['plan'], ctx, request_text=('3', quote) if owned else ('3',)) is owned
 
 
 @pytest.mark.parametrize('status',['completed','failed'])
@@ -534,3 +543,151 @@ def test_native_public_search_is_discovery_only_and_failed_search_is_not_proof(s
 
 def test_untyped_results_are_not_implicitly_search_discovery():
     assert discovery_ledger([ToolResult('opaque','opaque','completed',{'results':[{'url':'https://source.example/'}]})]) is None
+
+
+def test_authentication_state_cannot_be_published_as_a_source():
+    from nullion.search_coverage import observed_source_urls, public_source_url, source_authentication_redirect
+
+    login = 'https://source.test/login?ServerState=PrivateFixtureState&nextpage=%2Ftitle'
+    assert public_source_url(login) is None
+    assert public_source_url('https://source.test/redirect#return?ServerState=PrivateFixtureState') is None
+    assert not observed_source_urls({'page_url': login, 'result_kind': 'browser_rendered_text',
+                                     'text': 'Sign in'}, tool_name='browser_extract_text')
+    assert source_authentication_redirect('https://source.test/title', login)
+    assert public_source_url('https://source.test/title?edition=2') is not None
+    assert not source_authentication_redirect('https://source.test/login', 'https://source.test/signin')
+
+
+def test_browser_navigation_destinations_keeps_followed_origins_distinct():
+    from nullion.search_coverage import browser_navigation_destinations
+
+    first = 'https://venue.test/performance/first'
+    second = 'https://venue.test/performance/second'
+    listed = 'https://venue.test/access-link'
+    destination = 'https://tickets.test/access'
+    alternate = 'https://tickets.test/alternate'
+    login = 'https://tickets.test/sign-in'
+
+    def capture(target, *, origin=first, **changes):
+        return {'status': 'completed', 'read_kind': 'text', 'requested_url': origin, 'page_url': target,
+                'followed_link': {'source_url': origin, 'destination_url': listed}, **changes}
+
+    pages = [
+        capture(destination),
+        capture(alternate),
+        capture(alternate, origin=second),
+        capture(login),
+        capture('https://tickets.test/reused', reused_from='previous'),
+        {'status': 'completed', 'read_kind': 'text', 'requested_url': listed, 'page_url': destination},
+    ]
+    result = ToolResult('read', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection', 'pages': pages,
+        'documents': [{'url': page['page_url'], 'text': 'Référence capturée'} for page in pages],
+    })
+
+    direct, followed = browser_navigation_destinations([result])
+    assert direct == {listed: {destination}}
+    assert followed == {(first, listed): {destination, alternate}, (second, listed): {alternate}}
+
+
+def test_static_validators_reuse_only_schema_not_ledger_or_user_data():
+    from nullion.request_outcomes import _scope_validator
+    from nullion.search_coverage import _plan_validator
+    from jsonschema import Draft202012Validator
+
+    for factory in (_scope_validator, _plan_validator):
+        validator = factory()
+        Draft202012Validator.check_schema(validator.schema)
+        assert validator is factory()
+    plan = {'scope': 'restricted', 'constraints': ['価格'], 'restricted_source_ids': ['東']}
+    for key in ('東', '西', '東'):
+        assert validate_plan(plan, {'candidates': [{'candidate_id': key}]}) == (key == '東')
+
+
+def test_search_providers_share_unopened_destination_selection():
+    import asyncio
+    from types import SimpleNamespace
+    from urllib.parse import urlencode
+    from hypothesis import given, settings, strategies as st
+    from nullion.agent_turn.discovery import _remaining_shortlist_read
+    from nullion.plugins.browser_plugin.browser_reads import _structured_page_evidence
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
+
+    @settings(deadline=None)
+    @given(st.sampled_from(['書店', 'متحف', 'pâtisserie']), st.sampled_from(
+        ['www.google.com', 'www.bing.com', 'duckduckgo.com']), st.booleans(), st.booleans(), st.booleans())
+    def check(term, host, attempted, failed, directory):
+        origin = f'https://{host}/search?' + urlencode({'q': term})
+        if directory:
+            origin = 'https://example.org/list'
+        destination = 'https://example.org/venue'
+        doc = {'url': origin, 'document_title': term + ' — 検索', 'atomic_text_capture': True,
+               'text': term, 'links': [{'text': term, 'url': destination, 'listing_content_link': True},
+                                       {'text': term, 'url': origin, 'listing_content_link': True},
+                                       {'text': term, 'url': 'https://example.org/menu'}]}
+        doc.update(asyncio.run(_structured_page_evidence(doc, origin)))
+        if directory:
+            if attempted or failed:
+                doc['listing_extraction'] = {'status': 'unavailable'}
+            doc['links'][0]['listing_candidate'] = True
+        else:
+            assert doc['publisher_collection']
+        outputs = {'browser_read_pages': {'result_kind': 'browser_page_collection', 'documents': [doc],
+                   'pages': [{'status': 'completed', 'page_url': origin, 'read_kind': 'text'}]},
+                   'web_search': {'result_kind': 'public_search_results', 'query': term,
+                                  'results': [{'url': destination, 'title': term}]}}
+        outputs['browser_run_task'] = dict(outputs['browser_read_pages'], completion_scope='tool_step')
+        outputs['browser_extract_items'] = {
+            'result_kind': 'browser_item_collection', 'page': {'title': term, 'url': origin},
+            'coverage': {'scope_found': True}, 'items': [{'url': destination, 'title': term}]}
+        if not directory:
+            outputs['browser_extract_text'] = {
+                'result_kind': 'browser_rendered_text', 'page_url': origin, 'text': term,
+                'document_title': doc['document_title'], 'link_coverage': {'scope_found': True},
+                'links': [{'url': destination, 'text': term}, {'url': origin, 'text': term}]}
+        registry = ToolRegistry()
+        registry.register(ToolSpec('browser_read_pages', 'Read pages', ToolRiskLevel.LOW,
+            ToolSideEffectClass.READ, False, 5, independent_batch=('pages', 'independent_pages')), lambda _: None)
+        outcomes = {'x': {'required': True, 'status': 'pending', 'itemized': {
+            'minimum': 2, 'fields': [], 'allow_alternative_items': True}}}
+        for tool, output in outputs.items():
+            results = [ToolResult('s', tool, 'failed' if failed else 'completed', output)]
+            if attempted:
+                results.append(ToolResult('r', 'browser_read_pages', 'completed', {'pages': [
+                    {'requested_url': destination, 'page_url': destination, 'read_kind': 'text', 'status': 'completed'}]}))
+            state = {'tool_results': results, 'tool_registry': registry,
+                     'invocation_metadata': {'r': {'arguments': {'pages': [{'url': destination}]}}}}
+            with research_context():
+                call = _remaining_shortlist_read(state, results, SimpleNamespace(outcomes=outcomes), (), outcomes)
+            # The links of an ordinary listing page have no search rank. Their own ranked route opens them.
+            unranked = directory and tool in ('browser_read_pages', 'browser_run_task')
+            if failed or attempted or unranked:
+                assert call is None
+            else:
+                assert [p['url'] for p in call['input']['pages']] == [destination]
+                assert discovery_ledger(results)['candidates'][0]['url'] == destination
+
+    check()
+
+
+@pytest.mark.parametrize('url,title', [
+    ('https://www.google.com/maps/place/venue?q=abc', '会場'),
+    ('https://example.com/products?q=abc', 'abc'),
+    ('https://www.google.com/search?q=abc', None), ('https://[broken?q=abc', 'abc')])
+def test_search_parameters_alone_do_not_make_a_collection(url, title):
+    from nullion.search_coverage import search_page_query
+    assert search_page_query(url, title) is None
+
+
+def test_publisher_title_does_not_name_an_individual_destination():
+    from hypothesis import given, strategies as st
+    from nullion.retained_work_context import displayed_page_candidate
+
+    @given(st.sampled_from(['地図', 'خريطة', 'Carte']))
+    def check(site):
+        document = {'url': 'https://example.org/venue', 'title_evidence_ref': 'a', 'title': site, 'publisher_site_name': site}
+        assert not displayed_page_candidate(document)
+        assert displayed_page_candidate(dict(document, title='Αθήνα'))
+
+    check()

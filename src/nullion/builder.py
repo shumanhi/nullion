@@ -10,7 +10,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from nullion.skills import SKILL_WRITE_DELETE_CONSENT_STEP
+from nullion.skills import BrowserSkillSource, SKILL_WRITE_DELETE_CONSENT_STEP
 
 
 class BuilderDecisionType(str, Enum):
@@ -63,6 +63,7 @@ class BuilderProposal:
     dependency_github_url: str | None = None
     dependency_license: str | None = None
     dependency_usage_note: str | None = None
+    browser_source: BrowserSkillSource | None = None
 
 
 @dataclass(slots=True)

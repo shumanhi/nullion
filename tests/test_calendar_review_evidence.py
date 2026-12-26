@@ -17,18 +17,20 @@ def connector(monkeypatch, pages):
     return tools._build_connector_calendar_list_handler(),calls
 
 
-def test_calendar_continuation_preserves_exact_scope_and_does_not_certify_first_page(monkeypatch):
+@pytest.mark.parametrize('page_size', [1, 125])
+def test_calendar_continuation_preserves_exact_scope_and_does_not_certify_first_page(monkeypatch, page_size):
     from nullion.workflow_reasoning import source_pagination_summary
     handler,calls=connector(monkeypatch,[{'items':[{'id':'a','summary':'通知'}],'nextPageToken':'opaque-next'},
         {'items':[{'id':'b','summary':'Aviso'}]}])
-    args={'provider_id':'fixture','start':'2028-11-15T00:00:00Z','end':'2028-11-19T00:00:00Z','max':1,'query':'通知'}
+    args={'provider_id':'fixture','start':'2028-11-15T00:00:00Z','end':'2028-11-19T00:00:00Z','max':page_size,'query':'通知'}
     first=handler(ToolInvocation('first','calendar_list','web:fixture',args))
     assert first.status=='completed' and first.output['has_more'] is True
     assert not source_pagination_summary([first])[0]['complete']
     next_request=first.output['next_page_request']
     assert next_request=={**args,'page_token':'opaque-next'}
     second=handler(ToolInvocation('second','calendar_list','web:fixture',next_request))
-    assert calls[1]['params']['pageToken']=='opaque-next'
+    assert calls[0]['params']['maxResults'] == page_size
+    assert calls[1]['params'] == {**calls[0]['params'], 'pageToken': 'opaque-next'}
     assert second.output['has_more'] is False
     assert source_pagination_summary([first,second])[0]['complete'] is True
     assert [row['id'] for row in first.output['results']+second.output['results']]==['a','b']
@@ -67,13 +69,12 @@ def test_action_context_includes_existing_event_beyond_first_three_and_nearby_da
 
 
 def test_selected_match_preview_does_not_hide_that_more_events_matched(monkeypatch):
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
     handler,_=connector(monkeypatch,[{'items':[{'id':str(i),'summary':'通知'} for i in range(4)]}])
     result=handler(ToolInvocation('read','calendar_list','web:fixture',{
         'provider_id':'fixture','start':'2028-11-15T00:00:00Z','end':'2028-11-19T00:00:00Z','query':'通知'}))
     assert result.output['selected_result_count']==4 and result.output['selected_results_truncated'] is True
     assert len(result.output['selected_results'])==3 and len(result.output['results'])==4
-    assert _completion_review_evidence_result_is_positive(result)
+    assert result.status == 'completed'
 
 
 

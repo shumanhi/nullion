@@ -21,20 +21,28 @@ from urllib.request import url2pathname
 
 from nullion.artifacts import artifact_path_for_generated_workspace_file, path_is_within
 from nullion.plugins.browser_plugin.browser_config import DEFAULT_AGENT_BROWSER_SESSION_ID
+from nullion.browser_capture_contract import FORM_ACTIONS, PAGE_MUTATIONS, SNAPSHOT_ACTIONS
 from nullion.plugins.browser_plugin.browser_observation import (
     ACTION_LANDMARK_KEYS,
+    CONTROL_DOM,
+    CONTROL_VALUE,
     DEFAULT_ACTION_OBSERVATION_SECONDS,
+    DOCUMENT_READY_SECONDS,
+    PRIVATE_CONTROL_SELECTOR as _PRIVATE_CONTROL_SELECTOR,
+    RENDERED_TEXT,
+    CHOICE_ROLES,
+    details_to_send_script,
 )
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, BrowserPolicyViolation
 from nullion.plugins.browser_plugin.browser_session import BrowserBackend, BrowserScreenshotResult, BrowserSessionPool
-from nullion.tools import ToolInvocation, ToolResult, tool_execution_cancelled, tool_execution_remaining_seconds
+from nullion.tools import _flow_context_is_scheduled_task_run, ToolInvocation, ToolResult, tool_execution_cancelled, tool_execution_remaining_seconds
 from nullion.workspace_storage import workspace_storage_roots_for_principal
 
 logger = logging.getLogger(__name__)
 
 BROWSER_ITEM_FIELDS = ("title", "url", "canonical_url", "compact_text", "link_text", "section_heading",
                        "image_url", "image_alt", "image_width", "image_height", "price_text",
-                       "price_candidates", "numeric_snippets", "url_path_depth")
+                       "price_candidates", "numeric_snippets", "url_path_depth", "date_time", "venue")
 
 
 def _ok(invocation: ToolInvocation, output: dict[str, Any]) -> ToolResult:
@@ -56,7 +64,19 @@ def _fail(invocation: ToolInvocation, message: str, output: dict[str, Any] | Non
     )
 
 
+def _interrupted_control(invocation, session_id, result):
+    return _fail(invocation, "The control changed during the action.", {
+        "session_id": session_id, "result": result, "reason": result["reason"], "executed": True,
+        "recovery": {"kind": "inspect_current_state", "tool_names": ["browser_snapshot"],
+                     "next_step": "Inspect the same tab before acting again."},
+    })
+
+
 def _browser_failure_output(exc: BaseException) -> dict[str, object]:
+    from urllib.error import HTTPError
+
+    if isinstance(exc, HTTPError):
+        return {"failure_reason": "source_error", "failure_scope": "source", "status_code": exc.code}
     from nullion.plugins.browser_plugin.backends.session_recovery import BrowserRecoveryRequired
     if isinstance(exc, BrowserRecoveryRequired):
         return exc.recovery_output()
@@ -155,22 +175,54 @@ _BROWSER_LOOP_LOCK = threading.Lock()
 # fails fast instead of starving the worker thread pool.
 _MAX_CONCURRENT_BROWSER_OPS = 8
 _BROWSER_SEMAPHORE = threading.Semaphore(_MAX_CONCURRENT_BROWSER_OPS)
-_PRIVATE_CONTROL_SELECTOR = (
-    'input[type="password" i], input[type="hidden" i], '
-    '[autocomplete~="current-password" i], [autocomplete~="new-password" i], '
-    '[autocomplete~="one-time-code" i]'
-)
 _LOCAL_PREVIEW_SUFFIXES = frozenset({".html", ".htm", ".pdf"})
 _ACTIVE_BROWSER_SESSION_TTL_SECONDS = 10 * 60
+
+
+def _rendered_native_select_label_script() -> str:
+    """Recognize an opaque UI label backed by a transparent native select."""
+    return r"""
+  const renderedOptionLabel = (node) => {
+    const forbidden = privateOrHidden + ',select,input,textarea,option';
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    const fragments = [];
+    let count = 0;
+    while (walker.nextNode()) {
+      if (++count > 24) return '';
+      const text = walker.currentNode;
+      const parent = text.parentElement;
+      if (parent && !parent.closest(forbidden) && visible(parent)
+          && window.getComputedStyle(parent).opacity !== '0'
+          && (!parent.checkVisibility || parent.checkVisibility({opacityProperty: true, visibilityProperty: true})))
+        fragments.push(text.nodeValue);
+    }
+    return textOf(fragments.join(''));
+  };
+  const nativeSelectLabel = (el) => {
+    if (el.tagName !== 'SELECT' || el.multiple || composedClosest(el, privateOrHidden) || el.selectedOptions.length !== 1)
+      return '';
+    const option = el.selectedOptions[0];
+    if (option.closest(privateOrHidden)) return '';
+    const label = textOf(option.label || option.textContent);
+    return label.length <= 160 ? label : '';
+  };
+  const renderedNativeSelectLabel = (el, visibleControl = visible) => {
+    const label = nativeSelectLabel(el);
+    if (!label || !visibleControl(el) || window.getComputedStyle(el).opacity !== '0') return '';
+    const siblings = Array.from(el.parentElement?.children || []).slice(0, 12);
+    return siblings.some(node => node !== el && visible(node) && renderedOptionLabel(node) === label)
+      ? label : '';
+  };
+"""
 
 
 def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls: bool = False,
                              scope_selector: str | None = None) -> str:
     return f"""
 (() => {{
+  {CONTROL_DOM}
   const maxElements = {int(max_elements)};
   const scopeSelector = {json.dumps(scope_selector or '')};
-  window.__nullionBrowserElementSeq = window.__nullionBrowserElementSeq || 0;
   const selector = [
     'a[href]', 'button', 'input', 'textarea', 'select', 'summary',
     '[role]', '[contenteditable="true"]', '[tabindex]:not([tabindex="-1"])'
@@ -184,7 +236,7 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
   let scope = document;
   if (scopeSelector) {{
     let matches;
-    try {{ matches = Array.from(document.querySelectorAll(scopeSelector)).filter(visible); }}
+    try {{ matches = controlNodes(document, scopeSelector).filter(visible); }}
     catch {{ return {{url: location.href, scope_found: false, scope_reason: 'invalid_selector'}}; }}
     if (matches.length !== 1) return {{url: location.href, scope_found: false,
       scope_reason: matches.length ? 'ambiguous_scope' : 'missing_scope'}};
@@ -199,33 +251,8 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     );
     return hasName && style.display !== 'none' && rect.width > 0 && rect.height > 0;
   }};
-  const labelFor = (el) => {{
-    const labels = [];
-    const ariaLabelledBy = el.getAttribute('aria-labelledby');
-    if (ariaLabelledBy) {{
-      for (const id of ariaLabelledBy.split(/\\s+/)) {{
-        const labelEl = document.getElementById(id);
-        if (labelEl) labels.push(textOf(labelEl.innerText || labelEl.textContent));
-      }}
-    }}
-    const aria = el.getAttribute('aria-label');
-    if (aria) labels.push(aria);
-    if (el.labels) for (const label of el.labels) labels.push(textOf(label.innerText || label.textContent));
-    const id = el.getAttribute('id');
-    if (id) {{
-      const label = document.querySelector(`label[for="${{CSS.escape(id)}}"]`);
-      if (label) labels.push(textOf(label.innerText || label.textContent));
-    }}
-    const closestLabel = el.closest('label');
-    if (closestLabel) labels.push(textOf(closestLabel.innerText || closestLabel.textContent));
-    const placeholder = el.getAttribute('placeholder');
-    if (placeholder) labels.push(placeholder);
-    const title = el.getAttribute('title');
-    if (title) labels.push(title);
-    const name = el.getAttribute('name');
-    if (name) labels.push(name);
-    return textOf(labels.find(Boolean) || '');
-  }};
+  const labelFor = el => textOf(controlLabel(el) || el.getAttribute('placeholder')
+    || el.getAttribute('title') || el.getAttribute('name'));
   const roleFor = (el) => {{
     const explicit = el.getAttribute('role');
     if (explicit) return explicit;
@@ -245,52 +272,19 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     return el.isContentEditable || tag === 'textarea' || tag === 'select' ||
       (tag === 'input' && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'hidden'].includes(type));
   }};
-  const disabled = (el) => Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-  const privateOrHidden = {json.dumps(_PRIVATE_CONTROL_SELECTOR + ',[hidden],[inert],[aria-hidden="true"]')};
-  const renderedOptionLabel = (node) => {{
-    const forbidden = privateOrHidden + ',select,input,textarea,option';
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-    const fragments = [];
-    let count = 0;
-    while (walker.nextNode()) {{
-      if (++count > 24) return '';
-      const text = walker.currentNode;
-      const parent = text.parentElement;
-      if (parent && !parent.closest(forbidden) && visible(parent)
-          && window.getComputedStyle(parent).opacity !== '0'
-          && (!parent.checkVisibility || parent.checkVisibility({{opacityProperty: true, visibilityProperty: true}})))
-        fragments.push(text.nodeValue);
-    }}
-    return textOf(fragments.join(''));
-  }};
-  const selectedLabel = (el, canReadValue) => {{
-    if (el.tagName !== 'SELECT' || el.multiple || el.closest(privateOrHidden) || el.selectedOptions.length !== 1)
-      return '';
-    const option = el.selectedOptions[0];
-    if (option.closest(privateOrHidden)) return '';
-    const label = textOf(option.label || option.textContent);
-    if (!label || label.length > 160) return '';
-    if (canReadValue) return label;
-    // A transparent, geometrically visible native select can back a separate
-    // rendered label. Only expose its selected text if that label is visible
-    // beside the same control, never expose a private backing field's value.
-    if (!visible(el) || window.getComputedStyle(el).opacity !== '0') return '';
-    const siblings = Array.from(el.parentElement?.children || []).slice(0, 12);
-    const displayed = siblings.some((node) => node !== el && visible(node)
-      && renderedOptionLabel(node) === label);
-    return displayed ? label : '';
-  }};
+  const disabled = disabledControl;
+  {_rendered_native_select_label_script()}
+  const selectedLabel = (el, canReadValue) => canReadValue ? nativeSelectLabel(el) : renderedNativeSelectLabel(el);
   const interactionGroup = 'dialog[open],[role="dialog"],[role="grid"],[role="listbox"],[role="menu"],[popover]';
-  const activeControl = document.activeElement;
+  const focused = activeControl();
   const explicitGroups = Array.from(document.querySelectorAll('dialog[open],[aria-modal="true"],[popover]')).filter(visible);
-  const linkedGroups = (activeControl?.getAttribute('aria-controls') || '').split(/\\s+/)
-    .map(id => document.getElementById(id)).filter(node => node && visible(node));
+  const linkedGroups = activePopupRoots(focused);
   const foregroundGroups = [...explicitGroups, ...linkedGroups];
-  const activeGroup = activeControl?.closest(interactionGroup);
+  const activeGroup = composedClosest(focused, interactionGroup);
   if (activeGroup) foregroundGroups.push(activeGroup);
-  const groupFor = (node) => foregroundGroups.find(group => group.contains(node)) || node.closest(interactionGroup);
+  const groupFor = (node) => foregroundGroups.find(group => controlWithin(node, group)) || composedClosest(node, interactionGroup);
   const elements = [];
-  let nodes = Array.from(scope.querySelectorAll(selector));
+  let nodes = controlNodes(scope, selector);
   if (scope !== document && scope.matches(selector)) nodes.unshift(scope);
   const formSelector = 'form,[role="form"]';
   const contentRoot = scope !== document ? scope : document.querySelector('main,[role="main"]') || document.body;
@@ -305,8 +299,8 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     const choices = new Set(['button', 'combobox', 'listbox', 'option', 'checkbox', 'radio', 'searchbox', 'tab']);
     const groups = [[], [], [], [], []];
     for (const node of nodes) {{
-      const namedChoice = choices.has(roleFor(node)) && (labelFor(node) || textOf(node.innerText || node.textContent));
-      const siteChrome = node.closest(chrome) && !node.closest('main,[role="main"]');
+      const namedChoice = choices.has(roleFor(node)) && (labelFor(node) || textOf(controlText(node)));
+      const siteChrome = composedClosest(node, chrome) && !composedClosest(node, 'main,[role="main"]');
       const group = groupFor(node);
       groups[group && foregroundGroups.includes(group) ? 0 : siteChrome ? 4
         : primaryControl(node) || namedChoice ? 1 : group ? 3 : 2].push(node);
@@ -314,15 +308,17 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     nodes = groups.flat();
   }}
   for (const el of nodes) {{
+    const hidden = composedClosest(el, unavailable);
+    if (hidden && hidden !== el) continue;
     const isEditable = editable(el);
-    const isVisible = visible(el);
+    const isVisible = !hidden && visible(el);
     if (!isVisible && !(isEditable && includeHiddenEditable(el))) continue;
-    if (!el.dataset.nullionEid) el.dataset.nullionEid = `n-${{++window.__nullionBrowserElementSeq}}`;
+    markControl(el);
     const rect = el.getBoundingClientRect();
     const canReadValue = isVisible && !el.matches({json.dumps(_PRIVATE_CONTROL_SELECTOR)})
       && (!el.checkVisibility || el.checkVisibility({{opacityProperty: true, visibilityProperty: true}}));
     const selected = selectedLabel(el, canReadValue);
-    const options = scopeSelector && canReadValue && el.tagName === 'SELECT' && !el.closest(privateOrHidden)
+    const options = scopeSelector && canReadValue && el.tagName === 'SELECT' && !composedClosest(el, privateOrHidden)
       ? Array.from(el.options).slice(0, 64).filter(option => !option.closest(privateOrHidden))
         .map(option => ({{label: textOf(option.label || option.textContent).slice(0, 100),
           ...(disabled(option) || (option.parentElement?.tagName === 'OPTGROUP' && disabled(option.parentElement))
@@ -340,8 +336,9 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
       tag: el.tagName.toLowerCase(),
       role: roleFor(el),
       label: labelFor(el),
-      text: canReadValue ? textOf(el.innerText || el.textContent).slice(0, 240) : '',
-      value: canReadValue && 'value' in el ? String(el.value || '') : '',
+      text: canReadValue ? textOf(controlText(el)).slice(0, 240) : '',
+      value: canReadValue ? (({CONTROL_VALUE})(el) ?? '') : '',
+      selected: selectedState(el),
       ...(selected ? {{selected_option_text: selected}} : {{}}),
       ...(options.length ? {{native_options: options, native_option_count: el.options.length}} : {{}}),
       placeholder: el.getAttribute('placeholder') || '',
@@ -353,9 +350,12 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
       native_type: 'type' in el ? el.type : '',
       ...(primaryControl(el) ? {{in_primary_form: true}} : {{}}),
       has_inline_click_handler: Boolean(el.getAttribute('onclick')),
-      visible: isVisible,
+      visible: isVisible
+        && (!el.checkVisibility || el.checkVisibility({{opacityProperty: true, visibilityProperty: true}})),
       disabled: disabled(el),
       editable: isEditable,
+      ...(isEditable && (el.required || el.getAttribute('aria-required') === 'true') ? {{required: true}} : {{}}),
+      ...(isEditable && el.getAttribute('aria-invalid') === 'true' ? {{invalid: true}} : {{}}),
       expanded: el.getAttribute('aria-expanded'),
       aria_controls: el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '',
       aria_haspopup: el.getAttribute('aria-haspopup') || '',
@@ -369,9 +369,7 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     }});
     if (elements.length >= maxElements) break;
   }}
-  const active = document.activeElement && document.activeElement.dataset
-    ? document.activeElement.dataset.nullionEid || ''
-    : '';
+  const active = focused?.dataset?.nullionEid || '';
   // Read-only region locators let a source repair use observed DOM structure
   // rather than invent a selector from visible text or control labels.
   const locator = (el) => {{
@@ -400,7 +398,9 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     .filter(visible).slice(0, 30).map(el => ({{selector: locator(el), tag: el.tagName.toLowerCase(),
       text: textOf(el.innerText || el.textContent).slice(0, 200)}}));
   // Keep linked record headings visible even when menus fill the control budget.
-  const headingLinks = new Map();
+  const headingLinks = document.createElement('div');
+  const destinations = new Set();
+  let headingCount = 0;
   for (const heading of document.querySelectorAll('h1,h2,h3,[role="heading"]')) {{
     if (!visible(heading) || heading.closest('header,nav,footer,[role="navigation"]')) continue;
     const anchors = [...heading.querySelectorAll('a[href]')];
@@ -409,24 +409,24 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     const links = anchors.filter(anchor => visible(anchor) && !anchor.hasAttribute('download')
       && ['https:', 'http:'].includes(anchor.protocol) && anchor.href.length <= 1024);
     const title = textOf(heading.innerText).slice(0, 220);
-    if (title && links.length === 1 && !headingLinks.has(links[0].href)) {{
-      headingLinks.set(links[0].href, {{title, url: links[0].href}});
+    if (title && links.length === 1) {{
+      headingCount++;
+      // Keep the first window and reserve space for distinct destinations.
+      if (headingCount > 6 && (destinations.has(links[0].href) || destinations.size >= 6)) continue;
+      destinations.add(links[0].href);
+      const link = headingLinks.appendChild(document.createElement('a'));
+      link.href = links[0].href;
+      link.setAttribute('data-rendered', title);
     }}
-    if (headingLinks.size >= 6) break;
   }}
   // A control inventory alone misses visible prerequisites written as prose.
-  const body = scopeSelector ? scope : document.querySelector('main,[role="main"]') || document.body;
-  const excerpt = [];
-  let excerptLength = 0;
-  for (const block of body?.querySelectorAll('p,h1,h2,h3,li,dt,dd') || []) {{
-    if (!visible(block) || block.closest('header,nav,footer,[role="navigation"],[contenteditable],'
-        + '[inert],[aria-hidden="true"],[role="option"]') || block.querySelector('p,li,dt,dd')) continue;
-    const line = textOf(block.innerText);
-    if (!line) continue;
-    excerpt.push(line.slice(0, 1800 - excerptLength));
-    excerptLength += line.length + 1;
-    if (excerptLength >= 1800 || excerpt.length >= 18) break;
-  }}
+  const dialog = composedClosest(focused, dialogSelector);
+  const body = !scopeSelector && dialog && visiblePopup(dialog) ? dialog : contentRoot;
+  {RENDERED_TEXT}
+  const skip = privateOrHidden + ',header,nav,footer,[role="navigation"],[contenteditable],'
+    + 'script,style,noscript,select,option,textarea,input,button,[role="button"],[role="option"]';
+  const textRecords = {{}};
+  const excerpt = renderedText(body, skip, 1800, 4096, 18, textRecords);
   const dataRows = [];
   if ({json.dumps(prefer_content_controls)}) {{
     for (const row of document.querySelectorAll('tr,[role="row"]')) {{
@@ -458,9 +458,10 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     if (embeddedDocuments.size >= 4) break;
   }}
   return {{url: location.href, title: document.title, active_element_id: active, element_count: elements.length,
-    page_text_excerpt: excerpt.join('\\n'), elements, regions, headings,
+    page_text_excerpt: excerpt, elements, regions, headings,
+    ...(Object.keys(textRecords).length ? {{text_records: textRecords}} : {{}}),
     ...(controlSelections.length ? {{control_selections: controlSelections}} : {{}}),
-    heading_links: Array.from(headingLinks.values()),
+    heading_markup: headingLinks.innerHTML, heading_count: headingCount,
     ...(scopeSelector ? {{scope_selector: scopeSelector}} : {{}}),
     ...(embeddedDocuments.size ? {{embedded_documents: Array.from(embeddedDocuments.values())}} : {{}}),
     ...(dataRows.length ? {{visible_data_rows: dataRows}} : {{}})}};
@@ -469,12 +470,16 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
 
 
 def _browser_extract_items_script(*, max_items: int = 30, selector: str | None = None,
-                                  section_heading: str | None = None) -> str:
+                                  section_heading: str | None = None, listing_candidates: bool = False) -> str:
+    from .crawl4ai_records import CAPTURE_TIMES
+
     return f"""
 (() => {{
+  {CAPTURE_TIMES}
   const maxItems = Math.max(1, Math.min(100, {int(max_items)}));
   const rootSelector = {json.dumps(selector or "")};
   const wantedHeading = {json.dumps(section_heading or "")};
+  const listingCandidates = {json.dumps(listing_candidates)};
   const textOf = (value, limit = 360) => (value || '').replace(/\\s+/g, ' ').trim().slice(0, limit);
   const visible = (el) => {{
     if (!el) return false;
@@ -612,12 +617,13 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
     }}
     return {{url: '', alt: '', width: 0, height: 0}};
   }};
+  const itemTextLimit = 1400;
   const bestRootFor = (anchor) => {{
     const semantic = anchor.closest('article, li, [role="listitem"], [role="article"], [itemtype], [itemscope]');
     if (semantic && visible(semantic)) {{
       const semanticText = String(semantic.innerText || semantic.textContent || '');
       const semanticLinks = semantic.querySelectorAll ? semantic.querySelectorAll('a[href]').length : 0;
-      if (semanticText.length <= 1400 && semanticLinks <= 12) return semantic;
+      if (semanticText.length <= itemTextLimit && semanticLinks <= 12) return semantic;
     }}
     let best = anchor;
     let node = anchor;
@@ -629,7 +635,7 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
       const text = textOf(rawText, 600);
       if (
         visible(node) && rect.width >= 80 && rect.height >= 40 &&
-        rawText.length <= 1400 && text.length >= 12 &&
+        rawText.length <= itemTextLimit && text.length >= 12 &&
         (imageCount || linkCount <= 8)
       ) {{
         best = node;
@@ -663,14 +669,24 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
     return null;
   }};
   const titleFrom = (anchor, root, image) => {{
+    // A card can wrap credits, the headline and a teaser in the same link.
+    // Prefer a single visible heading owned by that link, never a sibling.
+    const headings = Array.from(anchor.querySelectorAll(
+      'h1,h2,h3,h4,h5,h6,[role="heading"],[itemprop~="headline"]'
+    )).filter(node => node.closest('a[href]') === anchor && visible(node));
+    const shared = root !== anchor && Array.from(root.querySelectorAll('a[href]'))
+      .some(link => link.href !== anchor.href);
     const candidates = [
+      headings.length === 1 ? headings[0].innerText : '',
       anchor.getAttribute('aria-label'),
       anchor.getAttribute('title'),
-      anchor.innerText,
-      anchor.textContent,
-      image.alt,
-      root.querySelector('h1,h2,h3,h4,[role="heading"]')?.innerText,
-      root.innerText,
+      ...(headings.length > 1 ? [] : [
+        anchor.innerText,
+        anchor.textContent,
+        shared ? anchor.querySelector('img[alt]')?.alt : image.alt,
+        shared ? '' : root.querySelector('h1,h2,h3,h4,[role="heading"]')?.innerText,
+        shared ? '' : root.innerText,
+      ]),
     ];
     for (const value of candidates) {{
       const text = textOf(value, 160);
@@ -788,7 +804,7 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
     const root = bestRootFor(anchor);
     const image = usefulImage(root);
     const rawRootText = root.innerText || root.textContent || anchor.innerText || anchor.textContent || '';
-    const compactText = textOf(rawRootText, 180);
+    const rankingPreview = textOf(rawRootText, 180);
     const snippets = numericSnippets(rawRootText);
     const prices = priceSnippets(rawRootText);
 	    const title = titleFrom(anchor, root, image);
@@ -796,8 +812,8 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
 	    const depth = pathDepth(resolvedUrl || url);
 	    const titleImageOverlap = tokenOverlap(title, image.alt);
 	    const anchorTitleOverlap = tokenOverlap(anchor.innerText || anchor.textContent || '', title);
-	    if (!title && !image.url && compactText.length < 12) continue;
-	    if (!matchesSearchQuery([title, image.alt, compactText, anchor.innerText || anchor.textContent || ''].join(' '))) continue;
+	    if (!title && !image.url && rankingPreview.length < 12) continue;
+	    if (!matchesSearchQuery([title, image.alt, rankingPreview, anchor.innerText || anchor.textContent || ''].join(' '))) continue;
 	    if (!image.url && !snippets.length && depth < 2) continue;
     sourceIndex += 1;
     const score =
@@ -807,11 +823,20 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
       (title.length >= 8 ? 6 : 0) +
       (titleImageOverlap >= 0.5 ? 18 : titleImageOverlap >= 0.25 ? 8 : 0) +
       (anchorTitleOverlap >= 0.5 ? 6 : 0) +
-      (compactText.length >= 30 ? 4 : 0) -
+      (rankingPreview.length >= 30 ? 4 : 0) -
       (depth < 2 ? 12 : 0) -
       (image.url && titleImageOverlap < 0.15 && anchorTitleOverlap < 0.15 ? 14 : 0);
     const section = sectionFor(anchor, root);
+    // The optional headline selector needs the rendered label from the same
+    // anchor and its literal href. General item heuristics may borrow a
+    // parent title or resolve a destination embedded in a tracking URL.
+    const listingText = listingCandidates && visible(anchor) && anchor.href === (resolvedUrl || url)
+      && anchor.closest('main,[role="main"],article,[role="article"]')
+      && !anchor.hasAttribute('download')
+      && !anchor.closest('nav,aside,footer,[role="navigation"],[role="dialog"],[hidden],[inert],[aria-hidden="true" i]')
+        ? (anchor.innerText || '').trim().slice(0, 500) : '';
     candidates.push({{
+      ...(listingText ? {{listing_text: listingText}} : {{}}),
       score,
       title_quality: (anchor.matches('h1,h2,h3,h4,h5,h6,[role="heading"]') ||
         anchor.closest('h1,h2,h3,h4,h5,h6,[role="heading"]') ||
@@ -831,7 +856,9 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
       image_height: image.height,
       price_text: prices[0] || '',
       price_candidates: prices,
-      compact_text: compactText,
+      // Preserve the bounded card for evidence. Only ranking uses the short preview.
+      compact_text: textOf(rawRootText, itemTextLimit),
+      ...capturedTimes(root, visible, {{anchor}}),
       numeric_snippets: snippets,
     }});
   }}
@@ -845,10 +872,16 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
       // Image links and title links often point to the same record. Preserve
       // the image-rich row, but take its title from the stronger text/heading
       // companion instead of keeping a photo credit or decorative alt label.
+      if (item.listing_text && (!previous.listing_text || item.title_quality > previous.title_quality)) {{
+        previous.listing_text = item.listing_text;
+      }}
       if (item.title_quality > previous.title_quality && item.title) {{
         previous.title = item.title;
         previous.link_text = item.link_text;
         previous.title_quality = item.title_quality;
+        // A shared destination does not imply the same record or showing.
+        if (item.timestamps) previous.timestamps = item.timestamps;
+        else delete previous.timestamps;
       }}
       if (item.section_id && previous.section_id !== item.section_id &&
           !(previous.additional_sections || []).some((section) => section.id === item.section_id)) {{
@@ -902,8 +935,11 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
     arbitrary ``browser_run_js`` return values.
     """
 
+    from .crawl4ai_records import CAPTURE_TIMES
+
     return f"""
 (() => {{
+  {CAPTURE_TIMES}
   const rootSelector = {json.dumps(selector or "")};
   const expectedHeading = {json.dumps(expected_heading or "")};
   const matchDocumentTitle = {json.dumps(match_document_title)};
@@ -2958,7 +2994,7 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
     if (bullets.length >= 12) break;
   }}
   const details = visibleTextWithoutPrices(root, 2400);
-  const record = {{title, url: location.href}};
+  const record = {{title, url: location.href, ...capturedTimes(root, visible, {{page:true}})}};
   if (priceCandidates.length === 1) {{
     let displayPrice = priceCandidates[0];
     const displayAliases = [...priceAliases];
@@ -3020,20 +3056,24 @@ def _browser_click_id_script(element_id: str) -> str:
     # CDP command to serialize an object owned by the previous page.
     return f"""
 (() => {{
+  {CONTROL_DOM}
   const elementId = {json.dumps(element_id)};
-  const el = document.querySelector(`[data-nullion-eid="${{CSS.escape(elementId)}}"]`);
+  const el = controlById(elementId);
   if (!el) return JSON.stringify({{ok: false, reason: 'element_not_found', element_id: elementId}});
-  if (el.disabled || el.getAttribute('aria-disabled') === 'true') {{
+  if (disabledControl(el) || composedClosest(el, unavailable)) {{
     return JSON.stringify({{ok: false, reason: 'element_disabled', element_id: elementId}});
   }}
-  const before = {{text: (el.innerText || el.textContent || '').trim(), value: 'value' in el ? String(el.value || '') : ''}};
+  const state = () => ({{text: controlText(el).trim(), value: ({CONTROL_VALUE})(el) ?? '', selected: selectedState(el)}});
+  const before = state();
   el.scrollIntoView({{block: 'center', inline: 'center'}});
-  if (typeof el.focus === 'function') el.focus({{preventScroll: true}});
-  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {{
-    el.dispatchEvent(new MouseEvent(type, {{bubbles: true, cancelable: true, view: window}}));
-  }}
-  const active = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.nullionEid || '' : '';
-  const after = {{text: (el.innerText || el.textContent || '').trim(), value: 'value' in el ? String(el.value || '') : ''}};
+  if (!focusControl(el, elementId)) return JSON.stringify({{ok:false, reason:'element_not_found', element_id:elementId}});
+  if (!pressControl(el, elementId, true)) return JSON.stringify(interruptedControl(elementId, {{pressed:true}}));
+  el.dispatchEvent(new MouseEvent('click', {{bubbles:true, composed:true, cancelable:true, view:window}}));
+  if (!currentControl(el, elementId)) return JSON.stringify({{ok:true, clicked:true, element_id:elementId, before}});
+  const active = activeControl()?.dataset?.nullionEid || '';
+  const after = state();
+  // Selection may settle asynchronously. Only a change is observable here.
+  if (after.selected === before.selected) delete after.selected;
   return JSON.stringify({{ok: true, clicked: true, element_id: elementId, active_element_id: active, before, after}});
 }})()
 """
@@ -3042,12 +3082,13 @@ def _browser_click_id_script(element_id: str) -> str:
 def _browser_type_id_script(element_id: str, text: str, *, clear: bool = True) -> str:
     return f"""
 (() => {{
+  {CONTROL_DOM}
   const elementId = {json.dumps(element_id)};
   const text = {json.dumps(text)};
   const clear = {json.dumps(bool(clear))};
-  const el = document.querySelector(`[data-nullion-eid="${{CSS.escape(elementId)}}"]`);
+  const el = controlById(elementId);
   if (!el) return {{ok: false, reason: 'element_not_found', element_id: elementId}};
-  if (el.disabled || el.getAttribute('aria-disabled') === 'true') {{
+  if (disabledControl(el) || composedClosest(el, unavailable)) {{
     return {{ok: false, reason: 'element_disabled', element_id: elementId}};
   }}
   const style = window.getComputedStyle(el);
@@ -3059,8 +3100,9 @@ def _browser_type_id_script(element_id: str, text: str, *, clear: bool = True) -
   const editable = el.isContentEditable || tag === 'textarea' || tag === 'select' || (tag === 'input' && type !== 'hidden');
   if (!editable) return {{ok: false, reason: 'element_not_editable', element_id: elementId}};
   el.scrollIntoView({{block: 'center', inline: 'center'}});
-  if (typeof el.focus === 'function') el.focus({{preventScroll: true}});
+  if (!focusControl(el, elementId)) return {{ok:false, reason:'element_not_found', element_id:elementId}};
   const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const privateField = el.matches({json.dumps(_PRIVATE_CONTROL_SELECTOR)});
   const before = 'value' in el ? String(el.value || '') : String(el.textContent || '');
   if ('value' in el) {{
     const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -3070,27 +3112,21 @@ def _browser_type_id_script(element_id: str, text: str, *, clear: bool = True) -
   }} else {{
     el.textContent = clear ? text : before + text;
   }}
-  el.dispatchEvent(new InputEvent('input', {{bubbles: true, inputType: 'insertText', data: text}}));
-  el.dispatchEvent(new Event('change', {{bubbles: true}}));
+  if (!dispatchControlEvents(el, elementId, [
+    new InputEvent('input', {{bubbles: true, composed: true, inputType: 'insertText', data: text}}),
+    new Event('change', {{bubbles: true}})
+  ])) return {{ok:true, element_id:elementId, typed:text.length, verified:false, verification:'unverified'}};
   const after = 'value' in el ? String(el.value || '') : String(el.textContent || '');
-  const beforeNorm = normalize(before);
-  const afterNorm = normalize(after);
-  const textNorm = normalize(text);
-  const verified = Boolean(
-    textNorm && (
-      afterNorm.includes(textNorm) ||
-      textNorm.includes(afterNorm) ||
-      (afterNorm && afterNorm !== beforeNorm)
-    )
-  );
+  const expected = clear ? text : before + text;
+  const verified = normalize(after) === normalize(expected);
   return {{
     ok: true,
     element_id: elementId,
-    before_value: before,
-    after_value: after,
+    before_value: privateField ? '' : before,
+    after_value: privateField ? '' : after,
     typed: text.length,
     verified,
-    verification: afterNorm.includes(textNorm) ? 'exact_or_contains' : afterNorm !== beforeNorm ? 'changed' : 'unverified'
+    verification: verified ? 'exact' : after !== before ? 'changed' : 'unverified'
   }};
 }})()
 """
@@ -3107,6 +3143,7 @@ def _browser_select_combobox_script(
 ) -> str:
     return f"""
 (async () => {{
+  {CONTROL_DOM}
   const args = {json.dumps({
       "query": query,
       "expectedText": expected_text,
@@ -3152,80 +3189,78 @@ def _browser_select_combobox_script(
   const visible = (el) => {{
     const style = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
-    return style.visibility === 'visible' && rect.width > 0 && rect.height > 0
-      && (!el.checkVisibility || el.checkVisibility({{opacityProperty:true, visibilityProperty:true}}));
+    return style.visibility === 'visible' && style.display !== 'none' && rect.width > 0 && rect.height > 0
+      && (!el.checkVisibility || el.checkVisibility({{visibilityProperty:true}}));
   }};
-  const disabled = (el) => Boolean(el.matches(':disabled') || el.closest('[aria-disabled="true"],[inert]'));
-  const controlledRoots = (...fields) => {{
-    const fieldIds = new Set(fields.map(field => field.id).filter(Boolean));
-    const ids = fields.flatMap(field => [field.getAttribute('aria-controls'), field.getAttribute('aria-owns')])
-      .filter(Boolean).flatMap(value => value.split(/\\s+/)).filter(id => id && !fieldIds.has(id));
-    return {{declared: ids.length > 0, roots: [...new Set(ids)].map(id => document.getElementById(id)).filter(Boolean)}};
-  }};
+  const opaque = (el) => visible(el) && (!el.checkVisibility
+    || el.checkVisibility({{opacityProperty:true, visibilityProperty:true}}));
+  {_rendered_native_select_label_script()}
+  const disabled = disabledControl;
   const observeUntil = (read, ready, start, timeout) => new Promise(resolve => {{
     let observed;
     const finish = () => {{ observer.disconnect(); clearTimeout(timer); resolve(observed); }};
     const check = () => {{ observed = read(); if (ready(observed)) finish(); }};
     const observer = new MutationObserver(check);
     const timer = setTimeout(finish, timeout);
-    observer.observe(document, {{subtree:true, childList:true, attributes:true, characterData:true}});
+    observer.observe(el.getRootNode(), {{subtree:true, childList:true, attributes:true, characterData:true}});
     start();
     check();
   }});
   const labelFor = (el) => {{
     const pieces = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name')];
     for (const id of (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)) {{
-      pieces.push(document.getElementById(id)?.textContent);
+      pieces.push(el.getRootNode().getElementById(id)?.textContent);
     }}
     if (el.labels) for (const candidate of el.labels) pieces.push(textOf(candidate.innerText || candidate.textContent));
     const id = el.getAttribute('id');
     if (id) {{
-      const label = document.querySelector(`label[for="${{CSS.escape(id)}}"]`);
+      const label = el.getRootNode().querySelector(`label[for="${{CSS.escape(id)}}"]`);
       if (label) pieces.push(textOf(label.innerText || label.textContent));
     }}
     return exactText(pieces.filter(Boolean).join(' '));
   }};
   const desiredLabel = exactText([args.label, args.placeholder, args.name].filter(Boolean).join(' '));
-  const candidates = Array.from(document.querySelectorAll('select, input, textarea, [role="combobox"], [contenteditable="true"]'))
-    .filter((el) => visible(el) && !disabled(el));
-  let el = args.elementId ? document.querySelector(`[data-nullion-eid="${{CSS.escape(args.elementId)}}"]`) : null;
-  if (el && (!visible(el) || disabled(el))) el = null;
-  if (!el && desiredLabel) {{
-    const matches = candidates.filter((candidate) => {{
+  const eligible = el => !disabled(el) && !composedClosest(el, privateOrHidden);
+  const candidates = () => controlNodes(document, 'select, input, textarea, [role="combobox"], [contenteditable="true"]')
+    .filter((el) => opaque(el) && eligible(el));
+  let el = args.elementId ? controlById(args.elementId) : null;
+  if (el && !eligible(el)) el = null;
+  const renderedBefore = el && !opaque(el) ? renderedNativeSelectLabel(el) : '';
+  if (el && !renderedBefore && !opaque(el)) el = null;
+  if (!el && !args.elementId && desiredLabel) {{
+    const matches = candidates().filter((candidate) => {{
       const candidateLabel = labelFor(candidate);
       return candidateLabel && (candidateLabel.includes(desiredLabel) || desiredLabel.includes(candidateLabel));
     }});
     if (matches.length > 1) return {{ok: false, reason: 'ambiguous_combobox'}};
     el = matches[0] || null;
   }}
-  if (!el && !args.elementId && !desiredLabel) el = candidates[0] || null;
+  if (!el && !args.elementId && !desiredLabel) el = candidates()[0] || null;
   if (!el) return {{ok: false, reason: 'combobox_not_found'}};
-  const owner = el.matches('input,textarea,[contenteditable="true"]')
-    ? el.parentElement?.closest('[role="combobox"]') || el : el;
+  const owner = comboOwner(el);
   if (!el.matches('select,input,textarea,[contenteditable="true"]')) {{
     const editableFields = () => [...new Set([el, ...controlledRoots(owner).roots]
       .flatMap(root => [...root.querySelectorAll('input,textarea,[contenteditable="true"]')]))]
-        .filter(field => visible(field) && !disabled(field) && !field.readOnly);
+        .filter(field => opaque(field) && eligible(field) && !field.readOnly);
     let fields = editableFields();
     if (!fields.length && owner.getAttribute('role') === 'combobox'
         && owner.getAttribute('aria-expanded') === 'false'
         && !owner.matches('button:not([type="button"]),input[type="submit"],a[href]')) {{
+      const wrapperId = controlId(el);
       fields = await observeUntil(editableFields, values => values.length > 0, () => owner.click(), 1500);
+      if (!currentControl(el, wrapperId)) return interruptedControl(wrapperId, {{opened:true}});
     }}
     if (fields.length !== 1) return {{ok:false,
       reason:fields.length ? 'ambiguous_combobox_input' : 'combobox_input_unavailable'}};
     el = fields[0];
   }}
   if (el.readOnly) return {{ok:false, reason:'combobox_input_unavailable'}};
-  if (!el.dataset.nullionEid) {{
-    window.__nullionBrowserElementSeq = window.__nullionBrowserElementSeq || 0;
-    el.dataset.nullionEid = `n-${{++window.__nullionBrowserElementSeq}}`;
-  }}
-  const before = 'value' in el ? String(el.value || '') : textOf(el.textContent);
+  const {{id: fieldId}} = markControl(el);
+  const before = renderedBefore || ('value' in el ? String(el.value || '') : textOf(el.textContent));
   el.scrollIntoView({{block: 'center', inline: 'center'}});
   if (el.tagName.toLowerCase() === 'select') {{
     const expected = exactText(args.expectedText || args.query);
-    const options = Array.from(el.options);
+    const options = Array.from(el.options).filter(option => !renderedBefore || !option.closest(privateOrHidden));
     const matches = options.filter((option) => exactText(option.value) === expected || exactText(option.textContent) === expected);
     if (matches.length !== 1) return {{
       ok: false, reason: matches.length ? 'ambiguous_option' : 'no_compatible_option',
@@ -3236,21 +3271,21 @@ def _browser_select_combobox_script(
     if (disabled(selected) || (selected.parentElement?.tagName.toLowerCase() === 'optgroup' && disabled(selected.parentElement))) {{
       return {{ok: false, reason: 'option_disabled', element_id: el.dataset.nullionEid, before_value: before}};
     }}
-    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
-    if (setter) setter.call(el, selected.value);
-    else el.value = selected.value;
-    el.dispatchEvent(new Event('input', {{bubbles: true}}));
-    el.dispatchEvent(new Event('change', {{bubbles: true}}));
-    const verified = el.isConnected && selected.selected && el.value === selected.value;
+    if (!selectControlValue(el, fieldId, selected.value))
+      return {{ok:true, verified:false, option_activated:true, element_id:fieldId}};
+    const committed = selected.selected && el.value === selected.value;
+    const selectedLabel = textOf(selected.label || selected.textContent);
+    const displayed = renderedBefore ? renderedNativeSelectLabel(el) : '';
+    const verified = committed && (!renderedBefore || displayed === selectedLabel);
     return {{
-      ok: verified, reason: verified ? undefined : 'selection_not_committed',
-      element_id: el.dataset.nullionEid, before_value: before, after_value: el.value,
-      selected_text: textOf(selected.textContent), verified,
+      ok: committed, reason: committed ? undefined : 'selection_not_committed',
+      element_id: el.dataset.nullionEid, before_value: before, after_value: renderedBefore ? displayed : el.value,
+      selected_text: selectedLabel, verified,
+      ...(committed && !verified ? {{option_activated: true}} : {{}}),
       options: options.map((option) => textOf(option.textContent)).slice(0, 12)
     }};
   }}
   const populate = (value) => {{
-    if (typeof el.focus === 'function') el.focus({{preventScroll: true}});
     if ('value' in el) {{
       const proto = el.tagName.toLowerCase() === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -3259,24 +3294,25 @@ def _browser_select_combobox_script(
     }} else {{
       el.textContent = value;
     }}
-    el.dispatchEvent(new InputEvent('input', {{bubbles: true, inputType: 'insertText', data: value}}));
-    el.dispatchEvent(new KeyboardEvent('keydown', {{bubbles: true, cancelable: true, key: 'ArrowDown'}}));
-    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+    dispatchControlEvents(el, fieldId, [
+      new InputEvent('input', {{bubbles: true, composed: true, inputType: 'insertText', data: value}}),
+      new KeyboardEvent('keydown', {{bubbles: true, cancelable: true, key: 'ArrowDown'}}),
+      new Event('change', {{bubbles: true}})
+    ]);
   }};
-  const popupSelector = '[role="listbox"],[role="grid"],[role="tree"]';
-  const previouslyVisible = new Set([...document.querySelectorAll(popupSelector)].filter(visible));
+  const previouslyVisible = new Set([...el.getRootNode().querySelectorAll(popupSelector)].filter(opaque));
   const readOptions = () => {{
     const controlled = controlledRoots(el, owner);
     const roots = controlled.declared ? controlled.roots
-      : [...document.querySelectorAll(popupSelector)].filter(root => owner.contains(root) || !previouslyVisible.has(root));
-    const visibleRoots = roots.filter(visible);
+      : [...el.getRootNode().querySelectorAll(popupSelector)].filter(root => owner.contains(root) || !previouslyVisible.has(root));
+    const visibleRoots = roots.filter(opaque);
     const available = visibleRoots.filter(root => !visibleRoots.some(other => other !== root && root.contains(other)));
     if (available.length !== 1) return [];
     const root = available[0];
-    const visibleOptions = selector => [...root.querySelectorAll(selector)].filter(option => visible(option) && !disabled(option));
-    let options = visibleOptions('[role="option"],[role="treeitem"],[role="row"]');
-    if (!options.length) options = visibleOptions('button,[role="button"],li,[tabindex]');
-    if (!options.length) options = visibleOptions('*').filter(option => ![...option.children].some(visible));
+    const visibleOptions = selector => [...root.querySelectorAll(selector)].filter(option => opaque(option) && eligible(option));
+    let options = visibleOptions(choiceSelector);
+    if (!options.length) options = visibleOptions(popupActions);
+    if (!options.length) options = visibleOptions('*').filter(option => ![...option.children].some(opaque));
     return options.slice(0, 100).map(element => {{
       const text = textOf(element.getAttribute('aria-label') || element.innerText || element.textContent);
       return {{text, element, score: score(text), compatible: compatible(text)}};
@@ -3290,11 +3326,15 @@ def _browser_select_combobox_script(
     const best = Math.max(...compatibleOptions.map(option => option.score));
     return compatibleOptions.filter(option => option.score === best);
   }};
-  const waitForOptions = value => observeUntil(readOptions, options => matching(options).length === 1,
-    () => populate(value), 3750);
-  let options = await waitForOptions(args.query);
-  if (!matching(options).length && args.expectedText && exactText(args.expectedText) !== exactText(args.query)) {{
-    options = await waitForOptions(args.expectedText);
+  const queries = [args.query];
+  if (args.expectedText && exactText(args.expectedText) !== exactText(args.query)) queries.push(args.expectedText);
+  let options = [];
+  for (const value of queries) {{
+    if (!focusControl(el, fieldId)) return {{ok:false, reason:'combobox_not_found'}};
+    options = await observeUntil(() => currentControl(el, fieldId) ? readOptions() : null,
+      options => !options || matching(options).length === 1, () => populate(value), 3750);
+    if (!options) return interruptedControl(fieldId, {{typed:value.length}});
+    if (matching(options).length) break;
   }}
   const matches = matching(options);
   const selected = matches.length === 1 ? matches[0] : null;
@@ -3311,13 +3351,15 @@ def _browser_select_combobox_script(
   }}
   const typedValue = 'value' in el ? String(el.value || '') : textOf(el.textContent);
   selected.element.scrollIntoView({{block: 'center', inline: 'center'}});
-  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {{
-    selected.element.dispatchEvent(new MouseEvent(type, {{bubbles: true, cancelable: true, view: window}}));
-  }}
+  const optionId = controlId(selected.element);
+  if (!pressControl(selected.element, optionId, false) || !currentControl(el, fieldId))
+    return interruptedControl(fieldId, {{pressed:true}});
   selected.element.click();
+  if (!currentControl(el, fieldId)) return {{ok:true, verified:false, option_activated:true, element_id:fieldId}};
   const after = 'value' in el ? String(el.value || '') : textOf(el.textContent);
-  const verified = el.isConnected && compatible(after)
-    && (after !== typedValue || selected.element.getAttribute('aria-selected') === 'true');
+  const verified = compatible(after)
+    && (after !== typedValue || (currentControl(selected.element, optionId)
+        && selected.element.getAttribute('aria-selected') === 'true'));
   return {{
     ok: true,
     element_id: el.dataset.nullionEid,
@@ -4573,12 +4615,43 @@ def _principal_allows_private_host_navigation(principal_id: str | None) -> bool:
         return False
 
 
+def _supplied_read_failure(invocation, session_id):
+    return _fail(invocation, "Navigate to the supplied page before reading it.", {
+        "reason": "outside_supplied_sources", "executed": False, "session_id": session_id,
+        "recovery": {"kind": "repair_precondition", "required_tool_names": ["browser_navigate"],
+                     "retry_tool_name": invocation.tool_name},
+    })
+
+
 def _is_live_observation(invocation):
     context = invocation.flow_context or {}
     return context.get('prepare_live_observation') is True or context.get('flow_kind') == 'live_tracker'
 
 
-_SNAPSHOT_ELEMENT_ACTIONS = {"browser_type_id", "browser_click_id", "browser_select_combobox"}
+def _listing_change_fields(items, fields):
+    """A capture offset identifies a row in one read only. Never persist it across polls."""
+    for field in ("canonical_url", "url"):
+        if field in fields:
+            values = [row.get(field) for row in items if isinstance(row, dict)]
+            if (len(values) == len(items) and all(isinstance(v, str) and v for v in values)
+                    and len(set(values)) == len(values)):
+                return [field]
+            break
+    return []
+
+
+def _project_text_capture_metadata(output, capture, *, include_links):
+    if not isinstance(capture, dict):
+        return
+    if capture.get("section_records") and capture.get("text_visible"):
+        output["atomic_text_capture"] = True
+    for field in ('document_title', 'headings', 'heading_coverage', 'timestamps', 'section_records', 'section_coverage'):
+        if field in capture:
+            output[field] = capture[field]
+    if include_links and isinstance(capture.get('links'), list):
+        output.update(links=capture['links'], link_coverage=capture.get('link_coverage'))
+
+
 
 
 def _serialized_browser_operation(method):
@@ -4587,7 +4660,7 @@ def _serialized_browser_operation(method):
     @wraps(method)
     def _wrapped(self, invocation: ToolInvocation, *args, **kwargs):
         session_id = self._session_id(invocation)
-        if (invocation.tool_name in _SNAPSHOT_ELEMENT_ACTIONS
+        if (invocation.tool_name in SNAPSHOT_ACTIONS
                 or invocation.tool_name == "browser_click_element" and invocation.arguments.get("element_id")):
             if failure := self._element_action_session_failure(invocation, session_id):
                 return failure
@@ -4609,22 +4682,14 @@ def _serialized_browser_operation(method):
             result = method(self, invocation, *args, **kwargs)
             if (result.status == "completed" and isinstance(result.output, dict)
                     and method.__name__ in {"browser_run_js", "browser_extract_text", "browser_extract_items", "browser_extract_detail"}):
-                live_text = method.__name__ == 'browser_extract_text' and _is_live_observation(invocation)
-                captured_url = result.output.get('page_url') if live_text else None
-                # Live text has provenance only when the adapter captured the
-                # URL with the text. Other tools use a separate bounded read.
+                # Only the native text capture can attest which document produced
+                # its text. A second read can observe a completely different page.
+                text_read = method.__name__ == "browser_extract_text"
                 remaining = tool_execution_remaining_seconds()
-                if captured_url or (not live_text and (remaining is None or remaining > 0.25)):
+                if (result.output.get("page_url") if text_read else remaining is None or remaining > 0.25):
                     try:
-                        if live_text:
-                            document_url = captured_url
-                        elif method.__name__ == "browser_extract_text":
-                            from nullion.plugins.browser_plugin.browser_reads import text_links_script
-                            references = _run(self._backend.run_js(session_id, text_links_script(invocation.arguments.get("selector"))), timeout_seconds=1)
-                            document_url = references.get("url") if isinstance(references, dict) else references
-                            if (invocation.arguments.get("include_links", True)
-                                    and isinstance(references, dict) and isinstance(references.get("links"), list)):
-                                result.output.update(links=references["links"], link_coverage=references.get("link_coverage"))
+                        if text_read:
+                            document_url = result.output.pop("page_url")
                         elif method.__name__ == 'browser_extract_detail':
                             state = _run(self._backend.run_js(session_id, _PAGE_CONTROL_STATE_SCRIPT), timeout_seconds=1)
                             document_url = state.get('url') if isinstance(state, dict) else state
@@ -4684,21 +4749,25 @@ def _serialized_browser_operation(method):
 class BrowserTools:
     """Sync wrappers around the async backend, registered as kernel tools."""
 
-    def __init__(self, backend: BrowserBackend, pool: BrowserSessionPool, policy: BrowserPolicy) -> None:
+    def __init__(self, backend: BrowserBackend, pool: BrowserSessionPool, policy: BrowserPolicy,
+                 *, model_client_getter=None) -> None:
         self._backend = backend
         self._pool = pool
         self._policy = policy
+        self._model_client_getter = model_client_getter
         from nullion.plugins.browser_plugin.browser_reads import BrowserReadFirstPolicy
         self._read_first_policy = BrowserReadFirstPolicy()
         self._cleanup_lock = threading.Lock()
         self._sessions_by_scope: dict[str, set[str]] = {}
         self._paused_leases: dict[str, tuple[str, threading.Timer]] = {}
+        self._spent_confirmations: set[str] = set()
+        # The last press per tab that waits for a yes, and the addresses of held links.
+        self._held_presses: dict[str, dict] = {}
+        self._held_links: dict[tuple[str, str], dict] = {}
         self._active_session_lock = threading.Lock()
         self._active_sessions_by_principal: dict[str, tuple[str, float]] = {}
         self._issued_sessions_by_scope: dict[str, set[str]] = {}
         self._recovery_sessions_by_scope: dict[str, str] = {}
-        self._element_snapshot_lock = threading.Lock()
-        self._element_snapshots: dict[str, dict[str, dict[str, Any]]] = {}
         self._page_assertion_lock = threading.Lock()
         self._page_assertion_contracts: dict[tuple[str, str], dict[str, object]] = {}
         self._session_operation_locks_lock = threading.Lock()
@@ -4726,6 +4795,21 @@ class BrowserTools:
         except BrowserPolicyViolation:
             return _fail(invocation, "The saved submission destination is blocked.",
                          {"reason": "submission_network_denied", "not_dispatched": True})
+        from nullion.plugins.browser_plugin.press_guard import saved_form_script
+
+        try:
+            judged = _run(self._backend.run_js(self._session_id(invocation), saved_form_script(
+                submission.url, {**submission.fields, submission.option_field: option_value})), timeout_seconds=5)
+            held = judged["held"]
+        except Exception as error:
+            logger.debug("Could not judge the saved form", exc_info=True)
+            return _fail(invocation, "The page could not be checked, so the saved form was not sent.",
+                         {**_browser_failure_output(error), "reason": "page_check_failed", "not_dispatched": True})
+        if held:
+            result = self._held_press(invocation, self._session_id(invocation), page_url=source_url,
+                                      control="the saved form", held_because=held)
+            result.output["not_dispatched"] = True
+            return result
         try:
             evidence = _run(self._backend.post_saved_form(
                 self._session_id(invocation), source_url, submission, option_value,
@@ -4739,16 +4823,28 @@ class BrowserTools:
 
     def browser_task_read_preflight(self, invocation):
         from nullion.plugins.browser_plugin.browser_reads import browser_task_read_preflight
+        urls = (invocation.arguments.get("url"), *(invocation.arguments.get("read_urls") or ()))
+        if (held := self._held_address(invocation, *urls)) is not None:
+            return held
         return browser_task_read_preflight(self, invocation)
 
     def browser_task_native_controls(self, invocation):
         url = invocation.arguments["url"]
-        if (invocation.flow_context or {}).get("_grounded_browser_interaction_url") != url:
+        context = invocation.flow_context or {}
+        if context.get("_grounded_browser_interaction_url") != url:
             from nullion.plugins.browser_plugin.browser_reads import browser_interaction_discovery_required
 
+            # Only a direct entry can start a native read. After discovery
+            # use a captured destination, never an unobserved model URL.
+            if context.get("_browser_entry_after_discovery") is False and not context.get("_runtime_supplied_only"):
+                if (read := self.browser_task_read_preflight(invocation)) is not None:
+                    return read
             return browser_interaction_discovery_required(invocation)
         arguments = {key: invocation.arguments[key] for key in ("url", "ready_text", "ready_selector")
                      if invocation.arguments.get(key)}
+        if context.get("resumed_browser_page") == url and context.get("browser_session_id"):
+            # Navigation to the same address can reset the prepared form.
+            arguments.pop("url", None)
         arguments["session_id"] = "interaction-" + hashlib.sha256(url.encode()).hexdigest()[:16]
         result = self.browser_snapshot(replace(invocation, arguments=arguments), prefer_content_controls=True)
         result.output.update(completion_scope="tool_step")
@@ -4790,14 +4886,20 @@ class BrowserTools:
                 return None
             if not is_implicit and is_exact and session_id in candidates:
                 return None
-        return _fail(invocation, "The requested control needs an exact browser tab.", {
-            "reason": "invalid_tool_arguments", "executed": False,
-            "validation": {"code": "browser_session_selection_required"},
+        return _fail(invocation, "The requested control needs an exact browser tab.",
+                     self._control_refresh(invocation, "browser_session_selection_required", candidates))
+
+    @staticmethod
+    def _control_refresh(invocation, reason, sessions):
+        """Only for a control action known not to have run."""
+        return {
+            "reason": "invalid_tool_arguments", "executed": False, "validation": {"code": reason},
             "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
                          "approval_bypass": False, "required_tool_names": ["browser_snapshot"],
-                         "argument_constraints": {"session_id": {"enum": sorted(candidates)}},
-                         "instruction": "Select the intended tab, refresh its snapshot, and use that snapshot's session_id and element_id."},
-        })
+                         "argument_constraints": {"session_id": {"enum": sorted(sessions)}},
+                         "instruction": "Refresh the intended tab. Use an enabled control from the current snapshot "
+                                        "with its exact session_id and element_id."},
+        }
 
     def _session_id(self, invocation: ToolInvocation) -> str:
         resolved = getattr(self._resolved_session_local, "by_invocation", None)
@@ -4826,12 +4928,17 @@ class BrowserTools:
             issued = self._issued_sessions(invocation)
             if raw_session_id in issued:
                 return raw_session_id
-            # A Code Mode identifier names the program. It can stand in
-            # for a tab only when the request owns exactly one tab.
-            if (raw_session_id == context.get("_active_code_mode_session_id")
-                    and self._page_assertion_scope_id(invocation)
-                    and len(issued) == 1 and invocation.tool_name in _SNAPSHOT_ELEMENT_ACTIONS):
-                return next(iter(issued))
+            # A program ID never names a browser tab. A read of the current
+            # page can use ordinary active-tab selection. Mutations still
+            # need an unambiguous owned target.
+            if raw_session_id == context.get("_active_code_mode_session_id") and self._page_assertion_scope_id(invocation):
+                if invocation.tool_name == "browser_snapshot" and not invocation.arguments.get("url"):
+                    raw_session_id = ""
+                elif len(issued) == 1 and (invocation.tool_name in FORM_ACTIONS
+                                           or invocation.tool_name in {"browser_scroll", "browser_run_js"}):
+                    only = next(iter(issued))
+                    if only != DEFAULT_AGENT_BROWSER_SESSION_ID or invocation.tool_name in SNAPSHOT_ACTIONS:
+                        return only
         if self._uses_shared_default_session():
             if raw_session_id == DEFAULT_AGENT_BROWSER_SESSION_ID:
                 return DEFAULT_AGENT_BROWSER_SESSION_ID
@@ -4993,8 +5100,6 @@ class BrowserTools:
             ]
             for key in stale_keys:
                 self._active_sessions_by_principal.pop(key, None)
-        with self._element_snapshot_lock:
-            self._element_snapshots.pop(session_id, None)
         self._forget_page_assertion_contract(session_id)
 
     @staticmethod
@@ -5148,15 +5253,20 @@ class BrowserTools:
         *,
         selector: str | None,
         match_document_title: bool = False,
+        allow_private: bool = False,
     ) -> dict[str, object] | None:
-        """Return only a record produced by Nullion's fixed DOM extractor."""
+        """Read the current document through the shared detail adapter."""
+        from .crawl4ai_records import read_semantic_detail
 
-        result = _run(
-            self._backend.run_js(
-                session_id,
-                _browser_extract_detail_script(selector=selector, match_document_title=match_document_title),
-            )
-        )
+        script = _browser_extract_detail_script(selector=selector, match_document_title=match_document_title)
+        if match_document_title:
+            result, semantic = _run(read_semantic_detail(
+                lambda read_script: self._backend.run_js(session_id, read_script), script, self._policy,
+                selector=selector, allow_private=allow_private, require_primary_heading=True,
+            ))
+        else:
+            result = _run(self._backend.run_js(session_id, script))
+            semantic = False
         if not isinstance(result, dict) or result.get("ok") is not True:
             return None
         record = result.get("record")
@@ -5198,6 +5308,7 @@ class BrowserTools:
             "record_scope": record_scope,
             "page": dict(page),
             "record": dict(record),
+            **({"detail_schema_status": "semantic", "coverage": result["coverage"]} if semantic else {}),
             "source_record_collections": [declaration],
         }
 
@@ -5306,35 +5417,12 @@ class BrowserTools:
         )
         return normalized
 
-    def _remember_element_snapshot(self, session_id: str, snapshot: dict[str, Any]) -> None:
-        elements = snapshot.get("elements")
-        if not isinstance(elements, list):
-            return
-        remembered: dict[str, dict[str, Any]] = {}
-        for element in elements:
-            if not isinstance(element, dict):
-                continue
-            element_id = str(element.get("element_id") or "").strip()
-            if element_id:
-                remembered[element_id] = dict(element)
-        if remembered:
-            with self._element_snapshot_lock:
-                self._element_snapshots[session_id] = remembered
-
-    def _cached_element(self, session_id: str, element_id: str) -> dict[str, Any] | None:
-        with self._element_snapshot_lock:
-            cached = self._element_snapshots.get(session_id, {}).get(element_id)
-        return dict(cached) if isinstance(cached, dict) else None
-
     def action_review_context(self, invocation: ToolInvocation, results) -> dict[str, object]:
         """Project the exact observed control, never a sampled page prefix."""
         args = invocation.arguments
         if not any(args.get(key) for key in ('element_id', 'role', 'name', 'text')):
             return {}
         session_id = self._session_id(invocation)
-        mutations = {'browser_open', 'browser_navigate', 'browser_click', 'browser_click_element',
-            'browser_click_id', 'browser_type_field', 'browser_type_id', 'browser_select_combobox',
-            'browser_run_js', 'browser_close'}
         for result in reversed(list(results)):
             output = result.output if isinstance(result.output, dict) else {}
             if output.get('session_id') != session_id or result.status != 'completed' or result.error:
@@ -5361,7 +5449,7 @@ class BrowserTools:
                     'source_invocation_id': result.invocation_id, 'session_id': session_id,
                     'page_url': snapshot.get('url'), 'match_count': len(targets),
                     'target': targets[0] if len(targets) == 1 else None}
-            if result.tool_name in mutations:
+            if result.tool_name in PAGE_MUTATIONS:
                 return {'status': 'needs_current_snapshot', 'session_id': session_id,
                     'reason': 'Page interaction followed the retained snapshot'}
         return {'status': 'needs_current_snapshot', 'session_id': session_id}
@@ -5376,7 +5464,6 @@ class BrowserTools:
             return []
         if not isinstance(snapshot, dict):
             return []
-        self._remember_element_snapshot(session_id, snapshot)
         raw_elements = snapshot.get("elements")
         if not isinstance(raw_elements, list):
             return []
@@ -5413,35 +5500,18 @@ class BrowserTools:
             "target": dict(target),
             "text_length": len(str(text or "")),
         }
+        if output["reason"] != "browser_action_failed" and not output.get("requires_user_choice"):
+            # One field that is missing or closed says nothing about typing elsewhere.
+            output["failure_scope"] = "invocation"
         candidates = [] if output.get("requires_user_choice") else self._visible_editable_field_candidates(session_id)
         if candidates:
             output["visible_editable_fields"] = candidates
         return output
 
-    @staticmethod
-    def _semantic_target_from_cached_element(element: dict[str, Any] | None, *, for_click: bool) -> dict[str, object]:
-        if not element:
-            return {}
-        target: dict[str, object] = {}
-        for key in ("label", "placeholder", "name"):
-            value = str(element.get(key) or "").strip()
-            if value:
-                target[key] = value
-        role = str(element.get("role") or "").strip()
-        text = str(element.get("text") or "").strip()
-        if role:
-            target["role"] = role
-        if for_click and text:
-            target["text"] = text
-            if role and "name" not in target:
-                target["name"] = text
-        elif text and not target:
-            target["text"] = text
-        return target
-
     def retain_paused_sessions(self, *, source_scope: str, browser_scope: str,
-            request_owner: str | None) -> str | None:
-        """Hold only issued tabs from this request while its approval is pending."""
+            request_owner: str | None, session_id: str | None = None) -> str | None:
+        """Hold issued tabs from this request while it is waiting for a reply."""
+
         from uuid import uuid4
 
         with self._cleanup_lock, self._active_session_lock:
@@ -5449,6 +5519,8 @@ class BrowserTools:
             owned = owned | self._sessions_by_scope.get(request_owner or "", set())
             issued = self._issued_sessions_by_scope.get(f"browser_session_scope:{browser_scope}", set())
             sessions = issued & owned
+            if session_id:
+                sessions.intersection_update({session_id})
             if not sessions:
                 return None
             lease_id = "paused-browser:" + uuid4().hex
@@ -5549,6 +5621,10 @@ class BrowserTools:
 
     @_serialized_browser_operation
     def browser_read_pages(self, invocation: ToolInvocation) -> ToolResult:
+        pages = invocation.arguments.get("pages") or ()
+        if (held := self._held_address(invocation, *(
+                page.get("url") if isinstance(page, dict) else page for page in pages))) is not None:
+            return held
         from nullion.plugins.browser_plugin.browser_reads import read_pages
         return read_pages(self, invocation)
 
@@ -5584,6 +5660,8 @@ class BrowserTools:
         url = invocation.arguments.get("url", "")
         if not url:
             return _fail(invocation, "Missing required argument: url")
+        if (held := self._held_address(invocation, url)) is not None:
+            return held
         navigate_url = _workspace_html_preview_url(str(url), principal_id=invocation.principal_id)
         try:
             if navigate_url is None:
@@ -5685,9 +5763,12 @@ class BrowserTools:
             return _fail(invocation, "Missing required argument: selector")
         session_id = self._session_id(invocation)
         self._remember_session(invocation, session_id)
+        self._field_will_change(invocation)
         try:
-            _run(self._backend.type_text(session_id, str(selector), str(text)))
-            return _ok(invocation, {"typed": len(str(text)), "session_id": session_id})
+            # A line break in the text can press Enter.
+            return self._watched_press(invocation, session_id, lambda: (
+                _run(self._backend.type_text(session_id, str(selector), str(text))),
+                _ok(invocation, {"typed": len(str(text)), "session_id": session_id}))[1])
         except Exception as e:
             return _fail(invocation, f"Type failed: {e}", _browser_failure_output(e))
 
@@ -5702,8 +5783,12 @@ class BrowserTools:
         if not target:
             return _fail(invocation, "Missing target: provide selector, label, placeholder, or role/name")
         session_id = self._session_id(invocation)
+        if (stop := self._page_not_open(invocation, session_id)) is not None:
+            return stop
         self._remember_session(invocation, session_id)
-        try:
+        self._field_will_change(invocation)
+
+        def fill():
             type_field = getattr(self._backend, "type_field", None)
             if callable(type_field):
                 _run(type_field(session_id, target, str(text)))
@@ -5711,6 +5796,9 @@ class BrowserTools:
                 selector = str(target.get("selector") or target.get("label") or target.get("name") or "")
                 _run(self._backend.type_text(session_id, selector, str(text)))
             return _ok(invocation, {"typed": len(str(text)), "target": target, "session_id": session_id})
+
+        try:
+            return self._watched_press(invocation, session_id, fill)
         except Exception as e:
             return _fail(
                 invocation,
@@ -5718,12 +5806,20 @@ class BrowserTools:
                 self._field_failure_output(session_id=session_id, target=target, text=text, error=e),
             )
 
-    def _wait_for_source_readiness(self, invocation, session_id):
+    def _wait_for_source_readiness(self, invocation, session_id, *, controls=False, observe=True):
+        requested = False
         for key, selector in (("ready_selector", True), ("ready_text", False)):
             if invocation.arguments.get(key):
+                requested = True
                 value = str(invocation.arguments[key])
                 _run(self._backend.wait_for(session_id, value if selector else None,
                     None, None if selector else value, 5))
+        # Explicit landmarks and post-action captures own their waits.
+        if observe and not requested and (wait := getattr(self._backend, "wait_for_document_load", None)):
+            remaining = tool_execution_remaining_seconds()
+            timeout = DOCUMENT_READY_SECONDS if remaining is None else min(DOCUMENT_READY_SECONDS, remaining / 2)
+            if timeout > 0:
+                _run(wait(session_id, timeout, controls=controls))
 
     @staticmethod
     def _source_read_failure(invocation, session_id, action, error):
@@ -5748,7 +5844,215 @@ class BrowserTools:
                 steps.append({"tool_name": "browser_wait_for", "arguments": {argument: invocation.arguments[key]}})
         return steps
 
-    def _perform_browser_action(self, invocation, session_id, action, *arguments):
+    def _details_on_page(self, invocation, session_id, action, arguments):
+        """The filled contact or payment fields that this press could send, or why it cannot run.
+
+        The person confirms such a press first. One confirmation covers one press. Changing a field afterwards
+        needs a new one. Nobody can confirm inside a saved job, so there the press is left to the person.
+        """
+        if action == self._select_combobox or (action == self._click_element and isinstance(arguments[0], dict)
+                                               and arguments[0].get("role") in CHOICE_ROLES):
+            self._field_will_change(invocation)
+            return ()
+        if action not in (self._click, self._click_element, self._click_id, None):
+            return ()
+        if action is None and _flow_context_is_scheduled_task_run(invocation.flow_context):
+            return ()  # Jobs read pages with scripts. What a script presses or sends is watched anyway.
+        element_id = arguments[0] if action == self._click_id else None
+        run_js = getattr(self._backend, "run_js", None)
+        if run_js is None:
+            return ()
+        try:
+            page = _run(run_js(session_id, details_to_send_script(element_id)), timeout_seconds=5)
+        except Exception as exc:
+            # Never press unchecked. A page that is still loading answers on the next try.
+            logger.debug("Could not check the page for details to send", exc_info=True)
+            return self._page_not_checked(invocation, session_id, exc)
+        if isinstance(page, dict) and page.get("choice"):
+            self._field_will_change(invocation)
+        if not isinstance(page, dict) or not page.get("fields"):
+            return ()
+        return self._script_refused(invocation, session_id) if action is None else tuple(page["fields"])
+
+    @staticmethod
+    def _page_not_checked(invocation, session_id, error):
+        return _fail(invocation, "The page could not be checked before this action. Nothing was done.", {
+            **_browser_failure_output(error), "reason": "page_check_failed", "executed": False,
+            "failure_scope": "invocation", "session_id": session_id})
+
+    @staticmethod
+    def _held_press(invocation, session_id, **seen):
+        """The press was not made. In a chat the person can confirm it, in a saved job nobody can."""
+        if _flow_context_is_scheduled_task_run(invocation.flow_context):
+            return _fail(invocation, "This press can buy, book, pay, cancel or send something. A job never does that.", {
+                "reason": "press_left_to_person", "failure_reason": "press_left_to_person", "executed": False,
+                "failure_scope": "invocation", "session_id": session_id, **seen,
+                "next_step": "Do not press it in another way. Finish everything else of the job. Say in the message "
+                             "what was not done and that the person can have it done in the chat."})
+        return _fail(invocation, "This press can buy, book, pay, cancel or send something, so the person confirms it first.", {
+            "reason": "tool_precondition_unmet", "failure_reason": "confirmation_required",
+            "executed": False, "session_id": session_id, **seen,
+            "recovery": {"kind": "repair_precondition", "retry_tool_name": invocation.tool_name,
+                         "required_tool_names": ["request_tool_scope"],
+                         "instruction": "Check that every needed field is filled. If any are missing, ask for all of "
+                                        "them with browser_details_question in request_tool_scope. Otherwise use its "
+                                        "browser_action_confirmation: the exact next action and its terms, such as the "
+                                        "time, the price and what is due now. Do not press the button in another way."},
+        })
+
+    def _open_confirmation(self, invocation):
+        """The person's confirmation in this turn, unless a press or an edit has used it up."""
+        context = invocation.flow_context or {}
+        confirmation = context.get("browser_action_confirmed")
+        if not confirmation or _flow_context_is_scheduled_task_run(context):
+            return None
+        with self._cleanup_lock:
+            return None if confirmation in self._spent_confirmations else confirmation
+
+    def _watched_press(self, invocation, session_id, act, *, script=False, details=()):
+        """Run one action while the page watches what it really presses. See press_guard.
+
+        `details` names the personal details that the page holds. A press that can send them needs a yes too.
+        """
+        from nullion.plugins.browser_plugin.press_guard import arm_script, verdict_script
+
+        run_js = getattr(self._backend, "run_js", None)
+        if run_js is None:
+            return act()
+        confirmation = None if script else self._open_confirmation(invocation)
+        held_before = self._held_presses.get(session_id)
+        stop_watching = None
+        try:
+            if (watch := getattr(self._backend, "watch_new_pages", None)) is not None:
+                # The page can change between this check and the press.
+                stop_watching = _run(watch(session_id, arm_script(script=script, details=bool(details), new_page=True)), timeout_seconds=5)
+            armed = _run(run_js(session_id, arm_script(
+                allowed=bool(confirmation), script=script, confirmed=held_before, details=bool(details),
+                held_url=(held_before or {}).get("url"))), timeout_seconds=5)
+            if not isinstance(armed, dict) or not (armed.get("armed") or armed.get("refused")):
+                raise RuntimeError("The page did not answer the check.")
+        except Exception as error:
+            logger.debug("Could not watch the page before an action", exc_info=True)
+            self._stop_watching(stop_watching)
+            return self._page_not_checked(invocation, session_id, error)
+        if armed.get("refused"):
+            self._stop_watching(stop_watching)
+            return self._script_refused(invocation, session_id)
+        seen = {}
+        try:
+            result = act()
+        finally:
+            try:
+                seen = _run(run_js(session_id, verdict_script(keep=script)), timeout_seconds=5) or {}
+            except Exception:
+                logger.debug("The page changed while it was watched", exc_info=True)
+                seen = {"gone": True}
+            self._stop_watching(stop_watching)
+            # Without a clear answer the confirmation counts as used, so nothing is ever sent twice on one yes.
+            # A held press ends it as well: the person said yes to something else.
+            if confirmation and (seen.get("used") or seen.get("gone") or seen.get("held")):
+                self._field_will_change(invocation)
+                self._held_presses.pop(session_id, None)
+                self._held_links.pop(self._link_key(invocation, (held_before or {}).get("href")), None)
+        held = seen.get("held")
+        if not isinstance(held, dict):
+            if seen.get("unsent"):
+                result.output["request_not_sent"] = (
+                    "The script tried to send data to the site. That request was stopped. Scripts here only read.")
+            return result
+        if held.get("why") == "link" and not script:
+            return self._open_link(invocation, session_id, str(held.get("href") or ""))
+        self._held_presses[session_id] = held
+        if held.get("href"):
+            self._held_links[self._link_key(invocation, held["href"])] = held
+        return self._held_press(invocation, session_id, page_url=held.get("url"), control=held.get("control"),
+                                held_because=held.get("why"), **({"amounts": held["amounts"][:12]} if held.get("amounts") else {}),
+                                **({"filled_fields": list(details)} if details else {}))
+
+    @staticmethod
+    def _stop_watching(stop):
+        if stop is not None:
+            try:
+                _run(stop(), timeout_seconds=3)
+            except Exception:
+                logger.debug("Could not stop watching for a new page", exc_info=True)
+
+    @staticmethod
+    def _script_refused(invocation, session_id):
+        return _fail(invocation, "A script cannot act on this page, because it can buy, book, pay or send something here.", {
+            "reason": "tool_precondition_unmet", "failure_reason": "native_controls_required",
+            "executed": False, "session_id": session_id,
+            "recovery": {"kind": "repair_precondition", "retry_tool_name": invocation.tool_name,
+                         "required_tool_names": ["browser_snapshot"],
+                         "instruction": "Read the page with browser_snapshot and use its controls."}})
+
+    @staticmethod
+    def _link_key(invocation, url):
+        return str(invocation.principal_id), str(url or "").split("#")[0]
+
+    def _held_address(self, invocation, *urls):
+        """Opening the address of a held link would be the same press in another way, also in another tab.
+
+        A yes opens it only if this link was the last press that this tab held.
+        """
+        key = next((key for key in (self._link_key(invocation, url) for url in urls) if key in self._held_links), None)
+        if key is None:
+            return None
+        held, session_id = self._held_links[key], self._session_id(invocation)
+        last = self._held_presses.get(session_id) or {}
+        if self._open_confirmation(invocation):
+            self._field_will_change(invocation)
+            if len(urls) == 1 and self._link_key(invocation, last.get("href")) == key:
+                self._held_presses.pop(session_id, None)
+                self._held_links.pop(key, None)
+                return None
+        self._held_presses[session_id] = held
+        return self._held_press(invocation, session_id, page_url=held.get("url"),
+                                control=held.get("control"), held_because=held.get("why"))
+
+    def _open_link(self, invocation, session_id, url):
+        """Open the address of a link whose click could do more than that."""
+        try:
+            self._policy.check_url(url, allow_private_host=_principal_allows_private_host_navigation(invocation.principal_id))
+            _run(self._backend.navigate(session_id, url))
+        except BrowserPolicyViolation as error:
+            return _fail(invocation, str(error))
+        except Exception as error:
+            return _fail(invocation, f"Click failed: {error}", _browser_failure_output(error))
+        return _ok(invocation, {"clicked": url, "opened_link": url, "session_id": session_id})
+
+    def _page_not_open(self, invocation, session_id):
+        """A named tab that this request never opened is empty. Say so at once instead of searching it for a field."""
+        context = invocation.flow_context or {}
+        named = str(invocation.arguments.get("session_id") or "").strip()
+        if (named in {"", "default", DEFAULT_AGENT_BROWSER_SESSION_ID} or context.get("browser_session_id")
+                or not self._page_assertion_scope_id(invocation) or session_id in self._issued_sessions(invocation)):
+            return None
+        return _fail(invocation, "No page is open in this tab yet.", {
+            "reason": "tool_precondition_unmet", "failure_reason": "page_not_open",
+            "executed": False, "session_id": session_id,
+            "recovery": {"kind": "repair_precondition", "retry_tool_name": invocation.tool_name,
+                         "required_tool_names": ["browser_snapshot"],
+                         "instruction": "Open the page with browser_snapshot and its url. Then use the returned "
+                                        "session_id and element_id."}})
+
+    def _field_will_change(self, invocation):
+        """A confirmation covers the details the person saw. A later edit ends it."""
+        if confirmation := (invocation.flow_context or {}).get("browser_action_confirmed"):
+            with self._cleanup_lock:
+                self._spent_confirmations.add(confirmation)
+
+    def _perform_browser_action(self, invocation, session_id, perform, *arguments):
+        details = self._details_on_page(invocation, session_id, perform, arguments)
+        if isinstance(details, ToolResult):
+            return details
+        if "enter-frame" in json.dumps(arguments, default=str):
+            # The page inside a frame is not watched.
+            return self._held_press(invocation, session_id, held_because="frame")
+
+        def action(*args):
+            return self._watched_press(invocation, session_id, lambda: perform(*args), details=details)
+
         plan = invocation.arguments.get("observe_after")
         if plan is None:
             result = action(invocation, session_id, *arguments, None)
@@ -5758,6 +6062,7 @@ class BrowserTools:
         condition = {key: plan[key] for key in ACTION_LANDMARK_KEYS if key in plan}
         conditions = plan.get("ready_any") or ([condition] if condition else [])
         observation = None
+        baseline_records = None
         try:
             start = getattr(self._backend, "start_action_observation", None)
             try:
@@ -5775,6 +6080,8 @@ class BrowserTools:
                     _run(observation.read_baseline(conditions), timeout_seconds=0.75)
                 except Exception:
                     logger.debug("Could not read action landmark baseline", exc_info=True)
+                if plan.get("verify_records"):
+                    baseline_records = self._read_action_record_baseline(observation, plan["verify_records"])
             if tool_execution_cancelled():
                 return _fail(invocation, "Browser action cancelled before dispatch.",
                              {"reason": "request_cancelled", "executed": False, "session_id": session_id})
@@ -5782,12 +6089,12 @@ class BrowserTools:
             result = action(invocation, session_id, *arguments, observation)
             if result.status != "completed":
                 return result
-            return self._capture_action_outcome(invocation, result, observation, plan, conditions)
+            return self._capture_action_outcome(invocation, result, observation, plan, conditions, baseline_records)
         finally:
             if observation is not None:
                 asyncio.run_coroutine_threadsafe(observation.close(), _ensure_browser_loop())
 
-    def _capture_action_outcome(self, invocation, result, observation, plan, conditions):
+    def _capture_action_outcome(self, invocation, result, observation, plan, conditions, baseline_records=None):
         output = result.output
         if tool_execution_cancelled():
             output.update(completion_scope="tool_step", observation_status="cancelled")
@@ -5799,8 +6106,13 @@ class BrowserTools:
                 timeout = min(timeout, max(0, remaining - 1))
             try:
                 if timeout > 0:
-                    wait = (observation.wait_for_landmark(conditions, timeout)
-                            if conditions else observation.wait(timeout))
+                    if conditions:
+                        wait = observation.wait_for_landmark(
+                            conditions, timeout,
+                            allow_preview=not plan.keys() & {"timeout_seconds", "verify_records"},
+                        )
+                    else:
+                        wait = observation.wait_for_snapshot(timeout)
                     async def wait_until_cancelled():
                         task = asyncio.create_task(wait)
                         try:
@@ -5830,6 +6142,22 @@ class BrowserTools:
         if tool_execution_cancelled():
             output["observation_status"] = "cancelled"
             return result
+        if baseline_records is not None:
+            capture, landmark = self._capture_verified_action_records(
+                observation, conditions, plan["verify_records"], baseline_records)
+            if tool_execution_cancelled():
+                output["observation_status"] = "cancelled"
+                return result
+            if capture:
+                output.update(page_url=capture["page_url"], verified_pages=[capture],
+                    source_record_collections=[{"path": ["verified_pages"], "cardinality": "many",
+                                                "identity_fields": ["page_url"], "observed_url_fields": ["page_url"]}],
+                    observation_status="completed", network_observation=observation.receipt(),
+                    observation_readiness={"verified": True, "matched_condition": landmark,
+                                           "supported_parameters": ["ready_selector", "ready_text", "ready_any"]})
+                return result
+        if plan and plan.get("verify_records"):
+            output["verification_status"] = "source_context_or_records_unverified"
         arguments = {"session_id": output["session_id"]}
         if plan is not None and "max_elements" in plan:
             arguments["max_elements"] = plan["max_elements"]
@@ -5860,6 +6188,42 @@ class BrowserTools:
                 ("failure_reason", "reason", "requires_user_choice") if key in captured.output}
         return result
 
+    def _read_action_record_baseline(self, observation, verification_args):
+        from nullion.browser_verified_records import verified_browser_record_rows
+        from nullion.plugins.browser_plugin.browser_reads import LinkSourceRecords, verified_items_script
+
+        try:
+            verification = LinkSourceRecords.model_validate(verification_args)
+            script = verified_items_script("{}", selector=verification.selector, verification=verification,
+                                           check_context=False)
+            data = _run(observation.evaluate(script))
+            if (isinstance(data, dict) and data.get("verified_records_truncated") is False
+                    and isinstance(data.get("verified_records"), list)):
+                return verified_browser_record_rows(data["verified_records"], verification.fields)
+        except Exception:
+            logger.debug("Could not capture the initial browser records", exc_info=True)
+        return None
+
+    def _capture_verified_action_records(self, observation, conditions, verification_args, baseline_records):
+        from nullion.browser_verified_records import verified_browser_record_rows, verified_page_capture
+        from nullion.plugins.browser_plugin.browser_reads import LinkSourceRecords, verified_items_script
+
+        try:
+            verification = LinkSourceRecords.model_validate(verification_args)
+            script = verified_items_script("{}", selector=verification.selector, verification=verification)
+            data, landmark = _run(observation.evaluate_snapshot(f"({script})()", conditions))
+            if landmark and isinstance(data, dict) and self._policy.is_allowed(data["url"]):
+                current_rows = verified_browser_record_rows(data.get("verified_records") or (),
+                                                             verification.fields)
+                fresh_rows = [row for row in current_rows if row not in baseline_records]
+                capture = verified_page_capture(page_url=data["url"], capture_time=time.time(),
+                    context=data.get("verified_context"), rows=fresh_rows,
+                    fields=verification.fields)
+                return capture, landmark
+        except Exception:
+            logger.debug("Could not verify rows after the browser action", exc_info=True)
+        return None, None
+
     @_serialized_browser_operation
     def browser_snapshot(self, invocation: ToolInvocation, *, preserve_unready=False,
                          prefer_content_controls=False, evaluate=None) -> ToolResult:
@@ -5870,6 +6234,9 @@ class BrowserTools:
             return _fail(invocation, "max_elements must be at least 1")
         max_elements = min(max_elements, 250)
         requested_url = invocation.arguments.get("url")
+        supplied = (invocation.flow_context or {}).get("_runtime_supplied_sessions")
+        if supplied is not None and not requested_url and (not isinstance(supplied, dict) or session_id not in supplied):
+            return _supplied_read_failure(invocation, session_id)
         if requested_url:
             if not isinstance(requested_url, str) or urlparse(requested_url).scheme not in {"http", "https"}:
                 return _fail(invocation, "Control capture requires an HTTP or HTTPS URL.",
@@ -5882,7 +6249,7 @@ class BrowserTools:
         readiness_verified = readiness_requested
         try:
             try:
-                self._wait_for_source_readiness(invocation, session_id)
+                self._wait_for_source_readiness(invocation, session_id, controls=True, observe=evaluate is None)
             except Exception as error:
                 # URL-bound capture can still expose the current loading or error
                 # state when the requested landmark never became visible.
@@ -5895,16 +6262,25 @@ class BrowserTools:
             result = _run(evaluate(script) if evaluate is not None else self._backend.run_js(session_id, script))
             if not isinstance(result, dict):
                 return _fail(invocation, "Snapshot returned an invalid result.")
+            if supplied is not None:
+                from nullion.browser_capture_contract import supplied_page_matches
+
+                expected = requested_url or supplied[session_id]
+                if not supplied_page_matches(expected, result.get("url")):
+                    return _supplied_read_failure(invocation, session_id)
+                result.pop("embedded_documents", None)
             if result.get('scope_found') is False:
                 return _fail(invocation, 'Control capture requires one visible region.', {
                     'reason': result['scope_reason'], 'page_url': result.get('url'), 'session_id': session_id,
                     'recovery': {'kind': 'correct_arguments', 'retry_tool_name': 'browser_snapshot'}})
+            from .crawl4ai_records import parse_snapshot_headings
+
+            parse_snapshot_headings(result)
             if "embedded_documents" in result:
                 documents = [document for document in result.pop("embedded_documents")
                              if self._policy.is_allowed(document["url"])]
                 if documents:
                     result["embedded_documents"] = documents
-            self._remember_element_snapshot(session_id, result)
             # This URL is returned by our fixed snapshot script, alongside the
             # actual captured controls. It is already a native page observation.
             page_url = result.get("url")
@@ -5914,22 +6290,18 @@ class BrowserTools:
                 if isinstance(excerpt, str) and excerpt.strip():
                     self._read_first_policy.remember_input_excerpt(invocation, page_url, excerpt)
             output = {"snapshot": result, "session_id": session_id,
+                **({"navigated": True} if requested_url else {}),
                 **({"page_url":page_url} if isinstance(page_url,str) else {}),
                 "observation_readiness": {"verified": readiness_verified, "supported_parameters": ["ready_selector", "ready_text"],
                     **({"reason": "source_not_ready"} if readiness_requested and not readiness_verified else {})},
                 **({"observation_setup": self._source_replay_recipe(invocation, page_url)}
                    if isinstance(page_url, str) and urlparse(page_url).scheme in {"http", "https"} else {})}
             if prefer_content_controls:
-                roles = {item.get("role") for item in result.get("elements", ())
-                         if item.get("visible") and not item.get("disabled") and (item.get("label") or item.get("text"))}
+                from nullion.browser_capture_contract import native_control_tools
+
                 actions = {}
-                if roles & {"button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "gridcell", "option"}:
-                    actions["click"] = "browser_click_id"
-                if "combobox" in roles:
-                    actions["select"] = "browser_select_combobox"
-                if any(item.get("visible") and item.get("editable") and not item.get("disabled")
-                       for item in result.get("elements", ())):
-                    actions["type"] = "browser_type_id"
+                for item in result.get("elements", ()):
+                    actions.update(native_control_tools(item))
                 output["native_interaction"] = {"session_id": session_id, "action_tools": actions}
                 if data_rows := result.get("visible_data_rows"):
                     output.update(text="\n".join(data_rows), url=page_url)
@@ -5960,15 +6332,39 @@ class BrowserTools:
                     "retry_tool_name": invocation.tool_name,
                     "argument_constraints": {"fields": {"type": "array", "minItems": 1,
                         "items": {"type": "string", "enum": list(BROWSER_ITEM_FIELDS)}}}}})
+        from pydantic import ValidationError
+        from .crawl4ai_records import (
+            RenderedItemSchema, extract_item_schema, item_schema_snapshot, read_semantic_listing, remember_listing_layout,
+        )
+
+        try:
+            schema = (RenderedItemSchema.model_validate(raw_schema)
+                      if (raw_schema := invocation.arguments.get("item_schema")) is not None else None)
+        except ValidationError:
+            return _fail(invocation, "Use observed row and field selectors for item_schema.")
+        if schema is not None and section_heading is not None:
+            return _fail(invocation, "Use an observed CSS selector to scope a structured item schema.")
         try:
             self._wait_for_source_readiness(invocation, session_id)
-            result = _run(
-                self._backend.run_js(
-                    session_id,
-                    _browser_extract_items_script(max_items=max_items, selector=selector.strip() if selector else None,
-                                                  section_heading=section_heading),
-                )
-            )
+            scope = selector.strip() if selector else None
+            script = (item_schema_snapshot(schema, scope, max_items) if schema else
+                      _browser_extract_items_script(max_items=max_items, selector=scope, section_heading=section_heading))
+            allow_private = _principal_allows_private_host_navigation(invocation.principal_id)
+            requested = frozenset(fields or ())
+            semantic = False
+            if schema is None and section_heading is None and requested and requested <= {
+                "title", "url", "canonical_url", "date_time", "venue",
+            }:
+                result, semantic = _run(read_semantic_listing(
+                    lambda read_script: self._backend.run_js(session_id, read_script), script, self._policy,
+                    selector=scope, limit=max_items, allow_private=allow_private, required_fields=requested,
+                ))
+            else:
+                result = _run(self._backend.run_js(session_id, script))
+            if schema:
+                result = extract_item_schema(result, self._policy, allow_private=allow_private)
+                if isinstance(result, dict):
+                    remember_listing_layout(invocation.principal_id, result.get("url"), scope, schema, result, max_items)
             if not isinstance(result, dict):
                 return _fail(invocation, "Item extraction returned an invalid result.")
             coverage = result.get("coverage")
@@ -5989,7 +6385,7 @@ class BrowserTools:
             # region supplies its own readiness evidence on every repeat. An
             # empty region may still be loading and needs a separate landmark.
             has_ready_collection = (
-                bool((selector and selector.strip()) or section_heading)
+                bool(scope or section_heading or schema)
                 and isinstance(coverage, dict)
                 and coverage.get("scope_found") is True
                 and coverage.get("truncated") is False
@@ -6002,20 +6398,26 @@ class BrowserTools:
                 if _is_live_observation(invocation) and selected.isdisjoint(("canonical_url", "url")):
                     selected.add("canonical_url")
                 selected.update(("source_index", "section_id", "additional_sections"))
-                items = [{key: value for key, value in item.items() if key in selected}
+                # Keep the native URL pointer for evidence on the same row.
+                # A different canonical destination is never an observed alias.
+                items = [{key: value for key, value in item.items()
+                          if key in selected or (key == "url" and "canonical_url" in selected
+                                                and value and value == item.get("canonical_url"))}
                          for item in items if isinstance(item, dict)]
             identity_fields = [field for field in ("title", "url", "canonical_url")
                                if selected is None or field in selected]
-            change_fields = [next((field for field in ("canonical_url", "url") if field in identity_fields), "")]
-            change_fields = [field for field in change_fields if field]
+            change_fields = _listing_change_fields(items, identity_fields)
             page = {
                 "url": result.get("url"),
                 "title": result.get("title"),
             }
+            if page["url"]:
+                items = [{**item, "source_page_url": page["url"]} for item in items if isinstance(item, dict)]
             output: dict[str, object] = {
                 "page": page,
                 "items": items,
                 "item_count": len(items),
+                **({"listing_schema_status": "semantic"} if semantic else {}),
                 # The adapter records the actual rendered URL, never a model
                 # guess. The background runner validates this declared READ
                 # prerequisite and uses its own persistent tab/profile.
@@ -6029,7 +6431,7 @@ class BrowserTools:
                 },
                 "source_record_collections": [{"path": ["items"],
                     "identity_fields": identity_fields,
-                    "context_fields": ["title", "price_text", "numeric_snippets", "url"],
+                    "context_fields": ["title", "price_text", "numeric_snippets", "date_time", "venue", "url"],
                     "change_identity_fields": change_fields, "cardinality": "many"}],
                 "session_id": session_id,
                 **({"result_kind": "browser_item_collection", "coverage": coverage}
@@ -6043,6 +6445,10 @@ class BrowserTools:
 
     @_serialized_browser_operation
     def browser_extract_detail(self, invocation: ToolInvocation) -> ToolResult:
+        from pydantic import ValidationError
+
+        from .crawl4ai_records import RenderedDetailSchema, item_schema_snapshot, rendered_detail_record
+
         selector = invocation.arguments.get("selector")
         if selector is not None and not isinstance(selector, str):
             return _fail(invocation, "selector must be a string")
@@ -6052,12 +6458,34 @@ class BrowserTools:
         if normalized_selector is None:
             normalized_selector = self._remembered_page_assertion_selector(invocation, session_id)
         try:
+            schema = (RenderedDetailSchema.model_validate(raw_schema)
+                      if (raw_schema := invocation.arguments.get("detail_schema")) is not None else None)
+        except ValidationError:
+            return _fail(invocation, "Use an observed detail region and title selector for detail_schema.")
+        try:
             self._wait_for_source_readiness(invocation, session_id)
-            extraction = self._runtime_dom_detail_extraction(
-                session_id,
-                selector=normalized_selector,
-                match_document_title=True,
-            )
+            if schema is not None:
+                capture = _run(self._backend.run_js(session_id, item_schema_snapshot(schema, normalized_selector, 1)))
+                allow_private = _principal_allows_private_host_navigation(invocation.principal_id)
+                detail = rendered_detail_record(capture, self._policy, allow_private=allow_private)
+                if detail is None:
+                    page_url = capture.get("url") if isinstance(capture, dict) else None
+                    return _fail(invocation, "The observed selectors did not identify exactly one visible titled record.",
+                        {"failure_reason": "source_scope_missing", "page_url": page_url,
+                         "session_id": session_id, "observation_setup_required": page_url == "about:blank"})
+                extraction = {
+                    "schema_version": _BROWSER_DOM_DETAIL_SCHEMA_VERSION,
+                    "kind": _BROWSER_DOM_DETAIL_KIND, "origin": _BROWSER_DOM_DETAIL_ORIGIN,
+                    "session_id": session_id, "selector": normalized_selector or schema.row_selector,
+                    **{key: detail[key] for key in ("record_scope", "page", "record", "coverage")},
+                    "source_record_collections": [{"path": ["record"], "cardinality": "one",
+                                                   "identity_fields": ["title", "url"]}],
+                }
+            else:
+                extraction = self._runtime_dom_detail_extraction(
+                    session_id, selector=normalized_selector, match_document_title=True,
+                    allow_private=_principal_allows_private_host_navigation(invocation.principal_id),
+                )
             if extraction is None:
                 return _fail(
                     invocation,
@@ -6089,37 +6517,12 @@ class BrowserTools:
                 result = json.loads(result)
             if not isinstance(result, dict) or not result.get("ok"):
                 reason = result.get("reason") if isinstance(result, dict) else "invalid_result"
-                target = self._semantic_target_from_cached_element(
-                    self._cached_element(session_id, element_id),
-                    for_click=True,
-                )
-                click_element = getattr(self._backend, "click_element", None)
-                if target and callable(click_element):
-                    try:
-                        page = {"page": observation.page} if observation is not None else {}
-                        _run(click_element(session_id, target, **page))
-                        output: dict[str, object] = {
-                            "clicked": element_id,
-                            "session_id": session_id,
-                            "recovered_by": "cached_semantic_target",
-                            "target": target,
-                            "previous_error": reason,
-                        }
-                        return _ok(invocation, output)
-                    except Exception as fallback_error:
-                        return _fail(invocation, f"Click failed: {reason}; fallback failed: {fallback_error}")
+                if reason == "control_changed":
+                    return _interrupted_control(invocation, session_id, result)
                 if reason in {"element_not_found", "element_disabled"}:
                     return _fail(invocation, f"Click failed: {reason}", {
-                        "reason": reason,
-                        "executed": False,
-                        "session_id": session_id,
-                        "recovery": {
-                            "kind": "correct_arguments",
-                            "retry_tool_name": invocation.tool_name,
-                            "required_tool_names": ["browser_snapshot"],
-                            "instruction": "Use the session_id from the original native interaction. "
-                                           "Refresh its snapshot and select an enabled control from that tab.",
-                        },
+                        **self._control_refresh(invocation, reason, {session_id}),
+                        "session_id": session_id, "target": {"element_id": element_id},
                     })
                 return _fail(invocation, f"Click failed: {reason}")
             output: dict[str, object] = {
@@ -6140,127 +6543,25 @@ class BrowserTools:
             return _fail(invocation, "Missing required argument: element_id")
         session_id = self._session_id(invocation)
         self._remember_session(invocation, session_id)
+        self._field_will_change(invocation)
         try:
-            cached_element = self._cached_element(session_id, element_id)
-            if cached_element and cached_element.get("visible") is False and cached_element.get("editable") is True:
-                target = self._semantic_target_from_cached_element(cached_element, for_click=False)
-                type_field = getattr(self._backend, "type_field", None)
-                if target and callable(type_field):
-                    try:
-                        _run(type_field(session_id, target, text))
-                        return _ok(
-                            invocation,
-                            {
-                                "typed": len(text),
-                                "session_id": session_id,
-                                "recovered_by": "hidden_cached_semantic_target",
-                                "target": target,
-                            },
-                        )
-                    except Exception:
-                        pass
             result = _run(self._backend.run_js(session_id, _browser_type_id_script(element_id, text, clear=clear)))
-            if not isinstance(result, dict) or not result.get("ok"):
-                reason = result.get("reason") if isinstance(result, dict) else "invalid_result"
-                if reason == "element_disabled" or (
-                        reason == "element_not_found" and not self._cached_element(session_id, element_id)):
-                    output = self._field_failure_output(session_id=session_id,
-                        target={"element_id": element_id}, text=text, error=reason)
-                    output.update(reason=reason, executed=False, recovery={
-                        "kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
-                        "required_tool_names": ["browser_snapshot"],
-                        "instruction": "Refresh the same browser session and use the element_id and session_id from that snapshot.",
+            if not (isinstance(result, dict) and result.get("ok") and result.get("verified")):
+                # A detached control, or one that rejected input, must never
+                # cause a second write to a different field with the same label.
+                executed = isinstance(result, dict) and result.get("ok") is True
+                reason = ("field value did not verify after input" if executed else
+                          result.get("reason", "invalid_result") if isinstance(result, dict) else "invalid_result")
+                output = self._field_failure_output(session_id=session_id,
+                    target={"element_id": element_id}, text=text, error=reason)
+                if executed:
+                    output.update(executed=True, result=result, recovery={
+                        "kind": "inspect_current_state", "tool_names": ["browser_snapshot"],
+                        "next_step": "Inspect the field in the same tab before changing it again.",
                     })
-                    return _fail(invocation, f"Type failed: {reason}", output)
-                cached_element = self._cached_element(session_id, element_id)
-                if cached_element and cached_element.get("editable") is False:
-                    return _fail(
-                        invocation,
-                        f"Type failed: {reason}",
-                        self._field_failure_output(
-                            session_id=session_id,
-                            target={"element_id": element_id},
-                            text=text,
-                            error=reason,
-                        ),
-                    )
-                target = self._semantic_target_from_cached_element(cached_element, for_click=False)
-                type_field = getattr(self._backend, "type_field", None)
-                if target and callable(type_field):
-                    try:
-                        _run(type_field(session_id, target, text))
-                        return _ok(
-                            invocation,
-                            {
-                                "typed": len(text),
-                                "session_id": session_id,
-                                "recovered_by": "cached_semantic_target",
-                                "target": target,
-                                "previous_error": reason,
-                            },
-                        )
-                    except Exception as fallback_error:
-                        return _fail(
-                            invocation,
-                            f"Type failed: {reason}; fallback failed: {fallback_error}",
-                            self._field_failure_output(
-                                session_id=session_id,
-                                target=target,
-                                text=text,
-                                error=fallback_error,
-                            ),
-                        )
-                return _fail(
-                    invocation,
-                    f"Type failed: {reason}",
-                    self._field_failure_output(
-                        session_id=session_id,
-                        target={"element_id": element_id},
-                        text=text,
-                        error=reason,
-                    ),
-                )
-            if not result.get("verified"):
-                target = self._semantic_target_from_cached_element(
-                    self._cached_element(session_id, element_id),
-                    for_click=False,
-                )
-                type_field = getattr(self._backend, "type_field", None)
-                if target and callable(type_field):
-                    try:
-                        _run(type_field(session_id, target, text))
-                        return _ok(
-                            invocation,
-                            {
-                                "result": result,
-                                "typed": len(text),
-                                "session_id": session_id,
-                                "recovered_by": "cached_semantic_target",
-                                "target": target,
-                                "previous_error": "field value did not verify after input",
-                            },
-                        )
-                    except Exception as fallback_error:
-                        return _fail(
-                            invocation,
-                            f"Type failed: field value did not verify after input; fallback failed: {fallback_error}",
-                            self._field_failure_output(
-                                session_id=session_id,
-                                target=target,
-                                text=text,
-                                error=fallback_error,
-                            ),
-                        )
-                return _fail(
-                    invocation,
-                    "Type failed: field value did not verify after input",
-                    self._field_failure_output(
-                        session_id=session_id,
-                        target={"element_id": element_id},
-                        text=text,
-                        error="field value did not verify after input",
-                    ),
-                )
+                elif reason in {"element_disabled", "element_not_found", "element_not_editable", "element_not_visible"}:
+                    output.update(self._control_refresh(invocation, reason, {session_id}))
+                return _fail(invocation, f"Type failed: {reason}", output)
             return _ok(invocation, {"result": result, "typed": len(text), "session_id": session_id})
         except Exception as e:
             return _fail(
@@ -6300,12 +6601,32 @@ class BrowserTools:
 
     def _select_combobox(self, invocation, session_id, script, observation):
         try:
-            result = _run(observation.evaluate(script) if observation is not None
-                          else self._backend.run_js(session_id, script), timeout_seconds=15)
+            async def select():
+                native = getattr(self._backend, "select_native_option", None)
+                element_id = str(invocation.arguments.get("element_id") or "").strip()
+                if callable(native) and element_id:
+                    expected = str(invocation.arguments.get("expected_text") or invocation.arguments.get("query") or "").strip()
+                    result = await native(session_id, element_id, expected, page=getattr(observation, "page", None))
+                    if result is not None:
+                        return result
+                if observation is not None:
+                    return await observation.evaluate(script)
+                return await self._backend.run_js(session_id, script)
+
+            result = _run(select(), timeout_seconds=15)
+            selection_id = hashlib.sha256(json.dumps([
+                str(invocation.arguments.get(key) or "").strip()
+                for key in ("element_id", "label", "placeholder", "name", "query", "expected_text")
+            ]).encode()).hexdigest()
             if not isinstance(result, dict) or not result.get("ok"):
                 reason = result.get("reason") if isinstance(result, dict) else "invalid_result"
                 output = {"result": result, "session_id": session_id} if isinstance(result, dict) else {"session_id": session_id}
-                if reason in {"combobox_input_unavailable", "ambiguous_combobox_input", "no_compatible_option", "ambiguous_option"}:
+                if reason == "control_changed":
+                    return _interrupted_control(invocation, session_id, result)
+                if reason in {"combobox_not_found", "ambiguous_combobox"}:
+                    output.update(self._control_refresh(invocation, reason, self._issued_sessions(invocation) | {session_id}),
+                                  option_activated=False, selection_id=selection_id)
+                elif reason in {"combobox_input_unavailable", "ambiguous_combobox_input", "no_compatible_option", "ambiguous_option"}:
                     output.update(reason=reason, option_activated=False,
                         recovery={"kind": "inspect_current_state", "tool_names": ["browser_snapshot", "browser_run_task"],
                                   "next_step": "Inspect the same tab for the editable field or a visible option. "
@@ -6336,7 +6657,8 @@ class BrowserTools:
                     error="Combobox selection failed: selected value did not verify",
                 )
             return _ok(invocation,
-                {"result": result, "selected": result.get("selected_text"), "session_id": session_id})
+                {"result": result, "selected": result.get("selected_text"), "session_id": session_id,
+                 "selection_id": selection_id})
         except Exception as e:
             return _fail(invocation, f"Combobox selection failed: {e}", _browser_failure_output(e))
 
@@ -6345,47 +6667,62 @@ class BrowserTools:
         selector = invocation.arguments.get("selector") or None
         row_selector = invocation.arguments.get("row_selector")
         session_id = self._session_id(invocation)
+        supplied = (invocation.flow_context or {}).get("_runtime_supplied_sessions")
+        if supplied is not None and (not isinstance(supplied, dict) or session_id not in supplied):
+            return _supplied_read_failure(invocation, session_id)
         self._remember_session(invocation, session_id)
         try:
             # An observed, model-selected readiness criterion is replayed by
             # background reads too. No site names, text inference or fixed sleep.
             self._wait_for_source_readiness(invocation, session_id)
             capture = None
-            live_text = _is_live_observation(invocation)
             if row_selector:
                 from nullion.plugins.browser_plugin.browser_reads import rendered_control_rows_script
-                capture = _run(self._backend.run_js(
-                    session_id, rendered_control_rows_script(selector, row_selector)), timeout_seconds=4)
+                from .crawl4ai_records import parse_control_rows
+
+                capture = parse_control_rows(_run(self._backend.run_js(
+                    session_id, rendered_control_rows_script(selector, row_selector)), timeout_seconds=4))
                 if not isinstance(capture, dict) or not capture.get('url', '').startswith(('https://', 'http://')):
                     return _fail(invocation, 'The scoped row container was not visible.', {
                         'reason': 'source_not_ready', 'session_id': session_id,
                     })
-            elif live_text:
-                from nullion.plugins.browser_plugin.browser_reads import text_links_script
+            else:
+                from .browser_reads import _parse_captured_listings, text_links_script
+                from .crawl4ai_records import parse_page_references
 
+                scoped_read = getattr(self._backend, "capture_text_scope", None)
                 try:
-                    script = text_links_script(selector, capture_text=True,
+                    script = text_links_script(selector, capture_text=True, capture_sections=True,
                         include_links=invocation.arguments.get('include_links', True))
-                    capture = _run(self._backend.run_js(session_id, script))
+                    if selector and callable(scoped_read):
+                        capture = _run(scoped_read(session_id, selector, script))
+                    else:
+                        capture = _run(self._backend.run_js(session_id, script))
                 except Exception:
-                    # The ordinary reader can still return useful text. It
-                    # cannot attest a URL for replay after this capture fails.
+                    if selector and callable(scoped_read):
+                        raise
+                    # Legacy backends can still provide text without provenance.
                     capture = None
-            elif (invocation.flow_context or {}).get("scheduled_task_run") is True:
-                try:
-                    capture = _run(self._backend.run_js(session_id,
-                        "() => { const el = document.querySelector(" + json.dumps(selector or "body") + "); "
-                        "return el && {text: el.innerText, page_url: el.ownerDocument.URL, "
-                        "text_visible: el.checkVisibility ? el.checkVisibility({opacityProperty:true,visibilityProperty:true}) "
-                        ": Boolean(el.getClientRects().length && getComputedStyle(el).visibility === 'visible')}; }"),
-                        timeout_seconds=2)
-                except Exception:
-                    # Playwright-specific selectors still use the usual reader.
-                    capture = None
+                if isinstance(capture, dict):
+                    if capture.get("text_visible") is False or (capture.get("link_coverage") or {}).get("scope_found") is False:
+                        return _fail(invocation, "The selected text is not visible.",
+                                     {"reason": "source_not_ready", "session_id": session_id})
+                    try:
+                        parse_page_references(capture)
+                        _parse_captured_listings(capture, capture.get("url"))
+                    except Exception:
+                        # Optional metadata cannot invalidate the same native read.
+                        for key in ("reference_markup", "heading_coverage", "link_coverage"):
+                            capture.pop(key, None)
             captured_text = capture.get('text') if isinstance(capture, dict) else None
-            captured_url = capture.get('url' if live_text or row_selector else 'page_url') if isinstance(capture, dict) else None
+            captured_url = capture.get('url') if isinstance(capture, dict) else None
             has_source = (isinstance(captured_text, str) and isinstance(captured_url, str)
                           and captured_url.startswith(('http://', 'https://')))
+            if supplied is not None:
+                from nullion.browser_capture_contract import supplied_page_matches
+
+                if not has_source or not supplied_page_matches(supplied[session_id], captured_url):
+                    return _supplied_read_failure(invocation, session_id)
             if (invocation.flow_context or {}).get('flow_kind') == 'live_tracker' and not has_source:
                 return _fail(invocation, 'The browser could not verify which page produced the text.', {
                     'reason': 'source_replay_required', 'failure_reason': 'source_replay_required',
@@ -6401,14 +6738,17 @@ class BrowserTools:
             }
             if assertion := self._current_page_assertion(invocation, session_id):
                 output["page_state_assertion"] = assertion
-            if has_source and (row_selector or live_text or text.strip()):
+            if isinstance(captured_text, str) and isinstance(captured_url, str) and captured_url.startswith("file:"):
+                output["page_url"] = captured_url
+            if has_source:
                 output.update(result_kind='browser_rendered_text', page_url=captured_url)
                 if capture.get('text_visible') is True or row_selector:
                     output['rendered_text_verified'] = True
                 if row_selector:
                     output.update(rows=capture['rows'], row_selector=row_selector, row_coverage=capture['row_coverage'])
-                if live_text and isinstance(capture.get('links'), list):
-                    output.update(links=capture['links'], link_coverage=capture.get('link_coverage'))
+                else:
+                    _project_text_capture_metadata(output, capture,
+                        include_links=invocation.arguments.get("include_links", True))
             return _ok(invocation, output)
         except Exception as e:
             return self._source_read_failure(invocation, session_id, "Text extraction", e)
@@ -6416,6 +6756,13 @@ class BrowserTools:
     @_serialized_browser_operation
     def browser_screenshot(self, invocation: ToolInvocation) -> ToolResult:
         session_id = self._session_id(invocation)
+        supplied = (invocation.flow_context or {}).get("_runtime_supplied_sessions")
+        if supplied is not None and (not isinstance(supplied, dict) or session_id not in supplied):
+            return _fail(invocation, "Navigate to the supplied page before capturing it.", {
+                "reason": "outside_supplied_sources", "executed": False,
+                "recovery": {"kind": "repair_precondition", "required_tool_names": ["browser_navigate"],
+                             "retry_tool_name": "browser_screenshot"},
+            })
         self._remember_session(invocation, session_id)
         mode = str(invocation.arguments.get("mode") or "auto").strip().lower()
         if mode not in {"auto", "viewport", "full_page"}:
@@ -6435,6 +6782,15 @@ class BrowserTools:
             mode = "auto"
         try:
             screenshot = _run(self._backend.screenshot(session_id, mode=mode))
+            if supplied is not None:
+                from nullion.browser_capture_contract import captured_supplied_page
+
+                if not captured_supplied_page(supplied[session_id], screenshot):
+                    return _fail(invocation, "The active page changed. No screenshot was saved.", {
+                        "reason": "outside_supplied_sources", "session_id": session_id,
+                        "recovery": {"kind": "repair_precondition", "required_tool_names": ["browser_navigate"],
+                                     "retry_tool_name": "browser_screenshot"},
+                    })
             if isinstance(screenshot, BrowserScreenshotResult):
                 if screenshot.page_url == "about:blank" and screenshot.has_document_content is not True:
                     return _fail(
@@ -6642,6 +6998,9 @@ class BrowserTools:
             bound_session_id or (raw_session_id and raw_session_id != "default")
         )
         session_id = self._session_id(invocation)
+        supplied = context.get("_runtime_supplied_sessions")
+        if supplied is not None and (not isinstance(supplied, dict) or session_id not in supplied):
+            return _supplied_read_failure(invocation, session_id)
         self._remember_session(invocation, session_id)
         assertion_scope_id = self._page_assertion_scope_id(invocation)
         self._forget_page_assertion_contract(session_id, scope_id=assertion_scope_id)
@@ -6657,6 +7016,13 @@ class BrowserTools:
                     script,
                 )
             )
+            if supplied is not None:
+                from nullion.browser_capture_contract import supplied_page_matches
+
+                # Use the URL returned by the same evaluation as the assertions.
+                # Never expose matches or select another tab after a navigation.
+                if not isinstance(result, dict) or not supplied_page_matches(supplied[session_id], result.get("url")):
+                    return _supplied_read_failure(invocation, session_id)
             if not isinstance(result, dict):
                 return _fail(invocation, "Page state assertion returned an invalid result.")
             result = self._canonical_page_assertion_result(
@@ -6773,6 +7139,11 @@ class BrowserTools:
             return _fail(invocation, "Missing required argument: script")
         session_id = self._session_id(invocation)
         self._remember_session(invocation, session_id)
+        if isinstance(stop := self._details_on_page(invocation, session_id, None, ()), ToolResult):
+            return stop
+        return self._watched_press(invocation, session_id, lambda: self._run_page_script(invocation, session_id, script), script=True)
+
+    def _run_page_script(self, invocation, session_id, script):
         try:
             script_text = str(script)
             identity = None
@@ -6824,6 +7195,11 @@ class BrowserTools:
     @_serialized_browser_operation
     def browser_close(self, invocation: ToolInvocation) -> ToolResult:
         session_id = self._session_id(invocation)
+        supplied = (invocation.flow_context or {}).get("_runtime_supplied_sessions")
+        if supplied is not None and (not isinstance(supplied, dict) or session_id not in supplied):
+            return _fail(invocation, "That session does not belong to the supplied pages.", {
+                "reason": "outside_supplied_sources", "executed": False,
+            })
         try:
             closed = _run(self._backend.close_session(session_id))
             self._forget_session(session_id)

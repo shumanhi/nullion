@@ -20,18 +20,21 @@ Usage::
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 import os
 import re
 import time
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, TypedDict
+from graphlib import CycleError, TopologicalSorter
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlparse
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from nullion.artifacts import ARTIFACT_WRITERS
+from nullion.model_json import parse_model_json
 from nullion.deep_agent_profiles import (
     deep_agent_skills_for_task,
     deep_agent_subagents_for_task,
@@ -61,6 +64,7 @@ Output ONLY one JSON object (no markdown fences, no commentary):
   "disposition": "single_turn" | "clarification" | "sequential_mission" | "parallel_mission",
   "needs_clarification": boolean,
   "clarification_question": string or null,
+  "clarification_options": array of strings (optional, when asking the user to choose),
   "routing_evidence": array of strings,
   "tasks": [
     {
@@ -98,7 +102,8 @@ Rules:
   are context for that action, not separate tasks.
 - If any required input is missing, set disposition="clarification",
   needs_clarification=true, write one clarification_question, and do not split
-  future execution into a runnable parallel task.
+  future execution into a runnable parallel task. Put 2 to 8 unnumbered labels in
+  clarification_options only when there are concrete choices. Use the request's language.
 - Only set disposition="parallel_mission" when at least two tasks can run
   independently now.
 - context_key_in of a task must equal context_key_out of one of its dependencies.
@@ -151,6 +156,7 @@ class DagPlan:
     clarification_question: str | None = None
     routing_evidence: list[str] | None = None
     validation_errors: list[str] | None = None
+    clarification_options: tuple[str, ...] = ()
 
     @property
     def is_valid(self) -> bool:
@@ -245,15 +251,17 @@ class TaskDecomposer:
             artifact_contract_kind = raw_tool_artifact_kind
         if not artifact_contract_kind and raw_tasks and _tasks_include_artifact_delivery_contract(raw_tasks):
             artifact_contract_kind = raw_tool_artifact_kind or ""
-        if raw_tasks and (requires_artifact_delivery or artifact_contract_kind):
-            raw_tasks = _with_artifact_source_dependencies(list(raw_tasks))
-            raw_tasks = _topologically_order_decomposed_tasks(list(raw_tasks))
-            raw_tasks = _with_artifact_verification_tasks(
-                list(raw_tasks),
-                available_tools=available_tools,
-                required_artifact_kind=artifact_contract_kind or required_artifact_kind,
-            )
-            raw_tasks = _topologically_order_decomposed_tasks(list(raw_tasks))
+        if raw_tasks:
+            needs_artifact = bool(requires_artifact_delivery or artifact_contract_kind)
+            if needs_artifact or dag_plan.disposition == "sequential_mission":
+                raw_tasks = _ordered_tasks(raw_tasks, include_sources=needs_artifact)
+            if needs_artifact:
+                # Verification and delivery only append consumers of earlier nodes.
+                raw_tasks = _with_artifact_verification_tasks(
+                    list(raw_tasks),
+                    available_tools=available_tools,
+                    required_artifact_kind=artifact_contract_kind or required_artifact_kind,
+                )
 
         if not raw_tasks:
             # Fallback: treat the whole message as one task
@@ -564,48 +572,63 @@ def _response_text(response: Any) -> str:
     return raw_text
 
 
-def _parse_dag_plan(raw: str) -> DagPlan | None:
-    """Parse model output into a DagPlan.
+class _ModelTask(BaseModel):
+    model_config = ConfigDict(strict=True)
+    title: str = "Task"
+    description: str | None = None
+    tool_scope: list[str] = Field(default_factory=list)
+    priority: Literal["urgent", "high", "normal", "low"] = "normal"
+    dependencies: list[int] = Field(default_factory=list)
+    context_key_in: str | None = None
+    context_key_out: str | None = None
+    required_inputs: list[str] = Field(default_factory=list)
+    can_start: bool = True
+    metadata: dict[str, object] | None = None
 
-    Legacy array output is still accepted so older tests and provider fixtures
-    continue to exercise the same execution path.
-    """
-    parsed = _parse_json_payload(raw)
-    if isinstance(parsed, list):
-        tasks = _parse_decomposed_task_items(parsed)
-        disposition = "single_turn" if len(tasks) <= 1 else _infer_legacy_disposition(tasks)
-        return DagPlan(
-            disposition=disposition,
-            tasks=tasks,
-            routing_evidence=["legacy_structured_json"],
+    @field_validator("priority", mode="before")
+    @classmethod
+    def normalize_priority(cls, value):
+        return value if value in ("urgent", "high", "normal", "low") else "normal"
+
+    def to_task(self) -> DecomposedTask:
+        title = self.title[:50] or "Task"
+        return DecomposedTask(
+            title=title, description=self.description or title, tool_scope=self.tool_scope,
+            priority=TaskPriority(self.priority), dep_indices=self.dependencies,
+            context_key_in=self.context_key_in or None, context_key_out=self.context_key_out or None,
+            required_inputs=[value for value in self.required_inputs if value.strip()],
+            can_start=self.can_start, metadata=self.metadata or {},
         )
-    if not isinstance(parsed, dict):
-        logger.debug("TaskDecomposer: no JSON object/array in response")
+
+
+class _ModelDagPlan(BaseModel):
+    model_config = ConfigDict(strict=True)
+    disposition: Literal["single_turn", "clarification", "sequential_mission", "parallel_mission"]
+    tasks: list[_ModelTask] = Field(default_factory=list)
+    needs_clarification: bool = False
+    clarification_question: str | None = None
+    clarification_options: list[str] | None = Field(default=None, max_length=8)
+    routing_evidence: list[str] = Field(default_factory=list)
+
+
+def _parse_dag_plan(raw: str) -> DagPlan | None:
+    """Validate the planner's explicit routing decision with the shared model."""
+    parsed = parse_model_json(raw, allow_trailing=True)
+    try:
+        model_plan = _ModelDagPlan.model_validate(parsed)
+    except ValidationError:
+        logger.debug("TaskDecomposer: model output did not match the plan schema")
         return None
-    tasks = _parse_decomposed_task_items(parsed.get("tasks") or [])
-    disposition = str(
-        parsed.get("disposition")
-        or ("single_turn" if len(tasks) <= 1 else _infer_legacy_disposition(tasks))
-    )
-    clarification_question = parsed.get("clarification_question")
-    routing_evidence = [
-        str(value).strip()
-        for value in (parsed.get("routing_evidence") or [])
-        if isinstance(value, str) and value.strip()
-    ]
+    tasks = [item.to_task() for item in model_plan.tasks]
+    choices = tuple(dict.fromkeys(value.strip() for value in (model_plan.clarification_options or ()) if value.strip()))
     return DagPlan(
-        disposition=disposition,
+        disposition=model_plan.disposition,
         tasks=tasks,
-        needs_clarification=bool(parsed.get("needs_clarification")),
-        clarification_question=str(clarification_question) if clarification_question else None,
-        routing_evidence=routing_evidence,
+        needs_clarification=model_plan.needs_clarification,
+        clarification_question=model_plan.clarification_question or None,
+        clarification_options=choices if model_plan.needs_clarification and len(choices) >= 2 else (),
+        routing_evidence=[value.strip() for value in model_plan.routing_evidence if value.strip()],
     )
-
-
-def _parse_decomposed_tasks(raw: str) -> list[DecomposedTask]:
-    """Parse the LLM's JSON response into DecomposedTask objects."""
-    plan = _parse_dag_plan(raw)
-    return list(plan.tasks) if plan is not None else []
 
 
 def _sequential_dependency_indexes(task: DecomposedTask, index: int) -> list[int]:
@@ -614,90 +637,16 @@ def _sequential_dependency_indexes(task: DecomposedTask, index: int) -> list[int
         for dep in (task.dep_indices or [])
         if 0 <= dep < index
     ]
+    # The appended checks are data dependencies, not steps in the user's
+    # sequence. Linking to the preceding sibling also blocks unrelated files.
+    if dependencies and (task.metadata or {}).get("artifact_role") in {"verify", "deliver_receipt"}:
+        return sorted(set(dependencies))
     # A plan labeled sequential must behave sequentially. If the model omits a
     # dependency, chain the step to its immediate predecessor so later work
     # cannot run with missing or failed upstream evidence.
     if index > 0 and (index - 1) not in dependencies:
         dependencies.append(index - 1)
     return sorted(set(dependencies))
-
-
-def _parse_json_payload(raw: str) -> object | None:
-    # Strip markdown fences if present
-    text = raw.strip()
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]+?)```", text)
-    if fence_match:
-        text = fence_match.group(1).strip()
-    start = _first_json_start(text)
-    if start is None:
-        return None
-    try:
-        payload, _ = json.JSONDecoder().raw_decode(text[start:])
-        return payload
-    except json.JSONDecodeError as exc:
-        logger.debug("TaskDecomposer: JSON parse failed: %s", exc)
-        return None
-
-
-def _first_json_start(text: str) -> int | None:
-    object_start = text.find("{")
-    array_start = text.find("[")
-    starts = [index for index in (object_start, array_start) if index >= 0]
-    if not starts:
-        return None
-    return min(starts)
-
-
-def _parse_decomposed_task_items(items: object) -> list[DecomposedTask]:
-    if not isinstance(items, list):
-        return []
-
-    tasks: list[DecomposedTask] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        title = str(item.get("title") or "Task")[:50]
-        description = str(item.get("description") or title)
-        tool_scope = [str(t) for t in (item.get("tool_scope") or []) if isinstance(t, str)]
-        priority_raw = item.get("priority", "normal")
-        try:
-            priority = TaskPriority(priority_raw)
-        except ValueError:
-            priority = TaskPriority.NORMAL
-        dep_indices = [
-            int(d)
-            for d in (item.get("dependencies") or [])
-            if isinstance(d, (int, float))
-        ]
-        ctx_in = item.get("context_key_in")
-        ctx_out = item.get("context_key_out")
-        required_inputs = [
-            str(value)
-            for value in (item.get("required_inputs") or [])
-            if isinstance(value, str) and value.strip()
-        ]
-        can_start = item.get("can_start", True)
-        tasks.append(DecomposedTask(
-            title=title,
-            description=description,
-            tool_scope=tool_scope,
-            priority=priority,
-            dep_indices=dep_indices,
-            context_key_in=str(ctx_in) if ctx_in else None,
-            context_key_out=str(ctx_out) if ctx_out else None,
-            required_inputs=required_inputs,
-            can_start=bool(can_start),
-            metadata=dict(item.get("metadata") or {}) if isinstance(item.get("metadata"), dict) else {},
-        ))
-    return tasks
-
-
-def _infer_legacy_disposition(tasks: list[DecomposedTask]) -> str:
-    if len(tasks) <= 1:
-        return "single_turn"
-    if any(task.dep_indices for task in tasks):
-        return "sequential_mission"
-    return "parallel_mission"
 
 
 def _validate_dag_plan(
@@ -764,6 +713,7 @@ def _validate_dag_plan(
         tasks=tasks,
         needs_clarification=plan.needs_clarification or plan.disposition == "clarification",
         clarification_question=plan.clarification_question,
+        clarification_options=plan.clarification_options,
         routing_evidence=routing_evidence,
         validation_errors=errors,
     )
@@ -806,18 +756,6 @@ def _normalize_task_tool_scope_from_structured_evidence(
     )
 
 
-_ARTIFACT_PRODUCER_TOOLS = frozenset(
-    {
-        "document_create",
-        "file_write",
-        "pdf_create",
-        "pdf_edit",
-        "presentation_create",
-        "render",
-        "image_generate",
-        "spreadsheet_create",
-    }
-)
 _ARTIFACT_PRODUCER_DEFAULT_KINDS = {
     "document_create": "docx",
     "pdf_create": "pdf",
@@ -937,7 +875,7 @@ def _with_artifact_verification_tasks(
     producer_candidates = [
         index
         for index, task in enumerate(tasks)
-        if set(str(tool).lower() for tool in (task.tool_scope or [])) & _ARTIFACT_PRODUCER_TOOLS
+        if set(str(tool).lower() for tool in (task.tool_scope or [])) & ARTIFACT_WRITERS
     ]
     producer_indices = _requested_artifact_producer_indices(
         tasks,
@@ -988,6 +926,7 @@ def _with_artifact_verification_tasks(
                 can_start=True,
                 metadata={
                     "artifact_role": "verify",
+                    "local_artifact_step": True,
                     "requires_artifact_delivery": True,
                     "required_artifact_kind": required_artifact_kind,
                 },
@@ -1009,6 +948,7 @@ def _with_artifact_verification_tasks(
                 can_start=True,
                 metadata={
                     "artifact_role": "deliver_receipt",
+                    "local_artifact_step": True,
                     "requires_artifact_delivery": True,
                     "required_artifact_kind": required_artifact_kind,
                 },
@@ -1017,120 +957,42 @@ def _with_artifact_verification_tasks(
     return result
 
 
-def _with_artifact_source_dependencies(tasks: list[DecomposedTask]) -> list[DecomposedTask]:
+def _ordered_tasks(tasks: list[DecomposedTask], *, include_sources: bool) -> list[DecomposedTask]:
+    """Preserve explicit edges. Only independent sources may feed every producer."""
     if len(tasks) < 2:
         return tasks
-    changed = False
-    normalized: list[DecomposedTask] = []
-    for index, task in enumerate(tasks):
-        if not _decomposed_task_has_artifact_producer_scope(task):
-            normalized.append(task)
-            continue
-        source_indexes = [
-            source_index
-            for source_index, source_task in enumerate(tasks)
-            if source_index != index
-            if _decomposed_task_has_artifact_source_scope(source_task)
-            and not _decomposed_task_declares_artifact_role(source_task)
-            and not _decomposed_task_has_artifact_producer_scope(source_task)
-            and not _decomposed_task_depends_on_index(source_task, index, tasks)
+    import networkx as nx
+
+    graph = nx.DiGraph()
+    graph.add_nodes_from(range(len(tasks)))
+    graph.add_edges_from((dep, i) for i, task in enumerate(tasks) for dep in task.dep_indices)
+    if include_sources:
+        producers = {i for i, task in enumerate(tasks) if _decomposed_task_has_artifact_producer_scope(task)}
+        # A reader of a producer's output is downstream, even when its scope
+        # looks identical to a source reader. Cross-linking two such branches
+        # would introduce a cycle after the original plan passed validation.
+        sources = [
+            i for i, task in enumerate(tasks)
+            if i not in producers and _decomposed_task_has_artifact_source_scope(task)
+            and not _decomposed_task_declares_artifact_role(task)
+            and producers.isdisjoint(nx.ancestors(graph, i))
         ]
-        if not source_indexes:
-            normalized.append(task)
-            continue
-        dependencies = sorted(
-            {
-                dep
-                for dep in (task.dep_indices or [])
-                if isinstance(dep, int) and 0 <= dep < len(tasks) and dep != index
-            }
-            | set(source_indexes)
-        )
-        if dependencies == list(task.dep_indices or []):
-            normalized.append(task)
-            continue
-        normalized.append(_copy_decomposed_task(task, dep_indices=dependencies))
-        changed = True
-    return normalized if changed else tasks
+        # Explicitly bound branches must remain independent. Only infer
+        # source inputs when the plan did not assign any to that producer.
+        unbound = [i for i in producers if not tasks[i].dep_indices]
+        graph.add_edges_from((source, producer) for source in sources for producer in unbound)
 
-
-def _topologically_order_decomposed_tasks(tasks: list[DecomposedTask]) -> list[DecomposedTask]:
-    if len(tasks) < 2:
-        return tasks
-    dependencies_by_index: dict[int, set[int]] = {
-        index: {
-            dep
-            for dep in (task.dep_indices or [])
-            if isinstance(dep, int) and 0 <= dep < len(tasks) and dep != index
-        }
-        for index, task in enumerate(tasks)
-    }
-    if _has_cycle([sorted(dependencies_by_index[index]) for index in range(len(tasks))]):
-        return tasks
-
-    remaining = set(range(len(tasks)))
-    ordered_indexes: list[int] = []
-    while remaining:
-        ready = [
-            index
-            for index in sorted(remaining)
-            if not (dependencies_by_index[index] & remaining)
-        ]
-        if not ready:
-            return tasks
-        for index in ready:
-            ordered_indexes.append(index)
-            remaining.remove(index)
-
-    if ordered_indexes == list(range(len(tasks))):
-        return tasks
-
-    remap = {old_index: new_index for new_index, old_index in enumerate(ordered_indexes)}
-    ordered: list[DecomposedTask] = []
-    for old_index in ordered_indexes:
-        remapped_deps = sorted(
-            remap[dep]
-            for dep in dependencies_by_index[old_index]
-            if dep in remap
-        )
-        ordered.append(_copy_decomposed_task(tasks[old_index], dep_indices=remapped_deps))
-    return ordered
-
-
-def _decomposed_task_depends_on_index(
-    task: DecomposedTask,
-    dependency_index: int,
-    tasks: list[DecomposedTask],
-) -> bool:
-    if dependency_index < 0 or dependency_index >= len(tasks):
-        return False
-    task_to_index = {id(candidate): index for index, candidate in enumerate(tasks)}
-    start_index = task_to_index.get(id(task))
-    if start_index is None:
-        return False
-    seen: set[int] = set()
-    pending = [
-        dep
-        for dep in (task.dep_indices or [])
-        if isinstance(dep, int) and 0 <= dep < len(tasks)
+    # Keep unrelated sequential steps in their original order.
+    order = list(nx.lexicographical_topological_sort(graph))
+    position = {i: j for j, i in enumerate(order)}
+    return [
+        _copy_decomposed_task(tasks[i], dep_indices=sorted(position[dep] for dep in graph.predecessors(i)))
+        for i in order
     ]
-    while pending:
-        dep = pending.pop(0)
-        if dep in seen:
-            continue
-        if dep == dependency_index:
-            return True
-        seen.add(dep)
-        pending.extend(
-            parent_dep
-            for parent_dep in (tasks[dep].dep_indices or [])
-            if isinstance(parent_dep, int) and 0 <= parent_dep < len(tasks)
-        )
-    return False
 
 
 def _decomposed_task_has_artifact_producer_scope(task: DecomposedTask) -> bool:
-    return bool(set(str(tool or "").strip().lower() for tool in (task.tool_scope or [])) & _ARTIFACT_PRODUCER_TOOLS)
+    return bool(set(str(tool or "").strip().lower() for tool in (task.tool_scope or [])) & ARTIFACT_WRITERS)
 
 
 def _decomposed_task_has_artifact_source_scope(task: DecomposedTask) -> bool:
@@ -1217,7 +1079,7 @@ def _normalize_artifact_delivery_contract_tasks(
             artifact_role in {"deliverable", "deliver_receipt", "verify"}
             or metadata.get("requires_artifact_delivery")
             or metadata.get("required_artifact_kind")
-            or set(str(tool).lower() for tool in (task.tool_scope or [])) & _ARTIFACT_PRODUCER_TOOLS
+            or set(str(tool).lower() for tool in (task.tool_scope or [])) & ARTIFACT_WRITERS
         )
         if not is_artifact_task:
             normalized.append(task)
@@ -1305,29 +1167,22 @@ def _planner_plan_with_tasks(plan: DagPlan, tasks: list[DecomposedTask]) -> DagP
         tasks=tasks,
         needs_clarification=plan.needs_clarification,
         clarification_question=plan.clarification_question,
+        clarification_options=plan.clarification_options,
         routing_evidence=list(plan.routing_evidence or []),
         validation_errors=list(plan.validation_errors or []),
     )
 
 
 def _has_cycle(dependencies: list[list[int]]) -> bool:
-    visiting: set[int] = set()
-    visited: set[int] = set()
-
-    def visit(index: int) -> bool:
-        if index in visited:
-            return False
-        if index in visiting:
-            return True
-        visiting.add(index)
-        for dep in dependencies[index]:
-            if 0 <= dep < len(dependencies) and visit(dep):
-                return True
-        visiting.remove(index)
-        visited.add(index)
-        return False
-
-    return any(visit(index) for index in range(len(dependencies)))
+    sorter = TopologicalSorter({
+        index: [dep for dep in edges if 0 <= dep < len(dependencies)]
+        for index, edges in enumerate(dependencies)
+    })
+    try:
+        sorter.prepare()
+    except CycleError:
+        return True
+    return False
 
 
 __all__ = ["DagPlan", "TaskDecomposer", "DecomposedTask"]

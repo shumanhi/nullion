@@ -14,6 +14,10 @@ def coalesce_independent_reads(content, registry, *, principal_id=None):
             spec = registry.get_spec(block.get('name'))
         except (AttributeError, KeyError, TypeError):
             return None
+        # A forbidden destination must not deny a separate supplied page.
+        scope = getattr(registry, "turn_tool_scope_decision", None)
+        if block.get("name") == "browser_read_pages" and getattr(scope, "public_source_scope", None) == "supplied_only":
+            return None
         contract = getattr(spec, 'independent_batch', ())
         if (not isinstance(contract, tuple) or len(contract) != 2
                 or spec.side_effect_class != ToolSideEffectClass.READ

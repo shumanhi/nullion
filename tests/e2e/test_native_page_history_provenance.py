@@ -18,7 +18,7 @@ def test_large_native_page_read_retains_facts_without_research_replay(tmp_path,m
     from nullion.plugins.browser_plugin import register_browser_tools
     from nullion.preferences import save_preferences
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate,text,call
-    from tests.workflow_provider_protocol import workflow_provider_reply
+    from tests.workflow_provider_protocol import shown_pages, workflow_provider_reply
     from tests.e2e.live_public_followup_assertions import assert_public_followup_outcome
     from nullion.startup_maintenance import _compact_tool_output
     runtime=isolate(tmp_path,monkeypatch);save_preferences({'outbound_request_mode':'allow_all'})
@@ -74,21 +74,20 @@ def test_large_native_page_read_retains_facts_without_research_replay(tmp_path,m
                 return call('present_research_answer', {
                     'answer':late_fact+'\n会場のアクセシビリティは掲載されていません。\n'+base+'/listing',
                     'outcome_updates':[{'id':'selected','status':'verified','evidence':[{
-                        'invocation_id':read['invocation_id'],'json_pointer':'/documents/0/text',
-                        'value':late_fact,'text_match':'unique_substring'}]},
+                        'evidence_ref':document['complete_text_evidence_ref'], 'quote':late_fact}]},
                         {'id':'accessibility','status':'verified','evidence':[
-                            {'invocation_id':read['invocation_id'],'json_pointer':'/documents/0/url',
-                             'value':document['url']},
-                            {'invocation_id':read['invocation_id'],'json_pointer':'/documents/0/truncated',
-                             'value':False}]}]})
+                            {'evidence_ref':document['opened_source_evidence_ref']},
+                            {'evidence_ref':document['complete_text_evidence_ref'], 'quote':None}]}]})
             if read_kind=='detail':
-                payload = next(json.JSONDecoder().raw_decode(block['content'][0]['text'])[0]
-                    for message in reversed(kw['messages']) for block in message.get('content', [])
-                    if isinstance(block, dict) and block.get('tool_use_id')=='browser_read_pages-id')
-                return call('present_research_answer', {'answer':heading+'\n'+url,'outcome_updates':[
-                    {'id':'selected','status':'verified','evidence':[{
-                        'invocation_id':payload['invocation_id'],'json_pointer':'/details/0/title','value':heading,
-                    }]},
+                assert all(block.get('type') != 'tool_result'
+                           for message in kw['messages'] for block in message.get('content', []))
+                pages = shown_pages(kw)
+                assert [page.split('\n', 2)[1] for page in pages.values()] == ['url: ' + base + path for path in paths]
+                assert all(heading in page for page in pages.values())
+                selected = next(iter(pages))
+                return call('present_research_answer', {'answer': f'{heading} [{selected}]', 'outcomes': [
+                    {'id': 'selected', 'complete': True, 'evidence': [{'page': selected, 'quote': heading}]},
+                    {'id': 'source', 'complete': True, 'evidence': [{'page': selected}]},
                 ]})
             return text('照明 37 / Lámpara 37 — 988\n'+url)
     model=Model();registry=ToolRegistry();register_browser_tools(registry,model_client_getter=lambda:model)
@@ -137,7 +136,7 @@ def test_large_native_page_read_retains_facts_without_research_replay(tmp_path,m
 
 
 @pytest.mark.parametrize(('read_tool', 'invalid_citation'), [
-    ('browser_extract_text', False), ('browser_extract_text', True), ('browser_snapshot', True),
+    ('browser_extract_text', False), ('browser_extract_text', True), ('browser_snapshot', True), ('browser_snapshot', False),
 ])
 def test_code_mode_scoped_read_remains_visible_through_citation_repair(tmp_path, monkeypatch, read_tool, invalid_citation):
     from fastapi.testclient import TestClient
@@ -166,7 +165,9 @@ def test_code_mode_scoped_read_remains_visible_through_citation_repair(tmp_path,
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.end_headers()
-            self.wfile.write(f'<main id="observations"><p>{observed}</p></main>'.encode())
+            body = (f'<div role="status"><span>{observed}</span></div>' if read_tool == 'browser_snapshot'
+                    else f'<p>{observed}</p>')
+            self.wfile.write(f'<main id="observations">{body}</main>'.encode())
 
         def log_message(self, *args):
             pass
@@ -202,7 +203,7 @@ def test_code_mode_scoped_read_remains_visible_through_citation_repair(tmp_path,
                 assert reference['observed_text'] == observed
                 self.saw_native_reference = True
                 self.evidence = {'evidence_ref': 'E0000000000000000' if invalid_citation else reference['evidence_ref']}
-            assert self.phase == 3 or (invalid_citation and self.phase == 4)
+            assert self.phase == 3
             return call('present_research_answer', {'answer': observed, 'outcome_updates': [
                 {'id': 'seats', 'status': 'verified', 'evidence': [self.evidence]}]})
 
@@ -219,7 +220,14 @@ def test_code_mode_scoped_read_remains_visible_through_citation_repair(tmp_path,
             assert turn['response_fulfilled'] is not invalid_citation
             assert sum(r['tool_name'] == read_tool for r in turn['tool_results']) == 1
             assert hits == ['/show'] and model.saw_native_reference
-            assert model.phase == (4 if invalid_citation else 3)
+            assert model.phase == 3
+            rejections = runtime.store.list_recent_conversation_events(
+                conversation, event_type='conversation.research_citation_rejected')
+            if invalid_citation:
+                [rejection] = rejections
+                assert rejection['resolution'] == 'published_grounded_partial'
+            else:
+                assert not rejections
     finally:
         registry.run_cleanup_hooks()
         site.shutdown()

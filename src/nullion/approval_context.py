@@ -32,6 +32,10 @@ def _channel_from_principal(principal_id: str | None) -> tuple[str | None, str |
     principal = _string_value(principal_id)
     if principal is None:
         return None, None
+    from nullion.users import parse_messaging_chat
+
+    if (chat := parse_messaging_chat(principal)) is not None:
+        return chat.channel, chat.target_id
     channel, separator, target = principal.partition(":")
     if separator:
         channel = channel.strip().lower()
@@ -39,6 +43,16 @@ def _channel_from_principal(principal_id: str | None) -> tuple[str | None, str |
         if channel:
             return channel, target
     return None, None
+
+
+def approval_belongs_to_conversation(store: object, approval: object, conversation_id: str | None) -> bool:
+    """Return whether this conversation made the request. A request without a known origin belongs to none."""
+    if approval is None or not conversation_id:
+        return False
+    if getattr(approval, "requested_by", None) == conversation_id:
+        return True
+    suspended = store.get_suspended_turn(approval.approval_id)
+    return getattr(suspended, "conversation_id", None) == conversation_id
 
 
 def build_trigger_flow_context(

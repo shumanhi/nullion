@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from nullion import chat_operator as shared_chat
 
 from nullion import web_app
 from nullion.approvals import TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND, create_approval_request
@@ -50,8 +51,6 @@ def test_web_plain_reply_delivery_does_not_classify_attachment_format(tmp_path, 
         def run_turn(self, **kwargs):
             return SimpleNamespace(final_text="42", tool_results=[], artifacts=[], suspended_for_approval=False, reached_iteration_limit=False)
 
-    monkeypatch.setattr(web_app, "_schedule_web_builder_reflection", lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, "_schedule_web_no_tool_memory_capture", lambda *args, **kwargs: None)
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     app = web_app.create_app(runtime, orchestrator=Orchestrator(), registry=ToolRegistry(filesystem_allowed_roots=[tmp_path]))
     with TestClient(app) as client:
@@ -248,7 +247,9 @@ def test_scheduled_task_registry_bypasses_ordinary_turn_tool_scoping() -> None:
 
     registry = ScheduledRegistry()
 
-    selected = web_app._turn_tool_registry_for_evidence(
+    from nullion.turn_context_policy import turn_tool_registry_for_evidence
+
+    selected = turn_tool_registry_for_evidence(
         registry,
         evidence=SimpleNamespace(),
         model_client=object(),
@@ -280,185 +281,43 @@ def _wait_for_checkpoints(runtime: FakeRuntime, expected: int, *, timeout: float
         time.sleep(0.01)
 
 
-def test_web_stable_context_history_prefix_is_cached(monkeypatch) -> None:
-    from nullion import builder_capabilities, config, connections, runtime_config, system_context, web_research_policy
-    from nullion import skill_pack_installer
+def test_web_uses_shared_system_cache_and_invalidates_only_on_changes(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from nullion import chat_operator, system_context, runtime_cache
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
 
-    class Registry:
-        version = 1
+    db = tmp_path / "runtime.db"
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    monkeypatch.setenv("NULLION_CHECKPOINT_PATH", str(db))
+    runtime = bootstrap_persistent_runtime(db)
+    registry = ToolRegistry()
+    current = SimpleNamespace(enabled_skill_packs=(), web_access_enabled=True)
+    monkeypatch.setattr(chat_operator, "_load_settings_if_available", lambda: current)
+    snapshot = system_context.build_system_context_snapshot
+    calls = []
 
-        def list_tool_definitions(self):
-            return [
-                {
-                    "name": f"tool_{self.version}",
-                    "description": "demo",
-                    "capability_tags": [],
-                    "side_effect_class": "read",
-                    "risk_level": "low",
-                    "requires_approval": False,
-                }
-            ]
+    def build(**kwargs):
+        calls.append(True)
+        return snapshot(**kwargs)
 
-    calls = {
-        "snapshot": 0,
-        "config": 0,
-        "connections": 0,
-        "skills": 0,
-        "index": 0,
-        "research": 0,
-        "dependencies": 0,
-    }
-
-    def fake_snapshot(**kwargs):  # noqa: ANN003
-        calls["snapshot"] += 1
-        return object()
-
-    def fake_config(**kwargs):  # noqa: ANN003
-        calls["config"] += 1
-        return "Runtime config"
-
-    def fake_connections(**kwargs):  # noqa: ANN003
-        calls["connections"] += 1
-        return f"Connections {kwargs['principal_id']}"
-
-    def fake_skills(enabled):  # noqa: ANN001
-        calls["skills"] += 1
-        return "Skill packs " + ",".join(enabled)
-
-    def fake_index(enabled, **kwargs):  # noqa: ANN001, ANN003
-        calls["index"] += 1
-        return "Skill index " + ",".join(enabled)
-
-    def fake_research(**kwargs):  # noqa: ANN003
-        calls["research"] += 1
-        return "Web research"
-
-    def fake_dependencies(runtime):  # noqa: ANN001
-        calls["dependencies"] += 1
-        return "Dependencies"
-
-    monkeypatch.setattr(system_context, "build_system_context_snapshot", fake_snapshot)
-    monkeypatch.setattr(system_context, "format_system_context_for_prompt", lambda snapshot: "Capabilities")
-    monkeypatch.setattr(runtime_config, "format_runtime_config_for_prompt", fake_config)
-    monkeypatch.setattr(connections, "format_workspace_connections_for_prompt", fake_connections)
-    monkeypatch.setattr(skill_pack_installer, "format_compact_enabled_skill_packs_for_prompt", fake_skills)
-    monkeypatch.setattr(skill_pack_installer, "format_cached_enabled_skill_pack_index_for_prompt", fake_index)
-    monkeypatch.setattr(web_research_policy, "format_web_research_guidance", fake_research)
-    monkeypatch.setattr(builder_capabilities, "format_installed_dependency_context", fake_dependencies)
-    monkeypatch.setattr(
-        config,
-        "load_settings",
-        lambda: SimpleNamespace(
-            enabled_plugins=(),
-            provider_bindings=(),
-            enabled_skill_packs=("local/demo",),
-            workspace_root="",
-            allowed_roots=(),
-            web_session_allow_duration="session",
-            model=SimpleNamespace(
-                provider="codex",
-                openai_base_url="",
-                openai_model="gpt-5",
-                reasoning_effort="low",
-                openai_api_key=None,
-                codex_refresh_token="token",
-                anthropic_api_key=None,
-                anthropic_model="",
-            ),
-        ),
-    )
-    monkeypatch.setattr(web_app, "tool_registry_allows_connector_context", lambda registry: True)
-    monkeypatch.setattr(web_app, "tool_registry_allows_skill_pack_context", lambda registry: True)
-    monkeypatch.setattr(web_app, "tool_registry_allows_skill_pack_prompt_context", lambda registry: False)
-    monkeypatch.setattr(web_app, "skill_pack_access_prompt", lambda enabled, principal_id: "Skill access")
-    monkeypatch.setattr(web_app, "_web_prompt_env_signature", lambda: ())
-    monkeypatch.setattr(web_app, "_web_context_file_signatures", lambda: ())
-    monkeypatch.setattr(web_app, "_web_enabled_skill_pack_signature", lambda enabled: tuple(enabled))
-    monkeypatch.setattr(
-        web_app,
-        "active_connector_provider_context_snapshot",
-        lambda: (
-            {
-                "provider_id": "custom_connector_provider",
-                "display_name": "Example API Gateway",
-                "permission_mode": "write",
-                "structured_tools": ("connector_request",),
-                "skill_pack_id": "example/api-gateway-skill",
-                "active_app_ids": ("example-drive",),
-                "reference_path_count": 1,
-                "reference_paths_sample": ("references/example-drive/README.md",),
-            },
-        ),
-    )
-
-    runtime = FakeRuntime()
-    orchestrator = SimpleNamespace(model_client=SimpleNamespace(model="gpt-5", provider="codex"))
-    registry = Registry()
-
+    monkeypatch.setattr(system_context, "build_system_context_snapshot", build)
+    prompt = lambda: chat_operator._chat_capability_inventory_prompt(runtime, tool_registry=registry)
     try:
-        web_app._clear_web_stable_context_cache()
-        first = web_app._web_stable_context_history_prefix(
-            runtime=runtime,
-            principal_id="web:cache",
-            turn_orchestrator=orchestrator,
-            turn_tool_registry=registry,
-        )
-        second = web_app._web_stable_context_history_prefix(
-            runtime=runtime,
-            principal_id="web:cache",
-            turn_orchestrator=orchestrator,
-            turn_tool_registry=registry,
-        )
-        assert first == second
-        assert first is not second
-        prompt_text = json.dumps(first, default=str)
-        assert "Associated connector skill context:" in prompt_text
-        assert "active_app_ids=[example-drive]" in prompt_text
-        assert "Builder can create or save a reusable skill or connector workflow" in prompt_text
-        assert calls == {
-            "snapshot": 1,
-            "config": 1,
-            "connections": 1,
-            "skills": 0,
-            "index": 1,
-            "research": 1,
-            "dependencies": 1,
-        }
-
-        registry.version = 2
-        web_app._web_stable_context_history_prefix(
-            runtime=runtime,
-            principal_id="web:cache",
-            turn_orchestrator=orchestrator,
-            turn_tool_registry=registry,
-        )
-        assert calls["snapshot"] == 2
-
-        web_app._clear_web_stable_context_cache(reason="test")
-        web_app._web_stable_context_history_prefix(
-            runtime=runtime,
-            principal_id="web:cache",
-            turn_orchestrator=orchestrator,
-            turn_tool_registry=registry,
-        )
-        assert calls["snapshot"] == 3
+        first = prompt()
+        assert first and first == prompt()
+        runtime_cache.clear_hot_cache()
+        assert first == prompt() and len(calls) == 1
+        current.web_access_enabled = False
+        prompt()
+        current.enabled_skill_packs = ("更新",)
+        prompt()
+        assert len(calls) == 3
+        web_app._clear_web_stable_context_cache(reason="settings")
+        prompt()
+        assert len(calls) == 4
     finally:
         web_app._clear_web_stable_context_cache()
-
-
-def test_web_stable_context_file_signature_excludes_runtime_db(monkeypatch, tmp_path) -> None:
-    home = tmp_path / "home"
-    home.mkdir()
-    for name in (".env", "credentials.json", "runtime.db", "connections.json", "users.json"):
-        (home / name).write_text("x", encoding="utf-8")
-
-    monkeypatch.setenv("NULLION_HOME", str(home))
-    monkeypatch.delenv("NULLION_ENV_FILE", raising=False)
-
-    signed_paths = {Path(path).name for path, _mtime, _size in web_app._web_context_file_signatures()}
-
-    assert {".env", "credentials.json", "connections.json", "users.json"}.issubset(signed_paths)
-    assert "runtime.db" not in signed_paths
 
 
 def test_basic_web_app_helpers_cover_edge_shapes(monkeypatch, tmp_path) -> None:
@@ -484,7 +343,7 @@ def test_basic_web_app_helpers_cover_edge_shapes(monkeypatch, tmp_path) -> None:
         creds={"provider": "codex", "api_key": "stored-access"},
         stored_keys={"codex": "stored-key"},
     )
-    assert provider == "codex"
+    assert provider == "openai"
     assert token == "env-refresh"
 
 
@@ -920,6 +779,12 @@ def test_manual_cron_run_uses_job_workspace_memory_without_reinforcing(monkeypat
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolInvocation, ToolRegistry
 
+    from nullion import users
+
+    monkeypatch.setattr(users, "_USERS_PATH", tmp_path / "users.json")
+    users.save_user_registry(users.UserRegistry(True, [users.NullionUser(
+        "ops", "Ops", role="member", workspace_id="workspace_ops", messaging_channel="telegram",
+        telegram_chat_id="201")]))
     job = crons.CronJob(
         id="cron-workspace",
         name="Workspace watcher",
@@ -976,7 +841,7 @@ def test_manual_cron_run_uses_job_workspace_memory_without_reinforcing(monkeypat
     assert result.status == "completed"
     assert completed.wait(2)
     assert captured["conversation_id"] == "web:operator"
-    assert captured["principal_id"] == "web:operator"
+    assert captured["principal_id"] == "user:ops"
     assert "Scheduled task" in captured["user_message"]
     flow_context = captured["tool_flow_context"]
     assert flow_context["scheduled_task_run"] is True
@@ -1062,7 +927,6 @@ def test_manual_web_cron_run_targets_originating_web_conversation(monkeypatch, t
 def test_web_app_publishes_registry_for_tools_operator_command(tmp_path) -> None:
     from nullion.operator_commands import handle_operator_command
     from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     registry = ToolRegistry()
@@ -1270,7 +1134,7 @@ def test_chat_media_hydration_and_artifact_notice(monkeypatch, tmp_path) -> None
     existing.write_text("x", encoding="utf-8")
     missing = tmp_path / "missing.png"
 
-    def fake_descriptors(runtime, paths, *, principal_id=None):
+    def fake_descriptors(runtime, paths, *, principal_id=None, verified_digests=None, requested_extensions=()):
         return [{"path": str(existing), "url": "/api/artifacts/id"}] if str(existing) in paths else []
 
     monkeypatch.setattr(web_app, "_web_artifact_descriptors", fake_descriptors)
@@ -1546,8 +1410,8 @@ def test_web_fetch_attachment_helpers(monkeypatch, tmp_path) -> None:
     assert web_app._requested_web_attachment_extension("fetch https://example.com") is None
     assert web_app._requested_web_attachment_extension("send example.com") is None
     assert web_app._requested_web_attachment_extension("hello") is None
-    assert web_app._latest_completed_web_tool_result([failed, completed], tool_name="web_fetch") is completed
-    assert web_app._latest_completed_web_tool_result([failed], tool_name="web_fetch") is None
+    assert shared_chat._latest_completed_tool_result([failed, completed], tool_name="web_fetch") is completed
+    assert shared_chat._latest_completed_tool_result([failed], tool_name="web_fetch") is None
     assert web_app._web_fetch_body_for_attachment(completed, extension=".txt").startswith("<html")
     assert web_app._web_fetch_body_for_attachment(
         ToolResult(invocation_id="3", tool_name="web_fetch", status="completed", output={"html": "<p>x</p>"}),
@@ -3595,15 +3459,15 @@ def test_web_response_fulfillment_defers_scheduler_future_media_requirements(tmp
                 tool_name="request_tool_scope",
                 status="completed",
                 output={
-                    "artifact_extensions": [".xlsx", ".pdf"],
-                    "embedded_media_artifact_extensions": [".xlsx"],
+                    "artifact_extensions": [],
+                    "embedded_media_artifact_extensions": [],
                 },
             ),
             ToolResult(
                 invocation_id="cron-1",
                 tool_name="create_cron",
                 status="completed",
-                output={"message": "Cron created."},
+                output={"message": "Cron created.", "artifact_delivery_options": {"artifact_deliverables": [{"extension": ".pdf"}, {"extension": ".xlsx"}]}},
             ),
         ],
         required_attachment_extensions=(".xlsx", ".pdf"),
@@ -3788,10 +3652,14 @@ def test_reporting_doctor_and_chat_service_helpers(monkeypatch) -> None:
     assert web_app._chat_service_configured_from_env("discord") == (True, "Configured")
     monkeypatch.delenv("NULLION_DISCORD_BOT_TOKEN", raising=False)
     assert web_app._chat_service_configured_from_env("discord") == (False, "Needs token")
-    monkeypatch.setattr(web_app, "_launchd_status_for_labels", lambda labels: (None, None))
-    monkeypatch.setattr(web_app, "_process_running_for_command", lambda command: command == "nullion-slack")
-    services = web_app._chat_services_status_payload()
-    assert {service["name"]: service["state"] for service in services}["slack"] == "live"
+    from nullion import recovery
+    monkeypatch.setattr(recovery.service_control, "launchd_available", lambda: False)
+    monkeypatch.setattr(recovery, "_process_running", lambda command: command == "nullion-slack")
+    # On a Mac, a process name alone does not prove which install is running.
+    for platform, state in (("linux", "live"), ("darwin", "attention")):
+        monkeypatch.setattr(recovery, "sys", SimpleNamespace(platform=platform))
+        services = web_app._chat_services_status_payload()
+        assert {service["name"]: service["state"] for service in services}["slack"] == state
 
 
 def test_message_history_error_and_activity_helpers(monkeypatch) -> None:
@@ -3920,27 +3788,15 @@ def test_message_history_error_and_activity_helpers(monkeypatch) -> None:
         SimpleNamespace(turn=SimpleNamespace(parent_turn_id="turn-0", disposition="independent")),
         connector_registry,
     ) == 8
-    assert not web_app._should_schedule_web_no_tool_memory_capture(
-        owner="workspace:workspace_admin",
-        user_message="[Scheduled task: Hidden] internal cron prompt",
-        tool_results=[],
-    )
-    web_app._WEB_NO_TOOL_MEMORY_CAPTURE_LAST.clear()
     monkeypatch.setenv("NULLION_MEMORY_ENABLED", "true")
     monkeypatch.setenv("NULLION_MEMORY_NO_TOOL_CAPTURE_ENABLED", "true")
-    monkeypatch.delenv("NULLION_MEMORY_NO_TOOL_MIN_INTERVAL_SECONDS", raising=False)
-    assert web_app._should_schedule_web_no_tool_memory_capture(
-        owner="workspace:workspace_admin",
-        user_message="durable preference should be considered",
-        tool_results=[],
-        rate_limit_key="memory-test",
-    )
-    assert web_app._should_schedule_web_no_tool_memory_capture(
-        owner="workspace:workspace_admin",
-        user_message="another durable preference should also be considered",
-        tool_results=[],
-        rate_limit_key="memory-test",
-    )
+    skipped = []
+    from nullion import builder_memory
+    monkeypatch.setattr(builder_memory, "record_turn_memory_capture_event", lambda *args, **kw: skipped.append(kw))
+    for prompt in ("[Scheduled task: Hidden] internal cron prompt", "設定は定期的に確認してほしいと伝えた", "Los informes siempre en español"):
+        shared_chat._schedule_chat_turn_memory_capture(runtime, None, owner="workspace:workspace_admin",
+            user_message=prompt, assistant_reply=None)
+    assert len(skipped) == 2
     assert "Historical, timestamped tool outcomes" in web_app._recent_web_tool_context_prompt(runtime, "conv")
     assert web_app._recent_web_tool_context_prompt(SimpleNamespace(store=None), "conv") is None
     assert web_app._recent_web_tool_context_prompt(SimpleNamespace(store=FakeStore()), "conv") is None
@@ -3966,15 +3822,12 @@ def test_message_history_error_and_activity_helpers(monkeypatch) -> None:
     assert web_app._web_tool_result_detail(ToolResult("10", "list_crons", "completed", {"crons": [{"task": "private"}]})) == "1 scheduled task"
 
     emitted: list[dict[str, str]] = []
-    web_app._emit_activity(None, "none", "None")
-    web_app._emit_activity(emitted.append, "x", "Label", "done", "detail")
-    web_app._emit_skill_usage_activity(emitted.append, ["Skill A"])
-    web_app._emit_skill_usage_activity(emitted.append, [])
-    web_app._emit_activity(lambda event: (_ for _ in ()).throw(RuntimeError("boom")), "x", "Label")
-    assert emitted[0]["detail"] == "detail"
+    shared_chat._emit_skill_usage_activity(emitted.append, ["Skill A", "Skill A"])
+    shared_chat._emit_skill_usage_activity(emitted.append, [])
+    assert len(emitted) == 1 and tuple(emitted[0]["skill_titles"]) == ("Skill A",)
     assert emitted[-1]["id"] == "skill"
-    assert web_app._mini_agent_activity_detail(SimpleNamespace(task_status_detail="ready"), 2) == "ready"
-    assert isinstance(web_app._mini_agent_activity_detail(SimpleNamespace(task_titles=["A", "B"]), 2), str)
+    assert shared_chat._mini_agent_activity_detail(SimpleNamespace(task_status_detail="ready"), 2) == "ready"
+    assert isinstance(shared_chat._mini_agent_activity_detail(SimpleNamespace(task_titles=["A", "B"]), 2), str)
 
 
 def test_web_visible_text_sanitizes_raw_browser_extract_dump() -> None:
@@ -4001,8 +3854,8 @@ def test_web_visible_text_sanitizes_raw_browser_extract_dump() -> None:
 
     assert "Skip to main content" not in visible
     assert "Back to Top" not in visible
-    assert "- Buena Vista Social Club: from $63.20" in visible
-    assert "- Hamilton: from $152.32" in visible
+    assert "couldn’t assemble the requested findings" in visible
+    assert "from $63.20" not in visible
 
 
 def test_web_visible_text_withholds_short_browser_ui_dump() -> None:
@@ -4036,8 +3889,43 @@ def test_web_visible_text_withholds_short_browser_ui_dump() -> None:
         }
     )
 
-    assert visible == raw_text
-    assert "Live-search blocker" not in visible
+    assert "couldn’t assemble the requested findings" in visible
+    assert "Add destination" not in visible
+
+
+def test_scoped_browser_extract_keeps_verified_multiline_answer():
+    rendered = "受付時間 09:00–17:00\n入場料 800円"
+    page = ToolResult("capture", "browser_extract_text", "completed", {
+        "result_kind": "browser_rendered_text", "rendered_text_verified": True, "length": len(rendered),
+        "selector": "#admission", "page_url": "https://museum.test/admission", "text": rendered,
+    })
+    visible = web_app._web_http_visible_text({
+        "text": rendered, "_delivery_user_message": "入場料と受付時間は？", "_delivery_tool_results": [page],
+    })
+    assert visible == rendered
+
+
+def test_raw_browser_extract_cannot_publish_an_unrelated_rejected_record():
+    raw = "Inicio de la página\nExposiciones disponibles\nPie de página"
+    rejected = "Otra oferta"
+    from nullion.response_sanitizer import sanitize_user_visible_reply
+    receipts = [
+        ToolResult("earlier", "browser_extract_items", "completed", {
+            "session_id": "first", "page_url": "https://museum.test/earlier",
+            "items": [{"title": rejected, "url": "https://museum.test/earlier/item", "price": "$75"}],
+            "source_record_collections": [{"path": ["items"], "identity_fields": ["title", "url"]}],
+        }),
+        ToolResult("assert", "browser_assert_page_state", "failed", {
+            "session_id": "first", "page_url": "https://museum.test/earlier",
+            "forbidden_found": [rejected],
+        }),
+        ToolResult("current", "browser_extract_text", "completed", {
+            "session_id": "next", "page_url": "https://museum.test/current", "text": raw,
+        }),
+    ]
+    visible = sanitize_user_visible_reply(user_message="¿Qué exposiciones hay?", reply=raw, tool_results=receipts)
+    assert "couldn’t assemble the requested findings" in visible
+    assert rejected not in visible and raw not in visible
 
 
 def test_web_agent_turn_budget_uses_browser_baseline_for_browser_scope(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4349,63 +4237,26 @@ def test_manual_web_cron_ignores_multi_task_preview_and_stays_single_agent(tmp_p
 
 
 
-def test_web_attachment_extension_preflight_uses_literal_evidence_without_model(monkeypatch) -> None:
-    calls: list[object | None] = []
+@pytest.mark.parametrize(("message", "expected"), [
+    ("資料.pdf", ".pdf"), ("/Users/example/Downloads/file.pdf", None), ("quick hello", None), ("hola", None),
+])
+def test_web_shared_attachment_preflight_uses_literal_evidence_without_model(message, expected):
+    class NeverCall:
+        def create(self, **kwargs):
+            pytest.fail("ordinary preflight must not call a classifier")
+    assert shared_chat._requested_attachment_extension(message, model_client=NeverCall()) == expected
 
-    def fake_plan_attachment_format(text, *, model_client=None):  # noqa: ANN001
+
+def test_web_attachment_extension_preflight_accepts_structured_planning(monkeypatch):
+    model = object()
+    calls = []
+    def plan(text, *, model_client=None):
         calls.append(model_client)
-        return SimpleNamespace(extension=".pdf" if model_client is None else ".xlsx")
-
-    monkeypatch.delenv("NULLION_WEB_ATTACHMENT_FORMAT_MODEL_PLANNING_ENABLED", raising=False)
-    monkeypatch.setattr(web_app, "plan_attachment_format", fake_plan_attachment_format)
-
-    assert web_app._requested_web_turn_attachment_extension("artifact.pdf", model_client=object()) == ".pdf"
-    assert web_app._requested_web_turn_attachment_extension("/Users/example/Downloads/file.pdf", model_client=object()) is None
-    assert calls == [None]
-
-
-def test_web_attachment_extension_preflight_does_not_model_plan_for_plain_text(monkeypatch) -> None:
-    calls: list[object | None] = []
-    model_client = object()
-
-    def fake_plan_attachment_format(text, *, model_client=None):  # noqa: ANN001
-        calls.append(model_client)
-        if model_client is None:
-            return SimpleNamespace(extension=None)
-        return SimpleNamespace(extension=f".{str(text or '').split()[-1]}")
-
-    monkeypatch.setenv("NULLION_WEB_ATTACHMENT_FORMAT_MODEL_PLANNING_ENABLED", "true")
-    monkeypatch.setattr(web_app, "plan_attachment_format", fake_plan_attachment_format)
-
-    assert web_app._requested_web_turn_attachment_extension("quick hello", model_client=model_client, allow_model_planning=True) is None
-    assert web_app._requested_web_turn_attachment_extension("create pdf", model_client=model_client, allow_model_planning=True) == ".pdf"
-    assert web_app._requested_web_turn_attachment_extension(
-        "quick hello",
-        model_client=model_client,
-        allow_model_planning=True,
-        require_attachment_token_for_model_planning=False,
-    ) == ".hello"
-    assert calls == [None, None, model_client, None, model_client]
-
-
-def test_web_attachment_extension_preflight_allows_structured_url_signal(monkeypatch) -> None:
-    calls: list[object | None] = []
-    model_client = object()
-
-    def fake_plan_attachment_format(text, *, model_client=None):  # noqa: ANN001
-        calls.append(model_client)
-        if model_client is None:
-            return SimpleNamespace(extension=None)
         return SimpleNamespace(extension=".xlsx")
-
-    monkeypatch.setattr(web_app, "plan_attachment_format", fake_plan_attachment_format)
-
-    assert web_app._requested_web_turn_attachment_extension(
-        "Build the requested sheet from https://example.test/catalog",
-        model_client=model_client,
-        allow_model_planning=True,
-    ) == ".xlsx"
-    assert calls == [None, model_client]
+    monkeypatch.setattr(shared_chat, "plan_attachment_format", plan)
+    assert shared_chat._requested_attachment_extension(
+        "https://example.test/catalog", model_client=model, allow_model_planning=True) == ".xlsx"
+    assert calls == [model]
 
 
 def test_web_turn_skip_tool_scope_decision_uses_structured_evidence_only(monkeypatch) -> None:
@@ -4416,7 +4267,7 @@ def test_web_turn_skip_tool_scope_decision_uses_structured_evidence_only(monkeyp
         context_linked=False,
     )
 
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         config_action=None,
         allow_mini_agents=False,
@@ -4425,7 +4276,7 @@ def test_web_turn_skip_tool_scope_decision_uses_structured_evidence_only(monkeyp
     ) is True
 
     monkeypatch.setenv("NULLION_WEB_TOOL_SCOPE_DECISION_ENABLED", "false")
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         config_action=None,
         allow_mini_agents=False,
@@ -4442,7 +4293,7 @@ def test_web_turn_skip_tool_scope_decision_rejects_structured_turns() -> None:
         context_linked=False,
     )
 
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         config_action=None,
         allow_mini_agents=False,
@@ -4459,8 +4310,8 @@ def test_web_turn_skip_tool_scope_decision_does_not_branch_on_arbitrary_prompt_s
         context_linked=False,
     )
 
-    assert "user_message" in inspect.signature(web_app._web_turn_skip_tool_scope_decision).parameters
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert "user_message" in inspect.signature(shared_chat._messaging_turn_skip_tool_scope_decision).parameters
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         user_message="ordinary unmatched prompt",
         config_action=None,
@@ -4485,7 +4336,7 @@ def test_web_turn_skip_tool_scope_decision_uses_cached_active_connector_app_ids(
         lambda *args, **kwargs: ({"active_app_ids": ("example-drive",)},),
     )
 
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         user_message="acceso a example-drive?",
         config_action=None,
@@ -4504,28 +4355,28 @@ def test_web_turn_skip_tool_scope_decision_uses_overrides() -> None:
     )
     dispatch_context = SimpleNamespace(dependency_turn_ids=["previous-turn"])
 
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         config_action="set_config",
         allow_mini_agents=False,
         force_mini_agent_dispatch=False,
         turn_dispatch_decision=None,
     ) is False
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         config_action=None,
         allow_mini_agents=True,
         force_mini_agent_dispatch=False,
         turn_dispatch_decision=None,
     ) is False
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         config_action=None,
         allow_mini_agents=False,
         force_mini_agent_dispatch=True,
         turn_dispatch_decision=None,
     ) is False
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         user_message="hi",
         config_action=None,
@@ -4689,7 +4540,6 @@ def test_web_task_frame_finish_falls_back_to_active_frame() -> None:
 
 
 def test_web_task_frame_finish_writes_terminal_state_to_checkpoint(tmp_path, monkeypatch) -> None:
-    import json
     import sqlite3
 
     from nullion.runtime import bootstrap_persistent_runtime
@@ -4815,14 +4665,14 @@ def test_web_interactive_fast_profile_uses_low_reasoning_for_lightweight_turn(mo
     monkeypatch.delenv("NULLION_WEB_INTERACTIVE_FAST_MODEL", raising=False)
     monkeypatch.setenv("NULLION_WEB_INTERACTIVE_FAST_REASONING_EFFORT", "low")
 
-    assert web_app._web_turn_fast_profile_candidate(
+    assert shared_chat._messaging_turn_fast_profile_candidate(
         evidence=evidence,
         config_action=None,
         allow_mini_agents=False,
         force_mini_agent_dispatch=False,
         turn_dispatch_decision=None,
     )
-    profiled = web_app._orchestrator_with_interactive_fast_profile(
+    profiled = shared_chat._orchestrator_with_interactive_fast_profile(
         orchestrator,
         enabled=True,
         tool_registry=registry,
@@ -4846,7 +4696,7 @@ def test_web_interactive_fast_profile_ignores_active_connector_inventory_for_pla
         lambda: (_ for _ in ()).throw(AssertionError("plain turns must not load connector inventory")),
     )
 
-    assert web_app._web_turn_fast_profile_candidate(
+    assert shared_chat._messaging_turn_fast_profile_candidate(
         evidence=evidence,
         user_message="hi",
         config_action=None,
@@ -4854,7 +4704,7 @@ def test_web_interactive_fast_profile_ignores_active_connector_inventory_for_pla
         force_mini_agent_dispatch=False,
         turn_dispatch_decision=None,
     )
-    assert web_app._web_turn_skip_tool_scope_decision(
+    assert shared_chat._messaging_turn_skip_tool_scope_decision(
         evidence=evidence,
         user_message="hi",
         config_action=None,
@@ -4884,7 +4734,7 @@ def test_web_interactive_fast_profile_stays_on_full_client_for_special_tool_plan
     )
     orchestrator = AgentOrchestrator(model_client=Client())
 
-    assert web_app._orchestrator_with_interactive_fast_profile(
+    assert shared_chat._orchestrator_with_interactive_fast_profile(
         orchestrator,
         enabled=True,
         tool_registry=registry,
@@ -5409,27 +5259,21 @@ def test_suspended_turn_config_feature_and_credentials_helpers(monkeypatch, tmp_
         browser_patch.setenv("NULLION_BROWSER_PREFERRED", "brave")
         assert web_app._resolve_browser_backend() == "auto"
 
-    monkeypatch.delenv("NULLION_MODEL_PROVIDER", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("NULLION_OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    assert web_app._env_model_provider_configured() is False
-    monkeypatch.setenv("NULLION_MODEL_PROVIDER", "openai")
-    assert web_app._env_model_provider_configured() is True
-    monkeypatch.setattr(web_app, "_build_openai_client", lambda: "openai-client")
-    monkeypatch.setattr(web_app, "_build_anthropic_client", lambda: "anthropic-client")
-    assert web_app._build_model_client_from_env() == "openai-client"
-    monkeypatch.setenv("NULLION_MODEL_PROVIDER", "anthropic")
-    assert web_app._build_model_client_from_env() == "anthropic-client"
-    monkeypatch.delenv("NULLION_MODEL_PROVIDER", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("NULLION_OPENAI_API_KEY", "sk-nullion")
-    assert web_app._env_model_provider_configured() is True
-    assert web_app._build_model_client_from_env() == "openai-client"
-    monkeypatch.delenv("NULLION_OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    with pytest.raises(RuntimeError):
-        web_app._build_model_client_from_env()
+    from nullion.settings import Settings
+    from nullion import model_clients
+
+    with monkeypatch.context() as providers:
+        for key in ("NULLION_MODEL_PROVIDER", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                    "NULLION_OPENAI_API_KEY", "NULLION_ANTHROPIC_API_KEY"):
+            providers.delenv(key, raising=False)
+        with pytest.raises(model_clients.ModelClientConfigurationError):
+            model_clients.build_model_client_from_settings(Settings(load_credentials=False))
+        providers.setenv("NULLION_MODEL", "configured")
+        providers.setenv("NULLION_OPENAI_API_KEY", "sk-test-key")
+        providers.setattr(model_clients, "OpenAI", lambda **kwargs: "stub")
+        client = model_clients.build_model_client_from_settings(Settings(load_credentials=False))
+        assert isinstance(client, model_clients.OpenAIChatCompletionsModelClient)
+        assert client.model == "configured"
     monkeypatch.setattr(sys, "argv", [])
     assert web_app._current_process_restart_command() == [sys.executable, "-m", "nullion.web_app"]
     monkeypatch.setattr(sys, "argv", ["-m", "nullion.web_app"])
@@ -5601,15 +5445,15 @@ def test_web_explicit_memory_requires_structured_receipt_without_a_timer(monkeyp
     assert runtime.store.list_user_memory_entries() == []
 
 
-def test_web_no_tool_model_memory_capture_is_opt_in(monkeypatch) -> None:
+def test_web_no_tool_model_memory_capture_respects_opt_out(monkeypatch) -> None:
+    from nullion import builder_memory
     monkeypatch.setenv("NULLION_MEMORY_ENABLED", "1")
-    monkeypatch.delenv("NULLION_MEMORY_NO_TOOL_CAPTURE_ENABLED", raising=False)
-
-    assert not web_app._should_schedule_web_no_tool_memory_capture(
-        owner="workspace:workspace_admin",
-        user_message="This is an ordinary chat turn with enough text.",
-        tool_results=[],
-    )
+    monkeypatch.setenv("NULLION_MEMORY_NO_TOOL_CAPTURE_ENABLED", "false")
+    called = []
+    monkeypatch.setattr(builder_memory, "record_turn_memory_capture_event", lambda *a, **kw: called.append(kw))
+    shared_chat._schedule_chat_turn_memory_capture(SimpleNamespace(), None, owner="workspace:workspace_admin",
+        user_message="This is an ordinary chat turn with enough text.", assistant_reply=None)
+    assert not called
 
 
 def test_completed_selected_artifact_is_preserved_instead_of_fetch_fallback(tmp_path,monkeypatch):

@@ -2,7 +2,8 @@
 
 Use Web **Settings** for normal setup. The installer writes the instance's
 `.env` under `~/.nullion` by default. A custom `NULLION_HOME` selects a different
-instance. Restart the affected service after changing environment settings;
+instance. Restart the affected service after changing environment settings by
+hand. Choosing another model in Settings or with `/model` needs no restart;
 launchers also accept an explicit `--env-file` where shown by `--help`.
 
 ## Local HTTP connections
@@ -40,26 +41,42 @@ A failure to establish the connection can still use the existing CLI fallback.
 | --- | --- |
 | `NULLION_MODEL_PROVIDER` | Configured provider, such as `openai`, `anthropic`, or `codex` |
 | `NULLION_MODEL` | Model identifier; a comma-separated value selects its first nonempty entry for chat |
-| `NULLION_OPENAI_API_KEY` | Key for the OpenAI-compatible client; provider-specific credential settings are also supported |
+| `NULLION_OPENAI_API_KEY` | Key for the OpenAI-compatible client; provider-specific credential settings are also supported. With `openai` and no other endpoint, a key that doesn't start with `sk-` is reported as an error, unless it is a short-lived access token issued by OpenAI. It never switches to a saved Codex sign-in. A failed Codex sign-in never uses this key either: chat asks you to sign in again |
 | `NULLION_OPENAI_BASE_URL` | Optional base URL for a compatible endpoint |
 | `NULLION_REASONING_EFFORT` | `low`, `medium`, or `high`, where supported by the model |
-| `NULLION_AGENT_MODEL_TIMEOUT_SECONDS` | Per ordinary agent model call: default 60 seconds, bounded to 10–180 seconds |
+| `NULLION_AGENT_MODEL_TIMEOUT_SECONDS` | Per ordinary agent model call: default 60 seconds for low, 150 for medium and 240 for high reasoning effort, and 60 for models without an effort setting; bounded to 10–240 seconds |
+| `NULLION_STEADY_REQUEST_START` | Keeps the beginning of a question's requests the same, so OpenAI can reuse it: default `on`; `off` sends the plain requests |
 | `NULLION_ARTIFACT_MODEL_TIMEOUT_SECONDS` | Per artifact or structured source-answer preparation call: default 120 seconds, bounded to 30–180 seconds |
+
+### Sign in with ChatGPT
+
+Choose **Codex (OAuth)** under **Settings → Model → Provider** to use your ChatGPT
+account instead of an API key. To sign in or sign in again, use **Re-authenticate**
+there or run `nullion-auth --reauth codex`. Your ChatGPT plan's limits apply. When
+the plan is used up, Nullion says so and names the time it resets if OpenAI
+provides one. An API key and the sign-in never replace each other on their own.
+
+With `codex`, Nullion uses and renews only its own sign-in. Until it has one, it can use
+the Codex app's current access from `~/.codex/auth.json`, but it never renews or changes
+that file's sign-in.
 
 These are per-call deadlines, not a total task duration. Exhausted model-call
 timeouts are reported separately from the overall request deadline. Answer
 preparation can recover selected source excerpts without repeating research;
 it still reports unfinished work and does not certify completion.
 
-Use `/models`, `/model <provider> <model_name>`, or Settings → Model to select
-from the models actually available to your account. A comma-separated model list
+Use `/models`, `/model [provider] <model_name>`, or Settings → Model to select
+from the models actually available to your account. The next question uses the
+new model. A question that is already running keeps the one it started with. If
+the key or sign-in for the new provider is missing, Nullion says so and keeps the
+current model. A comma-separated model list
 is not a promise of automatic failover for every error. Keep secrets out of
 shell history and issue reports; use credential fields or the configured store.
 
 ## Capabilities and visibility
 
-Requests use the existing iteration limits and user cancellation, without
-separate tool-call, cumulative-input-character or retained-inspection quotas.
+Requests use the [limits for one question](#limits-for-one-question), the
+iteration limits and user cancellation.
 The removed `NULLION_REQUEST_MAX_TOOL_CALLS`,
 `NULLION_REQUEST_MAX_MODEL_INPUT_CHARS` and
 `NULLION_REQUEST_MAX_EVIDENCE_INSPECTIONS` settings have no effect, including
@@ -84,7 +101,12 @@ unchanged; parallel inspections must not erase one another's findings.
 | `NULLION_BROWSER_BACKEND` | `auto`, `cdp`, or `playwright` for low-level browser tools |
 | `NULLION_BROWSER_PREFERRED` | Preferred visible browser app |
 | `NULLION_BROWSER_CDP_URL` | Managed browser CDP endpoint, when configured |
-| `NULLION_STAGEHAND_PYTHON` | Optional override for the isolated Stagehand worker interpreter |
+| `NULLION_BROWSER_WORKER_PYTHON` | Optional interpreter override for the browser worker subprocess |
+| `NULLION_BROWSER_NAVIGATION_ENGINE` | Defaults to Playwright. Set `stagehand` with the optional extra for isolated adaptive navigation in a temporary profile. Shared browsers keep Playwright. |
+| `NULLION_BROWSER_SEARCH_ENGINES` | Search engines for browser research, in order and separated by spaces. Each is `default` for the managed browser's own engine, or an HTTPS search address with `{searchTerms}` in its query. Defaults to `default` |
+| `NULLION_BROWSER_ALLOWED_DOMAINS` | Comma-separated domains the browser may open; empty allows all |
+| `NULLION_BROWSER_BLOCKED_DOMAINS` | Comma-separated domains the browser never opens |
+| `NULLION_BROWSER_BLOCK_PRIVATE` | Blocks local and private network addresses in the browser; on by default, `false` turns it off |
 | `NULLION_DIRECT_WEB_FETCH_ENABLED` | Opt in to the direct fetch tool |
 
 `/verbose on`, `/verbose off`, and `/verbose status` control activity details.
@@ -100,17 +122,39 @@ See [Plugins](plugins.md), [Skill packs](skill-packs.md), and
 Live-tracker worker capacity and recurring-job capacity are separate persisted
 Web settings, not undocumented environment switches.
 
-On upgrades that used a custom adaptive browser environment, switch its
-interpreter override to `NULLION_STAGEHAND_PYTHON` and install the optional
-worker with the setup command in the browser guide. Managed browser profiles
-keep their existing sign-in state when used by the new worker.
+The browser worker uses Nullion’s application environment by default. If you
+set `NULLION_BROWSER_WORKER_PYTHON`, use an environment with Playwright and
+Crawl4AI installed. The worker can still access existing sign-in state through
+the configured browser profile.
+
+### Limits for one question
+
+One standard question may use up to 22 model calls, 700,000 tokens and 300 seconds
+of waiting for the model. Extended research doubles these limits, and Exhaustive
+research allows four times as much. Time spent on web pages doesn't count.
+
+At a limit, Nullion stops searching and answers with what it has. If something
+you asked for is still missing, it shows two choices:
+
+1. **Continue** allows one more portion of the same size and uses the results so far.
+2. **Stop** ends the question. The findings already shown stay available.
+
+Reply with the number, or use the buttons where the chat offers them. No more
+research runs until you choose, and the next limit asks again. A question that kept
+repeating the same steps ends without Continue. Scheduled jobs have their own
+limits, described under
+[Interactive output budgets](#interactive-output-budgets-and-retained-evidence).
 
 ### Research and chat settings
 
-Standard research uses allowances of 48 tool calls and 16 model calls.
-Structured effort selection can scale those counts. Eligible runs can pause
-for Doctor approval to continue with a larger allowance. The writing phase has
-its own defaults of eight calls and 60 seconds. Per-model deadlines and request
+Within these limits, standard research may use 48 tool calls and 16 model calls.
+A focused question uses at most 12 and 8. Extended and Exhaustive research scale
+the standard counts by two and four. A scheduled job that only sends verified alerts
+may use at least the tool calls of Extended research. The writing phase has
+its own defaults of eight calls and a time limit that follows the model’s
+reasoning effort: 60 seconds for low, 150 for medium and 240 for high. Each
+model call uses the same scale unless `NULLION_AGENT_MODEL_TIMEOUT_SECONDS` is
+set. Models without an effort setting use 60 seconds. Per-model deadlines and request
 cancellation still apply. Configure the base values with
 `NULLION_RESEARCH_TOOL_CALLS`, `NULLION_RESEARCH_MODEL_CALLS`,
 `NULLION_RESEARCH_WRITING_CALLS`, and `NULLION_RESEARCH_WRITING_SECONDS`.
@@ -134,14 +178,71 @@ Slack uses `NULLION_SLACK_ENABLED`, `NULLION_SLACK_BOT_TOKEN`, and
 single-user operator. Authorize member accounts under Settings → Users.
 Never use a bot token as a substitute for an authorized user's identity.
 
+What the apps need:
+
+- **Slack:** Socket Mode with an app token that has `connections:write`. The bot
+  token needs `chat:write`, `im:history`, `files:read` and `files:write`, and the
+  app needs the `message.im` event.
+- **Discord:** Message Content Intent, and permission to view the channel, send
+  messages and attach files.
+
+### Shared channels
+
+Other people can read a Slack or Discord channel. Nullion keeps a separate
+conversation there for each person and channel. It doesn't use your saved memory
+or the history of your private chats in a channel. Commands that show saved
+information or settings work only in your private chat. A request can be
+approved in a channel only if it was made there.
+
+An answer in a channel is visible to everyone who can read it, including what
+Nullion looked up for it. Ask about private matters in your private chat.
+
+## Members and permissions
+
+Add people under **Settings → Users** and turn on **Enable other users**. The
+configured operator is the only admin.
+
+- Each member works in their own workspace, with their own files, memory and
+  connected accounts.
+- For anything beyond that, Nullion asks the admin. The member sees that the
+  request is waiting and gets the result or the refusal in their own chat.
+- An approval counts only for that member. Approved web access is the exception.
+  It is shared by everyone.
+- People who are not on the list, or are inactive, have no access.
+- Members share the browser profile. Don't leave accounts signed in there that
+  members shouldn't reach.
+
+See [who can use which command](commands.md#who-can-use-which-command).
+
 ## Memory
 
-Short-term memory can keep user-provided details that are useful for days,
-such as a selected document or an upcoming deadline. Mid-term memory can retain
-context for several weeks, such as an active project or ongoing decision.
-Long-term memory holds lasting preferences, including consent rules.
-Use `/memory` to see saved entries and `/memory delete` to remove them.
-Calendar context can also expire after the observed event.
+Nullion remembers preferences and facts across conversations.
+
+- **Preferences** are included in every question, such as how you like answers
+  written or that you want to confirm emails first.
+- **Other facts** are added only when they match your question, at most five at a
+  time. Nullion finds them with a search on your computer, without asking the model.
+- **What you ask Nullion to remember stays** until you delete it, unless you give
+  an end date. The same goes for facts you edit. Temporary details that Nullion
+  picks up by itself expire after days or weeks.
+- **A correction replaces the old text.** You can bring the earlier text back.
+- Passwords and keys are not saved as memory.
+
+Open the memory list in the app to see each entry, when it is used and how long
+it is kept. You can edit the text, add other words that should find it, bring
+back the earlier text, or delete it. In your private chat, use `/memory` to see
+entries and `/memory delete` to remove them.
+
+**Settings → General → Memory & Learning** turns memory on or off and sets how
+many entries each workspace can keep.
+
+| Setting | Meaning |
+| --- | --- |
+| `NULLION_MEMORY_ENABLED` | Remember facts across conversations |
+| `NULLION_MEMORY_LONG_TERM_LIMIT` | Most long-term entries per workspace: default 100, at most 200 |
+| `NULLION_MEMORY_MID_TERM_LIMIT` | The same for mid-term entries |
+| `NULLION_MEMORY_SHORT_TERM_LIMIT` | The same for short-term entries |
+| `NULLION_MEMORY_SMART_CLEANUP_ENABLED` | Delete the oldest facts when memory is full; off by default. Facts you wrote or edited are never removed |
 
 ## Data and encryption
 
@@ -157,11 +258,36 @@ Windows Credential Manager, or Linux Secret Service. `keychain` remains a
 macOS-specific alias. Back up encryption keys securely; a database without its
 required key cannot be decrypted. See [Security](../SECURITY.md).
 
+### How long data is kept
+
+**Settings → Doctor → Stored data retention** sets the age at which stored data
+may be cleaned up, and for which kinds of data. The default is **Never**.
+An age limit doesn't reliably delete chats yet: old chats that were removed can come
+back. Your saved memory and the record of job changes are not part of this setting.
+
+### Changes to jobs, trackers and reminders
+
+Nullion records when a scheduled job, live tracker or reminder is created, changed
+or deleted, and when a job is turned on or off. Each record has the time and
+whether it happened in chat, in the app or by Nullion itself. Ask in chat what changed. Changes made before this record
+existed are not available.
+
+### Detailed logging
+
+`NULLION_LATENCY_TRACE_ENABLED` is off by default, also after an update from a
+version that always saved these details. Set it to `true` and restart
+Nullion to save the time of every model call, tool call and reply, plus an event
+for each started read and each detected web address. This helps when looking for
+a slow step and makes `runtime.db` grow faster. When it is off, chats, approvals,
+actions, connections, errors, the audit list and slow-step warnings are still
+saved, and a scheduled job still keeps the timings of its own run.
+
 ## Updates, recovery, and contributors
 
 `nullion update` follows the latest release; `nullion update --hash` follows
 repository head, which may include unreleased behavior. Health checks and
-rollback protect updates but do not replace backing up your data. Recovery
+rollback protect updates but do not replace backing up your data. Before an update,
+Nullion saves a copy of `runtime.db` and keeps up to three such copies. Recovery
 commands and troubleshooting are in [Support](support.md).
 
 Contributors use one repository for app code, tests, installer harnesses, and
@@ -172,8 +298,9 @@ runtime data directories, not additional test repositories. See
 ### Interactive output budgets and retained evidence
 
 Scheduled executions default to 128 model calls per run, shared across source
-work, reviews, report composition and provider retries. Ordinary chat keeps its
-separate default of 48 producer iterations. This allowance counts model calls,
+work, reviews, report composition and provider retries. Ordinary chat has its
+own limits and a separate default of 48 iterations, set with
+`NULLION_AGENT_TURN_MAX_ITERATIONS` (at most 96). This allowance counts model calls,
 not tokens, tool calls or elapsed minutes; raising it permits more work but does
 not make blocked sources accessible or remove the existing recovery rules.
 
@@ -214,11 +341,20 @@ retried with the original workflow client before a partial call can execute.
 An explicit workflow output limit remains in force. The LangChain adapter also
 inherits the configured client limit unless its caller provides an override.
 
-`NULLION_TOOL_SCOPE_CLASSIFIER_MAX_TOKENS` defaults to 512 so the structured
-decision can fit its schema, including the observation policy. This is an output
+Nullion offers a smaller tool menu for independent
+chat requests. The model can answer directly or request tools by name and
+declare output file extensions. Local work keeps history searches out of
+the menu until selected. A complete, standalone calendar read can display
+the agenda directly. Requests for analysis still use the writer. Scheduled
+tasks, approval checks and recovery retain their existing tool controls.
+
+`NULLION_TOOL_SCOPE_CLASSIFIER_MAX_TOKENS` defaults to 1536 so reasoning and the
+structured decision can fit together. This is an output
 ceiling for an already-gated selector, not additional calls on plain chat.
-`NULLION_TOOL_SCOPE_CLASSIFIER_TIMEOUT_SECONDS` remains 5. Older explicit limits
-such as 64 or 96 can truncate the JSON decision; remove those overrides or raise
+`NULLION_TOOL_SCOPE_CLASSIFIER_TIMEOUT_SECONDS` defaults to 30, allowing local
+models time to process the scope prompt and return a usable decision. These are
+ceilings; successful decisions return immediately. Older explicit token limits
+such as 64, 96, or 512 can truncate the JSON decision; remove those overrides or raise
 them when updating. An invalid selector cannot automatically turn previous
 source-continuation hints into another source check. Invalid-decision diagnostics
 record the output size, stop reason and budget without the private prompt.
@@ -258,3 +394,25 @@ run in the saved user timezone.
 Media model, command and enable/disable changes take effect in Web after saving settings. Existing messaging services apply the same media adapter refresh when they next reload saved configuration; ordinary messages with unchanged settings reuse their registry. Configuring a model requires a usable credential and provider access, not just an enabled switch. A provider fallback artifact does not prove that the requested image was generated successfully.
 
 Errors from a configured image model or generation command remain generation failures. The caller receives the provider failure, including available HTTP status and retryability metadata, instead of a placeholder labelled as the requested image. Authentication or depleted-credit failures require fixing the provider configuration or billing before retrying.
+
+### Private research recordings
+
+Production and ordinary installs ship with recording off. The dedicated
+`~/.nullion-stage` installation defaults to recording fresh public web research.
+Set `NULLION_RESEARCH_RECORDING=0` to disable recording or explicitly set
+`NULLION_RESEARCH_RECORDING=1` to opt in. Restart the affected service after
+changing the setting. Do not share recordings or the key.
+
+Recording can include personal information in research prompts, preferences,
+model inputs and replies, browser content, and the final answer. Use a
+dedicated test profile. Recording excludes mixed account-tool workflows.
+The initial planning step records the shape of the plan. It keeps values that the
+tool offers, dates, and texts whose words all stand in the request. Any other text
+can repeat saved memory, so a number replaces it. Of the numbers, only small counts that the tool asks for are kept.
+A plan that uses anything but public pages keeps only the values that the tool offers. Writer exchanges
+preserve the original request messages, instructions, tools, responses and
+the evidence used for publication. The recorder stores encrypted files under
+`.research-replay` in the installation home. Its local encryption key is in
+the same private directory. Anyone with access to that account can decrypt
+the files. Old execution folders are removed after seven days when another
+recording starts. Disabling recording does not delete existing files.

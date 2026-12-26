@@ -8,7 +8,7 @@ def normalize_search_text(value: object) -> str:
 
 
 def has_uncased_letters(token: str) -> bool:
-    return any(unicodedata.category(char) == 'Lo' for char in token)
+    return not token.isascii() and any(unicodedata.category(char) == 'Lo' for char in token)
 
 
 def search_tokens(value: object) -> tuple[str, ...]:

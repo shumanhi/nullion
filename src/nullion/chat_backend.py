@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from html import unescape
-from html.parser import HTMLParser
+from nullion.runtime_home import feature_enabled as _feature_enabled
 import gzip
 import inspect
-import os
 import re
 import socket
 import urllib.request
 from ipaddress import ip_address
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import urlencode, urlparse
 
 from nullion.connector_prompt_context import (
     active_connector_provider_context_snapshot,
@@ -217,10 +215,6 @@ class ChatBackendUnavailableError(RuntimeError):
     """Raised when the configured chat backend cannot produce a reply."""
 
 
-def _strip_html(text: str) -> str:
-    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", text))).strip()
-
-
 def _validate_fetch_url(url: str) -> str:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
@@ -268,16 +262,16 @@ def fetch_url_snapshot(url: str, timeout_seconds: int = 20) -> dict[str, object]
         status_code = getattr(response, "status", 200)
         payload = _read_response(response, max_bytes=4096)
     body = payload.decode("utf-8", "ignore")
-    title = None
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
-    if title_match:
-        title = _strip_html(title_match.group(1)) or None
+    from nullion.tools import _web_fetch_readable_text
+
+    title, text, full_text = _web_fetch_readable_text(body, content_type, url)
     return {
         "url": url,
         "status_code": status_code,
         "content_type": content_type,
         "title": title,
-        "text": _strip_html(body),
+        "text": " ".join(text.split()),
+        **({"full_page_text": full_text} if full_text is not None else {}),
         "body": body,
     }
 
@@ -297,63 +291,6 @@ def _format_web_fetch_output(output: dict[str, object]) -> str | None:
     if isinstance(text, str) and text:
         lines.append(f"- Snippet: {text[:280]}")
     return "\n".join(lines)
-
-
-class _SimpleSearchResultParser(HTMLParser):
-    def __init__(self, *, limit: int) -> None:
-        super().__init__()
-        self._limit = max(1, limit)
-        self._in_anchor = False
-        self._results: list[dict[str, object]] = []
-        self._current_url: str | None = None
-        self._current_title: list[str] = []
-        self._current_snippet: list[str] = []
-
-    @property
-    def results(self) -> list[dict[str, object]]:
-        return list(self._results)
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:  # type: ignore[override]
-        lowered = tag.lower()
-        attrs_map = {name.lower(): value or "" for name, value in attrs}
-        if lowered == "a":
-            href = attrs_map.get("href", "")
-            self._in_anchor = bool(href and href.startswith(("http://", "https://")))
-            if self._in_anchor:
-                self._current_url = href
-        if lowered in {"p", "span"} and self._current_url:
-            # Best-effort snippet text capture around common result blocks.
-            self._current_snippet.append("")
-
-    def handle_data(self, data: str) -> None:  # type: ignore[override]
-        if not self._current_url:
-            return
-        text = data.strip()
-        if not text:
-            return
-        if self._in_anchor:
-            self._current_title.append(text)
-        elif self._current_snippet is not None:
-            self._current_snippet.append(text)
-
-    def handle_endtag(self, tag: str) -> None:  # type: ignore[override]
-        lowered = tag.lower()
-        if lowered == "a" and self._in_anchor:
-            if self._current_url and len(self._results) < self._limit:
-                title = " ".join(self._current_title).strip()
-                snippet = " ".join(segment for segment in self._current_snippet if segment).strip()
-                if title and self._current_url:
-                    self._results.append(
-                        {
-                            "title": title,
-                            "url": self._current_url,
-                            "snippet": snippet,
-                        }
-                    )
-            self._in_anchor = False
-            self._current_url = None
-            self._current_title = []
-            self._current_snippet = []
 
 
 def _format_web_search_results(results: list[dict[str, object]]) -> str | None:
@@ -424,121 +361,130 @@ def _approval_marker_reply_if_actionable(
     return ORPHAN_APPROVAL_REQUEST_REPLY
 
 
+def _duckduckgo_result_url(url):
+    from urllib.parse import parse_qs
+
+    parsed = urlparse(url)
+    if parsed.hostname not in (None, "duckduckgo.com", "html.duckduckgo.com"):
+        return url
+    if parsed.path == "/y.js":
+        return ""
+    if parsed.path.rstrip("/") == "/l":
+        return parse_qs(parsed.query).get("uddg", [""])[0]
+    return url
+
+
+DDG_SEARCH_URL = "https://html.duckduckgo.com/html/"
+BING_SEARCH_URL = "https://www.bing.com/search"
+
+
 def _ddg_html_search(query: str, limit: int) -> list[dict[str, object]]:
-    """Scrape DuckDuckGo's no-JS HTML endpoint. Far more bot-friendly than
-    Bing (which has been serving CAPTCHA pages to scrapers since ~2026).
-    Returns parsed result dicts; raises on transport failure."""
-    import urllib.parse as _up
-    body_data = _up.urlencode({"q": query, "kl": "us-en"}).encode()
+    body_data = urlencode({"q": query, "kl": "us-en"}).encode()
     headers = {
         **_BROWSER_HEADERS,
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": "https://duckduckgo.com/",
     }
-    request = urllib.request.Request(
-        "https://html.duckduckgo.com/html/", data=body_data, headers=headers,
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
+    request = urllib.request.Request(DDG_SEARCH_URL, data=body_data, headers=headers)
+    from nullion.public_search_batch import search_timeout
+
+    with urllib.request.urlopen(request, timeout=search_timeout(attempts=2)) as response:
         body = _read_response(response, max_bytes=131072).decode("utf-8", "ignore")
-    # DDG HTML wraps each result anchor with class="result__a"; titles in
-    # the anchor text, snippets in a sibling .result__snippet block.
-    results: list[dict[str, object]] = []
-    # Pull each result block to keep title + snippet co-located.
-    block_pat = re.compile(
-        r'<div[^>]+class="[^"]*\bresult\b[^"]*"[^>]*>(.*?)</div>\s*</div>\s*</div>',
-        re.IGNORECASE | re.DOTALL,
-    )
-    anchor_pat = re.compile(
-        r'<a[^>]+class="[^"]*\bresult__a\b[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
-        re.IGNORECASE | re.DOTALL,
-    )
-    snippet_pat = re.compile(
-        r'class="[^"]*\bresult__snippet\b[^"]*"[^>]*>(.*?)</a>',
-        re.IGNORECASE | re.DOTALL,
-    )
-    for block in block_pat.findall(body):
-        a = anchor_pat.search(block)
-        if not a:
+    from parsel import Selector
+
+    from nullion.html_source_reads import visible_text_parts
+
+    page = Selector(text=body, type="html")
+    results = []
+    for result in page.css(".result"):
+        anchor = next(iter(result.css("a.result__a[href]")), None)
+        if anchor is None:
             continue
-        href = a.group(1).strip()
-        title = _strip_html(a.group(2)).strip()
-        # DDG wraps URLs with /l/?uddg=...
-        m = re.search(r"[?&]uddg=([^&]+)", href)
-        if m:
-            href = _up.unquote(m.group(1))
-        snippet_match = snippet_pat.search(block)
-        snippet = _strip_html(snippet_match.group(1)).strip() if snippet_match else ""
-        if title and href.startswith(("http://", "https://")):
-            results.append({"title": title, "url": href, "snippet": snippet})
+        try:
+            url = _duckduckgo_result_url(anchor.attrib["href"].strip())
+        except ValueError:
+            continue
+        title = " ".join(" ".join(visible_text_parts(anchor)).split())
+        if not title or not url.startswith(("http://", "https://")):
+            continue
+        summary = next(iter(result.css(".result__snippet")), None)
+        excerpt = " ".join(" ".join(visible_text_parts(summary)).split()) if summary is not None else ""
+        results.append({"title": title, "url": url, "snippet": excerpt})
         if len(results) >= limit:
             break
     return results
 
 
-def _bing_html_search(query: str, limit: int) -> list[dict[str, object]]:
-    """Legacy Bing scraper kept as fallback. As of 2026 Bing serves a CAPTCHA
-    challenge to most non-browser User-Agents, so this returns [] in practice
-    — but we keep it so a future header tweak doesn't require a code change."""
-    search_url = f"https://www.bing.com/search?q={quote_plus(query)}"
-    request = urllib.request.Request(search_url, headers=_BROWSER_HEADERS)
-    with urllib.request.urlopen(request, timeout=20) as response:
-        body = _read_response(response, max_bytes=65536).decode("utf-8", "ignore")
-    parser = _SimpleSearchResultParser(limit=limit)
-    parser.feed(body)
-    return parser.results[:limit]
+def _bing_feed_search(query: str, limit: int) -> list[dict[str, object]]:
+    from nullion.web_feed_reads import detail_text, parse_captured_feed
+
+    url = BING_SEARCH_URL + "?" + urlencode({"q": query, "format": "rss"})
+    request = urllib.request.Request(url, headers={**_BROWSER_HEADERS, "Accept": "application/rss+xml"})
+    from nullion.public_search_batch import search_timeout
+
+    with urllib.request.urlopen(request, timeout=search_timeout()) as response:
+        parsed = parse_captured_feed(_read_response(response, max_bytes=131072), url)
+    if not parsed.version:
+        return []
+    return [{"title": detail_text(entry, "title"), "url": link, "snippet": detail_text(entry, "summary")}
+            for entry in parsed.entries if (link := entry.get("link"))
+            and urlparse(link).hostname not in {None, "bing.com", "www.bing.com"}]
+
+
+class SearchUnavailable(RuntimeError):
+    def __init__(self, attempts):
+        self.attempts = attempts
+        super().__init__("web_search returned no usable results. " + ", ".join(
+            f"{name}: {reason}" for name, reason in attempts.items()))
 
 
 def search_web(query: str, limit: int = 5) -> list[dict[str, object]]:
-    """Builtin web search. Tries DuckDuckGo HTML first (reliable), then Bing.
+    """Try each engine once, keeping safe leads if neither supplies excerpts."""
+    from nullion.tools import _web_search_result_has_usable_evidence
 
-    Raises RuntimeError if BOTH backends produce zero usable results, so the
-    caller (and the model) can distinguish 'tool failed' from 'no relevant
-    news exists'. Previously a CAPTCHA / bot-block silently returned [], and
-    the model would conclude there was simply no news — misleading the user.
-    """
-    backends = [("duckduckgo", _ddg_html_search), ("bing", _bing_html_search)]
-    raw_results: list[dict[str, object]] = []
-    backend_errors: list[str] = []
-    used_backend = ""
-    for name, backend in backends:
+    # Search engines can ignore an explicit site: operator and return unrelated
+    # leads. Respect the URL scope before a result consumes a browser read.
+    from nullion.public_search_batch import search_engine_completed, search_timeout
+    from nullion.research_ranking import on_requested_site, requested_sites
+
+    sites = requested_sites(query)
+    attempts = {}
+    leads = []
+    from nullion.public_search_batch import search_destination_allowed
+
+    for name, backend, endpoint in (("duckduckgo", _ddg_html_search, DDG_SEARCH_URL),
+                                    ("bing", _bing_feed_search, BING_SEARCH_URL)):
+        if not search_destination_allowed(endpoint):
+            attempts[name] = "unapproved"
+            continue
+        search_timeout()
         try:
-            raw_results = backend(query, limit)
+            rows = backend(query, limit)
         except Exception as exc:
-            backend_errors.append(f"{name}: {exc.__class__.__name__}: {exc}")
-            _logger.warning("search_web backend %s failed: %s", name, exc)
+            attempts[name] = "timeout" if isinstance(exc, TimeoutError) else "error"
             continue
-        if raw_results:
-            used_backend = name
-            break
-        backend_errors.append(f"{name}: returned zero results (likely bot-blocked)")
-
-    safe_results: list[dict[str, object]] = []
-    for result in raw_results[:limit]:
-        result_url = result.get("url")
-        if not isinstance(result_url, str):
-            continue
-        try:
-            _validate_fetch_url(result_url)
-            safe_results.append(result)
-        except ValueError:
-            _logger.warning("search_web: skipping result URL that failed SSRF check: %s", result_url)
-
-    if not safe_results:
-        # Make this VISIBLE — the previous behaviour returned [] silently and
-        # the model would tell the user "no news found" when in reality the
-        # tool was bot-blocked. Raising lets _short_error_text surface the
-        # exact backend failures (CAPTCHA, 5xx, etc.) in the chat UI.
-        detail = " | ".join(backend_errors) or "unknown reason"
-        raise RuntimeError(
-            f"web_search returned no usable results for '{query[:80]}'. "
-            f"All search backends failed or were blocked: {detail}. "
-            "If you've configured Brave / Google CSE / Perplexity API keys, "
-            "switch to that provider in Settings → Setup → Search provider."
-        )
-    if used_backend and used_backend != "duckduckgo":
-        # Quiet log breadcrumb when we fell back; doesn't affect output.
-        _logger.info("search_web served %d results via fallback backend: %s", len(safe_results), used_backend)
-    return safe_results
+        usable = []
+        for row in rows:
+            try:
+                url = row.get("url", "")
+                if sites and not on_requested_site(url, sites):
+                    continue
+                _validate_fetch_url(url)
+            except ValueError:
+                continue
+            if _web_search_result_has_usable_evidence(row):
+                usable.append(row)
+                if len(usable) >= limit:
+                    break
+            else:
+                leads.append(row)
+        if usable:
+            search_engine_completed(name)
+            return usable
+        attempts[name] = "no_safe_links" if rows else "empty"
+    if leads:
+        return leads[:limit]
+    raise SearchUnavailable(attempts)
 
 
 def fetch_external_context(message: str, *, limit: int = 5) -> str | None:
@@ -632,13 +578,6 @@ def _active_connector_context_for_chat_backend(tool_registry: object | None) -> 
     except Exception:
         return context
     return live_context or context
-
-
-def _feature_enabled(name: str, *, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 def _try_dispatch_mini_agents(

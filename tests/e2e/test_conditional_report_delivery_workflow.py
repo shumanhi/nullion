@@ -11,11 +11,13 @@ from tests.e2e.test_cron_repair_runtime_contract import runtime_and_registry, te
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Docker E2E only')
 
 
-def delivery(job, runtime, registry, provider):
+def delivery(job, runtime, registry, provider, monkeypatch):
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.cron_delivery import (CronRunDeliveryCallbacks, run_cron_delivery_workflow,
         run_single_agent_cron_turn, cron_delivery_block_reason)
-    sent = []
+    from tests.e2e.test_scheduled_report_completion import telegram_boundary
+
+    sent, send = telegram_boundary(monkeypatch)
     result = run_cron_delivery_workflow(job, label='Scheduled task', callbacks=CronRunDeliveryCallbacks(
         effective_channel=lambda job: 'telegram', delivery_target=lambda job, channel: '123',
         run_agent_turn=lambda job, conversation: run_single_agent_cron_turn(job, conversation,
@@ -23,7 +25,7 @@ def delivery(job, runtime, registry, provider):
             tool_registry=registry, settings=SimpleNamespace(enabled_skill_packs=()), model_client=provider),
         record_event=lambda *a, **kw: None, block_reason=cron_delivery_block_reason,
         save_web_delivery=lambda *a: pytest.fail('Unexpected Web delivery'),
-        send_platform_delivery=lambda *a: sent.append(a) or True))
+        send_platform_delivery=send))
     return result, sent
 
 
@@ -51,7 +53,7 @@ def test_daily_report_route_survives_dst_and_early_manual_run_needs_no_provider(
             actual = _compute_next_run(job.schedule, after=datetime.fromisoformat(before), tz=ZoneInfo(job.schedule_timezone))
             assert datetime.fromisoformat(actual) == datetime.fromisoformat(expected)
         monkeypatch.setattr(workflow_validity, 'current_time', lambda: datetime.fromisoformat('2026-11-04T20:00:00+00:00'))
-        result, sent = delivery(job, runtime, registry, Provider())
+        result, sent = delivery(job, runtime, registry, Provider(), monkeypatch)
         assert result['cron_delivery_status'] == 'silent', result
         assert sent == []
         assert crons.get_cron(ident).enabled
@@ -64,7 +66,7 @@ def test_recovery_honors_evidenced_no_delivery_without_creating_placeholder(tmp_
     from nullion import crons
     from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
     runtime, _ = runtime_and_registry(tmp_path, monkeypatch)
-    monkeypatch.setattr('nullion.artifacts.artifact_root_for_principal', lambda _: str(tmp_path / 'artifacts'))
+    monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
     job = crons.add_cron('確認', '0 12 * * 1-5', condition + ' HTML。', artifact_delivery_options={
         'required_artifact_extensions': ['.html'], 'requires_attachment_delivery': True})
     registry = ToolRegistry()
@@ -101,16 +103,17 @@ def test_recovery_honors_evidenced_no_delivery_without_creating_placeholder(tmp_
                 return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'read', 'name': 'source_read', 'input': {}}]}
             raise TimeoutError('External producer interrupted after source check')
     provider = Provider()
-    result, sent = delivery(job, runtime, registry, provider)
+    result, sent = delivery(job, runtime, registry, provider, monkeypatch)
     assert result['cron_delivery_status'] == ('silent' if outcome == 'withhold' else 'sent'), result
     assert provider.compose_calls == 1
     if outcome == 'withhold':
         assert sent == []
         assert not list(tmp_path.rglob('*.html'))
     else:
-        assert len(sent) == 1
-        files = list(tmp_path.rglob('*.html'))
-        assert len(files) == 1 and b'Confirmed update' in files[0].read_bytes()
+        uploaded, = sent
+        file, = tmp_path.rglob('*.html')
+        assert b'Confirmed update' in uploaded['bytes'] == file.read_bytes()
+        assert result['execution_outcome']['artifacts_delivered'] == [str(file)]
     assert crons.get_cron(job.id).enabled
     from nullion.runtime_persistence import load_runtime_store
     terminal = next(row for row in load_runtime_store(runtime.checkpoint_path).list_conversation_events()

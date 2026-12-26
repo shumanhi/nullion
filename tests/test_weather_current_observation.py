@@ -37,7 +37,7 @@ def test_weather_uses_structured_locality_label_without_street_address(address, 
 
 def test_no_model_weather_fallback_preserves_every_dated_forecast():
     from nullion.tools import ToolResult
-    from nullion.agent_orchestrator import _weather_forecast_completion_text
+    from nullion.agent_turn.receipts import _weather_forecast_completion_text
     result = ToolResult('x','weather_forecast','completed',{'current':{'temperature_2m':40},'daily':[
         {'date':'2027-04-15','temperature_max_f':47}, {'date':'2027-04-16','temperature_max_f':69}]})
     text = _weather_forecast_completion_text(result)

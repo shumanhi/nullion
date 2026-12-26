@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -33,6 +34,8 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+
+from nullion.runtime_database_backup import backup_runtime_database
 
 log = logging.getLogger(__name__)
 
@@ -87,14 +90,75 @@ def _subprocess_cwd(preferred: Path | None = None) -> Path:
 
 def _verify_pdf_runtime_dependencies() -> None:
     result = subprocess.run(
-        [sys.executable, "-c", "import PIL; import pypdf"],
+        [sys.executable, "-c", "import PIL; import pypdf; import pypdfium2"],
         capture_output=True,
         text=True,
         cwd=_subprocess_cwd(),
     )
     if result.returncode != 0:
-        details = result.stderr.strip() or result.stdout.strip() or "missing PIL or pypdf"
+        details = result.stderr.strip() or result.stdout.strip() or "missing PIL, pypdf or pypdfium2"
         raise RuntimeError(f"PDF runtime dependency check failed: {details}")
+
+
+def _install_playwright_chromium() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "playwright", "install", "chromium"],
+        capture_output=True,
+        text=True,
+        cwd=_subprocess_cwd(),
+        env={**os.environ, "PLAYWRIGHT_SKIP_BROWSER_GC": "1"},
+        timeout=300,
+    )
+    if result.returncode != 0:
+        details = result.stderr.strip() or result.stdout.strip() or "Chromium installation failed"
+        raise RuntimeError(f"Playwright runtime installation failed: {details}")
+
+
+# The updater in v0.12.0 and earlier stops the migration step after 45 seconds
+# and rolls back. Database copy, migrations and this wait must fit in that time.
+_BROWSER_DOWNLOAD_WAIT = 20.0
+# Set by callers that already saved the database copy and installed Chromium.
+_UPDATE_PREPARED_ENV = "NULLION_UPDATE_PREPARED"
+
+
+def _start_browser_download() -> subprocess.Popen | None:
+    """Start the Chromium download so that it can outlive the migration step."""
+    options: dict[str, Any] = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+        if _is_windows()
+        else {"start_new_session": True}
+    )
+    try:
+        # An older updater waits until every copy of its output pipe is closed,
+        # so the download must not inherit them.
+        return subprocess.Popen(
+            [sys.executable, "-m", "playwright", "install", "chromium"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=_subprocess_cwd(),
+            env={**os.environ, "PLAYWRIGHT_SKIP_BROWSER_GC": "1"},
+            **options,
+        )
+    except OSError as exc:
+        log.warning("Chromium download could not start: %s", exc)
+        return None
+
+
+def _browser_download_warning(download: subprocess.Popen | None, deadline: float) -> str | None:
+    """Wait until the deadline, then say what the user has to run, if anything."""
+    arguments = [sys.executable, "-m", "playwright", "install", "chromium"]
+    command = subprocess.list2cmdline(arguments) if _is_windows() else shlex.join(arguments)
+    if download is not None:
+        try:
+            if download.wait(timeout=max(0.0, deadline - time.monotonic())) == 0:
+                return None
+        except subprocess.TimeoutExpired:
+            return (
+                "Chromium, which Nullion needs to read web pages, is still downloading in the background. "
+                f"If web pages don't open in a few minutes, run: {command}"
+            )
+    return f"Chromium, which Nullion needs to read web pages, could not be installed. To install it, run: {command}"
 
 
 def _backup_dir() -> Path:
@@ -616,7 +680,13 @@ def run_post_update_migrations(
     install_dir: str | Path | None = None,
     overwrite_env_credentials: bool = False,
 ) -> dict[str, object]:
-    """Import legacy runtime/credential files into the DB after an update."""
+    """Import legacy runtime/credential files into the DB after an update.
+
+    Updaters up to v0.12.0 neither copy the database nor install Chromium. This
+    step is the first new code they run, so it does both unless told otherwise.
+    """
+    browser_deadline = time.monotonic() + _BROWSER_DOWNLOAD_WAIT
+    prepared = os.environ.get(_UPDATE_PREPARED_ENV) == "1"
     resolved_install_dir = Path(install_dir).expanduser() if install_dir is not None else _install_dir()
     checkpoint = Path(checkpoint_path).expanduser() if checkpoint_path is not None else resolved_install_dir / "runtime.db"
     resolved_env_path = Path(env_path).expanduser() if env_path is not None else _default_env_path()
@@ -644,6 +714,15 @@ def run_post_update_migrations(
         "startup_maintenance": {},
         "warnings": [],
     }
+
+    browser_download = None
+    if not prepared:
+        browser_download = _start_browser_download()
+        try:
+            backup_runtime_database(checkpoint)
+        except (OSError, sqlite3.Error) as exc:
+            details["warnings"].append(f"runtime database backup could not be saved: {exc}")
+            log.warning("Runtime database backup before migration failed: %s", exc)
 
     try:
         from nullion.credential_store import migrate_credentials_json_to_db, migrate_env_credentials_to_db
@@ -714,6 +793,10 @@ def run_post_update_migrations(
         log.warning("Runtime migration skipped; existing runtime data was left unchanged.")
         log.debug("Runtime migration skipped: %s", exc, exc_info=True)
 
+    if not prepared and (warning := _browser_download_warning(browser_download, browser_deadline)):
+        details["warnings"].append(warning)
+        log.warning("%s", warning)
+
     return details
 
 
@@ -752,6 +835,8 @@ def fresh_post_update_migrations(
         text=True,
         timeout=45,
         cwd=_src_dir(),
+        # This updater copied the database and installed Chromium in earlier steps.
+        env={**os.environ, _UPDATE_PREPARED_ENV: "1"},
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
@@ -1119,6 +1204,13 @@ async def _update_snapshot_node(state: _UpdateWorkflowState) -> dict[str, object
                         f"Rollback target normalized to release {rollback_label}.",
                     )
         snap = await _update_run_blocking(lambda: snapshot(rollback_ref=rollback_ref, rollback_label=rollback_label))
+        checkpoint = state.get("checkpoint_path") or _default_checkpoint_path()
+        try:
+            await _update_run_blocking(lambda: backup_runtime_database(checkpoint))
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("Pre-update runtime database backup failed: %s", exc)
+            state = {**state, "steps": steps}
+            steps = _update_emit(state, "snapshot", f"Runtime database backup could not be saved: {exc}")
         state = {**state, "steps": steps}
         steps = _update_emit(state, "snapshot", f"Backup saved to {snap.name}")
     except Exception as exc:
@@ -1171,6 +1263,8 @@ async def _update_apply_node(state: _UpdateWorkflowState) -> dict[str, object]:
         if install_result.returncode != 0:
             raise RuntimeError(f"pip install failed: {install_result.stderr}")
         await _update_run_blocking(_verify_pdf_runtime_dependencies)
+        steps = _update_emit({**state, "steps": steps}, "apply", "Preparing browser runtime...")
+        await _update_run_blocking(_install_playwright_chromium)
 
         state = {**state, "steps": steps}
         steps = _update_emit(state, "apply", "Update installed.")

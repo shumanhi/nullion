@@ -61,6 +61,9 @@ def test_source_capture_material_contract_controls_real_api_delivery(tmp_path, m
             protocol=workflow_provider_reply(kw, completion=True)
             if protocol is not None: return protocol
             if 'select_attachment_format' in names: return call('select_attachment_format', {'extension':None,'confidence':1})
+            if 'SelectTurnRelationship' in names:
+                return call('SelectTurnRelationship', {'relationship': 'follow_up', 'effect': 'continue',
+                    'target_index': 0, 'target_is_explicit': True, 'confidence': 1})
             if not names: return text({})
             self.phase += 1
             if self.phase == 1: return call('request_tool_scope', {'capabilities':['web'],

@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion.agent_orchestrator import _should_block_failed_tool_during_recovery, _tool_failure_fingerprint
+from nullion.agent_turn.recovery import _should_block_failed_tool_during_recovery
+from nullion.agent_turn.policy import _tool_failure_fingerprint
 from nullion.browser_capture_contract import completed_capture_paths
 from nullion.tool_repair_contract import tool_repair_kind
 from nullion.tools import ToolResult
@@ -33,7 +34,7 @@ def test_typed_repair_keeps_tool_available_without_parsing_error_language(kind):
 
 
 def test_readiness_failures_are_bound_to_the_observed_source_not_just_session():
-    from nullion.agent_orchestrator import _tool_failure_source_context
+    from nullion.agent_turn.policy import _tool_failure_source_context
     first = repair_result(tool='browser_extract_text', kind='correct_arguments')
     first.output['reason'] = 'source_not_ready'
     def opened(url, session='physical-one'):
@@ -51,7 +52,7 @@ def test_readiness_failures_are_bound_to_the_observed_source_not_just_session():
 
 
 def test_successful_same_session_read_resets_corrected_argument_failure():
-    from nullion.agent_orchestrator import _reset_repaired_precondition_streaks
+    from nullion.agent_turn.policy import _reset_repaired_precondition_streaks
     key = json.dumps({'tool_name': 'browser_extract_text', 'session_id': 'physical-one', 'repair_kind': 'correct_arguments'})
     result = ToolResult('ok', 'browser_extract_text', 'completed', {'session_id': 'physical-one'})
     assert _reset_repaired_precondition_streaks({key: 1}, result) == {}
@@ -162,7 +163,11 @@ def test_item_projection_preserves_coverage_membership_and_stable_identity(field
     item=result.output['items'][0]
     assert item['section_id']=='s1' and item['source_index']==1
     if fields is not None:
-        expected = set(fields) | {'source_index', 'section_id'}
+        expected = set(fields) | {'source_index', 'section_id', 'source_page_url'}
+        assert item['source_page_url'] == 'https://example.test/news'
+        if identity == 'canonical_url':
+            expected.add('url')
+            assert item['url'] == item['canonical_url']
         if identity:
             expected.add(identity)
         assert set(item) == expected

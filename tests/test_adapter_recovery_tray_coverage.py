@@ -59,9 +59,7 @@ def test_recovery_helpers_config_commands_and_cli(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(recovery, "_http_json", lambda url, timeout=2.0: {"status": "ok"})
     assert recovery.web_health()["ok"] is True
 
-    monkeypatch.setattr(recovery, "SERVICE_LABELS", {"web": ("ai.nullion.web",), "telegram": ("ai.nullion.telegram",)})
-    monkeypatch.setattr(recovery, "SERVICE_COMMAND_HINTS", {"web": "nullion-web", "telegram": "nullion-telegram"})
-    monkeypatch.setattr(recovery, "_launchctl_available", lambda: False)
+    monkeypatch.setattr(recovery.service_control, "launchd_available", lambda: False)
     assert recovery.service_status("web").to_dict()["running"] is True
     with pytest.raises(ValueError):
         recovery.service_status("missing")
@@ -254,12 +252,12 @@ async def test_slack_message_command_delivery_and_download(tmp_path, monkeypatch
     monkeypatch.setattr(
         slack_app,
         "handle_messaging_ingress_result",
-        lambda service, ingress: SimpleNamespace(reply="Hello **Ada**", delivery_contract=expected_contract),
+        lambda service, ingress, **kwargs: SimpleNamespace(reply="Hello **Ada**", delivery_contract=expected_contract),
     )
     monkeypatch.setattr(slack_app, "principal_id_for_messaging_identity", lambda *args, **kwargs: "user:u1")
     monkeypatch.setattr(messaging_adapters, "record_platform_delivery_receipt", lambda *args, **kwargs: True)
     prepare_calls: list[dict] = []
-    monkeypatch.setattr(slack_app, "split_reply_for_platform", lambda text, limit: [text, "tail"])
+    monkeypatch.setattr(messaging_adapters, "split_reply_for_platform", lambda text, limit: [text, "tail"])
     monkeypatch.setattr(
         messaging_adapters,
         "prepare_reply_for_platform_delivery",
@@ -390,6 +388,22 @@ async def test_slack_task_status_posts_then_edits_single_planner_card() -> None:
         include_activity=False,
     ) is False
 
+    from nullion.task_status_format import TaskStatusCard, TaskStatusRow
+
+    client.fail_updates = False
+    card = TaskStatusCard("Parallel Mission", "比較", "Running 1 task in parallel",
+                          (TaskStatusRow("task-a", "◐", "確認"),))
+    assert await slack_app._deliver_slack_task_status(
+        client=client, channel="C123", group_id="grp-live", text="legacy text ignored",
+        status_kind="task_summary", activity_id="", activity_label="", task_card_store=store,
+        status_messages=status_messages, status_locks=status_locks, planner_feed_enabled=True,
+        include_activity=False, planner_card=card,
+    )
+    assert client.updates[-1]["ts"] == "42.2"
+    assert "For: 比較" in client.updates[-1]["text"]
+    assert "確認" in client.updates[-1]["text"]
+    assert "legacy text ignored" not in client.updates[-1]["text"]
+
 
 @pytest.mark.asyncio
 async def test_discord_message_delivery_typing_and_download(tmp_path, monkeypatch) -> None:
@@ -464,7 +478,7 @@ async def test_discord_message_delivery_typing_and_download(tmp_path, monkeypatc
     monkeypatch.setattr(
         discord_app,
         "handle_messaging_ingress_result",
-        lambda service, ingress: SimpleNamespace(reply="hello", delivery_contract=expected_contract),
+        lambda service, ingress, **kwargs: SimpleNamespace(reply="hello", delivery_contract=expected_contract),
     )
     monkeypatch.setattr(discord_app, "principal_id_for_messaging_identity", lambda *args, **kwargs: "user:u1")
     monkeypatch.setattr(messaging_adapters, "record_platform_delivery_receipt", lambda *args, **kwargs: True)

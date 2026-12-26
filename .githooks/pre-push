@@ -5,7 +5,12 @@ cd "$ROOT"
 while IFS= read -r git_env_name; do
   unset "$git_env_name"
 done < <(git rev-parse --local-env-vars)
-echo "pre-push: running checkout-local unit tests and coverage in Docker..."
-"$ROOT/scripts/test-docker.sh"
-echo "pre-push: running checkout-local E2E tests in Docker..."
-"$ROOT/scripts/e2e-docker.sh"
+# Only a push runs the full suite. The pull request workflow adds the coverage gate.
+# A full run that already passed on exactly the pushed files counts. Any other file runs it again.
+if [[ ! -t 0 ]] && python3 "$ROOT/scripts/full_run_receipt.py" accepts; then
+  echo "pre-push: the full suite has already passed on exactly these files."
+  exit 0
+fi
+# Few tests at a time leave room for the app on the same machine.
+echo "pre-push: running the full unit and E2E suite in Docker. This can take more than an hour..."
+"$ROOT/scripts/test-affected.sh" --all --unit-lanes 2 --e2e-lanes 1

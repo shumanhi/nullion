@@ -126,7 +126,7 @@ def test_concurrent_and_stale_resume_does_not_replay_action(tmp_path,prompt):
 @pytest.mark.parametrize('requested',[(),('.pdf',),('.txt',)])
 def test_terminal_capture_is_unique_and_only_explicit_text_is_deliverable(tmp_path,monkeypatch,requested):
     from nullion.tools import create_core_tool_registry,ToolInvocation,TerminalBackendDescriptor,TerminalExecutionResult
-    from nullion.agent_orchestrator import _artifact_paths_from_tool_result
+    from nullion.agent_turn.artifacts import _artifact_paths_from_tool_result
     from nullion.chat_operator import _terminal_exec_outcome_reply
     from nullion.artifacts import filter_source_artifact_paths
     monkeypatch.setenv('NULLION_TERMINAL_ENABLED','1')

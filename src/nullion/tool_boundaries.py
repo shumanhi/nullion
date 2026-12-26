@@ -96,7 +96,7 @@ class _ShellRedirect:
     target: _ShellToken
     descriptor: str | None = None
 _HTTP_URL_RE = re.compile(r"https?://[^\s'\"<>()\[\]{}]+", re.I)
-_WEB_SEARCH_TARGET = "https://www.bing.com/*"
+
 _INTERNAL_LARGE_TOOL_RESULT_RE = re.compile(r"^/large_tool_results/call_[A-Za-z0-9_-]+$")
 
 # Account-scoped tools: maps tool_name → (operation, account_type)
@@ -133,50 +133,6 @@ def _command_tokens(command: str) -> list[str]:
         return shlex.split(command, posix=False)
     except ValueError:
         return command.split()
-
-
-def _shell_statement_separators(command: str) -> str:
-    # Keep quoted newlines as filename bytes and escaped newlines as shell
-    # continuations. Only unquoted statement endings become separators.
-    result: list[str] = []
-    quote = None
-    escaped = False
-    comment = False
-    boundary = True
-    for char in command:
-        if comment:
-            if char == "\n":
-                result.append(";")
-                comment = False
-                boundary = True
-            continue
-        if escaped:
-            if char == "\n":
-                result.pop()  # the preceding continuation backslash
-            else:
-                result.append(char)
-            escaped = False
-            continue
-        if quote is not None:
-            result.append(char)
-            if char == quote:
-                quote = None
-            elif char == "\\" and quote == '"':
-                escaped = True
-            continue
-        if char == "#" and boundary:
-            comment = True
-        elif char == "\n":
-            result.append(";")
-            boundary = True
-        else:
-            result.append(char)
-            if char in {"'", '"'}:
-                quote = char
-            elif char == "\\":
-                escaped = True
-            boundary = char.isspace() or char in ";|&()<>"
-    return "".join(result)
 
 
 def _shell_group_end(command: str, start: int, opening: str, closing: str) -> int:
@@ -765,6 +721,15 @@ def _filesystem_boundary_fact(*, tool_name: str, operation: str, raw_path: objec
     )
 
 
+def search_boundary_fact(endpoint):
+    if not endpoint:
+        # Compatibility with legacy unbound search handlers.
+        from nullion.chat_backend import BING_SEARCH_URL
+        endpoint = BING_SEARCH_URL
+    target = urljoin(endpoint, "/*")
+    return _network_boundary_fact(tool_name="web_search", operation="search", target=target)
+
+
 def extract_boundary_facts(invocation: ToolInvocation) -> list[BoundaryFact]:
     if invocation.tool_name == "terminal_exec":
         command = invocation.arguments.get("command")
@@ -870,12 +835,12 @@ def extract_boundary_facts(invocation: ToolInvocation) -> list[BoundaryFact]:
         return facts
 
     if invocation.tool_name == "web_search":
-        return [
-            _network_boundary_fact(
-                tool_name=invocation.tool_name,
-                operation="search",
-                target=_WEB_SEARCH_TARGET,
-            )
+        from nullion.policy import PolicyDecision
+
+        primary = [] if invocation.search_skipped_provider else [search_boundary_fact(invocation.search_endpoint)]
+        return primary + [
+            search_boundary_fact(url) for url, decision in invocation.search_decisions.items()
+            if decision is PolicyDecision.ALLOW
         ]
 
     if invocation.tool_name == "file_read":

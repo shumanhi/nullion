@@ -20,7 +20,7 @@ def email_fixture(tmp_path, monkeypatch, sender, channel="web"):
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
 
     runtime = isolate(tmp_path, monkeypatch)
-    principal = "web:exact-email" if channel == "web" else "telegram:123"
+    principal = "web:exact-email" if channel == "web" else f"{channel}:123"
     owned = artifact_root_for_principal(principal)
     owned.mkdir(parents=True, exist_ok=True)
     html = owned / "report.html"
@@ -582,7 +582,13 @@ def test_telegram_approval_shows_progress_before_exact_email_delivery(tmp_path, 
 
 @pytest.mark.parametrize("mode", ["native", "compacted", "missing_and_timeout", "web_missing",
     "missing_journal", "web_missing_journal", "foreign_journal", "used_journal",
-    "telegram_report", "web_report", "telegram_mixed", "web_mixed"])
+    "telegram_report", "web_report", "telegram_mixed", "web_mixed", "edited", "web_edited",
+    "telegram_mixed_rejected", "telegram_mixed_native", "web_mixed_native",
+    "web_mixed_files", "telegram_mixed_files", "web_producer", "web_producer_changed", "web_producer_batch",
+    "telegram_files_missing", "web_files_missing", "telegram_files_foreign", "web_files_foreign",
+    "web_native_missing_snapshot", "web_native_changed", "telegram_native_missing_snapshot",
+    "cross_confirmed", "cross_missing", "cross_rejected", "cross_unknown", "foreign_target",
+    "failed_send", "no_suspension", "web_no_suspension"])
 def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkeypatch, mode):
     import json
 
@@ -598,16 +604,28 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
 
     def sender(message, attachments):
         sent.append((message["Subject"], message.get_body(preferencelist=("html",)).get_content()))
+        if mode == "failed_send":
+            raise TimeoutError("No acknowledgement")
         return {"message_id": "scheduled-email-receipt"}
 
     channel = "web" if mode.startswith("web_") else "telegram"
-    use_code_mode = mode != "native"
-    receipt_only = mode in {"telegram_report", "web_report"}
-    mixed_delivery = mode in {"telegram_mixed", "web_mixed"}
+    no_suspension = mode in {"no_suspension", "web_no_suspension"}
+    edited = mode in {"edited", "web_edited"}
+    missing_transcript = mode in {"web_native_missing_snapshot", "web_native_changed", "telegram_native_missing_snapshot"}
+    producer = missing_transcript or mode in {"web_producer", "web_producer_changed", "web_producer_batch"}
+    restore_error = mode in {"telegram_files_missing", "web_files_missing", "telegram_files_foreign", "web_files_foreign"}
+    replaced = mode in {"web_producer_changed", "web_native_changed"}
+    with_files = mode in {"web_mixed_files", "telegram_mixed_files"} or producer or restore_error
+    native_mixed = mode in {"web_mixed_native", "telegram_mixed_native"} or producer
+    cross = mode.startswith("cross_")
+    rejected_report = mode in {"telegram_mixed_rejected", "cross_rejected", "cross_unknown", "cross_missing"}
+    use_code_mode = mode not in {"native", "failed_send"} and not (no_suspension or native_mixed)
+    receipt_only = mode in {"telegram_report", "web_report", "failed_send"} or edited or no_suspension
+    mixed_delivery = mode in {"telegram_mixed", "web_mixed", "foreign_target"} or cross or native_mixed or rejected_report or with_files
     report_reply = receipt_only or mixed_delivery
-    telegram_callback = mode in {"telegram_report", "telegram_mixed"}
+    telegram_callback = channel == "telegram" and (mixed_delivery or mode == "telegram_report")
     runtime, registry, _, invocation, _ = email_fixture(tmp_path, monkeypatch, sender, channel)
-    alter_journal = mode in {"missing_journal", "web_missing_journal", "foreign_journal", "used_journal"}
+    alter_journal = restore_error or mode in {"missing_journal", "web_missing_journal", "foreign_journal", "used_journal"}
     if alter_journal or report_reply:
         registry.get_spec("email_send").capability_tags = ("connector", "email", "account_write")
     monkeypatch.setenv("NULLION_CODE_MODE", "on" if use_code_mode else "off")
@@ -620,9 +638,38 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
     body = ('<!doctype html><html><head><meta charset="utf-8"><title>日次レポート</title></head>'
         '<body><p>承認された日次レポート</p><p>確認済みの記録 ' + 'x' * 3000 + '</p></body></html>')
     draft = {"to": "reader@example.test", "subject": "日次レポート", "html_body": body}
+    chat_files, uploaded = {}, {}
+    if with_files:
+        from nullion.artifacts import artifact_root_for_principal
+
+        directory = artifact_root_for_principal(invocation.principal_id)
+        chat_files = {directory / "summary.csv": b"summary,1", directory / "detail.csv": b"detail,2"}
+        if producer:
+            from datetime import UTC, datetime
+            from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+            from nullion.tools import ToolRiskLevel, ToolSideEffectClass, ToolSpec, _build_file_write_handler
+
+            runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+                "report-file-write", GLOBAL_PERMISSION_PRINCIPAL, BoundaryKind.FILESYSTEM_ACCESS,
+                PolicyMode.ALLOW, "*", "fixture", datetime.now(UTC)))
+            registry.register(ToolSpec("file_write", "Write the report", ToolRiskLevel.LOW,
+                ToolSideEffectClass.WRITE, False, 10, capability_tags=("local_files",),
+                produced_artifact_extensions=(".csv",),
+                input_schema={"type": "object", "properties": {"path": {"type": "string"},
+                    "content": {"type": "string"}}, "required": ["path", "content"]}),
+                _build_file_write_handler(allowed_roots=(directory,)))
+            chat_files = {directory / "detail.csv": b"name,price\nrecord,2\n"}
+            if mode == "web_producer_batch":
+                chat_files[directory / "detail.csv"] += b"row,3\n" * 500
+        else:
+            for path, data in chat_files.items():
+                path.write_bytes(data)
+            draft["attachment_paths"] = [str(directory / "summary.csv")]
     job = CronJob(id="daily-email", name="日次レポート", schedule="0 * * * *",
         task="確認済みの日次レポートをメールで送信してください。"
-        + ("このチャットにも要点を表示してください。" if mixed_delivery else ""),
+        + ("このチャットにも要点を表示してください。" if mixed_delivery else "")
+        + ("このチャットに明細の CSV を添付してください。" if producer else ""),
+        artifact_delivery_options={"artifact_deliverables": [{"role": "file", "extension": ".csv"}]} if producer else {},
         delivery_channel=channel, delivery_target=invocation.principal_id if channel == "web" else "123")
 
     class StartModel:
@@ -637,19 +684,68 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol is not None:
                 return protocol
+            if producer and not (directory / "detail.csv").exists():
+                path, data = next(iter(chat_files.items()))
+                calls = tool_response("file_write", {"path": str(path), "content": data.decode()})
+                if mode == "web_producer_batch":
+                    calls["content"].extend(tool_response("email_send", draft)["content"])
+                return calls
             if use_code_mode:
                 return tool_response("code_mode", {"tool_names": ["email_send"],
                     "code": f"call_tool('email_send', {draft!r})"})
             return tool_response("email_send", draft)
 
+    from nullion import crons
+    from nullion.cron_scheduler_state import load_jobs
+    monkeypatch.setattr(crons, "_runtime_db_path", lambda: runtime.checkpoint_path)
+    job.last_run = "2026-12-15T18:00:00+00:00"
+    job.last_result = "running"
+    assert crons._save_crons_db([job])
     deliveries, send = telegram_boundary(monkeypatch)
+    observations = []
+
+    def notified(*_):
+        from nullion.tracker_status import tracker_statuses
+        current, = load_jobs(runtime.checkpoint_path)
+        state = tracker_statuses(runtime.checkpoint_path, (current,), reconcile=False)[job.id]
+        observations.append((current.last_result, state["last_outcome"]))
+
     pending = run_scheduled(job, StartModel(), runtime, registry, send,
-        agent_conversation_id=invocation.principal_id)
+        agent_conversation_id=invocation.principal_id, notify_approval_required=notified)
     assert pending.get("suspended_for_approval"), pending
+    assert observations == [("waiting_for_approval", "waiting_for_approval")]
     approval_id = pending["approval_id"]
     approval = runtime.store.get_approval_request(approval_id)
     assert approval.requested_by == invocation.principal_id
     assert approval.context["tool_arguments"] == draft
+    if producer:
+        saved = runtime.store.get_suspended_turn(approval_id)
+        captured, = [row for row in saved.pending_tool_calls if row.get("tool_name") == "file_write"]
+        assert captured["status"] == "completed" and captured["response_requirements"]["_scheduled_producer_bytes"]
+        path, = chat_files
+        assert path.read_bytes() == chat_files[path]
+        if replaced:
+            path.write_bytes(b"name,price\nsubstitution,999\n")
+    elif with_files:
+        # Restore pre-approval producer receipts as they were at the pause.
+        # Only one CSV belongs to the reviewed email. Both belong in chat.
+        from nullion.artifacts import file_digest
+        from nullion.artifact_lifecycle import record_delivery_manifest
+        from nullion.agent_turn.state import _serialize_pending_tool_calls
+        from nullion.tools import ToolResult
+
+        producers = []
+        for path in chat_files:
+            receipt = ToolResult(path.stem, "spreadsheet_create", "completed", {"artifact_path": str(path)})
+            record_delivery_manifest([receipt], [str(path)], review_status="approved",
+                verified_digests={str(path.resolve()): file_digest(path)})
+            producers.append(receipt)
+        saved = runtime.store.get_suspended_turn(approval_id)
+        runtime.store.add_suspended_turn(replace(saved, pending_tool_calls=[
+            *_serialize_pending_tool_calls(producers), *saved.pending_tool_calls]))
+        flow = {**approval.context["trigger_flow"], "requires_artifact_delivery": True,
+                "required_artifact_extensions": [".csv"]}
+        runtime.store.add_approval_request(replace(approval, context={**approval.context, "trigger_flow": flow}))
     if report_reply:
         assert approval.context["trigger_flow"]["scheduled_chat_delivery_mode"] == (
             "confirmation_only" if receipt_only else "report"
@@ -663,23 +759,30 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
         assert block["input"]["history_compaction"]["original_json_chars"] > 2000
         if mode in {"missing_and_timeout", "web_missing"}:
             runtime.store.add_suspended_turn(replace(suspended, messages_snapshot=None))
+    if missing_transcript:
+        original = runtime.store.get_suspended_turn(approval_id)
+        runtime.store.add_suspended_turn(replace(original, messages_snapshot=None))
+    if no_suspension:
+        runtime.store.remove_suspended_turn(approval_id)
     runtime.checkpoint(force=True)
+    if edited:
+        crons.update_cron(job.id, name="改訂後の予定")
     if alter_journal:
         import sqlite3
         from nullion.code_mode_sessions import checkpoint_reference
 
-        flow = approval.context["trigger_flow"]
+        flow = runtime.store.get_approval_request(approval_id).context["trigger_flow"]
         assert flow["scheduled_task_run"] is True
         assert flow["conversation_id"] == suspended.conversation_id
         assert flow["planned_action_tool_names"] == ["email_send"], flow["planned_action_tool_names"]
-        assert flow["requires_artifact_delivery"] is False
+        assert flow["requires_artifact_delivery"] is with_files
         assert any(row.get("invocation_id") == approval.context["approval_invocation_id"]
                    and row.get("status") == "denied" for row in suspended.pending_tool_calls), [
             (row.get("tool_name"), row.get("status"), row.get("invocation_id")) for row in suspended.pending_tool_calls]
         identity = checkpoint_reference(suspended.pending_tool_calls)
         assert identity
         with sqlite3.connect(runtime.checkpoint_path) as db:
-            if mode == "foreign_journal":
+            if mode in {"foreign_journal", "web_files_foreign", "telegram_files_foreign"}:
                 cursor = db.execute("UPDATE code_mode_sessions SET payload=json_set(payload,'$.owner[0]',?) WHERE id=?",
                     ("another-owner", identity))
             else:
@@ -696,10 +799,15 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
 
     emitted_reports = []
     resume_model_calls = []
+    transcript = []
 
     class ResumeModel:
         def create(self, **kwargs):
             resume_model_calls.append(True)
+            if mode == "web_producer_batch":
+                from nullion.model_clients import OpenAIChatCompletionsModelClient
+
+                transcript.append(OpenAIChatCompletionsModelClient._serialize_messages(kwargs["messages"]))
             assert not alter_journal
             assert sent, "The exact reviewed send must run before any model call"
             protocol = workflow_provider_reply(kwargs, completion=True)
@@ -717,10 +825,38 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
             return text_response("Email sent.")
 
     runner = AgentOrchestrator(model_client=ResumeModel())
-    if channel == "web":
+    if cross:
+        from nullion import telegram_entrypoint
+        from nullion.web_app import create_app
+        from nullion.delivery_acknowledgement import UnconfirmedDelivery
+
+        attempts = []
+        async def deliver(token, chat_id, text, **kwargs):
+            attempts.append((chat_id, text))
+            current, = load_jobs(restarted.checkpoint_path)
+            assert current.last_result == "waiting_for_approval"
+            if mode == "cross_unknown":
+                raise UnconfirmedDelivery(status="unconfirmed")
+            if rejected_report:
+                return False
+            deliveries.append(text)
+            return True
+
+        monkeypatch.setattr(telegram_entrypoint, "_send_operator_telegram_delivery", deliver)
+        monkeypatch.setenv("NULLION_TELEGRAM_BOT_TOKEN", "" if mode == "cross_missing" else "123456:synthetic")
+        with TestClient(create_app(restarted, runner, registry)) as client:
+            response = client.post(f"/api/approve/{approval_id}", json={"mode": "once"})
+            assert response.status_code == 200 and response.json()["ok"], response.text
+            reply = response.json()["resumed_text"]
+            assert "比較結果と運賃の内訳" in reply, reply
+            assert ("couldn't confirm" in reply) is rejected_report
+            assert client.post(f"/api/approve/{approval_id}", json={"mode": "once"}).json()["already_handled"]
+        assert len(attempts) == (0 if mode == "cross_missing" else 1)
+        assert all(chat == "123" and "比較結果と運賃の内訳" in text for chat, text in attempts)
+    elif channel == "web":
         from nullion.web_app import _remember_web_chat_turn, create_app
 
-        if report_reply:
+        if report_reply and not no_suspension:
             from nullion.chat_operator import _approval_resume_source
 
             restarted.process_conversation_message(conversation_id=invocation.principal_id,
@@ -736,10 +872,17 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
             result = client.post(f"/api/approve/{approval_id}", json={"mode": "once"})
             assert result.json()["ok"], result.text
             reply = result.json()["resumed_text"]
-            if receipt_only:
+            if with_files:
+                descriptors = result.json()["resume"]["artifacts"]
+                assert len(descriptors) == (0 if replaced or restore_error else len(chat_files)), result.text
+                for descriptor in descriptors:
+                    response = client.get(descriptor["url"])
+                    assert response.status_code == 200
+                    uploaded[descriptor["name"]] = response.content
+            if receipt_only and not (no_suspension or edited):
                 assert result.json()["resume"]["artifacts"] == []
                 assert result.json()["resume"]["turn_id"] == receipt_source.turn_id
-            if report_reply:
+            if report_reply and not (no_suspension or edited):
                 events = restarted.store.list_recent_conversation_events(
                     invocation.principal_id, event_type="conversation.chat_turn", limit=6)
                 receipt_event = next(row for row in events
@@ -765,7 +908,22 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
                 pass
 
             async def reply_text(self, text, **kwargs):
+                if "比較結果と運賃の内訳" in text:
+                    current, = load_jobs(restarted.checkpoint_path)
+                    assert current.last_result == "waiting_for_approval"
+                    if rejected_report:
+                        raise PermissionError("The recipient could not be reached")
                 deliveries.append(text)
+                return self
+
+            async def reply_document(self, document, **kwargs):
+                assert with_files
+                filename = kwargs.get("filename") or getattr(document, "filename", None) or Path(document.name).name
+                raw = getattr(document, "input_file_content", document)
+                assert filename not in uploaded
+                uploaded[filename] = raw if isinstance(raw, bytes) else raw.read()
+                if kwargs.get("caption"):
+                    deliveries.append(kwargs["caption"])
                 return self
 
             async def delete(self):
@@ -780,18 +938,58 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
             bot_token="123456:synthetic", operator_chat_id="123", chat_enabled=True))
         service = telegram_app.ChatOperatorService(restarted, "123456:synthetic", "123", settings,
             agent_orchestrator=runner)
+        if mode == "foreign_target":
+            outcome, _ = telegram_app._execute_decision_action(service, kind="approval",
+                action="allow_once", record_id=approval_id, chat_id="456")
+            assert outcome == "Already handled"
+            assert restarted.store.get_approval_request(approval_id).status.value == "pending"
+            assert not sent
         asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=query), None))
         asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=query), None))
-        reply = deliveries[-1]
+        reply = "\n".join(deliveries) if with_files else deliveries[-1] if deliveries else ""
         if receipt_only:
             assert sum("Email sent to" in text for text in deliveries) == 1, deliveries
     else:
         reply = resume_approved_telegram_request(restarted, approval_id=approval_id, chat_id="123",
             agent_orchestrator=runner)
-    if mode == "foreign_journal":
-        assert "couldn’t resume the saved program" in reply
+    if edited:
         assert not sent
+        assert "sent to" not in (reply or "").lower()
+        current, = load_jobs(restarted.checkpoint_path)
+        assert current.name == "改訂後の予定" and current.last_result != "ok"
         return
+    if mode == "failed_send":
+        assert len(sent) == 1 and "sent to" not in (reply or "").lower()
+        current, = load_jobs(restarted.checkpoint_path)
+        assert current.last_result == "error: approved send unconfirmed"
+        from nullion.tracker_status import tracker_statuses
+        health = tracker_statuses(restarted.checkpoint_path, (current,), reconcile=False)[job.id]
+        assert not health["last_delivery_succeeded"] and health["last_outcome"] != "waiting_for_approval"
+        return
+    if restore_error or mode == "foreign_journal":
+        from nullion.tracker_status import tracker_statuses
+
+        if mode == "foreign_journal":
+            assert "couldn’t resume the saved program" in reply
+
+        assert not sent and not uploaded and not resume_model_calls
+        assert reply and "sent to" not in reply.casefold()
+        assert restarted.store.get_suspended_turn(approval_id) is None
+        current, = load_jobs(restarted.checkpoint_path)
+        assert current.last_result == "error: approved send unconfirmed" and current.last_run == job.last_run
+        health = tracker_statuses(restarted.checkpoint_path, (current,), reconcile=False)[job.id]
+        assert not health["last_delivery_succeeded"] and health["last_outcome"] != "waiting_for_approval"
+        return
+    if mode == "web_producer_batch":
+        batch = next(messages for messages in transcript if any(
+            r.get("tool_call_id") == "email_send-call" for r in messages))
+        from collections import Counter
+
+        calls = Counter(c["id"] for row in batch for c in row.get("tool_calls", []))
+        results = Counter(r["tool_call_id"] for r in batch if r["role"] == "tool")
+        assert calls == results and calls["file_write-call"] == calls["email_send-call"] == 1
+        receipt, = (r["content"] for r in batch if r.get("tool_call_id") == "file_write-call")
+        assert "skipped" not in receipt and "completed" in receipt, receipt
     if mode == "used_journal":
         assert "already used" in reply
         assert not sent
@@ -800,6 +998,9 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
         assert "The follow-up response timed out." in reply
     if mixed_delivery:
         assert emitted_reports
+    if with_files:
+        assert uploaded == ({} if replaced else {path.name: data for path, data in chat_files.items()}), (reply, uploaded)
+        assert reply.count("比較結果と運賃の内訳") == 1 and reply.count("Email sent") == 1, reply
     if receipt_only:
         assert resume_model_calls == []
         from html import unescape
@@ -807,8 +1008,10 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
         assert unescape(reply).strip().removeprefix("✉️ ") == (
             'Email sent to reader@example.test with subject "日次レポート".'
         )
-    if mixed_delivery:
-        assert "比較結果と運賃の内訳" in reply
+    if rejected_report:
+        assert not any("比較結果と運賃の内訳" in part for part in deliveries)
+    elif mixed_delivery:
+        assert "比較結果と運賃の内訳" in reply and "nullion.report.v1" not in reply
     else:
         assert "email sent" in reply.lower()
     assert [(subject, html.strip()) for subject, html in sent] == [(draft["subject"], preview.strip())]
@@ -820,6 +1023,26 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
         assert resume_approved_telegram_request(restarted, approval_id=approval_id, chat_id="123",
             agent_orchestrator=runner) is None
     assert len(sent) == 1
+    if mode in {"missing_journal", "web_missing_journal"}:
+        current = next(row for row in load_jobs(restarted.checkpoint_path) if row.id == job.id)
+        assert current.last_result == "error: email sent, chat report unconfirmed"
+    if receipt_only or mixed_delivery:
+        import time
+        from nullion.cron_scheduler_state import checkpoint_run_outcome
+        # While the database is busy, the result is saved a moment later.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and next(row for row in load_jobs(restarted.checkpoint_path)
+                                                   if row.id == job.id).last_result == "waiting_for_approval":
+            time.sleep(0.05)
+        checkpoint_run_outcome(restarted.checkpoint_path, job, "waiting_for_approval")
+        current = next(row for row in load_jobs(restarted.checkpoint_path) if row.id == job.id)
+        missing = rejected_report or replaced
+        assert current.last_result == ("error: email sent, chat report unconfirmed" if missing else "ok")
+        assert current.last_run == job.last_run
+        from nullion.tracker_status import tracker_statuses
+        health = tracker_statuses(restarted.checkpoint_path, (current,), reconcile=False)[job.id]
+        assert health["last_outcome"] == ("incomplete" if missing else "succeeded")
+        assert health["last_delivery_succeeded"] is not missing
 
 
 def test_email_approval_is_claimed_before_provider_call_across_runtime_instances(tmp_path, monkeypatch):
@@ -913,3 +1136,415 @@ async def test_deep_agent_exact_email_resumes_once_after_restart(tmp_path, monke
     with pytest.raises(RuntimeError, match="not resumable"):
         await resumed.coroutine._nullion_code_mode_resume()
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("channel", ["slack", "discord"])
+def test_numeric_approval_resumes_the_exact_displayed_request(tmp_path, monkeypatch, channel):
+    from nullion import messaging_turn_graph as graph
+    from nullion.approval_resume import ScheduledReportPublication
+    from nullion.config import load_settings
+    from nullion.messaging_adapters import MessagingIngress, execute_platform_reply_delivery
+    from nullion.telegram_app import ChatOperatorService
+    import asyncio
+
+    sent = []
+    def sender(message, attachments):
+        sent.append(str(message["Subject"]))
+        return {"message_id": "approved-id"}
+
+    runtime, _, executor, invocation, _ = email_fixture(tmp_path, monkeypatch, sender, channel)
+    principal = f"{channel}:123"
+    invocation = replace(invocation, principal_id=principal, arguments={
+        "to": "inbox@example.test", "subject": "確認済み", "html_body": "<p>一</p>"})
+    pending_id = executor.invoke(invocation).output["approval_id"]
+    runtime.checkpoint()
+    monkeypatch.setenv(f"NULLION_{channel.upper()}_OPERATOR_USER_ID", "123")
+    service = ChatOperatorService(runtime, "", None, load_settings(), chat_channels=(channel,))
+    delivered = []
+    async def respond(text):
+        delivered.append(text)
+        return True
+
+    async def run(command, target="ABC", *, quote=None):
+        turn = MessagingIngress(channel=channel, user_id="123", delivery_target_id=target, is_private=True,
+            text=command, request_id=f"{channel}-{len(delivered)}",
+            reply_context={"reply_to_message_id":quote} if quote is not None else None)
+        reports = ScheduledReportPublication(channel, target)
+        result = await asyncio.to_thread(reports.run, graph.run_messaging_turn_graph, service, turn)
+        shown = await execute_platform_reply_delivery(result.reply, channel=channel, target_id=target,
+            principal_id=principal, send_text=respond, delivered_message_id=lambda: str(len(delivered)))
+        assert shown.ok
+        graph.publish_approval_review(service, turn, result, shown.receipt)
+        await reports.finish(shown.receipt)
+        return result
+
+    review = asyncio.run(run("/approvals"))
+    assert review.access_review.records[0].approval_id == pending_id
+    # Moving the inbox while the user reads it must not authorize the new row.
+    second = executor.invoke(replace(invocation, invocation_id="newer-action",
+        arguments={**invocation.arguments, "subject":"二"})).output["approval_id"]
+    runtime.checkpoint()
+    asyncio.run(run("/approve 1", "other-channel"))
+    asyncio.run(run("/approve 1", quote="unrelated-list"))
+    assert not sent
+    asyncio.run(run("/approve 1"))
+    assert sent == ["確認済み"], delivered
+    assert runtime.store.get_approval_request(second).status.value == "pending"
+    assert "確認済み" in delivered[-1]
+    asyncio.run(run("/approve 1"))
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("channel", ["telegram", "slack", "discord", "web"])
+@pytest.mark.parametrize("case", ["delivered", "missing", "changed", "partial"])
+def test_scheduled_approval_requires_its_report_bytes(tmp_path, monkeypatch, channel, case):
+    import asyncio
+    from nullion import approval_resume, crons
+    from nullion.approvals import ApprovalStatus
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.cron_scheduler_state import load_jobs
+    from nullion.messaging_adapters import execute_platform_reply_delivery, VerifiedUploadChanged
+    from nullion.scheduled_budget import job_binding
+    from nullion.tools import ToolResult
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
+    from types import SimpleNamespace
+
+    runtime = isolate(tmp_path, monkeypatch)
+    principal = channel + ":123"
+    job = crons.CronJob(id="audit", name="日次報告", task="送信とこのチャットの資料",
+        schedule="0 * * * *", delivery_channel=channel, delivery_target="123")
+    job.last_run = "2026-12-15T18:00:00+00:00"
+    job.last_result = "waiting_for_approval"
+    assert crons._save_crons_db([job])
+    flow = {"conversation_id": principal, "cron_id": job.id, "scheduled_job_binding": job_binding(job),
+        "scheduled_task_run": True, "planned_action_tool_names":["email_send"],
+        "requires_artifact_delivery": True, "required_artifact_extensions": [".csv"],
+        "scheduled_chat_delivery_mode":"report"}
+    approval = SimpleNamespace(status=ApprovalStatus.APPROVED, action="use_tool", resource="email_send",
+        context={"trigger_flow":flow, "approval_invocation_id":"send"})
+    receipt = ToolResult("send","email_send","completed",{"message_id":"mail-ack"})
+    directory = artifact_root_for_principal(principal)
+    directory.mkdir(exist_ok=True, parents=True)
+    path = directory/"summary.csv"
+    data = "id,name\n1,曜日\n".encode()
+    path.write_bytes(data)
+    # Seal the selected content at the producer before crossing the adapter.
+    from nullion.artifacts import file_digest
+    from nullion.artifact_lifecycle import record_delivery_manifest
+    produced = ToolResult("export", "spreadsheet_create", "completed", {"artifact_path":str(path)})
+    record_delivery_manifest([produced], [str(path)], review_status="approved",
+        verified_digests={str(path.resolve()):file_digest(path)})
+    approval_resume.settle_scheduled_action(runtime.store, approval, receipt)
+    assert load_jobs(runtime.checkpoint_path)[0].last_result == "waiting_for_approval"
+    if case == "missing":
+        path.unlink()
+    reports = approval_resume.ScheduledReportPublication(channel, "123")
+    selected = [str(path)]
+    results = [produced]
+    if case == "partial":
+        survivor = directory/"detail.csv"
+        survivor.write_bytes(b"detail,2")
+        detail = ToolResult("detail", "spreadsheet_create", "completed", {"artifact_path": str(survivor)})
+        record_delivery_manifest([detail], [str(survivor)], review_status="approved",
+            verified_digests={str(survivor.resolve()): file_digest(survivor)})
+        results.append(detail)
+        selected.append(str(survivor))
+        path.write_bytes(b"replacement")
+    args = dict(conversation_id=principal, fulfilled=True)
+    report = approval_resume.scheduled_approval_report(approval, conversation_id=principal,
+                                                       tool_results=(*results, receipt))
+    assert report is not None
+    uploads = []
+    if channel == "web":
+        from nullion import web_app
+        from nullion.tools import ToolRegistry
+        if case == "changed":
+            path.write_bytes(b"other")
+        from nullion.artifact_lifecycle import publication_file_digests
+        verified = publication_file_digests(selected, report.results)
+        descriptors = web_app._web_artifact_descriptors(runtime, selected, principal_id=principal,
+                                                        verified_digests=verified)
+        assert len(descriptors) == int(case in {"delivered", "partial"})
+        paths = web_app._web_result_artifact_paths(descriptors)
+        approval_resume.settle_prepared_report(runtime.store, approval, report, artifact_paths=paths,
+            web_published=True, **args)
+        if case in {"delivered", "partial"}:
+            with TestClient(web_app.create_app(runtime, None, ToolRegistry())) as client:
+                response = client.get(descriptors[0]["url"])
+                assert response.status_code == 200
+                uploads.append(response.content)
+                Path(paths[0]).write_bytes(b"new,unrelated")
+                assert client.get(descriptors[0]["url"]).status_code == 404
+    else:
+        reports.run(approval_resume.settle_prepared_report, runtime.store, approval, report,
+                    artifact_paths=tuple(selected), **args)
+        if case == "missing":
+            from nullion.messaging_adapters import prepare_reply_for_platform_delivery
+            path.write_bytes(data)
+            masked = prepare_reply_for_platform_delivery("報告\nMEDIA:"+str(path), principal_id=principal,
+                exact_artifact_paths=reports.upload_options["exact_artifact_paths"])
+            assert masked.attachments == ()
+            asyncio.run(reports.finish())
+        if case != "missing":
+            assert load_jobs(runtime.checkpoint_path)[0].last_result == "waiting_for_approval"
+            if case == "changed":
+                path.write_bytes(b"other")
+
+            async def upload(text, files):
+                uploads.extend(p.read_bytes() for p in files)
+                return True
+
+            async def send_text(text):
+                return True
+
+            async def publish():
+                from nullion.messaging_adapters import DeliveryContract
+                result = None
+                try:
+                    result = await execute_platform_reply_delivery(
+                        "報告", channel=channel, target_id="123", principal_id=principal,
+                        delivery_contract=reports.delivery_contract(DeliveryContract.message_only()),
+                        send_text=send_text, send_attachments=upload, **reports.upload_options)
+                except VerifiedUploadChanged:
+                    assert case == "changed"
+                finally:
+                    await reports.finish(result.publication_receipt if result else None)
+            asyncio.run(publish())
+    current, = load_jobs(runtime.checkpoint_path)
+    assert uploads == {"delivered": [data], "partial": [b"detail,2"]}.get(case, [])
+    assert current.last_result == ("ok" if case == "delivered" else "error: email sent, chat report unconfirmed")
+
+
+@pytest.mark.parametrize("case", [
+    "native", "program", "error", "twice", "native_twice", "reject_batch", "external", "reject", "queued_restart",
+    "stale", "first_error", "second_error", "program_second_error", "deny_second", "program_deny_second",
+    "slack", "discord", "repeat",
+])
+def test_delegated_approval_survives_admission_delay_and_restart_without_new_execution(tmp_path, monkeypatch, case):
+    """Real dispatch, approval HTTP route, SQLite and transport bytes, with only the provider and mail sink local."""
+    import asyncio
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.task_decomposer import DagPlan, DecomposedTask
+    from nullion.task_queue import TaskPriority, TaskStatus
+    from nullion.web_app import create_app
+
+    sent, attempted_subjects = [], []
+    done = threading.Event()
+
+    def sender(message, _attachments):
+        attempted_subjects.append(str(message["Subject"]))
+        sent.append(message.get_body(preferencelist=("html",)).get_content())
+        done.set()
+        if len(sent) == {"first_error":1, "second_error":2, "program_second_error":2}.get(case):
+            raise RuntimeError("mail transport failed")
+        return {"message_id": "delivered-fixture"}
+
+    native_pair = case in {"native_twice", "reject_batch", "stale", "first_error", "second_error", "deny_second"}
+    deny_second = case in {"deny_second", "program_deny_second"}
+    reject = case in {"reject", "reject_batch"}
+    external = case in {"external", "queued_restart", "slack", "discord"} or reject
+    program = case in {"program", "error", "twice", "program_second_error", "program_deny_second"}
+    channel = case if case in {"slack", "discord"} else ("telegram" if external else "web")
+    runtime, registry, _, invocation, _ = email_fixture(tmp_path, monkeypatch, sender, channel)
+    owner = invocation.principal_id
+    monkeypatch.setenv("NULLION_CODE_MODE", "on" if program else "off")
+    monkeypatch.delenv("NULLION_DEEP_AGENTS_MODEL", raising=False)
+
+    class Provider:
+        calls = 0
+
+        def create(self, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                code = f"call_tool('email_send', {invocation.arguments!r})"
+                if case in {"twice", "program_second_error", "program_deny_second"}:
+                    second = dict(invocation.arguments, subject="二番目")
+                    code += f"\ncall_tool('email_send', {second!r})"
+                if case == "error":
+                    code += "\nprint(1/0)"
+                op = {"tool_names": ["email_send"], "code": code}
+                actions = [{"type": "tool_use", "id": "send",
+                    "name": "code_mode" if program else "email_send", "input": op if program else invocation.arguments}]
+                if native_pair:
+                    actions.append({"type": "tool_use", "id": "second", "name": "email_send",
+                                    "input": dict(invocation.arguments, subject="二番目")})
+                return {"stop_reason": "tool_use", "content": actions}
+            return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "承認待ち"}]}
+
+    async def joined(agent):
+        for members in list((agent._runner_tasks_by_group or {}).values()):
+            await asyncio.gather(*list(members.values()))
+
+    def drain(agent):
+        asyncio.run_coroutine_threadsafe(joined(agent), agent._dispatcher_loop).result(timeout=40)
+
+    from nullion.context_bus import ContextBus
+
+    publications = []
+    publish = ContextBus.publish
+
+    def observe_publication(self, name, value, **ownership):
+        publications.append((name, ownership["task_id"]))
+        return publish(self, name, value, **ownership)
+
+    monkeypatch.setattr(ContextBus, "publish", observe_publication)
+    request = "このメールを送る"
+    model = Provider()
+    agent = AgentOrchestrator(model_client=model)
+    agent.set_deliver_fn(lambda *a, **kw: True)
+    agent.set_checkpoint_fn(runtime.checkpoint)
+    try:
+        task = DecomposedTask("送信", request, ["email_send"], TaskPriority.NORMAL, [], None, "receipt")
+        agent.dispatch_request_sync(conversation_id=owner, principal_id=owner, user_message=request,
+            tool_registry=registry, policy_store=runtime.store, approval_store=runtime.store,
+            single_task_fast_path=False, dag_plan=DagPlan("sequential_mission", [task]))
+        drain(agent)
+        pending, = agent.get_status(conversation_id=owner)
+        assert pending.status == TaskStatus.WAITING_INPUT, pending.result
+        key = pending.result.resume_token["approval_id"]
+        assert key and not sent and not publications
+        held = runtime.store.get_suspended_turn(key)
+        assert held.delegated_group and held.pending_tool_calls
+        if native_pair:
+            # Native calls can pause in either order. Only the saved approval
+            # identifies which exact action can execute first.
+            approved_subjects = {r["output"]["approval_id"]:r["arguments"]["subject"]
+                                 for r in held.pending_tool_calls if r["status"] == "denied"}
+            pending_ids = set(approved_subjects)
+            assert key in pending_ids and len(pending_ids) == 2
+        assert "pending_tool_calls" not in pending.metadata
+        runtime.checkpoint(force=True)
+    finally:
+        agent.shutdown_dispatcher_sync()
+
+    restarted = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    restarted.active_tool_registry = registry
+    previous_calls = model.calls
+    stale = bootstrap_persistent_runtime(tmp_path / "runtime.db") if case == "stale" else None
+    published = []
+    def delivery(_owner, text, **options):
+        if not (options.get("is_status") or options.get("is_question")):
+            published.append(text)
+        return True
+
+    resumed = AgentOrchestrator(model_client=model)
+    resumed._runner_semaphore = asyncio.Semaphore(0)
+    resumed.set_deliver_fn(delivery)
+    resumed.set_checkpoint_fn(restarted.checkpoint)
+    resumed._delivery_surface = channel
+    web = AgentOrchestrator(model_client=model) if external else resumed
+    web._delivery_surface = "web"
+    reviewer = bootstrap_persistent_runtime(tmp_path / "runtime.db") if external else restarted
+    reviewer.active_tool_registry = registry
+    try:
+        with TestClient(create_app(reviewer, orchestrator=web, registry=registry)) as client:
+            from nullion.chat_store import get_chat_store
+
+            store = get_chat_store()
+            if not external:
+                # Observe the real Web sink before the history store can coalesce duplicates.
+                sink = web._deliver_fn
+
+                def observed(conv, text, **options):
+                    ok = sink(conv, text, **options)
+                    delivery(conv, text, **options)
+                    return ok
+
+                web.set_deliver_fn(observed)
+            route = f"/api/{'reject' if reject else 'approve'}/{key}"
+            approved = client.post(route, json={"mode": "once"})
+            assert approved.status_code == 200 and approved.json()["ok"], approved.text
+            if external:
+                assert not sent and not web.get_status(conversation_id=owner)
+                if not reject:
+                    assert "saved for the original chat" in str(approved.json().get("resume")), approved.text
+                asyncio.run(resumed._apply_delegated_decisions(restarted))
+                if reject:
+                    cancelled, = resumed.get_status(conversation_id=owner)
+                    assert cancelled.status == TaskStatus.CANCELLED
+                    assert restarted.store.get_suspended_turn(key) is None
+                    assert not sent and model.calls == previous_calls
+                    if native_pair:
+                        from nullion.approvals import ApprovalStatus
+                        for decision in pending_ids:
+                            assert restarted.store.get_suspended_turn(decision) is None
+                            assert restarted.store.get_approval_request(decision).status is ApprovalStatus.DENIED
+                    return
+            else:
+                assert "Continuing" in str(approved.json().get("resume")), approved.text
+            assert not sent and restarted.store.get_suspended_turn(key).pending_tool_calls
+            if case == "repeat":
+                repeated = client.post(route, json={"mode": "once"})
+                assert "already continuing" in str(repeated.json().get("resume")), repeated.text
+                assert not sent
+            if case == "queued_restart":
+                # The old worker never obtained a permit. The new one must be
+                # able to import the approval and execute it exactly once.
+                resumed.shutdown_dispatcher_sync()
+                restarted = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+                restarted.active_tool_registry = registry
+                resumed = AgentOrchestrator(model_client=model)
+                resumed._delivery_surface = channel
+                resumed.set_checkpoint_fn(restarted.checkpoint)
+                resumed.set_deliver_fn(delivery)
+                asyncio.run(resumed._apply_delegated_decisions(restarted))
+                assert resumed._dispatcher_loop is not None
+            else:
+                resumed._dispatcher_loop.call_soon_threadsafe(resumed._runner_semaphore.release)
+            drain(resumed)
+            result, = resumed.get_status(conversation_id=owner)
+            assert done.is_set() and "承認された本文" in sent[0], result.result
+            more = deny_second or case in {"twice", "native_twice", "stale", "second_error", "program_second_error"}
+            if more:
+                assert result.status == TaskStatus.WAITING_INPUT, result.result
+                new_key = result.result.resume_token["approval_id"]
+                assert key != new_key and len(sent) == 1
+                assert not published
+                if stale:
+                    stale.checkpoint(force=True)
+                    disk = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+                    saved = disk.store.get_suspended_turn(new_key)
+                    assert saved.resume_token["approval_id"] == new_key and saved.delegated_group
+                decision = "reject" if deny_second else "approve"
+                approved = client.post(f"/api/{decision}/{new_key}", json={"mode": "once"})
+                assert approved.json()["ok"], approved.text
+                if deny_second:
+                    asyncio.run(resumed._apply_delegated_decisions(restarted))
+                drain(resumed)
+                result, = resumed.get_status(conversation_id=owner)
+            if case == "first_error":
+                assert result.status == TaskStatus.FAILED and result.result.status == "failure", result.result
+                assert not any(restarted.store.get_suspended_turn(k) for k in pending_ids)
+            elif deny_second:
+                assert result.status == TaskStatus.CANCELLED and result.result.status == "partial", result.result
+            elif case in {"error", "second_error", "program_second_error"}:
+                assert result.status == TaskStatus.FAILED and result.result.status == "partial", result.result
+                assert result.result.output and result.result.error
+            else:
+                assert result.status == TaskStatus.COMPLETE, result.result
+            assert restarted.store.get_suspended_turn(key) is None
+            client.post(route, json={"mode": "once"})
+            drain(resumed)
+            assert len(sent) == (2 if more and not deny_second else 1) and model.calls == previous_calls
+            assert len(published) == 1 and published[0], published
+            if not external:
+                rows = store.load_messages(owner)
+                assert sum(row["text"] == published[0] for row in rows) == 1, rows
+            task_id = result.task_id
+            expected = [(f"task_result:{task_id}", task_id), ("receipt", task_id)]
+            assert publications == (expected if result.status == TaskStatus.COMPLETE else []), publications
+            if native_pair:
+                assert attempted_subjects[0] == approved_subjects[key]
+            if more:
+                first, second = ((approved_subjects[key], approved_subjects[new_key])
+                                 if native_pair else ("レポート", "二番目"))
+                assert {first, second} == {"レポート", "二番目"}
+                assert attempted_subjects == ([first] if deny_second else [first, second])
+                assert published[0].count(first) == 1, published
+                successful = case in {"twice", "native_twice", "stale"}
+                assert published[0].count(second) == int(successful), published
+    finally:
+        if external:
+            web.shutdown_dispatcher_sync()
+        resumed.shutdown_dispatcher_sync()

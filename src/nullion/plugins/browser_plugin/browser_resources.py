@@ -31,6 +31,15 @@ def browser_temporary_root() -> Path:
     return root
 
 
+def desktop_browser_environment() -> dict[str, str]:
+    """A managed browser may outlive the worker and its leased temporary directory."""
+    env = os.environ.copy()
+    for key in ('TMPDIR', 'TEMP', 'TMP'):
+        if (value := env.get(key)) and (Path(value) / _MARKER).is_file():
+            env[key] = str(Path(value).parent)
+    return env
+
+
 def expire_browser_resources(root: Path, *, now: float | None = None) -> None:
     """Never traverse global temp folders, persistent profiles or deliverables."""
     now = time.time() if now is None else now

@@ -26,6 +26,9 @@ class MiniAgentConfig:
     timeout_s: float = field(default_factory=mini_agent_timeout_seconds)
     can_request_user_input: bool = True
     depth: int = 0
+    has_dependent_consumer: bool = False
+    # Private execution state. Never put raw arguments in model or progress metadata.
+    approved_suspension: Any = None
 
 
 class SubAgentDepthError(RuntimeError):

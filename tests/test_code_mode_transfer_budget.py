@@ -92,7 +92,7 @@ def test_oversized_uncertain_write_still_stops_and_cannot_be_replayed(monkeypatc
 
 
 def test_overflow_keeps_all_completed_source_views_and_saved_values_without_replay(monkeypatch):
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     monkeypatch.setenv('NULLION_CODE_MODE','on')
     monkeypatch.setenv('NULLION_CODE_MODE_MAX_TRANSFER_BYTES','64000')
     calls=[]
@@ -215,3 +215,18 @@ def test_large_detail_batch_keeps_visible_prices_and_variants_in_model_view():
         assert source['source_url'] == row['source_page_url']
         assert ''.join(source['visible_text_segments']) == row['observed_text']
     assert len(json.dumps(wire, ensure_ascii=False)) < 8_000
+
+
+def test_short_snapshot_preserves_reachability_with_repeated_heading_links():
+    from hypothesis import given, strategies as st
+
+    @given(st.integers(6, 10), st.sampled_from(["Α", "한", "表"]))
+    def check(count, label):
+        links = [{"title": label + str(i), "url": "https://test.example/first"} for i in range(count)]
+        links.append({"title": label, "url": "https://test.example/last"})
+        original = {"snapshot": {"heading_links": links, "elements": []}}
+        view = code_mode._project_browser_snapshot(original, budget=360)["snapshot"]
+        assert view["heading_links"][-1] == links[-1] and view["heading_links"][0] == links[0]
+        assert len(links) == count + 1 == view["heading_links_truncated"]["total"]
+
+    check()

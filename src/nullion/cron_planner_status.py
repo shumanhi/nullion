@@ -19,7 +19,7 @@ from typing import Any
 from nullion import runtime_cache
 from nullion.task_decomposer import TaskDecomposer
 from nullion.task_queue import TaskGroup, TaskPriority, TaskRecord, TaskStatus, make_group_id, make_task_id
-from nullion.task_status_format import format_task_status_line, format_task_status_summary
+from nullion.task_status_format import TaskStatusCard, build_task_status_card, format_task_status_line
 
 
 _PREVIEW_CACHE_MAX_ENTRIES = 64
@@ -85,38 +85,25 @@ class CronPlannerStatusPreview:
                     names.add(normalized)
         return tuple(sorted(names))
 
+    def initial_card(self) -> TaskStatusCard:
+        return self._card(TaskStatus.RUNNING)
+
     def initial_text(self) -> str:
-        status_lines = {
-            task.task_id: format_task_status_line(
-                task,
-                status=TaskStatus.RUNNING if not task.dependencies else TaskStatus.PENDING,
-            )
-            for task in self.group.tasks
-        }
-        body = format_task_status_summary(
-            self.group.tasks,
-            planner_summary=self.planner_summary,
-            subject=self.subject,
-            status_lines=status_lines,
-            default_status=TaskStatus.PENDING,
-        )
-        return _with_scheduled_task_preview_header(body, self.subject)
+        return self.initial_card().render_text()
 
     def terminal_text(self, *, success: bool) -> str:
-        terminal_status = TaskStatus.COMPLETE if success else TaskStatus.FAILED
-        terminal_tasks = [replace(task, status=terminal_status) for task in self.group.tasks]
-        status_lines = {
-            task.task_id: format_task_status_line(task, status=terminal_status)
-            for task in terminal_tasks
-        }
-        body = format_task_status_summary(
-            terminal_tasks,
-            planner_summary=self.planner_summary,
-            subject=self.subject,
-            status_lines=status_lines,
-            default_status=terminal_status,
-        )
-        return _with_scheduled_task_preview_header(body, self.subject)
+        return self._card(TaskStatus.COMPLETE if success else TaskStatus.FAILED).render_text()
+
+    def _card(self, status: TaskStatus) -> TaskStatusCard:
+        tasks = self.group.tasks
+        if status is not TaskStatus.RUNNING:
+            tasks = [replace(task, status=status) for task in tasks]
+        statuses = {task.task_id: format_task_status_line(
+            task, status=TaskStatus.PENDING if status is TaskStatus.RUNNING and task.dependencies else status,
+        ) for task in tasks}
+        return replace(build_task_status_card(
+            tasks, planner_summary=self.planner_summary, subject=self.subject, status_lines=statuses,
+        ), heading=_scheduled_task_preview_header(self.subject))
 
     def with_group_id(self, group_id: str) -> CronPlannerStatusPreview:
         target_group_id = str(group_id or "").strip()
@@ -164,12 +151,12 @@ class CronPlannerStatusPreview:
         )
 
 
-def _with_scheduled_task_preview_header(text: str, subject: str = "") -> str:
+def _scheduled_task_preview_header(subject: str = "") -> str:
     from nullion.chat_text import UserMessage, render_user_message
+
     subject_text = " ".join(str(subject or "").split())
-    header = f"SCHEDULED TASK: {subject_text}" if subject_text else "SCHEDULED TASK"
-    body = str(text or "").strip()
-    return render_user_message(UserMessage(title=header,paragraphs=(body,) if body else (),kind='scheduled'))
+    title = f"SCHEDULED TASK: {subject_text}" if subject_text else "SCHEDULED TASK"
+    return render_user_message(UserMessage(title=title, kind="scheduled"))
 
 
 def build_cron_planner_status_preview(

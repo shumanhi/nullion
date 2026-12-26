@@ -7,7 +7,7 @@ repeated projections, exact handles, source ownership, failed/successful produce
 attempts, image inputs, source samples and delegated fallback omission metadata.
 
 Browser form tests drive Web chat, SQLite, and the browser boundary against
-controlled HTTP pages. Stagehand and native browser observation cases verify
+controlled HTTP pages. Adaptive and native browser observation cases verify
 on-page evidence, navigation ownership, readiness landmarks, and action
 results. The external model is scripted for Docker runs.
 
@@ -239,6 +239,59 @@ it checks one saved identity and no source re-preparation during amendments.
 
 ```bash
 python -m pip install -e '.[test]'
+./scripts/test-affected.sh
+```
+
+`test-affected.sh` runs only the tests your changes can affect, including
+uncommitted ones. `.e2e-artifacts/test-map.json.gz` records the functions each
+test file runs and their source hashes. A test file is selected when one of those
+functions, its own source, a helper, or a repository file it names has changed, or
+when it has not been recorded. The first run has no map, so it runs every test.
+Files that pass update the map, and files that fail stay selected.
+
+Unit files share four processes. End-to-end files run in batches, three at a time.
+No option starts more than four processes at once, so the app keeps room on the same machine.
+Tests in `tests/speed_limit_tests.txt` have a time limit that a busy machine breaks,
+so they run alone at the end. Useful options are `--list` to see what would run and why,
+`--all` for every test, `--maxfail 1`, and test paths to narrow the run. Shared
+files that many tests use still select many tests.
+
+While building, use the quick check. Give it the app files you edited, and any
+tests you added:
+
+```bash
+./scripts/test-affected.sh --quick src/nullion/search_coverage.py tests/test_search_coverage.py
+```
+
+It runs the tests closest to those changes, splits big test files between four
+processes, and leaves out cases that take more than 10 seconds. It lists what it
+left out in `left-out.json`. Run the ones that cover your change before a prod patch.
+
+Old tests that no longer fit the code are listed in `tests/set_aside_tests.json`, each
+with its group and, where there is one, the known fault behind it. The group `not-sorted`
+fails on a check and could be a real fault. All of them are skipped, and each run says
+how many. Inside the container, `NULLION_RUN_SET_ASIDE=1` with pytest runs them: do that
+once before each release for the files on the list, and take off every test that passes.
+Nothing new belongs on the list.
+
+While the app also runs on the same machine, run the full suite with two unit
+processes and one end-to-end batch at a time, so that the app keeps answering. That takes about three times as long
+for the end-to-end part:
+
+```bash
+./scripts/test-affected.sh --all --unit-lanes 2 --e2e-lanes 1
+```
+
+The full suite runs once, when a branch is ready to push. The pre-push hook runs
+the command above, and the PR workflow adds the coverage gate. The workflow splits the
+end-to-end files into six parts (`NULLION_E2E_SHARD=2/6`), because one job would exceed its
+time limit. The hook skips the run
+if a full run has already passed on exactly the files being pushed. For that, a passed
+full run saves the hash of every file in `.e2e-artifacts/full-run.json`. If any file
+differs, even a document, the hook names it and runs everything. To run the coverage
+gate locally:
+
+```bash
 ./scripts/test-docker.sh
 ./scripts/e2e-docker.sh
 ```
@@ -248,11 +301,23 @@ checkout read-only, copy it into the container, and use temporary homes and
 databases. E2E tests refuse to run on the host. Screenshots and workflow receipts
 are exported to the ignored `.e2e-artifacts/` directory.
 
-Set `NULLION_E2E_WARM_CONTAINER` to reuse a running test container for a clean
-checkout. The container needs the test dependencies installed from a matching
-`/tmp/warm-install/pyproject.toml` and this checkout's artifact directory mounted
-at `/outputs`. The runners use the committed tree and create a fresh test home
-for each invocation.
+Both commands reuse this checkout's prepared container when there is one. It must
+have been made from the `nullion-e2e` Compose service, mount this checkout's
+artifact directory at `/outputs`, and hold the `pyproject.toml` and
+`docker/e2e.Dockerfile` its packages came from in `/tmp/warm-install`. Both files must equal the
+checkout's. When nothing matches, Compose builds a disposable container and
+removes it after the run. `NULLION_E2E_FRESH_CONTAINER=1` asks for a disposable one.
+
+A reused container tests the current files, including uncommitted work but not
+ignored files. Each run gets one folder, `/tmp/nr.<run>`, for its source, home and
+temporary files, so several runs can work at once. The folder and the processes
+that belong to it are removed when the run ends, fails or is stopped. The next run
+clears what a killed run left. Nothing else in the container is touched, apart
+from Nullion browser scratch folders older than a day. To run tests there by hand,
+keep every file below one folder of your own and delete it afterwards.
+
+Release hooks name the container in `NULLION_E2E_WARM_CONTAINER`. They then test
+one clean commit and refuse uncommitted work. `test-affected.sh` accepts it.
 
 Pass pytest arguments to either runner for focused work:
 
@@ -815,7 +880,7 @@ Reloaded replies retain their native runtime turn identity and completed-turn
 registration, so terminal replay can reuse the visible reply. Archived history
 uses the same restore renderer as the active conversation.
 
-Stagehand adapter tests exercise browser ownership, source results, and
+Adaptive browser tests exercise browser ownership, source results, and
 interactive action handoff. Browser worker recovery tests cover partial
 evidence, deadline handling, and process cleanup with controlled fixtures.
 

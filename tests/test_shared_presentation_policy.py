@@ -1,6 +1,7 @@
 """A single policy and content contract across producers and delivery surfaces."""
 from types import SimpleNamespace
 import pytest
+from hypothesis import given, strategies as st
 
 from nullion.chat_text import (UserMessage, ReplySection, ReplyFinding, ReplyBlock,
     render_user_message, structured_user_message, apply_presentation_preferences)
@@ -131,3 +132,25 @@ def test_slack_rendering_translates_headings_without_changing_literal_code():
     result=_format_slack_reply(text)
     assert result.startswith('*🔔 結果*\n\n*Value*')
     assert '```text\n'+literal+'\n```' in result and '`**inline**`' in result
+
+
+@given(structure=st.sampled_from(['free', 'numbered', 'bullets', 'prose']),
+       style=st.sampled_from(['plain', 'light', 'full']))
+def test_summaries_group_evidence_without_losing_uncertainty_or_choices(structure, style):
+    policy = build_presentation_prompt(Preferences(response_structure=structure, markdown_style=style))
+    assert 'Group related records' in policy and 'without assuming duplicates' in policy
+    assert 'distinct deadlines' in policy and 'numbered options' in policy
+
+
+@pytest.mark.parametrize('date_format', ['YYYY-MM-DD', 'MM/DD/YYYY', 'DD/MM/YYYY'])
+def test_the_model_gets_a_readable_date_rule_unless_the_person_chose_a_format(date_format):
+    from datetime import date
+    from nullion.preferences import Preferences, build_preferences_prompt, format_readable_date
+
+    prompt = build_preferences_prompt(Preferences(date_format=date_format))
+    chosen = date_format != 'YYYY-MM-DD'
+    assert (f'Format dates as {date_format}.' in prompt) is chosen
+    assert ('Keep YYYY-MM-DD in data: tool arguments' in prompt) is not chosen
+    # The examples are what the shared presentation writes for such days.
+    for day in (date(2026, 12, 3), date(2019, 6, 4)):
+        assert (f'"{format_readable_date(day, "YYYY-MM-DD", today=date(2026, 12, 26))}"' in prompt) is not chosen

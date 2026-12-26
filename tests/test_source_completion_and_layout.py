@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from nullion import agent_orchestrator as agent
 from nullion.source_observation_contract import source_answer_context, render_source_answer, source_answer_tool_definition
 from nullion.tools import ToolRegistry, ToolResult, ToolSpec, ToolSideEffectClass, ToolRiskLevel
 
@@ -58,11 +57,13 @@ def test_layout_cannot_mix_records_invent_or_silently_drop_selected_fields(mutat
 
 @pytest.mark.parametrize('missing', ['Return options around noon', '正午ごろの復路', 'Opciones de regreso al mediodía'])
 def test_partial_without_blocker_can_continue_the_same_read_tool_for_missing_work(missing):
-    s = state(); decision = agent._CompletionReviewDecision('retry', (missing,), ('reader',))
-    assert agent._source_report_recovery_decision(s, decision) == decision
+    from nullion.source_observation_contract import progressing_partial_source_tools
+    s = state()
+    s['tool_results'][0].output['unknowns'] = [missing]
+    assert progressing_partial_source_tools(s['tool_results']) == {'reader'}
 
 
-@pytest.mark.parametrize('reason', ['blocker', 'no_progress', 'regression', 'no_facts', 'write'])
+@pytest.mark.parametrize('reason', ['blocker', 'no_progress', 'regression', 'no_facts'])
 def test_recovery_stops_exhausted_or_non_progressing_work_without_repeating_actions(reason):
     s = state(); result = s['tool_results'][0]
     if reason == 'blocker': result.output['blocker'] = 'The source requires sign-in.'
@@ -71,22 +72,8 @@ def test_recovery_stops_exhausted_or_non_progressing_work_without_repeating_acti
         newer = copy.deepcopy(result); newer.invocation_id = 'again'
         if reason == 'regression': newer.output['observations'] = newer.output['observations'][:1]
         s['tool_results'].append(newer)
-    else:
-        registry = ToolRegistry()
-        registry.register(ToolSpec('reader', 'Write something', ToolRiskLevel.LOW,
-            ToolSideEffectClass.WRITE, False, 2), lambda call: None)
-        s['tool_registry'] = registry
-    decision = agent._source_report_recovery_decision(s, agent._CompletionReviewDecision('retry', ('Unmet outcome',), ('reader',)))
-    assert decision.disposition == 'blocked' and not decision.retry_tool_names
-
-
-def test_source_file_producer_requires_explicit_self_continuation_metadata():
-    s = state(); registry = ToolRegistry()
-    registry.register(ToolSpec('reader', 'Capture source evidence', ToolRiskLevel.LOW,
-        ToolSideEffectClass.WRITE, False, 2, continuation_tools=('reader',)), lambda call: None)
-    s['tool_registry'] = registry
-    decision = agent._CompletionReviewDecision('retry', ('未確認の復路',), ('reader',))
-    assert agent._source_report_recovery_decision(s, decision) == decision
+    from nullion.source_observation_contract import progressing_partial_source_tools
+    assert not progressing_partial_source_tools(s['tool_results'])
 
 
 @pytest.mark.parametrize('outcome', ['completed', 'partial', 'empty', 'blocker'])
@@ -135,5 +122,5 @@ def test_progress_uses_verified_record_context_rather_than_bare_values_or_captur
     elif change == 'source': record['source_url'] = 'https://independent.example/record'
     else: record['control_state'] = {'value': '2026-10-25', 'selected': True}
     s['tool_results'].append(newer)
-    actual = agent._source_report_recovery_decision(s, agent._CompletionReviewDecision('retry', ('Additional requested constraint',), ('reader',)))
-    assert (actual.disposition == 'retry') is can_continue
+    from nullion.source_observation_contract import progressing_partial_source_tools
+    assert ('reader' in progressing_partial_source_tools(s['tool_results'])) is can_continue

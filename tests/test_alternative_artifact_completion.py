@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion.agent_orchestrator import _completed_alternative_artifact_methods
+from nullion.agent_turn.artifacts import _completed_alternative_artifact_methods
 from nullion.runtime_store import RuntimeStore
 from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
@@ -93,3 +93,49 @@ def test_shared_artifact_guidance_uses_format_capabilities_and_rendered_layout(t
     assert 'measure and wrap text within each panel' in prompt
     assert 'actual final rendered pixels' in prompt
     assert 'metadata or dimensions alone are not visual inspection' in prompt
+
+
+def command_state(tmp_path, monkeypatch, *, kinds=('artifact', 'fact'), attempted=None, status='verified', plans=2):
+    state = state_for_output(tmp_path, monkeypatch)
+    last = state['tool_results'][0].output
+    last['unavailable_required_tool_names'] = ['terminal_exec']
+    last.setdefault('selected_tool_names', ['image_generate'])
+    if attempted:
+        state['tool_results'].insert(1, ToolResult('command', 'terminal_exec', attempted, {}, 'refused'))
+    if plans == 2:
+        state['tool_results'].insert(0, ToolResult('first-plan', 'request_tool_scope', 'completed', {
+            'selected_tool_names': ['terminal_exec'], 'required_tool_names': ['terminal_exec']}))
+    state['workflow_checkpoint'] = SimpleNamespace(outcomes={
+        str(index): {'kind': kind, 'required': True, 'status': 'pending' if kind == 'artifact' else status}
+        for index, kind in enumerate(kinds)})
+    return state
+
+
+def test_a_dropped_command_that_never_ran_does_not_leave_finished_files_unfinished(tmp_path, monkeypatch):
+    from nullion.agent_turn.artifacts import _required_delivery_tools
+    state = command_state(tmp_path, monkeypatch)
+    assert 'terminal_exec' not in _required_delivery_tools(state, state['tool_results'], state['artifacts'])
+
+
+@pytest.mark.parametrize('changes', [
+    {'kinds': ('artifact', 'action')}, {'kinds': ('artifact', 'computation')}, {'kinds': ('fact',)}, {'kinds': ()},
+    {'attempted': 'failed'}, {'attempted': 'denied'}, {'status': 'pending'}, {'plans': 1}])
+def test_a_command_that_may_still_be_owed_stays_required(tmp_path, monkeypatch, changes):
+    from nullion.agent_turn.artifacts import _required_delivery_tools
+    state = command_state(tmp_path, monkeypatch, **changes)
+    assert 'terminal_exec' in _required_delivery_tools(state, state['tool_results'], state['artifacts'])
+
+
+def test_a_command_the_first_plan_could_not_use_stays_required(tmp_path, monkeypatch):
+    from nullion.agent_turn.artifacts import _required_delivery_tools
+    state = command_state(tmp_path, monkeypatch)
+    state['tool_results'][0].output['selected_tool_names'] = []
+    assert 'terminal_exec' in _required_delivery_tools(state, state['tool_results'], state['artifacts'])
+
+
+def test_a_missing_file_keeps_the_dropped_command_required(tmp_path, monkeypatch):
+    from pathlib import Path
+    from nullion.agent_turn.artifacts import _required_delivery_tools
+    state = command_state(tmp_path, monkeypatch)
+    Path(state['artifacts'][0]).unlink()
+    assert 'terminal_exec' in _required_delivery_tools(state, state['tool_results'], state['artifacts'])

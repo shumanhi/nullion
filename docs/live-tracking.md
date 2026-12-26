@@ -16,6 +16,9 @@ a tracker cannot bypass a login, website restriction, or missing permission.
 Nullion selects the route through structured task/tool scope. If temporary versus
 recurring work, the condition, or the tracking window is unclear, it should ask a
 numbered question before creating anything. A reply such as `1` selects an option.
+Each option states its defaults: live tracking checks every 5 minutes for the next
+2 hours, and a recurring schedule checks once a day until you turn it off. Add how
+long or how often to the number to change that.
 
 ## Start from chat
 
@@ -180,7 +183,11 @@ the failure reason. Evidence is never silently truncated to produce a match.
 
 A cron configured to alert only on matches continues to use the recurring
 scheduler. Its Doctor monitoring is separate from live-tracker error handling.
-Under Crons, configure Doctor monitoring and the streak threshold (default 12).
+Doctor sends one notice when an alert-only job can't finish a check, already at
+the first failure, because such a job is silent when all is well. Other jobs get
+a notice after three failed runs in a row. When the job works again, Doctor says so.
+Under Crons, configure Doctor monitoring and the streak threshold. Without your own
+threshold, a streak of checks without a match counts as long after 12.
 Doctor distinguishes successfully completed no-match checks from failed checks.
 Successful no-match streak notices require an explicit opt-in for that job.
 Failure and recovery notices report the latest known state.

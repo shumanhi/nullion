@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings, strategies as st
 
 from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
 from nullion.workflow_recovery import (
@@ -39,6 +40,194 @@ def test_only_same_call_success_or_verified_outcome_closes_failure():
     outcome = build_execution_outcome(tool_results=[failed, success], user_visible_message='9', delivery_status='sent')
     assert outcome.status == ExecutionStatus.SUCCEEDED and outcome.delivery_succeeded
     assert 'tool_recovered:read' in outcome.evidence
+
+
+@settings(deadline=None)
+@given(st.sampled_from(['東京', 'Հայ', 'запись']), st.booleans(),
+       st.sampled_from(['exact', 'unknown', 'denied', 'reused', 'uncertain', 'stale', 'wrong_status',
+                       'wrong_name', 'write', 'not_executed', 'ambiguous', 'missing_operation', 'other_failure',
+                       'early', 'blocked', 'duplicate', 'cached', 'changed_input']))
+def test_stopped_program_only_inherits_exact_native_resolution(label, resume, mode):
+    from nullion.tool_repair_contract import latest_native_repair
+
+    checkpoint = WorkflowCheckpoint('w', 'c', 'g')
+    failed = failure(label, status='denied' if mode == 'denied' else 'failed')
+    if mode == 'not_executed':
+        failed.output['executed'] = False
+    child = {'invocation_id': label, 'tool_name': 'other' if mode == 'wrong_name' else 'read',
+             'reused': mode == 'reused', 'status': 'completed' if mode == 'wrong_status' else failed.status,
+             'operation_kind': 'write' if mode in {'write', 'not_executed'} else 'read'}
+    program = ToolResult('program', 'code_mode', 'failed', {
+        'reason': 'code_mode_operation_stopped', 'stopped_native_operation_id': '?' if mode == 'unknown' else label,
+        'operations': [] if mode == 'missing_operation' else [child, child] if mode == 'ambiguous' else [child],
+        **({'uncertain_write': {'tool_name': 'other'}} if mode == 'uncertain' else {})})
+    corrected = ToolResult('done', 'read', 'completed', {'value': label})
+    rows = [failed, program]
+    if mode == 'other_failure':
+        rows.insert(0, failure('other'))
+    if mode in {'exact', 'not_executed'}:
+        assert latest_native_repair(rows)[0] is failed
+    if mode == 'stale':
+        failed.recovered_by = ('omitted',)
+    elif mode != 'denied':
+        failed.recovered_by = ('done',)
+    if mode == 'early':
+        rows.insert(0, corrected)
+    else:
+        rows.append(corrected)
+    if mode == 'duplicate':
+        rows.append(ToolResult('done', 'other', 'completed', {}))
+    if mode == 'cached':
+        corrected.response_requirements = {'_retained_observation': True}
+    if mode == 'blocked':
+        corrected.output['goal_status'] = 'blocked'
+    metadata = {}
+    if mode == 'changed_input':
+        failed.recovered_by = ()
+        rows.append(ToolResult('new', 'code_mode', 'completed', {}))
+        metadata = {k: {'arguments': {'code': 'lookup(変数)'}} for k in ('program', 'new')}
+    checkpoint.observe(rows, metadata, registry())
+    if resume:
+        checkpoint = WorkflowCheckpoint.restore(checkpoint.to_dict(), workflow_id='w', conversation_id='c', goal_digest='g')
+        failed.recovered_by = program.recovered_by = ()
+        checkpoint.observe(rows, {}, registry())
+    expected = ('done',) if mode in {'exact', 'not_executed', 'other_failure'} else ()
+    assert program.recovered_by == expected
+    assert ('program' in checkpoint.open_issues) == (not expected)
+    if mode == 'other_failure':
+        assert 'other' in checkpoint.open_issues and not rows[0].recovered_by
+
+
+@settings(deadline=None)
+@given(st.integers(0, 55), st.booleans(), st.sampled_from(['selected', 'missing', 'unverified', 'other',
+                                                         'reused', 'early', 'blocked', 'uncertain']))
+def test_only_selected_later_read_can_supersede_rejected_arguments(noise, reverse, mode):
+    failed = ToolResult('f', 'read', 'failed', {'reason': 'invalid_tool_arguments', 'executed': False,
+        'recovery': {'kind': 'correct_arguments', 'retry_tool_name': 'read', 'argument_constraints': {'required': ['id']}}})
+    if mode == 'uncertain':
+        failed.output['uncertain_write'] = {'tool_name': 'read'}
+    corrected = ToolResult('ok', 'read', 'completed', {'value': '資料', 'terminal_user_action_required': mode == 'blocked'},
+                           response_requirements={'_native_reused_observation': mode == 'reused'})
+    sibling = ToolResult('s', 'other', 'completed', {'value': '資料'})
+    extras = [ToolResult(f'n{i}', 'read' if i % 2 else 'other', 'completed', {'value': '資料'}) for i in range(noise)]
+    if reverse:
+        extras.reverse()
+    rows = [corrected, failed, sibling] if mode == 'early' else [failed, sibling, corrected]
+    rows += extras
+    checkpoint = WorkflowCheckpoint('w', 'c', 'g')
+    checkpoint.observe(rows, {}, registry())
+    selected = 's' if mode == 'other' else 'gone' if mode == 'missing' else 'ok'
+    checkpoint.outcomes = {'x': {'kind': 'fact', 'required': True, 'status': 'verified',
+                                  'evidence': [{'invocation_id': selected}]}}
+    checkpoint.finish(rows, verified=mode != 'unverified')
+    assert failed.recovered_by == (('ok',) if mode == 'selected' else ())
+
+
+@settings(deadline=None, max_examples=50)
+@example("calendar_id", "same", True, False, None)
+@example("forecast_days", "same", False, True, "")
+@example("provider_id", "changed", False, True, " ")
+@given(st.sampled_from(["calendar_id", "forecast_days", "provider_id", "connection", "対象"]),
+       st.sampled_from(["same", "changed", "unselected", "missing", "ambiguous", "no_proof", "stale"]),
+       st.booleans(), st.booleans(), st.sampled_from([None, "", " "]))
+def test_correcting_missing_arguments_retains_the_original_target(field, mode, resume, reverse, blank):
+    from nullion.tools import ToolInvocation
+
+    tools = registry()
+    spec = tools.get_spec("read")
+    spec.input_schema = {"type": "object", "required": [field, "開始", "終了"]}
+    original = {field: 3 if field == "forecast_days" else "甲"}
+    if blank is not None:
+        original["開始"] = blank
+    first = tools._preflight_schema_result(spec, ToolInvocation("bad", "read", "owner", original))
+    assert set(first.output["missing_required"]) == {"開始", "終了"}
+    operation = {"status": "failed", "operation_kind": "read", "tool_name": "read",
+                 "invocation_id": "bad", "reused": False}
+    program = ToolResult("program", "code_mode", "failed", {"reason": "code_mode_operation_stopped",
+        "stopped_native_operation_id": "bad", "operations": [operation]})
+    cp = WorkflowCheckpoint("w", "c", "g")
+    rows = [first, program]
+    corrected = {**original, "開始": "12:30", "終了": "16:30"}
+    if mode == "changed":
+        corrected[field] = "乙"
+    if mode == "missing":
+        corrected.pop("終了")
+    metadata = {"bad": {"arguments": original}, "ok": {"arguments": corrected},
+                "other": {"arguments": {**corrected, field: "丙"} if mode != "ambiguous" else corrected}}
+    ok = ToolResult("ok", "read", "completed", {"value": "同"})
+    other = ToolResult("other", "read", "completed", {"value": "同"})
+    if mode == "stale":
+        rows.insert(0, ok)
+    cp.observe(rows, metadata, tools)
+    if resume:
+        cp = WorkflowCheckpoint.restore(cp.to_dict(), workflow_id="w", conversation_id="c", goal_digest="g")
+    rows.extend([other] if mode == "stale" else [other, ok] if reverse else [ok, other])
+    cp.observe(rows, metadata, tools)
+    selected = ["other"] if mode == "unselected" else ["ok", "other"] if mode == "ambiguous" else ["ok"]
+    cp.outcomes = {"x": {"kind": "fact", "required": True, "status": "verified",
+                         "evidence": [{"invocation_id": key} for key in selected]}}
+    cp.finish(rows, verified=mode != "no_proof")
+    assert first.recovered_by == program.recovered_by == (("ok",) if mode == "same" else ())
+
+
+@given(st.booleans(), st.sampled_from(['id', 'connection', 'path']), st.booleans(), st.booleans())
+def test_argument_correction_does_not_close_another_read(reverse, field, verified, precondition):
+    checkpoint = WorkflowCheckpoint('w', 'c', 'g')
+
+    def reject(key):
+        if precondition:
+            return failure(key)
+        return ToolResult(key, 'read', 'failed', {'reason': 'invalid_tool_arguments', 'executed': False,
+            'recovery': {'kind': 'correct_arguments', 'retry_tool_name': 'read', 'argument_constraints': {'required': ['key']}}})
+    first, second = reject('甲'), reject('乙')
+    rows = [second, first] if reverse else [first, second]
+    rows.append(ToolResult('ok', 'read', 'completed', {'value': '同'}))
+    checkpoint.observe(rows, {key: {'arguments': {field: value}}
+                              for key, value in [('甲', 'α'), ('乙', 'β'), ('ok', 'β')]}, registry())
+    checkpoint.finish(rows, verified=verified)
+    assert first.recovered_by == () and second.recovered_by == ('ok',)
+    assert set(checkpoint.open_issues) == {'甲'}
+
+
+@settings(deadline=None)
+@given(st.sampled_from(['session_id', 'follow_link_text', 'selector', 'research_query', 'url', 'same']),
+       st.sampled_from(['資料', 'Mañana', 'דו"ח']), st.booleans())
+def test_rejected_batch_keeps_page_context_and_target_constraints(field, label, reverse):
+    from nullion.plugins.browser_plugin import register_browser_tools
+
+    tools = ToolRegistry()
+    register_browser_tools(tools)
+    checkpoint = WorkflowCheckpoint('w', 'c', 'g')
+    name = 'browser_read_pages'
+    failed = ToolResult('a', name, 'failed', {'reason': 'invalid_tool_arguments', 'executed': False,
+        'recovery': {'kind': 'correct_arguments', 'retry_tool_name': name, 'argument_constraints': {'type': 'object'}}})
+    fixed = ToolResult('b', name, 'completed', {'documents': [{'id': 'record'}]})
+    page = {'url': 'https://example.test/', 'follow_link_text': label, 'selector': '#a', 'research_query': label}
+    corrected = {**page, 'read_kind': 'text'}
+    if field not in {'same', 'session_id'}:
+        corrected[field] += '2'
+    other = {'url': page['url'], 'follow_link_text': label + '3', 'read_kind': 'text'}
+    original = [{**page, 'read_kind': 'invalid'}, other, other]
+    replacement = [other, corrected] if reverse else [corrected, other]
+    args = {'a': {'arguments': {'pages': original, 'independent_pages': True, 'session_id': '1'}},
+            'b': {'arguments': {'pages': replacement, 'independent_pages': True,
+                                'session_id': '2' if field == 'session_id' else '1'}}}
+    checkpoint.observe([failed, fixed], args, tools)
+    checkpoint.finish([failed, fixed], verified=True)
+    assert failed.recovered_by == (('b',) if field == 'same' else ())
+
+
+@given(st.integers(1, 4), st.booleans())
+def test_missing_repair_identity_never_combines_ambiguous_failures(count, reverse):
+    checkpoint = WorkflowCheckpoint('w', 'c', 'g')
+    rejected = [failure(f'失敗{i}') for i in range(count)]
+    success = ToolResult('ok', 'read', 'completed', {'value': '値'})
+    rows = [*(reversed(rejected) if reverse else rejected), success]
+    checkpoint.observe(rows, {}, registry())
+    checkpoint.outcomes = {'x': {'kind': 'fact', 'required': True, 'status': 'verified',
+                                  'evidence': [{'invocation_id': 'ok'}]}}
+    checkpoint.finish(rows, verified=True)
+    assert all(row.recovered_by == (('ok',) if count == 1 else ()) for row in rejected)
 
 
 def test_identical_retry_resolves_without_another_reviewer():
@@ -150,7 +339,7 @@ def test_inline_read_preconditions_are_not_replayed_before_the_source_can_repair
 
 
 def test_approval_receipt_serialization_keeps_budget_and_terminal_failures():
-    from nullion.agent_orchestrator import _serialize_pending_tool_calls
+    from nullion.agent_turn.state import _serialize_pending_tool_calls
     checkpoint = WorkflowCheckpoint('w', 'c', 'g')
     checkpoint.observe([failure()], {}, registry())
     checkpoint.recovery_context(registry())
@@ -292,3 +481,132 @@ def test_browser_handoff_keeps_completed_native_read_from_this_request():
     documents = retained_browser_handoff_documents(results, 2, request_invocation_ids={"preflight", "handoff"})
     assert documents == {"1.0": {"url": url, "host": "fixture.example",
         "text": "Yesterday's order section and this cart subtotal."}}
+
+
+@pytest.mark.parametrize("scheduled_producer", [False, True])
+def test_only_dispatch_owner_tracks_schedule_and_delivery_receipts(scheduled_producer):
+    scope = ToolResult('scope', 'request_tool_scope', 'completed', {})
+    metadata = {scope.invocation_id: {'arguments': {'required_outcomes': [
+        {'id': 'report', 'kind': 'artifact', 'description': 'レポート'},
+        {'id': 'delivery', 'kind': 'scheduled_delivery', 'description': '配信'},
+        {'id': 'paused', 'kind': 'schedule_disabled', 'description': '無効のまま'},
+    ]}}}
+    workflow = WorkflowCheckpoint('workflow', 'chat', 'goal')
+    workflow.observe([scope], metadata, registry())
+    assert set(workflow.outcomes) == {'report', 'delivery', 'paused'}
+
+    # Include the restored state that was persisted before the ownership fix.
+    revision = workflow.revision
+    workflow.observe([scope], metadata, registry(), scheduled_producer=scheduled_producer)
+    if scheduled_producer:
+        assert set(workflow.outcomes) == {'report'}
+        assert workflow.revision > revision
+    else:
+        assert set(workflow.outcomes) == {'report', 'delivery', 'paused'}
+
+
+@pytest.mark.parametrize("case", ["standalone", "missing_slot", "same_file", "other_file", "second_output", "rejected_scope", "reworded_scope"])
+def test_revision_aliases_keep_one_saved_report_outcome(tmp_path, case):
+    tools = registry()
+    tools.register(ToolSpec('file_write', 'Write report', ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+        False, 5, produced_artifact_extensions=('.html',)), lambda _: None)
+    report = tmp_path / 'report.html'
+    report.write_text('<html><body>記録 47</body></html>')
+    original = ToolResult('scope-1', 'request_tool_scope', 'completed', {})
+    revised = ToolResult('scope-2', 'request_tool_scope', 'completed', {
+        'artifact_deliverables': [{'role': 'file', 'extension': '.html', 'required': True}],
+    } if case != 'missing_slot' else {})
+    selected = ToolResult('scope-3', 'request_tool_scope', 'completed', {})
+    produced = ToolResult('write', 'file_write', 'completed', {
+        'artifact_path': str(report), 'artifact_paths': [str(report)],
+    })
+    metadata = {
+        original.invocation_id: {'arguments': {'required_outcomes': [
+            {'id': 'report', 'kind': 'artifact', 'description': 'レポート'},
+            {'id': 'count', 'kind': 'fact', 'description': '件数'}]}},
+        revised.invocation_id: {'arguments': {'required_outcomes': [
+            {'id': 'revision', 'kind': 'artifact', 'description': '更新後のレポート'}]}},
+        selected.invocation_id: {'arguments': {'outcome_updates': [{
+            'id': 'revision', 'status': 'verified', 'evidence': [
+                {'invocation_id': produced.invocation_id, 'json_pointer': '/artifact_path', 'value': str(report)}]}]}},
+    }
+    receipts = [original, produced, revised]
+    if case in {'other_file', 'second_output'}:
+        other = tmp_path / 'independent.html'
+        other.write_text('<html><body>その他</body></html>')
+        written = ToolResult('other', 'file_write', 'completed', {
+            'artifact_path': str(other), 'artifact_paths': [str(other)]})
+        if case == 'second_output':
+            bound = ToolResult('bound', 'request_tool_scope', 'completed', {})
+            metadata[bound.invocation_id] = {'arguments': {'outcome_updates': [{
+                'id': 'report', 'status': 'verified', 'evidence': [{'invocation_id': produced.invocation_id,
+                    'json_pointer': '/artifact_path', 'value': str(report)}]}]}}
+            receipts = [original, produced, bound, written, revised]
+        else:
+            receipts.append(written)
+        metadata[selected.invocation_id]['arguments']['outcome_updates'][0]['evidence'][0].update(
+            invocation_id='other', value=str(other))
+    if case in {'rejected_scope', 'reworded_scope'}:
+        # A paraphrase preserves the original pending fact. Only a change
+        # to the contract (here, weakening a requirement) invalidates scope.
+        metadata[revised.invocation_id]['arguments']['required_outcomes'].append(
+            {'id': 'count', 'kind': 'fact', 'description': '異なる件数', 'required': case != 'rejected_scope'})
+    checkpoint = WorkflowCheckpoint('workflow', 'chat', 'goal')
+    checkpoint.observe([*receipts, selected], metadata, tools,
+                       single_report_role=None if case == 'standalone' else 'file')
+    if case in {'same_file', 'other_file', 'rejected_scope', 'reworded_scope'}:
+        assert checkpoint.outcomes['count']['description'] == '件数'
+        assert checkpoint.outcomes['count']['required']
+        assert set(checkpoint.outcomes) == {'report', 'count'}
+        if case != 'rejected_scope':
+            assert revised.output['report_outcome_aliases'] == {'revision': 'report'}
+        else:
+            assert not revised.output.get('report_outcome_aliases')
+        if case in {'same_file', 'reworded_scope'}:
+            assert checkpoint.outcomes['report']['status'] == 'verified'
+            assert not selected.output.get('outcome_validation_errors')
+        else:
+            assert checkpoint.outcomes['report']['status'] == 'pending'
+            assert selected.output.get('outcome_validation_errors')
+    else:
+        assert set(checkpoint.outcomes) == {'report', 'revision', 'count'}
+        assert checkpoint.outcomes['revision']['status'] == 'verified'
+        if case == 'second_output':
+            assert checkpoint.outcomes['report']['status'] == 'verified'
+            assert not revised.output.get('report_outcome_aliases')
+        assert not selected.output.get('outcome_validation_errors')
+
+
+@given(st.sampled_from(["read", "browser_select_combobox", "browser_type_id"]),
+       st.sampled_from(["open", "terminal", "uncertain", "invalid", "denied"]), st.booleans(), st.booleans())
+def test_inspection_is_a_recovery_opportunity_not_replay(tool, mode, wrapped, later):
+    from nullion.research_presentation import research_read_limits
+
+    old = ToolResult("old", "browser_read_pages", "failed", {"pages": [{"status": "failed", "status_code": 404}]})
+    output = {"session_id": "s", "executed": True, "terminal_user_action_required": mode == "terminal", "uncertain_write": mode == "uncertain",
+              "recovery": {"kind": "inspect_current_state", "tool_names": ["inspect"] if mode != "invalid" else None}}
+    current = ToolResult("現", tool, "denied" if mode == "denied" else "failed", output)
+    rows = [old, current]
+    if wrapped:
+        rows.append(ToolResult("p", "code_mode", "failed", {"reason": "code_mode_operation_stopped",
+            "stopped_native_operation_id": "現", "operations": [
+                {"invocation_id": "現", "tool_name": tool, "status": current.status, "reused": False}]}))
+    if later:
+        rows.append(ToolResult("next", "other", "completed", {}))
+    cp = WorkflowCheckpoint("w", "c", "g")
+    cp.observe(rows, {}, registry())
+    saved = WorkflowCheckpoint.restore(cp.to_dict(), workflow_id="w", conversation_id="c", goal_digest="g")
+    issue = saved.open_issues["現"]
+    assert issue["recovery_tools"] == (["inspect"] if mode == "open" else [])
+    assert "old" in saved.open_issues
+    assert ("current value" in research_read_limits(saved, rows)) == (mode == "open" and tool != "read")
+    if mode == "open":
+        if tool != "read":
+            for session, moved in (("s", False), ("s", True), ("another", False), (None, False)):
+                after = [*rows, ToolResult("snap", "browser_snapshot", "completed",
+                                           {"session_id": session, "navigated": moved})]
+                assert ("current value" in research_read_limits(saved, after)) == (session == "s" and not moved)
+        action_only = SimpleNamespace(list_specs=lambda: [SimpleNamespace(name=tool)])
+        assert not saved.recovery_context(action_only)
+        assert saved.recovery_rounds == 0
+        assert "現" in saved.recovery_context(registry())["open_issues"]

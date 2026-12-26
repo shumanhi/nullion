@@ -68,8 +68,9 @@ def test_real_web_budget_resume_keeps_original_request_before_followup(tmp_path,
             names = {tool["name"] for tool in kwargs.get("tools", [])}
             if "select_attachment_format" in names:
                 return tool_response("select_attachment_format", {"extension": ".pdf", "confidence": 1, "embedded_media_extensions": []})
-            if "relationship" in system and "target_index" in system:
-                return text_response(json.dumps({"relationship": "follow_up", "effect": "revise", "confidence": 1, "target_index": 0}))
+            if "SelectTurnRelationship" in names:
+                return tool_response("SelectTurnRelationship", {"relationship": "follow_up", "effect": "revise",
+                    "confidence": 1, "target_index": 0, "target_is_explicit": True})
             if "material-requirements planner" in system:
                 return text_response(json.dumps({"all_material_requirements_enumerated": True, "material_requirements": [
                     {"requirement": "Create the requested PDF", "requirement_kind": "deliverable", "evidence_subject_id": "comparison", "eligible_evidence_tool_names": ["pdf_create"]}]}))
@@ -217,8 +218,9 @@ def test_weekend_corrections_keep_parent_and_deliver_updated_pdf(tmp_path, monke
                 names = {tool["name"] for tool in kwargs.get("tools", [])}
                 if "select_attachment_format" in names:
                     return tool_response("select_attachment_format", {"extension": None, "confidence": 1, "embedded_media_extensions": []})
-                if "relationship" in system and "target_index" in system:
-                    return text_response(json.dumps({"relationship": "follow_up", "effect": "revise", "confidence": 1, "target_index": 0}))
+                if "SelectTurnRelationship" in names:
+                    return tool_response("SelectTurnRelationship", {"relationship": "follow_up", "effect": "revise",
+                    "confidence": 1, "target_index": 0, "target_is_explicit": True})
                 if "answers_previous_clarification" in system or "Scheduler mutation recovery classifier" in json.dumps(kwargs):
                     self.slow_calls += 1
                     time.sleep(1)
@@ -323,8 +325,9 @@ def test_failed_report_keeps_concrete_failure_at_telegram_boundary(tmp_path, mon
             names = {tool["name"] for tool in kwargs.get("tools", [])}
             if "select_attachment_format" in names:
                 return tool_response("select_attachment_format", {"extension": None, "confidence": 1, "embedded_media_extensions": []})
-            if "relationship" in system and "target_index" in system:
-                return text_response(json.dumps({"relationship": "follow_up", "effect": "revise", "confidence": 1, "target_index": 0}))
+            if "SelectTurnRelationship" in names:
+                return tool_response("SelectTurnRelationship", {"relationship": "follow_up", "effect": "revise",
+                    "confidence": 1, "target_index": 0, "target_is_explicit": True})
             if "material-requirements planner" in system:
                 return text_response(json.dumps({"all_material_requirements_enumerated": True, "material_requirements": [
                     {"requirement": "Produce a sourced comparison PDF", "requirement_kind": "deliverable", "evidence_subject_id": "comparison-report", "eligible_evidence_tool_names": []}]}))

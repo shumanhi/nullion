@@ -289,6 +289,10 @@ def _channel_label_for_conversation(conversation_id: str) -> str:
         return "Web"
     if conversation_id.startswith("telegram:"):
         return f"Telegram · {conversation_id.removeprefix('telegram:')}"
+    from nullion.users import parse_messaging_chat
+
+    if (chat := parse_messaging_chat(conversation_id)) is not None and chat.place is not None:
+        return f"{chat.channel.title()} channel · {chat.place}"
     if conversation_id.startswith("slack:"):
         return f"Slack · {conversation_id.removeprefix('slack:')}"
     if conversation_id.startswith("discord:"):
@@ -1175,22 +1179,8 @@ class ChatStore:
                     (conv_id, expanded_start, expanded_end, limit),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    """SELECT id, role, text, metadata, is_error, created_at, runtime_turn_id
-                       FROM (
-                           SELECT * FROM messages
-                           WHERE conversation_id = ?
-                           ORDER BY id DESC
-                           LIMIT ?
-                       ) sub
-                       ORDER BY id ASC""",
-                    (conv_id, limit),
-                ).fetchall()
-            results = [
-                row
-                for row in (self._decrypt_row(r) for r in rows)
-                if not (row.get("role") == "user" and _is_internal_scheduled_task_context(str(row.get("text") or "")))
-            ]
+                rows = self._newest_message_rows(conn, conv_id, limit)
+            results = self._readable_messages(rows)
             if local_date:
                 tz = _local_history_timezone()
                 results = [
@@ -1207,6 +1197,44 @@ class ChatStore:
                     row['metadata'].pop('_runtime_history_projection_at', None)
             _log_chat_sqlite_timing("load_messages", started_at, self._path, rows=len(results))
             return results
+
+    @staticmethod
+    def _newest_message_rows(conn: sqlite3.Connection, conv_id: str, limit: int) -> list[sqlite3.Row]:
+        # A negative limit reads all of them.
+        return conn.execute(
+            """SELECT id, role, text, metadata, is_error, created_at, runtime_turn_id
+               FROM (
+                   SELECT * FROM messages
+                   WHERE conversation_id = ?
+                   ORDER BY id DESC
+                   LIMIT ?
+               ) sub
+               ORDER BY id ASC""",
+            (conv_id, limit),
+        ).fetchall()
+
+    def _readable_messages(self, rows: Iterable[sqlite3.Row]) -> list[dict]:
+        return [
+            row
+            for row in (self._decrypt_row(r) for r in rows)
+            if not (row.get("role") == "user" and _is_internal_scheduled_task_context(str(row.get("text") or "")))
+        ]
+
+    def load_many_messages(self, conv_ids: Iterable[str], limit: int | None = None) -> dict[str, list[dict]]:
+        """`load_messages` with the runtime identity for many conversations, through one connection.
+
+        A search reads every conversation. Opening the file for each one took longer than reading it.
+        """
+        started_at = perf_counter()
+        newest = -1 if limit is None else limit
+        with self._connect() as conn:
+            rows = {conv_id: self._newest_message_rows(conn, conv_id, newest) for conv_id in conv_ids}
+        results = {
+            conv_id: _collapse_adjacent_duplicate_bot_messages(self._readable_messages(found))
+            for conv_id, found in rows.items()
+        }
+        _log_chat_sqlite_timing("load_many_messages", started_at, self._path, rows=sum(map(len, results.values())))
+        return results
 
     def message_count(self, conv_id: str) -> int:
         with self._connect() as conn:

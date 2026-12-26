@@ -8,8 +8,21 @@ the selected conversation/turn has been revalidated.
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+from pydantic import AwareDatetime, BaseModel, StrictStr, ValidationError
+
+from .conversation_runtime import ConversationTurnDisposition
+
 
 CHOICE_EVENT = "conversation.dispatch_choice"
+
+
+class _PendingDispatchChoice(BaseModel):
+    turn_id: StrictStr
+    original_message: StrictStr
+    question: StrictStr | None = None
+    targets: tuple[tuple[StrictStr, StrictStr], ...]
+    effect: ConversationTurnDisposition = ConversationTurnDisposition.CONTINUE
+    valid_until: AwareDatetime
 
 
 def _events(store, conversation_id, event_type, limit):
@@ -38,73 +51,341 @@ def dispatch_candidates(store, conversation_id, active_ids, active_texts):
     if store is None or not callable(getattr(store, "get_conversation_turn", None)):
         return active_ids, active_texts
 
-    def family(turn_id):
-        seen = set()
-        for _ in range(12):
-            if turn_id in seen:
-                break
-            seen.add(turn_id)
-            turn = store.get_conversation_turn(turn_id)
-            if turn is None or turn.conversation_id != conversation_id or not turn.parent_turn_id:
-                break
-            turn_id = turn.parent_turn_id
-        return turn_id
-
     ids, texts = list(active_ids), list(active_texts)
-    families = {family(identity) for identity in ids}
-    for event in reversed(_events(store, conversation_id, "conversation.chat_turn", 8)):
-        identity = str(event.get("turn_id") or "")
-        if not identity or not _eligible(store, conversation_id, identity):
-            continue
-        turn = store.get_conversation_turn(identity)
-        if turn.disposition_reason == "dispatch_target_clarification":
-            continue
-        root = family(identity)
-        if root in families:
-            continue
-        families.add(root)
-        ids.append(identity)
-        root_turn = store.get_conversation_turn(root)
-        texts.append(root_turn.user_message if root_turn else str(event.get("user_message") or ""))
-        break
+    active_branches = {turn.branch_id for identity in ids if (turn := store.get_conversation_turn(identity))}
+    for turn, _ in _recent_requests(store, conversation_id, 8):
+        if turn.branch_id not in active_branches:
+            ids.append(turn.turn_id)
+            texts.append(_request_label(store, turn))
+            break
     return tuple(ids), tuple(texts)
 
+
+def _recent_requests(store, conversation_id, limit):
+    """Newest first, excluding dispatch menus, reset history and retired branches."""
+    for event in reversed(_events(store, conversation_id, "conversation.chat_turn", limit)):
+        identity = event.get("turn_id")
+        if identity and _eligible(store, conversation_id, identity):
+            turn = store.get_conversation_turn(identity)
+            if turn.disposition_reason not in {"dispatch_target_clarification", "dispatch:dispatch_target_clarification"}:
+                yield turn, event
+
+
+def _request_label(store, turn):
+    """A continuation targets the latest turn but displays the branch's request."""
+    branch = store.get_conversation_branch(turn.branch_id)
+    root = store.get_conversation_turn(branch.created_from_turn_id) if branch else None
+    if root and root.conversation_id == turn.conversation_id and root.branch_id == turn.branch_id:
+        return root.user_message
+    return turn.user_message
 
 
 def completed_browser_dispatch_candidates(store, conversation_id, *, now):
-    """Short-lived source-reading turns can anchor a semantic follow-up."""
+    """Offer the current request alongside distinct recent browser requests."""
     from nullion.connections import workspace_id_for_principal
     from nullion.conversation_history_tools import _parse_created_at
+    from nullion.request_lineage import selected_ancestor_turns
 
     reads = {"browser_run_task", "browser_read_pages", "browser_extract_text", "browser_extract_items",
              "browser_extract_detail"}
-    ids, texts = [], []
-    workspace_id = None
-    for event in reversed(_events(store, conversation_id, "conversation.chat_turn", 6)):
-        if not any(isinstance(row, dict) and row.get("status") == "completed" and row.get("tool_name") in reads
-                   for row in event.get("tool_results") or ()):
-            continue
-        identity = event.get("turn_id")
+    recent = list(_recent_requests(store, conversation_id, 6))
+    workspace_id = workspace_id_for_principal(conversation_id)
+    readers = {event.get("turn_id") for event in _events(store, conversation_id, "conversation.chat_turn", 6)
+               if event.get("workspace_id") == workspace_id
+               and any(isinstance(row, dict) and row.get("status") == "completed" and row.get("tool_name") in reads
+                       for row in event.get("tool_results") or ())}
+    if not readers:
+        return (), ()
+    # A refined request takes the place of the one that read the pages, so it stands for those pages too.
+    browser_ids = {turn.turn_id for turn, _ in recent if turn.turn_id in readers or any(
+        earlier.turn_id in readers and not _eligible(store, conversation_id, earlier.turn_id)
+        for earlier in selected_ancestor_turns(store, turn))}
+    latest = {}
+    sources = set()
+    for turn, event in recent:
         age = (now - _parse_created_at(event.get("created_at"))).total_seconds()
-        if not identity or not 0 <= age <= 600 or not _eligible(store, conversation_id, identity):
+        if event.get("workspace_id") != workspace_id or not 0 <= age <= 600:
             continue
-        if workspace_id is None:
-            workspace_id = workspace_id_for_principal(conversation_id)
-        if event.get("workspace_id") != workspace_id:
-            continue
-        ids.append(identity)
-        texts.append(str(event.get("user_message") or ""))
-        if len(ids) == 3:
+        latest.setdefault(turn.branch_id, turn)
+        if turn.turn_id in browser_ids:
+            sources.add(turn.branch_id)
+    if not sources:
+        return (), ()
+    sources.add(next(iter(latest)))
+    targets = [turn for key, turn in latest.items() if key in sources][:3]
+    return tuple(turn.turn_id for turn in targets), tuple(_request_label(store, turn) for turn in targets)
+
+
+def _request_approvals(store, conversation_id, event):
+    """The decisions this request asked for, from its own records and never from its wording."""
+    from .approval_markers import split_tool_approval_marker
+
+    marker = (split_tool_approval_marker(event.get("assistant_reply"))
+              if event.get("history_state") == "suspended" else None)
+    ids = [marker.approval_id if marker else None]
+    for row in event.get("tool_results") or ():
+        output = row.get("output") if isinstance(row, dict) else None
+        ids.append(output.get("approval_id") if isinstance(output, dict) else None)
+    ids.extend(turn.approval_id for turn in store.list_suspended_turns() if turn.conversation_id == conversation_id
+               and (turn.resume_token or {}).get("conversation_turn_id") == event.get("turn_id"))
+    found = (store.get_approval_request(identity) for identity in dict.fromkeys(ids)
+             if isinstance(identity, str) and identity)
+    return [approval for approval in found if approval is not None]
+
+
+def _approval_status(approval):
+    return str(getattr(approval.status, "value", approval.status))
+
+
+def request_card(store, conversation_id, turn_id):
+    """The card this request still waits for, or the allowed one it is running on: (approval id, running).
+
+    A turn that only pointed to the card left no answer of its own, so the
+    request it belongs to is looked up through its parent.
+    """
+    if store is None:
+        return None, False
+    events = {row.get("turn_id"): row for row in _events(store, conversation_id, "conversation.chat_turn", 50)}
+    seen = set()
+    while turn_id and turn_id not in events and turn_id not in seen:
+        seen.add(turn_id)
+        turn = store.get_conversation_turn(turn_id)
+        turn_id = turn.parent_turn_id if turn is not None and turn.conversation_id == conversation_id else None
+    if turn_id not in events:
+        return None, False
+    from nullion.approval_resume import approval_resume_running
+
+    approvals = _request_approvals(store, conversation_id, events[turn_id])
+    waiting = next((approval.approval_id for approval in approvals if _approval_status(approval) == "pending"), None)
+    if waiting is not None:
+        return waiting, False
+    running = next((approval.approval_id for approval in approvals if approval_resume_running(store, approval)), None)
+    return running, running is not None
+
+
+def open_card_id(store, conversation_id, turn_id):
+    """The approval or Continue/Stop card that this request still waits for, if any."""
+    card_id, running = request_card(store, conversation_id, turn_id)
+    return None if running else card_id
+
+
+def _earlier_version_cards(store, turn):
+    """Open cards of the versions this turn changes, and whether one was called off: (cards by id, interrupted).
+
+    An answer to a question about the change still belongs to that change.
+    """
+    conversation_id, child, seen, targets = turn.conversation_id, turn, set(), []
+    interrupted = False
+    changed = {ConversationTurnDisposition.REVISE, ConversationTurnDisposition.INTERRUPT}
+    while (child is not None and child.turn_id not in seen and child.parent_turn_id
+           and child.disposition in changed | {ConversationTurnDisposition.CONTINUE}):
+        seen.add(child.turn_id)
+        interrupted = interrupted or child.disposition is ConversationTurnDisposition.INTERRUPT
+        if child.disposition in changed or targets:
+            targets.append(child.parent_turn_id)
+        child = store.get_conversation_turn(child.parent_turn_id)
+        if child is not None and child.conversation_id != conversation_id:
             break
-    return tuple(ids), tuple(texts)
+    if not targets:
+        return {}, interrupted
+    events = {row.get("turn_id"): row for row in _events(store, conversation_id, "conversation.chat_turn", 50)}
+    return {approval.approval_id: approval for identity in targets if identity in events
+            for approval in _request_approvals(store, conversation_id, events[identity])
+            if _approval_status(approval) == "pending"
+            and ((held := store.get_suspended_turn(approval.approval_id)) is None
+                 or held.conversation_id in {None, conversation_id})}, interrupted
+
+
+def cards_being_changed(store, turn):
+    """The old cards that must wait while this change is worked out."""
+    return tuple(_earlier_version_cards(store, turn)[0])
+
+
+def replaced_card_ids(store, turn, *, tool_results, registry, paused, succeeded, fulfilled):
+    """Open cards of the versions that this changed request replaces.
+
+    They stay open until the change asks for its own card or gives a result, so a
+    change that fails never leaves the user without a card.
+    """
+    from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_ACTION
+
+    if not paused and (not succeeded or fulfilled is False):
+        return []
+    cards, interrupted = _earlier_version_cards(store, turn)
+    if not cards or paused or interrupted or any(
+            _may_have_acted({"tool_name": row.tool_name, "status": row.status, "output": row.output,
+                             "invocation_id": row.invocation_id, "response_requirements": row.response_requirements},
+                            registry) for row in tool_results if row.status == "completed"):
+        return list(cards)
+    # Text alone does not prove that a changed action happened. For a request that
+    # only waited for more time, the delivered answer is the result.
+    return [key for key, approval in cards.items() if approval.action == AGENT_TURN_LIMIT_EXTENSION_ACTION]
+
+
+def quoted_or_attached_decision(store, conversation_id, turn_id, message, *, attachments, model_client):
+    """What a quoted reply or a new file means for a request that has a card.
+
+    A quote names the request but not the wish: it can ask about the request, change
+    it or let it go on. Only a request with a card needs this check, so every other
+    message stays free of an extra model call. Without an answer nothing runs.
+    """
+    from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy, route_turn_dispatch_with_context
+
+    card_id, running = request_card(store, conversation_id, turn_id)
+    if card_id is None:
+        return None
+    contexts = dispatch_candidate_contexts(store, conversation_id, (turn_id,), ())
+    decision = route_turn_dispatch_with_context(message, active_turn_ids=(turn_id,),
+        active_turn_texts=(_request_label(store, store.get_conversation_turn(turn_id)),),
+        candidate_contexts=({**contexts[0], "incoming_attachments": list(attachments)},),
+        target_context_selected=True, model_client=model_client)
+    if decision.disposition is ConversationTurnDisposition.CONTINUE and decision.dependency_turn_ids:
+        # The waiting card was made without this file, so the request needs a new run.
+        return decision if running or not attachments else replace(
+            decision, disposition=ConversationTurnDisposition.REVISE, reason="request_with_new_file")
+    if decision.dependency_turn_ids or decision.reason == "model_structured_separate":
+        return decision
+    return TurnDispatchDecision(policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE, dependency_turn_ids=(turn_id,),
+        disposition=ConversationTurnDisposition.CONTINUE, reason="request_with_card")
+
+
+def request_waiting_behind_question(store, conversation_id, event):
+    """After a question about a request that waits for its card, that request is still the open one."""
+    read_turn = getattr(store, "get_conversation_turn", None)
+    if not callable(read_turn):
+        return event
+    events, current, seen = None, event, set()
+    while current is not None and current.get("turn_id") not in seen:
+        seen.add(current.get("turn_id"))
+        turn = read_turn(current.get("turn_id"))
+        if turn is None or turn.disposition is not ConversationTurnDisposition.BACKGROUND_FOLLOW_UP:
+            break
+        if events is None:
+            events = {row.get("turn_id"): row for row in _events(store, conversation_id, "conversation.chat_turn", 50)}
+        current = events.get(turn.parent_turn_id)
+        if current is not None and open_card_id(store, conversation_id, turn.parent_turn_id) is not None:
+            return current
+    return event
+
+
+def _may_have_acted(row, registry, denied=()):
+    """Only a proven read, or a step that proves it changed nothing, is safe to continue past."""
+    from nullion.tools import ToolResult, ToolSideEffectClass, is_completed_read_observation, native_tool_metadata
+
+    if not isinstance(row, dict):
+        return True
+    name, status = row.get("tool_name"), row.get("status")
+    output = row.get("output") if isinstance(row.get("output"), dict) else {}
+    if name in {"request_tool_scope", "inspect_retained_evidence", "chat_history_search", "memory_search"}:
+        return False
+    if output.get("executed") is False or output.get("submitted") is False:
+        return False
+    if (status == "approval_required" or output.get("reason") == "approval_required"
+            or output.get("requires_approval") is True):
+        # Until the answer is no, the action can still happen or already has.
+        spec = native_tool_metadata(registry, name)
+        return output.get("approval_id") not in denied and (
+            spec is None or spec.side_effect_class is not ToolSideEffectClass.READ)
+    if status == "denied":
+        return False
+    if name == "code_mode":
+        operations = output.get("operations")
+        return not isinstance(operations, list) or any(
+            not isinstance(item, dict) or item.get("operation_kind") != "read" for item in operations)
+    spec = native_tool_metadata(registry, name)
+    if spec is None:
+        return True
+    if spec.side_effect_class is ToolSideEffectClass.READ:
+        return False
+    return status != "completed" or not is_completed_read_observation(ToolResult(
+        row.get("invocation_id") or "", name, "completed", output,
+        response_requirements=row.get("response_requirements")), registry)
+
+
+def _newest_of_finished_chain(store, conversation_id, targets, events):
+    """The newest of several candidates when each is a finished step of one linked chain, else None."""
+    from .request_lineage import selected_ancestor_turns
+
+    identities = {identity for identity, _ in targets}
+    if any(not _eligible(store, conversation_id, identity) or open_card_id(store, conversation_id, identity) is not None
+           or (events.get(identity) or {}).get("response_fulfilled") is not True
+           or events[identity].get("history_state") == "suspended" for identity in identities):
+        return None
+    for identity in identities:
+        earlier = {turn.turn_id for turn in selected_ancestor_turns(store, store.get_conversation_turn(identity))}
+        if identities - {identity} <= earlier:
+            return identity
+    return None
+
+
+def waits_with_open_page(store, conversation_id, turn_id):
+    """Whether the last reply asked the user something and kept the page of that request open for the answer."""
+    latest = _events(store, conversation_id, "conversation.chat_turn", 1)
+    if not latest or latest[-1].get("turn_id") != turn_id or latest[-1].get("response_fulfilled") is not False:
+        return False
+    pending = latest[-1].get("pending_request")
+    return isinstance(pending, dict) and (
+        isinstance(pending.get("browser_confirmation"), dict)
+        or latest[-1].get("needs_input") is True and isinstance(pending.get("browser_page"), dict))
+
+
+def continue_only_candidate(decision, store, conversation_id, registry):
+    """Link an unnamed "continue" when one request fits and nothing in it could happen twice.
+
+    A running request, a change, a cancellation and an unavailable model decision
+    still need the user's choice. So does a request that already acted, for example
+    by sending an email. The link adds context only, never permission or approval.
+    A request that waits for its card is linked too: the caller shows that card and
+    runs nothing. A request that asked for a detail and kept its page open is linked
+    as well: its last press still needs a yes on its own card.
+
+    Several candidates count as one when each is a finished step of the same chain.
+    Nothing is left to continue there, so the message becomes a new question about
+    the newest step and takes over no earlier work. For that, the model need not name
+    "continue": a new result or no effect is enough, but never a change, a stop or a guess.
+    """
+    chain = len(decision.clarification_targets) > 1
+    if not decision.clarification_targets or not (decision.unnamed_continuation or (
+            chain and (decision.model_confidence or 0) >= 0.55
+            and decision.model_effect in {None, "background_follow_up"})):
+        return decision
+    events = {row.get("turn_id"): row for row in _events(store, conversation_id, "conversation.chat_turn", 50)}
+    target = identity = (_newest_of_finished_chain(store, conversation_id, decision.clarification_targets, events)
+                         if chain else decision.clarification_targets[0][0])
+    if target is None or not _eligible(store, conversation_id, target):
+        return decision
+    waiting = (open_card_id(store, conversation_id, target) is not None
+               or not chain and waits_with_open_page(store, conversation_id, target))
+    seen = set()
+    while identity and not waiting:
+        event, turn = events.get(identity), store.get_conversation_turn(identity)
+        if identity in seen or event is None or turn is None:
+            return decision
+        approvals = _request_approvals(store, conversation_id, event)
+        denied = {approval.approval_id for approval in approvals if _approval_status(approval) == "denied"}
+        # An approved card whose request has no result yet may be running right now.
+        if (event.get("history_state") == "suspended" and len(denied) < len(approvals)) or any(
+                _may_have_acted(row, registry, denied) for row in event.get("tool_results") or ()):
+            return decision
+        if chain and turn.disposition is ConversationTurnDisposition.BACKGROUND_FOLLOW_UP:
+            break  # This step had its own goal. What was done for the finished one before it is not taken up again.
+        seen.add(identity)
+        identity = turn.parent_turn_id
+    from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
+
+    return TurnDispatchDecision(policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE, dependency_turn_ids=(target,),
+        disposition=(ConversationTurnDisposition.BACKGROUND_FOLLOW_UP if chain else ConversationTurnDisposition.CONTINUE),
+        reason="newest_of_finished_chain" if chain else "only_recent_request")
+
 
 def dispatch_candidate_contexts(store, conversation_id, ids, active_ids):
     """Bounded, indexed evidence for the existing semantic admission decision."""
     rows = list(reversed(_events(store, conversation_id, "conversation.chat_turn", 8))) if store else []
     contexts = []
     for identity in ids:
-        match = None
-        for row in rows:
+        match = next((row for row in rows if row.get("turn_id") == identity), None)
+        target = store.get_conversation_turn(identity) if rows and match is None else None
+        for row in rows if target else ():
             turn_id, seen = row.get("turn_id"), set()
             for _ in range(12):
                 if turn_id == identity:
@@ -114,7 +395,9 @@ def dispatch_candidate_contexts(store, conversation_id, ids, active_ids):
                     break
                 seen.add(turn_id)
                 turn = store.get_conversation_turn(turn_id)
-                turn_id = turn.parent_turn_id if turn else None
+                if not turn or turn.branch_id != target.branch_id or turn.conversation_id != conversation_id:
+                    break
+                turn_id = turn.parent_turn_id
             if match is not None:
                 break
         contexts.append({"is_running": identity in active_ids,
@@ -124,22 +407,150 @@ def dispatch_candidate_contexts(store, conversation_id, ids, active_ids):
     return tuple(contexts)
 
 
+def conversation_choice_event(store, conversation_id, message):
+    """Look up the last delivered menu only for a numeric UI reply."""
+    numeric = str(message or "").strip()
+    if store is None or not numeric.isdecimal() or len(numeric) > 2:
+        return None, 0
+    latest = _events(store, conversation_id, "conversation.chat_turn", 1)
+    question = latest[-1] if latest else None
+    identity = question.get("turn_id") if question else None
+    return (question, int(numeric)) if identity and _eligible(store, conversation_id, identity) else (None, 0)
+
+
+def _choices_were_shown(choices, reply):
+    """Whether one numbered list in the delivered text has exactly these choices under these numbers."""
+    from nullion.markdown_tables import markdown_numbered_groups
+
+    def plain(text):
+        text = str(text)
+        return "".join(char for char in text if char.isalnum()) or "".join(text.split())
+
+    def same(label, shown):
+        # A line right below the last option belongs to it in Markdown, but it is not part of the label.
+        rows = "\n".join(shown).splitlines()
+        return plain(label) in {plain("\n".join(rows)), plain("\n".join(rows[:len(label.splitlines())]))}
+
+    groups, _ = markdown_numbered_groups(str(reply or ""))
+    return any(len(group) == len(choices) and all(
+        str(number) in group and same(label, group[str(number)])
+        for number, label in enumerate(choices, 1)) for group in groups)
+
+
+def turn_choice_fields(presentation, reply):
+    """One history format for a new or resumed request on any chat surface.
+
+    A number must mean the option the person saw. When another text replaced the
+    menu, its hidden choices are not saved and the number is read from that text.
+    """
+    from copy import deepcopy
+    from nullion.redaction import redact_text
+
+    if not isinstance(presentation, dict):
+        return {}
+    fields = {}
+    choices = presentation.get("numbered_choices")
+    if isinstance(choices, (list, tuple)):
+        labels = [label for label in choices if isinstance(label, str)]
+        shown = _choices_were_shown(labels, reply)
+        if shown:
+            fields["numbered_choices"] = [redact_text(label) for label in labels]
+        settings = presentation.get("choice_settings")
+        if shown and isinstance(settings, (list, tuple)) and len(settings) == len(labels):
+            fields["choice_settings"] = deepcopy(list(settings))
+            fields["choice_scope_is_plain"] = presentation.get("choice_scope_is_plain") is True
+    pending = presentation.get("pending_request")
+    if isinstance(pending, dict):
+        fields["pending_request"] = deepcopy(pending)
+        if isinstance(choices, (list, tuple)) and "numbered_choices" not in fields:
+            # Their numbers belong to the menu nobody saw. A "1" for another list may never confirm a booking.
+            for key in ("research_stop_option", "browser_confirmation"):
+                fields["pending_request"].pop(key, None)
+    if presentation.get("needs_input") is True:
+        fields["needs_input"] = True
+    return fields
+
+
+def recorded_choice_label(question, option):
+    choices = question.get("numbered_choices")
+    if (isinstance(choices, (list, tuple)) and 1 <= option <= len(choices)
+            and isinstance(label := choices[option - 1], str) and label.strip()):
+        return label
+    return None
+
+
+def repeated_choice_card(store, conversation_id, parent_turn_id, message):
+    """The card opened by the same number for the same menu, if it is open or running: (approval id, running).
+
+    Another number, or a number for a newer menu, is a new choice. A bare number
+    without a parent can only repeat the message right before it.
+    """
+    picked = str(message or "").strip()
+    if store is None or not picked.isdecimal() or len(picked) > 2:
+        return None, False
+    rows = list(_events(store, conversation_id, "conversation.chat_turn", 16))
+    if not parent_turn_id:
+        rows = rows[-1:]
+        parent_turn_id = rows[0].get("turn_id") if rows else None
+    for row in reversed(rows):
+        earlier = str(row.get("user_message") or "").strip()
+        same_menu = (row.get("parent_turn_id") == parent_turn_id
+                     or row.get("turn_id") == parent_turn_id and not row.get("numbered_choices"))
+        if same_menu and earlier.isdecimal() and int(earlier) == int(picked):
+            card_id, running = request_card(store, conversation_id, row.get("turn_id"))
+            if card_id is not None:
+                return card_id, running
+    return None, False
+
+
+def tracking_choice_answer(store, conversation_id, turn, *, option=None, label=None):
+    """What this reply settles in the tracking question its parent turn asked.
+
+    Returns the question and its answer. No answer: the parent asked no such question,
+    it was acted on already, or this message is not a reply to it. Empty: possibly
+    answered in words. A number counts only when it picked its label from this very menu.
+    """
+    if store is None or not turn.parent_turn_id or turn.disposition not in (
+            ConversationTurnDisposition.CONTINUE, ConversationTurnDisposition.REVISE):
+        return None, None
+    rows = list(_events(store, conversation_id, "conversation.chat_turn", 16))
+    index = next((i for i in reversed(range(len(rows))) if rows[i].get("turn_id") == turn.parent_turn_id), None)
+    if index is None:
+        return None, None
+    question = rows[index]
+    settings, choices = question.get("choice_settings"), question.get("numbered_choices")
+    if (not isinstance(settings, list) or not isinstance(choices, list) or len(settings) != len(choices)
+            or not any(isinstance(row, dict) and row.get("tracking_mode") for row in settings)):
+        return None, None
+    linked = {turn.parent_turn_id}
+    for row in rows[index + 1:]:
+        if row.get("parent_turn_id") in linked:
+            linked.add(row.get("turn_id"))
+            if any(result.get("tool_name") in ("create_live_tracker", "create_cron") and result.get("status") == "completed"
+                   for result in row.get("tool_results") or ()):
+                return None, None
+    if type(option) is not int or label is None:
+        return question, {}
+    if recorded_choice_label(question, option) != label:
+        return None, None
+    picked = settings[option - 1]
+    return question, picked if isinstance(picked, dict) else {}
+
+
 def selected_conversation_option(store, conversation_id, message):
-    from .conversation_runtime import ConversationTurnDisposition
     from .intent_router import has_unambiguous_numbered_selection
     from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
-    if store is None:
+
+    question, option = conversation_choice_event(store, conversation_id, message)
+    if question is None:
         return None
-    latest = _events(store, conversation_id, "conversation.chat_turn", 1)
-    if not latest:
-        return None
-    question = latest[-1]
-    identity = question.get("turn_id")
-    if (not identity or not _eligible(store, conversation_id, identity)
-            or not has_unambiguous_numbered_selection(message, question.get("assistant_reply"))):
+    if "numbered_choices" in question:
+        if recorded_choice_label(question, option) is None:
+            return None
+    elif not has_unambiguous_numbered_selection(message, question.get("assistant_reply")):
         return None
     return TurnDispatchDecision(policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE,
-        dependency_turn_ids=(identity,), disposition=ConversationTurnDisposition.CONTINUE,
+        dependency_turn_ids=(question["turn_id"],), disposition=ConversationTurnDisposition.CONTINUE,
         reason="numbered_conversation_choice")
 
 
@@ -151,6 +562,8 @@ def record_dispatch_choice(store, conversation_id, question_turn_id, message, de
         "turn_id": question_turn_id, "status": "pending", "original_message": message,
         "targets": [list(row) for row in decision.clarification_targets],
         "effect": decision.clarification_effect.value,
+        "model_effect": decision.model_effect,
+        "model_confidence": decision.model_confidence,
         "question": dispatch_choice_question(decision),
         "valid_until": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -158,7 +571,7 @@ def record_dispatch_choice(store, conversation_id, question_turn_id, message, de
 
 
 def selected_dispatch_choice(store, conversation_id, message, reply_context=None):
-    from .conversation_runtime import ConversationTurnDisposition
+    from .chat_text import strip_emoji_characters
     from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
 
     if store is None:
@@ -166,50 +579,61 @@ def selected_dispatch_choice(store, conversation_id, message, reply_context=None
     rows = _events(store, conversation_id, CHOICE_EVENT, 1)
     if not rows or rows[-1].get("status") != "pending":
         return None
-    pending = rows[-1]
     try:
-        if datetime.fromisoformat(pending["valid_until"]) <= datetime.now(timezone.utc):
-            return None
-    except (KeyError, ValueError, TypeError):
+        pending = _PendingDispatchChoice.model_validate(rows[-1])
+    except ValidationError:
+        return None
+    if pending.valid_until <= datetime.now(timezone.utc):
         return None
     # An explicit reply to another message must never consume this question.
     context = reply_context or {}
-    anchored = (str(context.get("reply_to_turn_id") or "") == pending["turn_id"]
-        or bool(context.get("reply_to_text") and context["reply_to_text"] == pending.get("question")))
+    anchored = (str(context.get("reply_to_turn_id") or "") == pending.turn_id
+        or bool(context.get("reply_to_text")
+                # The quoted message carries the accent that the saved question does not have.
+                and strip_emoji_characters(context["reply_to_text"]) == strip_emoji_characters(pending.question)))
     if context and not anchored:
         return None
     selected = str(message or "").strip()
     if not selected.isdecimal() or len(selected) > 2:
         return None
-    targets = tuple(tuple(row) for row in pending["targets"])
+    targets = pending.targets
     option = int(selected)
     base = TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL,
         reason="ambiguous_dispatch_target", clarification_targets=targets,
-        clarification_effect=ConversationTurnDisposition(pending.get("effect", "continue")),
-        resolved_message=pending["original_message"])
+        clarification_effect=pending.effect,
+        resolved_message=pending.original_message)
     latest = _events(store, conversation_id, "conversation.chat_turn", 1)
-    if not anchored and (not latest or latest[-1].get("turn_id") != pending["turn_id"]):
+    if not anchored and (not latest or latest[-1].get("turn_id") != pending.turn_id):
         # An older concurrent task can finish after this menu was delivered.
-        # Its late result is not a new user choice or a new request. Re-show
-        # the menu rather than letting the number enter that task's context.
-        question = store.get_conversation_turn(pending["turn_id"])
+        # Only the independent option can proceed without touching an older
+        # task. A newer request or a competing choice still needs clarification.
+        question = store.get_conversation_turn(pending.turn_id)
         completed = store.get_conversation_turn(latest[-1].get("turn_id")) if latest else None
-        if question is not None and completed is not None and completed.created_at < question.created_at:
+        if question is None or completed is None or completed.created_at >= question.created_at:
+            return None
+        if option != len(targets) + 1:
             return base
-        return None
+        # The recorded dispatch menu owns numeric replies ahead of an
+        # ordinary numbered list in a late answer. Only typed choices compete.
+        recorded = _events(store, conversation_id, "conversation.turn_recorded", 1)
+        if (
+            not recorded or recorded[-1].get("turn_id") != pending.turn_id
+            or latest[-1].get("pending_request") or latest[-1].get("numbered_choices")
+        ):
+            return base
     if not 1 <= option <= len(targets) + 1:
         return base
     dependencies = () if option == len(targets) + 1 else (targets[option - 1][0],)
     if dependencies and not _eligible(store, conversation_id, dependencies[0]):
         remaining = tuple(row for row in targets if _eligible(store, conversation_id, row[0]))
         return replace(base, clarification_targets=remaining, reason="dispatch_target_unavailable")
-    effect = ConversationTurnDisposition(pending.get("effect", "continue"))
+    effect = pending.effect
     decision = TurnDispatchDecision(
         policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE if dependencies else TurnDispatchPolicy.PARALLEL,
         dependency_turn_ids=dependencies,
         disposition=effect if dependencies else ConversationTurnDisposition.INDEPENDENT,
-        reason="numbered_dispatch_choice", resolved_message=pending["original_message"])
-    store.add_conversation_event({**pending, "status": "selected", "selected_option": option,
+        reason="numbered_dispatch_choice", resolved_message=pending.original_message)
+    store.add_conversation_event({**rows[-1], "status": "selected", "selected_option": option,
         "created_at": datetime.now(timezone.utc).isoformat()})
     return decision
 

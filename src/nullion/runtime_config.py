@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from nullion.runtime_home import default_credentials_path as _default_credentials_path
 import os
+from copy import deepcopy
+from threading import RLock
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +13,89 @@ from nullion import __version__
 from nullion import runtime_cache
 from nullion.settings import Settings
 
+
+
+def workspace_plugin_kwargs_from_settings(
+    settings,
+    *,
+    default_workspace_root: str | Path | None = None,
+) -> dict[str, object]:
+    def normalize_root(raw_root: object) -> str:
+        if not isinstance(raw_root, str) or not raw_root:
+            raise ValueError("workspace plugin roots must be absolute paths")
+        candidate = Path(raw_root).expanduser()
+        if not candidate.is_absolute():
+            raise ValueError("workspace plugin roots must be absolute paths")
+        resolved = candidate.resolve()
+        if resolved == Path("/"):
+            raise ValueError("workspace plugin roots must not be filesystem root")
+        if not resolved.exists():
+            raise ValueError("workspace plugin roots must exist")
+        if not resolved.is_dir():
+            raise ValueError("workspace plugin roots must be directories")
+        return str(resolved)
+
+    kwargs: dict[str, object] = {}
+    if getattr(settings, "workspace_root", None):
+        kwargs["workspace_root"] = normalize_root(settings.workspace_root)
+    if getattr(settings, "allowed_roots", ()):
+        kwargs["allowed_roots"] = tuple(normalize_root(root) for root in settings.allowed_roots)
+    if not kwargs and default_workspace_root is not None:
+        kwargs["workspace_root"] = normalize_root(str(default_workspace_root))
+    if not kwargs:
+        raise ValueError("workspace_plugin requires workspace_root or allowed_roots")
+    return kwargs
+
+
+def refresh_access_tool_registry(registry, settings, *, runtime, messaging: bool = False) -> None:
+    """Rebind access-controlled tools after saving settings, with the same scope as startup."""
+    from nullion.artifacts import ensure_artifact_root
+    from nullion.messaging_adapters import messaging_file_allowed_roots
+    from nullion.providers import resolve_plugin_provider_kwargs
+    from nullion.tools import ToolRegistry, register_search_plugin, register_web_fetch_tool, register_workspace_plugin
+    from nullion.web_research_policy import configured_search_provider, direct_web_fetch_enabled, should_register_search_plugin
+
+    if not isinstance(registry, ToolRegistry) or settings is None:
+        return
+    build = registry._access_builder
+    if messaging and build is None:
+        return  # An embedded operator may supply its own intentionally restricted registry.
+    workspace = getattr(settings, "workspace_root", None)
+    root = Path(workspace).expanduser() if workspace else None
+    if messaging and root is None:
+        root = Path(runtime.checkpoint_path).parent
+    artifact = ensure_artifact_root(runtime)
+    roots = messaging_file_allowed_roots(
+        *((root, artifact) if messaging else (artifact, root)),
+        *(Path(item).expanduser() for item in getattr(settings, "allowed_roots", ()) if item),
+    )
+    plugins = registry._plugin_registration_allowed
+    replacement = ToolRegistry(plugin_registration_allowed=plugins, filesystem_allowed_roots=roots)
+    try:
+        direct = direct_web_fetch_enabled(settings)
+        if build is not None:
+            build(replacement, workspace_root=None, allowed_roots=roots, direct_web_fetch_enabled=direct)
+            if (plugins and "workspace_plugin" in getattr(settings, "enabled_plugins", ())
+                    and (messaging or workspace or getattr(settings, "allowed_roots", ()))):
+                register_workspace_plugin(replacement, **workspace_plugin_kwargs_from_settings(
+                    settings, default_workspace_root=Path(__file__).resolve().parents[2] if messaging else None,
+                ))
+        elif direct:
+            register_web_fetch_tool(replacement)
+        if (plugins and "search_plugin" in getattr(settings, "enabled_plugins", ())
+                and should_register_search_plugin(settings)):
+            provider = configured_search_provider(settings)
+            if provider:
+                register_search_plugin(replacement, **resolve_plugin_provider_kwargs(
+                    plugin_name="search_plugin", provider_name=provider,
+                ))
+    finally:
+        # A broken provider binding must not leave previously granted access live.
+        registry.replace_tool_group(
+            replacement, cleanup_group="runtime_access",
+            plugin_names=("search_plugin", "workspace_plugin") if build else ("search_plugin",),
+        )
+        registry.set_filesystem_allowed_roots(roots)
 
 
 def media_configuration_signature(settings: object) -> str:
@@ -45,31 +131,32 @@ def refresh_media_tool_registry(registry: object, settings: object) -> bool:
     return True
 
 
-def _default_credentials_path() -> Path:
-    configured_home = os.environ.get("NULLION_HOME")
-    if configured_home and configured_home.strip():
-        return Path(configured_home).expanduser() / "credentials.json"
-    return Path.home() / ".nullion" / "credentials.json"
-
-
 _CREDENTIALS_PATH = _default_credentials_path()
 _DEFAULT_CREDENTIALS_PATH = _CREDENTIALS_PATH
-_CREDENTIALS_CACHE_KEY: tuple[str, tuple[int, int] | None, str, tuple[int, int] | None] | None = None
+_CREDENTIALS_CACHE_KEY: tuple | None = None
 _CREDENTIALS_CACHE_VALUE: dict[str, object] | None = None
 
 
-def _file_signature(path: Path) -> tuple[int, int] | None:
+def _file_signature(path: Path) -> tuple[int, ...] | None:
     try:
         stat = path.stat()
     except OSError:
         return None
-    return (stat.st_mtime_ns, stat.st_size)
+    return (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
 
 
-def _credential_cache_key() -> tuple[str, tuple[int, int] | None, str, tuple[int, int] | None]:
-    path = _credentials_path()
+_credential_lock = RLock()
+
+
+def _credential_cache_key(path):
+    from nullion.credential_store import _credentials_key_path
+    from nullion.secure_storage import KEY_STORAGE_ENV
+
     db_path = path.with_name("runtime.db")
-    return (str(path), _file_signature(path), str(db_path), _file_signature(db_path))
+    secret_key = _credentials_key_path(db_path)
+    owner = (str(path), _file_signature(path), str(secret_key), _file_signature(secret_key),
+             os.environ.get(KEY_STORAGE_ENV), _file_signature(path.with_name(".env")))
+    return owner, (_file_signature(db_path), _file_signature(db_path.with_name("runtime.db-wal")))
 
 
 def _credentials_path() -> Path:
@@ -106,36 +193,77 @@ def _env_enabled(name: str, default: bool = True) -> bool:
     return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _load_credentials() -> dict[str, object]:
-    global _CREDENTIALS_CACHE_KEY
-    global _CREDENTIALS_CACHE_VALUE
-    cache_key = _credential_cache_key()
-    if cache_key == _CREDENTIALS_CACHE_KEY and _CREDENTIALS_CACHE_VALUE is not None:
-        return _CREDENTIALS_CACHE_VALUE
-    try:
-        from nullion.credential_store import migrate_credentials_json_to_db
+def _load_credentials(path: Path | None = None) -> dict[str, object]:
+    global _CREDENTIALS_CACHE_KEY, _CREDENTIALS_CACHE_VALUE
+    path = path or _credentials_path()
+    with _credential_lock:
+        from nullion.credential_store import encrypted_credential_row, migrate_credentials_json_to_db
 
-        payload = migrate_credentials_json_to_db(_credentials_path(), db_path=_credentials_path().with_name("runtime.db"))
-    except Exception:
-        return {}
-    credentials = payload if isinstance(payload, dict) else {}
-    _CREDENTIALS_CACHE_KEY = cache_key
-    _CREDENTIALS_CACHE_VALUE = credentials
-    return credentials
+        owner, signature = _credential_cache_key(path)
+        cached = _CREDENTIALS_CACHE_KEY
+        same_owner = cached and cached[0] == owner and _CREDENTIALS_CACHE_VALUE is not None
+        if same_owner and cached[1] == signature:
+            return deepcopy(_CREDENTIALS_CACHE_VALUE)
+        target = path.with_name("runtime.db")
+        row = None
+        try:
+            if path.exists():
+                payload = migrate_credentials_json_to_db(path, db_path=target)
+            else:
+                row = encrypted_credential_row(target)
+                # Most WAL writes belong to conversation activity. Decrypt
+                # the exact row we compared only when its contents change.
+                if row is not None and same_owner and row == cached[2]:
+                    _CREDENTIALS_CACHE_KEY = owner, signature, row
+                    return deepcopy(_CREDENTIALS_CACHE_VALUE)
+                payload = row.decrypt() if row is not None else None
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            _CREDENTIALS_CACHE_KEY = _CREDENTIALS_CACHE_VALUE = None
+            return {}
+        _CREDENTIALS_CACHE_VALUE = deepcopy(payload)
+        _CREDENTIALS_CACHE_KEY = owner, signature, row
+        return payload
+
+
+def update_model_credentials(path: Path, change) -> None:
+    global _CREDENTIALS_CACHE_KEY, _CREDENTIALS_CACHE_VALUE
+    from nullion.credential_store import update_credentials
+
+    with _credential_lock:
+        update_credentials(path, change)
+        _CREDENTIALS_CACHE_KEY = _CREDENTIALS_CACHE_VALUE = None
+    runtime_cache.invalidate_prefix("stable_context")
 
 
 def _first_model_entry(value: object) -> str:
     return next((part.strip() for part in str(value or "").split(",") if part.strip()), "")
 
 
-def current_runtime_config(*, model_client: object | None = None) -> RuntimeConfigSnapshot:
-    settings = Settings()
-    creds = _load_credentials()
+def current_runtime_config(
+    *, model_client: object | None = None, status_read: bool = False,
+) -> RuntimeConfigSnapshot:
+    if status_read:
+        settings = Settings(load_credentials=False)
+        # A status summary only needs cached model labels. It must not
+        # refresh credentials or initialize key storage.
+        creds = {}
+        if _credential_lock.acquire(blocking=False):
+            try:
+                if _CREDENTIALS_CACHE_KEY and _CREDENTIALS_CACHE_KEY[0][0] == str(_credentials_path()):
+                    creds = _CREDENTIALS_CACHE_VALUE or {}
+            finally:
+                _credential_lock.release()
+    else:
+        creds = _load_credentials()
+        settings = Settings(credential_snapshot=creds)
     model_cfg = settings.model
     provider = (
         os.environ.get("NULLION_MODEL_PROVIDER")
         or str(creds.get("provider") or "")
         or model_cfg.provider
+        or str(getattr(model_client, "provider", "") or "")
         or "unknown"
     )
     model = (
@@ -227,25 +355,14 @@ def format_runtime_config_for_prompt(*, model_client: object | None = None) -> s
 
 
 def persist_model_name(model_name: str) -> None:
-    global _CREDENTIALS_CACHE_KEY
-    global _CREDENTIALS_CACHE_VALUE
     normalized = model_name.strip()
     if not normalized:
         raise ValueError("model name is required")
-    creds = _load_credentials()
-    creds["model"] = normalized
-    from nullion.credential_store import save_encrypted_credentials
-
-    save_encrypted_credentials(creds, db_path=_credentials_path().with_name("runtime.db"))
-    _CREDENTIALS_CACHE_KEY = None
-    _CREDENTIALS_CACHE_VALUE = None
+    update_model_credentials(_credentials_path(), lambda creds: creds.update(model=normalized))
     os.environ["NULLION_MODEL"] = normalized
-    runtime_cache.invalidate_prefix("stable_context")
 
 
 def persist_admin_forced_model(model_name: str) -> None:
-    global _CREDENTIALS_CACHE_KEY
-    global _CREDENTIALS_CACHE_VALUE
     """Set the admin-forced model broadcast to all sessions.
 
     This becomes the effective model for any session that has not set its own
@@ -254,30 +371,14 @@ def persist_admin_forced_model(model_name: str) -> None:
     normalized = model_name.strip()
     if not normalized:
         raise ValueError("model name is required")
-    creds = _load_credentials()
-    creds["admin_forced_model"] = normalized
-    from nullion.credential_store import save_encrypted_credentials
-
-    save_encrypted_credentials(creds, db_path=_credentials_path().with_name("runtime.db"))
-    _CREDENTIALS_CACHE_KEY = None
-    _CREDENTIALS_CACHE_VALUE = None
+    update_model_credentials(_credentials_path(), lambda creds: creds.update(admin_forced_model=normalized))
     os.environ["NULLION_ADMIN_FORCED_MODEL"] = normalized
-    runtime_cache.invalidate_prefix("stable_context")
 
 
 def clear_admin_forced_model() -> None:
-    global _CREDENTIALS_CACHE_KEY
-    global _CREDENTIALS_CACHE_VALUE
     """Remove the admin-forced model so sessions fall back to the global default."""
-    creds = _load_credentials()
-    creds.pop("admin_forced_model", None)
-    from nullion.credential_store import save_encrypted_credentials
-
-    save_encrypted_credentials(creds, db_path=_credentials_path().with_name("runtime.db"))
-    _CREDENTIALS_CACHE_KEY = None
-    _CREDENTIALS_CACHE_VALUE = None
+    update_model_credentials(_credentials_path(), lambda creds: creds.pop("admin_forced_model", None))
     os.environ.pop("NULLION_ADMIN_FORCED_MODEL", None)
-    runtime_cache.invalidate_prefix("stable_context")
 
 
 __all__ = [

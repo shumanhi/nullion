@@ -13,9 +13,10 @@ from langgraph.graph import END, START, StateGraph
 
 from nullion.approval_display import (
     approval_display_from_request,
+    calendar_approval_message,
     format_approval_detail_markdown,
 )
-from nullion.approvals import ApprovalRequest, ApprovalStatus
+from nullion.approvals import ApprovalRequest, ApprovalStatus, is_calendar_change_approval
 from nullion.config import NullionSettings
 from nullion.connections import workspace_id_for_principal
 from nullion.events import make_event
@@ -33,11 +34,17 @@ def approval_workspace_id(approval: ApprovalRequest) -> str:
 
 
 def approval_notification_text(approval: ApprovalRequest) -> str:
+    if is_calendar_change_approval(approval):
+        # Sent outside a chat turn, so a bare number could belong to another request.
+        return calendar_approval_message(approval, reply_here=False)
     workspace_id = approval_workspace_id(approval)
     display = approval_display_from_request(approval)
+    from nullion.member_approvals import requester_line
+
+    requester = requester_line(approval)
     lines = [
         f"{display.title}",
-        f"Workspace: {workspace_id}",
+        requester or f"Workspace: {workspace_id}",
         f"Request: {display.label}",
     ]
     if display.detail:
@@ -47,7 +54,9 @@ def approval_notification_text(approval: ApprovalRequest) -> str:
     if html_preview_path:
         lines.append(f"MEDIA:{html_preview_path}")
     lines.append(f"Approval ID: {approval.approval_id}")
-    lines.append("Open the web dashboard or use the originating chat approval controls to decide.")
+    lines.append(
+        f"Allow it: /approve {approval.approval_id}\nDeny it: /deny {approval.approval_id}" if requester
+        else "Open the web dashboard or use the originating chat approval controls to decide.")
     return "\n".join(lines)
 
 
@@ -114,6 +123,10 @@ def _approval_origin_delivery_target(store, approval: ApprovalRequest) -> tuple[
     conversation_id = str(getattr(suspended_turn, "conversation_id", "") or "")
     channel, separator, identity = conversation_id.partition(":")
     channel = channel.strip().lower()
+    from nullion.users import parse_messaging_chat
+
+    if (chat := parse_messaging_chat(conversation_id)) is not None and chat.place is not None:
+        return chat.channel, chat.place
     target_id = str(getattr(suspended_turn, "chat_id", "") or identity or "").strip()
     if target_id.startswith(f"{channel}:"):
         target_id = target_id.split(":", 1)[1].strip()
@@ -155,19 +168,27 @@ def _deliver_approval_notification_target(
     settings: NullionSettings | None,
     text: str,
 ) -> bool:
+    reply_markup = None
+    if target.channel == "telegram":
+        from nullion.telegram_app import _approval_card_text, _build_approval_markup
+
+        text, reply_markup = _approval_card_text(approval), _build_approval_markup(approval=approval)
+    return deliver_text_to_target(target, text, settings=settings, reply_markup=reply_markup)
+
+
+def deliver_text_to_target(target, text: str, *, settings: NullionSettings | None, reply_markup=None) -> bool:
     if target.channel == "telegram":
         bot_token = getattr(getattr(settings, "telegram", None), "bot_token", None)
         if not bot_token:
             return False
         from nullion.telegram_entrypoint import _send_operator_telegram_delivery
-        from nullion.telegram_app import _approval_card_text, _build_approval_markup
 
         return _run_delivery(_send_operator_telegram_delivery(
             bot_token,
             target.target_id,
-            _approval_card_text(approval),
+            text,
             principal_id=target.principal_id,
-            reply_markup=_build_approval_markup(approval=approval),
+            reply_markup=reply_markup,
             suppress_link_preview=True,
         ))
     if target.channel == "slack":
@@ -200,8 +221,12 @@ def _deliver_approval_notification_target(
 def _approval_broadcast_prepare_node(state: _ApprovalBroadcastState) -> dict[str, object]:
     approval = state["approval"]
     from nullion.admin_settings import SETTINGS_REQUEST_KIND
+    from nullion.agent_turn_limits import is_bound_hard_limit, is_research_pause
+
     if approval.request_kind == SETTINGS_REQUEST_KIND:
         return {"delivered": (), "skip_reason": "settings_requester_only"}
+    if is_bound_hard_limit(approval, None) or is_research_pause(approval):
+        return {"delivered": (), "skip_reason": "tool_limit_requester_only"}
     if approval.status is not ApprovalStatus.PENDING:
         return {"delivered": (), "skip_reason": "approval_not_pending"}
     runtime = state.get("runtime")
@@ -210,7 +235,10 @@ def _approval_broadcast_prepare_node(state: _ApprovalBroadcastState) -> dict[str
         return {"delivered": (), "skip_reason": "store_unavailable"}
     if _approval_broadcast_event_exists(store, approval.approval_id):
         return {"delivered": (), "skip_reason": "already_broadcasted"}
-    workspace_id = approval_workspace_id(approval)
+    from nullion.member_approvals import approval_member
+
+    # Only the admin can allow something for a member, so only the admin is asked.
+    workspace_id = "workspace_admin" if approval_member(approval) else approval_workspace_id(approval)
     settings = state.get("settings")
     return {
         "store": store,
@@ -236,6 +264,11 @@ def _approval_broadcast_deliver_node(state: _ApprovalBroadcastState) -> dict[str
     delivered: list[str] = []
     skipped_origin = False
     include_origin = bool(state.get("include_origin"))
+    if include_origin:
+        from nullion.member_approvals import tell_member, waiting_text
+
+        # A scheduled job has no reply of its own that says why it paused.
+        tell_member(approval, waiting_text(approval), settings=settings)
     for target in state.get("targets") or ():
         if not include_origin and _is_origin_delivery_target(target, origin):
             skipped_origin = True

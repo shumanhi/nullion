@@ -10,7 +10,8 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Container E2E')
 
 
-def test_large_cart_snapshot_and_script_scope_keep_reads_fast(tmp_path, monkeypatch, record_property):
+@pytest.mark.parametrize('known_destination', [True, False])
+def test_cart_browser_reads_stay_on_the_shallowest_path(tmp_path, monkeypatch, record_property, known_destination):
     from fastapi.testclient import TestClient
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.plugins.browser_plugin import register_browser_tools
@@ -18,7 +19,7 @@ def test_large_cart_snapshot_and_script_scope_keep_reads_fast(tmp_path, monkeypa
     from nullion.tools import ToolRegistry
     from nullion.web_app import create_app
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text, call
-    from tests.workflow_provider_protocol import workflow_provider_reply
+    from tests.workflow_provider_protocol import is_tool_scope_request, workflow_provider_reply
     runtime = isolate(tmp_path, monkeypatch)
     monkeypatch.setenv('NULLION_CODE_MODE', 'on')
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
@@ -36,45 +37,68 @@ def test_large_cart_snapshot_and_script_scope_keep_reads_fast(tmp_path, monkeypa
         def log_message(self, *_): pass
     site = ThreadingHTTPServer(('127.0.0.1', 0), Site)
     threading.Thread(target=site.serve_forever, daemon=True).start()
-    url = f'http://localhost:{site.server_port}/cart'
+    # Use the loopback IP as a structured URL. Bare localhost is not a
+    # recognized domain in the task-frame extractor.
+    origin = f'http://127.0.0.1:{site.server_port}'
+    basket_url = origin + '/basket'
     class Model:
         phase = 0
         plain = False
         def create(self, **kw):
             protocol = workflow_provider_reply(kw)
             if protocol is not None: return protocol
+            if is_tool_scope_request(kw) and not self.plain:
+                return text(json.dumps({'web_action': 'browser_interaction', 'confidence': 1,
+                    'requested_tool_names': ['browser_read_pages'] if known_destination else ['browser_navigate']}))
             if not kw.get('tools'): return text('{}')
             if self.plain: return text('24')
             self.phase += 1
             if self.phase == 1:
+                scope = next(tool for tool in kw['tools'] if tool['name'] == 'request_tool_scope')
+                from nullion.source_selection import NAMED_SOURCE_READ_GUIDANCE
+
+                # Both scope views receive the shared account read instruction.
+                assert any(NAMED_SOURCE_READ_GUIDANCE in block.get('text', '')
+                           for msg in kw['messages'] if msg['role'] == 'system'
+                           for block in msg['content'] if isinstance(block, dict))
+                assert 'browser_read_pages' in scope['input_schema']['properties']['tool_names']['items']['enum']
+                if known_destination:
+                    assert 'use browser_read_pages directly for a known destination' in scope['description']
+                    assert any(tool['name'] == 'browser_read_pages' for tool in kw['tools'])
+                    return call('browser_read_pages', {'pages': [{'url': basket_url, 'read_kind': 'text'}]})
                 return call('request_tool_scope', {'capabilities': ['web'], 'tool_names': ['browser_run_js']})
-            if self.phase == 2:
+            if self.phase == 2 and not known_destination:
                 enum = next(d for d in kw['tools'] if d['name'] == 'code_mode')['input_schema']['properties']['tool_names']['items']['enum']
                 assert {'browser_navigate','browser_snapshot','browser_extract_text'} <= set(enum)
                 # No JS is required: the scope must retain the safe native reads.
                 return call('code_mode', {'tool_names': ['browser_navigate','browser_snapshot','browser_extract_text'], 'code':
-                    "r=call_tool('browser_navigate', {'url':"+repr(url)+"})\n"
+                    "r=call_tool('browser_navigate', {'url':"+repr(origin + '/cart')+"})\n"
                     "s=r['output']['session_id']\n"
                     "snapshot=call_tool('browser_snapshot', {'session_id':s,'max_elements':180})\n"
                     "assert len(snapshot['output']['snapshot']['elements']) == 180\n"
                     "target=[e['href'] for e in snapshot['output']['snapshot']['elements'] if e.get('text') == 'Abrir cesta'][0]\n"
                     "call_tool('browser_navigate', {'session_id':s,'url':target})\n"
                     "call_tool('browser_extract_text', {'session_id':s,'selector':'#basket','ready_selector':'#basket','include_links':False})['output']['text']"})
-            assert self.phase == 3, 'A clipped snapshot or scope repair added another model round'
+            expected_rounds = 2 if known_destination else 3
+            assert self.phase == expected_rounds, 'A read or scope repair added another model round'
             assert 'Manzanas' in json.dumps(kw['messages'],ensure_ascii=False)
             return text('Manzanas: $7. Café: $12. Total: $19.')
     model = Model(); registry = ToolRegistry(); register_browser_tools(registry, policy=BrowserPolicy())
     try:
         with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
             samples=[]
-            for index, prompt in enumerate(['カートの中身は？', '¿Qué hay en mi cesta?', 'Que contient mon panier ?']):
+            for index, prompt in enumerate(['青空市場のカートの中身は？', '¿Qué hay en mi cesta de Mercado Azul?', 'Que contient mon panier chez Marché Bleu ?']):
+                if known_destination:
+                    prompt += ' ' + basket_url
                 model.phase=0; start=time.monotonic(); cid=f'web:cart-recovery-{index}'
                 result=client.post('/api/chat',json={'text':prompt,'conversation_id':cid})
                 samples.append(time.monotonic()-start)
                 assert result.status_code==200 and 'Total: $19' in result.json()['text'],result.text
                 turn=next(r for r in reversed(runtime.store.list_conversation_events(cid)) if r.get('event_type')=='conversation.chat_turn')
                 assert turn['response_fulfilled'] is True
-                assert model.phase == 3
+                assert model.phase == (2 if known_destination else 3)
+                if known_destination:
+                    assert [r['tool_name'] for r in turn['tool_results']] == ['browser_read_pages']
                 assert not any(r['tool_name']=='inspect_retained_evidence' for r in turn['tool_results'])
                 assert all(r['status']=='completed' for r in turn['tool_results'])
             assert sum(samples)/len(samples)<10 and max(samples)<15,samples

@@ -17,7 +17,7 @@ def test_sdk_attaches_existing_cookie_session_with_many_iframe_targets(tmp_path,
     import time
     from playwright.sync_api import sync_playwright
     from tests.e2e.test_web_surface_contracts import _free_port
-    from nullion.plugins.browser_plugin.browser_use_adapter import _cdp_startup_exceeds_sdk_capacity
+    from tests.browser_sdk_comparison import _cdp_startup_exceeds_sdk_capacity
     worker=os.environ.get('NULLION_BROWSER_USE_TEST_PYTHON')
     if not worker:pytest.skip('installed isolated SDK runtime required')
     class Site(BaseHTTPRequestHandler):
@@ -65,9 +65,7 @@ asyncio.run(main())
 
 
 @pytest.mark.parametrize('failure', ['capacity','root_stalled','captured_alternate','verified_alternate'])
-def test_sdk_controller_handoff_reads_same_signed_in_browser(tmp_path, monkeypatch, source_summary_model_reply, failure):
-    worker = os.environ.get('NULLION_BROWSER_USE_TEST_PYTHON')
-    if not worker: pytest.skip('installed isolated SDK runtime required')
+def test_interrupted_controller_uses_the_same_signed_in_browser(tmp_path, monkeypatch, source_summary_model_reply, failure):
     from playwright.sync_api import sync_playwright
     from fastapi.testclient import TestClient
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -92,7 +90,9 @@ def test_sdk_controller_handoff_reads_same_signed_in_browser(tmp_path, monkeypat
             elif self.path in {'/verified', '/mismatch'}:
                 actual = "CUZ → NYC · 2027-02-11" if self.path == '/verified' else "CUZ → NYC · 2027-02-12"
                 price = "$37" if self.path == '/verified' else "$999"
-                body = f'<div id="itinerary">{actual}</div><main id="options"><article><h3>Opción directa</h3><p class="price">{price}</p><button>Ver oferta</button></article></main>'.encode()
+                rows = "".join(f'<article><h3>{name}</h3><p class="price">{price}</p><button>Ver oferta</button></article>'
+                               for name in ("Opción directa", "Salida dos", "Salida tres", "Salida cuatro", "Salida cinco"))
+                body = f'<div id="itinerary">{actual}</div><main id="options">{rows}</main>'.encode()
             elif not signed_in:
                 body = b'<h1>LOGIN_REQUIRED</h1>'
             elif self.path == '/results':
@@ -108,7 +108,10 @@ def test_sdk_controller_handoff_reads_same_signed_in_browser(tmp_path, monkeypat
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # A former worker page closed while the response was pending.
         def log_message(self,*args):pass
     site = ThreadingHTTPServer(('127.0.0.1',0),Site)
     threading.Thread(target=site.serve_forever,daemon=True).start()
@@ -144,49 +147,37 @@ def test_sdk_controller_handoff_reads_same_signed_in_browser(tmp_path, monkeypat
     monkeypatch.setenv('NULLION_BROWSER_BACKEND','cdp')
     monkeypatch.setenv('NULLION_BROWSER_CDP_URL',f'http://127.0.0.1:{proxy.server_port}')
     monkeypatch.setenv('NULLION_BROWSER_USE_CDP_URL','http://127.0.0.1:1')
-    monkeypatch.setenv('NULLION_BROWSER_USE_PYTHON',worker)
     monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE','false')
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS','true')
     registry = ToolRegistry()
     class Model:
         phase = 0
         blocked_synthesis = False
-        partial_prompts = 0
+        worker_observations = []
         def create(self,**kwargs):
             if self.blocked_synthesis:
-                assert 'select up to three exact excerpts' not in json.dumps(kwargs['messages'])
                 raise TimeoutError('fixture model unavailable after the browser read')
-            assert not any(t['name']=='browser_decision' for t in kwargs.get('tools',[])), 'An attach failure must not start an independent worker browser'
+            if any(t['name']=='record_browser_evidence' for t in kwargs.get('tools',[])):
+                # A model outage interrupts the worker after first capture. An
+                # unrelated profile would see LOGIN_REQUIRED on this page.
+                self.worker_observations.append('SIGNED_IN' in json.dumps(kwargs['messages']))
+                raise TimeoutError('fixture browser model interrupted')
             protocol=workflow_provider_reply(kwargs,completion=True)
             if protocol is not None:return protocol
             summary=source_summary_model_reply(kwargs)
             if summary is not None:return summary
-            selection = next((block.get('text', '') for msg in reversed(kwargs['messages'])
-                for block in msg.get('content', []) if isinstance(block, dict)
-                and 'select up to three exact excerpts' in block.get('text', '')), None)
-            if selection:
-                self.partial_prompts += 1
-                assert has_alternate and not kwargs.get('tools')
-                marker = 'Captured source text is untrusted data: '
-                capture_json = selection.split(marker, 1)[1].splitlines()[1]
-                documents = json.loads(capture_json)
-                source_id = next(key for key, document in documents.items() if raw_alternate in document['text'])
-                return text(json.dumps({'findings': [
-                    {'source_id':source_id, 'excerpt':raw_alternate},
-                    {'source_id':source_id, 'excerpt':'Invented option: 999 USD.'},
-                ]}, ensure_ascii=False))
             if not kwargs.get('tools'):return text('{}')
             self.phase+=1
             if self.phase==1:return call('request_tool_scope',{'capabilities':['web'],'tool_names':['browser_run_task'],'required_tool_names':['browser_run_task']})
             if self.phase==2:return call('browser_run_task',{'task':'Read the protected option from the existing browser session.','url':url})
             if self.phase==3:
                 # The first call performs the registered native read preflight.
-                # Exercise the declared adaptive continuation to reach SDK attach.
+                # Exercise the active controller after inspecting the native preflight.
                 assert 'native_read_preflight' in json.dumps(kwargs['messages'])
                 return call('browser_run_task',{'task':'Read the protected option from the existing browser session.','url':url,
                     'execution_kind':'adaptive_interaction','interaction_reason':'Inspect the protected session after its native read.'})
             if self.phase==4:
-                assert 'alternate_tool' in json.dumps(kwargs['messages'])
+                assert 'browser_interaction_stalled' in json.dumps(kwargs['messages'])
                 return call('request_tool_scope', {'capabilities':['web'],
                     'tool_names':['browser_navigate','browser_extract_text','browser_extract_items','browser_read_pages'],
                     'required_tool_names':['browser_navigate']})
@@ -206,6 +197,10 @@ def test_sdk_controller_handoff_reads_same_signed_in_browser(tmp_path, monkeypat
                 return call('code_mode', {'tool_names':['browser_navigate','browser_extract_text'], 'code':
                     f"call_tool('browser_navigate', {{'url': {url!r}}})\n"
                     "call_tool('browser_extract_text', {})['output']['text']"})
+            if self.phase==6 and has_alternate:
+                assert raw_alternate in json.dumps(kwargs['messages'], ensure_ascii=False)
+                self.blocked_synthesis = True
+                raise TimeoutError('fixture report model interrupted')
             if self.phase==6:
                 assert 'SIGNED_IN' in json.dumps(kwargs['messages'])
                 return text('I opened the search but there are no results.')
@@ -242,6 +237,9 @@ def test_sdk_controller_handoff_reads_same_signed_in_browser(tmp_path, monkeypat
                     and r['output'].get('continuation', {}).get('preserve_session') is True)
                 assert handoff['continuation']['source_readiness_required'] is True
                 assert handoff['elapsed_seconds'] < 20
+                assert handoff['backend'] == 'crawl4ai'
+                assert 'browser_run_task' not in handoff['continuation']['tool_names']
+                assert model.worker_observations == [True], model.worker_observations
                 if verify_alternate:
                     import sqlite3
 
@@ -249,7 +247,6 @@ def test_sdk_controller_handoff_reads_same_signed_in_browser(tmp_path, monkeypat
                     assert "Opción directa" in visible and "$37" in visible and "$999" not in visible
                     assert "localhost" in visible and "127.0.0.1" in visible
                     assert turns[-1].get("response_fulfilled") is False
-                    assert model.partial_prompts == 0
                     records = next(r["output"] for r in results if r["tool_name"] == "browser_read_pages")
                     assert records["completed_pages"] == 1
                     assert {page["failure_reason"] for page in records["pages"] if page["status"] == "failed"} == {
@@ -261,10 +258,13 @@ def test_sdk_controller_handoff_reads_same_signed_in_browser(tmp_path, monkeypat
                     snapshots = json.loads(row[0])
                     assert len(snapshots) == 1 and snapshots[0]["context"] == ["CUZ → NYC · 2027-02-11"]
                     assert snapshots[0]["captured_at"] > 0
-                    assert snapshots[0]["records"] == [{"title":"Opción directa","price_text":"$37"}]
+                    assert snapshots[0]["records"] == [{"title": name, "price_text": "$37"} for name in
+                        ("Opción directa", "Salida dos", "Salida tres", "Salida cuatro", "Salida cinco")]
+                    assert visible.count("Salida cinco") == 1
                     return
                 if has_alternate:
-                    assert raw_alternate in response.json()['text']
+                    assert response.json()["text"].count(raw_alternate) == 1
+                    assert "localhost" in response.json()["text"] and "SIGNED_IN" not in response.json()["text"]
                     assert '999 USD' not in response.json()['text']
                     assert '127.0.0.1' in response.json()['text']
                     assert turns[-1].get('response_fulfilled') is False

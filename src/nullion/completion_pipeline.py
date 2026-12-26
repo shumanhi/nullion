@@ -7,7 +7,10 @@ This is lifecycle state, not a quality verdict or permission to run a tool.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Mapping
+from typing import Annotated, Literal, Mapping
+
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic.dataclasses import dataclass as validated_dataclass
 
 from nullion.workflow_recovery import result_value
 
@@ -156,43 +159,21 @@ def retained_read_evidence_matches(previous, results, read_tools):
     return True
 
 
-@dataclass(frozen=True, slots=True)
-class RetainedCompletionAnswer:
-    answer: object
-    evidence: tuple[tuple[str, str], ...]
-    files: str
-    read_tools: frozenset[str]
-
-
-def retain_completion_answer(state, request, text):
-    from nullion.execution_outcome import prepare_answer
-    from nullion.workflow_reasoning import outcome_binding
-    rows, paths = list(state.get('tool_results') or ()), list(state.get('artifacts') or ())
-    specs = getattr(state.get('tool_registry'), 'list_specs', None)
-    return RetainedCompletionAnswer(prepare_answer(request, text, rows, paths),
-        tuple(receipt_versions(rows).items()), outcome_binding('', {}, None, (), paths),
-        frozenset(spec.name for spec in (specs() if callable(specs) else ())
-            if getattr(spec.side_effect_class, 'value', spec.side_effect_class) == 'read'))
-
-
-def retained_completion_answer(record, request, results, paths):
-    from nullion.execution_outcome import PreparedAnswer
-    from nullion.workflow_reasoning import outcome_binding
-    if (isinstance(record, RetainedCompletionAnswer) and isinstance(record.answer, PreparedAnswer)
-            and record.answer.outcome.requested_outcome == request
-            and record.files == outcome_binding('', {}, None, (), paths)
-            and retained_read_evidence_matches(dict(record.evidence), results, record.read_tools)):
-        return record.answer
-    return None
-
-
-@dataclass(frozen=True, slots=True)
+@validated_dataclass(frozen=True, slots=True, config=ConfigDict(extra='forbid'))
 class CompletionCheckpoint:
     request: str
-    binding: str
-    reason: str
-    conversation_id: str = ''
-    principal_id: str = ''
+    binding: Annotated[str, Field(min_length=1)]
+    reason: Literal[
+        'awaiting_approval', 'budget_pause', 'awaiting_input', 'artifact_finalized',
+        'recovery_exhausted', 'source_report_finalized', 'partial_answer_finalized',
+        'answer_finalized', 'assisted_partial_answer_finalized', 'assisted_answer_finalized',
+        'producer_finalized', 'scheduled_result_finalized',
+    ]
+    conversation_id: str
+    principal_id: str
+
+
+_COMPLETION_CHECKPOINT = TypeAdapter(CompletionCheckpoint)
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,14 +210,12 @@ def restore_recovery(checkpoint, state, request):
 
 def _checkpoint(result):
     value = result_value(result, 'completion_checkpoint')
-    if isinstance(value, CompletionCheckpoint):
+    if value is None or isinstance(value, CompletionCheckpoint):
         return value
-    if (isinstance(value, Mapping) and set(value) == {
-            'request', 'binding', 'reason', 'conversation_id', 'principal_id'}
-            and all(isinstance(value[key], str) for key in value)
-            and value['binding'] and value['reason']):
-        return CompletionCheckpoint(**value)
-    return None
+    try:
+        return _COMPLETION_CHECKPOINT.validate_python(value)
+    except ValidationError:
+        return None
 
 
 def _control_state(result):
@@ -350,6 +329,9 @@ def recovery_closed(result, request=None, *, pending_tool_names=()):
             if any(name not in completed for name in pending_tool_names):
                 return False
         return True
+    if result_value(result, 'completion_checkpoint') is not None:
+        # A malformed producer decision must not be reconstructed from stale flags.
+        return False
     return _legacy_terminal_reason(result, request or '', pending_tool_names=pending_tool_names) is not None
 
 

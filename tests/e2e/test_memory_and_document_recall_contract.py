@@ -76,7 +76,6 @@ def test_recall_older_telegram_document_through_chat_api_and_download(tmp_path,m
     class Recall(ScriptedProvider):
         steps=0
         deliver=True
-        history_requested=False
         def create(self,**kwargs):
             protocol_reply = workflow_provider_reply(kwargs, completion=True)
             if protocol_reply is not None: return protocol_reply
@@ -88,11 +87,8 @@ def test_recall_older_telegram_document_through_chat_api_and_download(tmp_path,m
                     return response('先の会話を確認しています。')
                 return response('Yes — **cedar-itinerary.pdf** is available from the earlier trip report.' + ('\nMEDIA:'+str(artifact) if self.deliver else ''))
             names={row['name'] for row in kwargs.get('tools',[])}
-            if 'file_search' not in names and 'chat_history_search' in names and not self.history_requested:
-                self.history_requested=True
-                return tool('chat_history_search',{'query':'Cedar itinerary','limit':5,'artifact_extensions':['.pdf']})
             if 'file_search' not in names:
-                return tool('request_tool_scope',{'capabilities':['local_files'],'tool_names':['file_search'],'artifact_extensions':['.pdf'],'source_artifact_delivery_requested':True,'source_artifact_request_evidence':prompt})
+                return tool('request_tool_scope',{'capabilities':['local_files','conversation_history'],'tool_names':['file_search','chat_history_search'],'artifact_extensions':['.pdf'],'source_artifact_delivery_requested':True,'source_artifact_request_evidence':prompt})
             assert 'chat_history_search' in names # Read companion adds no scope/classifier round trip.
             self.steps+=1
             if self.steps==1:return tool('file_search',{'pattern':'transform'})
@@ -200,10 +196,10 @@ def test_memory_tools_leave_plain_requests_on_one_call_fast_path(tmp_path,monkey
                 protocol_reply = workflow_provider_reply(kwargs, completion=True)
                 if protocol_reply is not None: return protocol_reply
                 self.calls+=1
-                expected={'request_tool_scope','chat_history_search','memory_search'}
-                if code_mode != 'on':
-                    expected.add('terminal_exec')
-                assert self.calls==1 and {r['name'] for r in kwargs['tools']}==expected
+                offered={r['name']:r for r in kwargs['tools']}
+                assert self.calls==1 and offered.keys()=={'request_tool_scope','PresentUserChoices'}
+                scope=offered['request_tool_scope']
+                assert {'chat_history_search','memory_search'}<=set(scope['input_schema']['properties']['tool_names']['items']['enum'])
                 return response('Hello.')
         model=Plain();start=time.perf_counter()
         result=AgentOrchestrator(model_client=model).run_turn(conversation_id='web:plain',principal_id='operator',user_message=prompt,

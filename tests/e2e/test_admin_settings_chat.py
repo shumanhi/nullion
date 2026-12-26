@@ -204,7 +204,8 @@ def test_messaging_admin_settings_preview_and_numbered_confirmation(tmp_path, mo
     else:
         def send(number, text):
             result = handle_messaging_ingress_result(service, MessagingIngress(
-                surface, "202", text, request_id=f"test-{number}", message_id=f"message-{number}"))
+                surface, "202", text, request_id=f"test-{number}", message_id=f"message-{number}",
+                is_private=True))
             texts.append(result.reply)
         send(1, "Cambia el límite de monitores simultáneos a nueve.")
         assert tracker_store_for_registry(registry).capacity() == 4

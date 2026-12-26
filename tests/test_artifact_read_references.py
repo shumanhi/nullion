@@ -13,7 +13,7 @@ def test_unknown_artifact_path_returns_exact_choices_without_io_or_alias_guessin
     prior = ToolResult('source', 'producer', 'completed', {'artifact_paths': [known]})
     result = artifact_read_reference_recovery(invocation, [prior])
     from nullion.tool_repair_contract import tool_repair_kind
-    from nullion.agent_orchestrator import _should_block_failed_tool_during_recovery
+    from nullion.agent_turn.recovery import _should_block_failed_tool_during_recovery
     assert tool_repair_kind(result) == 'select_retained_artifact'
     assert not _should_block_failed_tool_during_recovery(result)
     from nullion.langchain_adapters import _result_allows_fallback, _tool_result_text

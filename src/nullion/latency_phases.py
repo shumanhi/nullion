@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
@@ -24,7 +25,26 @@ PHASE_PREPARE_ARTIFACTS = ("phase-prepare-artifacts", "Preparing artifacts")
 PHASE_SAVE_CONVERSATION = ("phase-save-conversation", "Saving conversation")
 
 
-def _threshold_ms(env_name: str, default: float) -> float:
+logger = logging.getLogger(__name__)
+
+
+def log_if_slow(step: str, started_at: float) -> None:
+    """Log a step that keeps a finished answer waiting. It names the step and its time, never content."""
+    elapsed_ms = (time.perf_counter() - started_at) * 1000
+    if elapsed_ms >= threshold_ms("NULLION_SLOW_AFTER_ANSWER_LOG_MS", 500.0):
+        logger.warning("slow step after the answer step=%s ms=%.1f", step, elapsed_ms)
+
+
+@contextmanager
+def log_slow_step(step: str):
+    started_at = time.perf_counter()
+    try:
+        yield
+    finally:
+        log_if_slow(step, started_at)
+
+
+def threshold_ms(env_name: str, default: float) -> float:
     raw = os.environ.get(env_name, "")
     if raw.strip():
         try:
@@ -200,7 +220,7 @@ class TurnLatencyRecorder:
                     for item in phase_timings
                     if isinstance(item, dict) and item.get("phase") == "save"
                 )
-            if save_ms is not None and save_ms >= _threshold_ms("NULLION_SLOW_SAVE_LOG_MS", 750.0):
+            if save_ms is not None and save_ms >= threshold_ms("NULLION_SLOW_SAVE_LOG_MS", 750.0):
                 self.logger.warning(
                     "turn slow save surface=%s conversation_id=%s turn_id=%s save_ms=%.1f outcome=%s",
                     self.surface,
@@ -209,6 +229,10 @@ class TurnLatencyRecorder:
                     save_ms,
                     outcome,
                 )
+        from nullion.latency_tracing import keeps_detailed_records
+
+        if not keeps_detailed_records():
+            return
         try:
             add_conversation_event(payload)
         except Exception:
@@ -217,9 +241,10 @@ class TurnLatencyRecorder:
 
 
 def record_surface_latency_timing(
-    store: object | None,
+    runtime,
     *,
     surface: str,
+    event_details: dict[str, object],
     conversation_id: str | None = None,
     turn_id: str | None = None,
     outcome: str,
@@ -231,7 +256,13 @@ def record_surface_latency_timing(
     logger: logging.Logger | None = None,
     **metadata: object,
 ) -> None:
-    """Persist adapter-level timing in the shared conversation latency stream."""
+    """Record both timing IDs after delivery without waiting for a full snapshot."""
+    from nullion.events import make_event
+    from nullion.latency_tracing import keeps_detailed_records
+    from nullion.runtime_receipts import checkpoint_runtime_receipts
+    from nullion.runtime_persistence import RUNTIME_SQLITE_SUFFIXES
+
+    store = runtime.store
     add_conversation_event = getattr(store, "add_conversation_event", None)
     if not callable(add_conversation_event):
         return
@@ -270,7 +301,7 @@ def record_surface_latency_timing(
             name = str(mark.get("name") or "")
             if "delivery" in name and isinstance(mark.get("delta_ms"), (int, float)):
                 delivery_ms += float(mark["delta_ms"])
-        if delivery_ms >= _threshold_ms("NULLION_SLOW_DELIVERY_LOG_MS", 1000.0):
+        if delivery_ms >= threshold_ms("NULLION_SLOW_DELIVERY_LOG_MS", 1000.0):
             logger.warning(
                 "surface slow delivery surface=%s conversation_id=%s turn_id=%s delivery_ms=%.1f outcome=%s",
                 surface,
@@ -279,8 +310,29 @@ def record_surface_latency_timing(
                 delivery_ms,
                 outcome,
             )
-    try:
-        add_conversation_event(payload)
-    except Exception:
-        if logger is not None:
-            logger.debug("Surface latency timing event recording failed", exc_info=True)
+    if not keeps_detailed_records():
+        return
+    event = make_event(f"{surface}.turn_timing", surface, {
+        **event_details, "request_id": request_id, "message_id": message_id,
+        "outcome": outcome, "total_ms": payload["total_ms"],
+        "phases": list(phases or ()), "platform": surface,
+    })
+    store.add_event(event)
+    add_conversation_event(payload)
+    path = getattr(runtime, "checkpoint_path", None)
+    if path is not None and path.suffix.lower() in RUNTIME_SQLITE_SUFFIXES:
+        checkpoint_runtime_receipts(runtime, store=store, events=(event,),
+                                    conversation_events=(payload,), background=True)
+
+
+def timing_recorder(marks: list[str], started_at: float) -> Callable[[str], None]:
+    """Capture the time since the previous step in one surface delivery."""
+    previous = started_at
+
+    def mark(label: str) -> None:
+        nonlocal previous
+        now = time.perf_counter()
+        marks.append(f"{label}:{round((now - previous) * 1000, 1)}ms")
+        previous = now
+
+    return mark

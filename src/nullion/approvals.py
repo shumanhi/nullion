@@ -45,6 +45,14 @@ class ApprovalRequest:
     decision_reason: str | None = None
 
 
+# Each tool keeps its own standing permission. "Always allow" never spans two of them.
+CALENDAR_CHANGE_TOOLS = frozenset({"calendar_create", "calendar_update", "calendar_respond", "calendar_delete"})
+
+
+def is_calendar_change_approval(approval: ApprovalRequest | None) -> bool:
+    return approval is not None and approval.action == "use_tool" and approval.resource in CALENDAR_CHANGE_TOOLS
+
+
 def requires_exact_tool_review(approval: ApprovalRequest | None) -> bool:
     if approval is None or approval.action != "use_tool":
         return False

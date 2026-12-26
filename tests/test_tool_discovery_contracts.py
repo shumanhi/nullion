@@ -37,17 +37,17 @@ def test_live_tracker_limits_are_available_before_scope_without_runtime_loads(mo
 
 @pytest.mark.parametrize('name',['observe_cycle','観測周期','intervalo_actual'])
 def test_discovery_projects_opted_in_schema_without_tool_name_or_english_rules(name):
-    from nullion.chat_operator import _chat_tool_registry_signature
+    from nullion.runtime_cache import tool_registry_signature
     registry=ToolRegistry()
     schema={'type':'object','properties':{'period':{'type':'integer','minimum':7,'maximum':73,'default':17},
         'secret':{'type':'string','default':'PRIVATE_TOKEN'},'payload':{'type':'object'}},'required':['period']}
     spec=ToolSpec(name,name,ToolRiskLevel.LOW,ToolSideEffectClass.READ,False,1,input_schema=schema)
     handler=lambda inv:ToolResult(inv.invocation_id,inv.tool_name,'completed',{})
     registry.register(spec,handler)
-    before=_chat_tool_registry_signature(registry)
+    before=tool_registry_signature(registry)
     assert index(registry)['tool_contracts']==[]
     registry.unregister(name);registry.register(replace(spec,discovery_parameters=('period',)),handler)
-    after=_chat_tool_registry_signature(registry)
+    after=tool_registry_signature(registry)
     assert before!=after,'Persistent capability cache ignores discovery metadata'
     row=index(registry)['tool_contracts'][0]
     assert row['tool_name']==name and row['parameters']=={'period':{'type':'integer','minimum':7,'maximum':73,'default':17}}
@@ -91,8 +91,9 @@ def test_browser_delegation_is_discoverable_without_loading_or_launching_sdk(mon
     value=index(registry)
     rows=[row for row in value['tool_contracts'] if row['tool_name']=='browser_run_task']
     assert len(rows)==1
-    assert rows[0]['parameters']=={'max_steps':{'type':'integer','minimum':1,'maximum':30}}
-    assert 'native_controls' in rows[0]['description']
+    steps=rows[0]['parameters']['max_steps']
+    assert set(rows[0]['parameters'])=={'max_steps'} and (steps['minimum'],steps['maximum'])==(1,30)
+    assert 'adaptive_interaction' in rows[0]['description']
     spec=registry.get_spec('browser_run_task')
     assert spec.description.startswith(rows[0]['description'])
     assert 'lightweight readers' in spec.description

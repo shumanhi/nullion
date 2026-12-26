@@ -73,6 +73,7 @@ def test_named_export_cannot_escape_or_change_format(monkeypatch, tmp_path, file
 @pytest.mark.parametrize('suffix', ['.csv', '.pdf', '.docx', '.pptx', '.xlsx', '.html', '.png', '.zip'])
 def test_delegated_relocation_preserves_name_and_separate_versions(monkeypatch, tmp_path, suffix):
     from nullion import deep_agent_runner
+    from nullion.artifact_lifecycle import publication_file_digests
     root = tmp_path/'artifacts';root.mkdir()
     monkeypatch.setattr(artifacts, 'artifact_root_for_principal', lambda _: root)
     monkeypatch.setattr(deep_agent_runner, 'artifact_root_for_principal', lambda _: root)
@@ -83,9 +84,9 @@ def test_delegated_relocation_preserves_name_and_separate_versions(monkeypatch, 
                   if suffix=='.html' else b'second selected bytes')
     source.write_bytes(first_bytes)
     config = SimpleNamespace(task=SimpleNamespace(principal_id='web:exports'))
-    first = deep_agent_runner._relocate_external_artifact_paths_for_task(config, [str(source)])
+    first = list(deep_agent_runner._export_task_files(config, publication_file_digests([source], ())).values())
     source.write_bytes(second_bytes)
-    second = deep_agent_runner._relocate_external_artifact_paths_for_task(config, [str(source)])
+    second = list(deep_agent_runner._export_task_files(config, publication_file_digests([source], ())).values())
     assert len(first) == len(second) == 1 and first != second
     assert Path(first[0]).name == Path(second[0]).name == source.name
     assert Path(first[0]).read_bytes() == first_bytes
@@ -94,6 +95,7 @@ def test_delegated_relocation_preserves_name_and_separate_versions(monkeypatch, 
 
 def test_delegated_export_keeps_relative_assets_without_exporting_parent_contents(monkeypatch, tmp_path):
     from nullion import deep_agent_runner
+    from nullion.artifact_lifecycle import publication_file_digests
     root=tmp_path/'artifacts';root.mkdir()
     monkeypatch.setattr(artifacts,'artifact_root_for_principal',lambda _:root)
     monkeypatch.setattr(deep_agent_runner,'artifact_root_for_principal',lambda _:root)
@@ -102,7 +104,7 @@ def test_delegated_export_keeps_relative_assets_without_exporting_parent_content
     asset=site/'assets/plot.svg';asset.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
     (site/'private.txt').write_text('unselected')
     config=SimpleNamespace(task=SimpleNamespace(principal_id='web:exports'))
-    paths=deep_agent_runner._relocate_external_artifact_paths_for_task(config,[str(page),str(asset)])
+    paths=deep_agent_runner._export_task_files(config, publication_file_digests([page, asset], ())).values()
     final=next(Path(path) for path in paths if path.endswith('.html'))
     assert final.name=='index.html' and final.read_bytes()==page.read_bytes()
     assert (final.parent/'assets/plot.svg').read_bytes()==asset.read_bytes()

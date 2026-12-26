@@ -1,7 +1,6 @@
 """Request sessions cross real native writes, SQLite and approval continuation."""
 import json
 import os
-from pathlib import Path
 import pytest
 
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker E2E')
@@ -13,7 +12,6 @@ def test_write_approval_resume_preserves_program_and_does_not_repeat_writes(tmp_
     from nullion import code_mode
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.tools import ToolRegistry,ToolSpec,ToolResult,ToolRiskLevel,ToolSideEffectClass,_build_file_write_handler
-    from nullion.approvals import approve
     from nullion.runtime import bootstrap_persistent_runtime
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate,text
     from tests.workflow_provider_protocol import workflow_provider_reply
@@ -91,8 +89,8 @@ def test_write_approval_resume_preserves_program_and_does_not_repeat_writes(tmp_
     # Python objects. This also exercises process-independent session claims.
     restarted=bootstrap_persistent_runtime(tmp_path/'runtime.db')
     suspended=restarted.store.get_suspended_turn(result.approval_id)
-    from nullion.chat_operator import approved_read_needs_continuation
-    assert approved_read_needs_continuation(restarted,suspended,tool_registry=reg,orchestrator=runner)
+    from nullion.chat_operator import approved_continuation
+    assert approved_continuation(restarted,suspended,tool_registry=reg,orchestrator=runner)
     restarted.approve_approval_request(result.approval_id, principal_id='telegram_chat',permissions=['tool:publish_record'])
     resumed=runner.resume_turn(conversation_id='telegram:77',principal_id='telegram_chat',user_message=prompt,
         messages_snapshot=suspended.messages_snapshot,suspended_tool_calls=suspended.pending_tool_calls,
@@ -263,7 +261,7 @@ def test_unusable_session_stops_instead_of_repeating_scope_or_extending_budget(t
     result=AgentOrchestrator(model_client=model).run_turn(conversation_id='telegram:blocked-session',principal_id='telegram_chat',
         user_message='確認',conversation_history=[],tool_registry=registry,policy_store=runtime.store,approval_store=runtime.store)
     assert model.rounds==1 and not executed
-    assert result.response_fulfilled is False and 'cannot continue safely' in result.final_text
+    assert result.response_fulfilled is False and 'may or may not have happened' in result.final_text
     assert not result.reached_iteration_limit and not result.suspended_for_approval
     assert not runtime.store.list_approval_requests()
 

@@ -51,7 +51,9 @@ def test_parallel_reads_keep_all_three_results_when_a_previous_tab_is_closing(tm
         return await original_close(page,*args,**kwargs)
     monkeypatch.setattr(Page,'close',delayed_close)
     base=f'http://localhost:{site.server_port}'
-    args={'independent_pages':True,'pages':[{'url':base+'/'+name,'read_kind':'text'} for name in ('one','two','three')]}
+    # A named session exercises the native CDP backend whose Page.close we
+    # delay here. Unbound public reads use a separate Playwright process.
+    args={'session_id':'parallel-read','independent_pages':True,'pages':[{'url':base+'/'+name,'read_kind':'text'} for name in ('one','two','three')]}
     class Model:
         phase=0
         def create(self,**kwargs):
@@ -84,6 +86,7 @@ def test_parallel_reads_keep_all_three_results_when_a_previous_tab_is_closing(tm
                     native=next(r['output'] for r in results if r['tool_name']=='browser_read_pages')
                     assert native['completed_pages']==3 and all(p['status']=='completed' for p in native['pages']),native
                     assert first_closing.is_set() and third_requested.is_set() and first_closed.is_set()
+                    assert native['parallel_limit'] == 2
                     assert model.phase==3
             finally:context.close()
     finally:site.shutdown();site.server_close()

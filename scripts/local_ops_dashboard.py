@@ -1624,7 +1624,7 @@ def _start_instance(
             "import os; from nullion.updater import run_post_update_migrations; "
             f"print(run_post_update_migrations(env_path={str(instance.env_file)!r}, checkpoint_path={str(instance.runtime_db)!r}, install_dir={str(instance.install_dir)!r}))",
         ],
-        timeout=30,
+        timeout=60,
     )
     launches = [
         (_action_job_event(job, f"Restart {service.key} service") if job is not None else None) or _bootstrap_service(instance, service, job=job)
@@ -1788,7 +1788,7 @@ def reset_prod_to_release(
             "from nullion.updater import run_post_update_migrations; "
             f"print(run_post_update_migrations(env_path={str(PROD.env_file)!r}, checkpoint_path={str(PROD.runtime_db)!r}, install_dir={str(PROD.install_dir)!r}))",
         ],
-        timeout=30,
+        timeout=60,
     )
     launches = [
         (_action_job_event(job, f"Restart prod {service.key} service") if job is not None else None) or _bootstrap_service(PROD, service, job=job)

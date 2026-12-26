@@ -3,7 +3,10 @@ from types import SimpleNamespace
 import pytest
 
 from nullion import chat_operator
-from nullion.agent_orchestrator import TurnResult, _complete_agent_turn, _CompletionReviewDecision, _completion_review_open_task_reply
+from nullion.agent_orchestrator import TurnResult
+from nullion.agent_turn.completion import _complete_agent_turn
+from nullion.agent_turn.state import _CompletionReviewDecision
+from nullion.agent_turn.reports import _completion_review_open_task_reply
 from nullion.tools import ToolRegistry, ToolResult, ToolSpec, ToolRiskLevel, ToolSideEffectClass
 
 

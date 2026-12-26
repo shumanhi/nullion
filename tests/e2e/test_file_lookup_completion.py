@@ -114,7 +114,7 @@ def test_primary_native_rewrite_delivers_current_file_without_quality_gate(tmp_p
             self.phase+=1
             if self.phase==1:return call('request_tool_scope',{'capabilities':['local_files'],'tool_names':['document_create','file_write'],
                 'required_tool_names':['document_create','file_write'],'artifact_extensions':['.html']})
-            if self.phase==2:return call('document_create',{'output_path':str(path),'title':'Current report'})
+            if self.phase==2:return call('document_create',{'output_path':str(path),'title':'Current report','paragraphs':['First draft.']})
             if self.phase==3:return call('file_write',{'path':str(path),'content':body})
             assert self.phase==4,'A rejected generator was retried after the completed fallback'
             return text('The report is attached.\nMEDIA:'+str(path))

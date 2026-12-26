@@ -4,15 +4,27 @@ This is part of the existing producer call, not a separate reviewer, intent
 classifier or permission grant.
 """
 from dataclasses import dataclass
+from collections.abc import Mapping
+from typing import Annotated, Literal
+from typing_extensions import TypedDict
+from pydantic import StringConstraints, TypeAdapter, ValidationError
 from pathlib import Path
 from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import islice
+import json
+import re
 
 _ACTION_REVIEWER = ContextVar("nullion_action_reviewer", default=None)
 REVIEW_INSPECTION_MAX_WINDOWS = 128
 REVIEW_INSPECTION_CHAR_BUDGET = 24_000
 REVIEW_INSPECTION_MAX_WINDOW_CHARS = 12_000
 RETAINED_INSPECTION_CHAR_BUDGET = 48_000
+# A menu word can stand hundreds of times on one page.
+_LITERAL_MATCHES = 200
+_OTHER_MATCHES = 4
+# Enough to cite a name again when its passage is already in the same answer.
+_REPEATED_MATCH_CHARS = 240
 
 
 def mark_review_unavailable(presentation, review):
@@ -30,9 +42,10 @@ def review_warning_reply(text, presentation):
 
 
 def structured_check_model_client(client):
-    """Use the same model with a bounded profile for tool-free JSON checks.
+    """Use the same model with a bounded profile for closed structured steps.
 
-    Research and response generation retain the configured agent profile. A
+    These are tool-free JSON checks and the final evidence form of a shortlist.
+    Research and other response generation retain the configured agent profile. A
     dataclass copy leaves credentials, model selection and the original client
     intact. Adapters without this capability retain their existing behavior.
     """
@@ -47,6 +60,17 @@ def structured_check_model_client(client):
         return replace(client, reasoning_effort=effort)
     except (TypeError, ValueError):
         return client
+
+
+def answer_writing_client(client, *, last_chance):
+    """Use the lighter check profile to fill in a list of picks when the model can do nothing else.
+
+    Medium is what Settings saves for everyone, so it isn't a choice to protect. High is.
+    Only the last call of a turn lowers it, because long thinking can use up all the time left.
+    """
+    if last_chance or getattr(client, "reasoning_effort", None) == "medium":
+        return structured_check_model_client(client)
+    return client
 
 
 @contextmanager
@@ -90,11 +114,8 @@ def selected_file_versions(artifacts):
             # no additional work.
             digest = None
             if source.is_file():
-                hasher = hashlib.sha256()
                 with source.open('rb') as stream:
-                    for block in iter(lambda: stream.read(1024 * 1024), b''):
-                        hasher.update(block)
-                digest = hasher.hexdigest()
+                    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
             files.append((str(name), stat.st_size, stat.st_mtime_ns, digest))
         except (OSError, ValueError, TypeError):
             files.append((str(name), None, None))
@@ -221,7 +242,8 @@ def compact_evidence_value(value, *, max_chars):
                             'provider_id', 'date', 'dateTime', 'next_page_token', 'inventory_version',
                             'invocation_id', 'task_id', 'frame_id', 'approval_id', 'request_id', 'artifact_id',
                             'cursor', 'next_cursor', 'path', 'artifact_path', 'output_path', 'sha256', 'timezone',
-                            'artifact_paths', 'source_urls', 'urls', 'task_ids', 'approval_ids', 'request_ids'}:
+                            'artifact_paths', 'source_urls', 'urls', 'task_ids', 'approval_ids', 'request_ids',
+                            'source_record_id', 'source_thread_id', 'source_pointer', 'also_observed_in'}:
                         return item
                     if len(item) <= text_cap:
                         return item
@@ -246,6 +268,64 @@ def compact_evidence_value(value, *, max_chars):
     return None, [[]]
 
 
+def keeps_every_field(view, value):
+    """Tell a view that only shortened its text from one that dropped rows or blanked values."""
+    if isinstance(value, dict):
+        return isinstance(view, dict) and all(
+            str(key) in view and keeps_every_field(view[str(key)], item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return (isinstance(view, (list, tuple)) and len(view) == len(value)
+                and all(map(keeps_every_field, view, value)))
+    return bool(view) if isinstance(value, str) and value else view == value
+
+
+def evidence_outline(value, *, max_chars):
+    """Name what a result holds when there is no room to show it.
+
+    Maps exact JSON pointers to whole short values, so the reader can tell what
+    was already found and open the rest. Fields that name, locate or date a
+    record come first, then IDs, then other values. A result's own short text is
+    what it was opened for, so it goes before its address. A repeated address or
+    detail is shown once. A repeated name or date stays with its own record.
+    """
+    import json
+
+    names = {'title', 'name', 'label', 'heading', 'subject', 'url', 'path'}
+    dates = {'start', 'date', 'datetime'}
+
+    def kind_of(field):
+        return (field or '').lower().rpartition('_')[2]
+
+    leaves, level, depth = [], [('', None, value, False)], 0
+    while level and depth <= 8 and len(leaves) < 2000:
+        below = []
+        for pointer, field, item, dated in level:
+            if isinstance(item, dict):
+                kinds = {kind_of(str(key)) for key in item}
+                # A dated row without a name needs its other values to say what it holds.
+                dated = bool(kinds & dates) and not kinds & names
+                below.extend((f"{pointer}/{str(key).replace('~', '~0').replace('/', '~1')}", str(key), child, dated)
+                             for key, child in item.items())
+            elif isinstance(item, (list, tuple)):
+                below.extend((f"{pointer}/{index}", field, child, False) for index, child in enumerate(item[:40]))
+            elif isinstance(item, str) and item.strip() and len(item) <= 200 or type(item) in (bool, int, float):
+                kind, text = kind_of(field), isinstance(item, str)
+                own = pointer == '/text'
+                rank = 1 if text and kind == 'id' else 0 if own or dated or text and kind in names | dates else 2
+                once = text and (rank or kind in {'url', 'path'})
+                leaves.append((rank, depth, len(leaves), pointer, once, item))
+        level, depth = below, depth + 1
+    shown, seen, used = {}, set(), 2
+    for _, _, _, pointer, once, item in sorted(leaves, key=lambda leaf: leaf[:3]):
+        cost = len(json.dumps({pointer: item}, ensure_ascii=False))
+        if not (once and item in seen) and used + cost <= max_chars:
+            shown[pointer] = item
+            if once:
+                seen.add(item)
+            used += cost
+    return shown or None
+
+
 def review_response_schema(schema, *, inspection_invocation_ids=()):
     """Describe both valid protocol responses while retained inspection is open."""
     identities = sorted(set(inspection_invocation_ids))
@@ -254,17 +334,22 @@ def review_response_schema(schema, *, inspection_invocation_ids=()):
     inspection = {"type": "object", "additionalProperties": False,
         "required": ["disposition", "evidence_requests"],
         "properties": {"disposition": {"const": "inspect_evidence"},
-            "evidence_requests": {"type": "array", "minItems": 1, "maxItems": REVIEW_INSPECTION_MAX_WINDOWS,
-                "items": {"type": "object", "additionalProperties": False,
+            "evidence_requests": {**INSPECTION_BATCH_SCHEMA,
+                "items": {**INSPECTION_REQUEST_SCHEMA,
                     "required": ["invocation_id", "json_pointer", "offset", "length"],
                     "properties": {"invocation_id": {"enum": identities},
-                        "json_pointer": {"type": "string", "maxLength": 1024, "pattern": "^(/|$)"},
-                        "offset": {"type": "integer", "minimum": 0},
-                        "length": {"type": "integer", "minimum": 1, "maximum": REVIEW_INSPECTION_MAX_WINDOW_CHARS}}}}}}
+                        **{key: {name: value for name, value in field.items() if name != "default"}
+                           for key, field in INSPECTION_REQUEST_SCHEMA["properties"].items()
+                           if key in {"json_pointer", "offset", "length"}}}}}}}
     return {"oneOf": [schema, inspection]}
 
 
-def cursor_page_evidence(*, scope, cursor, next_cursor, result_count):
+def supports_cursor_pagination(spec):
+    schema = getattr(spec, 'input_schema', None) or {}
+    return 'page_token' in schema.get('properties', {})
+
+
+def cursor_page_evidence(*, scope, cursor, next_cursor, result_count, page_complete=True):
     """Adapter-owned receipt for one exact page, not a completeness claim."""
     from nullion.workflow_recovery import fingerprint
     def token(value):
@@ -276,7 +361,80 @@ def cursor_page_evidence(*, scope, cursor, next_cursor, result_count):
     if not isinstance(result_count, int) or isinstance(result_count, bool) or result_count < 0:
         raise ValueError("Invalid source page count")
     return {"type": "cursor_page", "scope_id": fingerprint(scope), "cursor": token(cursor),
-            "next_cursor": token(next_cursor), "result_count": result_count}
+            "next_cursor": token(next_cursor), "result_count": result_count,
+            **({} if page_complete else {"page_complete": False})}
+
+
+def current_read_receipt(result):
+    """Successful, executed observations of this run, including stored mapping projections."""
+    from nullion.request_outcomes import _reused_observation
+    from nullion.source_observation_contract import source_execution_blocked
+    from nullion.workflow_recovery import result_value
+
+    return (result_value(result, 'status') == 'completed' and not result_value(result, 'error')
+            and not _reused_observation(result) and not source_execution_blocked(result_value(result, 'output')))
+
+
+@dataclass(frozen=True)
+class _CursorRead:
+    tool: str
+    page: Mapping
+    request: object
+
+
+def _cursor_read(result):
+    from nullion.workflow_recovery import result_value
+
+    output = result_value(result, 'output')
+    page = output.get('source_pagination') if isinstance(output, Mapping) else None
+    if not isinstance(page, Mapping):
+        return None
+    scope = page.get('scope_id'); count = page.get('result_count')
+    tool = result_value(result, 'tool_name', '')
+    if (not isinstance(tool, str) or not tool or page.get('type') != 'cursor_page'
+            or not isinstance(scope, str) or not scope
+            or not isinstance(count, int) or isinstance(count, bool) or count < 0
+            or any(value is not None and (not isinstance(value, str) or not value)
+                   for value in (page.get('cursor'), page.get('next_cursor')))
+            or 'cursor' not in page or 'next_cursor' not in page):
+        return None
+    return _CursorRead(tool, page, output.get('next_page_request'))
+
+
+def _cursor_index(results):
+    """Only a fresh, unambiguous invocation can own a page or its continuation."""
+    from nullion.workflow_recovery import result_id
+
+    index = {}
+    for result in results:
+        identity = result_id(result)
+        if not isinstance(identity, str) or not identity or not current_read_receipt(result):
+            continue
+        entry = _cursor_read(result)
+        # A missing or malformed page with the same invocation cannot borrow
+        # the other receipt's cursor, even if it appeared first.
+        if index.setdefault(identity, entry) != entry:
+            index[identity] = None
+    return {key: entry for key, entry in index.items() if entry is not None}
+
+
+def pending_read_page_requests(results, *, observed_ids=None):
+    """Project the adapter's next arguments at an open cursor, including retries across programs."""
+    index = _cursor_index(results)
+    pending = {identity for chain in _page_chains(index)
+               if observed_ids is None or not observed_ids.isdisjoint(chain['page_invocation_ids'])
+               or not observed_ids.isdisjoint(chain.get('incomplete_page_invocation_ids', ()))
+               for identity in chain['pending_after_invocation_ids']}
+    steps = {}
+    for identity, entry in index.items():
+        step = entry.request
+        if (identity not in pending or not isinstance(step, Mapping)
+                or step.get('tool_name', entry.tool) != entry.tool):
+            continue
+        arguments = step.get('arguments', step)
+        if isinstance(arguments, Mapping) and arguments.get('page_token') == entry.page['next_cursor']:
+            steps[identity] = (entry.tool, dict(arguments), entry.page['scope_id'])
+    return steps
 
 
 def source_pagination_summary(results, *, references=None):
@@ -285,107 +443,200 @@ def source_pagination_summary(results, *, references=None):
     This proves listing coverage for that opaque adapter scope, never that its
     records are relevant, fully read, current forever, or acted on.
     """
+    return _page_chains(_cursor_index(results), references=references)
+
+
+def _page_chains(index, *, references=None):
     from collections import defaultdict
-    from collections.abc import Mapping
+
     groups = defaultdict(list)
     aliases = {identity: reference for reference, identity in (references or {}).items()}
-    for result in results:
-        output = result.get('output') if isinstance(result, Mapping) else getattr(result, 'output', None)
-        status = result.get('status') if isinstance(result, Mapping) else getattr(result, 'status', None)
-        identity = result.get('invocation_id') if isinstance(result, Mapping) else getattr(result, 'invocation_id', None)
-        page = output.get('source_pagination') if isinstance(output, Mapping) else None
-        if status != 'completed' or not isinstance(identity, str) or not identity or not isinstance(page, Mapping):
-            continue
-        scope = page.get('scope_id'); count = page.get('result_count')
-        if (page.get('type') != 'cursor_page' or not isinstance(scope, str) or not scope
-                or not isinstance(count, int) or isinstance(count, bool) or count < 0
-                or any(value is not None and (not isinstance(value, str) or not value)
-                       for value in (page.get('cursor'), page.get('next_cursor')))
-                or 'cursor' not in page or 'next_cursor' not in page):
-            continue
-        tool = result.get('tool_name', '') if isinstance(result, Mapping) else getattr(result, 'tool_name', '')
-        if not isinstance(tool, str) or not tool:
-            continue
-        groups[(tool, scope)].append((page, aliases.get(identity, identity)))
+    for identity, entry in index.items():
+        groups[(entry.tool, entry.page['scope_id'])].append((entry.page, aliases.get(identity, identity)))
     summaries = []
     for (tool, scope), pages in groups.items():
         by_cursor = defaultdict(list)
+        supporting = []
+        incomplete = []
         for page, identity in pages:
-            by_cursor[page['cursor']].append((page, identity))
+            # A truncated observation can be repaired at that cursor. It never
+            # overrides a complete retry or supplies an end-of-list receipt.
+            entries = by_cursor[page['cursor']]
+            if page.get('page_complete', True):
+                entries.append((page, identity))
+                supporting.append(identity)
+            else:
+                incomplete.append(identity)
         cursor = None; visited = set(); count = 0; reason = None; pending = []
         while True:
             if cursor in visited:
                 reason = 'cursor_cycle'; break
-            entries = by_cursor.get(cursor)
-            if not entries:
+            if cursor not in by_cursor:
                 reason = 'missing_initial_page' if not visited else 'missing_next_page'; break
+            entries = by_cursor[cursor]
+            if not entries:
+                reason = 'incomplete_page'; break
             if len({(page['next_cursor'], page['result_count']) for page, _ in entries}) != 1:
                 reason = 'conflicting_page_receipts'; break
             page = entries[0][0]
             visited.add(cursor); count += page['result_count']
             if page['next_cursor'] is None:
                 break
-            if page['next_cursor'] not in by_cursor:
+            if not by_cursor.get(page['next_cursor']):
                 pending = [identity for _, identity in entries]
             cursor = page['next_cursor']
         if reason is None and set(by_cursor) != visited:
             reason = 'unlinked_page_receipts'
         summaries.append({'tool_name': tool, 'scope_id': scope, 'complete': reason is None,
             'observed_pages': len(by_cursor), 'linked_pages': len(visited), 'linked_result_count': count,
-            'page_invocation_ids': [identity for _, identity in pages],
+            'page_invocation_ids': supporting,
+            **({'incomplete_page_invocation_ids': incomplete} if incomplete else {}),
             'pending_after_invocation_ids': pending, 'reason': reason})
     return summaries
 
 
-def inspect_review_evidence(requests, *, results, references, visible_ids, _char_budget=REVIEW_INSPECTION_CHAR_BUDGET):
-    """Resolve bounded, typed inspections of already-authorized turn results.
+INSPECTION_REQUEST_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["invocation_id", "json_pointer"],
+    "properties": {
+        "invocation_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "json_pointer": {"type": "string", "maxLength": 1024, "pattern": "^(/|$)"},
+        "contains": {"type": "string", "minLength": 1, "maxLength": 160},
+        "offset": {"type": "integer", "minimum": 0, "default": 0},
+        "length": {"type": "integer", "minimum": 1, "maximum": REVIEW_INSPECTION_MAX_WINDOW_CHARS,
+                   "default": 2000},
+    },
+}
+INSPECTION_BATCH_SCHEMA = {"type": "array", "minItems": 1, "maxItems": REVIEW_INSPECTION_MAX_WINDOWS}
 
-    This never invokes a tool, reads a file, accesses another request or changes
-    state. JSON pointers and character windows refer only to retained output.
+
+def _one_span_holds(spans, start, end):
+    # Two windows that touch can split a line, and neither half can be cited.
+    return any(left <= start and end <= right for left, right in spans)
+
+
+def _literal_match(literal, encoded, offset, length, encoding, shown):
+    """The most useful place that names the literal, its window, where its entry starts, and the other places.
+
+    An introduction or a menu can name an item before its own entry does. A place whose
+    following text is already shown comes last, then a mention inside a sentence, then the
+    later place.
     """
-    import json
-    from jsonschema import validate
+    needle = literal if encoding == 'text' else json.dumps(literal, ensure_ascii=False)[1:-1]
+    edges = '\n' if encoding == 'text' else '"'
+    ranked = []
+    for match in islice(re.compile(re.escape(needle), re.IGNORECASE).finditer(encoded, offset), _LITERAL_MATCHES):
+        start, end = match.span()
+        size = max(length, end - start)
+        left = max(offset, min(start - min(size // 3, size - (end - start)), len(encoded) - size))
+        right = min(len(encoded), left + size)
+        before, after = encoded[max(0, start - 8):start].rstrip(' \t\xa0\r'), encoded[end:end + 8].lstrip(' \t\xa0\r')
+        alone = (not before and start <= 8 or before.endswith(edges)) and (not after or after[0] in edges)
+        # A row can hold its other values before the name.
+        entry = start if encoding == 'text' else max(left, encoded.rfind('{"', left, start))
+        ranked.append((_one_span_holds(shown, entry, right), not alone, start, match, left, right, entry))
+    if not ranked:
+        return None, 0, 0, 0, ()
+    ranked.sort(key=lambda row: row[:3])
+    return *ranked[0][3:], [row[2] for row in ranked[1:]]
+
+
+def inspect_review_evidence(requests, *, results, references, visible_ids,
+                            _char_budget=REVIEW_INSPECTION_CHAR_BUDGET, invalid_indexes=None, _redacted=None,
+                            _pending_chars=0, _shown=()):
+    """Read visible receipts once. Callers accepting partial batches collect invalid positions."""
+    from jsonschema import Draft202012Validator, ValidationError
     from nullion.redaction import redact_value
-    validate(requests, {'type':'array','minItems':1,'maxItems':REVIEW_INSPECTION_MAX_WINDOWS,'items':{
-        'type':'object','additionalProperties':False,'required':['invocation_id','json_pointer'],
-        'properties':{'invocation_id':{'type':'string','minLength':1,'maxLength':256},
-            'json_pointer':{'type':'string','maxLength':1024,'pattern':'^(/|$)'},
-            'offset':{'type':'integer','minimum':0},'length':{'type':'integer','minimum':1,'maximum':REVIEW_INSPECTION_MAX_WINDOW_CHARS}}}})
-    by_id={result.invocation_id:result for result in results}
-    remaining=min(RETAINED_INSPECTION_CHAR_BUDGET, _char_budget); inspections=[]
-    for request in requests:
-        reference=request['invocation_id']
+    from nullion.source_json_pointer import resolve_source_pointer
+
+    Draft202012Validator(INSPECTION_BATCH_SCHEMA).validate(requests)
+    validate = Draft202012Validator(INSPECTION_REQUEST_SCHEMA).validate
+    by_id = {result.invocation_id: result for result in results}
+    redacted = {} if _redacted is None else _redacted
+    remaining = min(RETAINED_INSPECTION_CHAR_BUDGET, _char_budget)
+    inspections = []
+    # Earlier windows only rank matches. Text of this same answer is not sent twice.
+    shown, answered = {}, {}
+
+    def show(windows, *views):
+        for window in windows:
+            if size := window.get('shown_chars'):
+                for view in views:
+                    view.setdefault((window['invocation_id'], window['json_pointer']), []).append(
+                        (window['offset'], window['offset'] + size))
+
+    show(_shown, shown)
+
+    def read_window(request):
+        validate(request)
+        reference = request["invocation_id"]
         if reference not in visible_ids:
-            raise ValueError('Inspection must reference visible current-turn evidence')
-        identity=references.get(reference,reference)
+            raise ValueError("Inspection must reference visible current-turn evidence")
+        identity = references.get(reference, reference)
         if identity not in by_id:
-            raise ValueError('Inspection evidence is not retained by this request')
-        value=redact_value(by_id[identity].output)
-        pointer=request['json_pointer']
-        for encoded in pointer.split('/')[1:] if pointer else ():
-            key=encoded.replace('~1','/').replace('~0','~')
-            if isinstance(value,dict) and key in value:
-                value=value[key]
-            elif (isinstance(value,list) and key.isascii() and key.isdecimal()
-                    and (key=='0' or not key.startswith('0')) and int(key)<len(value)):
-                value=value[int(key)]
-            else:
-                raise ValueError('Inspection pointer does not identify retained evidence')
-        encoded=value if isinstance(value,str) else json.dumps(value,ensure_ascii=False,sort_keys=True)
-        offset=request.get('offset',0); length=min(request.get('length',REVIEW_INSPECTION_MAX_WINDOW_CHARS),remaining)
-        if offset>len(encoded):
-            raise ValueError('Inspection window exceeds retained evidence budget')
+            raise ValueError("Inspection evidence is not retained by this request")
+        if identity not in redacted:
+            redacted[identity] = redact_value(by_id[identity].output)
+        pointer = request["json_pointer"]
+        try:
+            value = resolve_source_pointer(redacted[identity], pointer)
+        except (IndexError, KeyError, ValueError):
+            raise ValueError("Inspection pointer does not identify retained evidence") from None
+        encoded = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+        offset = int(request.get("offset", 0))
+        length = int(request.get("length", REVIEW_INSPECTION_MAX_WINDOW_CHARS))
+        # Share an oversubscribed response across all known requests. Charge only
+        # what was displayed so short reads release space to later siblings.
+        if _pending_chars > remaining:
+            length = max(1, remaining * length // _pending_chars)
+        length = min(length, remaining)
+        if offset > len(encoded):
+            raise ValueError("Inspection window exceeds retained evidence budget")
         if length<=0:
-            inspections.append({'invocation_id':reference,'json_pointer':pointer,'offset':offset,
+            return {'invocation_id':reference,'json_pointer':pointer,'offset':offset,
                 'total_chars':len(encoded),'shown_chars':0,'complete':False,
-                'inspection_status':'budget_exhausted'})
-            continue
+                'inspection_status':'budget_exhausted'}
+        # Match inside the same redacted representation used for offsets,
+        # paging and field receipts. JSON escapes belong to that window.
+        literal = request.get('contains')
+        encoding = 'text' if isinstance(value, str) else 'json'
+        if literal:
+            match, start, end, entry, others = _literal_match(
+                literal, encoded, offset, length, encoding, shown.get((reference, pointer), ()))
+            if match is None:
+                return {'invocation_id':reference,'json_pointer':pointer,'offset':offset,
+                    'total_chars':len(encoded),'shown_chars':0,'complete':False,'encoding':encoding,
+                    'content':'','inspection_status':'no_literal_match'}
+            if len(match[0]) > remaining:
+                return {'invocation_id':reference,'json_pointer':pointer,'offset':offset,
+                        'total_chars':len(encoded),'shown_chars':0,'complete':False,
+                        'inspection_status':'budget_exhausted'}
+            if _one_span_holds(answered.get((reference, pointer), ()), entry, end):
+                # This answer already holds the whole entry. Point at it without sending it again.
+                start = max(start, match.start())
+                end = min(end, max(match.end(), start + _REPEATED_MATCH_CHARS))
+            offset, length = start, end - start
         excerpt=encoded[offset:offset+length]
-        inspections.append({'invocation_id':reference,'json_pointer':pointer,'offset':offset,
+        return {'invocation_id':reference,'json_pointer':pointer,'offset':offset,
             'total_chars':len(encoded),'shown_chars':len(excerpt),
-            'complete':offset==0 and len(excerpt)==len(encoded),'encoding':'text' if isinstance(value,str) else 'json',
-            'content':excerpt})
-        remaining-=len(excerpt)
+            'complete':offset==0 and len(excerpt)==len(encoded),'encoding':encoding,
+            'content':excerpt, **({'matched_literal': literal} if literal else {}),
+            **({'other_match_offsets': places} if literal and (places := [
+                place for place in others if not offset <= place < offset + len(excerpt)][:_OTHER_MATCHES]) else {})}
+
+    for index, request in enumerate(requests):
+        try:
+            window = read_window(request)
+        except (ValueError, TypeError, KeyError, ValidationError):
+            if invalid_indexes is None:
+                raise
+            invalid_indexes.add(index)
+            continue
+        finally:
+            if _pending_chars and isinstance(request, dict) and type(size := request.get("length")) is int:
+                _pending_chars -= max(0, size)
+        remaining -= window["shown_chars"]
+        show((window,), shown, answered)
+        inspections.append(window)
     return inspections
 
 
@@ -429,6 +680,18 @@ def remember_review_inspections(cache, inspections, *, results, references):
     cache['retained_inspection_windows'] = _coalesce_inspection_windows([*entries, *previous])[:REVIEW_INSPECTION_MAX_WINDOWS]
 
 
+def merge_inspection_spans(spans, *, adjacent=False):
+    """Union half-open spans from ONE field, preserving the earliest input rank."""
+    merged = []
+    for start, end, rank in sorted(spans):
+        if merged and (start < merged[-1][1] or adjacent and start == merged[-1][1]):
+            left, right, prior = merged[-1]
+            merged[-1] = (left, max(right, end), min(prior, rank))
+        else:
+            merged.append((start, end, rank))
+    return merged
+
+
 def _coalesce_inspection_windows(entries):
     """Union overlapping exact ranges; never fill gaps or shrink prior coverage."""
     groups = {}
@@ -439,12 +702,7 @@ def _coalesce_inspection_windows(entries):
         groups.setdefault(key, []).append((entry['offset'], entry['offset'] + entry['length'], rank))
     selected = []
     for (identity, pointer, fingerprint), spans in groups.items():
-        merged = []
-        for start, end, rank in sorted(spans):
-            if merged and start < merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], end), min(rank, merged[-1][2]))
-            else:
-                merged.append((start, end, rank))
+        merged = merge_inspection_spans(spans)
         for start, end, rank in sorted(merged, key=lambda row:row[2]):
             while start < end:
                 length = min(end - start, REVIEW_INSPECTION_MAX_WINDOW_CHARS)
@@ -452,6 +710,19 @@ def _coalesce_inspection_windows(entries):
                     'source_fingerprint': fingerprint, 'offset': start, 'length': length})
                 start += length
     return selected
+
+
+def shared_evidence_lengths(lengths, max_chars):
+    """Charge smaller inputs at their actual size and share the rest in input order."""
+    sizes = list(lengths)
+    remaining = max(0, max_chars)
+    if sum(sizes) <= remaining:
+        return sizes
+    for position, index in enumerate(sorted(range(len(sizes)), key=sizes.__getitem__)):
+        share = remaining // (len(sizes) - position)
+        sizes[index] = min(sizes[index], share)
+        remaining -= sizes[index]
+    return sizes
 
 
 def retained_review_inspections(cache, *, results, references=None, max_chars=RETAINED_INSPECTION_CHAR_BUDGET,
@@ -494,12 +765,7 @@ def retained_review_inspections(cache, *, results, references=None, max_chars=RE
         # Carryover is a preview, not another full source dump. Share its
         # allowance across every retained window so late sources remain visible.
         # The exact offsets and incomplete flags still expose the omitted scope.
-        remaining = budget
-        lengths = {}
-        for position, index in enumerate(sorted(range(len(requests)), key=lambda i: requests[i]['length'])):
-            share = remaining // (len(requests) - position)
-            lengths[index] = min(requests[index]['length'], share)
-            remaining -= lengths[index]
+        lengths = shared_evidence_lengths((row['length'] for row in requests), budget)
         bounded = []
         adjacent_starts = set(adjacent_starts)
         for index, row in enumerate(requests):
@@ -625,6 +891,28 @@ def accepted_setup_only_contract(requirements, results, *, read_tool_names=()):
 
 
 
+_ReceiptText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class _ActionReceipt(TypedDict):
+    type: Literal["action_receipt"]
+    action: _ReceiptText
+    object_type: _ReceiptText
+    summary: _ReceiptText
+
+
+_receipt = TypeAdapter(_ActionReceipt)
+
+
+def structured_action_receipt(receipt):
+    """Require the complete native receipt before summarizing or reusing an uncertain action."""
+    try:
+        _receipt.validate_python(receipt, strict=True)
+    except ValidationError:
+        return False
+    return True
+
+
 def durable_action_receipt(spec, result):
     if spec is None or (spec.side_effect_class.value != 'account_write'
                         and not getattr(spec, 'replay_safe_after_completion', False)):
@@ -634,6 +922,14 @@ def durable_action_receipt(spec, result):
         return False
     if result.status == 'completed':
         return True
-    return receipt.get('type') == 'action_receipt' and all(
-        isinstance(receipt.get(key), str) and receipt[key].strip()
-        for key in ('action', 'object_type', 'summary'))
+    return structured_action_receipt(receipt)
+
+
+def completed_changes(results, registry):
+    """The steps of this request that really changed something, wholly or in part."""
+    from nullion.response_fulfillment_contract import SCHEDULER_MUTATION_TOOLS
+    from nullion.tools import native_tool_metadata
+
+    return [row for row in results or () if row.status == 'completed'
+            and (durable_action_receipt(native_tool_metadata(registry, row.tool_name), row)
+                 or row.tool_name in SCHEDULER_MUTATION_TOOLS)]

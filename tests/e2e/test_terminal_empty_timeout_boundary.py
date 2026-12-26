@@ -10,7 +10,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
 
 
 def test_empty_subprocess_timeout_returns_native_failure_through_runtime(tmp_path, monkeypatch):
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     from nullion.preferences import save_preferences
     from nullion.runtime import invoke_tool
     from nullion.tools import ToolInvocation, ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, _build_terminal_exec_handler

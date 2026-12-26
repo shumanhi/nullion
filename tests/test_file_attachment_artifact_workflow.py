@@ -220,6 +220,7 @@ def test_messaging_platform_ingress_forwards_readable_attachments_to_agent_servi
                 "Summarize the attached files.",
                 attachments=tuple(sample_paths),
                 delivery_target_id=f"{channel}-target",
+                is_private=True,
             ),
         )
 
@@ -452,7 +453,7 @@ def test_platform_delivery_only_attaches_when_requested(tmp_path, monkeypatch) -
     monkeypatch.setattr("nullion.messaging_adapters.media_candidate_paths_from_text", lambda text: [artifact])
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Done.", (artifact,)),
+        lambda text, principal_id=None, own_files=(): ("Done.", (artifact,)),
     )
 
     suppressed = prepare_reply_for_platform_delivery(reply, allow_attachments=False)
@@ -531,7 +532,7 @@ def test_delivery_contract_uses_structured_attachment_contract_not_user_verbs(tm
     monkeypatch.setattr("nullion.messaging_adapters.media_candidate_paths_from_text", lambda text: [artifact])
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Finished.", (artifact,)),
+        lambda text, principal_id=None, own_files=(): ("Finished.", (artifact,)),
     )
 
     contract = delivery_contract_for_turn(
@@ -569,7 +570,7 @@ def test_platform_delivery_rejects_wrong_requested_attachment_format(tmp_path, m
     monkeypatch.setattr("nullion.messaging_adapters.media_candidate_paths_from_text", lambda text: [html_artifact])
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Done -- attached the requested PDF.", (html_artifact,)),
+        lambda text, principal_id=None, own_files=(): ("Done -- attached the requested PDF.", (html_artifact,)),
     )
 
     contract = delivery_contract_for_turn("send this as report.pdf", reply=reply)
@@ -595,7 +596,7 @@ def test_platform_delivery_selects_matching_requested_attachment_format(tmp_path
     )
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Done -- attached the requested PDF.", (html_artifact, pdf_artifact)),
+        lambda text, principal_id=None, own_files=(): ("Done -- attached the requested PDF.", (html_artifact, pdf_artifact)),
     )
 
     contract = delivery_contract_for_turn("send this as report.pdf", reply=reply)
@@ -621,7 +622,7 @@ def test_platform_delivery_keeps_all_explicit_mixed_requested_formats(tmp_path, 
     )
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Done.", tuple(artifacts)),
+        lambda text, principal_id=None, own_files=(): ("Done.", tuple(artifacts)),
     )
 
     contract = delivery_contract_for_turn(
@@ -663,7 +664,7 @@ def test_platform_delivery_compacts_long_multi_artifact_caption(tmp_path, monkey
     )
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: (reply, tuple(artifacts)),
+        lambda text, principal_id=None, own_files=(): (reply, tuple(artifacts)),
     )
 
     delivery = prepare_reply_for_platform_delivery(
@@ -696,7 +697,7 @@ def test_platform_delivery_summarizes_long_generic_attachment_names(tmp_path, mo
     )
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Done — attached the requested files.", tuple(artifacts)),
+        lambda text, principal_id=None, own_files=(): ("Done — attached the requested files.", tuple(artifacts)),
     )
 
     delivery = prepare_reply_for_platform_delivery(
@@ -722,7 +723,7 @@ def test_platform_delivery_reports_partial_attachment_availability(tmp_path, mon
     )
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Done.", (txt_artifact, pdf_artifact)),
+        lambda text, principal_id=None, own_files=(): ("Done.", (txt_artifact, pdf_artifact)),
     )
 
     delivery = prepare_reply_for_platform_delivery(reply, allow_attachments=True)
@@ -747,7 +748,7 @@ def test_platform_delivery_keeps_unrelated_image_assets_when_report_exists(tmp_p
     )
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Done.", (image_a, image_b, workbook)),
+        lambda text, principal_id=None, own_files=(): ("Done.", (image_a, image_b, workbook)),
     )
 
     delivery = prepare_reply_for_platform_delivery(reply, allow_attachments=True)
@@ -771,7 +772,7 @@ def test_platform_delivery_collapses_related_report_image_sidecars(tmp_path, mon
     )
     monkeypatch.setattr(
         "nullion.messaging_adapters.split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Done.", (report, capture, unrelated)),
+        lambda text, principal_id=None, own_files=(): ("Done.", (report, capture, unrelated)),
     )
 
     delivery = prepare_reply_for_platform_delivery(reply, allow_attachments=True)

@@ -19,6 +19,15 @@ from datetime import datetime
 from urllib.parse import parse_qs,urlsplit
 
 
+# Select this conversation before filtering by event type or ordering.
+# Otherwise SQLite can scan the whole collection looking for a small LIMIT.
+_CHAT_ROWS = (
+    "WITH chat AS MATERIALIZED (SELECT collection,payload,updated_at FROM conversation_events "
+    "WHERE json_extract(payload,'$.conversation_id')=?) "
+    "SELECT payload FROM chat WHERE collection='conversation_events'"
+)
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--connection-file',type=Path,required=True)
@@ -88,14 +97,37 @@ def main():
                 try:
                     with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as db:
                         latest=db.execute(
-                            "SELECT json_extract(payload,'$.phase'), json_extract(payload,'$.outcomes') "
+                            "SELECT json_extract(payload,'$.phase'), json_extract(payload,'$.outcomes'), "
+                            "json_extract(payload,'$.discovered_sources.observed_sources'), "
+                            "json_extract(payload,'$.outcome_evidence_pool') "
                             "FROM workflow_checkpoints WHERE conversation_id=? ORDER BY updated_at DESC LIMIT 1",
                             (cid,)).fetchone()
-                    phase,outcomes=latest or (None,None)
+                    phase,outcomes,observations,pool=latest or (None,None,None,None)
                     outcomes=json.loads(outcomes) if outcomes else {}
+                    if pool:
+                        from nullion.request_outcomes import expand_stored_outcomes
+                        outcomes=expand_stored_outcomes({'outcomes':outcomes, 'outcome_evidence_pool':json.loads(pool)})['outcomes']
                     projected={key:{'required':row['required'],'status':row['status'],
                         'evidence_count':len(row.get('evidence') or ())} for key,row in outcomes.items()}
-                    body=json.dumps({'phase':phase,'outcomes':projected}).encode()
+                    if parse_qs(url.query).get('include_listed_links') == ['1']:
+                        from nullion.search_coverage import public_source_url
+
+                        for key,row in outcomes.items():
+                            if row.get('status') == 'verified':
+                                projected[key]['listed_links'] = [
+                                    {field: ref[field] for field in ('invocation_id','json_pointer','value')}
+                                    for ref in row.get('evidence') or ()
+                                    if all(isinstance(ref.get(field),str) for field in
+                                           ('invocation_id','json_pointer','value'))
+                                    and public_source_url(ref['value'])
+                                    and (row.get('kind') == 'listed_link'
+                                         or ref['json_pointer'].startswith('/links/'))]
+                    record={'phase':phase,'outcomes':projected}
+                    if parse_qs(url.query).get('include_observed_sources') == ['1']:
+                        from nullion.search_coverage import public_source_url
+                        record['observed_sources']=[row for row in json.loads(observations or '[]')
+                            if public_source_url(row.get('url')) is not None]
+                    body=json.dumps(record).encode()
                 except sqlite3.DatabaseError:
                     self.send_error(503);return
                 self.send_response(200);self.send_header('Content-Type','application/json')
@@ -121,7 +153,7 @@ def main():
                 event_type=parse_qs(url.query).get('event_type',[''])[0]
                 try:
                     with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as db:
-                        sql="SELECT payload FROM conversation_events WHERE collection='conversation_events' AND json_extract(payload,'$.conversation_id')=?"
+                        sql=_CHAT_ROWS
                         params=[cid]
                         if event_type:
                             sql+=" AND json_extract(payload,'$.event_type')=?";params.append(event_type)
@@ -215,9 +247,8 @@ def main():
                 self.send_error(400);return
             try:
                 with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as db:
-                    rows=db.execute("SELECT payload FROM conversation_events WHERE collection='conversation_events' "
-                        "AND json_extract(payload,'$.conversation_id')=? "
-                        "AND json_extract(payload,'$.event_type')='conversation.chat_turn' ORDER BY updated_at LIMIT 100",(cid,)).fetchall()
+                    rows=db.execute(_CHAT_ROWS +
+                        " AND json_extract(payload,'$.event_type')='conversation.chat_turn' ORDER BY updated_at LIMIT 100",(cid,)).fetchall()
                 body=json.dumps({'conversation_id':cid,'turns':[json.loads(row[0]) for row in rows]}).encode()
             except sqlite3.DatabaseError:
                 self.send_error(503,'Native stage evidence read failed');return

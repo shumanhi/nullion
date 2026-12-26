@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from nullion.tools import (
     ToolInvocation,
     ToolRegistry,
@@ -14,10 +16,64 @@ from nullion.cron_execution_tools import (
     CRON_EXECUTION_STRUCTURED_READ_SIDE_EFFECTS,
     CRON_EXECUTION_STRUCTURED_WRITE_SIDE_EFFECTS,
     CronExecutionToolRegistry,
+    CronSinglePageReadRegistry,
+    ScheduledDeliveryHistory,
     _connected_connector_provider_summaries,
     build_cron_connector_scope_decision,
     structured_cron_passthrough_tool_names,
 )
+
+
+def test_scheduled_history_proof_is_read_only_and_expires_when_history_changes():
+    from dataclasses import replace
+    from nullion.request_outcomes import apply_scope, refresh
+
+    raw = ToolRegistry()
+    history = ScheduledDeliveryHistory('run-1', 'saved-1', 'web:delivery', '2026-11-07', 'America/New_York', True)
+    registry = CronExecutionToolRegistry(raw, scheduled_delivery_history=history)
+    assert not registry.list_specs()
+    declarations = [{'id': 'dedup', 'description': 'Historial de hoy', 'kind': 'scheduled_delivery_absence'},
+                    {'id': 'balance', 'description': 'Saldo vencido', 'kind': 'fact'}]
+    outcomes = apply_scope({}, {'required_outcomes': declarations}, [], registry=registry)
+    refresh(outcomes, [], registry=registry)
+    assert outcomes['dedup']['status'] == 'verified'
+    assert outcomes['balance']['status'] == 'pending'
+    proof, = outcomes['dedup']['evidence']
+    model_reference = {key: proof[key] for key in ('invocation_id', 'json_pointer', 'value')}
+    with pytest.raises(ValueError, match='original same-request receipt'):
+        apply_scope(outcomes, {'outcome_updates': [{'id': 'balance', 'status': 'verified',
+            'evidence': [model_reference]}]}, [], registry=registry)
+    with pytest.raises(ValueError, match='runtime'):
+        apply_scope(outcomes, {'outcome_updates': [{'id': 'dedup', 'status': 'verified',
+            'evidence': [model_reference]}]}, [], registry=registry)
+
+    refreshed_registry = CronExecutionToolRegistry(raw, scheduled_delivery_history=replace(history, absence_verified=False))
+    refresh(outcomes, [], registry=refreshed_registry)
+    assert outcomes['dedup']['status'] == 'pending'
+
+
+def test_single_alert_page_recovery_runs_only_the_owned_native_arguments():
+    raw = ToolRegistry()
+    calls = []
+
+    def read(invocation):
+        calls.append(invocation.arguments)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {})
+
+    raw.register(_spec('record_list'), read)
+    raw.register(_spec('other_list'), read)
+    exact = {'query':'fixed filter', 'page_token':'next-page'}
+    registry = CronSinglePageReadRegistry(raw, 'record_list', exact)
+    assert [spec.name for spec in registry.list_specs()] == ['record_list']
+    assert registry.invoke(ToolInvocation('changed', 'record_list', 'operator',
+        {**exact, 'query':'unrelated filter'})).status == 'denied'
+    assert registry.invoke(ToolInvocation('other', 'other_list', 'operator', exact)).status == 'denied'
+    assert registry.executed_invocation_id is None
+    assert registry.invoke(ToolInvocation('native', 'record_list', 'operator', exact)).status == 'completed'
+    assert registry.executed_invocation_id == 'native'
+    assert registry.list_tool_definitions() == []
+    assert registry.invoke(ToolInvocation('repeat', 'record_list', 'operator', exact)).status == 'denied'
+    assert calls == [exact]
 
 
 def _spec(

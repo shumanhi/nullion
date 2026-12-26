@@ -40,6 +40,7 @@ class FakeAttachmentFormatModel:
 
 def test_platform_delivery_is_file_agnostic_for_json_audio_and_random_artifacts(tmp_path: Path) -> None:
     from nullion.messaging_adapters import prepare_reply_for_platform_delivery
+    from nullion.tools import ToolResult
 
     artifacts = [
         tmp_path / "nullion-artifact-output.json",
@@ -51,7 +52,8 @@ def test_platform_delivery_is_file_agnostic_for_json_audio_and_random_artifacts(
     artifacts[2].write_bytes(b"BLENDER e2e arbitrary file")
 
     for artifact in artifacts:
-        delivery = prepare_reply_for_platform_delivery(f"Created.\nMEDIA:{artifact}")
+        made = [ToolResult("make", "file_write", "completed", {"path": str(artifact)})]
+        delivery = prepare_reply_for_platform_delivery(f"Created.\nMEDIA:{artifact}", tool_results=made)
 
         assert delivery.attachments == (artifact,)
         assert delivery.media_directive_count == 1
@@ -300,9 +302,9 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
         run_single_agent_cron_turn,
     )
     from nullion.crons import CronJob
-    from nullion.messaging_adapters import prepare_reply_for_platform_delivery
     from nullion.runtime_store import RuntimeStore
     from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from tests.e2e.test_scheduled_report_completion import telegram_boundary
 
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
 
@@ -487,7 +489,7 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
             "required_artifact_content_tokens": ["GitHub Traffic Trend", "X / Twitter", "Reddit"],
         },
     )
-    deliveries: list[object] = []
+    deliveries, send = telegram_boundary(monkeypatch)
 
     callbacks = CronRunDeliveryCallbacks(
         effective_channel=lambda _job: "telegram",
@@ -505,19 +507,17 @@ def test_cron_record_budget_preserves_research_tools_and_delivers_html(
         record_event=lambda *_args, **_kwargs: None,
         block_reason=lambda result, text, artifacts: cron_delivery_block_reason(result, text, artifacts),
         save_web_delivery=lambda *_args, **_kwargs: False,
-        send_platform_delivery=lambda _job, _channel, _target, text: deliveries.append(
-            prepare_reply_for_platform_delivery(text, principal_id="telegram:514132807")
-        )
-        or True,
+        send_platform_delivery=send,
     )
 
     result = run_cron_delivery_workflow(job, label="Scheduled task", callbacks=callbacks)
 
     assert set(model.tool_sets[2]) == {"request_tool_scope", "browser_assert_page_state", "browser_extract_items", "file_write"}
     assert result.get("cron_delivery_failed") is not True
-    assert len(deliveries) == 1
-    assert deliveries[0].attachments == (report_path,)
-    delivered_html = report_path.read_text(encoding="utf-8")
+    delivery, = deliveries
+    assert result['execution_outcome']['artifacts_delivered'] == [str(report_path)]
+    assert delivery['bytes'] == report_path.read_bytes()
+    delivered_html = delivery['bytes'].decode('utf-8')
     assert "nullion-responsive-delivery-guard-v2" in delivered_html
     assert all(token in delivered_html for token in ("GitHub Traffic Trend", "X / Twitter", "Reddit"))
 
@@ -526,6 +526,7 @@ def test_telegram_background_artifact_delivery_awaits_document_upload_and_record
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     from nullion import telegram_app
 
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
@@ -568,7 +569,7 @@ def test_telegram_background_artifact_delivery_awaits_document_upload_and_record
     monkeypatch.setattr(telegram_sdk, "Bot", FakeBot)
 
     delivered = asyncio.run(
-        telegram_app._send_operator_telegram_message(
+        _send_operator_telegram_delivery(
             "token",
             "514132807",
             f"MEDIA:{artifact.name}",
@@ -743,7 +744,9 @@ def test_telegram_file_delivery_followup_does_not_reattach_existing_artifact(
         model_client = None
 
         def run_turn(self, **kwargs):  # noqa: ANN003
-            return SimpleNamespace(final_text="Handled as a normal follow-up.", tool_results=[])
+            from nullion.agent_orchestrator import TurnResult
+
+            return TurnResult(turn_id="fixture-followup", final_text="Handled as a normal follow-up.")
 
     monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -834,7 +837,9 @@ def test_telegram_bug_report_followup_does_not_reattach_stale_artifacts(
         model_client = None
 
         def run_turn(self, **kwargs):  # noqa: ANN003
-            return SimpleNamespace(final_text="Handled as a normal bug-report follow-up.", tool_results=[])
+            from nullion.agent_orchestrator import TurnResult
+
+            return TurnResult(turn_id="fixture-followup", final_text="Handled as a normal bug-report follow-up.")
 
     monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -1022,6 +1027,7 @@ def test_platform_delivery_rejects_wrong_media_extension_when_pdf_is_required(tm
 
 def test_platform_delivery_selects_only_requested_pdf_from_mixed_media_directives(tmp_path: Path) -> None:
     from nullion.messaging_adapters import delivery_contract_for_turn, prepare_reply_for_platform_delivery
+    from nullion.tools import ToolResult
 
     wrong_artifact = tmp_path / "nullion-artifact-news.json"
     pdf_artifact = tmp_path / "nullion-artifact-news.pdf"
@@ -1035,7 +1041,8 @@ def test_platform_delivery_selects_only_requested_pdf_from_mixed_media_directive
         required_attachment_extensions=(".pdf",),
     )
 
-    delivery = prepare_reply_for_platform_delivery(reply, delivery_contract=contract)
+    made = [ToolResult("make", "file_write", "completed", {"path": str(path)}) for path in (wrong_artifact, pdf_artifact)]
+    delivery = prepare_reply_for_platform_delivery(reply, delivery_contract=contract, tool_results=made)
 
     assert delivery.attachments == (pdf_artifact,)
     assert delivery.media_directive_count == 2
@@ -1114,7 +1121,8 @@ def test_cron_delivery_normalizes_split_media_and_does_not_show_local_paths(tmp_
 
     cron_text = cron_delivery_text_from_result(result_payload)
     delivery = prepare_reply_for_platform_delivery(
-        scheduled_task_delivery_text(SimpleNamespace(name="CNN latest news PDF every 5 minutes"), cron_text)
+        scheduled_task_delivery_text(SimpleNamespace(name="CNN latest news PDF every 5 minutes"), cron_text),
+        tool_results=result_payload["tool_results"],
     )
 
     assert delivery.attachments == (artifact,)
@@ -1148,7 +1156,8 @@ def test_cron_delivery_normalizes_same_line_media_and_does_not_show_local_paths(
 
     cron_text = cron_delivery_text_from_result(result_payload)
     delivery = prepare_reply_for_platform_delivery(
-        scheduled_task_delivery_text(SimpleNamespace(name="Random artifact report"), cron_text)
+        scheduled_task_delivery_text(SimpleNamespace(name="Random artifact report"), cron_text),
+        tool_results=result_payload["tool_results"],
     )
 
     assert delivery.attachments == (artifact,)

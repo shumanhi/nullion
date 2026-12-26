@@ -170,6 +170,19 @@ class BrowserTargetError(RuntimeError):
         self.reason = reason
 
 
+async def watch_new_playwright_pages(page, script):
+    """Run this script first in every page that this tab opens, until the returned function is called."""
+    session = await page.context.new_cdp_session(page)
+    try:
+        await session.send("Page.enable")
+        await session.send("Page.addScriptToEvaluateOnNewDocument", {"source": script})
+    except BaseException:
+        await session.detach()
+        raise
+    # The script belongs to this connection and ends with it.
+    return session.detach
+
+
 async def click_playwright_target(page, target, *, timeout_ms: int, wait_for_navigation: bool) -> None:
     """Resolve at action time so hydration and delayed DOM insertion can complete."""
     selector, label, placeholder, role, name, text = (

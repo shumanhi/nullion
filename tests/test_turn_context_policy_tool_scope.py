@@ -55,13 +55,14 @@ def test_linked_file_retrieval_defaults_to_its_thread_without_changing_explicit_
     assert args.get('search_scope')==explicit
 
 
-@pytest.mark.parametrize(("linked", "selected", "prior_policy", "expected"), [
-    (True, True, "undecided", "mixed"),
-    (True, False, "undecided", "fresh"),
-    (False, True, "undecided", "fresh"),
-    (True, True, "fresh", "fresh"),
+@pytest.mark.parametrize(("linked", "selected", "prior_policy", "requests_parent", "expected"), [
+    (True, True, "undecided", True, "mixed"),
+    (True, True, "undecided", False, "fresh"),
+    (True, False, "undecided", True, "fresh"),
+    (False, True, "undecided", True, "fresh"),
+    (True, True, "fresh", True, "fresh"),
 ])
-def test_scope_reuses_only_runtime_selected_parent_receipts(linked, selected, prior_policy, expected):
+def test_scope_reuses_only_runtime_selected_parent_receipts(linked, selected, prior_policy, requests_parent, expected):
     registry = ScopedTurnToolRegistry(
         _registry(),
         evidence=TurnToolEvidence(
@@ -70,12 +71,35 @@ def test_scope_reuses_only_runtime_selected_parent_receipts(linked, selected, pr
         tool_scope_decision=TurnToolScopeDecision(valid=False),
     )
     provenance = {"evidence_policy": prior_policy, "records": {"continuation:parent:0": {}} if selected else {}}
+    arguments = {"capabilities": [], "evidence_policy": "mixed"}
+    if requests_parent:
+        arguments["retained_receipt_ids"] = ["continuation:parent:0"]
     result, widened = registry.apply_scope_request(ToolInvocation(
-        "scope", "request_tool_scope", "test", {"capabilities": [], "evidence_policy": "mixed"},
+        "scope", "request_tool_scope", "test", arguments,
         flow_context={"retained_read_context": provenance},
     ))
     assert result.status == "completed"
     assert widened.turn_tool_scope_decision.evidence_policy == expected
+
+
+@pytest.mark.parametrize("planned,open_page", [(True, False), (False, True), (False, False)])
+def test_saved_pages_join_planned_reads_or_an_open_page_and_never_replace_them(planned, open_page):
+    base = ToolRegistry()
+    base.register(_spec("browser_read_pages", ("web",)), lambda _: None)
+    registry = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(
+        context_linked=True, retained_read_available=True, current_user_message="今日は開いていますか？"))
+    flow = {"retained_read_context": {"evidence_policy": "undecided", "records": {"continuation:parent:0": {}}},
+            **({"kept_browser_page": True} if open_page else {})}
+    web = {"capabilities": ["web"], "tool_names": ["browser_read_pages"], "required_tool_names": ["browser_read_pages"]}
+    if planned:
+        result, registry = registry.apply_scope_request(ToolInvocation("plan", "request_tool_scope", "test", {
+            **web, "initial_public_search": ["営業時間 今日"]}, flow_context=flow))
+        assert result.status == "completed"
+    result, registry = registry.apply_scope_request(ToolInvocation("saved", "request_tool_scope", "test", {
+        **web, "evidence_policy": "retained", "retained_receipt_ids": ["continuation:parent:0"]}, flow_context=flow))
+    assert result.output["selected_retained_receipt_ids"] == ["continuation:parent:0"]
+    assert result.output["evidence_policy"] == ("mixed" if planned or open_page else "retained")
+    assert ("browser_read_pages" in {spec.name for spec in registry.list_specs()}) is (planned or open_page)
 
 
 def _registry() -> ToolRegistry:
@@ -890,6 +914,30 @@ def test_local_path_detail_scope_requires_typed_local_capability(capabilities,fl
     assert result.output['include_local_path_details'] is allowed
 
 
+@pytest.mark.parametrize('extra', [{}, {'tool_names': [], 'required_tool_names': [], 'required_outcomes': [
+    {'id': 'registros', 'kind': 'fact', 'description': 'Datos del registro'}]}], ids=['minimal', 'explicit-empty-tools'])
+@pytest.mark.parametrize("effort", ["standard", "extended"])
+def test_outcome_only_scope_reuses_native_read_selection_and_skips_packaging(monkeypatch, effort, extra) -> None:
+    base = _registry()
+    preparer_calls = []
+    monkeypatch.setattr(base, "prepare_artifact_packaging",
+                        lambda contract: preparer_calls.append(contract) or base, raising=False)
+    scoped = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(current_user_message="確認。"),
+        tool_scope_decision=TurnToolScopeDecision(valid=True, research_effort="standard",
+            requested_tool_names=("file_read",), required_tool_names=("file_read",)))
+    call = ToolInvocation("citation-repair", "request_tool_scope", "telegram:1",
+        {"capabilities": [], "research_effort": effort,
+         "outcome_updates": [{"id": "registros", "status": "pending"}], **extra},
+        flow_context={"artifact_packaging_request": {"selection": "fixture"}})
+    receipt, widened = scoped.apply_scope_request(call)
+    assert receipt.status == "completed"
+    assert widened.turn_tool_scope_decision.required_tool_names == ("file_read",)
+    assert (widened is scoped) is (effort == "standard")
+    assert (receipt.output.get("scope_changed") is False) is (effort == "standard")
+    assert len(preparer_calls) == (0 if effort == "standard" else 1)
+    assert widened.turn_tool_scope_decision.research_effort == effort
+
+
 def test_scheduler_run_exact_scope_keeps_list_crons_dependency() -> None:
     scoped = scoped_turn_tool_registry(
         _registry(),
@@ -912,6 +960,29 @@ def test_scheduler_run_exact_scope_keeps_list_crons_dependency() -> None:
     names = {definition["name"] for definition in widened.list_tool_definitions()}
     assert {"request_tool_scope", "list_crons", "run_cron"} <= names
     assert "delete_cron" not in names
+
+
+@pytest.mark.parametrize("native_read", [True, False])
+def test_scheduler_run_keeps_only_the_selected_independent_local_read(native_read) -> None:
+    scoped = scoped_turn_tool_registry(
+        _registry(),
+        evidence=build_turn_tool_evidence(user_message="確認。", conversation_result=None),
+        model_client=None,
+        user_message="確認。",
+    )
+    required_tools = ["run_cron", *(["file_read"] if native_read else [])]
+    result, widened = scoped.apply_scope_request(ToolInvocation(
+        "run-with-local-scope", "request_tool_scope", "telegram:1",
+        {"capabilities": ["scheduler_run", "local_files"],
+         "tool_names": required_tools, "required_tool_names": required_tools},
+    ))
+    assert result.status == "completed"
+    assert set(result.output["required_tool_names"]) == set(required_tools)
+    names = {definition["name"] for definition in widened.list_tool_definitions()}
+    assert set(required_tools) <= names
+    assert ("file_read" in names) is native_read
+    assert not names.intersection({"file_search", "file_write", "delete_cron"})
+    assert ("terminal_exec" not in names) is native_read
 
 
 def test_scheduler_action_run_upgrades_read_scope_to_run_tools() -> None:
@@ -5234,3 +5305,26 @@ def test_script_scope_keeps_native_read_recovery_tools(prompt):
         assert all(scoped.can_invoke_tool(n) for n in ('browser_snapshot','browser_navigate','browser_extract_text'))
     finally:
         registry.run_cleanup_hooks()
+
+
+@pytest.mark.parametrize("capabilities", [["web"], ["web", "local_files"]])
+def test_supplied_only_survives_scope_amendments(capabilities):
+    registry = _registry()
+    for name in ("web_search", "browser_read_pages"):
+        registry.register(_spec(name, ("web",)), lambda _: pytest.fail("unexpected execution"))
+    scoped = ScopedTurnToolRegistry(registry,
+        evidence=build_turn_tool_evidence(user_message="この資料だけ https://museum.test/list", conversation_result=None),
+        tool_scope_decision=TurnToolScopeDecision(valid=True, web_action="live_research",
+            requested_tool_names=("web_search",), required_tool_names=("web_search",)))
+    for choice in ("supplied_only", None, "listed_items", "follow_links"):
+        args = {"capabilities": capabilities, "tool_names": ["web_search"], "required_tool_names": ["web_search"],
+                "initial_public_search": ["資料"]}
+        if choice:
+            args["public_source_scope"] = choice
+        result, scoped = scoped.apply_scope_request(ToolInvocation("id", "request_tool_scope", "u", args))
+        assert result.status == "completed", result
+        assert result.output["public_source_scope"] == "supplied_only"
+        assert "initial_public_search" not in result.output
+        assert not scoped.can_invoke_tool("web_search")
+        assert "web_search" not in scoped.turn_tool_scope_decision.requested_tool_names
+        assert "web_search" not in scoped.turn_tool_scope_decision.required_tool_names

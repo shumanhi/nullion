@@ -123,7 +123,8 @@ def test_large_saved_report_finishes_once_with_bounded_context_and_no_source_rer
 
 @pytest.mark.parametrize('prompt', ['全記録を確認。', 'Revisa todos los registros.'])
 def test_large_batch_and_same_request_recovery_ignore_removed_quotas(tmp_path, monkeypatch, prompt):
-    from nullion.agent_orchestrator import AgentOrchestrator, _serialize_pending_tool_calls
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.state import _serialize_pending_tool_calls
     from nullion.chat_operator import _registry_with_request_retry_evidence
     runtime = setup_runtime(tmp_path, monkeypatch)
     registry, executed = account_registry()
@@ -179,15 +180,16 @@ def test_cumulative_input_above_former_limit_does_not_stop_report(tmp_path, monk
             protocol = workflow_provider_reply(kwargs)
             if protocol is not None: return protocol
             self.rounds += 1
-            if self.rounds <= 28: return calls('collection_scan', [self.rounds])
-            return text_response('28 source collections checked.')
+            if self.rounds <= 20: return calls('collection_scan', [self.rounds])
+            return text_response('20 source collections checked.')
     provider = Provider()
     result = AgentOrchestrator(model_client=provider).run_turn(conversation_id='web:size', principal_id='web:size',
-        user_message='記録を照合。' + 'a'*75_000, conversation_history=[], tool_registry=registry,
+        user_message='記録を照合。' + 'a'*105_000, conversation_history=[], tool_registry=registry,
         policy_store=runtime.store, approval_store=runtime.store, max_iterations=32)
-    assert len(executed) == 28 and provider.rounds == 29
+    # A question may use 22 model calls. The size of the text alone stops nothing before that.
+    assert len(executed) == 20 and provider.rounds == 21
     assert result.work_usage['model_input_chars'] > 2_000_000
-    assert result.response_fulfilled is True and result.final_text == '28 source collections checked.'
+    assert result.response_fulfilled is True and result.final_text == '20 source collections checked.'
 
 
 def test_more_than_thirty_two_retained_inspections_complete_without_new_source_io(tmp_path, monkeypatch):
@@ -292,7 +294,8 @@ def test_scheduled_large_report_delivers_result_without_work_limit_notice(tmp_pa
     assert 'work limit' not in deliveries[0]['text']
 
 
-def test_native_long_email_survives_adapter_and_per_result_compaction_without_rereading(tmp_path, monkeypatch):
+@pytest.mark.parametrize("multipart", [False, True])
+def test_native_long_email_survives_adapter_and_per_result_compaction_without_rereading(tmp_path, monkeypatch, multipart):
     import base64
     from types import SimpleNamespace
     from nullion import tools
@@ -307,8 +310,18 @@ def test_native_long_email_survives_adapter_and_per_result_compaction_without_re
             principal_id=GLOBAL_PERMISSION_PRINCIPAL, kind=kind, mode=PolicyMode.ALLOW,
             selector='*', created_by='fixture', created_at=datetime.now(UTC)))
     body = 'Source context. ' * 7000 + 'EXACT_DEADLINE=2028-04-09'
+    def encoded(value):
+        return base64.urlsafe_b64encode(value.encode()).decode()
     raw = {'id': 'native-message', 'payload': {'mimeType': 'text/plain',
-        'body': {'data': base64.urlsafe_b64encode(body.encode()).decode()}}}
+        'body': {'data': encoded(body)}}}
+    if multipart:
+        raw["payload"] = {"mimeType": "multipart/mixed", "parts": [
+            {"mimeType": "message/rfc822", "filename": "forwarded.eml", "parts": [
+                {"mimeType": "text/plain", "body": {"data": encoded("FORWARDED_ONLY=2027-10-14")}},
+            ]},
+            None,  # A malformed part cannot erase the usable body.
+            {"mimeType": "text/html", "body": {"data": encoded("<p>" + body + "</p>")}},
+        ]}
     network = []
     monkeypatch.setattr(tools, '_default_email_connector_provider_id', lambda principal: 'fixture')
     monkeypatch.setattr(tools, '_connector_connection_for_invocation', lambda *a: SimpleNamespace())
@@ -348,6 +361,9 @@ def test_native_long_email_survives_adapter_and_per_result_compaction_without_re
     assert len(network) == 1
     native = next(r for r in result.tool_results if r.tool_name == 'email_read')
     assert native.output['message']['body'].endswith('EXACT_DEADLINE=2028-04-09')
+    if multipart:
+        assert 'FORWARDED_ONLY' not in native.output['message']['body']
+        assert native.output['message']['attachments'][0]['filename'] == 'forwarded.eml'
 
 
 @pytest.mark.parametrize('owned', [True, False])

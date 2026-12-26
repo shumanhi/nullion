@@ -12,7 +12,6 @@ import ast
 import hashlib
 import html
 import json
-import math
 import re
 import unicodedata
 from collections.abc import Mapping
@@ -23,8 +22,12 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import urlparse
 
+from nullion.artifacts import literal_attachment_text
+from nullion.browser_capture_contract import FORM_ACTIONS, PAGE_MUTATIONS, repaired_browser_results
+from nullion.evidence_alignment import PRICE_AMOUNT_PATTERN as _BROWSER_PRICE_AMOUNT_PATTERN
+from nullion.execution_outcome import uncreated_scheduler_names, unfinished_parts
 from nullion.tips import IMAGE_GENERATION_SETUP_TIP, format_setup_tip
 from nullion.tools import ToolResult, normalize_tool_status
 
@@ -63,6 +66,39 @@ _RAW_FUNCTION_CALL_RE = re.compile(
     r"|#\{\s*<\s*(?:function|tool_request|tool_call|tool_use|request_tool_scope)\b[\s\S]*?</\s*(?:function|tool_request|tool_call|tool_use|request_tool_scope)\s*>\s*\}",
     flags=re.IGNORECASE,
 )
+# A tool call the model wrote out as text: a call address followed by its JSON arguments,
+# or a line that opens with the provider's control tokens. A lone mention is ordinary text.
+_WRITTEN_TOOL_CALL_RE = re.compile(
+    r"\bto=(?:functions|multi_tool_use)\.[A-Za-z_]\w*[\s\S]*?\{\s*\"|^[ \t]*<\|\w+\|>[^\n<]*<\|\w+\|>", re.MULTILINE)
+_CODE_TEXT_RE = re.compile(r"(```|~~~)[\s\S]*?(?:\1|\Z)|`[^`\n]+`")
+BROKEN_REPLY = "I couldn’t finish this answer. Something went wrong while I was writing it. Please ask me again."
+UNFINISHED_REPLY = "I couldn’t finish the rest of this answer."
+
+
+def _written_tool_call(text, tags=False):
+    # Blank out code at the same length, so positions still match the reply.
+    prose = _CODE_TEXT_RE.sub(lambda code: " " * len(code.group()), text)
+    return _WRITTEN_TOOL_CALL_RE.search(prose) or (tags and _RAW_FUNCTION_CALL_RE.search(prose)) or None
+
+
+def holds_written_tool_call(text: str | None, *, tags: bool = False) -> bool:
+    """Whether a reply holds a tool call as text. Code shown on purpose is left alone.
+
+    `tags` includes calls between tags such as `tool_request`, for a turn without its own recovery for them.
+    """
+    return bool(text) and _written_tool_call(text, tags) is not None
+
+
+def without_written_tool_call(*texts: str, tags: bool = False) -> str:
+    """Keep each part's finished lines before a written tool call. The rest of that part can't be trusted."""
+    calls = [_written_tool_call(text, tags) for text in texts]
+    if not any(calls):
+        return "\n\n".join(texts)
+    kept = "\n\n".join(part for text, call in zip(texts, calls)
+                       if (part := (text[:text.rfind("\n", 0, call.start()) + 1] if call else text).strip()))
+    return f"{kept}\n\n{UNFINISHED_REPLY}" if kept else BROKEN_REPLY
+
+
 _SCHEDULER_ACTION_TOOLS = frozenset(
     {
         "create_cron",
@@ -78,38 +114,11 @@ _SCHEDULER_ACTION_TOOLS = frozenset(
 )
 _SCHEDULER_READ_TOOLS = frozenset({"list_crons", "list_reminders"})
 _ACTION_RECEIPT_REPLY_EXCLUDED_TOOLS = frozenset({"terminal_exec"})
-_READ_TOOL_SOURCE_TOOLS = {
-    "email_read": ("email_search",),
-    "email_attachment_read": ("email_read",),
-}
-_BROWSER_FORM_ACTION_TOOLS = frozenset(
-    {
-        "browser_click_element",
-        "browser_click_id",
-        "browser_type_field",
-        "browser_type_id",
-        "browser_select_combobox",
-    }
-)
 _BROWSER_FORM_INPUT_TOOLS = frozenset(
     {
         "browser_type_field",
         "browser_type_id",
         "browser_select_combobox",
-    }
-)
-_BROWSER_PAGE_STATE_MUTATION_TOOLS = frozenset(
-    {
-        "browser_open",
-        "browser_navigate",
-        "browser_click",
-        "browser_click_element",
-        "browser_click_id",
-        "browser_type",
-        "browser_type_field",
-        "browser_type_id",
-        "browser_select_combobox",
-        "browser_run_js",
     }
 )
 _BROWSER_DOM_DETAIL_SCHEMA_VERSION = 1
@@ -193,7 +202,7 @@ def sanitize_user_visible_reply(
     """Keep the producer's source-summary provenance separate from final copy."""
     if tool_results is not None:
         tool_results = list(tool_results)
-    if tool_results:
+    if tool_results and source != "platform_delivery":
         from nullion.chat_text import render_tool_user_choice
         latest = tool_results[-1]
         output = latest.get('output') if isinstance(latest, Mapping) else getattr(latest, 'output', None)
@@ -203,6 +212,9 @@ def sanitize_user_visible_reply(
             # Earlier source records cannot replace an unresolved current tool
             # question. Apply the same path/style sanitation without selecting
             # another answer from those earlier records.
+            from nullion.request_delivery_requirements import reviewed_choice_reply_matches
+            if reviewed_choice_reply_matches(tool_results, user_message, reply):
+                choice = reply
             return _sanitize_reply_style(_sanitize_local_paths(choice))
     from nullion.request_delivery_requirements import reviewed_action_reply_matches
     defer_action_receipts = defer_action_receipts or reviewed_action_reply_matches(tool_results, user_message, reply)
@@ -246,6 +258,9 @@ def _sanitize_user_visible_reply(
     """Replace bare raw tool payloads with a safe user-visible explanation."""
 
     if reply is None or user_requested_raw_output(user_message):
+        return reply
+    reply = without_written_tool_call(str(reply))
+    if reply == BROKEN_REPLY:
         return reply
     raw = _strip_invisible_tracking_text(str(reply))
     results = _coerce_tool_results(tool_results)
@@ -292,6 +307,27 @@ def _sanitize_user_visible_reply(
     # never replace an answer because a page lacks assertion-bound records.
     if not defer_receipt_supplements and (required_receipt := _required_action_receipt_reply(raw, results)):
         return _sanitize_local_paths(required_receipt)
+    if match := _verbatim_browser_page_copy(raw, results):
+        matched_index, page_url = match
+        session_id = _browser_tool_session_id(results[matched_index])
+        same_page = []
+        if session_id and page_url:
+            for index, row in _browser_session_result_entries(results, session_id=session_id):
+                if _browser_mutation_applies_to_session(row, session_id=session_id):
+                    same_page.clear()
+                    if index > matched_index:
+                        break
+                if row.tool_name == "browser_assert_page_state":
+                    same_page.append(row)
+                elif (row.tool_name in {"browser_extract_items", "browser_extract_detail"}
+                        and isinstance(row.output, Mapping) and row.output.get("source_record_collections")
+                        and _browser_assertion_page_url(row) == page_url):
+                    same_page.append(row)
+        sections = _structured_tool_evidence_sections(same_page, user_message=user_message)
+        summary = "\n\n".join(f"{heading}\n\n" + "\n\n".join(lines[:4])
+                              for heading, lines, _ in sections[:3] if lines)
+        return _source_presentation(_sanitize_local_paths(summary) if summary else
+            "I read the page, but couldn’t assemble the requested findings from the capture.")
     from nullion.search_coverage import discovery_ledger
     source_ledger = discovery_ledger(results)
     has_observed_source = bool(source_ledger and source_ledger.get('observed_sources'))
@@ -418,12 +454,6 @@ def _sanitize_reply_style(text: str | None, *, account_tool_family: str | None =
         return None
     from nullion.chat_text import apply_presentation_preferences
     return apply_presentation_preferences(text, message_kind=account_tool_family)
-
-
-def _strip_emoji_characters(text: str) -> str:
-    # Compatibility entry point; all presentation policy lives in chat_text.
-    from nullion.chat_text import strip_emoji_characters
-    return strip_emoji_characters(text)
 
 
 def _strip_invisible_tracking_text(text: str) -> str:
@@ -762,17 +792,6 @@ def _extract_visible_sections(reply: str, sections_request: list[tuple[str, str]
     return sections
 
 
-def _section_reply_outer_text(reply: str, labels: list[str]) -> tuple[str, str]:
-    pattern = _section_heading_pattern(labels)
-    if pattern is None:
-        return "", ""
-    text = str(reply or "")
-    matches = list(pattern.finditer(text))
-    if not matches:
-        return text, ""
-    return text[: matches[0].start()], ""
-
-
 def _section_repair_content(section_id: str, results: list[ToolResult]) -> str | None:
     if section_id != "tools":
         return None
@@ -1006,67 +1025,6 @@ def _browser_reply_claims_stale_result_list(normalized_text: str) -> bool:
     )
 
 
-def _browser_reply_is_nonverifying_explanation(text: object) -> bool:
-    normalized = _normalized_reply_text(text).casefold()
-    if not normalized:
-        return False
-    if _browser_reply_claims_stale_result_list(normalized):
-        return False
-    if "source-backed points" in normalized:
-        return False
-    return bool(
-        re.search(r"\b(?:could not|couldn't|cannot|can't)\s+verify\b", normalized)
-        or "not have verified" in normalized
-        or "do not have verified" in normalized
-    )
-
-
-def _browser_grounded_reply_should_pass_through(text: object, results: list[ToolResult]) -> bool:
-    if not _browser_tools_attempted(results):
-        return False
-    unverified_state = _latest_unverified_browser_assert_page_state(results)
-    if unverified_state is not None and not _reply_is_grounded_in_browser_evidence_after_result(
-        str(text or ""),
-        results,
-        result=unverified_state,
-    ):
-        return False
-    if _browser_form_action_failed(results):
-        return False
-    verified_page_records = _browser_detail_records_for_latest_verified_assertion(
-        results,
-        _completed_browser_detail_records(results, user_message=None),
-    )
-    if verified_page_records and not any(
-        _reply_covers_verified_browser_record(text, record)
-        for record in verified_page_records
-    ):
-        return False
-    if _browser_reply_is_nonverifying_explanation(text):
-        return False
-    normalized = _normalized_reply_text(text).casefold()
-    if not normalized or "live-search blocker" in normalized:
-        return False
-    if _browser_reply_claims_stale_result_list(normalized):
-        return False
-    exact_extract_dump = any(
-        normalized == _normalized_reply_text(extracted).casefold()
-        for extracted in _completed_browser_extract_texts(results, max_chars=20_000)
-    )
-    if not exact_extract_dump and _browser_reply_segments_are_grounded_in_extracts(text, results):
-        return True
-    for extracted in _completed_browser_extract_texts(results, max_chars=2000):
-        normalized_extract = _normalized_reply_text(extracted).casefold()
-        if (
-            len(normalized_extract) >= 4
-            and normalized_extract in normalized
-            and normalized_extract != normalized
-            and len(normalized) > len(normalized_extract) + 12
-        ):
-            return True
-    return False
-
-
 def _browser_reply_over_forbidden_page_evidence(
     text: str,
     results: list[ToolResult],
@@ -1140,40 +1098,6 @@ def _browser_reply_over_forbidden_page_evidence(
             )
         return None
     return replacement
-
-
-def _browser_reply_segments_are_grounded_in_extracts(text: object, results: list[ToolResult]) -> bool:
-    extracted_texts = _completed_browser_extract_texts(results, max_chars=20_000)
-    if not extracted_texts:
-        return False
-    evidence = "\n".join(extracted_texts)
-    evidence_tokens = _browser_evidence_tokens(evidence)
-    evidence_amounts = set(_CURRENCY_AMOUNT_RE.findall(evidence))
-    segments = [
-        segment.strip()
-        for segment in re.split(r"(?:\n+|(?<=[.!?])\s+)", str(text or ""))
-        if segment.strip()
-    ]
-    if not segments:
-        return False
-    grounded_segment_seen = False
-    for segment in segments:
-        segment_tokens = _browser_evidence_tokens(segment)
-        segment_amounts = set(_CURRENCY_AMOUNT_RE.findall(segment))
-        matched = segment_tokens & evidence_tokens
-        if segment_amounts & evidence_amounts and (
-            matched or (grounded_segment_seen and len(segment_tokens) <= 3)
-        ):
-            grounded_segment_seen = True
-            continue
-        if len(matched) >= 3 or len({token for token in matched if len(token) >= 5}) >= 2:
-            grounded_segment_seen = True
-            continue
-        if segment_tokens and segment_tokens <= evidence_tokens:
-            grounded_segment_seen = True
-            continue
-        return False
-    return True
 
 
 def _browser_visible_evidence_text_from_mapping(value: Mapping[str, Any]) -> str:
@@ -1290,77 +1214,6 @@ def _empty_reminder_cancel_reply(results: list[ToolResult]) -> str | None:
     return None
 
 
-def _scheduler_read_reply_over_model_reformat(text: str, results: list[ToolResult]) -> str | None:
-    if any(
-        result.tool_name in _SCHEDULER_ACTION_TOOLS and result.status == "completed"
-        for result in results
-    ):
-        return None
-    completed_cron_lists = [
-        result
-        for result in results
-        if result.tool_name == "list_crons"
-        and result.status == "completed"
-        and isinstance(result.output, dict)
-        and isinstance(result.output.get("crons"), list)
-    ]
-    if not completed_cron_lists:
-        return None
-    cron_result = completed_cron_lists[-1]
-    message = cron_result.output.get("message")
-    if not isinstance(message, str) or not message.strip():
-        return None
-    crons = cron_result.output.get("crons")
-    if isinstance(crons, list) and crons and not _cron_reply_mentions_scheduler_list(text, crons):
-        return None
-    return _compact_cron_list_reply(cron_result)
-
-
-def _cron_reply_mentions_scheduler_list(text: str, crons: list[object]) -> bool:
-    normalized_reply = _normalized_reply_text(text)
-    if not normalized_reply:
-        return False
-    mentioned = 0
-    comparable = 0
-    for cron in crons:
-        if not isinstance(cron, dict):
-            continue
-        names = []
-        for key in ("name", "display_name"):
-            value = cron.get(key)
-            if isinstance(value, str) and value.strip():
-                names.append(value)
-        if not names:
-            continue
-        comparable += 1
-        if any(_normalized_reply_text(name) in normalized_reply for name in names):
-            mentioned += 1
-    if comparable <= 0:
-        return False
-    if comparable <= 3:
-        return mentioned == comparable
-    threshold = max(3, math.ceil(comparable * 0.8))
-    return mentioned >= threshold
-
-
-def _compact_cron_list_reply(result: ToolResult) -> str | None:
-    output = result.output if isinstance(result.output, dict) else {}
-    crons = output.get("crons")
-    if not isinstance(crons, list):
-        return None
-    message = output.get("message")
-    if isinstance(message, str) and message.strip() and not crons:
-        return message.strip()
-    if (
-        isinstance(message, str)
-        and message.strip()
-        and output.get("message_truncated") is not True
-        and _cron_reply_mentions_every_scheduler_item(message, crons)
-    ):
-        return message.strip()
-    return "No crons scheduled." if not crons else None
-
-
 def _cron_reply_mentions_every_scheduler_item(text: str, crons: list[object]) -> bool:
     """Return true only when a candidate inventory covers every named row."""
 
@@ -1419,6 +1272,14 @@ def _format_action_receipt(output: dict[str, object]) -> str | None:
     summary = str(receipt.get("summary") or output.get("message") or "").strip()
     if not summary:
         return None
+    objects, not_done = ([str(name).strip() for name in receipt.get(key) or () if str(name or "").strip()]
+                         for key in ("objects", "not_done"))
+    if objects or not_done:
+        from nullion.chat_text import ReplySection, UserMessage, render_user_message
+        return render_user_message(UserMessage(kind="scheduled" if receipt.get("object_type") == "cron" else "",
+                                               title=summary.rstrip("."), sections=tuple(
+            ReplySection(heading=heading, items=tuple(rows), unordered=True)
+            for heading, rows in (("", objects), ("Not done", not_done)) if rows)))
     lines = [summary]
     details = receipt.get("details")
     if isinstance(details, list):
@@ -1470,40 +1331,6 @@ def _reply_contains_action_receipt(text: str, receipt_text: str) -> bool:
             return True
         return any(_normalized_reply_text(detail) in normalized_reply for detail in detail_lines)
     return False
-
-
-def _terminal_browser_action_receipt_reply(
-    text: str,
-    results: list[ToolResult],
-) -> str | None:
-    """Return only an exact typed receipt from the terminal browser action."""
-
-    if not results:
-        return None
-    terminal = results[-1]
-    if terminal.status != "completed" or terminal.tool_name not in _BROWSER_PAGE_STATE_MUTATION_TOOLS:
-        return None
-    if _result_foreground_reply_suppressed(terminal) or _result_is_deferred_background_receipt(terminal):
-        return None
-    output = terminal.output if isinstance(terminal.output, dict) else {}
-    receipt = output.get("action_receipt")
-    if not isinstance(receipt, Mapping) or receipt.get("type") != "action_receipt":
-        return None
-    if str(receipt.get("action") or "").strip() != terminal.tool_name:
-        return None
-    formatted = _format_action_receipt(output)
-    if not formatted:
-        return None
-    stripped_text = str(text or "").strip()
-    receipt_block = formatted.strip()
-    if not (
-        stripped_text == receipt_block
-        or stripped_text.startswith(receipt_block + "\n\n")
-        or stripped_text.endswith("\n\n" + receipt_block)
-        or f"\n\n{receipt_block}\n\n" in stripped_text
-    ):
-        return None
-    return formatted
 
 
 def _required_action_receipt_reply(text: str, results: list[ToolResult]) -> str | None:
@@ -1558,6 +1385,11 @@ def _action_receipt_reply_over_drift(text: str, results: list[ToolResult]) -> st
             if not _reply_contains_action_receipt(text, receipt)
         ]
         if missing_receipts:
+            if text.strip() and (any(map(unfinished_parts, results)) or uncreated_scheduler_names(results)) and not is_raw_tool_payload_reply(
+                reply=text, tool_results=results
+            ):
+                # The answer explains what was left out. The receipts add the exact list.
+                return "\n\n".join([text.strip(), *missing_receipts])
             return "\n\n".join(scheduler_receipts)
 
     receipt_text = ""
@@ -1608,8 +1440,9 @@ def _artifact_completion_reply_over_drift(text: str, results: list[ToolResult], 
         # It cannot turn the request's approval prompt into a success receipt.
         return None
     from nullion.artifact_lifecycle import artifact_terminal_failure_reply
-    if notice := artifact_terminal_failure_reply(results, user_message=user_message):
-        return notice
+    if artifact_terminal_failure_reply(results, user_message=user_message):
+        from nullion.response_fulfillment_contract import answer_with_missing_file
+        return answer_with_missing_file(text, results, user_message=user_message)
     requested_extensions = _requested_artifact_extensions_from_results(results)
     if not requested_extensions:
         return None
@@ -1640,39 +1473,10 @@ def _artifact_completion_reply_over_drift(text: str, results: list[ToolResult], 
     return "\n".join(lines)
 
 
-def _browser_extract_text_reply_over_assertion_drift(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    extracted_text = _latest_completed_browser_extract_text(results)
-    if not extracted_text:
-        return None
-    assertion = _latest_unverified_browser_assert_page_state(results)
-    if assertion is None:
-        return None
-    if _reply_mentions_browser_extract_evidence(text, extracted_text):
-        stripped = _strip_browser_assertion_meta_drift(text, assertion)
-        if stripped:
-            return stripped
-        if not _reply_echoes_tool_failure(text, assertion):
-            return None
-    if not _reply_echoes_tool_failure(text, assertion):
-        if assertion.tool_name != "browser_wait_for":
-            return None
-    return _browser_extract_reply_from_raw_text(
-        extracted_text,
-        results,
-        user_message=user_message,
-    )
-
-
 _CURRENCY_AMOUNT_RE = re.compile(
     r"(?<![\w])(?:[$€£₹]\s?\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s?(?:USD|EUR|GBP))(?![\w])",
     flags=re.IGNORECASE,
 )
-_BROWSER_PRICE_AMOUNT_PATTERN = r"\d(?:[\d\s.,'’٬٫]*\d)?"
 _QUOTE_PAGE_TITLE_RE = re.compile(r"^(?P<name>.+?)\s+\((?P<symbol>[A-Z][A-Z0-9.]{1,7})\)\s*$")
 _QUOTE_PAGE_SYMBOL_EXCHANGE_RE = re.compile(r"^(?P<symbol>[A-Z][A-Z0-9.]{1,7})\s*:\s*[A-Z][A-Z0-9.]{1,10}$")
 _QUOTE_PAGE_PRICE_RE = re.compile(r"^\d{1,4}(?:,\d{3})*(?:\.\d{1,4})?$")
@@ -1756,15 +1560,30 @@ def _browser_text_value_from_json_string(value: str, *, _depth: int) -> str | No
     return _browser_text_value_from_any(parsed, _depth=_depth)
 
 
-def _completed_browser_extract_texts(results: list[ToolResult], *, max_chars: int = 8000) -> list[str]:
-    extracts: list[str] = []
-    for result in results:
-        if result.tool_name != "browser_extract_text" or not _tool_result_completed(result):
+def _verbatim_browser_page_copy(reply: str, results: list[ToolResult]) -> tuple[int, str] | None:
+    """Find the receipt and page for a complete multiline copy of a browser capture."""
+    draft = reply.strip()
+    if "\n" not in draft:
+        return None
+    normalized = _normalized_reply_text(draft)
+    for index in range(len(results) - 1, -1, -1):
+        row = results[index]
+        if not _tool_result_completed(row) or not isinstance(row.output, Mapping):
             continue
-        output = result.output if isinstance(result.output, dict) else {}
-        if value := _browser_text_value_from_output(output, max_chars=max_chars):
-            extracts.append(value.strip())
-    return extracts
+        if row.tool_name == "browser_extract_text":
+            extracts = ((row.output.get("text"), _browser_assertion_page_url(row),
+                         row.output.get("selector") if row.output.get("rendered_text_verified") else None),)
+        elif row.tool_name == "browser_read_pages":
+            extracts = ((doc.get("text"), doc.get("url"), doc.get("selector")) for doc in row.output.get("documents", ())
+                        if isinstance(doc, Mapping) and doc.get("atomic_text_capture") is True)
+        else:
+            continue
+        for value, url, selector in extracts:
+            if isinstance(value, str) and _normalized_reply_text(value) == normalized:
+                if isinstance(selector, str) and selector.strip() not in {"", "html", "body", "html body", ":root", "*"}:
+                    return None
+                return index, url if isinstance(url, str) else ""
+    return None
 
 
 def _completed_browser_extract_item_records(results: list[ToolResult]) -> list[Mapping[str, Any]]:
@@ -2078,17 +1897,6 @@ def _browser_extract_item_bindings_for_latest_verified_assertion(
     return sorted(verified_bindings, key=lambda binding: binding[0])
 
 
-def _browser_extract_item_records_for_latest_verified_assertion(
-    results: list[ToolResult],
-) -> list[Mapping[str, Any]]:
-    """Return non-conflicting current-state rows verified in their sessions."""
-
-    bindings = _browser_extract_item_bindings_for_latest_verified_assertion(results)
-    if _browser_verified_record_bindings_conflict(bindings):
-        return []
-    return _browser_verified_records_prefer_latest(record for _index, record in bindings)
-
-
 def _completed_browser_detail_records(
     results: list[ToolResult],
     *,
@@ -2370,7 +2178,21 @@ def _browser_evidence_window_tokens(value: object) -> list[str]:
     ]
 
 
+def _browser_record_id(item: Mapping[str, Any]) -> str | None:
+    """None means legacy input. An unscoped native ID cannot match a sibling."""
+    if capture := item.get("capture_row_id"):
+        return f"capture:{capture}"
+    for key in ("record_id", "id"):
+        value = item.get(key)
+        if type(value) in (str, int) and str(value).strip():
+            scope = item.get("provider_id") or item.get("invocation_id")
+            return json.dumps([scope, key, value], ensure_ascii=True) if isinstance(scope, str) and scope else ""
+    return None
+
+
 def _browser_record_identity(item: Mapping[str, Any]) -> str:
+    if (identity := _browser_record_id(item)) is not None:
+        return identity
     title = _structured_output_item_title(item, kind="browser_item")
     normalized_title = _normalized_reply_text(title).casefold() if title else ""
     for key in _ACTION_URL_FIELD_KEYS:
@@ -2384,15 +2206,9 @@ def _browser_record_identity(item: Mapping[str, Any]) -> str:
 
 
 def _browser_record_claim_identity(item: Mapping[str, Any]) -> str:
-    """Return the entity identity used to reconcile concrete browser claims.
-
-    An exact URL is the strongest identity the browser record schema currently
-    exposes. Presentation titles may legitimately vary between independent
-    reads of the same document, so they must not split price or status claims
-    for that URL into unrelated groups. Title is only a fallback when no URL
-    is available.
-    """
-
+    """Use the native ID when present, including across verified reads."""
+    if (identity := _browser_record_id(item)) is not None:
+        return identity
     for key in _ACTION_URL_FIELD_KEYS:
         identity = _browser_url_identity(item.get(key))
         if identity:
@@ -2562,7 +2378,7 @@ def _browser_tool_session_id(result: ToolResult) -> str:
 
 
 def _browser_mutation_applies_to_session(result: ToolResult, *, session_id: str) -> bool:
-    if result.tool_name not in _BROWSER_PAGE_STATE_MUTATION_TOOLS:
+    if result.tool_name not in PAGE_MUTATIONS:
         return False
     mutation_session_id = _browser_tool_session_id(result)
     return not session_id or not mutation_session_id or mutation_session_id == session_id
@@ -2581,7 +2397,7 @@ def _browser_session_result_entries(
             _browser_tool_session_id(result) == session_id
             or (
                 not _browser_tool_session_id(result)
-                and result.tool_name in _BROWSER_PAGE_STATE_MUTATION_TOOLS
+                and result.tool_name in PAGE_MUTATIONS
             )
         )
     ]
@@ -3052,56 +2868,6 @@ def browser_terminal_revalidation_result_is_verified(
     return False
 
 
-def _browser_unbound_detail_matches_latest_verified_page(
-    results: list[ToolResult],
-) -> bool:
-    """Detect a current-page detail that failed only record affinity checks."""
-
-    source_candidates = _completed_browser_detail_record_candidates_with_sources(results)
-    for session_id in _browser_verified_session_ids(results):
-        scoped_entries = _browser_session_result_entries(results, session_id=session_id)
-        scoped_results = [result for _index, result in scoped_entries]
-        observation = _latest_browser_page_state_observation(scoped_results)
-        if observation is None or not observation[2]:
-            continue
-        assertion_index, assertion, _verified = observation
-        asserted_url = _browser_url_identity(_browser_assertion_page_url(assertion))
-        if not asserted_url:
-            continue
-        local_index_by_global = {
-            global_index: local_index
-            for local_index, (global_index, _result) in enumerate(scoped_entries)
-        }
-        for result_index, record in source_candidates:
-            if _browser_tool_session_id(results[result_index]) != session_id:
-                continue
-            source_index = local_index_by_global.get(result_index)
-            if source_index is None:
-                continue
-            record_urls = {
-                identity
-                for key in _ACTION_URL_FIELD_KEYS
-                if (identity := _browser_url_identity(record.get(key)))
-            }
-            if asserted_url not in record_urls:
-                continue
-            lower = min(assertion_index, source_index) + 1
-            upper = max(assertion_index, source_index)
-            latest_evidence_index = max(assertion_index, source_index)
-            if any(
-                _browser_mutation_applies_to_session(candidate, session_id=session_id)
-                for candidate in scoped_results[lower:upper]
-            ):
-                continue
-            if any(
-                _browser_mutation_applies_to_session(candidate, session_id=session_id)
-                for candidate in scoped_results[latest_evidence_index + 1 :]
-            ):
-                continue
-            return True
-    return False
-
-
 def _browser_verified_record_bindings_conflict(
     bindings: Iterable[tuple[int, Mapping[str, Any]]],
 ) -> bool:
@@ -3386,179 +3152,6 @@ def _browser_detail_records_for_latest_verified_assertion(
     )
 
 
-def _browser_verified_record_reply(
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    """Render only records with typed, producer-bound browser provenance."""
-
-    if not any(result.tool_name == "browser_assert_page_state" for result in results):
-        return None
-    detail_bindings = _browser_detail_record_bindings_for_verified_sessions(
-        results,
-        user_message=user_message,
-    )
-    extract_bindings = _browser_extract_item_bindings_for_latest_verified_assertion(results)
-    if _browser_verified_record_bindings_conflict([*detail_bindings, *extract_bindings]):
-        lines = [
-            "Live-search blocker: independent browser reads returned conflicting details for the same result, "
-            "so I did not choose one value as authoritative."
-        ]
-        request_context = _compact_browser_request_context(user_message)
-        if request_context:
-            lines.extend(["", f"Requested task: {request_context}"])
-        return _browser_reply_with_terminal_outcomes(
-            "\n".join(lines),
-            results,
-            user_message=user_message,
-        )
-    records = _browser_verified_records_prefer_latest(
-        record for _index, record in detail_bindings
-    )
-    if not records:
-        records = _browser_verified_records_prefer_latest(
-            record for _index, record in extract_bindings
-        )
-    if records:
-        lines = _structured_output_lines(records, kind="browser_item")
-        if lines:
-            heading = (
-                "I found a verified match:"
-                if len(lines) == 1
-                else "Here are the most relevant results I could verify:"
-            )
-            return _browser_reply_with_terminal_outcomes(
-                heading + "\n\n" + "\n\n".join(lines),
-                results,
-                user_message=user_message,
-            )
-    has_detail_candidates = bool(_completed_browser_detail_record_candidates(results))
-    has_extract_item_candidates = bool(_completed_browser_extract_item_records(results))
-    if has_detail_candidates or has_extract_item_candidates:
-        if missing_state_reply := _browser_missing_required_state_reply_over_structured_evidence(
-            results,
-            user_message=user_message,
-        ):
-            return _browser_reply_with_terminal_outcomes(
-                missing_state_reply,
-                results,
-                user_message=user_message,
-            )
-    if has_detail_candidates:
-        if _browser_verified_session_ids(results) and not _browser_unbound_detail_matches_latest_verified_page(
-            results
-        ):
-            return _browser_reply_with_terminal_outcomes(
-                _browser_unverified_search_result_blocker(
-                    results,
-                    user_message=user_message,
-                ),
-                results,
-                user_message=user_message,
-            )
-        return _browser_reply_with_terminal_outcomes(
-            _browser_unverified_search_result_blocker(
-                results,
-                user_message=user_message,
-            ),
-            results,
-            user_message=user_message,
-        )
-    if has_extract_item_candidates:
-        return _browser_reply_with_terminal_outcomes(
-            _browser_unverified_search_result_blocker(
-                results,
-                user_message=user_message,
-            ),
-            results,
-            user_message=user_message,
-        )
-    return None
-
-
-def _browser_reply_with_terminal_outcomes(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None = None,
-) -> str:
-    sections = [str(text or "").strip()]
-    receipts: list[str] = []
-    requested_artifact_extensions = _requested_artifact_extensions_from_results(results)
-    artifact_completion = _artifact_completion_reply_over_drift("", results, user_message=user_message)
-    for result in results:
-        if (
-            result.status != "completed"
-            or result.tool_name.startswith("browser_")
-            or result.tool_name in _ACTION_RECEIPT_REPLY_EXCLUDED_TOOLS
-            or _result_foreground_reply_suppressed(result)
-            or _result_is_deferred_background_receipt(result)
-            or not isinstance(result.output, dict)
-        ):
-            continue
-        if _result_produced_requested_artifact(
-            result,
-            requested_artifact_extensions,
-        ):
-            continue
-        if formatted := _format_combined_terminal_receipt(result):
-            receipts.append(formatted)
-    sections.extend(
-        _browser_requested_structured_read_sections(
-            results,
-            user_message=user_message,
-        )
-    )
-    sections.extend(_dedupe_preserving_order(receipts))
-    if artifact_completion:
-        sections.append(artifact_completion)
-    return "\n\n".join(section for section in sections if section)
-
-
-def _format_combined_terminal_receipt(result: ToolResult) -> str | None:
-    """Render only public summaries from explicitly supported receipt families."""
-
-    output = result.output if isinstance(result.output, dict) else {}
-    receipt = output.get("action_receipt")
-    if not isinstance(receipt, Mapping):
-        return None
-    if result.tool_name == "email_send":
-        summary = _compact_account_text(receipt.get("summary") or output.get("message"))
-        if _combined_receipt_summary_has_internal_metadata(summary):
-            return "Email sent successfully."
-        return _clip_browser_extract_item_text(summary, max_chars=220) or "Email sent successfully."
-    if result.tool_name in _SCHEDULER_ACTION_TOOLS:
-        return _public_scheduler_combined_receipt(result, receipt)
-    if result.tool_name == "connector_request":
-        summary = _compact_account_text(receipt.get("summary") or output.get("message"))
-        if not summary or _combined_receipt_summary_has_internal_metadata(summary):
-            return "External service action completed."
-        return _clip_browser_extract_item_text(summary, max_chars=220) or "External service action completed."
-    return None
-
-
-def _combined_receipt_summary_has_internal_metadata(summary: object) -> bool:
-    text = _compact_account_text(summary)
-    if not text:
-        return False
-    return bool(
-        re.search(r"\b[a-z][a-z0-9+.-]{1,20}://", text, flags=re.IGNORECASE)
-        or re.search(r"(?<!\w)/(?:[^\s/]+/)+[^\s,;]+", text)
-        or re.search(r"\b[A-Za-z]:\\", text)
-        or re.search(
-            r"\b(?:(?:message|request|response|connector|object)[ _-]?)?id\s*[:=]",
-            text,
-            flags=re.IGNORECASE,
-        )
-        or re.search(
-            r"\b(?:http\s+)?status(?:\s+code)?\s*[:=]?\s*\d{3}\b",
-            text,
-            flags=re.IGNORECASE,
-        )
-    )
-
-
 _SCHEDULER_PUBLIC_RECEIPT_LABELS = {
     "create_cron": ("Cron", "created"),
     "update_cron": ("Cron", "updated"),
@@ -3572,137 +3165,9 @@ _SCHEDULER_PUBLIC_RECEIPT_LABELS = {
 }
 
 
-def _public_scheduler_combined_receipt(
-    result: ToolResult,
-    receipt: Mapping[str, Any],
-) -> str | None:
-    label = _SCHEDULER_PUBLIC_RECEIPT_LABELS.get(result.tool_name)
-    if label is None:
-        return None
-    output = result.output if isinstance(result.output, Mapping) else {}
-    object_name = _compact_account_text(
-        receipt.get("object_name") or output.get("name") or output.get("display_name")
-    )
-    if object_name and _combined_receipt_summary_has_internal_metadata(object_name):
-        object_name = ""
-    noun, action = label
-    if object_name:
-        safe_name = _clip_browser_extract_item_text(object_name, max_chars=120)
-        if safe_name:
-            return f"{noun} {action}: {safe_name}."
-    summary = _compact_account_text(receipt.get("summary") or output.get("message"))
-    if summary and not _combined_receipt_summary_has_internal_metadata(summary):
-        safe_summary = _clip_browser_extract_item_text(summary, max_chars=220)
-        if safe_summary:
-            return safe_summary
-    return f"{noun} {action}."
-
-
 _BROWSER_COMBINED_STRUCTURED_READ_TOOLS = frozenset(
     {"calendar_list", "email_search", "email_read", "email_attachment_read", "file_search"}
 )
-
-
-def _browser_requested_structured_read_tool_names(results: list[ToolResult]) -> set[str]:
-    allowed: set[str] = set()
-    for result in results:
-        if result.tool_name != "request_tool_scope" or not _tool_result_completed(result):
-            continue
-        output = result.output if isinstance(result.output, Mapping) else {}
-        requested = output.get("requested_tool_names")
-        required = output.get("required_tool_names")
-        if not isinstance(requested, list) or not isinstance(required, list):
-            continue
-        requested_names = {str(name or "").strip() for name in requested}
-        required_names = {str(name or "").strip() for name in required}
-        if not any(name.startswith("browser_") for name in requested_names):
-            continue
-        allowed.update(
-            requested_names
-            & required_names
-            & _BROWSER_COMBINED_STRUCTURED_READ_TOOLS
-        )
-    return allowed
-
-
-def _browser_requested_structured_read_sections(
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> list[str]:
-    allowed = _browser_requested_structured_read_tool_names(results)
-    if not allowed:
-        return []
-    read_results = [
-        result
-        for result in results
-        if result.tool_name in allowed and _tool_result_completed(result)
-    ]
-    sections = _structured_tool_evidence_sections(
-        read_results,
-        user_message=user_message,
-    )
-    return [
-        f"{heading}\n\n" + "\n\n".join(lines[:4])
-        for heading, lines, _items in sections
-        if lines
-    ][:3]
-
-
-def _format_authoritative_browser_reply_sections(
-    text: str,
-    *,
-    requested_sections: Iterable[object] | None,
-    results: list[ToolResult],
-) -> str:
-    sections_request = _requested_visible_sections(requested_sections)
-    if not sections_request or "outcome" not in {section_id for section_id, _label in sections_request}:
-        return text
-    rendered: list[str] = []
-    for section_id, label in sections_request:
-        if section_id == "outcome":
-            content = text
-        elif section_id == "artifacts":
-            content = _artifact_results_section_summary(results)
-        else:
-            content = _section_repair_content(section_id, results)
-        if not content:
-            return text
-        rendered.append(f"{label}: {_clean_section_content_for_display(content)}")
-    return "\n\n".join(rendered)
-
-
-def _result_produced_requested_artifact(
-    result: ToolResult,
-    requested_extensions: set[str],
-) -> bool:
-    """Return whether artifact completion already represents this tool result."""
-
-    if not requested_extensions or not isinstance(result.output, Mapping):
-        return False
-    values: list[object] = []
-    for key in ("artifact_path", "path", "output_path"):
-        value = result.output.get(key)
-        if value:
-            values.append(value)
-    artifact_paths = result.output.get("artifact_paths")
-    if isinstance(artifact_paths, (list, tuple)):
-        values.extend(artifact_paths)
-    return any(
-        Path(str(value or "").strip()).suffix.lower() in requested_extensions
-        for value in values
-        if str(value or "").strip()
-    )
-
-
-def _browser_reply_with_action_receipt(text: str, receipt: str | None) -> str:
-    """Keep an exact terminal browser receipt beside independently valid outcomes."""
-
-    rendered = str(text or "").strip()
-    receipt_text = str(receipt or "").strip()
-    if not receipt_text or _reply_contains_action_receipt(rendered, receipt_text):
-        return rendered
-    return "\n\n".join(section for section in (rendered, receipt_text) if section)
 
 
 def _browser_post_assertion_mutation_blocker(
@@ -4072,6 +3537,13 @@ def _structured_tool_evidence_reply_over_ignored_results(
         return None
     if _parse_bare_structured_payload(text) is not None:
         return None
+    if str(text or "").strip() and any(
+        result.status == "completed" and isinstance(result.output, dict)
+        and isinstance(receipt := result.output.get("action_receipt"), dict) and receipt.get("type") == "action_receipt"
+        for result in results
+    ):
+        # Something was really changed. A list of what was read along the way cannot replace the answer about it.
+        return None
     if _browser_tools_attempted(results) and str(text or "").strip():
         return None
     from nullion.filesystem_evidence import complete_filename_absence
@@ -4091,6 +3563,10 @@ def _structured_tool_evidence_reply_over_ignored_results(
            for path in _file_search_match_paths_from_output(result.output if isinstance(result.output, dict) else {})):
         # Search candidates are not a requirement to mention every discovered file.
         return None
+    if str(text or "").strip():
+        # A search that looked inside the files backs an answer that names none of them.
+        results = [result for result in results if not (result.tool_name == "file_search" and result.status == "completed"
+                   and isinstance(result.output, dict) and result.output.get("search_contents") is True)]
     sections = _structured_tool_evidence_sections(
         results,
         user_message=user_message,
@@ -4491,10 +3967,6 @@ def _deduped_evidence_lines(values: Iterable[str]) -> list[str]:
     return lines
 
 
-def _generic_structured_evidence_line(item: Mapping[str, Any]) -> str:
-    return _structured_output_item_line(1, item, kind="generic").removeprefix("1. ").strip()
-
-
 def _structured_output_lines(
     items: Iterable[Mapping[str, Any]],
     *,
@@ -4858,18 +4330,6 @@ def _structured_evidence_token_has_close_match(token: str, reply_tokens: set[str
     )
 
 
-def _web_search_result_evidence_text(item: Mapping[str, Any]) -> str:
-    for key in ("title", "name", "heading"):
-        value = _compact_account_text(item.get(key))
-        if value:
-            return value
-    for key in ("snippet", "summary", "description", "text"):
-        value = _compact_account_text(item.get(key))
-        if value:
-            return value
-    return ""
-
-
 def _web_search_result_line(index: int, item: Mapping[str, Any]) -> str:
     title = _structured_output_item_title(item, kind="web_search")
     if not title:
@@ -5165,107 +4625,6 @@ def _browser_tools_attempted(results: list[ToolResult]) -> bool:
     return any(result.tool_name.startswith("browser_") for result in results)
 
 
-def _browser_navigation_url(result: ToolResult) -> str | None:
-    if result.tool_name != "browser_navigate" or not _tool_result_completed(result):
-        return None
-    output = result.output if isinstance(result.output, Mapping) else {}
-    for key in ("page_url", "url"):
-        value = output.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    value = output.get("result")
-    if isinstance(value, str):
-        match = re.search(r"https?://[^\s)]+", value)
-        if match:
-            return match.group(0).rstrip(".,")
-    return None
-
-
-def _browser_navigation_has_structured_query_state(result: ToolResult) -> bool:
-    url = _browser_navigation_url(result)
-    if not url:
-        return False
-    parsed = urlparse(url)
-    query_texts = [parsed.query]
-    if "?" in parsed.fragment:
-        query_texts.append(parsed.fragment.split("?", 1)[1])
-    parameters = [
-        pair
-        for query_text in query_texts
-        for pair in parse_qsl(query_text, keep_blank_values=True)
-    ]
-    return len(parameters) >= 2
-
-
-def _browser_unverified_record_flow_reply(
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    flow_start_index: int | None = None
-    for index, result in enumerate(results):
-        if result.tool_name in _BROWSER_FORM_INPUT_TOOLS and _tool_result_completed(result):
-            flow_start_index = index
-        if _browser_navigation_has_structured_query_state(result):
-            flow_start_index = index
-    if flow_start_index is None:
-        return None
-    later_results = results[flow_start_index + 1 :]
-    if not any(
-        result.tool_name in {"browser_extract_text", "browser_extract_items"}
-        for result in later_results
-    ):
-        return None
-    for result in later_results:
-        output = result.output if isinstance(result.output, Mapping) else {}
-        if result.tool_name == "browser_assert_page_state" and _tool_result_completed(result):
-            state = output.get("result")
-            state_payload = state if isinstance(state, Mapping) else {}
-            if output.get("verified") is True or state_payload.get("ok") is True:
-                return None
-        if result.tool_name not in {"browser_extract_text", "browser_extract_items"}:
-            continue
-        if _mapping_flag_is_true(output, "records_verified") or _mapping_flag_is_true(output, "structured_records"):
-            return None
-        metadata = output.get("metadata")
-        if isinstance(metadata, Mapping) and (
-            _mapping_flag_is_true(metadata, "records_verified")
-            or _mapping_flag_is_true(metadata, "structured_records")
-        ):
-            return None
-    lines = [
-        "Live-search blocker: the browser filled part of the form, but the results page did not verify "
-        "the submitted inputs before exposing candidate records. I cannot safely present those records "
-        "as matching this request."
-    ]
-    request_context = _compact_browser_request_context(user_message)
-    if request_context:
-        lines.extend(["", f"Requested task: {request_context}"])
-    return "\n".join(lines)
-
-
-def _browser_empty_reply_over_missing_verified_records(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    if _normalized_reply_text(text):
-        return None
-    if _has_completed_deliverable_artifact_result(results):
-        return None
-    if not _browser_tools_attempted(results):
-        return None
-    if _rank_structured_output_items(
-        _completed_browser_extract_item_records_allowed_by_assertion(results),
-        kind="browser_item",
-    ):
-        return None
-    if browser_extract_reply := _browser_extract_evidence_reply(results, user_message=user_message):
-        return browser_extract_reply
-    return _browser_unverified_search_result_blocker(results, user_message=user_message)
-
-
 def _browser_unverified_search_result_blocker(
     results: list[ToolResult],
     *,
@@ -5279,26 +4638,6 @@ def _browser_unverified_search_result_blocker(
     if request_context:
         lines.extend(["", f"Requested task: {request_context}"])
     return "\n".join(lines)
-
-
-def _browser_extract_item_evidence_text(item: Mapping[str, Any]) -> str:
-    for key in ("compact_text", "summary", "text", "title", "name", "link_text"):
-        value = _compact_account_text(item.get(key))
-        if value:
-            return value
-    return ""
-
-
-def _browser_low_quality_items_reply_over_top_matches(text: str, results: list[ToolResult]) -> str | None:
-    records = _completed_browser_extract_item_records_allowed_by_assertion(results)
-    if not records or _rank_structured_output_items(records, kind="browser_item"):
-        return None
-    normalized = _normalized_reply_text(text).casefold()
-    if "top matches i found" not in normalized and "search leads i found" not in normalized:
-        return None
-    if not any(result.tool_name == "web_search" and _tool_result_completed(result) for result in results):
-        return "I could not verify live result records from this page; the browser extraction only returned navigation/media rows."
-    return _browser_unverified_search_result_blocker(results)
 
 
 def _browser_extract_item_line(item: Mapping[str, Any]) -> str:
@@ -5377,57 +4716,6 @@ def _compact_evidence_title(value: object, *, max_chars: int) -> str:
                 candidate = joined
         text = candidate
     return _clip_browser_extract_item_text(text, max_chars=max_chars)
-
-
-def _browser_extract_items_reply_covered(text: str, items: list[Mapping[str, Any]]) -> bool:
-    normalized = _normalized_reply_text(text)
-    if not normalized:
-        return False
-    comparable = 0
-    matched = 0
-    for item in items[:5]:
-        candidates = [
-            _compact_account_text(item.get(key))
-            for key in ("title", "name", "compact_text", "summary", "link_text")
-            if _compact_account_text(item.get(key))
-        ]
-        if not candidates:
-            continue
-        comparable += 1
-        if any(_normalized_reply_text(candidate[:80]) in normalized for candidate in candidates):
-            matched += 1
-    if comparable <= 0:
-        return False
-    return matched >= min(comparable, 2)
-
-
-def _browser_extract_items_reply_over_ignored_rows(text: str, results: list[ToolResult]) -> str | None:
-    if _has_completed_deliverable_artifact_result(results):
-        return None
-    items = _rank_structured_output_items(
-        _completed_browser_extract_item_records_allowed_by_assertion(results),
-        kind="browser_item",
-    )
-    if not items:
-        return None
-    lines: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        line = _browser_extract_item_line(item)
-        if not line:
-            continue
-        key = _normalized_reply_text(line[:160])
-        if key in seen:
-            continue
-        seen.add(key)
-        lines.append(line)
-        if len(lines) >= 5:
-            break
-    if not lines:
-        return None
-    if _browser_extract_items_reply_covered(text, items):
-        return None
-    return "**Top matches I found**\n\n" + "\n".join(lines)
 
 
 def _minimum_browser_item_query_matches(query_terms: tuple[str, ...]) -> int:
@@ -5522,17 +4810,6 @@ def _browser_extract_items_reply_over_blocker(
         return None
     rendered = ["- " + line.replace("\n   ", "\n  ") for line in lines]
     return "Here are the most relevant public-source results I could verify:\n\n" + "\n\n".join(rendered)
-
-
-def _reply_matches_browser_extract_text(text: str, extracted_text: str) -> bool:
-    normalize = lambda value: re.sub(r"\s+", " ", str(value or "")).strip()
-    reply_text = normalize(text)
-    extracted = normalize(extracted_text)
-    if not reply_text or not extracted:
-        return False
-    return extracted.startswith(reply_text[: min(len(reply_text), 500)]) or reply_text.startswith(
-        extracted[: min(len(extracted), 500)]
-    )
 
 
 def _browser_catalog_signal_score(text: str) -> int:
@@ -5731,361 +5008,6 @@ def _browser_catalog_label_score(candidate: object) -> int:
     if len(words) == 1 and len(text) <= 12:
         score -= 1
     return max(score, 0)
-    return None
-
-
-def _browser_catalog_reply_over_raw_extract_dump(text: str, results: list[ToolResult]) -> str | None:
-    if not _browser_raw_extract_catalog_records_allowed(results):
-        return None
-    extracts = _completed_browser_extract_texts(results)
-    if not extracts:
-        return None
-    if not any(_reply_matches_browser_extract_text(text, extracted) for extracted in extracts):
-        return None
-    scored_extracts = sorted(
-        (( _browser_catalog_signal_score(extracted), index, extracted) for index, extracted in enumerate(extracts)),
-        key=lambda item: (item[0], item[1]),
-        reverse=True,
-    )
-    best_score, _index, best_text = scored_extracts[0]
-    if best_score < 3:
-        return None
-    pairs = _browser_catalog_line_pairs(best_text)
-    if not pairs:
-        return None
-    return _browser_catalog_reply_from_extract_text(best_text)
-
-
-def _browser_catalog_reply_over_prior_extract_dump(text: str, results: list[ToolResult]) -> str | None:
-    if not _browser_raw_extract_catalog_records_allowed(results):
-        return None
-    extracts = _completed_browser_extract_texts(results)
-    if not extracts:
-        return None
-    matching_indexes = {
-        index
-        for index, extracted in enumerate(extracts)
-        if _reply_matches_browser_extract_text(text, extracted)
-    }
-    if not matching_indexes:
-        return None
-    scored_extracts = sorted(
-        (
-            (_browser_catalog_signal_score(extracted), index, extracted)
-            for index, extracted in enumerate(extracts)
-            if index not in matching_indexes
-        ),
-        key=lambda item: (item[0], item[1]),
-        reverse=True,
-    )
-    if not scored_extracts:
-        return None
-    best_score, _index, best_text = scored_extracts[0]
-    matching_best_score = max((_browser_catalog_signal_score(extracts[index]) for index in matching_indexes), default=0)
-    if best_score < 3 or best_score <= matching_best_score:
-        return None
-    pairs = _browser_catalog_line_pairs(best_text)
-    if not pairs:
-        return None
-    return _browser_catalog_reply_from_extract_text(best_text)
-
-
-def _browser_extract_dump_reply_over_raw_extract(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    extracts = _completed_browser_extract_texts(results, max_chars=12000)
-    matching_extracts = [
-        extracted
-        for extracted in extracts
-        if _reply_matches_browser_extract_text(text, extracted)
-    ]
-    if not matching_extracts:
-        return None
-    normalized_text = _normalized_reply_text(text)
-    if _browser_recovery_should_preserve_model_reply(text, results) and not any(
-        normalized_text == _normalized_reply_text(extracted)
-        for extracted in matching_extracts
-    ):
-        return None
-    normalized_text_casefold = _normalized_reply_text(text).casefold()
-    if not _browser_reply_is_nonverifying_explanation(text):
-        for extracted in matching_extracts:
-            normalized_extract = _normalized_reply_text(extracted).casefold()
-            if (
-                len(normalized_extract) >= 4
-                and normalized_extract in normalized_text_casefold
-                and normalized_extract != normalized_text_casefold
-                and len(normalized_text_casefold) > len(normalized_extract) + 12
-            ):
-                return None
-    if (
-        len(normalized_text) <= 1000
-        and _latest_verified_browser_assert_page_state(results) is None
-        and _browser_exact_extract_reply_can_pass_through(text)
-        and any(
-            normalized_text == _normalized_reply_text(extracted)
-            for extracted in matching_extracts
-        )
-    ):
-        return None
-    if (
-        _browser_raw_extract_catalog_records_allowed(results, extracted_text=text)
-        and _browser_catalog_signal_score(text) >= 3
-        and _browser_catalog_line_pairs(text)
-    ):
-        return _browser_catalog_reply_from_extract_text(text)
-    selected_extract = (
-        _best_browser_extract_text_for_reply(extracts, user_message=user_message)
-        or matching_extracts[-1]
-    )
-    return _browser_extract_reply_from_raw_text(
-        selected_extract,
-        results,
-        user_message=user_message,
-    )
-
-
-def _browser_reply_over_wrong_browser_extract(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    extracts = _completed_browser_extract_texts(results, max_chars=12000)
-    if len(extracts) < 2:
-        return None
-    ranked = _ranked_browser_extract_texts_for_reply(
-        extracts,
-        user_message=user_message,
-        results=results,
-    )
-    if len(ranked) < 2:
-        return None
-    best_extract = ranked[0]
-    best_reply_score = _browser_reply_extract_grounding_score(
-        text,
-        best_extract,
-        results=results,
-        user_message=user_message,
-    )
-    other_reply_score = max(
-        (
-            _browser_reply_extract_grounding_score(
-                text,
-                extracted_text,
-                results=results,
-                user_message=user_message,
-            )
-            for extracted_text in ranked[1:]
-        ),
-        default=0,
-    )
-    if other_reply_score <= 0 or best_reply_score >= other_reply_score:
-        return None
-    best_evidence_score = _browser_extract_request_evidence_score(
-        best_extract,
-        results=results,
-        user_message=user_message,
-    )
-    if best_evidence_score <= 0:
-        return None
-    return _browser_source_backed_reply_from_extract_text(
-        best_extract,
-        results,
-        user_message=user_message,
-    ) or _browser_extract_reply_from_raw_text(
-        best_extract,
-        results,
-        user_message=user_message,
-    )
-
-
-def _browser_reply_extract_grounding_score(
-    reply: object,
-    extracted_text: str,
-    *,
-    results: list[ToolResult],
-    user_message: str | None,
-) -> int:
-    normalized_reply = _normalized_reply_text(reply).casefold()
-    if not normalized_reply:
-        return 0
-    score = 0
-    source_label = _browser_source_label_for_extract_text(results, extracted_text)
-    if source_label:
-        normalized_source = _normalized_reply_text(source_label).casefold()
-        if normalized_source and normalized_source in normalized_reply:
-            score += 100
-    for line in _browser_extract_request_evidence_lines(extracted_text, user_message=user_message):
-        key = _normalized_reply_text(line).casefold()
-        if len(key) >= 18 and key in normalized_reply:
-            score += 10
-    return score
-
-
-def _browser_extract_request_evidence_score(
-    extracted_text: str,
-    *,
-    results: list[ToolResult],
-    user_message: str | None,
-) -> int:
-    query_terms = _browser_query_terms(user_message)
-    highlights = _browser_extract_highlight_lines(
-        extracted_text,
-        query_terms=query_terms,
-        limit=8,
-    )
-    substantive = _browser_extract_substantive_evidence_lines(extracted_text, limit=4)
-    score = len(substantive) * 20
-    if highlights:
-        matched = {
-            term
-            for line in highlights
-            for term in query_terms
-            if term and term in line.casefold()
-        }
-        score += len(matched) * 10 + len(highlights)
-    if results and _browser_raw_extract_catalog_records_allowed(results, extracted_text=extracted_text):
-        score += _browser_catalog_signal_score(extracted_text) * 30
-    return score
-
-
-def _browser_extract_request_evidence_lines(
-    extracted_text: str,
-    *,
-    user_message: str | None,
-) -> list[str]:
-    highlights = _browser_extract_highlight_lines(
-        extracted_text,
-        query_terms=_browser_query_terms(user_message),
-        limit=8,
-    )
-    substantive = _browser_extract_substantive_evidence_lines(extracted_text, limit=4)
-    return _merge_browser_extract_highlights(highlights, substantive)
-
-
-def _browser_source_backed_reply_from_extract_text(
-    extracted_text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    lines = _browser_extract_request_evidence_lines(
-        extracted_text,
-        user_message=user_message,
-    )
-    if not lines:
-        return None
-    source_label = _browser_source_label_for_extract_text(results, extracted_text) or _browser_source_label(results)
-    reply_lines = ["Here are the most relevant details I could verify from the source:"]
-    if source_label:
-        reply_lines.extend(["", f"Source: {source_label}"])
-    reply_lines.append("")
-    reply_lines.extend(f"- {line}" for line in lines)
-    return "\n".join(reply_lines)
-
-
-def _browser_exact_extract_reply_can_pass_through(text: object) -> bool:
-    lines = [
-        _compact_browser_extract_line(line)
-        for line in str(text or "").splitlines()
-        if _compact_browser_extract_line(line)
-    ]
-    if not lines or len(lines) > 2:
-        return False
-    joined = " ".join(lines)
-    if len(joined) > 500:
-        return False
-    if joined.startswith(("http://", "https://")):
-        return False
-    words = re.findall(r"[\w.-]+", joined, flags=re.UNICODE)
-    if len(words) < 4:
-        return False
-    return sum(1 for char in joined if char.isalpha()) >= 12
-
-
-def _browser_extract_evidence_reply(
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    if item_reply := _browser_extract_items_reply_over_blocker(results, user_message=user_message):
-        return item_reply
-    if _browser_form_action_failed(results):
-        return None
-    extracts = _completed_browser_extract_texts(results)
-    if not extracts:
-        return None
-    if quote_reply := _browser_quote_reply_from_extracts(results, user_message=user_message, extracts=extracts):
-        return quote_reply
-    fallback_reply: str | None = None
-    for extracted_text in _ranked_browser_extract_texts_for_reply(
-        extracts,
-        user_message=user_message,
-        results=results,
-    ):
-        reply = _browser_extract_reply_from_raw_text(
-            extracted_text,
-            results,
-            user_message=user_message,
-        )
-        if not _browser_evidence_reply_is_blocker(reply):
-            return reply
-        fallback_reply = fallback_reply or reply
-    return fallback_reply
-
-
-def _browser_extract_evidence_reply_over_blocker(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    normalized = _normalized_reply_text(text).casefold()
-    if "live-search blocker" not in normalized and "verified result records" not in normalized:
-        return None
-    return _browser_extract_evidence_reply(results, user_message=user_message)
-
-
-def _best_browser_extract_text_for_reply(extracts: list[str], *, user_message: str | None) -> str | None:
-    ranked = _ranked_browser_extract_texts_for_reply(extracts, user_message=user_message)
-    return ranked[0] if ranked else None
-
-
-def _ranked_browser_extract_texts_for_reply(
-    extracts: list[str],
-    *,
-    user_message: str | None,
-    results: list[ToolResult] | None = None,
-) -> list[str]:
-    if not extracts:
-        return []
-    query_terms = _browser_query_terms(user_message)
-    if not query_terms:
-        return [extracts[-1], *list(reversed(extracts[:-1]))]
-    scored: list[tuple[int, int, int, str]] = []
-    for index, extracted_text in enumerate(extracts):
-        score = _browser_extract_request_evidence_score(
-            extracted_text,
-            results=results or [],
-            user_message=user_message,
-        )
-        scored.append((score, len(str(extracted_text or "")), index, extracted_text))
-    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    best_score, _length, _index, _best_text = scored[0]
-    if best_score <= 0:
-        return [extracts[-1], *list(reversed(extracts[:-1]))]
-    return [extracted_text for _score, _length, _index, extracted_text in scored]
-
-
-def _browser_evidence_reply_is_blocker(reply: object) -> bool:
-    normalized = _normalized_reply_text(reply).casefold()
-    if not normalized:
-        return False
-    return "live-search blocker" in normalized or "verified result records" in normalized
 
 
 def browser_tool_evidence_is_unfulfilled(
@@ -6189,93 +5111,6 @@ def browser_tool_evidence_is_unfulfilled(
     return False
 
 
-def _browser_quote_reply_from_extracts(
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-    extracts: list[str],
-) -> str | None:
-    requested_symbols = _requested_quote_symbols(results, user_message=user_message)
-    records: list[tuple[str, str, str, str | None]] = []
-    seen: set[str] = set()
-    for extracted_text in extracts:
-        for name, symbol, close_price, secondary_price in _browser_quote_records_from_extract_text(
-            extracted_text,
-            requested_symbols=requested_symbols,
-        ):
-            if symbol in seen:
-                continue
-            seen.add(symbol)
-            records.append((name, symbol, close_price, secondary_price))
-    if not records:
-        return None
-    if requested_symbols:
-        matched_symbols = {symbol for _name, symbol, _close_price, _secondary_price in records}
-        if not (matched_symbols & requested_symbols):
-            return None
-    elif len(records) < 2:
-        return None
-    lines = ["Market prices from live quote text", ""]
-    for name, symbol, close_price, secondary_price in records[:8]:
-        line = f"- {symbol} ({name}): {close_price}"
-        if secondary_price:
-            line += f"; {secondary_price} pre-market"
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def _requested_quote_symbols(results: list[ToolResult], *, user_message: str | None) -> set[str]:
-    values: list[object] = [user_message]
-    for result in results:
-        if result.tool_name != "web_search" or result.status != "completed" or not isinstance(result.output, dict):
-            continue
-        values.append(result.output.get("query"))
-    symbols: set[str] = set()
-    for value in values:
-        for token in re.findall(r"\b[A-Z][A-Z0-9.]{1,7}\b", str(value or "")):
-            if any(char.isdigit() for char in token) and not any(char.isalpha() for char in token):
-                continue
-            symbols.add(token)
-    return symbols
-
-
-def _browser_quote_records_from_extract_text(
-    extracted_text: str,
-    *,
-    requested_symbols: set[str],
-) -> list[tuple[str, str, str, str | None]]:
-    lines = [
-        _compact_browser_extract_line(line)
-        for line in str(extracted_text or "").splitlines()
-        if _compact_browser_extract_line(line)
-    ]
-    records: list[tuple[str, str, str, str | None]] = []
-    for index, line in enumerate(lines):
-        match = _QUOTE_PAGE_TITLE_RE.match(line)
-        if match:
-            name = match.group("name").strip()
-            symbol = match.group("symbol").strip()
-            price_start_index = index
-        else:
-            symbol_match = _QUOTE_PAGE_SYMBOL_EXCHANGE_RE.match(line)
-            if not symbol_match:
-                continue
-            symbol = symbol_match.group("symbol").strip()
-            name_info = _browser_quote_company_after(lines, index)
-            if name_info is None:
-                continue
-            name, price_start_index = name_info
-        if requested_symbols and symbol not in requested_symbols:
-            continue
-        prices = _browser_quote_prices_after(lines, price_start_index)
-        if not prices:
-            continue
-        close_price = prices[0]
-        secondary_price = prices[1] if len(prices) > 1 else None
-        records.append((name, symbol, close_price, secondary_price))
-    return records
-
-
 _QUOTE_PAGE_NAME_SKIP_LINES = frozenset(
     {
         "|",
@@ -6289,52 +5124,6 @@ _QUOTE_PAGE_NAME_SKIP_LINES = frozenset(
         "arrow_back",
     }
 )
-
-
-def _browser_quote_company_after(lines: list[str], symbol_index: int) -> tuple[str, int] | None:
-    for offset, line in enumerate(lines[symbol_index + 1 : symbol_index + 8], start=1):
-        text = _compact_browser_extract_line(line)
-        normalized = re.sub(r"[^a-z0-9|]+", " ", text.casefold()).strip()
-        if not text or normalized in _QUOTE_PAGE_NAME_SKIP_LINES:
-            continue
-        if _browser_quote_price_value(text):
-            continue
-        if "%" in text or "arrow_" in normalized:
-            continue
-        if not any(char.isalpha() for char in text):
-            continue
-        return text, symbol_index + offset
-    return None
-
-
-def _browser_quote_prices_after(lines: list[str], title_index: int) -> list[str]:
-    prices: list[str] = []
-    for line in lines[title_index + 1 : title_index + 18]:
-        value = _browser_quote_price_value(line)
-        if not value:
-            continue
-        if value not in prices:
-            prices.append(value)
-        if len(prices) >= 2:
-            break
-    return prices
-
-
-def _browser_quote_price_value(line: object) -> str | None:
-    text = _compact_browser_extract_line(line).replace(",", "")
-    for symbol in _SPLIT_CURRENCY_SYMBOLS:
-        if text.startswith(symbol):
-            text = text.removeprefix(symbol).strip()
-            break
-    if not _QUOTE_PAGE_PRICE_RE.match(text):
-        return None
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    if number <= 0 or number >= 100000:
-        return None
-    return f"${number:,.2f}"
 
 
 def _browser_verified_scoped_text_reply(extracted_text: str | None, results: list[ToolResult]) -> str | None:
@@ -6360,76 +5149,6 @@ def _browser_verified_scoped_text_reply(extracted_text: str | None, results: lis
 
             return redact_text(f"{extracted_text.strip()}\n\nSource: {url}")
     return None
-
-
-def _browser_extract_reply_from_raw_text(
-    extracted_text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str:
-    if _browser_extracted_text_looks_like_site_blocker(extracted_text):
-        return _browser_unverified_search_result_blocker(results, user_message=user_message)
-    if verified := _browser_verified_scoped_text_reply(extracted_text, results):
-        return verified
-    if _browser_extract_has_only_low_information_lines(extracted_text):
-        return _browser_raw_extract_dump_replacement(
-            results,
-            extracted_text=extracted_text,
-            user_message=user_message,
-        )
-    catalog_records_allowed = _browser_raw_extract_catalog_records_allowed(
-        results,
-        extracted_text=extracted_text,
-    )
-    if _browser_form_action_failed(results) and not _browser_raw_extract_has_substantive_result_evidence(
-        extracted_text,
-        allow_catalog_pairs=catalog_records_allowed,
-    ):
-        return _browser_incomplete_interaction_reply(results, user_message=user_message)
-    if (
-        _browser_completed_interaction_count(results)
-        and not catalog_records_allowed
-        and not _rank_structured_output_items(_completed_browser_extract_item_records(results), kind="browser_item")
-        and not _browser_raw_extract_has_substantive_result_evidence(
-            extracted_text,
-            allow_catalog_pairs=False,
-        )
-    ):
-        return _browser_incomplete_interaction_reply(results, user_message=user_message)
-    catalog_reply = (
-        _browser_catalog_reply_from_extract_text(extracted_text)
-        if catalog_records_allowed
-        else None
-    )
-    if catalog_reply and _browser_catalog_signal_score(extracted_text) >= 3:
-        return catalog_reply
-    highlights = _browser_extract_highlight_lines(
-        extracted_text,
-        query_terms=_browser_query_terms(user_message),
-    )
-    substantive = _browser_extract_substantive_evidence_lines(extracted_text)
-    if substantive:
-        highlights = _merge_browser_extract_highlights(substantive, highlights)
-    if catalog_reply and not highlights:
-        return catalog_reply
-    if not catalog_records_allowed and _browser_catalog_signal_score(extracted_text) >= 3:
-        return _browser_unverified_catalog_text_reply(results, user_message=user_message)
-    if not highlights:
-        return _browser_raw_extract_dump_replacement(
-            results,
-            extracted_text=extracted_text,
-            user_message=user_message,
-        )
-    if catalog_reply and _browser_catalog_signal_score(extracted_text) >= 6:
-        return catalog_reply
-    source_label = _browser_source_label_for_extract_text(results, extracted_text) or _browser_source_label(results)
-    lines = ["Here are the most relevant details I could verify from the source:"]
-    if source_label:
-        lines.extend(["", f"Source: {source_label}"])
-    lines.append("")
-    lines.extend(f"- {line}" for line in highlights)
-    return "\n".join(lines)
 
 
 def _browser_raw_extract_dump_replacement(
@@ -6472,10 +5191,8 @@ def _browser_raw_extract_dump_replacement(
 
 
 def _browser_form_action_failed(results: list[ToolResult]) -> bool:
-    return any(
-        result.tool_name in _BROWSER_FORM_ACTION_TOOLS and result.status != "completed"
-        for result in results
-    )
+    return any(row.tool_name in FORM_ACTIONS and not _tool_result_completed(row)
+               for row in repaired_browser_results(results))
 
 
 def _browser_raw_extract_has_substantive_result_evidence(
@@ -6583,7 +5300,7 @@ def _browser_completed_interaction_count(results: list[ToolResult]) -> int:
     return sum(
         1
         for result in results
-        if result.tool_name in _BROWSER_FORM_ACTION_TOOLS and _tool_result_completed(result)
+        if result.tool_name in FORM_ACTIONS and _tool_result_completed(result)
     )
 
 
@@ -6622,67 +5339,6 @@ def _browser_incomplete_interaction_reply(
     if verified_state_reply:
         lines.extend(["", verified_state_reply])
     return "\n".join(lines)
-
-
-def _browser_incomplete_reply_over_generic_verified_state(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None = None,
-) -> str | None:
-    if not _browser_form_action_failed(results):
-        return None
-    extracted_text = _latest_completed_browser_extract_text(results)
-    if _browser_raw_extract_has_substantive_result_evidence(extracted_text):
-        return None
-    verified_state_reply = _browser_verified_state_reply(results)
-    normalized_text = _normalized_reply_text(text).casefold()
-    if _browser_reply_is_nonverifying_explanation(text):
-        normalized_verified = _normalized_reply_text(verified_state_reply).casefold() if verified_state_reply else ""
-        if normalized_verified and normalized_verified in normalized_text:
-            if stripped := _strip_generic_browser_found_tail(text):
-                return stripped
-        return _browser_incomplete_interaction_reply(results, user_message=user_message)
-    if not verified_state_reply:
-        return None
-    normalized_verified = _normalized_reply_text(verified_state_reply).casefold()
-    if normalized_verified and normalized_verified in normalized_text:
-        if stripped := _strip_generic_browser_found_tail(text):
-            return stripped
-        return _browser_incomplete_interaction_reply(results, user_message=user_message)
-    return None
-
-
-def _strip_generic_browser_found_tail(text: str) -> str | None:
-    paragraphs = [paragraph.strip() for paragraph in re.split(r"\n\s*\n", str(text or "").strip()) if paragraph.strip()]
-    if len(paragraphs) <= 2:
-        return None
-    last = _normalized_reply_text(paragraphs[-1]).casefold()
-    if not last.startswith("i found"):
-        return None
-    kept = "\n\n".join(paragraphs[:-1]).strip()
-    return kept or None
-
-
-def _browser_withheld_raw_page_reply_over_extract(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    normalized = _normalized_reply_text(text).casefold()
-    if "raw page text" not in normalized or "withheld" not in normalized:
-        return None
-    if "browser page" not in normalized and "opened" not in normalized:
-        return None
-    extracted_text = _latest_completed_browser_extract_text(results)
-    if not extracted_text:
-        return None
-    return _browser_extract_reply_from_raw_text(
-        extracted_text,
-        results,
-        user_message=user_message,
-    )
 
 
 def _browser_general_summary_lines(extracted_text: object, *, limit: int = 4) -> list[str]:
@@ -6763,23 +5419,6 @@ def _browser_site_blocker_line(line: object) -> bool:
     if any(fragment in text for fragment in blocker_fragments):
         return True
     return bool(re.search(r"\b(?:40[1349]|429|50[0234])\b", text) and re.search(r"\b(?:error|denied|blocked|unavailable|forbidden)\b", text))
-
-
-def _browser_verified_state_reply_over_tool_status(text: str, results: list[ToolResult]) -> str | None:
-    if _latest_verified_browser_assert_page_state(results) is None:
-        return None
-    normalized = _normalized_reply_text(text).casefold()
-    if not normalized:
-        return None
-    leaked_status = (
-        "verified the page state" in normalized
-        or "page title:" in normalized
-        or "confirmed:" in normalized
-        or ("opened the browser page" in normalized and "verified" in normalized)
-    )
-    if not leaked_status:
-        return None
-    return _browser_verified_state_reply(results)
 
 
 def _browser_verified_state_reply(results: list[ToolResult]) -> str | None:
@@ -6926,59 +5565,6 @@ def _browser_query_terms(user_message: str | None) -> tuple[str, ...]:
     return tuple(terms[:12])
 
 
-def _browser_extract_highlight_lines(
-    extracted_text: str,
-    *,
-    query_terms: tuple[str, ...],
-    limit: int = 5,
-) -> list[str]:
-    if not query_terms:
-        return []
-    lines = [
-        _compact_browser_extract_line(line)
-        for line in str(extracted_text or "").splitlines()
-    ]
-    lines = [
-        line
-        for line in lines
-        if len(line) >= 8 and not _browser_extract_line_is_structural_noise(line)
-    ]
-    if not lines:
-        return []
-    scored: list[tuple[int, int, int, int, str]] = []
-    for index, line in enumerate(lines):
-        normalized = line.casefold()
-        matched_terms = tuple(term for term in query_terms if term and term in normalized)
-        if matched_terms:
-            long_term_hits = sum(1 for term in matched_terms if len(term) >= 6)
-            unique_hits = len(matched_terms)
-            occurrence_score = sum(normalized.count(term) for term in matched_terms)
-            scored.append((long_term_hits, unique_hits, occurrence_score, index, line))
-    if not scored:
-        return []
-    ranked = [
-        line
-        for _long_hits, _unique_hits, _occurrences, _index, line in sorted(
-            scored,
-            key=lambda item: (-item[0], -item[1], -item[2], item[3]),
-        )
-    ]
-    highlights: list[str] = []
-    seen: set[str] = set()
-    for line in ranked:
-        clipped = _clip_browser_extract_highlight(line)
-        key = _normalized_reply_text(clipped).casefold()
-        if not key or key in seen:
-            continue
-        if any(key in existing or existing in key for existing in seen):
-            continue
-        highlights.append(clipped)
-        seen.add(key)
-        if len(highlights) >= limit:
-            break
-    return highlights
-
-
 def _browser_extract_line_is_structural_noise(line: object) -> bool:
     """Return whether a raw browser line has legal/footer marker shape."""
 
@@ -6986,80 +5572,6 @@ def _browser_extract_line_is_structural_noise(line: object) -> bool:
     if not text:
         return True
     return text.lstrip().startswith(("©", "®", "™"))
-
-
-def _browser_extract_line_is_low_information(line: object) -> bool:
-    text = _compact_browser_extract_line(line)
-    if _browser_extract_line_is_structural_noise(text):
-        return True
-    words = re.findall(r"[\w.-]+", text, flags=re.UNICODE)
-    if len(words) > 3:
-        return False
-    if _CURRENCY_AMOUNT_RE.search(text):
-        return False
-    if re.search(r"\d", text) or re.search(r"https?://", text, flags=re.IGNORECASE):
-        return False
-    if "|" in text or ":" in text:
-        return False
-    return True
-
-
-def _browser_extract_has_only_low_information_lines(extracted_text: object) -> bool:
-    lines = [
-        _compact_browser_extract_line(line)
-        for line in str(extracted_text or "").splitlines()
-        if _compact_browser_extract_line(line)
-    ]
-    return bool(lines) and all(_browser_extract_line_is_low_information(line) for line in lines)
-
-
-def _browser_non_substantive_extract_reply_over_drift(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    """Replace a reply that promotes raw heading/footer rows as findings."""
-
-    item_records = _completed_browser_extract_item_records(results)
-    if any(_browser_extract_item_has_substantive_evidence(item) for item in item_records):
-        return None
-    if item_records and any(
-        result.tool_name.startswith("browser_") and not _tool_result_completed(result)
-        for result in results
-    ):
-        return _browser_unverified_search_result_blocker(
-            results,
-            user_message=user_message,
-        )
-    visible = _normalized_reply_text(text).casefold()
-    if not visible:
-        return None
-    for result in results:
-        if result.tool_name != "browser_extract_text" or not _tool_result_completed(result):
-            continue
-        output = result.output if isinstance(result.output, dict) else {}
-        extracted = _browser_text_value_from_output(output, max_chars=20000)
-        if not extracted or _browser_raw_extract_has_substantive_result_evidence(
-            extracted,
-            allow_catalog_pairs=False,
-        ):
-            continue
-        raw_lines = [
-            _compact_browser_extract_line(line)
-            for line in extracted.splitlines()
-            if _compact_browser_extract_line(line)
-        ]
-        if not _browser_extract_has_only_low_information_lines(extracted):
-            continue
-        echoed_lines = [line for line in raw_lines if line.casefold() in visible]
-        if any(_browser_extract_line_is_structural_noise(line) for line in echoed_lines) or len(echoed_lines) >= 2:
-            return _browser_raw_extract_dump_replacement(
-                results,
-                extracted_text=extracted,
-                user_message=user_message,
-            )
-    return None
 
 
 def _browser_extract_substantive_evidence_lines(extracted_text: object, *, limit: int = 4) -> list[str]:
@@ -7118,13 +5630,6 @@ def _browser_extract_context_tokens(tokens: Iterable[object]) -> list[str]:
     return context
 
 
-def _merge_browser_extract_highlights(*groups: Iterable[str]) -> list[str]:
-    merged: list[str] = []
-    for group in groups:
-        merged.extend(group)
-    return _dedupe_browser_extract_highlights(merged, limit=5)
-
-
 def _dedupe_browser_extract_highlights(candidates: Iterable[object], *, limit: int) -> list[str]:
     highlights: list[str] = []
     seen: set[str] = set()
@@ -7171,29 +5676,6 @@ def _browser_source_label_from_result(result: ToolResult) -> str | None:
         match = re.search(r"https?://[^\s)]+", value)
         if match:
             return match.group(0).rstrip(".,")
-    return None
-
-
-def _browser_source_label_for_extract_text(results: list[ToolResult], extracted_text: str) -> str | None:
-    selected_index: int | None = None
-    selected_key = _normalized_reply_text(extracted_text).casefold()
-    if not selected_key:
-        return None
-    for index, result in enumerate(results):
-        if result.tool_name != "browser_extract_text" or not _tool_result_completed(result):
-            continue
-        output = result.output if isinstance(result.output, dict) else {}
-        value = _browser_text_value_from_output(output, max_chars=20000)
-        if _normalized_reply_text(value).casefold() == selected_key:
-            selected_index = index
-            break
-    if selected_index is None:
-        return None
-    for result in reversed(results[: selected_index + 1]):
-        if result.tool_name not in {"browser_extract_text", "browser_navigate", "browser_open", "web_fetch"}:
-            continue
-        if label := _browser_source_label_from_result(result):
-            return label
     return None
 
 
@@ -7277,17 +5759,6 @@ def _tool_result_visible_evidence_strings(result: ToolResult) -> list[str]:
     return values
 
 
-def _strip_browser_assertion_meta_drift(text: str, assertion: ToolResult) -> str | None:
-    paragraphs = re.split(r"\n\s*\n", text.strip())
-    if len(paragraphs) <= 1:
-        return None
-    first = paragraphs[0]
-    if not _reply_echoes_tool_failure(first, assertion):
-        return None
-    remaining = "\n\n".join(paragraph.strip() for paragraph in paragraphs[1:] if paragraph.strip()).strip()
-    return remaining or None
-
-
 def _latest_completed_browser_extract_text(results: list[ToolResult], *, max_chars: int = 5000) -> str | None:
     for result in reversed(results):
         if result.tool_name != "browser_extract_text" or not _tool_result_completed(result):
@@ -7298,7 +5769,6 @@ def _latest_completed_browser_extract_text(results: list[ToolResult], *, max_cha
     return None
 
 
-_BROWSER_PAGE_EPOCH_RESET_TOOLS = _BROWSER_PAGE_STATE_MUTATION_TOOLS
 _BROWSER_TYPED_EVIDENCE_READ_TOOLS = frozenset(
     {
         "browser_run_js",
@@ -7457,7 +5927,7 @@ def _browser_page_epoch_for_state_workflow_index(
         (
             index
             for index in range(len(materialized) - 1, -1, -1)
-            if materialized[index].tool_name in _BROWSER_PAGE_EPOCH_RESET_TOOLS
+            if materialized[index].tool_name in PAGE_MUTATIONS
         ),
         None,
     )
@@ -7474,63 +5944,6 @@ def _browser_page_epoch_for_state_workflow_index(
     return None
 
 
-def _browser_visible_reply_results(results: list[ToolResult]) -> list[ToolResult]:
-    """Scope assertion recovery to the current page without breaking research."""
-
-    reset_index = _browser_page_epoch_for_state_workflow_index(results)
-    if reset_index is None:
-        return results
-    reset_session_id = _browser_tool_session_id(results[reset_index])
-    visible: list[ToolResult] = []
-    for index, result in enumerate(results):
-        if not result.tool_name.startswith("browser_"):
-            visible.append(result)
-            continue
-        session_id = _browser_tool_session_id(result)
-        if reset_session_id and session_id and reset_session_id != session_id:
-            visible.append(result)
-            continue
-        if index >= reset_index:
-            visible.append(result)
-    return visible
-
-
-def _browser_recovery_navigation_reply(
-    visible_results: list[ToolResult],
-    *,
-    original_results: list[ToolResult],
-    user_message: str | None,
-) -> str | None:
-    reset_index = _browser_page_epoch_for_state_workflow_index(original_results)
-    if reset_index is None:
-        return None
-    reset_session_id = _browser_tool_session_id(original_results[reset_index])
-    for result in original_results[reset_index + 1 :]:
-        if not _tool_result_completed(result):
-            continue
-        result_session_id = _browser_tool_session_id(result)
-        if reset_session_id and result_session_id and reset_session_id != result_session_id:
-            continue
-        if _completed_browser_detail_record_candidates([result]):
-            return None
-        if result.tool_name == "browser_extract_items":
-            output = result.output if isinstance(result.output, Mapping) else {}
-            if any(isinstance(output.get(key), list) and output.get(key) for key in ("items", "results", "records")):
-                return None
-        if result.tool_name == "browser_extract_text":
-            output = result.output if isinstance(result.output, Mapping) else {}
-            if _browser_text_value_from_output(output, max_chars=20000):
-                return None
-    if _latest_unverified_browser_assert_page_state(visible_results) is not None:
-        return None
-    if _latest_verified_browser_assert_page_state(visible_results) is not None:
-        return _browser_verified_state_reply(visible_results) or _browser_incomplete_interaction_reply(
-            visible_results,
-            user_message=user_message,
-        )
-    return _browser_incomplete_interaction_reply(visible_results, user_message=user_message)
-
-
 def _latest_browser_page_state_observation(
     results: Iterable[ToolResult],
 ) -> tuple[int, ToolResult, bool] | None:
@@ -7539,7 +5952,7 @@ def _latest_browser_page_state_observation(
     materialized = list(results)
     for index in range(len(materialized) - 1, -1, -1):
         result = materialized[index]
-        if result.tool_name in _BROWSER_PAGE_EPOCH_RESET_TOOLS:
+        if result.tool_name in PAGE_MUTATIONS:
             return None
         if result.tool_name == "browser_wait_for" and not _tool_result_completed(result):
             return index, result, False
@@ -7550,7 +5963,7 @@ def _latest_browser_page_state_observation(
 
 def _latest_browser_assert_page_state(results: list[ToolResult]) -> ToolResult | None:
     for result in reversed(results):
-        if result.tool_name in _BROWSER_PAGE_EPOCH_RESET_TOOLS:
+        if result.tool_name in PAGE_MUTATIONS:
             return None
         if result.tool_name == "browser_assert_page_state":
             return result
@@ -7562,42 +5975,6 @@ def _latest_unverified_browser_assert_page_state(results: list[ToolResult]) -> T
     if observation is None or observation[2]:
         return None
     return observation[1]
-
-
-def _browser_missing_required_state_reply_over_structured_evidence(
-    results: list[ToolResult],
-    *,
-    user_message: str | None = None,
-) -> str | None:
-    assertion = _latest_unverified_browser_assert_page_state(results)
-    if assertion is None:
-        return None
-    missing = _browser_assertion_missing_required_labels(assertion)
-    forbidden = _browser_assertion_forbidden_found_labels(assertion)
-    if _browser_extract_items_reply_over_blocker(results, user_message=user_message):
-        if not missing and not forbidden:
-            return None
-        if missing and not forbidden and _browser_items_satisfy_labels(results, missing):
-            return None
-    if missing and _browser_missing_required_state_superseded_by_later_extract(
-        results,
-        assertion=assertion,
-        missing=missing,
-    ):
-        return None
-    lines = [
-        "Live-search blocker: I could not verify the requested page state, so I do not have verified result records from this run."
-    ]
-    request_context = _compact_browser_request_context(user_message)
-    if request_context:
-        lines.extend(["", f"Requested task: {request_context}"])
-    if missing:
-        lines.extend(["", "Still missing:"])
-        lines.extend(f"- {label}" for label in missing[:6])
-    if forbidden:
-        lines.extend(["", "Unexpected page state found:"])
-        lines.extend(f"- {label}" for label in forbidden[:6])
-    return "\n".join(lines)
 
 
 def _browser_items_satisfy_labels(results: list[ToolResult], labels: Iterable[str]) -> bool:
@@ -7975,16 +6352,6 @@ def _browser_probe_normalized_text(value: object) -> str:
     return " ".join(normalized_tokens)
 
 
-def _latest_browser_assert_page_state_with_missing_required(results: list[ToolResult]) -> ToolResult | None:
-    observation = _latest_browser_page_state_observation(results)
-    if observation is None or observation[2]:
-        return None
-    result = observation[1]
-    if result.tool_name == "browser_assert_page_state" and _browser_assertion_missing_required_labels(result):
-        return result
-    return None
-
-
 def _browser_assertion_missing_required_labels(assertion: ToolResult) -> list[str]:
     output = assertion.output if isinstance(assertion.output, dict) else {}
     labels: list[str] = []
@@ -8078,54 +6445,6 @@ def _reply_mentions_browser_extract_evidence(text: object, extracted_text: objec
     ]
     for line in evidence_lines[:40]:
         if line in normalized_reply:
-            return True
-    return False
-
-
-def _reply_echoes_tool_failure(text: str, result: ToolResult) -> bool:
-    normalized_reply = _normalized_reply_text(text)
-    if not normalized_reply:
-        return False
-    probes: list[str] = []
-    if result.error:
-        probes.append(str(result.error))
-    output = result.output if isinstance(result.output, dict) else {}
-    for key in ("message", "error", "reason", "summary"):
-        value = output.get(key)
-        if isinstance(value, str) and value.strip():
-            probes.append(value)
-    for value in output.values():
-        if isinstance(value, str) and value.strip():
-            probes.append(value)
-    result_payload = output.get("result")
-    if isinstance(result_payload, dict):
-        missing = result_payload.get("missing")
-        if isinstance(missing, list):
-            for item in missing:
-                if isinstance(item, dict):
-                    value = item.get("expected")
-                    if isinstance(value, str) and value.strip():
-                        probes.append(value)
-        forbidden_found = result_payload.get("forbidden_found")
-        if isinstance(forbidden_found, list):
-            for item in forbidden_found:
-                if isinstance(item, dict):
-                    for key in ("expected", "match"):
-                        value = item.get(key)
-                        if isinstance(value, str) and value.strip():
-                            probes.append(value)
-    missing_required = output.get("missing_required")
-    if isinstance(missing_required, list):
-        probes.extend(str(value).strip() for value in missing_required if str(value).strip())
-    forbidden_found = output.get("forbidden_found")
-    if isinstance(forbidden_found, list):
-        probes.extend(str(value).strip() for value in forbidden_found if str(value).strip())
-    for probe in probes:
-        normalized_probe = _normalized_reply_text(probe)
-        if normalized_probe and (
-            normalized_probe in normalized_reply
-            or normalized_reply in normalized_probe
-        ):
             return True
     return False
 
@@ -8259,6 +6578,10 @@ def _account_tool_reply_over_ungrounded_result(
         return text
     if not _normalized_reply_text(text):
         return summary
+    # Fulfillment owns missing receipts. Preserve authored findings from partial reads.
+    from nullion.source_context_projection import current_partial_mail
+    if primary_family == "email" and any(map(current_partial_mail, results)):
+        return text
     if _has_uncompleted_required_account_tool(results, primary_family):
         return summary
     return text
@@ -8275,18 +6598,23 @@ def _sanitize_account_tool_body_leak(text: str, results: list[ToolResult]) -> st
     visible = _compact_account_text(text)
     if len(visible) < 180:
         return text
+    from nullion.source_context_projection import email_body_field, native_mail_messages, usable_mail_read
+
     for result in results:
-        if result.status != "completed" or result.tool_name != "email_read" or not isinstance(result.output, dict):
+        if not usable_mail_read(result) or not isinstance(result.output, dict):
             continue
-        message = result.output.get("message")
-        if not isinstance(message, Mapping):
-            continue
-        body = _compact_account_text(message.get("body"))
-        if len(body) < 180:
-            continue
-        probe = body[: min(len(body), 320)]
-        if body in visible or (len(probe) >= 180 and probe in visible):
-            return _email_read_summary(result.output)
+        batch = result.output.get("result_kind") == "email_message_batch"
+        sources = native_mail_messages(result.output, require_body=False) if batch else [("", result.output)]
+        for _, native in sources:
+            message = native.get("message")
+            if not isinstance(message, dict):
+                continue
+            for key in {email_body_field(message), "body"}:
+                body = _compact_account_text(message.get(key))
+                if len(body) >= 180 and body[:320] in visible:
+                    if batch:
+                        return _mail_batch_summary(results) or "I could not summarize the selected messages."
+                    return _email_read_summary(result.output)
     return text
 
 
@@ -8375,32 +6703,14 @@ def _has_completed_deliverable_artifact_result(results: list[ToolResult]) -> boo
     return False
 
 
-def _account_tool_family_has_structured_records(results: list[ToolResult], family: str) -> bool:
+def _primary_account_tool_family(results: list[ToolResult], *, summary=False) -> str | None:
+    from nullion.source_context_projection import partial_mail_read
     for result in results:
-        if result.status != "completed" or not isinstance(result.output, dict):
+        if (result.status != "completed" and not partial_mail_read(result)) or not isinstance(result.output, dict):
             continue
-        if _account_tool_family(result.tool_name) != family:
-            continue
-        output = result.output
-        if result.tool_name in {"calendar_list", "email_search"}:
-            records = output.get("results")
-            if isinstance(records, list):
-                if not records:
-                    return True
-                if any(isinstance(item, Mapping) for item in records):
-                    return True
-        if result.tool_name == "email_read" and isinstance(output.get("message"), Mapping):
-            return True
-        if result.tool_name == "email_attachment_read" and (
-            output.get("artifact_path") or output.get("filename") or output.get("text_preview")
-        ):
-            return True
-    return False
-
-
-def _primary_account_tool_family(results: list[ToolResult]) -> str | None:
-    for result in results:
-        if result.status != "completed" or not isinstance(result.output, dict):
+        if summary and result.tool_name == "market_quote":
+            return "market_quote"
+        if summary and result.tool_name == "email_send":
             continue
         family = _account_tool_family(result.tool_name)
         if family is not None:
@@ -8454,7 +6764,8 @@ def _prefix_account_tool_reply(text: str, results: list[ToolResult]) -> str:
     ):
         return text
     prefix = "✉️" if family == "email" else "📅" if family == "calendar" else ""
-    if not prefix or stripped.startswith(prefix):
+    from nullion.chat_text import starts_with_icon
+    if not prefix or starts_with_icon(stripped):
         return text
     leading = str(text or "")[: len(str(text or "")) - len(stripped)]
     return f"{leading}{prefix} {stripped}"
@@ -8545,13 +6856,25 @@ def _sanitize_internal_tool_state_phrasing(
     if not raw.strip():
         return raw
     raw = _sanitize_browser_tool_user_phrasing(raw, results)
-    source_failure_summary = _source_required_failure_account_summary(results, user_message=user_message)
-    if source_failure_summary is not None:
-        return source_failure_summary
     structured_reply = _structured_internal_tool_state_reply(results, user_message=user_message)
     if structured_reply is not None:
         return structured_reply
     if _INTERNAL_TOOL_NAME_RE.search(raw):
+        browser_titles = {result.output.get("document_title") for result in results
+            if result.tool_name == "browser_extract_text" and result.status == "completed"
+            and isinstance(result.output, Mapping) and isinstance(result.output.get("document_title"), str)
+            and result.output["document_title"]}
+        if browser_titles and not is_raw_tool_payload_reply(reply=raw, tool_results=results):
+            lines = []
+            for line in raw.split("\n"):
+                matched_titles = [title for title in browser_titles if title in line]
+                if len(matched_titles) == 1 and "browser_extract_text" in line.lower():
+                    title = re.sub(r"([\\*_`\[\]<>])", r"\\\1", literal_attachment_text(matched_titles[0]))
+                    # The receipt proves the title. Other prose on this tool
+                    # status line can still contain internal state.
+                    line = f"The document title is **{title}**."
+                lines.append(line)
+            raw = "\n".join(lines)
         cleaned = _INTERNAL_TOOL_NAME_SENTENCE_RE.sub("", raw).strip()
         if cleaned:
             raw = cleaned
@@ -8562,236 +6885,6 @@ def _sanitize_internal_tool_state_phrasing(
         summary = _account_tool_summary(results, user_message=user_message)
         return summary or raw
     return raw
-
-
-def _source_required_failure_account_summary(
-    results: list[ToolResult],
-    *,
-    user_message: str | None = None,
-) -> str | None:
-    for result in results:
-        if result.status not in {"failed", "error"} or not isinstance(result.output, dict):
-            continue
-        reason = str(result.output.get("reason") or "").strip()
-        if not reason.startswith("invalid_"):
-            continue
-        for required_source in _completed_source_tool_names_for_failed_result(results, result):
-            if result.tool_name == "email_read" and required_source == "email_search":
-                email_summary = _email_search_source_failure_summary(results)
-                if email_summary:
-                    return email_summary
-            if result.tool_name == "email_attachment_read" and required_source == "email_read":
-                for source_result in reversed(results):
-                    if source_result.status == "completed" and source_result.tool_name == "email_read" and isinstance(source_result.output, dict):
-                        return _email_read_summary(source_result.output)
-            return (
-                _source_required_failure_structured_summary(
-                    results,
-                    failed_result=result,
-                    required_source_tool=required_source,
-                )
-                or _account_tool_summary(results, user_message=user_message)
-            )
-    return None
-
-
-def _completed_source_tool_names_for_failed_result(
-    results: list[ToolResult],
-    failed_result: ToolResult,
-) -> tuple[str, ...]:
-    completed_outputs = {
-        result.tool_name: result.output
-        for result in results
-        if result.status == "completed" and isinstance(result.output, dict)
-    }
-    names: list[str] = []
-    output = failed_result.output if isinstance(failed_result.output, dict) else {}
-    required_source = str(output.get("required_source_tool") or "").strip()
-    if required_source in completed_outputs:
-        names.append(required_source)
-    failed_tool = str(getattr(failed_result, "tool_name", "") or "").strip()
-    for source_tool in _READ_TOOL_SOURCE_TOOLS.get(failed_tool, ()):
-        if source_tool in names:
-            continue
-        source_output = completed_outputs.get(source_tool)
-        if not isinstance(source_output, Mapping):
-            continue
-        records = _structured_records(source_output)
-        if not records:
-            continue
-        next_tool = str(source_output.get("next_tool_for_body") or source_output.get("next_tool") or "").strip()
-        body_requires_tool = source_output.get("body_requires_tool")
-        body_required_name = str(body_requires_tool or "").strip()
-        if next_tool == failed_tool or body_required_name == failed_tool or body_requires_tool is True:
-            names.append(source_tool)
-            continue
-        if source_tool in _READ_TOOL_SOURCE_TOOLS.get(failed_tool, ()):
-            names.append(source_tool)
-    return tuple(dict.fromkeys(names))
-
-
-def _source_required_failure_structured_summary(
-    results: list[ToolResult],
-    *,
-    failed_result: ToolResult,
-    required_source_tool: str,
-) -> str | None:
-    source_output: Mapping[str, Any] | None = None
-    for result in reversed(results):
-        if result.tool_name != required_source_tool or result.status != "completed" or not isinstance(result.output, dict):
-            continue
-        source_output = result.output
-        break
-    if source_output is None:
-        return None
-    records = _structured_records(source_output)
-    failed_tool = str(getattr(failed_result, "tool_name", "") or "").strip()
-    lines = [
-        "I found structured source evidence, but I could not open the selected detail record.",
-        "",
-        "What is proven from the source step:",
-    ]
-    if records:
-        noun = "record" if len(records) == 1 else "records"
-        lines.append(f"- {len(records)} source {noun} returned.")
-        for record in records[:3]:
-            summary = _structured_record_summary(record)
-            if summary:
-                lines.append(f"- {summary}")
-    else:
-        lines.append("- The source step completed, but it did not expose detailed records.")
-    next_tool = (
-        str(source_output.get("next_tool_for_body") or "").strip()
-        or str(source_output.get("next_tool") or "").strip()
-        or failed_tool
-    )
-    if next_tool:
-        lines.extend(
-            [
-                "",
-                "What is not proven yet:",
-                f"- I still need to open a matching detail record with `{next_tool}` before treating the source list as final.",
-            ]
-        )
-    lines.extend(
-        [
-            "",
-            "I will not treat the source list as the final answer by itself.",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def _email_search_source_failure_summary(results: list[ToolResult]) -> str | None:
-    search_output: Mapping[str, Any] | None = None
-    for result in reversed(results):
-        if result.tool_name != "email_search" or result.status != "completed" or not isinstance(result.output, dict):
-            continue
-        output_candidates: list[Mapping[str, Any]] = [result.output]
-        preview = result.output.get("preview")
-        if isinstance(preview, str) and preview.strip():
-            try:
-                parsed_preview = json.loads(preview)
-            except Exception:
-                parsed_preview = None
-            if isinstance(parsed_preview, Mapping):
-                output_candidates.append(parsed_preview)
-        for output_candidate in output_candidates:
-            if (
-                output_candidate.get("body_requires_tool") is True
-                or str(output_candidate.get("next_tool_for_body") or "") == "email_read"
-                or str(output_candidate.get("body_requires_tool") or "") == "email_read"
-            ):
-                search_output = output_candidate
-                break
-        if search_output is not None:
-            break
-    if search_output is None:
-        return None
-    items = [item for item in _structured_records(search_output) if isinstance(item, Mapping)]
-    if not items:
-        return "✉️ I found the email source, but I could not open the full message body."
-
-    def _labels(item: Mapping[str, Any]) -> set[str]:
-        raw = item.get("labelIds") or item.get("labels") or ()
-        if isinstance(raw, str):
-            return {raw.upper()}
-        if isinstance(raw, Iterable):
-            return {str(value or "").strip().upper() for value in raw if str(value or "").strip()}
-        return set()
-
-    def _compact_item(item: Mapping[str, Any], *, include_sender: bool = True) -> str:
-        subject = _compact_account_text(item.get("subject") or "Email")
-        sender = _compact_account_text(item.get("from"))
-        date = _compact_account_text(item.get("date"))
-        snippet = _compact_account_text(item.get("snippet"))
-        parts: list[str] = []
-        if subject:
-            parts.append(subject)
-        if date:
-            parts.append(date)
-        if include_sender and sender:
-            parts.append(f"from {sender}")
-        line = " - ".join(parts)
-        if snippet:
-            line = f"{line}: {snippet[:180].rstrip()}" if line else snippet[:180].rstrip()
-        return line or "Email"
-
-    latest = items[0]
-    latest_sent_index_item = next(
-        (
-            (index, item)
-            for index, item in enumerate(items)
-            if "SENT" in _labels(item) and "DRAFT" not in _labels(item)
-        ),
-        None,
-    )
-    latest_sent = latest_sent_index_item[1] if latest_sent_index_item is not None else None
-    latest_inbound = next(
-        (
-            item
-            for item in items
-            if "SENT" not in _labels(item)
-            and "DRAFT" not in _labels(item)
-            and not _labels(item).intersection({"TRASH", "SPAM"})
-        ),
-        None,
-    )
-    latest_inbound_index = next(
-        (
-            index
-            for index, item in enumerate(items)
-            if "SENT" not in _labels(item)
-            and "DRAFT" not in _labels(item)
-            and not _labels(item).intersection({"TRASH", "SPAM"})
-        ),
-        None,
-    )
-    lines = [
-        "✉️ I found the matching email thread, but I could not open the full message body.",
-        "",
-        "What the structured search evidence shows:",
-        f"- Latest matching item: {_compact_item(latest)}",
-    ]
-    if latest_sent is not None:
-        lines.append(f"- Latest sent follow-up: {_compact_item(latest_sent, include_sender=False)}")
-    if latest_inbound is not None:
-        lines.append(f"- Latest inbound reply: {_compact_item(latest_inbound)}")
-    if (
-        latest_sent_index_item is not None
-        and latest_inbound_index is not None
-        and latest_sent_index_item[0] < latest_inbound_index
-    ):
-        recommendation = (
-            "Recommended next step: send a concise follow-up that asks for confirmation and a specific ETA. "
-            "If this is time-sensitive, use a second channel or escalate to the office/contact method you have on file."
-        )
-    else:
-        recommendation = (
-            "I could not verify the full message body in this run, so I will not treat the search rows as the final answer."
-        )
-    lines.extend(["", recommendation])
-    return "\n".join(lines)
 
 
 def _sanitize_browser_tool_user_phrasing(text: str, results: list[ToolResult]) -> str:
@@ -8836,23 +6929,43 @@ def _structured_internal_tool_state_reply(
 
 
 def _account_tool_summary(results: list[ToolResult], *, user_message: str | None = None) -> str | None:
+    if _primary_account_tool_family(results, summary=True) == "email":
+        if summary := _mail_batch_summary(results):
+            return _source_presentation(summary, "mail_batch_summary")
+        if (not _has_completed_tool_result(results, "email_read")
+                and any(row.tool_name == "email_read" and row.status in {"failed", "error"} for row in results)):
+            return _source_presentation("I could only check email previews. I couldn’t verify the full messages.")
     return _source_presentation(_build_account_tool_summary(results, user_message=user_message))
 
 
-def _build_account_tool_summary(results: list[ToolResult], *, user_message: str | None = None) -> str | None:
-    primary_family: str | None = None
-    for result in results:
-        if result.status != "completed" or not isinstance(result.output, dict):
+def _mail_batch_summary(results):
+    from nullion.source_context_projection import native_mail_messages, usable_mail_read
+
+    from nullion.research_presentation import _inline
+    from nullion.request_outcomes import _reused_observation
+    from textwrap import shorten
+
+    for result in reversed(results):
+        if result.tool_name not in {"email_search", "email_read", "email_attachment_read", "calendar_list"}:
             continue
-        if result.tool_name in {"email_read", "email_search", "email_attachment_read"}:
-            primary_family = "email"
-            break
-        if result.tool_name == "calendar_list":
-            primary_family = "calendar"
-            break
-        if result.tool_name == "market_quote":
-            primary_family = "market_quote"
-            break
+        if (not usable_mail_read(result) or _reused_observation(result)
+                or not isinstance(result.output, dict) or result.output.get("result_kind") != "email_message_batch"):
+            return None
+        messages = [native["message"] for _, native in native_mail_messages(result.output, require_body=False)]
+        if not messages:
+            return None
+        total = len(result.output["messages"])
+        lines = [f"I read {len(messages)} of {total} selected messages."]
+        for item in messages:
+            label = shorten(_strip_invisible_tracking_text(str(item.get("subject") or "")), width=160, placeholder="…")
+            if label:
+                lines.append("- " + _inline(label))
+        return _sanitize_local_paths("\n".join(lines))
+    return None
+
+
+def _build_account_tool_summary(results: list[ToolResult], *, user_message: str | None = None) -> str | None:
+    primary_family = _primary_account_tool_family(results, summary=True)
     if primary_family == "email":
         for result in reversed(results):
             if result.status == "completed" and isinstance(result.output, dict) and result.tool_name == "email_attachment_read":
@@ -8898,13 +7011,13 @@ def _market_quote_price_label(price: object, currency: object) -> str | None:
     return f"{number:,.2f} {currency_text}"
 
 
-def _market_quote_summary(output: Mapping[str, Any]) -> str | None:
+def _market_quote_summary(output: Mapping[str, Any], *, limit: int = 8, include_as_of: bool = False) -> str | None:
     quotes = output.get("quotes")
     rows = [item for item in quotes if isinstance(item, Mapping)] if isinstance(quotes, list) else []
     if not rows:
         return None
     lines = ["Market prices from live quote data:"]
-    for row in rows[:8]:
+    for row in rows[:limit]:
         symbol = str(row.get("symbol") or "").strip().upper()
         if not symbol:
             continue
@@ -8917,6 +7030,8 @@ def _market_quote_summary(output: Mapping[str, Any]) -> str | None:
         if name and name.upper() != symbol:
             label = f"{symbol} ({name})"
         suffix = f" - {exchange}" if exchange else ""
+        if include_as_of and (as_of := row.get("regular_market_time")):
+            suffix += f" · as of {as_of}"
         lines.append(f"- {label}: {price}{suffix}")
     return "\n".join(lines) if len(lines) > 1 else None
 
@@ -8948,7 +7063,7 @@ def _calendar_list_summary(output: Mapping[str, Any], *, user_message: str | Non
             detail = f"{when}: {detail}"
         if location:
             detail = f"{detail} ({location})"
-        lines.append(f"- {detail}")
+        lines.append(f"- {literal_attachment_text(detail)}")
     return "\n".join(lines)
 
 
@@ -9049,7 +7164,7 @@ def _calendar_event_display_line(item: Mapping[str, Any]) -> str:
         detail = f"{detail} — {when}"
     if location:
         detail = f"{detail} ({location})"
-    return detail
+    return literal_attachment_text(detail)
 
 
 def _calendar_time_label(value: object) -> str:
@@ -9071,10 +7186,11 @@ def _email_search_summary(output: Mapping[str, Any]) -> str:
         return "I checked your email. No matching messages found."
     noun = "message" if len(items) == 1 else "messages"
     lines = [f"I checked your email. Found {len(items)} matching {noun}:"]
-    for item in items[:5]:
-        if not isinstance(item, Mapping):
-            continue
-        lines.append(f"- {_email_message_line(item)}")
+    from itertools import islice
+    visible = (item for item in items if item.get("subject") or item.get("from") or item.get("snippet"))
+    lines.extend(f"- {_email_message_line(item)}" for item in islice(visible, 5))
+    if len(lines) == 1:
+        return lines[0].rstrip(":") + ". No message previews were available."
     return "\n".join(lines)
 
 
@@ -9097,7 +7213,7 @@ def _email_read_summary(output: Mapping[str, Any]) -> str:
     if snippet:
         lines.append("")
         lines.append(f"Preview: {snippet[:360].rstrip()}")
-    return _source_presentation("\n".join(lines).strip(), "source_preview")
+    return _source_presentation(literal_attachment_text("\n".join(lines).strip()), "source_preview")
 
 
 def _email_attachment_read_summary(output: Mapping[str, Any]) -> str:
@@ -9115,7 +7231,7 @@ def _email_attachment_read_summary(output: Mapping[str, Any]) -> str:
     preview = str(output.get("text_preview") or "").strip()
     if preview:
         lines.append("Text was extracted for analysis; the raw document text is not pasted into chat.")
-    return "\n".join(lines).strip()
+    return literal_attachment_text("\n".join(lines).strip())
 
 
 def _email_message_line(message: Mapping[str, Any]) -> str:
@@ -9130,8 +7246,9 @@ def _email_message_line(message: Mapping[str, Any]) -> str:
     snippet = _strip_invisible_tracking_text(str(message.get("snippet") or "")).strip()
     snippet = re.sub(r"\s+", " ", snippet).strip()
     if snippet:
-        parts.append(snippet[:180].rstrip())
-    return " - ".join(parts)
+        from textwrap import shorten
+        parts.append(shorten(snippet, width=180, placeholder="…"))
+    return literal_attachment_text(" - ".join(parts))
 
 
 def is_raw_tool_payload_reply(
@@ -9639,6 +7756,11 @@ def _file_search_payload_summary(results: list[ToolResult]) -> str | None:
             name = Path(match).name
             if name and name not in safe_names:
                 safe_names.append(name)
+        ranking = output.get("ranking_coverage")
+        if isinstance(ranking, Mapping) and ranking.get("complete") is not True:
+            if ranking.get("unranked_matches"):
+                return "I found matching files with unavailable timestamps, so I couldn’t verify which is newest."
+            return "The search ended before I could verify the newest matching file in the searched locations."
         if not safe_names:
             pattern = output.get("pattern")
             if isinstance(pattern, str) and pattern.strip():

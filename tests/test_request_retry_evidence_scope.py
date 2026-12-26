@@ -46,7 +46,7 @@ def test_link_hint_requires_a_typed_obligation(required):
 
 
 def test_retained_model_evidence_is_bounded_and_excludes_scope_inventory():
-    from nullion.agent_orchestrator import _continuation_model_evidence_message
+    from nullion.agent_turn.context import _continuation_model_evidence_message
     scope=ToolResult('scope','request_tool_scope','completed',{'inventory':'PRIVATE-INVENTORY'})
     values=[scope,*[ToolResult('r'+str(i),'file_read','completed',{'content':'\\"資料'*30000}) for i in range(40)]]
     message=_continuation_model_evidence_message(values)

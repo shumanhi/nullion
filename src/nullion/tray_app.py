@@ -177,6 +177,7 @@ class NullionTray:
         self._stop = threading.Event()
         self._http = SharedHttpClient()
         self._refresh_lock = threading.Lock()
+        self._restart_lock = threading.Lock()
         self._failed_checks = 0
         self._next_check = 0.0
         self.icon = None
@@ -209,7 +210,7 @@ class NullionTray:
             MenuItem("Open Logs", self.open_logs),
             MenuItem("Open Config", self.open_config),
             Menu.SEPARATOR,
-            MenuItem("Restart Nullion", self.restart_nullion),
+            MenuItem("Restart Nullion", self._request_full_restart),
             MenuItem("Restart Chat Services", self.restart_chat_services),
             Menu.SEPARATOR,
             MenuItem("Quit Tray Icon", self.quit),
@@ -325,10 +326,28 @@ class NullionTray:
             _ENV_FILE.touch()
         _open_path(_ENV_FILE)
 
+    def _request_full_restart(self, *_args) -> None:
+        if not self._restart_lock.acquire(blocking=False):
+            return
+
+        def restart() -> None:
+            try:
+                self.restart_nullion()
+            finally:
+                self._restart_lock.release()
+
+        try:
+            threading.Thread(target=restart, name="nullion-tray-restart", daemon=True).start()
+        except RuntimeError:
+            self._restart_lock.release()
+            raise
+
     def restart_nullion(self, *_args) -> None:
         try:
-            self._request("/api/restart", method="POST", timeout=4.0)
-            self.notify("Restart requested.")
+            data = self._request("/api/restart", method="POST", timeout=45.0)
+            browser = (data or {}).get("browser_restart") or {}
+            self.notify(str(browser.get("message") or "Restart requested.")
+                        if browser.get("ok") is False else "Restart requested.")
         except urllib.error.URLError:
             self._run_nullion_shortcut("--restart")
         except (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError):
@@ -417,7 +436,7 @@ class NullionTray:
                 tray.open_config()
 
             def restartNullion_(self, sender):
-                tray.restart_nullion()
+                tray._request_full_restart()
 
             def restartChatServices_(self, sender):
                 tray.restart_chat_services()

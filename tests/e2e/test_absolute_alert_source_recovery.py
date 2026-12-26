@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from tests.e2e.test_live_tracker_workflow import live_fixture, text, use, wait_for
-from tests.workflow_provider_protocol import workflow_provider_reply
+from tests.workflow_provider_protocol import is_tool_scope_request, workflow_provider_reply
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Container E2E')
 
@@ -44,6 +44,8 @@ def test_absolute_alert_recovers_large_link_index_and_delivers_only_confirmation
                 return text(json.dumps({'status': 'matched', 'summary': 'Servicio restablecido — '+url,
                     'evidence': [{'step': 0, 'pointer': '/text', 'kind': 'quote', 'value': 'Servicio restablecido'}]}))
             return text(json.dumps({'status': 'no_match'}))
+        if is_tool_scope_request(kw):
+            return text('{}')
         reply = workflow_provider_reply(kw)
         if reply is not None: return reply
         state.phase += 1

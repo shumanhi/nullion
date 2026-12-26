@@ -174,6 +174,12 @@ def test_web_manual_cron_run_emits_real_planner_preview_status(tmp_path, monkeyp
     assert any(text.startswith("**SCHEDULED TASK") for text in summaries)
     assert all("Planning execution" not in text for text in summaries)
     assert any("For: Planner preview cron" in text for text in summaries)
+    running = next(payload["planner_card"] for payload in status_payloads if not payload["terminal"])
+    terminal = next(payload["planner_card"] for payload in status_payloads if payload["terminal"])
+    assert running["subject"] == "Planner preview cron"
+    assert running["rows"] and terminal["rows"][0]["task_id"] == "cron-run"
+    assert terminal["rows"][0]["glyph"] == "✓"
+    assert result.output["planner_card"]["rows"][0]["task_id"] == running["rows"][0]["task_id"]
 
 
 def test_web_manual_cron_run_uses_clean_fallback_planner_summary_on_timeout(tmp_path, monkeypatch) -> None:

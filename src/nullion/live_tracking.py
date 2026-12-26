@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any, Callable, TypedDict
 from uuid import uuid4
+from nullion.cron_changes import record_tracker_change
 from nullion.delivery_acknowledgement import UnconfirmedDelivery
 
 log = logging.getLogger(__name__)
@@ -213,19 +214,14 @@ def local_time(value: str) -> str:
 
 def json_pointer(value: Any, pointer: str) -> Any:
     """RFC 6901 lookup; missing is different from a recorded null/empty value."""
-    if pointer == "":
-        return value
-    if not isinstance(pointer, str) or not pointer.startswith("/"):
+    from nullion.source_json_pointer import resolve_source_pointer
+
+    if not isinstance(pointer, str):
         return _MISSING
-    for part in pointer[1:].split("/"):
-        part = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(value, dict):
-            value = value.get(part, _MISSING)
-        elif isinstance(value, list) and part.isdecimal() and int(part) < len(value):
-            value = value[int(part)]
-        else:
-            return _MISSING
-    return value
+    try:
+        return resolve_source_pointer(value, pointer)
+    except (ValueError, LookupError):
+        return _MISSING
 
 
 def validate_plan(plan: object, matcher: object, registry) -> tuple[list[dict], dict]:
@@ -434,7 +430,7 @@ class Observation:
     comparison_snapshot: dict | None = None
 
 
-def observation_identity_history(outputs, seen=(), baseline_set=False):
+def observation_identity_history(outputs, seen=(), baseline_set=False, *, record_keys=None):
     """Compare adapter-declared stable record identities, never source prose."""
     seen = set(seen)
     records, keys, available = [], [], False
@@ -462,7 +458,16 @@ def observation_identity_history(outputs, seen=(), baseline_set=False):
                 identity = {field: value[field] for field in fields}
                 key = _match_key({"step": step, "path": path, "identity": identity})
                 keys.append(key)
-                records.append({"step": step, "pointer": pointer+"/"+str(index),
+                address = pointer + "/" + str(index)
+                if record_keys is not None:
+                    # Old semantic trackers persisted the browser locator key.
+                    # Keep that representation only for that exact declaration.
+                    if (output.get("result_kind") == "browser_item_collection"
+                            and fields in (["canonical_url"], ["url"])):
+                        record_keys[step, address] = _match_key({"step": step, "url": value[fields[0]]})
+                    else:
+                        record_keys[step, address] = key
+                records.append({"step": step, "pointer": address,
                     "status": "baseline" if not baseline_set else "seen_before" if key in seen else "new"})
     return {"available": available, "baseline_established": bool(baseline_set), "records": records}, tuple(dict.fromkeys(keys))
 
@@ -524,64 +529,73 @@ def _match_key(value):
 
 
 def _semantic_match_keys(rows, outputs):
-    # Typed collection items have stable opaque URLs even if their position,
-    # headline, or elapsed-time label changes. Other tools use verified values.
-    urls = []
+    # Reuse the adapter's scoped identity for each cited record. Retain
+    # compatibility with saved browser probes from before collection metadata.
+    records = {}
+    observation_identity_history(outputs, record_keys=records)
+    keys = {}
+    values = []
     for row in rows:
-        output = outputs[row["step"]]
-        if not isinstance(output, dict) or output.get("result_kind") != "browser_item_collection":
-            continue
-        parts = row["pointer"].split("/")
-        for end in range(len(parts), 1, -1):
-            parent = json_pointer(output, "/".join(parts[:end]))
-            if isinstance(parent, dict):
-                identity = parent.get("canonical_url") or parent.get("url")
-                if isinstance(identity, str) and identity:
-                    urls.append(_match_key({"step": row["step"], "url": identity}))
-                    break
-    values = [{"step": row["step"], "value": row["value"]} for row in rows]
-    return tuple(dict.fromkeys(urls)) if urls else (_match_key(sorted(
-        values, key=lambda value: json.dumps(value, ensure_ascii=False, sort_keys=True))),)
+        step = row["step"]
+        output = outputs[step]
+        pointer = row["pointer"]
+        while pointer:
+            if key := records.get((step, pointer)):
+                keys[key] = None
+                break
+            if (isinstance(output, dict) and output.get("result_kind") == "browser_item_collection"
+                    and not output.get("source_record_collections")):
+                parent = json_pointer(output, pointer)
+                if isinstance(parent, dict):
+                    url = parent.get("canonical_url") or parent.get("url")
+                    if isinstance(url, str) and url:
+                        keys[_match_key({"step": step, "url": url})] = None
+                        break
+            pointer = pointer.rpartition("/")[0]
+        else:
+            values.append({"step": step, "value": row["value"]})
+    if values or not keys:
+        keys[_match_key(sorted(values, key=lambda value: json.dumps(
+            value, ensure_ascii=False, sort_keys=True)))] = None
+    return tuple(keys)
 
 
 def _semantic_evidence_findings(rows, outputs):
-    """Bind only cited current records; never select unrelated collection rows."""
+    """Bind cited fields to the adapter's declared row instead of rescanning results."""
+    from jsonpointer import JsonPointer, JsonPointerException
+
+    from nullion.artifacts import literal_attachment_text
     from nullion.chat_text import ReplyFinding
+    from nullion.source_observation_contract import declared_source_rows
+
+    by_step = {}
     findings = []
     for row in rows:
-        output = outputs[row['step']]
-        record = None
-        if isinstance(output, dict):
-            declarations = output.get('source_record_collections')
-            declarations = declarations if isinstance(declarations,list) else []
-            # Older browser adapters still carry the typed collection marker.
-            if output.get('result_kind') == 'browser_item_collection':
-                declarations = [*declarations, {'path':['items'], 'cardinality':'many'}]
-            for declaration in declarations:
-                if not isinstance(declaration, dict): continue
-                path = declaration.get('path')
-                if not isinstance(path, list) or not path or not all(isinstance(p,str) for p in path): continue
-                prefix = ''.join('/'+p.replace('~','~0').replace('/','~1') for p in path)
-                pointer = row['pointer']
-                if pointer != prefix and not pointer.startswith(prefix+'/'): continue
-                if declaration.get('cardinality','many') == 'many':
-                    suffix = pointer[len(prefix):].split('/')
-                    if len(suffix)<2 or not suffix[1].isdigit(): continue
-                    prefix += '/'+suffix[1]
-                candidate = json_pointer(output,prefix)
-                if isinstance(candidate,dict):
-                    record = candidate;break
-        if record is not None:
+        step = row['step']
+        if step not in by_step:
+            output = outputs[step]
+            if isinstance(output, dict) and output.get('result_kind') == 'browser_item_collection':
+                # Older retained browser receipts have the typed collection marker.
+                output = {**output, 'source_record_collections': [
+                    *(output.get('source_record_collections') or ()),
+                    {'path': ['items'], 'identity_fields': ['title']}]}
+            by_step[step] = tuple(declared_source_rows(output, allow_change_identities=True, max_records=200))
+        try:
+            cited_pointer = JsonPointer(row['pointer'])
+        except JsonPointerException:
+            continue
+        for _, _, _, pointer, record in by_step[step]:
+            if not cited_pointer.contains(pointer):
+                continue
             title = record.get('title')
             url = record.get('canonical_url') or record.get('url')
-            if isinstance(title,str) and title.strip():
-                findings.append(ReplyFinding(title,citations=url if isinstance(url,str) else ''))
-                continue
-        # Exact short quotes/scalars are already verified against the current
-        # source. Do not expose objects, internal pointers, or an entire page.
-        value = row.get('value')
-        if isinstance(value,str) and len(value)<=1500:
-            findings.append(ReplyFinding(value))
+            if isinstance(title, str) and title.strip():
+                findings.append(ReplyFinding(literal_attachment_text(title), citations=url if isinstance(url, str) else ''))
+                break
+        else:
+            value = row.get('value')
+            if isinstance(value, str) and len(value) <= 1500:
+                findings.append(ReplyFinding(literal_attachment_text(value)))
     return tuple(findings)
 
 
@@ -675,46 +689,58 @@ def observation_problem(outcome):
             **{k: details[k] for k in ("tool_name", "step", "observed_chars", "limit_chars") if k in details}}
 
 
+_NUMERIC_CONDITION_KEYWORDS = {
+    "greater_than": "exclusiveMinimum",
+    "less_than": "exclusiveMaximum",
+}
+
+
+def _structured_condition_schema(op, expected, value):
+    if op == "exists":
+        return {"not": {"enum": [None, "", [], {}]}}
+    if op in _NUMERIC_CONDITION_KEYWORDS:
+        return {_NUMERIC_CONDITION_KEYWORDS[op]: expected}
+    choices = expected if op in {"in", "not_in"} else [expected]
+    # Preserve the saved condition's top-level types, including 1 versus 1.0.
+    eligible = [choice for choice in choices if type(choice) is type(value)]
+    schema = {"enum": eligible} if eligible else False
+    return {"not": schema} if op in {"not_equals", "not_in"} else schema
+
+
 def evaluate_structured(
     matcher: dict, outputs: list, baseline: list | None
 ) -> Observation:
+    from jsonschema import Draft202012Validator
+
     values, matches = [], []
-    for row in matcher["conditions"]:
+    for index, row in enumerate(matcher["conditions"]):
         value = json_pointer(outputs[row["step"]], row["pointer"])
         if value is _MISSING:
             return Observation("unknown", reason="field_missing")
         values.append(value)
         op, expected = row["op"], row.get("value")
-        if op == "exists":
-            matches.append(value not in (None, "", [], {}))
-        elif op == "equals":
-            matches.append(type(value) is type(expected) and value == expected)
-        elif op == "not_equals":
-            matches.append(not (type(value) is type(expected) and value == expected))
-        elif op in {"in", "not_in"}:
-            present = any(
-                type(value) is type(item) and value == item for item in expected
-            )
-            matches.append(present if op == "in" else not present)
-        elif op in {"greater_than", "less_than"}:
-            if type(value) not in {int, float} or type(expected) not in {int, float}:
-                return Observation("unknown", reason="field_type")
-            matches.append(
-                value > expected if op == "greater_than" else value < expected
-            )
-        elif op == "changed":
+        if op == "changed":
             matches.append(
                 baseline is not None
                 and len(baseline) == len(matcher["conditions"])
-                and value != baseline[len(values) - 1]
+                and value != baseline[index]
             )
+            continue
+        if op in _NUMERIC_CONDITION_KEYWORDS and (
+            type(value) not in {int, float} or type(expected) not in {int, float}
+        ):
+            return Observation("unknown", reason="field_type")
+        schema = _structured_condition_schema(op, expected, value)
+        matches.append(Draft202012Validator(schema).is_valid(value))
+    from nullion.artifacts import literal_attachment_text
+
     matched = all(matches)
     details = []
     if matched:
         for row, value in zip(matcher["conditions"], values):
             if isinstance(value, (str, int, float)) and not isinstance(value, bool):
                 label = str(row.get("label") or "Observed value")[:60]
-                details.append(f"{label}: {str(value)[:160]}")
+                details.append(literal_attachment_text(f"{label}: {str(value)[:160]}"))
     summary = (
         "\n".join([matcher["summary"], *dict.fromkeys(details)])[:1200]
         if matched
@@ -805,10 +831,8 @@ def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_mat
     if model_client is None:
         return Observation("unknown", reason="evaluator_unavailable")
     try:
-        from nullion.turn_dispatch_graph import (
-            _parse_json_object,
-            _text_from_model_response,
-        )
+        from nullion.model_json import parse_model_json
+        from nullion.turn_dispatch_graph import _text_from_model_response
 
         diagnostics["source_coverage"] = [
             {"step": index, "page": output.get("page"), "coverage": output.get("coverage")}
@@ -896,7 +920,7 @@ def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_mat
         if completion.get("status") in {"incomplete", "failed", "cancelled"}:
             diagnostics['invalid_decision'] = 'completion_not_finished'
             return Observation("unknown", reason="evaluation_invalid")
-        decision = _parse_json_object(_text_from_model_response(response))
+        decision = parse_model_json(_text_from_model_response(response), container=dict)
         if not isinstance(decision, dict) or decision.get("status") not in {
             "matched",
             "no_match",
@@ -996,6 +1020,9 @@ class LiveTrackerStore:
                     workspace_id TEXT NOT NULL, request_key_hash TEXT NOT NULL, tracker_id TEXT NOT NULL,
                     deletion_key_hash TEXT,
                     PRIMARY KEY (workspace_id, request_key_hash), UNIQUE (workspace_id, tracker_id));
+                CREATE TABLE IF NOT EXISTS reminders_crons (
+                    collection TEXT NOT NULL, item_key TEXT NOT NULL, payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, PRIMARY KEY (collection, item_key));
                 CREATE TABLE IF NOT EXISTS live_tracker_settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS live_tracker_notifications (
                     id TEXT PRIMARY KEY, tracker_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -1118,6 +1145,7 @@ class LiveTrackerStore:
                     json.dumps(job),
                 ),
             )
+            record_tracker_change(db, before=None, after=job)
         return job
 
     def list(self, workspace_id, *, include_finished=True, query=None):
@@ -1152,6 +1180,9 @@ class LiveTrackerStore:
 
     @staticmethod
     def _save(db, job, *, token="", lease_until=""):
+        before = db.execute("SELECT payload FROM live_trackers WHERE id=?", (job["id"],)).fetchone()
+        if before:
+            record_tracker_change(db, before=json.loads(before[0]), after=job)
         db.execute(
             "UPDATE live_trackers SET state=?,expires_at=?,next_check_at=?,token=?,lease_until=?,payload=? WHERE id=?",
             (
@@ -1231,6 +1262,7 @@ class LiveTrackerStore:
             db.execute("DELETE FROM live_tracker_restarts WHERE tracker_id=?", (ident,))
             db.execute("DELETE FROM live_tracker_notifications WHERE tracker_id=?", (ident,))
             db.execute("DELETE FROM live_trackers WHERE id=? AND workspace_id=?", (ident, workspace_id))
+            record_tracker_change(db, before=job, after=None)
         return {"id": ident, "name": job["name"]}
 
     def resume(self, ident, workspace_id, now=None):
@@ -1577,8 +1609,7 @@ class LiveTrackerStore:
                 if job["notify_on_expiry"]:
                     summary = (
                         "The tracking window ended without a matching result."
-                        if job["checks"] > job.get("window_start_checks", 0)
-                        and job.get("last_outcome_before_expiry") == "no_match"
+                        if _current_check_outcome(job) == "no_match"
                         else "The tracking window ended. No matching result was confirmed."
                     )
                     if previous == "blocked":
@@ -1655,6 +1686,10 @@ class LiveTrackerStore:
                 "DELETE FROM live_tracker_choices WHERE valid_until<?", (cutoff,),
             )
             db.execute("DELETE FROM live_tracker_restarts WHERE expires_at<?", (cutoff,))
+            for row in db.execute(
+                "SELECT payload FROM live_trackers WHERE state NOT IN ('active','blocked') AND expires_at<?", (cutoff,),
+            ).fetchall():
+                record_tracker_change(db, before=json.loads(row[0]), after=None)
             db.execute(
                 "DELETE FROM live_trackers WHERE state NOT IN ('active','blocked') AND expires_at<?",
                 (cutoff,),
@@ -1745,6 +1780,7 @@ class LiveTrackerStore:
             if outcome.diagnostics and "evaluation_elapsed_ms" in outcome.diagnostics:
                 job["last_evaluation"] = {**outcome.diagnostics, "checked_at": stamp,
                                           "status": outcome.status, "reason": outcome.reason}
+            job["last_check_revision"] = job.get("condition_revision", 0)
             job["last_outcome_before_expiry"] = outcome.status
             delay = (
                 job["interval_seconds"]
@@ -1906,6 +1942,14 @@ class LiveTrackerStore:
                     )
 
 
+def _current_check_outcome(job: dict) -> str | None:
+    # Lifecycle changes (including expiry) do not constitute a new observation.
+    if (job.get("last_checked_at") and (job.get("checks") or 0) > (job.get("window_start_checks") or 0)
+            and job.get("last_check_revision", 0) == job.get("condition_revision", 0)):
+        return job.get("last_outcome_before_expiry")
+    return None
+
+
 def public_tracker(job: dict) -> dict:
     result = {
         key: job.get(key, True) if key == 'stop_after_match' else job.get(key)
@@ -1929,6 +1973,8 @@ def public_tracker(job: dict) -> dict:
             "condition_revision",
         )
     }
+    if (observed := _current_check_outcome(job)) is not None:
+        result["last_check_outcome"] = observed
     if isinstance(result.get('last_problem'), dict):
         result['last_problem'] = dict(result['last_problem'])
         result['last_problem']['resume_required'] = job['state'] != 'active'

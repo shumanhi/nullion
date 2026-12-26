@@ -133,7 +133,7 @@ def test_metadata_resolution_only_exposes_the_subsequently_selected_read(provide
 
 @pytest.mark.parametrize('quote',['my email','mis correos','私のメール'])
 def test_compacted_resolution_keeps_exact_adapter_ids_and_recovery_contract(quote):
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context, _project_tool_output_for_repair
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context, _project_tool_output_for_repair
     output={'source_resolution_required':True,'source_selection_required':False,
         'source_evidence_verified':True,'connector_source_user_requested':False,
         'connector_source_evidence':quote,'available_tools':[],

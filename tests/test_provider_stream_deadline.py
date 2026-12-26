@@ -79,6 +79,31 @@ def test_chunked_unicode_and_crlf_preserve_provider_reply(monkeypatch, reply):
     assert result['completion']['status'] == 'completed'
 
 
+@pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\x85'])
+@pytest.mark.parametrize('whole', [False, True])
+def test_a_text_separator_inside_an_event_does_not_split_it(monkeypatch, separator, whole):
+    """Only CR and LF end a stream line. Page text in an event can hold other line separators."""
+    said = 'Primera' + separator + '第二'
+    events = [
+        {'type': 'response.output_text.delta', 'delta': said},
+        {'type': 'response.output_item.done', 'item': {'type': 'function_call', 'call_id': 'c', 'name': 'save',
+                                                       'arguments': json.dumps({'text': said}, ensure_ascii=False)}},
+        {'type': 'response.completed', 'response': {'status': 'completed', 'instructions': said,
+                                                    'usage': {'input_tokens': 7, 'output_tokens': 3}}},
+    ]
+    text = ''.join('data: ' + json.dumps(event, ensure_ascii=False) + '\r\n\r\n' for event in events)
+
+    class Completed(Response):
+        def iter_text(self):
+            yield from ([text] if whole else text)
+
+    stream_client(monkeypatch, Completed, [])
+    result = adapter().create(messages=[{'role': 'user', 'content': '続けて'}], tools=[], timeout=5)
+
+    assert [block.get('text') or block['input'] for block in result['content']] == [said, {'text': said}]
+    assert result['completion'] == {'status': 'completed', 'usage': {'input_tokens': 7, 'output_tokens': 3}}
+
+
 @pytest.mark.parametrize('structured', [False, True])
 def test_first_output_timing_ignores_empty_and_lifecycle_events(monkeypatch, structured):
     clock = [0.0]
@@ -116,3 +141,13 @@ def test_first_output_timing_ignores_empty_and_lifecycle_events(monkeypatch, str
         assert result['content'][0]['input'] == {'reply': '確認しました'}
     else:
         assert result['content'] == [{'type': 'text', 'text': '確認しました'}]
+
+
+def test_codex_stable_tool_prefix_preserves_schema_changes():
+    tools = [{'name': name, 'description': '説明'} for name in ('z', 'a')]
+    prepare = model_clients.CodexResponsesModelClient._to_tools
+    first = prepare(tools)
+    assert first == prepare(tools[::-1])
+    assert [tool['name'] for tool in tools] == ['z', 'a']
+    tools[0]['description'] = '変更'
+    assert first != prepare(tools)

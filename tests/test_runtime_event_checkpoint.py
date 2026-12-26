@@ -1,5 +1,6 @@
 import sqlite3,threading,time
 import pytest
+from hypothesis import example, given, settings, strategies as st
 from nullion.runtime import bootstrap_persistent_runtime
 from nullion.events import make_event
 from nullion.runtime_persistence import _runtime_store_file_lock
@@ -56,3 +57,64 @@ def test_busy_cron_receipts_survive_store_refresh_without_full_snapshot(tmp_path
     assert {e.event_id for e in restored.store.events}=={prior.event_id,event.event_id}
     assert [a.record_id for a in restored.store.list_audit_records()]==[audit.record_id]
     assert restored.store.list_conversation_events('web:owned')[0]['assistant_reply']=='Current value 37'
+
+
+@settings(max_examples=24, deadline=None)
+@example("telegram", "東京", False, True, False)
+@example("web", "نعم", True, False, True)
+@given(st.sampled_from(["web", "telegram", "slack", "discord"]), st.sampled_from(["東京", "نعم", "sí"]),
+       st.booleans(), st.booleans(), st.booleans())
+def test_chat_receipts_stay_scoped_and_survive_retry(channel, label, full, busy, failed):
+    from datetime import UTC, datetime
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from nullion.audit import make_audit_record
+    from nullion.chat_operator import _checkpoint_conversation_events_after_chat_turn
+    from nullion.runtime_persistence import load_runtime_store
+    from nullion.runtime_receipts import wait_runtime_receipts
+    from nullion.runtime_store import observe_runtime_records
+
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "runtime.db"
+        runtime = bootstrap_persistent_runtime(path)
+        conversation = channel + ":one"
+        admission = make_event("fixture.admitted", "fixture", {"label": label})
+        invocation = make_event("fixture.called", "fixture", {"label": label})
+        audit = make_audit_record("fixture.called", "fixture", {"label": label})
+        runtime.store.add_event(admission)
+        base = {"event_type": "conversation.chat_turn", "created_at": datetime.now(UTC).isoformat(),
+                "user_message": label, "assistant_reply": label, "turn_id": "one", "conversation_id": conversation,
+                "tool_results": [{"invocation_id": "A", "status": "failed" if failed else "completed"}],
+                "artifact_paths": [] if failed else ["A.png"]}
+        runtime.store.add_conversation_event(base)
+        runtime.store.add_conversation_event({**base, "conversation_id": "other", "turn_id": "two"})
+        locked, release = threading.Event(), threading.Event()
+
+        def holder():
+            with _runtime_store_file_lock(path):
+                locked.set()
+                release.wait(4)
+
+        with observe_runtime_records(runtime.store):
+            runtime.store.add_event(invocation)
+            runtime.store.add_audit_record(audit)
+            if busy and not full:
+                worker = threading.Thread(target=holder)
+                worker.start()
+                assert locked.wait(2)
+            try:
+                _checkpoint_conversation_events_after_chat_turn(
+                    runtime, conversation, conversation_result=SimpleNamespace(admission_events=(admission,)),
+                    full_checkpoint=full)
+            finally:
+                if busy and not full:
+                    release.set()
+                    worker.join(2)
+            assert wait_runtime_receipts(runtime, timeout=4)
+        saved = load_runtime_store(path)
+        row, = saved.list_conversation_events(conversation)
+        assert row["tool_results"] == base["tool_results"] and row["artifact_paths"] == base["artifact_paths"]
+        assert bool(saved.list_conversation_events("other")) is full
+        assert {r.event_id for r in saved.events} == {admission.event_id, invocation.event_id}
+        assert [r.record_id for r in saved.list_audit_records()] == [audit.record_id]

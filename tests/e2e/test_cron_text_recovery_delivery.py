@@ -14,9 +14,12 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
 
 
 @pytest.mark.parametrize('task', ['確認できた予定と残りの確認結果を報告。', 'Resume las citas y las comprobaciones pendientes.'])
-@pytest.mark.parametrize('tool_name', ['email_read', 'browser_extract_text'])
+@pytest.mark.parametrize(('tool_name', 'connection_unavailable'), [
+    ('email_read', False), ('browser_extract_text', False), ('email_read', True),
+])
 @pytest.mark.parametrize('followup', ['none'])
-def test_primary_partial_report_keeps_findings_without_quality_retry(tmp_path, monkeypatch, task, tool_name, followup):
+def test_primary_partial_report_keeps_findings_without_quality_retry(
+        tmp_path, monkeypatch, task, tool_name, followup, connection_unavailable):
     from nullion.crons import CronJob
     from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
     runtime = setup_runtime(tmp_path, monkeypatch)
@@ -30,6 +33,9 @@ def test_primary_partial_report_keeps_findings_without_quality_retry(tmp_path, m
     reads = []
     def read(inv):
         reads.append(inv)
+        if connection_unavailable and inv.arguments.get('id') == 'fixture-b':
+            return ToolResult(inv.invocation_id, inv.tool_name, 'failed',
+                              {'connection_state': 'pending_or_failed', 'connector_app_id': 'Correo'})
         return ToolResult(inv.invocation_id, inv.tool_name, 'completed',
             {'text': 'The selected appointment starts at 7 PM; the second source has not been checked.'})
     registry.register(ToolSpec(tool_name, 'Read selected source', ToolRiskLevel.LOW,
@@ -80,6 +86,10 @@ def test_primary_partial_report_keeps_findings_without_quality_retry(tmp_path, m
             self.producer += 1
             if not reads:
                 return tool_response(tool_name, {'id': 'fixture-a'} if tool_name == 'email_read' else {})
+            if connection_unavailable and len(reads) == 1:
+                response = tool_response(tool_name, {'id': 'fixture-b'})
+                response['content'][0]['id'] = 'connection-unavailable'
+                return response
             if self.writes == 1 and followup != 'none' and not followups:
                 return tool_response('next_step', {})
             raise TimeoutError('External producer interrupted after reading the first source')
@@ -89,7 +99,17 @@ def test_primary_partial_report_keeps_findings_without_quality_retry(tmp_path, m
         delivery_channel='telegram', delivery_target='123')
     result = run_scheduled(job, provider, runtime, registry, send)
     assert provider.writes == 1, result
-    assert len(reads) == 1, 'A failed writer must not repeat completed source reads'
+    assert len(reads) == (2 if connection_unavailable else 1), 'Source reads should not repeat'
+    if connection_unavailable:
+        assert 'account connection is unavailable' in result['error']
+        assert result['cron_account_connection_incomplete'] is True
+        assert 'Reconnect' in deliveries[0]['text']
+        assert 'Correo' not in deliveries[0]['text'] and 'Correo' not in result['error']
+        assert 'Correo' not in result['execution_outcome']['failure_reason']
+        assert result['execution_outcome']['next_action'] == 'Reconnect the account to complete the remaining checks.'
+        assert result['execution_outcome']['delivery_succeeded'] is True
+        from nullion.cron_scheduler_state import execution_result_label
+        assert execution_result_label(result) == 'partial_success'
     if followup != 'none':
         assert len(followups) == 1
     if followup == 'write':

@@ -6,17 +6,24 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion import agent_orchestrator, auth, cli, updater
+from nullion import auth, cli, updater
+import nullion.agent_turn.artifacts as turn_artifacts
+import nullion.agent_turn.context as turn_context
+import nullion.agent_turn.limits as turn_limits
+import nullion.agent_turn.policy as turn_policy
+import nullion.agent_turn.receipts as turn_receipts
+import nullion.agent_turn.resources as turn_resources
+import nullion.agent_turn.telemetry as turn_telemetry
 from nullion.credential_store import load_encrypted_credentials
 from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
 
 def test_agent_orchestrator_helper_paths(tmp_path, monkeypatch) -> None:
     completed = ToolResult("i", "file_write", "completed", {"path": str(tmp_path / "out.txt")})
-    assert agent_orchestrator._artifact_paths_from_tool_result(completed) == [str(tmp_path / "out.txt")]
+    assert turn_artifacts._artifact_paths_from_tool_result(completed) == [str(tmp_path / "out.txt")]
     generated = ToolResult("i", "image_generate", "completed", {"path": "a.png", "output_path": "a.png"})
-    assert agent_orchestrator._artifact_paths_from_tool_result(generated) == ["a.png"]
-    assert agent_orchestrator._artifact_paths_from_tool_result(ToolResult("i", "x", "failed", {})) == []
+    assert turn_artifacts._artifact_paths_from_tool_result(generated) == ["a.png"]
+    assert turn_artifacts._artifact_paths_from_tool_result(ToolResult("i", "x", "failed", {})) == []
 
     artifact_root = tmp_path / "artifacts"
     artifact_root.mkdir()
@@ -25,15 +32,15 @@ def test_agent_orchestrator_helper_paths(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("nullion.artifacts.artifact_descriptor_for_path", lambda path, artifact_root: {"path": str(path)})
     monkeypatch.setattr("nullion.artifacts.artifact_path_for_generated_file", lambda runtime_store, suffix: screenshot_path)
     runtime_store = object()
-    before = agent_orchestrator._artifact_root_snapshot(runtime_store)
+    before = turn_artifacts._artifact_root_snapshot(runtime_store)
     (artifact_root / "new.txt").write_text("new", encoding="utf-8")
-    assert str((artifact_root / "new.txt").resolve()) in agent_orchestrator._new_artifact_paths_since(before, runtime_store=runtime_store)
+    assert str((artifact_root / "new.txt").resolve()) in turn_artifacts._new_artifact_paths_since(before, runtime_store=runtime_store)
     shot = ToolResult("i", "browser_screenshot", "completed", {"image_base64": base64.b64encode(b"png").decode()})
-    assert agent_orchestrator._artifact_paths_from_tool_result(shot, runtime_store=runtime_store) == [str(screenshot_path)]
+    assert turn_artifacts._artifact_paths_from_tool_result(shot, runtime_store=runtime_store) == [str(screenshot_path)]
     assert shot.output["path"] == str(screenshot_path)
 
     untrusted = ToolResult("i", "web_fetch", "completed", {"url": "https://example.com", "text": "raw"})
-    assert "untrusted" in agent_orchestrator._tool_result_message_payload(untrusted)
+    assert "untrusted" in turn_context._tool_result_message_payload(untrusted)
     monkeypatch.setenv("NULLION_MODEL_TOOL_RESULT_MAX_CHARS", "10000")
     huge_terminal = ToolResult(
         "i",
@@ -41,40 +48,40 @@ def test_agent_orchestrator_helper_paths(tmp_path, monkeypatch) -> None:
         "completed",
         {"stdout": "x" * 25000, "stderr": "y" * 25000, "exit_code": 0},
     )
-    compacted = agent_orchestrator._tool_result_message_payload(huge_terminal)
+    compacted = turn_context._tool_result_message_payload(huge_terminal)
     assert len(compacted) < 10000
     assert "x" * 10000 not in compacted
     assert "y" * 10000 not in compacted
     binary_fetch = ToolResult("i", "web_fetch", "completed", {"_body_bytes": b"x" * 20000, "status_code": 200})
-    binary_payload = agent_orchestrator._tool_result_message_payload(binary_fetch)
+    binary_payload = turn_context._tool_result_message_payload(binary_fetch)
     assert "body_omitted" in binary_payload
-    assert agent_orchestrator._malformed_tool_call_result(principal_id="p", reason="bad", block={"name": "tool"}).tool_name == "tool"
-    assert "last tool result" in agent_orchestrator._last_useful_tool_message([ToolResult("i", "tool", "completed", {"message": "hello"})])
-    assert "failed" in agent_orchestrator._last_useful_tool_message([ToolResult("i", "tool", "failed", {}, error="boom")])
-    assert agent_orchestrator._is_bare_completion_text("Done!") is True
-    assert agent_orchestrator._bare_completion_without_work_text("completed") == "I don't have a concrete result to report."
-    assert agent_orchestrator._post_tool_delivery_nudge().startswith("You just executed")
-    assert agent_orchestrator._conversation_visible_content([{"type": "thinking"}, {"type": "text", "text": "hi"}]) == [{"type": "text", "text": "hi"}]
+    assert turn_receipts._malformed_tool_call_result(principal_id="p", reason="bad", block={"name": "tool"}).tool_name == "tool"
+    assert "last tool result" in turn_receipts._last_useful_tool_message([ToolResult("i", "tool", "completed", {"message": "hello"})])
+    assert "failed" in turn_receipts._last_useful_tool_message([ToolResult("i", "tool", "failed", {}, error="boom")])
+    assert turn_receipts._is_bare_completion_text("Done!") is True
+    assert turn_receipts._bare_completion_without_work_text("completed") == "I don't have a concrete result to report."
+    assert turn_receipts._post_tool_delivery_nudge().startswith("You just executed")
+    assert turn_context._model_continuation_content([{"type": "thinking"}, {"type": "text", "text": "hi"}]) == [{"type": "text", "text": "hi"}]
 
     monkeypatch.delenv("NULLION_TOOL_LOOP_DOCTOR_THRESHOLD", raising=False)
-    assert agent_orchestrator._tool_loop_doctor_threshold() == 60
+    assert turn_limits._tool_loop_doctor_threshold() == 60
     monkeypatch.setenv("NULLION_TOOL_LOOP_DOCTOR_THRESHOLD", "bad")
     monkeypatch.setenv("NULLION_REPEATED_TOOL_FAILURE_LIMIT", "0")
-    assert agent_orchestrator._tool_loop_doctor_threshold() == 60
-    assert agent_orchestrator._repeated_tool_failure_limit() == 1
-    sig = agent_orchestrator._tool_invocation_signature(tool_name="tool", tool_input={"b": 2})
+    assert turn_limits._tool_loop_doctor_threshold() == 60
+    assert turn_limits._repeated_tool_failure_limit() == 1
+    sig = turn_policy._tool_invocation_signature(tool_name="tool", tool_input={"b": 2})
     failed = ToolResult("i", "tool", "denied", {"reason": "policy"}, error="no")
-    fingerprint = agent_orchestrator._tool_failure_fingerprint(result=failed, invocation_signature=sig)
+    fingerprint = turn_policy._tool_failure_fingerprint(result=failed, invocation_signature=sig)
     assert fingerprint and "policy" in fingerprint
-    assert agent_orchestrator._tool_failure_fingerprint(result=ToolResult("i", "tool", "completed", {}), invocation_signature=sig) is None
-    assert "same tool step failed 3 times" in agent_orchestrator._repeated_tool_failure_message(result=failed, repeated_count=3)
+    assert turn_policy._tool_failure_fingerprint(result=ToolResult("i", "tool", "completed", {}), invocation_signature=sig) is None
+    assert "same tool step failed 3 times" in turn_receipts._repeated_tool_failure_message(result=failed, repeated_count=3)
 
     delivered: list[tuple] = []
-    agent_orchestrator._notify_long_running_tool_loop(lambda *args, **kwargs: delivered.append((args, kwargs)), conversation_id="c", tool_results=[failed])
+    turn_telemetry._notify_long_running_tool_loop(lambda *args, **kwargs: delivered.append((args, kwargs)), conversation_id="c", tool_results=[failed])
     assert delivered[0][1]["kind"] == "doctor_progress"
     registry = ToolRegistry()
     registry.register_cleanup_hook(lambda scope_id: (_ for _ in ()).throw(RuntimeError("cleanup failed")))
-    agent_orchestrator._run_tool_cleanup_hooks(registry, "scope")
+    turn_resources._run_tool_cleanup_hooks(registry, "scope")
 
 
 def test_cli_update_skill_pack_display_and_model_helpers(tmp_path, monkeypatch, capsys) -> None:
@@ -143,7 +150,6 @@ def test_cli_update_skill_pack_display_and_model_helpers(tmp_path, monkeypatch, 
 
     cli._switch_model(model="gpt-test", provider="openai")
     assert load_encrypted_credentials(db_path=tmp_path / ".nullion" / "runtime.db")["model"] == "gpt-test"
-    assert cli._xml_escape('<a&"') == "&lt;a&amp;&quot;"
     monkeypatch.setenv("NULLION_WEB_PORT", "bad")
     assert cli._default_web_port() == 8742
 

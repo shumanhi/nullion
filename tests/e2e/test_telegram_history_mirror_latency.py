@@ -102,9 +102,16 @@ def test_shared_initial_notice_is_visible_during_slow_preparation_provider(tmp_p
         def create(self,**kwargs):
             protocol=workflow_provider_reply(kwargs,completion=True)
             if protocol is not None:return protocol
-            if not kwargs.get('tools'):
+            names = {tool['name'] for tool in kwargs.get('tools') or ()}
+            if 'SelectTurnRelationship' in names:
                 preparing.set()
                 assert finish_preparation.wait(10), 'The initial notice never released the preparation provider'
+                return {'stop_reason': 'tool_use', 'content': [{
+                    'type': 'tool_use', 'id': 'relationship', 'name': 'SelectTurnRelationship',
+                    'input': {'relationship': 'separate', 'effect': None, 'confidence': 0.95,
+                              'target_index': None, 'target_is_explicit': False,
+                              'background_reference': None, 'plausible_target_indexes': []}}]}
+            if not names:
                 return text('{}')
             primary.set();return text('確認済みの結果です。')
     app=create_app(runtime,AgentOrchestrator(model_client=Model()),ToolRegistry())

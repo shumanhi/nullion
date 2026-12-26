@@ -77,6 +77,7 @@ async def test_langchain_model_adapter_retries_transient_failures(monkeypatch) -
     from langchain_core.messages import HumanMessage
 
     from nullion.langchain_adapters import nullion_client_as_langchain_chat_model
+    from nullion.model_clients import ModelClientResponseError
 
     monkeypatch.setenv("NULLION_LANGCHAIN_MODEL_RETRIES", "2")
 
@@ -87,7 +88,7 @@ async def test_langchain_model_adapter_retries_transient_failures(monkeypatch) -
         def create(self, **kwargs):
             self.calls += 1
             if self.calls == 1:
-                raise RuntimeError("temporary model failure")
+                raise ModelClientResponseError("service_unavailable", retryable=True)
             return {"content": [{"type": "text", "text": "recovered"}]}
 
     client = FlakyClient()
@@ -113,6 +114,15 @@ async def test_langchain_model_adapter_bounds_stuck_model_calls(monkeypatch) -> 
             await asyncio.sleep(5)
             return {"content": [{"type": "text", "text": "too late"}]}
 
+    class ReadyClient:
+        async def create(self, **kwargs):  # noqa: ANN003
+            return {"content": [{"type": "text", "text": "ready"}]}
+
+    # The first call in a process also loads LangChain's lazy modules. Keep that
+    # one-time cost out of the limit, which measures the stuck call only.
+    monkeypatch.setenv("NULLION_LANGCHAIN_MODEL_CALL_TIMEOUT_SECONDS", "10")
+    await nullion_client_as_langchain_chat_model(ReadyClient()).ainvoke([HumanMessage(content="hello")])
+    monkeypatch.setenv("NULLION_LANGCHAIN_MODEL_CALL_TIMEOUT_SECONDS", "0.05")
     model = nullion_client_as_langchain_chat_model(StuckClient())
 
     started_at = time.perf_counter()
@@ -501,15 +511,15 @@ async def test_deepagents_default_path_can_pause_for_user_input(monkeypatch) -> 
     )
 
     assert result.status == "partial"
-    assert result.output == "Waiting for user input: Which file?"
+    assert result.output == "Which file?"
     assert result.resume_token["backend"] == "deepagents"
     assert result.resume_token["reason"] == "user_input"
     assert result.resume_token["question"] == "Which file?"
     assert result.resume_token["thread_id"] == "nullion:group-1:task-input:agent-1"
     updates = [progress_queue.get_nowait() for _ in range(progress_queue.qsize())]
     input_updates = [update for update in updates if update.kind == "input_needed"]
-    assert input_updates
-    assert input_updates[0].data == {"options": ["A", "B"]}
+    assert not input_updates  # Only the dispatcher publishes after the pause is durable.
+    assert result.resume_token["options"] == ["A", "B"]
 
 
 def test_deep_agent_event_mapping_covers_subagents_retries_and_redaction() -> None:
@@ -716,3 +726,19 @@ def test_deep_agent_tool_context_uses_task_metadata_not_dependency_payload():
     assert _task_tool_flow_context(config)['required_embedded_media_extensions']==()
     config.task.metadata={'required_embedded_media_extensions':['.htm']}
     assert _task_tool_flow_context(config)['required_embedded_media_extensions']==('.html',)
+
+
+def test_bound_tool_schema_keeps_required_arguments_across_langchain_formats():
+    from langchain_core.tools import StructuredTool
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    from nullion.langchain_adapters import _tool_definition_from_langchain_tool
+
+    schema = {"type": "object", "properties": {"場所": {"type": "string"}}, "required": ["場所"]}
+    tool = StructuredTool.from_function(lambda **kwargs: kwargs, name="lookup", description="調べる",
+                                        args_schema=schema)
+    expected = {"name": "lookup", "description": "調べる", "input_schema": schema}
+    for value in (tool, convert_to_openai_tool(tool), {"name": "lookup", "description": "調べる",
+                                                       "args_schema": schema}):
+        assert _tool_definition_from_langchain_tool(value) == expected
+    native = {**expected, "capability_tags": ["web"]}
+    assert _tool_definition_from_langchain_tool(native) == native

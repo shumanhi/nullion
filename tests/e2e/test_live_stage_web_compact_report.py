@@ -6,7 +6,7 @@ import time
 from uuid import uuid4
 
 import pytest
-from tests.e2e.test_live_stage_web_matrix import live_web, _submit, _turns, catalogue
+from tests.e2e.test_live_stage_web_matrix import live_web, _submit_with_durable_tool_turn, _turns, catalogue
 from tests.e2e.test_live_stage_web_cron_recovery import _diagnostics
 from tests.report_presentation_fixture import report_fixture
 
@@ -14,8 +14,9 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_LIVE_STAGE_E2E') != '1',
                                reason='Explicit stage-only Web acceptance')
 
 
-def test_live_compact_scheduled_report_preserves_required_findings(live_web, request):
-    page, frames, errors, database, conversation, base = live_web
+def test_live_compact_scheduled_report_preserves_required_findings(request):
+    web = request.getfixturevalue("live_web")
+    page, frames, errors, database, conversation, base = web
     output = Path(os.environ['NULLION_LIVE_EVIDENCE_DIR'])
     _, verbose, source = report_fixture()
     fixture = Path(os.environ['NULLION_LIVE_STAGE_ARTIFACT_ROOT']) / 'verified-records.json'
@@ -37,10 +38,14 @@ def test_live_compact_scheduled_report_preserves_required_findings(live_web, req
     proof = {'conversation_id': conversation, 'cron_id': job['id']}
     terminal = None
     try:
-        receipt, _, elapsed = _submit(live_web,
+        receipt, foreground, elapsed = _submit_with_durable_tool_turn(web,
             'Run the saved scheduled task "' + name + '" (ID ' + job['id'] +
             ') once now. Leave the schedule disabled and deliver its report here.', timeout=180)
-        proof.update(receipt=receipt, startup_ms=elapsed)
+        foreground_tools = foreground.get('tool_results') or []
+        proof.update(receipt=receipt, startup_ms=elapsed,
+            foreground_tools=[(row['tool_name'], row['status']) for row in foreground_tools])
+        assert sum(row['tool_name'] == 'run_cron' and row['status'] == 'completed' for row in foreground_tools) == 1
+        assert not any(row['tool_name'] == 'file_read' for row in foreground_tools)
         deadline = time.monotonic() + 360
         guard = request.getfixturevalue('live_stage_provider_guard')
         next_check = 0
@@ -81,6 +86,8 @@ def test_live_compact_scheduled_report_preserves_required_findings(live_web, req
         assert 'unconfirmed' in text.lower() and 'unavailable' in text.lower(), text
         assert 'Historical detail' not in text and 'Full subject:' not in text
         for row in source['sources']:
+            sender = row['label'].partition(',')[0]
+            assert text.casefold().count(sender.casefold()) == 1, (sender, text)
             assert row['expanded_label'].removeprefix('Full subject: ') not in text, text
         assert 'nullion.report.v1' not in text and 'shared_detail_ids' not in text
         page.wait_for_function("""text => Array.from(document.querySelectorAll('#messages .msg.bot .bubble'))

@@ -21,6 +21,7 @@ def test_mixed_source_artifact_budget_and_plain_turn_latency(tmp_path,monkeypatc
     reader=tools._build_file_read_handler(tmp_path,allowed_roots=[tmp_path])
     def inspect(inv):r=reader(inv);inspections.append(r);return r
     registry.register(tools.ToolSpec('file_read','Inspect completed artifact',tools.ToolRiskLevel.LOW,tools.ToolSideEffectClass.READ,False,10),inspect)
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv('NULLION_PROVIDER_BINDINGS','search_plugin=brave_search_provider')
     monkeypatch.setenv('NULLION_BRAVE_SEARCH_API_KEY','local-fixture-not-a-real-key')
     monkeypatch.setattr('nullion.providers.resolve_plugin_provider_kwargs',lambda **kwargs:{'web_searcher':search})

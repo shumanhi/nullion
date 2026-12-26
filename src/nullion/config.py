@@ -61,8 +61,9 @@ _WEB_SESSION_ALLOW_LABELS = {
     "today": "today",
 }
 
-_OPENAI_COMPAT_PROVIDER_BASE_URLS = {
+OPENAI_COMPAT_PROVIDER_BASE_URLS = {
     "openrouter": "https://openrouter.ai/api/v1",
+    "openrouter-key": "https://openrouter.ai/api/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
     "ollama": "http://127.0.0.1:11434/v1",
     "groq": "https://api.groq.com/openai/v1",
@@ -117,29 +118,10 @@ class NullionSettings:
 
 
 
-def _parse_env_line(raw_line: str) -> tuple[str, str] | None:
-    line = raw_line.strip()
-    if not line or line.startswith("#") or "=" not in line:
-        return None
-    if line.startswith("export "):
-        line = line.removeprefix("export ").lstrip()
-        if "=" not in line:
-            return None
-    key, value = line.split("=", 1)
-    key = key.strip()
-    if not key:
-        return None
-    normalized_value = value.strip()
-    if len(normalized_value) >= 2 and normalized_value[0] == normalized_value[-1] and normalized_value[0] in {'"', "'"}:
-        normalized_value = normalized_value[1:-1]
-    return key, normalized_value
-
-
 def _read_env_file(path: str | Path) -> dict[str, str]:
-    env_values: dict[str, str] = {}
     env_path = Path(path)
     if not env_path.exists():
-        return env_values
+        return {}
     if os.name != "nt":
         mode = stat.S_IMODE(env_path.stat().st_mode)
         if mode & 0o077:
@@ -148,13 +130,11 @@ def _read_env_file(path: str | Path) -> dict[str, str]:
                 "Run chmod 600 on this file before starting Nullion."
             )
 
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        parsed = _parse_env_line(raw_line)
-        if parsed is None:
-            continue
-        key, normalized_value = parsed
-        env_values[key] = normalized_value
-    return env_values
+    from dotenv import dotenv_values
+
+    return {key: value for key, value in dotenv_values(
+        env_path, encoding="utf-8", interpolate=False,
+    ).items() if value is not None}
 
 
 def read_env_file_values(path: str | Path) -> dict[str, str]:
@@ -452,8 +432,8 @@ def load_settings(
             openai_api_key = _first_nonempty_env_value(merged_env, *provider_key_envs[normalized_provider])
     if normalized_provider == "ollama" and not openai_api_key:
         openai_api_key = "ollama-local"
-    if not openai_base_url and normalized_provider in _OPENAI_COMPAT_PROVIDER_BASE_URLS:
-        openai_base_url = _OPENAI_COMPAT_PROVIDER_BASE_URLS[normalized_provider]
+    if not openai_base_url and normalized_provider in OPENAI_COMPAT_PROVIDER_BASE_URLS:
+        openai_base_url = OPENAI_COMPAT_PROVIDER_BASE_URLS[normalized_provider]
 
     # Fall back to encrypted local credentials (set via `nullion auth`).
     # We load stored credentials unconditionally and consult them for any
@@ -466,42 +446,26 @@ def load_settings(
     # refresh token is saved" error even when the refresh token sat right
     # there in the encrypted credential store.
     from nullion.auth import load_stored_credentials
+    from nullion.credential_store import resolved_model_provider
     stored = {} if explicit_env else (load_stored_credentials() or {})
     if stored:
         raw_provider = stored.get("provider")
         stored_provider = raw_provider.strip() if isinstance(raw_provider, str) and raw_provider.strip() else None
         effective_provider = provider or stored_provider
-        stored_keys = stored.get("keys")
-        if not isinstance(stored_keys, dict):
-            stored_keys = {}
-        stored_models = stored.get("models")
-        if not isinstance(stored_models, dict):
-            stored_models = {}
-        if not openai_api_key:
-            raw_key = (
-                stored_keys.get(effective_provider, "")
-                if effective_provider else ""
-            ) or stored.get("api_key", "")
+        from nullion.credential_store import stored_provider_base_url, stored_provider_value
+
+        # A platform key beside the Codex sign-in is not in use. Without the stored sign-in, every
+        # new connection would have to renew it first.
+        unused_key = normalized_provider == "codex" and str(openai_api_key or "").startswith("sk-")
+        if not openai_api_key or unused_key:
+            raw_key = stored_provider_value(stored, effective_provider, "keys", "api_key")
             if isinstance(raw_key, str) and raw_key.strip() and raw_key.strip() != "none":
                 openai_api_key = raw_key.strip()
         if not openai_base_url:
-            raw_url = stored.get("base_url")
-            if isinstance(raw_url, str) and raw_url.strip():
-                openai_base_url = raw_url.strip()
-        effective_provider_for_model = effective_provider
-        if (
-            isinstance(effective_provider_for_model, str)
-            and effective_provider_for_model.strip().lower() == "openai"
-            and isinstance(openai_api_key, str)
-            and openai_api_key.strip()
-            and not openai_api_key.strip().startswith("sk-")
-        ):
-            effective_provider_for_model = "codex"
+            openai_base_url = stored_provider_base_url(stored, effective_provider)
+        effective_provider_for_model = resolved_model_provider(effective_provider, openai_api_key)
         if not openai_model:
-            raw_model = stored.get("model") or (
-                stored_models.get(effective_provider_for_model, "")
-                if effective_provider_for_model else ""
-            )
+            raw_model = stored_provider_value(stored, effective_provider_for_model, "models", "model")
             if isinstance(raw_model, str) and raw_model.strip():
                 openai_model = _first_csv_setting(raw_model)
         if not provider and stored_provider:
@@ -514,16 +478,7 @@ def load_settings(
         if not codex_refresh_token and isinstance(raw_refresh, str) and raw_refresh.strip():
             codex_refresh_token = raw_refresh.strip()
 
-    # Compatibility with installer builds that labeled browser OAuth as
-    # provider=openai while storing the OAuth access token in OPENAI_API_KEY.
-    if (
-        isinstance(provider, str)
-        and provider.strip().lower() == "openai"
-        and isinstance(openai_api_key, str)
-        and openai_api_key.strip()
-        and not openai_api_key.strip().startswith("sk-")
-    ):
-        provider = "codex"
+    provider = resolved_model_provider(provider, openai_api_key)
 
     settings.model = ModelSettings(
         openai_api_key=openai_api_key,
@@ -534,6 +489,47 @@ def load_settings(
         reasoning_effort=reasoning_effort,
     )
     return settings
+
+
+def provider_environment(
+    provider: str,
+    model: str | None = None,
+    *,
+    api_key: str | None = None,
+    stored: Mapping[str, object] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Project the environment onto one provider, which need not be the active one.
+
+    The shared key and endpoint variables belong to the active provider. They
+    must never be reused for another one, or its key goes to the wrong service.
+    """
+    from nullion.credential_store import stored_provider_base_url, stored_provider_value
+
+    env = dict(os.environ if environ is None else environ)
+    stored = stored or {}
+    name = provider.strip().lower()
+    declared = (env.get("NULLION_MODEL_PROVIDER") or "").strip().lower()
+    active = declared or str(stored.get("provider") or "").strip().lower()
+    # An environment that names no provider can still describe a custom endpoint.
+    if active and active != name and (declared or name != "custom"):
+        shared_key = env.pop("NULLION_OPENAI_API_KEY", "")
+        if name != "openai" or env.get("OPENAI_API_KEY", "") == shared_key:
+            env.pop("OPENAI_API_KEY", None)
+        env.pop("NULLION_OPENAI_BASE_URL", None)
+        env.pop("OPENAI_BASE_URL", None)
+    env["NULLION_MODEL_PROVIDER"] = name
+    if model:
+        env["NULLION_MODEL"] = model
+    key = (api_key or "").strip() or stored_provider_value(stored, name, "keys", "api_key")
+    if key and key != "none":
+        env["NULLION_OPENAI_API_KEY"] = key
+        env["ANTHROPIC_API_KEY" if name == "anthropic" else "OPENAI_API_KEY"] = key
+    if not _first_nonempty_env_value(env, "NULLION_OPENAI_BASE_URL", "OPENAI_BASE_URL"):
+        base_url = stored_provider_base_url(stored, name) or OPENAI_COMPAT_PROVIDER_BASE_URLS.get(name)
+        if base_url:
+            env["NULLION_OPENAI_BASE_URL"] = base_url
+    return env
 
 
 __all__ = [

@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
 ])
 @pytest.mark.parametrize('observed_snapshot',[False,True])
 def test_current_page_prerequisite_pauses_sdk_and_reaches_numbered_web_reply(tmp_path, monkeypatch, question, choices,observed_snapshot):
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     from fastapi.testclient import TestClient
     from nullion import web_app
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -43,8 +43,6 @@ def test_current_page_prerequisite_pauses_sdk_and_reaches_numbered_web_reply(tmp
                       'NULLION_BROWSER_USE_ISOLATED':'false', 'ANONYMIZED_TELEMETRY':'false',
                       'NULLION_WORKSPACE_STORAGE_ROOT':str(tmp_path/'workspaces')}.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *a, **kw: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *a, **kw: None)
 
     class Model:
         model = 'external-controlled-provider'

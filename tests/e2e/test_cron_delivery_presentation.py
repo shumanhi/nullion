@@ -114,21 +114,49 @@ def test_cron_provider_failure_delivers_one_safe_notice(tmp_path, monkeypatch, m
     assert "diagnostic_field" not in payload["text"]
 
 
-def test_cron_renders_report_envelope_before_adding_the_scheduled_heading(tmp_path, monkeypatch):
+@pytest.mark.parametrize("manual", [False, True], ids=["scheduled", "manual"])
+def test_cron_renders_report_envelope_before_adding_the_scheduled_heading(tmp_path, monkeypatch, manual):
     from nullion.chat_text import REPORT_MESSAGE_FORMAT
-    from nullion.cron_delivery import run_cron_delivery_workflow
+    from nullion.cron_delivery import run_cron_delivery_workflow, start_manual_cron_background_delivery
+    from nullion.platform_activity import PlatformTaskCardStore, platform_activity_capabilities
 
     summary = "Asunción → Cusco · 旅程"
     envelope = json.dumps({"format": REPORT_MESSAGE_FORMAT, "message": {"summary": summary}}, ensure_ascii=False)
     with _delivery_boundary(tmp_path, monkeypatch, lambda *args: {
         "text": envelope, "response_fulfilled": True,
     }) as (callbacks, wire, uploads):
-        result = run_cron_delivery_workflow(_job(), label="Scheduled task", callbacks=callbacks)
+        if manual:
+            job = _job()
+            done = threading.Event()
+            store = PlatformTaskCardStore(platform_activity_capabilities("telegram"))
+            typed_statuses = []
+
+            def status_update(group_id, text, terminal, *, planner_card):
+                typed_statuses.append((planner_card, terminal))
+                rendered = store.update(target_id="42", group_id=group_id, status_kind="task_summary",
+                    text=text, planner_card=planner_card, terminal=terminal)
+                return callbacks.send_platform_delivery(job, "telegram", "42", rendered, exact_artifact_paths=())
+
+            receipt = start_manual_cron_background_delivery(
+                job, label="Scheduled task", callbacks=callbacks, origin_conversation_id="telegram:42",
+                status_update_callback=status_update, status_update_interval_seconds=0,
+                initial_status_timeout_seconds=1, background_start_grace_seconds=0, before_run=lambda: done.set,
+            )
+            assert receipt["planner_status_owned_by_background"] is True
+            assert done.wait(timeout=5)
+            (running, initial_terminal), (finished, final_terminal) = typed_statuses
+            assert not initial_terminal and final_terminal
+            assert running.rows[0].task_id == finished.rows[0].task_id == "cron-run"
+            assert finished.rows[0].glyph == "✓"
+            status, payload, completion = _wire_responses(wire)
+            assert "Running:" in status["text"] and "Completed:" in completion["text"]
+        else:
+            result = run_cron_delivery_workflow(_job(), label="Scheduled task", callbacks=callbacks)
+            assert result["cron_delivery_status"] == "sent"
+            payload, = _wire_responses(wire)
         assert _recorded_delivery_events(callbacks.health_store_path)[-1] == "cron.delivery.sent"
 
-    assert result["cron_delivery_status"] == "sent"
     assert uploads == []
-    payload, = _wire_responses(wire)
     assert "SCHEDULED TASK: Informe de viaje" in payload["text"]
     assert summary in payload["text"]
     assert REPORT_MESSAGE_FORMAT not in payload["text"]
@@ -223,3 +251,39 @@ def test_cron_rechecks_required_formats_after_manifest_excludes_revised_file(tmp
     assert result["execution_outcome"]["artifacts_delivered"] == []
     assert uploads == []
     assert _wire_responses(wire) == []
+
+
+@pytest.mark.parametrize("suffix", [".png", ".zip"])
+@pytest.mark.parametrize("corrupt", [False, True], ids=["valid", "corrupt"])
+def test_cron_upload_requires_a_valid_image_or_archive(tmp_path, monkeypatch, suffix, corrupt):
+    from zipfile import ZIP_STORED, ZipFile
+
+    from PIL import Image
+
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.cron_delivery import run_cron_delivery_workflow
+
+    def produce(*args):
+        folder = artifact_root_for_principal("telegram:42")
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"report{suffix}"
+        if suffix == ".png":
+            Image.new("RGB", (16, 16), "white").save(path)
+            if corrupt:
+                path.write_bytes(path.read_bytes()[:36])
+        else:
+            with ZipFile(path, "w", compression=ZIP_STORED) as archive:
+                archive.writestr("report.txt", b"complete report")
+            if corrupt:
+                path.write_bytes(path.read_bytes().replace(b"complete report", b"damaged! report", 1))
+        return _reviewed_artifacts([path], formats=(suffix,))
+
+    with _delivery_boundary(tmp_path, monkeypatch, produce) as (callbacks, _wire, uploads):
+        result = run_cron_delivery_workflow(_job(suffix), label="Scheduled task", callbacks=callbacks)
+
+    if corrupt:
+        assert result.get("cron_delivery_status") != "sent"
+        assert uploads == []
+    else:
+        assert result["cron_delivery_status"] == "sent"
+        assert len(uploads) == 1

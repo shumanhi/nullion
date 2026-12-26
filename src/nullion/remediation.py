@@ -32,6 +32,18 @@ class RemediationPlaybook:
 
 
 _PLAYBOOKS: dict[str, RemediationPlaybook] = {}
+MODEL_FAILURE_PLAYBOOKS = {"auth": "model_auth", "quota": "model_quota"}
+
+
+def model_failure_category(recommendation_code: object) -> str | None:
+    """The recommendation ID survives signals, recommendations and action storage."""
+    if not isinstance(recommendation_code, str):
+        return None
+    playbook = playbook_for_recommendation_code(recommendation_code)
+    if playbook is None:
+        return None
+    return next((category for category, key in MODEL_FAILURE_PLAYBOOKS.items()
+                 if key == playbook.service_id), None)
 
 
 def register_playbook(playbook: RemediationPlaybook) -> None:
@@ -67,6 +79,10 @@ def remediation_buttons_for_recommendation_code(recommendation_code: str | None)
 
 def _auto_heal_restart_bot(runtime, result) -> bool:
     """Trigger graceful service rebuild via SIGHUP — handled by telegram_app.main()."""
+    # PTB owns getUpdates retries and RetryAfter delays. Restarting a live
+    # poller during a conflict would create another competing polling attempt.
+    if (result.details or {}).get("phase") == "poll":
+        return False
     import os
     import signal as _signal
     try:
@@ -188,6 +204,15 @@ register_playbook(RemediationPlaybook(
     button_labels=["Run diagnosis", "Create backup", "Repair checkpoint"],
     button_commands=["doctor:run_diagnosis", "doctor:create_backup", "doctor:repair_checkpoint"],
     auto_heal_fn=None,
+))
+
+register_playbook(RemediationPlaybook(
+    service_id="model_auth",
+    recommendation_code="model_auth_failed",
+    summary="The model provider rejected authentication. Sign in again or switch models.",
+    issue_type=HealthIssueType.ERROR,
+    button_labels=["Switch model", "Retry later"],
+    button_commands=["doctor:switch_fallback_model", "doctor:retry_later"],
 ))
 
 register_playbook(RemediationPlaybook(

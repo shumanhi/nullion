@@ -59,7 +59,7 @@ def filter_calendar_memory_for_owner(
 ) -> list[UserMemoryEntry]:
     from nullion.connections import connection_for_workspace
     from nullion.tools import ToolExecutor, ToolInvocation, ToolRegistry, _tool_blocked_for_principal
-    from nullion.policy import BoundaryPolicyRequest, GLOBAL_PERMISSION_PRINCIPAL, PolicyDecision, evaluate_boundary_request
+    from nullion.policy import BoundaryPolicyRequest, PolicyDecision, boundary_permission_principal, evaluate_boundary_request
     from nullion.tool_boundaries import extract_boundary_facts
     from nullion.users import workspace_users
 
@@ -95,7 +95,7 @@ def filter_calendar_memory_for_owner(
                 scope = ToolInvocation("calendar-recall", "calendar_read", principal, {"provider_id": provider})
                 fact, = extract_boundary_facts(scope)
                 decision = evaluate_boundary_request(
-                    BoundaryPolicyRequest(principal_id=GLOBAL_PERMISSION_PRINCIPAL, boundary=fact),
+                    BoundaryPolicyRequest(principal_id=boundary_permission_principal(principal, fact.kind), boundary=fact),
                     rules=executor._boundary_rules_for_fact(scope, fact=fact),
                 )
                 bindings[provider] = calendar_connection_binding(connection) if decision is not PolicyDecision.DENY else None

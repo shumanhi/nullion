@@ -23,15 +23,13 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
 
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE', 'false')
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS', 'true')
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
     monkeypatch.setenv('NULLION_BROWSER_USE_SANDBOX', 'false')
     monkeypatch.delenv('NULLION_BROWSER_USE_CDP_URL', raising=False)
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *a, **kw: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *a, **kw: None)
 
     class Page(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -44,8 +42,8 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
                 <input aria-label="日付" value="2026-10-10">
                 <select aria-label="人数" style="display:none"><option value="2" selected>2</option><option value="3">3</option></select>
                 <select aria-label="時刻" style="display:none"><option value="19:00" selected>7:00 PM</option><option value="18:00">6:00 PM</option><option value="17:00" disabled>5:00 PM</option></select>
-                <button onclick="document.getElementById('results').hidden=false;history.replaceState(null,'','?state='+('x'.repeat(6000)))">確認</button>
-                <section id="results" hidden><button>19:30</button><p>$84</p><p>12 units</p></section><input type="password" value="fixture-private-value">
+                <button onclick="document.getElementById('results').hidden=false;history.replaceState(null,'','?state='+('x'.repeat(6000)))">空き状況を表示</button>
+                <section id="results" hidden><button>19:30</button><p>$84</p><p>12 units</p></section><input type="password" style="display:none" value="fixture-private-value">
                 <output id="selection-events"></output><iframe name="dynamic-frame"></iframe>
                 <script>
                     document.querySelector('iframe').contentWindow.location.replace('FRAME_URL');
@@ -95,13 +93,11 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
                         state = json.JSONDecoder().raw_decode(raw.lstrip())[0]
                         page, prior = state['page'], state['prior']
                         if self.browser_calls == 1:
-                            match = re.search(r'\[([0-9]+-[0-9]+)\][^\n]*確認', '\n'.join(texts))
-                            assert match
-                            tool = next(tool for tool in kwargs['tools'] if tool['name'] == 'stagehand_action')
-                            key, = tool['input_schema']['properties']
-                            fields = tool['input_schema']['properties'][key]['items']['required']
-                            action = {'elementId': match.group(1), 'description': '確認', 'method': 'click', 'arguments': []}
-                            name, args = 'stagehand_action', {key: [{field: action[field] for field in fields}]}
+                            controls = json.JSONDecoder().raw_decode(
+                                kwargs['messages'][1]['content'].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].lstrip())[0]
+                            control, = [row for row in controls if row['name'] == '空き状況を表示']
+                            name, args = 'browser_control_action', {
+                                'target': control['target'], 'method': 'click', 'arguments': []}
                         elif self.browser_calls in (4, 5, 6):
                             assert 'select_captured_option' in names
                             if self.browser_calls == 5:
@@ -184,7 +180,9 @@ def test_dynamic_times_prices_and_stock_keep_live_control_evidence(tmp_path, mon
             assert {row['value'] for row in hidden_settings} == {'2', '18:00'}, output
             assert all(row['semantic_role'] == 'interface_control' and
                        row['control_state']['observed_property'] == 'value' for row in hidden_settings), output
-            assert len(output['page_url']) > 6000 and len(json.dumps(output)) < 12000, output
+            # The history budget counts the Unicode JSON used by compact_source_observations.
+            assert len(output['page_url']) > 6000 and len(json.dumps(output, ensure_ascii=False)) < 12000, output
+            assert all(type(row['source_id']) is int for row in output['sources'])
             assert all(descriptor['role'] == 'source' for descriptor in output['artifact_descriptors'])
             assert model.browser_calls == 7 and model.outer_calls == 3
         record_property('dynamic_browser_average_seconds', sum(samples) / len(samples))

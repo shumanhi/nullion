@@ -78,7 +78,7 @@ def test_failed_wait_preserves_page_and_has_bounded_inspection_recovery():
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
     from nullion.tool_repair_contract import tool_repair_kind
-    from nullion.agent_orchestrator import _should_block_failed_tool_during_recovery
+    from nullion.agent_turn.recovery import _should_block_failed_tool_during_recovery
     class Backend:
         BACKEND_NAME = "playwright"
         async def wait_for(self, *args): raise TimeoutError("時間切れ")

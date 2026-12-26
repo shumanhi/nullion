@@ -75,7 +75,8 @@ BUILTIN_SKILL_PACK_PROMPTS: dict[str, str] = {
         "Skill pack: nullion/email-calendar\n"
         "Use for inbox triage, drafting replies, scheduling, meeting prep, reminders, and calendar summaries. "
         "This pack is guidance only; require the relevant email/calendar plugin and provider connection before accessing account data. "
-        "Never send messages, delete mail, or create events without clear user intent and required approvals."
+        "Never send messages, delete mail, or create events without clear user intent and required approvals. "
+        "Calendar changes follow the user's saved permission for each tool. Without one, the app asks: Allow once, Always allow, or Deny."
     ),
     "nullion/github-code": (
         "Skill pack: nullion/github-code\n"
@@ -117,24 +118,28 @@ BUILTIN_SKILL_PACK_PROMPTS: dict[str, str] = {
         "Use when the active workspace has a Composio MCP or direct API connector. Composio exposes app tools through its MCP/tooling layer; "
         "do not assume Gmail, Calendar, CRM, or other service routes from the API key alone. Discover available tools from the configured MCP/server/tool metadata, "
         "then call connector_request only for URLs under the configured Composio base URL or the MCP adapter selected by the workspace. "
-        "COMPOSIO_API_KEY or the active connection credential_ref identifies the Composio account. Require approval before writes, sends, deletes, or account changes."
+        "COMPOSIO_API_KEY or the active connection credential_ref identifies the Composio account. Composio expects it in the x-api-key header, "
+        "so the connection's Key header setting must be x-api-key. Require approval before writes, sends, deletes, or account changes."
     ),
     "nango/mcp-connector-skill": (
         "Skill pack: nango/mcp-connector-skill\n"
         "Use when the active workspace has a Nango MCP connector or integration-specific endpoint. Nango access is per connection and integration; "
         "do not infer service capabilities from NANGO_SECRET_KEY alone. Use the configured MCP/server metadata to discover actions and connection identifiers, "
-        "and keep connector_request calls inside the workspace's configured Nango base URL. Require approval before writes, sends, deletes, or sync-triggering actions."
+        "and keep connector_request calls inside the workspace's configured Nango base URL. The integration MCP server at /mcp also needs "
+        "connection-id and provider-config-key in the connection's Extra headers setting. Require approval before writes, sends, deletes, or sync-triggering actions."
     ),
     "activepieces/mcp-connector-skill": (
         "Skill pack: activepieces/mcp-connector-skill\n"
         "Use when the active workspace has an Activepieces MCP server or automation API connection. Activepieces exposes pieces, flows, and tools through its configured server; "
-        "do not assume app-specific routes from ACTIVEPIECES_API_KEY alone. Discover available MCP tools or flow endpoints before acting, "
+        "do not assume app-specific routes from ACTIVEPIECES_API_KEY alone. That key works for the REST API; the built-in MCP server uses a browser sign-in "
+        "that this connector does not support. Discover available MCP tools or flow endpoints before acting, "
         "and require approval before running flows or changing connected app data."
     ),
     "n8n/mcp-connector-skill": (
         "Skill pack: n8n/mcp-connector-skill\n"
         "Use when the active workspace has an n8n MCP server, workflow tool endpoint, or API connection. n8n capabilities depend on the instance and exposed workflows; "
-        "do not infer email, calendar, or SaaS tools from N8N_API_KEY alone. Discover exposed tools/workflows from the configured instance metadata, "
+        "do not infer email, calendar, or SaaS tools from N8N_API_KEY alone. The REST API under /api/v1 expects the key in the X-N8N-API-KEY header, "
+        "so set the connection's Key header to that. The MCP server at /mcp-server/http uses its own access token with the default header. Discover exposed tools/workflows from the configured instance metadata, "
         "keep requests under N8N_BASE_URL or the workspace connection base URL, and require approval before executing workflows that write or trigger external side effects."
     ),
 }

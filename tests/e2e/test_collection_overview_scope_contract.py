@@ -7,7 +7,7 @@ import time
 import pytest
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='container E2E only')
 
-@pytest.mark.parametrize('prompt,detail', [('Check my email',False),('Revisa mi bandeja',False),('受信箱を確認して',False),
+@pytest.mark.parametrize('prompt,detail', [('Any new messages since breakfast?',False),('Check my email',False),('Revisa mi bandeja',False),('受信箱を確認して',False),
     ('Use email_search for message headers only. Do not read bodies.',False),
     ('Usa email_search, solo encabezados; no leas los cuerpos.',False),
     ('email_search で件名だけ。本文は読まないで。',False),('Open the second message',True)])
@@ -27,7 +27,7 @@ def test_optional_detail_visibility_does_not_replace_collection_answer(tmp_path,
     calls=[];registry=ToolRegistry()
     def external_mail(inv):
         calls.append(inv.tool_name)
-        output={'results':[{'id':'message-one','subject':'First notice','from':'one@example.com','snippet':'First update'},
+        output={'results':[{'id':'message-one','subject':'First notice','date':'Sun, 20 Dec 2026 04:06:36 +0000','from':'one@example.com','snippet':'First update'},
                            {'id':'message-two','subject':'Second notice','from':'two@example.com','snippet':'Second update'}],
                 'body_included':False,'body_requires_tool':'email_read','next_tool_for_body':'email_read'}
         if has_more:
@@ -59,10 +59,12 @@ def test_optional_detail_visibility_does_not_replace_collection_answer(tmp_path,
                     'requested_tool_names':['email_search','email_read'],'required_tool_names':required,'confidence':1})}]}
             if 'email_search' not in names:
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'scope','name':'request_tool_scope','input':{
-                    'capabilities':['connector'],'source_user_requested':True,'source_evidence':prompt,
+                    'capabilities':(['email_search','email_read'] if prompt == 'Any new messages since breakfast?' else ['connector']),'source_user_requested':True,'source_evidence':prompt,
                     'connector_app_ids':['google-mail'],'tool_names':['email_search','email_read'],'required_tool_names':required}}]}
             if not calls:
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'search','name':'email_search','input':{'query':'in:inbox'}}]}
+            if calls == ["email_search"]:
+                assert "sent_at_local" in json.dumps(kw["messages"])
             if detail and 'email_read' not in calls:
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'read','name':'email_read','input':{'id':'message-two'}}]}
             text='Second notice: The second message has the requested detail.' if detail else 'Two recent inbox messages I checked: First notice — First update; Second notice — Second update.'

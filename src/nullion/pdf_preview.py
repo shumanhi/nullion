@@ -1,11 +1,37 @@
 """Bounded previews of exact PDF bytes, for the existing composer to inspect."""
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
 # PDFium must never run concurrently in threads, even for distinct documents.
-_render_lock = Lock()
+_pdfium_lock = Lock()
 
+
+
+def extract_pdf_text(data: bytes | Path, *, limit: int = 12000, page_spans: list | None = None,
+                     max_pages: int | None = None) -> tuple[str, int, bool]:
+    """Extract visible text with offsets into the joined document, under the shared PDFium lock."""
+    import pypdfium2 as pdfium
+
+    parts = []
+    end = 0
+    with _pdfium_lock, pdfium.PdfDocument(data) as document:
+        total = len(document)
+        count = total if max_pages is None else min(max_pages, total)
+        for index in range(count):
+            with closing(document[index]) as page, closing(page.get_textpage()) as text_page:
+                text = text_page.get_text_bounded().strip().replace("\r\n", "\n").replace("\r", "\n")
+            if not text:
+                continue
+            start = end + (2 if parts else 0)
+            end = start + len(text)
+            if page_spans is not None and start < limit:
+                page_spans.append([index + 1, start, end])
+            parts.append(text)
+            if end > limit:
+                break
+    return "\n\n".join(parts)[:limit].rstrip(), total, end > limit or count < total
 
 
 def render_single_page_pdf_png(data: bytes, *, width: int, height: int) -> bytes:
@@ -19,7 +45,7 @@ def render_single_page_pdf_png(data: bytes, *, width: int, height: int) -> bytes
         raise ValueError("Incomplete or invalid PDF")
     if not 1 <= width <= 4096 or not 1 <= height <= 4096:
         raise ValueError("Unsupported PDF viewport")
-    with _render_lock, pdfium.PdfDocument(data) as document:
+    with _pdfium_lock, pdfium.PdfDocument(data) as document:
         if len(document) != 1:
             raise ValueError("A single viewport cannot represent the entire PDF")
         page = document[0]
@@ -56,7 +82,7 @@ def render_pdf_previews(path: Path) -> dict:
         root = path.parent / ".nullion-pdf-previews"
         root.mkdir(exist_ok=True)
         previews = []
-        with _render_lock, pdfium.PdfDocument(data) as document:
+        with _pdfium_lock, pdfium.PdfDocument(data) as document:
             total = len(document)
             for index in range(min(total, 3)):
                 page = document[index]

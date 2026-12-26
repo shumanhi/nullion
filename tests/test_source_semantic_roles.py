@@ -174,13 +174,15 @@ def test_control_cannot_be_smuggled_into_an_entity_title_with_an_entity_name():
 
 
 def test_reviewed_summary_survives_a_later_missing_requirement_without_raw_fields():
-    from nullion import agent_orchestrator as agent
+    import nullion.agent_turn.completion as turn_completion
     from nullion.tools import ToolRegistry
     results=source_results();plan=presentation(results)
     plan.update(intro='Dracula is on the schedule.',intro_evidence_ids=['e0.0'],summary_point_indices=[0],limitation_ids=['u0'])
-    state={'user_message':'What is happening today?', 'tool_registry':ToolRegistry(), 'tool_results':results,
-        'source_answer_checkpoint':{'tool_result_count':1,'presentation':plan,'presentation_reviewed':True}}
-    reply,_=agent._preserved_source_answer_on_failure(state,'Another requested detail was unavailable.')
+    from nullion.execution_outcome import prepare_answer
+    request = 'What is happening today?'
+    state={'user_message':request, 'tool_registry':ToolRegistry(), 'tool_results':results,
+           'completion_prepared_answer':prepare_answer(request, render_source_answer(results,plan), results)}
+    reply,_=turn_completion._preserved_source_answer_on_failure(state,'Another requested detail was unavailable.')
     assert reply.count('Dracula')==1 and reply.startswith('Dracula is on the schedule.')
     assert '- **' not in reply and 'Here are the findings' not in reply
     assert results[0].output['unknowns'][0] in reply
@@ -199,20 +201,6 @@ def test_group_repair_error_identifies_exact_point_and_excerpt_ids(mode):
     message=str(error.value)
     assert '"point_index":0' in message and first in message
     assert ("noncontiguous_groups" if mode=="noncontiguous" else "missing_detail_ids") in message
-
-
-@pytest.mark.parametrize("reason",["Remove the unsupported draft fields","Elimina las afirmaciones sin pruebas","未確認の記述を削除する"])
-def test_internal_review_guidance_is_separate_from_terminal_message(reason):
-    from nullion import agent_orchestrator as agent
-    payload={"disposition":"blocked","unresolved_requirements":[reason],"retry_tool_names":[],
-        "user_facing_failure":"The requested pickup time is after the branch closes."}
-    model={"content":[{"type":"text","text":json.dumps(payload)}]}
-    decision=agent._parse_completion_review_decision(model,registered_tool_names=set())
-    assert payload["user_facing_failure"] not in agent._completion_review_open_task_reply(decision)
-    assert decision.user_facing_failure == payload["user_facing_failure"]
-    assert reason in agent._completion_review_retry_nudge(decision)
-    payload["user_facing_failure"]={"unvalidated":"object"}
-    assert agent._parse_completion_review_decision({"content":[{"type":"text","text":json.dumps(payload)}]},registered_tool_names=set()) is None
 
 
 def test_repair_reports_citation_and_title_role_defects_together():

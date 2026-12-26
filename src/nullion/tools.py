@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+from nullion.runtime_home import feature_enabled as _env_flag, integer_setting
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextlib import closing
 from contextvars import ContextVar, copy_context
 import asyncio
 import bz2
 import csv
 import copy
+from functools import lru_cache, partial
+from cachetools import TLRUCache, TTLCache, cached
+from nullion.execution_outcome import normalize_tool_status
+from nullion.workflow_recovery import fingerprint as _receipt_fingerprint
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 from email.message import EmailMessage
 import errno
 from enum import Enum
@@ -21,6 +28,8 @@ import glob
 import html
 from html import unescape
 from html.parser import HTMLParser
+from nullion.pdf_preview import extract_pdf_text as _extract_pdf_text
+from nullion.html_source_reads import html_image_sources
 from ipaddress import ip_address
 from io import BytesIO
 import inspect
@@ -65,6 +74,7 @@ from nullion.artifacts import (
     normalize_artifact_extensions,
     promote_supporting_asset_artifact_paths,
 )
+from nullion.time_coverage import TimeWindow, duration_schema, request_time
 from nullion.approval_context import FLOW_TRIGGER_CONTEXT_KEY, build_trigger_flow_context
 from nullion.approvals import (
     ApprovalRequest,
@@ -75,6 +85,7 @@ from nullion.approvals import (
     is_boundary_permit_active,
     is_permission_grant_active,
     ApprovalStatus,
+    CALENDAR_CHANGE_TOOLS,
     requires_exact_tool_review,
     revoke_permission_grant as revoke_permission_grant_record,
 )
@@ -89,13 +100,16 @@ from nullion.policy import (
     PolicyMode,
     SentinelPolicy,
     GLOBAL_PERMISSION_PRINCIPAL,
-    OPERATOR_PERMISSION_PRINCIPAL,
+    boundary_permission_principal,
+    boundary_rules_for_principal,
     evaluate_boundary_request,
     normalize_outbound_network_selector,
+    permission_owner_candidates,
     permission_scope_principal,
 )
 from nullion.prompt_injection import scan_tool_output
 from nullion.redaction import redact_value
+from nullion.reviewed_arguments import FINGERPRINT_KEY, reviewed_arguments_context, same_reviewed_arguments
 from nullion.runtime_store import RuntimeStore
 from nullion.scheduled_artifact_contract import deliverables_schema
 from nullion.tips import MEDIA_PROVIDER_SETUP_TIP, format_setup_tip
@@ -225,31 +239,22 @@ def _invalid_email_message_id_result(invocation: "ToolInvocation", raw_id: objec
     )
 
 
-def _email_read_source_required_failure_result(
-    invocation: "ToolInvocation",
-    raw_id: object,
-    exc: BaseException | None = None,
-) -> "ToolResult":
-    output = _account_tool_failure_output(
-        invocation.principal_id,
-        message_id=raw_id.strip() if isinstance(raw_id, str) else "",
+def _email_read_failure_result(invocation: "ToolInvocation", raw_id: str, exc: Exception) -> "ToolResult":
+    # Native requests chain HTTPError, injected providers can raise it directly.
+    failure = exc.__cause__ if isinstance(exc.__cause__, urllib.error.HTTPError) else exc
+    status = failure.code if isinstance(failure, urllib.error.HTTPError) else None
+    output = _account_tool_failure_output(invocation.principal_id, message_id=raw_id.strip())
+    if status is not None:
+        output["http_status"] = status
+    if status in (400, 404, 410):
+        invalid = _invalid_email_message_id_result(invocation, raw_id.strip())
+        return replace(invalid, output={**output, **invalid.output})
+    timed_out = isinstance(failure, TimeoutError) or (
+        isinstance(failure, urllib.error.URLError) and isinstance(failure.reason, TimeoutError)
     )
-    output.update(
-        {
-            "reason": "invalid_message_id",
-            "required_source_tool": "email_search",
-            "next_step": "Search email and pass one returned result id to email_read.",
-        }
-    )
-    if isinstance(exc, urllib.error.HTTPError):
-        output["http_status"] = exc.code
-    return ToolResult(
-        invocation_id=invocation.invocation_id,
-        tool_name=invocation.tool_name,
-        status="failed",
-        output=output,
-        error=str(exc) if exc is not None else "Invalid email message id: use an id returned by email_search.",
-    )
+    output["reason"] = "source_timeout" if timed_out else "email_read_failed"
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", output,
+                      "The selected message could not be read.")
 
 
 def _invalid_structured_identifier_result(
@@ -271,6 +276,13 @@ def _invalid_structured_identifier_result(
         },
         error=f"Invalid {field_name}: use an exact id returned by {required_source_tool}.",
     )
+
+
+_GMAIL_LIST_MAX_RESULTS = 500
+_EMAIL_SEARCH_DEFAULT_RESULTS = 10
+MAX_PUBLIC_SEARCH_BATCH = 6
+
+
 def _email_search_input_schema(*, supports_pagination: bool = False) -> dict[str, object]:
     return {
         "type": "object",
@@ -286,8 +298,12 @@ def _email_search_input_schema(*, supports_pagination: bool = False) -> dict[str
             "limit": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 10,
-                "description": "Maximum number of matching messages to return.",
+                "maximum": _GMAIL_LIST_MAX_RESULTS if supports_pagination else _EMAIL_SEARCH_DEFAULT_RESULTS,
+                "description": (
+                    "Maximum matching message IDs to return per page. Defaults to 10. For coverage of a focused "
+                    "query, request a larger page to reduce pagination. Preserve this limit when following next_page_request."
+                    if supports_pagination else "Maximum number of matching messages to return."
+                ),
             },
             "provider_id": {
                 "type": "string",
@@ -317,8 +333,10 @@ def _email_read_input_schema(*, supports_batch: bool = False) -> dict[str, objec
         "additionalProperties": False,
     }
     if supports_batch:
+        from nullion.email_read_batch import MAX_MESSAGES
+
         schema["properties"].update({
-            "ids": {"type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": True,
+            "ids": {"type": "array", "minItems": 1, "maxItems": MAX_MESSAGES, "uniqueItems": True,
                 "items": {"type": "string", "minLength": 1, "maxLength": 512},
                 "description": "Exact, already selected message ids from email_search, in the order to return."},
             "independent_messages": {"type": "boolean", "const": True,
@@ -385,7 +403,6 @@ _BROWSER_IMAGE_FORMAT_SUFFIXES = {
     "JPEG": ".jpg",
     "GIF": ".gif",
 }
-_LEGACY_GLOBAL_PERMISSION_PRINCIPALS = ("operator", "workspace:workspace_admin")
 
 
 def _calendar_record_collections() -> list[dict[str, object]]:
@@ -394,18 +411,49 @@ def _calendar_record_collections() -> list[dict[str, object]]:
              "context_fields": ["summary", "start", "end", "location", "status", "description"]}]
 
 
+_GOOGLE_CALENDAR_PAGE_MAX_RESULTS = 2500
+
+
+def _calendar_windows(weekday: int) -> dict[str, tuple[int, int]]:
+    monday = -weekday
+    return {
+        "today": (0, 1), "tomorrow": (1, 1), "next_7_days": (0, 7),
+        "this_week": (monday, 7), "next_week": (monday + 7, 7),
+        "this_weekend": (monday + 5, 2), "next_weekend": (monday + 12, 2),
+    }
+
+
+def _calendar_relative_bounds(window: str, now: datetime) -> tuple[str, str]:
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    offset, days = _calendar_windows(now.weekday())[window]
+    start = midnight + timedelta(days=offset)
+    return start.isoformat(), (start + timedelta(days=days)).isoformat()
+
+
 def _calendar_list_input_schema(*, include_provider_id: bool = True) -> dict[str, object]:
+    max_events = {"type": "integer", "minimum": 1, "description": "Maximum number of events to return."}
     properties: dict[str, object] = {
-        "start": {"type": "string", "description": "Inclusive ISO-8601 start datetime."},
-        "end": {"type": "string", "description": "Exclusive ISO-8601 end datetime."},
-        "max": {"type": "integer", "minimum": 1, "description": "Maximum number of events to return."},
+        "duration_minutes": duration_schema(),
+        "window": {
+            "type": "string",
+            "enum": list(_calendar_windows(0)),
+            "description": "Prefer this for relative dates. Use this_weekend for the current week's Saturday and Sunday, "
+                           "including when today is Saturday or Sunday. Omit start and end.",
+        },
+        "start": {"type": "string", "format": "date-time",
+                  "description": "Inclusive RFC3339 start timestamp with an explicit UTC offset or Z. A date alone is invalid."},
+        "end": {"type": "string", "format": "date-time",
+                "description": "Exclusive RFC3339 end timestamp with an explicit UTC offset or Z. For an inclusive final calendar day, use the following day's midnight."},
+        "max": max_events,
         "query": {
             "type": "string",
             "description": "Optional exact title, subject, or structured search text to mark matching returned events.",
         },
     }
     if include_provider_id:
-        properties['page_token'] = {'type': 'string', 'description': 'Exact next_page_token from a previous calendar_list page; preserve its window and provider.'}
+        max_events.update(maximum=_GOOGLE_CALENDAR_PAGE_MAX_RESULTS,
+            description="Maximum events per page. Defaults to 10. For full coverage of a focused window, request a larger page such as 250.")
+        properties['page_token'] = {'type': 'string', 'description': 'Use the exact next_page_request from the previous calendar_list page.'}
         properties["provider_id"] = {
             "type": "string",
             "description": "Optional connector provider id. Defaults to an active calendar-capable connector.",
@@ -413,9 +461,64 @@ def _calendar_list_input_schema(*, include_provider_id: bool = True) -> dict[str
     return {
         "type": "object",
         "properties": properties,
-        "required": ["start", "end"],
+        "oneOf": [{"required": ["window"]}, {"required": ["start", "end"]}, {"required": ["duration_minutes"]}],
         "additionalProperties": False,
     }
+
+
+def _validated_calendar_window(invocation: ToolInvocation) -> tuple[str, str] | ToolResult:
+    """Validate and encode the shared calendar window before contacting an adapter."""
+    from nullion.preferences import time_presentation_context
+
+    args = invocation.arguments
+    if "duration_minutes" in args:
+        try:
+            if {"window", "start", "end", "page_token"}.intersection(args):
+                raise ValueError("Use duration_minutes alone or the exact next_page_request.")
+            span = TimeWindow.elapsed(invocation.flow_context, args["duration_minutes"])
+            return span.start.isoformat(), span.end.isoformat()
+        except (TypeError, ValueError, OverflowError) as exc:
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                              {"reason": "invalid_tool_arguments", "executed": False}, error=str(exc))
+    if "window" in args:
+        window = args["window"]
+        if (isinstance(window, str) and window in _calendar_windows(0)
+                and not any(k in args for k in ("start", "end", "page_token"))):
+            return _calendar_relative_bounds(window, request_time(invocation.flow_context).astimezone(ZoneInfo(time_presentation_context()["timezone"])))
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                          {"reason": "invalid_tool_arguments", "executed": False},
+                          error="Use one relative window alone or explicit start and end. For pagination use next_page_request.")
+    bounds = {}
+    encoded = {}
+    invalid = []
+    for name in ("start", "end"):
+        raw = invocation.arguments.get(name)
+        try:
+            raw = raw.strip() if isinstance(raw, str) else ""
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)", raw) is None:
+                raise ValueError("A timezone-qualified timestamp is required")
+            encoded[name] = raw.replace("t", "T").replace("z", "Z")
+            value = datetime.fromisoformat(encoded[name])
+            offset = value.utcoffset()
+            if offset is None or offset.total_seconds() % 60:
+                raise ValueError("A timezone-qualified timestamp is required")
+            bounds[name] = value
+        except (ValueError, OverflowError):
+            invalid.append(name)
+    if not invalid and bounds["end"] <= bounds["start"]:
+        invalid.append("end")
+    if invalid:
+        schema = _calendar_list_input_schema()
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+            "reason": "invalid_tool_arguments", "executed": False, "suppress_activity": True,
+            "validation": {"code": "invalid_calendar_window", "invalid_fields": invalid},
+            "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+                "argument_constraints": {"oneOf": schema["oneOf"], "properties": {
+                    name: schema["properties"][name] for name in ("window", "duration_minutes", "start", "end")}},
+                "instruction": "For relative dates use window alone, e.g. this_weekend. Otherwise use timezone-qualified timestamps. "
+                    "The end is exclusive and must be later than the start; do not send date-only values."},
+        }, error="Calendar start/end require timezone-qualified timestamps and end must be later than start.")
+    return encoded["start"], encoded["end"]
 
 
 def _calendar_write_provider_property() -> dict[str, object]:
@@ -512,12 +615,8 @@ def _calendar_respond_input_schema(*, include_provider_id: bool = True) -> dict[
         },
         "response_status": {
             "type": "string",
-            "enum": ["accepted", "declined", "tentative", "needsAction"],
-            "description": "Calendar RSVP response.",
-        },
-        "attendee_email": {
-            "type": "string",
-            "description": "Optional attendee email to update. If omitted, the connector attempts to update the current user's attendee response.",
+            "enum": ["accepted", "declined", "tentative"],
+            "description": "The connected user's own RSVP response. Other guests cannot be changed.",
         },
         "calendar_id": _calendar_id_property(),
         "send_updates": _calendar_send_updates_property(),
@@ -552,14 +651,7 @@ def _calendar_delete_input_schema(*, include_provider_id: bool = True) -> dict[s
 
 
 def _tool_grant_principal_candidates(principal_id: str | None) -> set[str]:
-    principal_text = str(principal_id or "").strip()
-    candidates = {candidate for candidate in {principal_text, permission_scope_principal(principal_text)} if candidate}
-    candidates.update({
-        GLOBAL_PERMISSION_PRINCIPAL,
-        OPERATOR_PERMISSION_PRINCIPAL,
-        *_LEGACY_GLOBAL_PERMISSION_PRINCIPALS,
-    })
-    return candidates
+    return set(permission_owner_candidates(principal_id))
 
 
 def _tool_blocked_for_principal(principal_id: str | None, tool_name: str | None) -> bool:
@@ -568,8 +660,9 @@ def _tool_blocked_for_principal(principal_id: str | None, tool_name: str | None)
 
         return tool_blocked_for_principal(principal_id, tool_name)
     except Exception:
-        logger.debug("Could not load user tool block policy", exc_info=True)
-        return False
+        # Never run a tool for someone whose access could not be checked.
+        logger.warning("Could not check whether this person may use a tool", exc_info=True)
+        return True
 
 
 if TYPE_CHECKING:
@@ -581,7 +674,8 @@ logger = logging.getLogger(__name__)
 _SCHEDULER_CREATION_CAPSULE_LOCK = threading.Lock()
 _SCHEDULER_CREATION_CAPSULE_TTL_SECONDS = 6 * 60 * 60
 _SCHEDULER_CREATION_CAPSULE_LIMIT = 2048
-_SCHEDULER_CREATION_CAPSULES: dict[str, float] = {}
+_SCHEDULER_CREATION_CAPSULES = TTLCache(_SCHEDULER_CREATION_CAPSULE_LIMIT,
+                                        ttl=_SCHEDULER_CREATION_CAPSULE_TTL_SECONDS)
 
 
 def _connector_read_timeout(timeout=None):
@@ -612,6 +706,9 @@ class _SafeWebFetchRedirectHandler(urllib.request.HTTPRedirectHandler):
         bases = getattr(req, "_nullion_allowed_base_urls", ())
         if bases and not any(_url_is_under_base(newurl, base) for base in bases):
             return None
+        redirect_allowed = getattr(req, "_nullion_redirect_allowed", None)
+        if redirect_allowed is not None and not redirect_allowed(newurl):
+            return None
         connector_read = getattr(req, "_nullion_connector_read", False)
         if connector_read:
             try:
@@ -632,6 +729,7 @@ class _SafeWebFetchRedirectHandler(urllib.request.HTTPRedirectHandler):
         redirected._nullion_allowed_base_urls = bases
         redirected._nullion_web_fetch_resolution = resolution
         redirected._nullion_connector_read = connector_read
+        redirected._nullion_redirect_allowed = redirect_allowed
         origin = lambda value: (value.scheme, value.hostname, value.port or (443 if value.scheme == "https" else 80))
         if origin(old) != origin(parsed):
             for name in tuple(redirected.headers):
@@ -817,6 +915,17 @@ def _resolve_virtual_workspace_path(raw_path: str, *, principal_id: str | None) 
         return raw_path
 
 
+def _filesystem_roots_for_principal(
+    principal_id: str | None, configured_roots: Iterable[Path],
+) -> tuple[Path, ...]:
+    """The folders set up for Nullion are the admin's; a member has their own workspace."""
+    if permission_scope_principal(principal_id) == GLOBAL_PERMISSION_PRINCIPAL:
+        return tuple(configured_roots)
+    from nullion.workspace_storage import workspace_file_roots_for_principal
+
+    return tuple(Path(root).resolve() for root in workspace_file_roots_for_principal(principal_id))
+
+
 def _with_resolved_virtual_workspace_paths(invocation: ToolInvocation) -> ToolInvocation:
     path_keys = _FILESYSTEM_PATH_ARGUMENTS_BY_TOOL.get(invocation.tool_name)
     if not path_keys:
@@ -861,6 +970,7 @@ def _effective_filesystem_roots(
         roots.append(resolved_root)
     if resolved_allowed_roots is not None:
         roots.extend(resolved_allowed_roots)
+    roots = list(_filesystem_roots_for_principal(invocation.principal_id, roots))
     if include_principal_workspace:
         roots.extend(_principal_workspace_file_roots(invocation.principal_id))
     return tuple(dict.fromkeys(root.resolve() for root in roots))
@@ -1276,6 +1386,9 @@ def _boundary_approval_match_key(*, context: dict[str, object], fallback_target:
 
 def _refresh_pending_approval_request(approval: ApprovalRequest, *, context: dict[str, object], resource: str) -> ApprovalRequest:
     merged_context = dict(approval.context or {})
+    if "tool_arguments" in context:
+        # The fingerprint belongs to the arguments that it was saved with.
+        merged_context.pop(FINGERPRINT_KEY, None)
     merged_context.update(context)
     return replace(
         approval,
@@ -1616,18 +1729,6 @@ def verify_terminal_backend_attestation(
 
 
 
-_CANONICAL_TOOL_STATUSES = {
-    "completed",
-    "failed",
-    "denied",
-    "nonterminal",
-    "unknown",
-}
-_COMPLETED_TOOL_STATUS_ALIASES = {"completed", "complete", "success", "succeeded", "ok", "done"}
-_FAILED_TOOL_STATUS_ALIASES = {"failed", "failure", "error", "errored", "timeout", "timed_out", "partial"}
-_DENIED_TOOL_STATUS_ALIASES = {"denied", "blocked", "approval_required", "capability_denied", "capability_not_granted"}
-_NONTERMINAL_TOOL_STATUS_ALIASES = {"running", "pending", "started", "in_progress", "queued"}
-
 class ToolRiskLevel(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
@@ -1685,6 +1786,10 @@ class ToolSpec:
     # an account. Invalidate request snapshots before those operations too.
     invalidates_read_cache: bool = False
     read_cache_context_keys: tuple[str, ...] = ()
+    # Reads only what Nullion itself saved. The answer can change after a write,
+    # never by asking again. Pages, accounts and running work do not qualify.
+    reads_saved_data: bool = False
+    read_batch_reuse: Callable[[ToolInvocation, Iterable[ToolResult]], ReadBatchReuse | None] | None = None
     # False keeps native controls outside Code Mode. None includes scoped tools
     # in on mode; read_only retains the transitional READ/UI capability limit.
     code_mode_allowed: bool | None = None
@@ -1695,6 +1800,10 @@ class ToolSpec:
     # Optional adapter-owned, read-only projection of retained evidence for an
     # exact proposed target. Must perform no IO or actions and grants no consent.
     action_review_context: Callable[..., dict[str, object]] | None = None
+    # Optional adapter-owned lookup of the record a pending approval would
+    # change. Runs only when a card is about to be shown. A ToolResult means
+    # the target could not be shown, so no approval is requested.
+    approval_target_review: Callable[[ToolInvocation], dict[str, object] | ToolResult] | None = None
     # Adapter-declared prerequisites enforced inside the source handler itself.
     # Replay validates their contracts but lets the handler own their errors
     # and bounded repair instead of running a stale duplicate first.
@@ -1704,6 +1813,11 @@ class ToolSpec:
     # Adapter-owned array argument and explicit independence flag. Only READ
     # calls with matching remaining arguments may share one native batch.
     independent_batch: tuple[str, str] | tuple[()] = ()
+    # The adapter can read the first entries that still fit and report the others as not read.
+    reads_part_of_batch: bool = False
+    # Adapter opt-in: separate calls to this lookup may wait at the same time.
+    # Requires a thread-safe handler. Browser tools share a page; never opt in.
+    concurrent_read: bool = False
     batch_item_required_fields: tuple[str, ...] = ()
     independent_batch_validator: Callable[..., bool] | None = None
     # Presentation only: keep a scoped native choice visible while also
@@ -1720,8 +1834,20 @@ class ToolSpec:
     # Exact, same-request read continuations projected from adapter receipts.
     research_followups: Callable[[ToolResult], Iterable[tuple[str, Mapping[str, str], Mapping[str, str]]]] | None = None
     research_followup_arguments: tuple[str, ...] = ()
+    search_endpoint: str | None = None
+    search_billing_provider: str | None = None
     # Server-owned rendering of user-visible fields from a completed native read.
     read_presentation: Callable[[ToolResult], ReadPresentation | None] | None = None
+    # Adapter-owned request fields retained across a rejected batch proposal.
+    # Defaults to the full item. Does not select or identify captured records.
+    batch_item_recovery_fields: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReadBatchReuse:
+    """A runtime-owned map from requested positions to exact scoped receipts."""
+    scope_id: str
+    items: dict[int, dict[str, object]]
 
 
 @dataclass(slots=True)
@@ -1738,6 +1864,12 @@ class ToolInvocation:
     progress_callback: Callable[[dict[str, object]], None] | None = field(default=None, repr=False, compare=False)
     reviewed_email_files: dict[str, str] | None = field(default=None, repr=False, compare=False)
     research_followup_metadata: dict[str, str] | None = field(default=None, repr=False, compare=False)
+    read_batch_reuse: ReadBatchReuse | None = field(default=None, repr=False, compare=False)
+    read_batch_limit: int | None = field(default=None, repr=False, compare=False)
+    search_endpoint: str | None = None
+    search_skipped_provider: str | None = None
+    search_decisions: dict[str, PolicyDecision] = field(default_factory=dict, repr=False, compare=False)
+    search_destination_allowed: Callable[[str], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(slots=True)
@@ -1862,9 +1994,16 @@ def _invoke_tool_handler_with_timeout(
     complete = threading.Event()
     result_box: dict[str, object] = {}
 
+    from nullion.research_budget import count_browser_calls_in, current_budget
+    from nullion.turn_performance import bind_turn_performance, current_turn_performance
+
+    measurement = current_turn_performance()
+    budget = current_budget()
+
     def _run_handler() -> None:
         try:
-            result_box["result"] = _call_handler()
+            with bind_turn_performance(measurement), count_browser_calls_in(budget):
+                result_box["result"] = _call_handler()
         except BaseException as exc:  # pragma: no cover - re-raised on caller thread
             result_box["exception"] = exc
         finally:
@@ -1922,7 +2061,8 @@ from nullion.workflow_validity import EXECUTION_WINDOW_SCHEMA
 _CRON_TOOL_PROPERTIES: dict[str, dict[str, object]] = {
     "id": {"type": "string", "description": "Cron job id. Required for update operations."},
     "name": {"type": "string", "description": "Human-readable cron name."},
-    "schedule": {"type": "string", "description": "Cron schedule expression."},
+    "schedule": {"type": "string", "description": "Cron expression without a timezone suffix."},
+    "schedule_timezone": {"type": "string", "description": "Optional separate IANA timezone for the cron expression."},
     "task": {"type": "string", "description": "Task instructions to run when the cron fires."},
     "enabled": {"type": "boolean", "description": "Whether the cron is active."},
     "workspace_id": {"type": "string", "description": "Workspace id that owns the cron."},
@@ -1958,12 +2098,21 @@ def _cron_tool_properties() -> dict[str, object]:
 
 
 def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
-    from nullion.pdf_design import card_pages_schema
     if tool_name == "image_render":
         from nullion.image_render import input_schema
         return input_schema()
 
-    schemas: dict[str, dict[str, object]] = {
+    return copy.deepcopy(_default_tool_schemas().get(tool_name, {
+        "type": "object", "properties": {}, "additionalProperties": True,
+    }))
+
+
+@lru_cache(maxsize=1)
+def _default_tool_schemas():
+    """Build static definitions once. Each caller gets its own mutable schema."""
+    from nullion.pdf_design import card_pages_schema
+
+    return {
         "create_cron": {
             "type": "object",
             "properties": copy.deepcopy(_CRON_TOOL_PROPERTIES),
@@ -1976,10 +2125,12 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                 "offset": {"type": "integer", "minimum": 0, "description": "Start at this zero-based inventory offset; use next_offset from the previous result."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum inventory rows per page (default 100)."},
                 "inventory_version": {"type": "string", "description": "Copy the previous page's inventory_version when continuing; a changed inventory requires restarting at offset 0."},
-                "query": {"type": "string", "description": "Optional case-insensitive substring to find in stored cron names or task instructions. Use a distinctive term from the requested task; omit for all jobs."},
+                "query": {"type": "string", "description": "Optional words to find in stored cron names or task instructions. An exact part is found first, otherwise the jobs that share the most words, also jobs that are turned off. Omit for all jobs."},
                 "target_id": {"type": "string", "description": "Return only this exact scheduled task ID."},
                 "workspace_id": {"type": "string", "description": "Workspace id to list. Defaults to the current workspace."},
                 "include_all_workspaces": {"type": "boolean", "description": "Whether an admin should include crons from every workspace."},
+                "changes_since": {"type": "string", "description": "List every recorded change from this local date (YYYY-MM-DD) or ISO time on."},
+                "changes_until": {"type": "string", "description": "End of that period. A plain date includes the whole local day."},
                 "creator_filter": {"type": "string", "enum": ["all", "self", "other_users", "unknown"],
                     "description": "Filter by recorded creator relative to the authenticated requester. Use other_users for jobs created by other people. Unknown creators never count as other users."},
             },
@@ -2170,7 +2321,7 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                 "paragraphs": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional body paragraphs to include in order. Plain http(s) URLs are converted into clickable links.",
+                    "description": "Use for opening paragraphs before tables. Keep the title separate. Plain http(s) URLs become clickable links.",
                 },
                 "sections": {
                     "type": "array",
@@ -2178,7 +2329,11 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                         "type": "object",
                         "properties": {
                             "heading": {"type": "string", "description": "Section heading."},
-                            "body": {"type": "string", "description": "Section body text. Plain http(s) URLs are converted into clickable links."},
+                            "body": {"type": "string", "description": "Section body text. Include the source URL with the finding."},
+                            "paragraphs": {
+                                "type": "array", "items": {"type": "string", "pattern": r"\S"},
+                                "description": "Paragraphs after the section body. Plain HTTP(S) URLs become clickable links.",
+                            },
                             "bullets": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -2201,8 +2356,15 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                             },
                         },
                         "additionalProperties": False,
+                        "anyOf": [
+                            {"required": [field], "properties": {field: (
+                                {"pattern": r"\S"} if field == "body" else
+                                {"minItems": 1, "contains": {"type": "string", "pattern": r"\S"}}
+                            )}}
+                            for field in ("body", "paragraphs", "bullets", "image_paths", "screenshot_paths")
+                        ],
                     },
-                    "description": "Structured document sections.",
+                    "description": "Use plain text for section headings, body, paragraphs and bullets. Include URLs in the text. For Word, put the introduction in top-level paragraphs before tables.",
                 },
                 "tables": {
                     "type": "array",
@@ -2261,7 +2423,15 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                     "type": "boolean",
                     "description": "HTML output only. Set true for linked/non-self-contained HTML to reject data:image sources.",
                 },
+                "page_size": {"type": "string", "enum": ["letter", "a4"]},
             },
+            "anyOf": [
+                {"required": [field], "properties": {field: (
+                    {"minItems": 1} if field in ("sections", "tables") else
+                    {"contains": {"type": "string", "pattern": r"\S"}}
+                )}}
+                for field in ("paragraphs", "sections", "tables", "image_paths", "screenshot_paths")
+            ],
             "additionalProperties": False,
         },
         "spreadsheet_create": {
@@ -2277,6 +2447,19 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                 },
                 "title": {"type": "string", "description": "Optional workbook title used for the default filename."},
                 "sheet_name": {"type": "string", "description": "Optional worksheet name."},
+                "number_formats": {
+                    "type": "array",
+                    "description": "For requested Excel currency, percent or numeric formatting, supply one entry per column. Keep amounts numeric. Apply to data and formula cells. Omit sheet_name for the first sheet.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "column": {"type": "string", "description": "Exact column header."},
+                            "format_code": {"type": "string", "description": "Excel number format such as $#,##0.00 or 0.0%."},
+                            "sheet_name": {"type": "string"},
+                        },
+                        "required": ["column", "format_code"],
+                    },
+                },
                 "columns": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -2800,21 +2983,27 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 7,
-                    "description": "Number of forecast days to return. Defaults to 3.",
+                    "description": "Days including today in the forecast timezone. 1 covers today only. For tomorrow request at least 2. Defaults to 3. Match hourly timestamps to the requested local date and cite the exact source_url when requested and offered as a public citation.",
                 },
                 "timezone": {
                     "type": "string",
                     "description": "Optional IANA timezone. Defaults to auto from Open-Meteo.",
                 },
+                "duration_minutes": {**duration_schema(), "maximum": 10080,
+                    "description": duration_schema()["description"] + " Includes hourly data automatically. Omit hourly_hours."},
                 "include_hourly": {
                     "type": "boolean",
                     "description": "Whether to include hour-by-hour forecast rows in addition to current and daily forecast data.",
+                },
+                "show_current_summary": {
+                    "type": "boolean",
+                    "description": "Set true only when the whole request can be answered by the current conditions, temperature in Fahrenheit, location, and observation time in a brief English summary.",
                 },
                 "hourly_hours": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 168,
-                    "description": "Maximum number of hourly forecast rows to return when include_hourly is true.",
+                    "description": "Only for explicit row counts starting with the current hour. For elapsed time use duration_minutes instead.",
                 },
             },
             "additionalProperties": False,
@@ -2927,20 +3116,27 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query."},
-                "queries": {"type": "array", "minItems": 1, "maxItems": 6,
+                "queries": {"type": "array", "minItems": 1, "maxItems": MAX_PUBLIC_SEARCH_BATCH,
                     "items": {"type": "string", "minLength": 1},
                     "description": "Independent search queries to run together, with at most two active reads. Use instead of query; do not batch queries that depend on another result."},
-                "independent_queries": {"type": "boolean", "description": "Must be true when supplying queries."},
+                "independent_queries": {"type": "boolean", "description": "Required and true only for multiple queries. Prefer query for a single search."},
                 "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of results to return."},
             },
             "oneOf": [{"required": ["query"], "not": {"required": ["queries"]}},
-                      {"required": ["queries", "independent_queries"], "not": {"required": ["query"]}}],
+                      {"required": ["queries"], "not": {"required": ["query"]},
+                       "anyOf": [{"properties": {"queries": {"maxItems": 1}}},
+                                 {"required": ["independent_queries"], "properties": {"independent_queries": {"const": True}}}]}],
             "additionalProperties": False,
         },
         "file_search": {
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "Case-insensitive text or filename fragment to search for."},
+                "extension": {"type": "string", "minLength": 1, "maxLength": 32,
+                              "description": "Exact filename extension, such as .pdf. May replace pattern."},
+                "sort_by": {"enum": ["discovery", "created_at", "modified_at"],
+                            "description": "Return newest first for created_at or modified_at. "
+                                           "Check ranking_coverage.complete before claiming the newest file."},
                 "root": {
                     "type": "string",
                     "description": "Optional absolute or workspace-relative folder to search. It must be inside the configured workspace or allowed roots.",
@@ -2951,7 +3147,7 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
                 },
                 "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of matches to return."},
             },
-            "required": ["pattern"],
+            "anyOf": [{"required": ["pattern"]}, {"required": ["extension"]}],
             "additionalProperties": False,
         },
         "file_patch": {
@@ -3063,14 +3259,6 @@ def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
             "additionalProperties": False,
         },
     }
-    return schemas.get(
-        tool_name,
-        {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": True,
-        },
-    )
 
 
 _MARKET_QUOTE_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
@@ -3185,7 +3373,12 @@ def _build_market_quote_handler(
                 invocation.invocation_id,
                 invocation.tool_name,
                 "failed",
-                {"reason": "missing_symbols"},
+                {"reason": "invalid_tool_arguments", "executed": False,
+                 "validation": {"code": "missing_symbols"},
+                 "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+                              "approval_bypass": False, "argument_constraints": {"required": ["symbols"]},
+                              "instruction": "Use explicit valid ticker symbols for missing quotes. "
+                                             "Reuse quotes already collected for this request and label any unavailable quotes."}},
                 "market_quote requires one or more valid ticker symbols.",
             )
         quotes: list[dict[str, object]] = []
@@ -3217,7 +3410,12 @@ def _build_market_quote_handler(
                 "provider": "yahoo-finance-chart",
                 "symbols": list(symbols),
                 "quotes": quotes,
-                "source_record_collections": [{"path": ["quotes"], "identity_fields": ["symbol"]}],
+                "source_record_collections": [{
+                    "path": ["quotes"], "identity_fields": ["symbol"],
+                    "context_fields": list(dict.fromkeys(
+                        key for quote in quotes for key in quote if key != "symbol"
+                    )),
+                }],
                 "errors": errors,
             },
             None if quotes else "No requested market quotes could be fetched.",
@@ -3661,12 +3859,13 @@ def _terminal_delete_targets_for_invocation(
     return tuple(targets)
 
 
-def _terminal_execution_cwd_from_registry(registry: object) -> Path | None:
+def _terminal_execution_cwd_from_registry(registry: object, principal_id: str | None = None) -> Path | None:
     roots = ()
     try:
         roots = tuple(registry.filesystem_allowed_roots())
     except Exception:
         roots = ()
+    roots = _filesystem_roots_for_principal(principal_id, roots)
     for root in roots:
         try:
             resolved = Path(root).expanduser().resolve()
@@ -3750,9 +3949,13 @@ def _terminal_delete_receipt_metadata(invocation: ToolInvocation, receipt: dict[
     return {'_native_filesystem_action_receipt':{'invocation_id':invocation.invocation_id,'sha256':digest}}
 
 
-def _terminal_destructive_permission_token(command: str, targets: Iterable[dict[str, object]]) -> str:
+def _terminal_destructive_permission_token(
+    command: str, targets: Iterable[dict[str, object]], arguments: Mapping[str, object]
+) -> str:
+    """Bind a delete approval to the whole reviewed call, including its network setting."""
     payload = {
         "command": str(command or ""),
+        "settings": {key: value for key, value in arguments.items() if key != "command"},
         "targets": [
             {
                 "target": str(target.get("target") or ""),
@@ -3762,12 +3965,15 @@ def _terminal_destructive_permission_token(command: str, targets: Iterable[dict[
             for target in targets
         ],
     }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
-def _terminal_destructive_permission(command: str, targets: Iterable[dict[str, object]]) -> str:
-    return f"{TERMINAL_DESTRUCTIVE_PERMISSION_PREFIX}{_terminal_destructive_permission_token(command, targets)}"
+def _terminal_destructive_permission(
+    command: str, targets: Iterable[dict[str, object]], arguments: Mapping[str, object]
+) -> str:
+    token = _terminal_destructive_permission_token(command, targets, arguments)
+    return f"{TERMINAL_DESTRUCTIVE_PERMISSION_PREFIX}{token}"
 
 
 def _terminal_destructive_approval_context(
@@ -3776,7 +3982,7 @@ def _terminal_destructive_approval_context(
     command: str,
     targets: tuple[dict[str, object], ...],
 ) -> dict[str, object]:
-    token = _terminal_destructive_permission_token(command, targets)
+    token = _terminal_destructive_permission_token(command, targets, invocation.arguments or {})
     preview_targets = [str(target.get("target") or "") for target in targets[:_TERMINAL_DESTRUCTIVE_PREVIEW_LIMIT]]
     return {
         "tool_name": invocation.tool_name,
@@ -3784,7 +3990,7 @@ def _terminal_destructive_approval_context(
         "tool_risk_level": "high",
         "tool_side_effect_class": "delete",
         "tool_permission_scope": "exact_invocation",
-        "tool_arguments": redact_value(dict(invocation.arguments or {})),
+        **reviewed_arguments_context(invocation.tool_name, invocation.arguments, salt=invocation.invocation_id),
         "command": command,
         "operation": "delete",
         "target": f"{len(targets)} path{'s' if len(targets) != 1 else ''}",
@@ -4490,24 +4696,6 @@ class SandboxLauncherTerminalExecutorBackend:
 
 
 
-def normalize_tool_status(status: str | None) -> str:
-    if not isinstance(status, str):
-        return "unknown"
-    normalized = status.strip().lower()
-    if not normalized:
-        return "unknown"
-    if normalized in _CANONICAL_TOOL_STATUSES:
-        return normalized
-    if normalized in _COMPLETED_TOOL_STATUS_ALIASES:
-        return "completed"
-    if normalized in _FAILED_TOOL_STATUS_ALIASES:
-        return "failed"
-    if normalized in _DENIED_TOOL_STATUS_ALIASES:
-        return "denied"
-    if normalized in _NONTERMINAL_TOOL_STATUS_ALIASES:
-        return "nonterminal"
-    return "unknown"
-
 
 
 def normalize_tool_result(result: ToolResult) -> ToolResult:
@@ -4638,8 +4826,13 @@ def _action_receipt(
     details: list[str] | None = None,
     changes: list[dict[str, object]] | None = None,
     delivery_required: bool = False,
+    objects: list[str] | None = None,
+    not_done: list[str] | None = None,
 ) -> dict[str, object]:
+    """What was done. One action on several objects lists their names, and beside them what could not be done."""
     return {
+        **({"objects": objects} if objects else {}),
+        **({"not_done": not_done} if not_done else {}),
         "type": "action_receipt",
         **({"delivery_required": True} if delivery_required else {}),
         "action": action,
@@ -4723,6 +4916,130 @@ def _with_default_action_receipt(
 
 
 
+def tool_definition(spec: ToolSpec, visible: set[str]) -> dict[str, object]:
+    definition = {
+        "name": spec.name,
+        "description": spec.description,
+        "input_schema": getattr(spec, "input_schema", None) or _default_input_schema_for_tool(spec.name),
+        "capability_tags": list(getattr(spec, "capability_tags", ()) or ()),
+        "side_effect_class": str(getattr(spec.side_effect_class, "value", spec.side_effect_class)),
+        "risk_level": str(getattr(spec.risk_level, "value", spec.risk_level)),
+        "requires_approval": bool(spec.requires_approval),
+    }
+    continuations = [str(name) for name in (getattr(spec, "continuation_tools", ()) or ())
+                     if name in visible and name != spec.name]
+    if continuations:
+        definition["continuation_tools"] = continuations
+    return definition
+
+
+def registry_metadata_layers(registry):
+    """Walk explicit wrappers for receipt metadata only. Never invoke through this view."""
+    seen = set()
+    while registry is not None and id(registry) not in seen:
+        seen.add(id(registry))
+        yield registry
+        # A proxy's __getattr__ may manufacture a new delegate on every
+        # access. Follow declared members only, without an arbitrary depth.
+        registry = next((child for key in ("_delegate", "_registry")
+                         if inspect.getattr_static(registry, key, None) is not None
+                         and (child := getattr(registry, key, None)) is not None), None)
+
+
+def allows_concurrent_read(registry, name) -> bool:
+    """Whether this lookup may overlap at all. Saved permission is checked per call."""
+    try:
+        spec = registry.get_spec(name)
+    except (KeyError, AttributeError):
+        return False
+    return (getattr(spec, "concurrent_read", False) is True
+            and spec.side_effect_class is ToolSideEffectClass.READ and not spec.requires_approval
+            and not spec.code_mode_observation_tools)
+
+
+def native_tool_metadata(registry, name):
+    """Describe an already observed tool even after its original scope has closed."""
+    for layer in registry_metadata_layers(registry):
+        try:
+            return layer.get_spec(name)
+        except (KeyError, AttributeError):
+            continue
+    return None
+
+
+def supports_tool_projection(registry) -> bool:
+    # Only the wrapper defining the view may opt in. __getattr__ could
+    # otherwise expose an unfiltered delegate behind an access boundary.
+    owner = next((cls for cls in type(registry).__mro__ if "list_tool_definitions" in vars(cls)), None)
+    return owner is not None and "tool_definition_names" in vars(owner)
+
+
+def spec_tags(spec: object) -> frozenset[str]:
+    return frozenset(str(tag).strip().lower() for tag in (getattr(spec, "capability_tags", ()) or ())
+                     if str(tag).strip())
+
+
+def registry_tool_names(registry) -> set[str]:
+    if supports_tool_projection(registry):
+        return registry.tool_definition_names()
+    try:
+        specs = registry.list_specs()
+        names = {str(getattr(spec, "name", "") or "") for spec in specs}
+    except Exception:
+        names = set()
+    try:
+        definitions = {str(definition.get("name") or "") for definition in registry.list_tool_definitions()}
+    except Exception:
+        definitions = None
+    if definitions is not None:
+        names = definitions
+    can_invoke = getattr(registry, "can_invoke_tool", None)
+    return {name for name in names if name and (not callable(can_invoke) or can_invoke(name))}
+
+
+def project_tool_definitions(registry, include, *args, **kwargs):
+    """Push selection to the schema owner and preserve external registry visibility."""
+    if include is not None and supports_tool_projection(registry):
+        kwargs["include"] = include
+    rows = registry.list_tool_definitions(*args, **kwargs)
+    return [row for row in rows if include is None or row.get("name") in include]
+
+
+class ToolRegistryOverlay:
+    """An extension owns its tools and delegates every other decision unchanged."""
+    _extra_specs: dict[str, ToolSpec]
+
+    def __getattr__(self, name):
+        return getattr(self._delegate, name)
+
+    def get_spec(self, name):
+        return self._extra_specs[name] if name in self._extra_specs else self._delegate.get_spec(name)
+
+    def list_specs(self):
+        specs = {spec.name: spec for spec in self._delegate.list_specs()}
+        specs.update(self._extra_specs)
+        return sorted(specs.values(), key=lambda spec: spec.name)
+
+    def can_invoke_tool(self, name):
+        if name in self._extra_specs:
+            return True
+        predicate = getattr(self._delegate, "can_invoke_tool", None)
+        return bool(predicate(name)) if callable(predicate) else name in registry_tool_names(self._delegate)
+
+    def tool_definition_names(self):
+        return registry_tool_names(self._delegate).union(self._extra_specs)
+
+    def list_tool_definitions(self, *args, include=None, **kwargs):
+        owned = self._extra_specs.keys()
+        selected = owned if include is None else owned & set(include)
+        delegated = None if include is None else set(include).difference(owned)
+        rows = project_tool_definitions(self._delegate, delegated, *args, **kwargs)
+        result = {row["name"]: row for row in rows if row["name"] not in owned}
+        visible = set(result).union(selected)
+        result.update((name, tool_definition(self._extra_specs[name], visible)) for name in selected)
+        return [result[name] for name in sorted(result)]
+
+
 class ToolRegistry:
     def __init__(
         self,
@@ -4742,6 +5059,9 @@ class ToolRegistry:
         self._installed_plugins: set[str] = set()
         self._filesystem_allowed_roots = tuple(Path(root).resolve() for root in (filesystem_allowed_roots or ()))
         self._registry_revision = 0
+        # Only kernel-built registries may acquire local capabilities on reload.
+        self._access_builder = None
+        self._access_members: set[str] = set()
 
     def register(self, spec: ToolSpec, handler: ToolHandler) -> None:
         if spec.name in self._specs:
@@ -4770,33 +5090,17 @@ class ToolRegistry:
     def can_invoke_tool(self, name: str) -> bool:
         return str(name or "") in self._specs and str(name or "") in self._handlers
 
-    def list_tool_definitions(self) -> list[dict[str, object]]:
-        definitions: list[dict[str, object]] = []
-        registered_tool_names = set(self._specs).intersection(self._handlers)
-        for spec in self.list_specs():
-            if spec.name not in registered_tool_names:
-                continue
-            definition = {
-                "name": spec.name,
-                "description": spec.description,
-                "input_schema": getattr(spec, "input_schema", None)
-                or _default_input_schema_for_tool(spec.name),
-                "capability_tags": list(getattr(spec, "capability_tags", ()) or ()),
-                "side_effect_class": str(
-                    getattr(spec.side_effect_class, "value", spec.side_effect_class)
-                ),
-                "risk_level": str(getattr(spec.risk_level, "value", spec.risk_level)),
-                "requires_approval": bool(spec.requires_approval),
-            }
-            continuation_tools = [
-                str(name)
-                for name in (getattr(spec, "continuation_tools", ()) or ())
-                if str(name or "") in registered_tool_names and str(name or "") != spec.name
-            ]
-            if continuation_tools:
-                definition["continuation_tools"] = continuation_tools
-            definitions.append(definition)
-        return definitions
+    def tool_definition_names(self) -> set[str]:
+        names = self._specs.keys() & self._handlers.keys()
+        if type(self).can_invoke_tool is ToolRegistry.can_invoke_tool:
+            return names
+        return {name for name in names if self.can_invoke_tool(name)}
+
+    def list_tool_definitions(self, *, include=None) -> list[dict[str, object]]:
+        visible = self.tool_definition_names()
+        if include is not None:
+            visible.intersection_update(include)
+        return [tool_definition(self._specs[name], visible) for name in sorted(visible)]
 
     def filesystem_allowed_roots(self) -> tuple[Path, ...]:
         return self._filesystem_allowed_roots
@@ -4820,21 +5124,13 @@ class ToolRegistry:
     def is_plugin_installed(self, plugin_name: str) -> bool:
         return plugin_name in self._installed_plugins
 
-    @staticmethod
-    def _missing_required_schema_arguments(schema: dict[str, object], arguments: dict[str, object]) -> list[str]:
-        missing: list[str] = []
-        for raw_name in schema.get("required", ()) or ():
-            name = str(raw_name)
-            value = arguments.get(name)
-            if value is None or (isinstance(value, str) and not value.strip()):
-                missing.append(name)
-        return missing
-
     def _preflight_schema_result(self, spec: ToolSpec, invocation: ToolInvocation) -> ToolResult | None:
         schema = spec.input_schema or _default_input_schema_for_tool(spec.name)
         if not isinstance(schema, dict):
             return None
-        missing = self._missing_required_schema_arguments(schema, invocation.arguments or {})
+        from nullion.tool_repair_contract import missing_required_arguments
+
+        missing = missing_required_arguments(schema, invocation.arguments or {})
         if not missing:
             return None
         return ToolResult(
@@ -4859,7 +5155,8 @@ class ToolRegistry:
         return self._preflight_schema_result(self.get_spec(invocation.tool_name), invocation)
 
     def invoke(self, invocation: ToolInvocation) -> ToolResult:
-        invocation = replace(_with_resolved_virtual_workspace_paths(invocation), research_followup_metadata=None)
+        invocation = replace(_with_resolved_virtual_workspace_paths(invocation), research_followup_metadata=None,
+                             read_batch_reuse=None, read_batch_limit=None)
         handler = self._handlers.get(invocation.tool_name)
         if handler is None:
             raise KeyError(f"Unknown tool: {invocation.tool_name}")
@@ -4874,6 +5171,11 @@ class ToolRegistry:
         if tool_execution_cancelled():
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                 {"reason": "request_cancelled", "executed": False})
+        if spec.side_effect_class != ToolSideEffectClass.READ:
+            from nullion.cron_scheduler_state import owns_current_execution
+            if not owns_current_execution():
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                                  {"reason": "cron_execution_lease_lost", "executed": False})
         from nullion.research_budget import before_tool, after_tool
         research_result = before_tool(spec, invocation)
         if research_result is not None:
@@ -4883,6 +5185,7 @@ class ToolRegistry:
         metadata.pop('_native_unavailable_file_producer_formats',None)
         metadata.pop('_native_scheduled_source_artifact', None)
         metadata.pop('_native_research_observation', None)
+        metadata.pop('_native_scheduled_source_check', None)
         if ((invocation.flow_context or {}).get("scheduled_task_run") and result.status == "completed"
                 and (spec.source_artifact_only or spec.name == "file_download")):
             metadata['_native_scheduled_source_artifact'] = True
@@ -4926,6 +5229,10 @@ class ToolRegistry:
                                                "required": extension in required},
                 }
         after_tool(spec, invocation, result)
+        if context.get("scheduled_task_run") and context.get("artifact_focus_min_source_results"):
+            from nullion.scheduled_source_checks import record_source_check
+
+            record_source_check(spec, invocation, result)
         return result
 
     def register_cleanup_hook(self, hook: ToolCleanupHook, *, group: str | None = None,
@@ -4943,7 +5250,7 @@ class ToolRegistry:
         self,
         replacement: ToolRegistry,
         *,
-        tool_prefix: str,
+        tool_prefix: str | None = None,
         cleanup_group: str,
         plugin_names: Iterable[str] = (),
     ) -> None:
@@ -4953,10 +5260,19 @@ class ToolRegistry:
         family intact. Discover members from registered names rather than a
         second, potentially stale list of tools.
         """
-        if not tool_prefix or any(not name.startswith(tool_prefix) for name in replacement._specs):
-            raise ValueError("Replacement contains tools outside its registered family")
-        specs = {name: spec for name, spec in self._specs.items() if not name.startswith(tool_prefix)}
-        handlers = {name: handler for name, handler in self._handlers.items() if not name.startswith(tool_prefix)}
+        if cleanup_group == "runtime_access":
+            retired = self._access_members | {"web_fetch", "web_search"}
+            if self._access_builder is None and replacement._specs.keys() - {"web_fetch", "web_search"}:
+                raise ValueError("Cannot expand an injected registry with local tools")
+            self._access_members = set(replacement._specs)
+        else:
+            if not tool_prefix or any(not name.startswith(tool_prefix) for name in replacement._specs):
+                raise ValueError("Replacement contains tools outside its registered family")
+            # Browser image collection belongs to the web/file policy, even
+            # though it shares the navigation plugin's prefix.
+            retired = {name for name in self._specs if name.startswith(tool_prefix)} - self._access_members
+        specs = {name: spec for name, spec in self._specs.items() if name not in retired}
+        handlers = {name: handler for name, handler in self._handlers.items() if name not in retired}
         specs.update(replacement._specs)
         handlers.update(replacement._handlers)
         old_hooks = self._cleanup_hook_groups.get(cleanup_group, [])
@@ -5005,24 +5321,6 @@ def _load_sentinel_policy() -> SentinelPolicy:
         )
     except Exception:
         return SentinelPolicy()
-
-
-def _env_flag(name: str, *, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
-
-
-def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return max(minimum, value)
 
 
 def _connector_access_enabled() -> bool:
@@ -5220,26 +5518,19 @@ def _boundary_risk_score(fact: BoundaryFact) -> int:
 
 
 def _boundary_policy_principal_for_fact(principal_id: str, fact: BoundaryFact) -> str:
-    if fact.kind is BoundaryKind.FILESYSTEM_ACCESS:
-        return permission_scope_principal(principal_id)
-    return GLOBAL_PERMISSION_PRINCIPAL
+    return boundary_permission_principal(principal_id, fact.kind)
 
 
 def _matching_active_boundary_permits_for_invocation(store: RuntimeStore, invocation: "ToolInvocation"):
-    principal_ids = {
-        invocation.principal_id,
-        permission_scope_principal(invocation.principal_id),
-        GLOBAL_PERMISSION_PRINCIPAL,
-        OPERATOR_PERMISSION_PRINCIPAL,
-        *_LEGACY_GLOBAL_PERMISSION_PRINCIPALS,
-    }
     now = datetime.now(UTC)
     facts = extract_boundary_facts(invocation)
     if not facts:
         return []
     matched = {}
+    owners = {kind: permission_owner_candidates(invocation.principal_id, boundary_kind=kind)
+              for kind in {fact.kind for fact in facts}}
     for permit in store.list_boundary_permits():
-        if permit.principal_id not in principal_ids:
+        if permit.principal_id not in owners.get(permit.boundary_kind, ()):
             continue
         if not is_boundary_permit_active(permit, now=now):
             continue
@@ -6294,6 +6585,59 @@ def _build_archive_create_handler(
     return handler
 
 
+def pending_approval_owned_by(approval, invocation: ToolInvocation, *, store=None) -> bool:
+    """Pending decisions are request-owned. A granted policy can be shared separately."""
+    if getattr(approval, "requested_by", None) != invocation.principal_id:
+        return False
+    status = getattr(approval, "status", None)
+    if getattr(status, "value", status) != "pending":
+        return False
+    context = getattr(approval, "context", None) or {}
+    if not isinstance(context, Mapping):
+        return False
+    previous = context.get(FLOW_TRIGGER_CONTEXT_KEY) or {}
+    current = invocation.flow_context or {}
+    if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
+        return False
+    if any(previous.get(k) != current.get(k) for k in (
+            "conversation_id", "conversation_turn_id", "mission_id", "mission_step_id",
+            "delegated_task_id", "delegated_group_id", "scheduled_task_run", "cron_id", "scheduled_job_binding",
+            "scheduled_check_id", "scheduled_delivery_conversation_id")):
+        return False
+    lookup = getattr(store, "get_suspended_turn", None)
+    held = lookup(approval.approval_id) if callable(lookup) else None
+    if held is not None:
+        if held.conversation_id != current.get("conversation_id") or held.mission_id != current.get("mission_id"):
+            return False
+        return context.get("approval_invocation_id") == invocation.invocation_id
+    return True
+
+
+def pending_tool_approval_matches(approval, invocation: ToolInvocation, *, reviewed_email_files=None, store=None,
+                                  executor_matched=False) -> bool:
+    """A pending approval belongs to one principal and one reviewed action.
+
+    With ``executor_matched``, the executor named this approval after comparing
+    the real arguments, and the caller may only hold their masked copy.
+    """
+    if (getattr(approval, "action", None) != "use_tool"
+            or getattr(approval, "resource", None) != invocation.tool_name
+            or not pending_approval_owned_by(approval, invocation, store=store)):
+        return False
+    context = approval.context or {}
+    if (context.get("tool_name") not in (None, invocation.tool_name)
+            or context.get("tool_arguments") != redact_value(dict(invocation.arguments or {}))):
+        return False
+    if not executor_matched and not same_reviewed_arguments(context, invocation.tool_name, dict(invocation.arguments or {})):
+        return False
+    if invocation.tool_name != "email_send":
+        return True
+    if context.get("reviewed_email_files") != reviewed_email_files:
+        return False
+    return (not (invocation.flow_context or {}).get("scheduled_task_run")
+            or context.get("approval_invocation_id") == invocation.invocation_id)
+
+
 class ToolExecutor:
     def __init__(
         self,
@@ -6318,7 +6662,11 @@ class ToolExecutor:
             "capsule_id": invocation.capsule_id,
             **payload,
         }
-        self._store.add_event(make_event(event_type, invocation.principal_id, details))
+        from nullion.latency_tracing import keeps_detailed_records
+
+        # The audit list always has the detected address, also when no outcome follows.
+        if event_type != "tool.egress.detected" or keeps_detailed_records():
+            self._store.add_event(make_event(event_type, invocation.principal_id, details))
         self._store.add_audit_record(make_audit_record(event_type, invocation.principal_id, details))
 
     def _record_detected_egress_attempts(self, invocation: ToolInvocation, egress_attempts: list[dict[str, object]]) -> None:
@@ -6370,11 +6718,15 @@ class ToolExecutor:
         )
 
     def _claim_exact_approval(self, invocation: ToolInvocation, approval_id: str, *, already_used_error: str) -> ToolResult | None:
-        from nullion.approval_resume import NativeApprovalClaimBusy, claim_approved_tool_use
+        from nullion.approval_resume import NativeApprovalClaimBusy, StaleScheduledApproval, claim_approved_tool_use
 
         try:
             if claim_approved_tool_use(self._store, approval_id):
                 return None
+        except StaleScheduledApproval as error:
+            reason = "scheduled_approval_stale"
+            return self._deny_invocation(invocation, reason=reason, error=str(error),
+                                         output={"reason": reason, "executed": False})
         except NativeApprovalClaimBusy as error:
             reason = "approval_execution_claim_busy"
             return self._deny_invocation(invocation, reason=reason, error=str(error),
@@ -6414,11 +6766,11 @@ class ToolExecutor:
         raw_command = invocation.arguments.get("command")
         if not isinstance(raw_command, str) or not raw_command.strip():
             return []
-        execution_cwd = _terminal_execution_cwd_from_registry(self._registry)
+        execution_cwd = _terminal_execution_cwd_from_registry(self._registry, invocation.principal_id)
         targets = _terminal_delete_targets_for_invocation(invocation, execution_cwd=execution_cwd)
         if not targets:
             return []
-        permission = _terminal_destructive_permission(raw_command, targets)
+        permission = _terminal_destructive_permission(raw_command, targets, invocation.arguments)
         principal_ids = _tool_grant_principal_candidates(invocation.principal_id)
         grants = []
         for grant in self._store.list_permission_grants():
@@ -6444,8 +6796,27 @@ class ToolExecutor:
             except Exception:
                 logger.debug("Could not revoke consumed terminal destructive approval grant", exc_info=True)
 
-    def _matching_exact_tool_review_grants(self, invocation: ToolInvocation):
-        current_arguments = redact_value(dict(invocation.arguments or {}))
+    def _revoke_superseded_terminal_destructive_grants(self, invocation: ToolInvocation, *, command: str) -> None:
+        """A new review of a delete ends any unused approval of another version of it.
+
+        Otherwise the earlier approval could run later without asking, even
+        after the user denied the newer card.
+        """
+        principal_ids = _tool_grant_principal_candidates(invocation.principal_id)
+        for grant in self._store.list_permission_grants():
+            if (grant.principal_id not in principal_ids
+                    or not grant.permission.startswith(TERMINAL_DESTRUCTIVE_PERMISSION_PREFIX)
+                    or not is_permission_grant_active(grant)):
+                continue
+            approval = self._store.get_approval_request(grant.approval_id)
+            context = approval.context if approval is not None and isinstance(approval.context, dict) else {}
+            if context.get("command") == command:
+                self._store.add_permission_grant(revoke_permission_grant_record(
+                    grant, revoked_by="runtime", revoked_at=datetime.now(UTC),
+                    reason="A newer review replaced this terminal destructive action approval."))
+
+    def _matching_exact_tool_review_grants(self, invocation: ToolInvocation, *, require_bound_invocation: bool = False):
+        current_arguments = dict(invocation.arguments or {})
         matching_approval_ids: set[str] = set()
         for approval in self._store.list_approval_requests():
             if getattr(getattr(approval, "status", None), "value", getattr(approval, "status", "")) != "approved":
@@ -6460,9 +6831,9 @@ class ToolExecutor:
                 continue
             bound_id = context.get("approval_invocation_id")
             demands_same_invocation = context.get("decision_mode") != "always" or invocation.tool_name == "email_send"
-            if demands_same_invocation and bound_id and bound_id != invocation.invocation_id:
+            if (require_bound_invocation or (demands_same_invocation and bound_id)) and bound_id != invocation.invocation_id:
                 continue
-            if context.get("tool_arguments") == current_arguments:
+            if same_reviewed_arguments(context, invocation.tool_name, current_arguments):
                 matching_approval_ids.add(approval.approval_id)
         if not matching_approval_ids:
             return []
@@ -6481,30 +6852,16 @@ class ToolExecutor:
         return grants
 
     def _find_pending_tool_approval(self, invocation: ToolInvocation, *, reviewed_email_files=None):
-        current_arguments = redact_value(dict(invocation.arguments or {}))
-        for approval in self._store.list_approval_requests():
-            if approval.status.value != "pending" or approval.requested_by != invocation.principal_id:
-                continue
-            if approval.action != "use_tool" or approval.resource != invocation.tool_name:
-                continue
-            context = approval.context or {}
-            if context.get("tool_arguments") != current_arguments:
-                continue
-            if invocation.tool_name == "email_send" and context.get("reviewed_email_files") != reviewed_email_files:
-                continue
-            return approval
-        return None
+        return next((row for row in self._store.list_approval_requests()
+                     if pending_tool_approval_matches(row, invocation, reviewed_email_files=reviewed_email_files, store=self._store)), None)
 
     def _find_pending_boundary_policy_approval(self, invocation: ToolInvocation, *, context: dict[str, object]):
         target = context.get("target")
         if not isinstance(target, str) or not target:
             return None
-        requested_workspace = permission_scope_principal(invocation.principal_id)
         requested_key = _boundary_approval_match_key(context=context, fallback_target=target)
         for approval in self._store.list_approval_requests():
-            if approval.status.value != "pending":
-                continue
-            if permission_scope_principal(approval.requested_by) != requested_workspace:
+            if not pending_approval_owned_by(approval, invocation, store=self._store):
                 continue
             if approval.request_kind != "boundary_policy":
                 continue
@@ -6525,9 +6882,7 @@ class ToolExecutor:
         if not isinstance(token, str) or not token:
             return None
         for approval in self._store.list_approval_requests():
-            if approval.status.value != "pending":
-                continue
-            if approval.requested_by != invocation.principal_id:
+            if not pending_approval_owned_by(approval, invocation, store=self._store):
                 continue
             if approval.request_kind != TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND:
                 continue
@@ -6564,6 +6919,7 @@ class ToolExecutor:
                 flow_kind="terminal_destructive_action",
             ),
         }
+        self._revoke_superseded_terminal_destructive_grants(invocation, command=command)
         existing = self._find_pending_terminal_destructive_approval(invocation, context=approval_context)
         if existing is not None:
             refreshed = _refresh_pending_approval_request(
@@ -6589,7 +6945,7 @@ class ToolExecutor:
         raw_command = invocation.arguments.get("command")
         if not isinstance(raw_command, str) or not raw_command.strip():
             return None
-        execution_cwd = _terminal_execution_cwd_from_registry(self._registry)
+        execution_cwd = _terminal_execution_cwd_from_registry(self._registry, invocation.principal_id)
         targets = _terminal_delete_targets_for_invocation(invocation, execution_cwd=execution_cwd)
         if not targets:
             return None
@@ -6613,7 +6969,24 @@ class ToolExecutor:
             },
         )
 
-    def _ensure_tool_approval_request(self, invocation: ToolInvocation, *, reviewed_email_files=None, reviewed_html=None):
+    def _approval_target(self, invocation: ToolInvocation) -> dict[str, object] | ToolResult | None:
+        """Read the record a new card would name. Saved permissions never reach this lookup."""
+        review = self._registry.get_spec(invocation.tool_name).approval_target_review
+        if review is None or self._find_pending_tool_approval(invocation) is not None:
+            return None
+        for fact in extract_boundary_facts(invocation):
+            if fact.kind is not BoundaryKind.ACCOUNT_ACCESS:
+                continue
+            principal = _boundary_policy_principal_for_fact(invocation.principal_id, fact)
+            if evaluate_boundary_request(
+                BoundaryPolicyRequest(principal_id=principal, boundary=fact),
+                rules=self._boundary_rules_for_fact(invocation, fact=fact),
+            ) is PolicyDecision.DENY:
+                return self._boundary_refusal(invocation, fact, PolicyDecision.DENY)
+        return review(invocation)
+
+    def _ensure_tool_approval_request(self, invocation: ToolInvocation, *, reviewed_email_files=None, reviewed_html=None,
+                                      approval_target=None):
         existing = self._find_pending_tool_approval(invocation, reviewed_email_files=reviewed_email_files)
         if existing is not None:
             return existing
@@ -6625,7 +6998,6 @@ class ToolExecutor:
             workspace_id = workspace_id_for_principal(invocation.principal_id)
         except Exception:
             pass
-        tool_arguments = redact_value(dict(invocation.arguments or {}))
         approval_context = {
             "workspace_id": workspace_id,
             FLOW_TRIGGER_CONTEXT_KEY: dict(invocation.flow_context)
@@ -6642,9 +7014,11 @@ class ToolExecutor:
             "tool_side_effect_class": str(getattr(spec.side_effect_class, "value", spec.side_effect_class)),
             "requires_approval": spec.requires_approval,
             "tool_permission_scope": spec.permission_scope,
-            "tool_arguments": tool_arguments,
+            **reviewed_arguments_context(invocation.tool_name, invocation.arguments, salt=invocation.invocation_id),
             "approval_invocation_id": invocation.invocation_id,
         }
+        if approval_target:
+            approval_context["approval_target"] = redact_value(approval_target)
         if invocation.tool_name == "delete_cron":
             from nullion.crons import get_cron
 
@@ -6680,6 +7054,7 @@ class ToolExecutor:
         approval_context = {
             **context,
             "workspace_id": workspace_id,
+            "approval_invocation_id": invocation.invocation_id,
             FLOW_TRIGGER_CONTEXT_KEY: dict(invocation.flow_context)
             if isinstance(invocation.flow_context, dict)
             else build_trigger_flow_context(
@@ -6692,7 +7067,9 @@ class ToolExecutor:
         if invocation.tool_name == "email_send":
             # Boundary approvals must carry the reviewed email draft so a later
             # account pause cannot render an empty send-review card.
-            approval_context.setdefault("tool_arguments", redact_value(dict(invocation.arguments or {})))
+            for key, value in reviewed_arguments_context(
+                    invocation.tool_name, invocation.arguments, salt=invocation.invocation_id).items():
+                approval_context.setdefault(key, value)
             preview_path = _email_html_preview_path_for_invocation(invocation)
             if preview_path:
                 approval_context["html_preview_path"] = preview_path
@@ -6713,21 +7090,9 @@ class ToolExecutor:
 
     def _boundary_rules_for_fact(self, invocation: ToolInvocation, *, fact) -> list[BoundaryPolicyRule]:
         policy_principal = _boundary_policy_principal_for_fact(invocation.principal_id, fact)
-        principal_ids = {
-            invocation.principal_id,
-            policy_principal,
-            permission_scope_principal(invocation.principal_id),
-            GLOBAL_PERMISSION_PRINCIPAL,
-            OPERATOR_PERMISSION_PRINCIPAL,
-            *_LEGACY_GLOBAL_PERMISSION_PRINCIPALS,
-        }
-        rules = [
-            replace(rule, principal_id=policy_principal)
-            if rule.principal_id in {OPERATOR_PERMISSION_PRINCIPAL, *_LEGACY_GLOBAL_PERMISSION_PRINCIPALS}
-            else rule
-            for rule in self._store.list_boundary_policy_rules()
-            if rule.principal_id in principal_ids and rule.kind is fact.kind
-        ]
+        principal_ids = permission_owner_candidates(invocation.principal_id, boundary_kind=fact.kind)
+        rules = list(boundary_rules_for_principal(
+            self._store.list_boundary_policy_rules(), invocation.principal_id, fact.kind))
         now = datetime.now(UTC)
         for permit in self._store.list_boundary_permits():
             if permit.principal_id not in principal_ids:
@@ -6764,7 +7129,7 @@ class ToolExecutor:
 
     def _filesystem_boundary_roots(self, principal_id: str | None = None) -> tuple[Path, ...]:
         return tuple(dict.fromkeys((
-            *self._registry.filesystem_allowed_roots(),
+            *_filesystem_roots_for_principal(principal_id, self._registry.filesystem_allowed_roots()),
             *_principal_workspace_file_roots(principal_id),
         )))
 
@@ -6928,14 +7293,75 @@ class ToolExecutor:
                 return denial
         return None
 
-    def _media_filesystem_boundary_decision(self, fact) -> PolicyDecision | None:
+    def _media_filesystem_boundary_decision(self, fact, principal_id: str | None = None) -> PolicyDecision | None:
         try:
             spec = self._registry.get_spec(fact.tool_name)
         except KeyError:
             return None
         if spec.filesystem_boundary_policy != _FILESYSTEM_BOUNDARY_TRUSTED_ROOTS_ONLY:
             return None
-        return PolicyDecision.ALLOW if self._filesystem_boundary_allowed(fact.target) else PolicyDecision.DENY
+        return PolicyDecision.ALLOW if self._filesystem_boundary_allowed(
+            fact.target, principal_id=principal_id) else PolicyDecision.DENY
+
+    def _network_decision(self, invocation, fact):
+        request = BoundaryPolicyRequest(
+            principal_id=_boundary_policy_principal_for_fact(invocation.principal_id, fact), boundary=fact)
+        return evaluate_boundary_request(request, rules=self._boundary_rules_for_fact(invocation, fact=fact))
+
+    def _bind_search_provider(self, invocation, spec):
+        from nullion.tool_boundaries import search_boundary_fact
+
+        from nullion.public_search_batch import skipped_search_provider
+
+        skipped = skipped_search_provider(invocation, spec.search_billing_provider)
+        decisions = {}
+        lock = threading.Lock()
+
+        def allowed(endpoint):
+            if endpoint == spec.search_endpoint:
+                return True
+            with lock:
+                if endpoint not in decisions:
+                    fact = search_boundary_fact(endpoint)
+                    decisions[endpoint] = self._sentinel_policy.decision_for_risk(
+                        _boundary_risk_score(fact), baseline=self._network_decision(invocation, fact))
+                return decisions[endpoint] is PolicyDecision.ALLOW
+
+        return replace(invocation, search_endpoint=spec.search_endpoint, search_decisions=decisions,
+                       search_skipped_provider=skipped,
+                       search_destination_allowed=allowed)
+
+    def _settle_boundary_permits(self, invocation):
+        active_permits = _matching_active_boundary_permits_for_invocation(self._store, invocation)
+        _record_wildcard_boundary_permit_accesses(self._store, invocation, active_permits)
+        for permit in active_permits:
+            if permit.uses_remaining <= 0:
+                continue
+            self._store.add_boundary_permit(consume_boundary_permit_record(permit))
+
+    def _finish_search(self, invocation, result, egress_attempts):
+        # Query workers share the parent permit. Charge only contacted destinations
+        # and leave successful siblings intact when another engine was unavailable.
+        from nullion.tool_boundaries import search_boundary_fact
+
+        allowed = [url for url, decision in invocation.search_decisions.items() if decision is PolicyDecision.ALLOW]
+        extra = [_serialize_boundary_fact(search_boundary_fact(url)) for url in allowed]
+        if extra:
+            self._record_detected_egress_attempts(invocation, extra)
+            egress_attempts.extend(extra)
+        if (result.status == "failed" and result.output.get("reason") == "web_search_failed"
+                and not allowed and not tool_execution_cancelled()):
+            for decision in (PolicyDecision.REQUIRE_APPROVAL, PolicyDecision.DENY):
+                for url, state in invocation.search_decisions.items():
+                    if state is decision:
+                        refusal = self._boundary_refusal(invocation, search_boundary_fact(url), decision)
+                        if refusal:
+                            for outcome in result.output.get("query_outcomes") or (result.output,):
+                                if reason := outcome.get("provider_status"):
+                                    refusal.output.update(provider_status=reason, provider=outcome["provider"])
+                                    break
+                        return refusal or result
+        return result
 
     def _preflight_boundary_policy_result(self, invocation: ToolInvocation, *, files_only: bool = False):
         facts = extract_boundary_facts(invocation)
@@ -6976,8 +7402,7 @@ class ToolExecutor:
                 continue
             policy_principal = _boundary_policy_principal_for_fact(invocation.principal_id, fact)
             if fact.kind is BoundaryKind.OUTBOUND_NETWORK:
-                request = BoundaryPolicyRequest(principal_id=policy_principal, boundary=fact)
-                decision = evaluate_boundary_request(request, rules=self._boundary_rules_for_fact(invocation, fact=fact))
+                decision = self._network_decision(invocation, fact)
             elif fact.kind is BoundaryKind.FILESYSTEM_ACCESS:
                 helper_artifact_denial = self._scheduled_task_terminal_helper_artifact_denial(invocation, fact)
                 if helper_artifact_denial is not None:
@@ -6991,7 +7416,7 @@ class ToolExecutor:
                 if scheduled_terminal_denial is not None:
                     return scheduled_terminal_denial
                 rules = self._boundary_rules_for_fact(invocation, fact=fact)
-                media_decision = self._media_filesystem_boundary_decision(fact)
+                media_decision = self._media_filesystem_boundary_decision(fact, invocation.principal_id)
                 if media_decision == PolicyDecision.ALLOW:
                     # File is within trusted roots — fast-path allow without rule lookup.
                     decision = media_decision
@@ -7012,7 +7437,8 @@ class ToolExecutor:
                         # and no explicit grant — hard deny (no approval flow).
                         decision = PolicyDecision.DENY
                     else:
-                        decision = PolicyDecision.ALLOW if self._filesystem_boundary_allowed(fact.target) else PolicyDecision.REQUIRE_APPROVAL
+                        decision = PolicyDecision.ALLOW if self._filesystem_boundary_allowed(
+                            fact.target, principal_id=invocation.principal_id) else PolicyDecision.REQUIRE_APPROVAL
             elif fact.kind is BoundaryKind.ACCOUNT_ACCESS:
                 rules = self._boundary_rules_for_fact(invocation, fact=fact)
                 if rules:
@@ -7026,32 +7452,59 @@ class ToolExecutor:
             decision = self._sentinel_policy.decision_for_risk(_boundary_risk_score(fact), baseline=decision)
             if decision is PolicyDecision.ALLOW:
                 continue
-            if decision is PolicyDecision.REQUIRE_APPROVAL:
-                context = _boundary_approval_context_from_fact(fact)
-                if context is None:
-                    continue
-                approval = self._ensure_boundary_policy_approval_request(invocation, context=context)
-                if approval is None:
-                    continue
-                approval_context = approval.context if isinstance(approval.context, dict) else context
-                return self._deny_invocation(
-                    invocation,
-                    reason="approval_required",
-                    error=f"Approval required for {fact.kind.value.replace('_', ' ')} boundary policy",
-                    output={
-                        **approval_context,
-                        "reason": "approval_required",
-                        "requires_approval": True,
-                        "approval_id": approval.approval_id,
-                    },
-                )
+            if refusal := self._boundary_refusal(invocation, fact, decision):
+                return refusal
+        return None
+
+    def runs_without_asking(self, invocation: ToolInvocation) -> bool:
+        """Whether saved permission already covers this read. Creates and uses up nothing.
+
+        A one-time permit does not count: two reads at once could both spend it.
+        Keep this in step with `_preflight_boundary_policy_result`, which decides.
+        Where they differ, this may only answer False: the read then runs alone.
+        """
+        if self._sentinel_policy.mode.value == "ask_all":
+            return False
+        for fact in extract_boundary_facts(invocation):
+            if fact.kind not in {BoundaryKind.ACCOUNT_ACCESS, BoundaryKind.OUTBOUND_NETWORK}:
+                return False
+            rules = [rule for rule in self._boundary_rules_for_fact(invocation, fact=fact)
+                     if rule.reason != "boundary_permit"]
+            decision = evaluate_boundary_request(BoundaryPolicyRequest(
+                principal_id=_boundary_policy_principal_for_fact(invocation.principal_id, fact), boundary=fact), rules=rules)
+            if self._sentinel_policy.decision_for_risk(
+                    _boundary_risk_score(fact), baseline=decision) is not PolicyDecision.ALLOW:
+                return False
+        return True
+
+    def _boundary_refusal(self, invocation, fact, decision):
+        if decision is PolicyDecision.REQUIRE_APPROVAL:
+            if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
+                return self._scheduled_alert_read_permission_required(invocation)
+            context = _boundary_approval_context_from_fact(fact)
+            if context is None:
+                return None
+            approval = self._ensure_boundary_policy_approval_request(invocation, context=context)
+            if approval is None:
+                return None
+            approval_context = approval.context if isinstance(approval.context, dict) else context
             return self._deny_invocation(
                 invocation,
-                reason="boundary_denied",
-                error=f"Boundary denied for tool: {invocation.tool_name}",
-                output={"reason": "boundary_denied", "target": fact.target, "boundary_kind": fact.kind.value},
+                reason="approval_required",
+                error=f"Approval required for {fact.kind.value.replace('_', ' ')} boundary policy",
+                output={
+                    **approval_context,
+                    "reason": "approval_required",
+                    "requires_approval": True,
+                    "approval_id": approval.approval_id,
+                },
             )
-        return None
+        return self._deny_invocation(
+            invocation,
+            reason="boundary_denied",
+            error=f"Boundary denied for tool: {invocation.tool_name}",
+            output={"reason": "boundary_denied", "target": fact.target, "boundary_kind": fact.kind.value},
+        )
 
     def _with_trusted_filesystem_selectors(self, invocation: ToolInvocation) -> ToolInvocation:
         selectors = list(invocation.trusted_filesystem_selectors)
@@ -7102,6 +7555,8 @@ class ToolExecutor:
         context = _outbound_network_approval_context_from_result(result)
         if context is None:
             return result
+        if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
+            return self._scheduled_alert_read_permission_required(invocation)
         approval = self._ensure_boundary_policy_approval_request(invocation, context=context)
         if approval is None:
             return result
@@ -7118,6 +7573,11 @@ class ToolExecutor:
             },
             error="Approval required for outbound network boundary policy",
         )
+
+    def _scheduled_alert_read_permission_required(self, invocation: ToolInvocation) -> ToolResult:
+        return self._deny_invocation(invocation, reason="scheduled_alert_page_permission_required",
+            error="The next source page requires additional permission.",
+            output={"reason": "scheduled_alert_page_permission_required", "executed": False})
 
     def _record_prompt_injection_scan(self, invocation: ToolInvocation, result: ToolResult) -> None:
         if result.status != "completed":
@@ -7164,7 +7624,7 @@ class ToolExecutor:
             )
 
         shell_failure = (_terminal_shell_preflight_failure(invocation,
-            execution_cwd=_terminal_execution_cwd_from_registry(self._registry))
+            execution_cwd=_terminal_execution_cwd_from_registry(self._registry, invocation.principal_id))
             if invocation.tool_name == "terminal_exec" else None)
         if shell_failure is not None:
             return self._deny_invocation(invocation, reason=str(shell_failure["reason"]),
@@ -7185,6 +7645,8 @@ class ToolExecutor:
             return destructive_terminal_approval
 
         spec = self._registry.get_spec(invocation.tool_name)
+        if invocation.tool_name == "web_search":
+            invocation = self._bind_search_provider(invocation, spec)
 
         tool_decision = (
             self._sentinel_policy.decision_for_risk(
@@ -7195,12 +7657,24 @@ class ToolExecutor:
             and not spec.handler_managed_approval
             else PolicyDecision.ALLOW
         )
-        exact_grants = (self._matching_exact_tool_review_grants(invocation)
-                        if tool_decision is PolicyDecision.REQUIRE_APPROVAL or invocation.tool_name == "email_send"
-                        else [])
+        exact_delete_approval_id = None
+        if invocation.tool_name == "delete_cron":
+            exact_delete_approval_id = (invocation.flow_context or {}).get("_exact_delete_resume_approval_id")
+        exact_grants = (self._matching_exact_tool_review_grants(
+                            invocation, require_bound_invocation=bool(exact_delete_approval_id))
+                        if exact_delete_approval_id or tool_decision is PolicyDecision.REQUIRE_APPROVAL
+                        or invocation.tool_name == "email_send" else [])
+        if exact_delete_approval_id:
+            exact_grants = [grant for grant in exact_grants if grant.approval_id == exact_delete_approval_id]
+            if not exact_grants:
+                return self._deny_invocation(invocation, reason="approval_no_longer_active",
+                    error="The delete approval is no longer active. Review the request again.",
+                    output={"reason": "approval_no_longer_active"})
         if (tool_decision is PolicyDecision.REQUIRE_APPROVAL or invocation.tool_name == "email_send") and not (
             exact_grants or destructive_grants or self._has_required_tool_grant(invocation)
         ):
+            if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
+                return self._scheduled_alert_read_permission_required(invocation)
             review_files = review_html = None
             if invocation.tool_name == "email_send":
                 permitted = self._with_trusted_filesystem_selectors(invocation)
@@ -7221,8 +7695,11 @@ class ToolExecutor:
                     return self._deny_invocation(invocation, reason="email_source_encoding_invalid",
                         error="The HTML source could not be decoded. Save it as UTF-8 and request a fresh draft.",
                         output={"reason": "email_source_encoding_invalid"})
+            approval_target = self._approval_target(invocation)
+            if isinstance(approval_target, ToolResult):
+                return approval_target
             approval = self._ensure_tool_approval_request(invocation, reviewed_email_files=review_files,
-                reviewed_html=review_html)
+                reviewed_html=review_html, approval_target=approval_target)
             approval_context = approval.context if isinstance(approval.context, dict) else {}
             return self._deny_invocation(
                 invocation,
@@ -7255,11 +7732,17 @@ class ToolExecutor:
                         error="The files in this draft were not reviewed. The email was not sent. Request a fresh draft.",
                         output={"reason": "email_source_not_reviewed"})
                 invocation = replace(invocation, reviewed_email_files=reviewed_files)
-            if invocation.tool_name == "email_send" or context.get("decision_mode") != "always":
+            if exact_delete_approval_id or invocation.tool_name == "email_send" or context.get("decision_mode") != "always":
                 claim_denied = self._claim_exact_approval(invocation, approved.approval_id,
                     already_used_error="This approval was already used. The action will not run again.")
                 if claim_denied is not None:
                     return claim_denied
+                if exact_delete_approval_id:
+                    grant = self._store.get_permission_grant(exact_grants[0].grant_id)
+                    if grant is None or not is_permission_grant_active(grant):
+                        return self._deny_invocation(invocation, reason="approval_no_longer_active",
+                            error="The delete approval is no longer active. Review the request again.",
+                            output={"reason": "approval_no_longer_active"})
 
         if destructive_grants:
             review = destructive_grants[0]
@@ -7283,7 +7766,12 @@ class ToolExecutor:
             "capsule_id": invocation.capsule_id,
             "status": "started",
         }
-        self._store.add_event(make_event("tool.invocation.started", invocation.principal_id, details))
+        # The audit list always has this step. The event list repeats it only for detailed logging,
+        # or for an action: if Nullion stops halfway, its start is the only trace.
+        from nullion.latency_tracing import keeps_detailed_records
+
+        if spec.side_effect_class is not ToolSideEffectClass.READ or keeps_detailed_records():
+            self._store.add_event(make_event("tool.invocation.started", invocation.principal_id, details))
         self._store.add_audit_record(make_audit_record("tool.invocation.started", invocation.principal_id, details))
 
         started_at = perf_counter()
@@ -7304,6 +7792,10 @@ class ToolExecutor:
         calendar_observation = getattr(result, "calendar_memory", None)
         result = normalize_tool_result(result)
         result = _with_default_action_receipt(spec=spec, invocation=invocation, result=result)
+        if exact_grants and invocation.tool_name == "email_send":
+            from nullion.approval_resume import settle_scheduled_action
+
+            settle_scheduled_action(self._store, approved, result)
         if calendar_observation is not None:
             scheduled_read = invocation.tool_name == "calendar_list" and (invocation.flow_context or {}).get("scheduled_task_run")
             if (result.status == "completed" and not scheduled_read
@@ -7325,15 +7817,14 @@ class ToolExecutor:
                         grant, revoked_by="runtime", revoked_at=datetime.now(UTC),
                         reason="Reviewed saved tool execution consumed.",
                     ))
+        if invocation.search_decisions:
+            # A provider already received the query even if the fallback now needs consent.
+            self._settle_boundary_permits(invocation)
+            result = self._finish_search(invocation, result, egress_attempts)
         self._record_egress_outcome(invocation, result, egress_attempts)
         result = self._rewrite_network_denied_result_as_boundary_approval_required(invocation, result)
-        if invocation.tool_name != "terminal_exec" and result.status != "denied":
-            active_permits = _matching_active_boundary_permits_for_invocation(self._store, invocation)
-            _record_wildcard_boundary_permit_accesses(self._store, invocation, active_permits)
-            for permit in active_permits:
-                if permit.uses_remaining <= 0:
-                    continue
-                self._store.add_boundary_permit(consume_boundary_permit_record(permit))
+        if not invocation.search_decisions and invocation.tool_name != "terminal_exec" and result.status != "denied":
+            self._settle_boundary_permits(invocation)
         self._record_prompt_injection_scan(invocation, result)
         completed_details = {
             "invocation_id": result.invocation_id,
@@ -7738,7 +8229,7 @@ def _build_file_read_handler(
             return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
                 "path": str(path), "type": "pdf", "media_type": media_type, "content": content,
                 **({"logical_content": logical_content} if logical_content != content else {}),
-                "page_count": page_count, "truncated": truncated, "extraction_method": "pypdf"})
+                "page_count": page_count, "truncated": truncated, "extraction_method": "pypdfium2"})
 
         if media_type.startswith("image/") and path.suffix.lower() != ".svg":
             try:
@@ -7762,6 +8253,18 @@ def _build_file_read_handler(
         try:
             content = path.read_text(encoding="utf-8")
         except FileNotFoundError:
+            flow = invocation.flow_context or {}
+            state_file = flow.get("scheduled_report_state_path")
+            if flow.get("scheduled_task_run") is True and isinstance(state_file, str):
+                from nullion.workspace_storage import workspace_storage_roots_for_principal
+
+                workspace = workspace_storage_roots_for_principal(invocation.principal_id, create=False)
+                target = workspace.root / state_file.removeprefix("/workspace/")
+                if (path == target and target.suffix == ".json" and target.is_relative_to(workspace.files)
+                        and not target.is_symlink()):
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+                        "state_file": state_file, "state_status": "absent", "content_available": False,
+                    })
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
@@ -7838,9 +8341,26 @@ def _build_file_write_handler(
                 error="File access requires workspace_root or allowed_roots",
             )
 
+        flow_context = invocation.flow_context or {}
         path = Path(raw_path).expanduser().resolve()
+        state_file = flow_context.get("scheduled_report_state_path")
+        scheduled_state = False
+        if flow_context.get("scheduled_task_run") is True and isinstance(state_file, str):
+            from nullion.workspace_storage import workspace_storage_roots_for_principal
+
+            workspace = workspace_storage_roots_for_principal(invocation.principal_id, create=False)
+            target = workspace.root / state_file.removeprefix("/workspace/")
+            resolved_target = target.resolve()
+            if raw_path == state_file or path == resolved_target:
+                if (resolved_target != target or target.suffix != ".json"
+                        or not target.is_relative_to(workspace.files)
+                        or flow_context.get("_require_new_artifact_path") is True):
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                        {"reason": "unsafe_scheduled_state_path", "executed": False},
+                        "The scheduled state path could not be written safely.")
+                path, scheduled_state = target, True
         existing_file = path.is_file()
-        if _file_write_artifact_path_should_use_workspace_artifacts(
+        if not scheduled_state and _file_write_artifact_path_should_use_workspace_artifacts(
             path,
             principal_id=invocation.principal_id,
             effective_roots=effective_roots,
@@ -7861,6 +8381,33 @@ def _build_file_write_handler(
                 output={},
                 error=f"Path is outside workspace root: {path}",
             )
+        if scheduled_state:
+            try:
+                json.loads(raw_content)
+            except ValueError:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                    {"reason": "invalid_scheduled_state_json", "executed": False},
+                    "The scheduled state file requires valid JSON.")
+            staged = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as handle:
+                    staged = Path(handle.name)
+                    handle.write(raw_content)
+                staged.replace(path)
+            except OSError as error:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, str(error))
+            finally:
+                if staged is not None:
+                    try:
+                        staged.unlink(missing_ok=True)
+                    except OSError:
+                        logger.debug("Unable to clean up staged report state", exc_info=True)
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "completed",
+                {"state_file": state_file, "bytes_written": len(raw_content.encode("utf-8")),
+                 "action_receipt": _action_receipt(action="file_write", object_type="scheduled_state",
+                     object_id=state_file, object_name="Scheduled report state", summary="Saved scheduled report state.")})
+
         if path.suffix.lower() in _TEXT_FILE_WRITE_BLOCKED_EXTENSIONS:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -7877,7 +8424,6 @@ def _build_file_write_handler(
         # enforcement remains at the execution boundary for generated code.
         placeholder_errors = (_text_artifact_placeholder_url_errors(raw_content)
                               if path.suffix.lower() in {".html", ".htm", ".md", ".txt", ".csv", ".tsv", ".svg"} else [])
-        flow_context = invocation.flow_context or {}
         observed_urls = flow_context.get('_native_observed_reference_urls', ())
         placeholder_errors = [url for url in placeholder_errors if url not in observed_urls]
         draft_citation_warning = (
@@ -7917,14 +8463,8 @@ def _build_file_write_handler(
                 trusted_filesystem_selectors=invocation.trusted_filesystem_selectors,
             )
         if path.suffix.lower() in {".html", ".htm"} and disallow_html_data_images:
-            parser = _HtmlImageSrcParser()
-            try:
-                parser.feed(content)
-                parser.close()
-            except Exception:
-                parser.sources = []
             data_image_sources = [
-                source for source in parser.sources if source.strip().lower().startswith("data:image/")
+                source for source in html_image_sources(content) if source.lower().startswith("data:image/")
             ]
             if data_image_sources:
                 return ToolResult(
@@ -7977,6 +8517,7 @@ def _build_file_write_handler(
                     output={
                         "path": str(path),
                         "reason": "incomplete_html_document",
+                        "executed": False,
                         "missing_document_parts": missing_document_parts,
                     },
                     error=(
@@ -7984,34 +8525,8 @@ def _build_file_write_handler(
                         "opening and closing tags before treating it as a deliverable artifact."
                     ),
                 )
-        required_content_tokens = _flow_context_required_artifact_content_tokens(
-            invocation.flow_context,
-            path.suffix.lower(),
-        )
-        if required_content_tokens:
-            from nullion.artifact_validation import missing_required_artifact_content_tokens
-
-            missing_content_tokens = missing_required_artifact_content_tokens(
-                content,
-                suffix=path.suffix.lower(),
-                required_tokens=required_content_tokens,
-            )
-            if missing_content_tokens:
-                return ToolResult(
-                    invocation_id=invocation.invocation_id,
-                    tool_name=invocation.tool_name,
-                    status="failed",
-                    output={
-                        "path": str(path),
-                        "reason": "artifact_required_content_missing",
-                        "missing_required_content_tokens": list(missing_content_tokens),
-                        "required_content_token_count": len(required_content_tokens),
-                    },
-                    error=(
-                        "The artifact is incomplete because required structured content keys are missing. "
-                        "Include every missing key in the visible artifact content before delivery."
-                    ),
-                )
+        if failure := _check_required_content_before_write(invocation, path, content):
+            return failure
         from nullion.artifact_evidence import self_contained_html_svg_count, html_svg_media_summary
         if (
             path.suffix.lower() in {".html", ".htm"}
@@ -8037,7 +8552,7 @@ def _build_file_write_handler(
             )
 
         path.parent.mkdir(parents=True, exist_ok=True)
-        binary_image_decoded = False
+        binary_image_bytes = None
         image_suffix = path.suffix.lower()
         if image_suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
             candidate = content.strip()
@@ -8050,15 +8565,25 @@ def _build_file_write_handler(
                 except Exception:
                     image_bytes = b""
                 if image_bytes.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"RIFF")):
-                    path.write_bytes(image_bytes)
-                    binary_image_decoded = True
-        if not binary_image_decoded:
+                    binary_image_bytes = image_bytes
+        if binary_image_bytes is None:
             if path.suffix.lower() in {".html", ".htm"}:
                 from nullion.artifacts import ensure_utf8_html_encoding
 
                 if draft_notice_position is not None:
                     content = _html_draft_citation_notice(content, draft_notice_position, placeholder_errors)
                 content = ensure_utf8_html_encoding(content, title=path.stem)
+        if flow_context.get("_require_new_artifact_path") is True:
+            try:
+                with path.open("xb") as new_file:
+                    new_file.write(binary_image_bytes if binary_image_bytes is not None else content.encode("utf-8"))
+            except FileExistsError:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                    "path": str(path), "reason": "scheduled_recovery_output_path_required", "executed": False,
+                }, "The output filename already exists. Specify a new filename.")
+        elif binary_image_bytes is not None:
+            path.write_bytes(binary_image_bytes)
+        else:
             path.write_text(content, encoding="utf-8")
         bytes_written = path.stat().st_size if path.exists() else len(content.encode("utf-8"))
         output: dict[str, object] = {"path": str(path), "bytes_written": bytes_written}
@@ -8101,17 +8626,15 @@ def _build_file_write_handler(
                         artifact_output_descriptor(path, role="source", kind="workspace_file_update"),
                     ]
 
-        if binary_image_decoded:
+        if binary_image_bytes is not None:
             output["binary_image_decoded"] = True
         if embedded_html_images:
             output["embedded_html_images"] = embedded_html_images
         if path.suffix.lower() in {".html", ".htm"}:
             output["html_image_mode"] = "self_contained" if inline_local_html_images else "linked"
             if not inline_local_html_images:
-                parser = _HtmlImageSrcParser()
-                parser.feed(content)
                 assets = []
-                local_references = [source for source in dict.fromkeys(parser.sources)
+                local_references = [source for source in dict.fromkeys(html_image_sources(content))
                                     if _html_local_image_source_path(source) is not None]
                 for source in local_references[:50]:
                     local = _html_local_image_source_path(source)
@@ -8231,7 +8754,6 @@ def with_observed_artifact_reference_urls(invocation, prior_results, *, registry
         if key := _artifact_reference_key(url):
             candidate_keys.setdefault(key, set()).add(url)
 
-    from nullion.request_outcomes import _native_spec
     from nullion.search_coverage import observed_source_urls
     from nullion.turn_context_policy import tool_uses_external_observation
 
@@ -8245,7 +8767,7 @@ def with_observed_artifact_reference_urls(invocation, prior_results, *, registry
     for row in results:
         if normalize_tool_status(row.status) != 'completed' or row.error:
             continue
-        spec = _native_spec(registry, row.tool_name)
+        spec = native_tool_metadata(registry, row.tool_name)
         if spec is None:
             continue
         requirements = row.response_requirements
@@ -8307,20 +8829,6 @@ def _text_artifact_placeholder_url_errors(content: str) -> list[str]:
         if re.search(r"(?:^|[-_/])example(?:[-_/]|$)", path):
             errors.append(url)
     return list(dict.fromkeys(errors))
-
-
-class _HtmlImageSrcParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.sources: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() != "img":
-            return
-        attrs_dict = {str(key or "").lower(): value for key, value in attrs}
-        source = attrs_dict.get("src")
-        if isinstance(source, str) and source.strip():
-            self.sources.append(source.strip())
 
 
 _HTML_IMG_SRC_ATTR_RE = re.compile(
@@ -8399,13 +8907,8 @@ def _inline_html_local_images(
 
 
 def _html_embedded_image_errors(content: str) -> list[str]:
-    parser = _HtmlImageSrcParser()
-    try:
-        parser.feed(content or "")
-    except Exception:
-        return []
     errors: list[str] = []
-    for index, source in enumerate(parser.sources, start=1):
+    for index, source in enumerate(html_image_sources(content or ""), start=1):
         if not source.lower().startswith("data:image/"):
             continue
         if "," not in source:
@@ -8428,14 +8931,8 @@ def _html_embedded_image_errors(content: str) -> list[str]:
 
 
 def _html_embedded_raster_data_image_count(content: str) -> int:
-    parser = _HtmlImageSrcParser()
-    try:
-        parser.feed(content or "")
-        parser.close()
-    except Exception:
-        return 0
     count = 0
-    for source in parser.sources:
+    for source in html_image_sources(content or ""):
         if not source.lower().startswith("data:image/") or "," not in source:
             continue
         header = source.split(",", 1)[0]
@@ -8480,6 +8977,23 @@ def _flow_context_requires_artifact_delivery_for_extension(flow_context: object,
         return False
     normalized_extension = ".html" if extension == ".htm" else str(extension or "").strip().lower()
     return not normalized_extension or normalized_extension in required_extensions
+
+
+def _check_required_content_before_write(invocation, path, content):
+    """A rejected draft has not touched the output. Recovery may still save a partial report."""
+    from nullion.artifact_validation import missing_required_artifact_content_tokens
+
+    suffix = path.suffix.lower()
+    tokens = _flow_context_required_artifact_content_tokens(invocation.flow_context, suffix)
+    if tokens and (missing := missing_required_artifact_content_tokens(content, suffix=suffix, required_tokens=tokens)):
+        return ToolResult(
+            invocation.invocation_id, invocation.tool_name, "failed",
+            {"path": str(path), "reason": "artifact_required_content_missing", "executed": False,
+             "missing_required_content_tokens": list(missing), "required_content_token_count": len(tokens)},
+            "The artifact is incomplete because required structured content keys are missing. "
+            "Include every missing key in the visible artifact content before delivery.",
+        )
+    return None
 
 
 def _flow_context_required_artifact_content_tokens(flow_context: object, extension: str) -> tuple[str, ...]:
@@ -8542,37 +9056,16 @@ def _document_output_path(
         return (roots[0] / f"{_safe_pdf_stem(str(title or 'document'))}.docx").resolve()
 
 
-def _document_sections(raw_sections: object) -> tuple[list[dict[str, object]], str | None]:
-    if raw_sections is None:
-        return [], None
-    if not isinstance(raw_sections, list):
-        return [], "sections must be a list"
-    sections: list[dict[str, object]] = []
-    for index, raw_section in enumerate(raw_sections, start=1):
-        if not isinstance(raw_section, dict):
-            return [], "sections entries must be objects"
-        bullets, bullet_error = _coerce_string_list(raw_section.get("bullets"), field=f"sections[{index}].bullets")
-        if bullet_error is not None:
-            return [], bullet_error
-        image_paths, image_error = _coerce_string_list(raw_section.get("image_paths"), field=f"sections[{index}].image_paths")
-        if image_error is not None:
-            return [], image_error
-        screenshot_paths, screenshot_error = _coerce_string_list(
-            raw_section.get("screenshot_paths"),
-            field=f"sections[{index}].screenshot_paths",
-        )
-        if screenshot_error is not None:
-            return [], screenshot_error
-        sections.append(
-            {
-                "heading": str(raw_section.get("heading") or "").strip(),
-                "body": str(raw_section.get("body") or "").strip(),
-                "bullets": bullets,
-                "image_paths": image_paths,
-                "screenshot_paths": screenshot_paths,
-            }
-        )
-    return sections, None
+@lru_cache(maxsize=1)
+def _document_validator():
+    from jsonschema import Draft202012Validator
+
+    return Draft202012Validator(_default_tool_schemas()["document_create"])
+
+
+def _section_paragraphs(section):
+    """Keep the same paragraph order and links in every native document format."""
+    return (value.strip() for value in (section.get("body", ""), *section.get("paragraphs", ())) if value.strip())
 
 
 def _document_tables(raw_tables: object) -> tuple[list[dict[str, object]], str | None]:
@@ -8634,25 +9127,99 @@ def _document_add_hyperlink(paragraph: object, url: str) -> None:
     paragraph._p.append(hyperlink)
 
 
+def _document_text_parts(text: str, *, preserve_html_url: bool = False) -> Iterable[tuple[str, bool]]:
+    """Split plain document text into visible prose and HTTP link targets."""
+    if preserve_html_url and _DOCUMENT_URL_RE.fullmatch(text):
+        yield text, True
+        return
+    cursor = 0
+    for match in _DOCUMENT_URL_RE.finditer(text):
+        if match.start() > cursor:
+            yield text[cursor:match.start()], False
+        raw_url = match.group(0)
+        if preserve_html_url:
+            url = raw_url.rstrip(".,;")
+            pairs = {")": "(", "]": "["}
+            while (url and (opening := pairs.get(url[-1]))
+                   and url.count(url[-1]) > url.count(opening)):
+                url = url[:-1].rstrip(".,;")
+        else:
+            url = raw_url.rstrip(".,);]")
+        if url:
+            yield url, True
+        if len(url) < len(raw_url):
+            yield raw_url[len(url):], False
+        cursor = match.end()
+    if cursor < len(text):
+        yield text[cursor:], False
+
+
+def _word_runs(text):
+    """Translate wrapped rich prose only. Keep code samples and plain text literal."""
+    if text.lstrip().lower().startswith("<p") and text.rstrip().lower().endswith("</p>"):
+        from bs4 import BeautifulSoup, NavigableString, Tag
+
+        fragment = BeautifulSoup(text, "html.parser")
+        blocks = [node for node in fragment.contents if str(node).strip()]
+        if (blocks and all(isinstance(node, Tag) and node.name == "p" for node in blocks)
+                and all(tag.name in {"p", "strong", "b", "em", "i", "br"} for tag in fragment.find_all())):
+            for index, block in enumerate(blocks):
+                if index:
+                    yield "\n\n", False, False
+                for node in block.descendants:
+                    if isinstance(node, Tag) and node.name == "br":
+                        yield "\n", False, False
+                    elif type(node) is NavigableString:
+                        parents = {parent.name for parent in node.parents}
+                        yield str(node), bool(parents & {"strong", "b"}), bool(parents & {"em", "i"})
+            return
+    if "**" in text and "`" not in text and "://" not in text:
+        from markdown_it import MarkdownIt
+
+        tokens = MarkdownIt("commonmark").parseInline(text)[0].children or []
+        if (any(t.type == "strong_open" for t in tokens)
+                and all(t.type in {"text","strong_open","strong_close","softbreak"} for t in tokens)
+                and "".join(t.markup if t.nesting else ("\n" if t.type == "softbreak" else t.content)
+                            for t in tokens) == text):
+            depth = 0
+            for t in tokens:
+                if t.nesting:
+                    depth += t.nesting
+                elif t.content or t.type == "softbreak":
+                    yield t.content or "\n", bool(depth), False
+            return
+    yield text, False, False
+
+
 def _document_add_paragraph_with_links(document: object, text: str, *, style: str | None = None) -> object:
     paragraph = document.add_paragraph(style=style)
-    cursor = 0
-    for match in _DOCUMENT_URL_RE.finditer(text or ""):
-        if match.start() > cursor:
-            paragraph.add_run(text[cursor : match.start()])
-        raw_url = match.group(0)
-        trailing = ""
-        while raw_url and raw_url[-1] in ".,);]":
-            trailing = raw_url[-1] + trailing
-            raw_url = raw_url[:-1]
-        if raw_url:
-            _document_add_hyperlink(paragraph, raw_url)
-        if trailing:
-            paragraph.add_run(trailing)
-        cursor = match.end()
-    if cursor < len(text or ""):
-        paragraph.add_run((text or "")[cursor:])
+    runs = list(_word_runs(text or ""))
+    # Resolve links across inline emphasis boundaries. Preserve the original
+    # formatting unless a split would alter the actual link destination.
+    if len(runs) > 1:
+        visible = "".join(content for content, _, _ in runs)
+        links = [url for url, linked in _document_text_parts(visible) if linked]
+        if links != [url for content, _, _ in runs for url, linked in _document_text_parts(content) if linked]:
+            runs = [(visible, False, False)]
+    for content, bold, italic in runs:
+        for part, is_url in _document_text_parts(content):
+            if is_url:
+                _document_add_hyperlink(paragraph, part)
+            else:
+                run = paragraph.add_run(part)
+                if bold:
+                    run.bold = True
+                if italic:
+                    run.italic = True
     return paragraph
+
+
+def _document_html_text(text: str) -> str:
+    chunks = []
+    for part, is_url in _document_text_parts(text, preserve_html_url=True):
+        escaped = html.escape(part)
+        chunks.append(f'<a href="{escaped}">{escaped}</a>' if is_url else escaped)
+    return "".join(chunks)
 
 
 def _resolve_document_image_paths(
@@ -8811,7 +9378,7 @@ def _write_document_html_artifact(
         )
 
     def paragraph_html(text: str) -> str:
-        return f"<p>{html.escape(text)}</p>" if text else ""
+        return f"<p>{_document_html_text(text)}</p>" if text else ""
 
     chunks = [
         "<!doctype html>",
@@ -8834,21 +9401,19 @@ def _write_document_html_artifact(
         chunks.append("</tr></thead><tbody>")
         for row_values in table_spec["rows"]:
             chunks.append("<tr>")
-            chunks.extend(f"<td>{html.escape(str(value))}</td>" for value in row_values)
+            chunks.extend(f"<td>{_document_html_text(str(value))}</td>" for value in row_values)
             chunks.append("</tr>")
         chunks.append("</tbody></table>")
     for section, (image_sources, screenshot_sources) in zip(sections, section_sources, strict=False):
         heading = str(section.get("heading") or "").strip()
-        body = str(section.get("body") or "").strip()
         chunks.append('<section class="section">')
         if heading:
             chunks.append(f"<h2>{html.escape(heading)}</h2>")
-        if body:
-            chunks.append(paragraph_html(body))
+        chunks.extend(paragraph_html(text) for text in _section_paragraphs(section))
         bullets = [str(bullet) for bullet in section.get("bullets") or ()]
         if bullets:
             chunks.append("<ul>")
-            chunks.extend(f"<li>{html.escape(bullet)}</li>" for bullet in bullets)
+            chunks.extend(f"<li>{_document_html_text(bullet)}</li>" for bullet in bullets)
             chunks.append("</ul>")
         for source in [*image_sources, *screenshot_sources]:
             chunks.append(f'<img src="{html.escape(source, quote=True)}" alt="">')
@@ -8866,13 +9431,7 @@ def _write_document_html_artifact(
     else:
         html_embeds = []
     if disallow_html_data_images:
-        parser = _HtmlImageSrcParser()
-        try:
-            parser.feed(content)
-            parser.close()
-        except Exception:
-            parser.sources = []
-        if any(source.strip().lower().startswith("data:image/") for source in parser.sources):
+        if any(source.lower().startswith("data:image/") for source in html_image_sources(content)):
             return ToolResult(
                 invocation.invocation_id,
                 invocation.tool_name,
@@ -8880,34 +9439,8 @@ def _write_document_html_artifact(
                 {"path": str(output_path), "reason": "html_data_images_disallowed"},
                 "document_create linked HTML cannot contain data:image sources when disallow_html_data_images is true.",
             )
-    required_content_tokens = _flow_context_required_artifact_content_tokens(
-        invocation.flow_context,
-        output_path.suffix.lower(),
-    )
-    if required_content_tokens:
-        from nullion.artifact_validation import missing_required_artifact_content_tokens
-
-        missing_content_tokens = missing_required_artifact_content_tokens(
-            content,
-            suffix=output_path.suffix.lower(),
-            required_tokens=required_content_tokens,
-        )
-        if missing_content_tokens:
-            return ToolResult(
-                invocation.invocation_id,
-                invocation.tool_name,
-                "failed",
-                {
-                    "path": str(output_path),
-                    "reason": "artifact_required_content_missing",
-                    "missing_required_content_tokens": list(missing_content_tokens),
-                    "required_content_token_count": len(required_content_tokens),
-                },
-                (
-                    "The artifact is incomplete because required structured content keys are missing. "
-                    "Include every missing key in the visible artifact content before delivery."
-                ),
-            )
+    if failure := _check_required_content_before_write(invocation, output_path, content):
+        return failure
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
     output = {
@@ -8951,13 +9484,11 @@ def _document_pdf_html_page(
         chunks.append("</tbody></table>")
     for section in sections:
         heading = str(section.get("heading") or "").strip()
-        body = str(section.get("body") or "").strip()
         bullets = [str(bullet) for bullet in section.get("bullets") or ()]
         chunks.append("<section>")
         if heading:
             chunks.append(f"<h2>{html.escape(heading)}</h2>")
-        if body:
-            chunks.append(f"<p>{html.escape(body)}</p>")
+        chunks.extend(f"<p>{_document_html_text(text)}</p>" for text in _section_paragraphs(section))
         if bullets:
             chunks.append("<ul>")
             chunks.extend(f"<li>{html.escape(bullet)}</li>" for bullet in bullets)
@@ -9012,6 +9543,55 @@ def _document_create_pdf_arguments(
     return arguments
 
 
+def _add_word_table(document, spec):
+    """Keep a Word table within the text area and allocate extra space to longer columns."""
+    from math import sqrt
+
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    headers, rows = spec["headers"], spec["rows"]
+    section = document.sections[-1]
+    available = section.page_width - section.left_margin - section.right_margin
+    lengths = [len(value) for value in headers]
+    for values in rows:
+        for index, value in enumerate(values):
+            lengths[index] = max(lengths[index], len(value))
+    weights = [sqrt(min(80, max(10, length))) for length in lengths]
+    total = sum(weights)
+    widths = [round(available * weight / total) for weight in weights]
+    table = document.add_table(rows=0, cols=len(headers), style="Table Grid")
+    table.autofit = False
+    for column, width in zip(table.columns, widths):
+        column.width = width
+    for index, values in enumerate((headers, *rows)):
+        row = table.add_row()
+        if not index:
+            row._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+        for cell, value, width in zip(row.cells, values, widths):
+            cell.width = width
+            paragraph = cell.paragraphs[0]
+            paragraph.paragraph_format.left_indent = Pt(4)
+            paragraph.paragraph_format.right_indent = Pt(4)
+            paragraph.paragraph_format.space_before = Pt(5)
+            paragraph.paragraph_format.space_after = Pt(5)
+            paragraph.paragraph_format.keep_with_next = not index and bool(rows)
+            runs = _word_runs(value) if "**" in value and "://" not in value else [(value, False, False)]
+            for run_text, bold, italic in runs:
+                for part, is_url in _document_text_parts(run_text):
+                    if is_url:
+                        _document_add_hyperlink(paragraph, part)
+                    else:
+                        run = paragraph.add_run(part)
+                        run.bold = not index or bold
+                        run.italic = italic
+            if not index:
+                shade = OxmlElement("w:shd")
+                shade.set(qn("w:fill"), "E3EBF3")
+                cell._tc.get_or_add_tcPr().append(shade)
+
+
 def _build_document_create_handler(
     workspace_root: str | Path | None = None,
     allowed_roots: list[Path] | tuple[Path, ...] | None = None,
@@ -9031,13 +9611,26 @@ def _build_document_create_handler(
         if not effective_roots:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, "document_create requires workspace_root or allowed_roots")
 
+        # Code Mode and native calls share the same shape. Check it before
+        # writing so a title-only retry cannot replace a useful report.
+        validator = _document_validator()
+        if problem := next(validator.iter_errors(invocation.arguments), None):
+            location = problem.json_path
+            logger.info("document_create invalid field=%s constraint=%s", location, problem.validator)
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                "reason": "invalid_tool_arguments", "executed": False,
+                "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+                             "field": location, "constraint": problem.validator,
+                             "argument_constraints": {location: {problem.validator: problem.validator_value}},
+                             "section_fields": list(validator.schema["properties"]["sections"]["items"]["properties"])}},
+                f"Correct {location}. " + (
+                    "Use only the listed document fields. Remove any extra settings and keep the report content."
+                    if problem.validator == "additionalProperties" and not problem.path else
+                    "Provide document content. Put each section’s text and URLs in body (string), "
+                    "paragraphs or bullets (lists of strings). Keep the other sections and reuse the same sources."))
         title = str(invocation.arguments.get("title") or "Document").strip() or "Document"
-        paragraphs, paragraph_error = _coerce_string_list(invocation.arguments.get("paragraphs"), field="paragraphs")
-        if paragraph_error is not None:
-            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, paragraph_error)
-        sections, section_error = _document_sections(invocation.arguments.get("sections"))
-        if section_error is not None:
-            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, section_error)
+        paragraphs = [p.strip() for p in invocation.arguments.get("paragraphs", ()) if p.strip()]
+        sections = invocation.arguments.get("sections", [])
         tables, table_error = _document_tables(invocation.arguments.get("tables"))
         if table_error is not None:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, table_error)
@@ -9176,24 +9769,29 @@ def _build_document_create_handler(
             pass
         title_paragraph = document.add_heading(title, level=1)
         title_paragraph.alignment = WD_PARAGRAPH_ALIGNMENT.LEFT
-        for paragraph in paragraphs:
-            paragraph_obj = _document_add_paragraph_with_links(document, paragraph)
-            paragraph_obj.paragraph_format.space_after = Pt(7)
-        for table_spec in tables:
-            headers = list(table_spec["headers"])
-            table_rows = list(table_spec["rows"])
-            table = document.add_table(rows=1, cols=len(headers))
-            table.style = "Table Grid"
-            for cell, header in zip(table.rows[0].cells, headers):
-                cell.text = str(header)
-                for run in cell.paragraphs[0].runs:
-                    run.bold = True
-            for row_values in table_rows:
-                cells = table.add_row().cells
-                for cell, value in zip(cells, row_values):
-                    cell.text = str(value)
-            document.add_paragraph()
 
+        def add_body(text):
+            from nullion.markdown_tables import markdown_tables
+
+            def prose(value):
+                if value.strip():
+                    obj = _document_add_paragraph_with_links(document, value)
+                    obj.paragraph_format.space_after = Pt(7)
+
+            lines = text.split("\n")
+            start = 0
+            for block in markdown_tables(text, explicit_rows=True):
+                if (len(block.headers) > 63 or any(len(row) != len(block.headers) for row in block.rows)
+                        or not all(line.strip().startswith("|") and line.strip().endswith("|")
+                                   for line in lines[block.start:block.stop])):
+                    continue
+                prose("\n".join(lines[start:block.start]).rstrip("\n"))
+                _add_word_table(document, {"headers": block.headers, "rows": block.rows})
+                start = block.stop
+            prose("\n".join(lines[start:]).lstrip("\n") if start else text)
+
+        for paragraph in paragraphs:
+            add_body(paragraph)
         embedded_images: list[str] = []
         embedded_screenshots: list[str] = []
         optimized_image_paths: list[str] = []
@@ -9224,32 +9822,50 @@ def _build_document_create_handler(
                 except Exception:
                     skipped_images.append(str(image_path))
 
+        title_key = " ".join(title.split()).casefold()
+
+        title_section = bool(sections and " ".join(str(sections[0].get("heading") or "").split()).casefold() == title_key)
+
+        def add_section(index, section):
+            heading = str(section.get("heading") or "").strip()
+            if heading and not (index == 0 and title_section):
+                heading_paragraph = document.add_heading(heading, level=2)
+                heading_paragraph.paragraph_format.space_before = Pt(10)
+                heading_paragraph.paragraph_format.space_after = Pt(4)
+            for text in _section_paragraphs(section):
+                add_body(text)
+            for bullet in section.get("bullets") or ():
+                bullet_paragraph = _document_add_paragraph_with_links(document, str(bullet), style="List Bullet")
+                bullet_paragraph.paragraph_format.space_after = Pt(3)
+            add_images([str(path) for path in section.get("image_paths") or ()])
+            add_images(
+                [str(path) for path in section.get("screenshot_paths") or ()],
+                allow_browser_screenshots=True,
+                embedded_target=embedded_screenshots,
+            )
+
         try:
+            # Without an explicit introduction, a title block or the opening
+            # prose of a multi-section report precedes the supporting tables.
+            lead = bool(tables and sections and not paragraphs
+                        and (title_section or (len(sections) > 1 and not sections[0].get("bullets")))
+                        and any(_section_paragraphs(sections[0]))
+                        and not any(sections[0].get(key) for key in ("image_paths", "screenshot_paths")))
+            if lead:
+                add_section(0, sections[0])
+            for index, table_spec in enumerate(tables):
+                if index:
+                    document.add_paragraph()
+                _add_word_table(document, table_spec)
             add_images(image_paths)
             add_images(
                 screenshot_paths,
                 allow_browser_screenshots=True,
                 embedded_target=embedded_screenshots,
             )
-            for section in sections:
-                heading = str(section.get("heading") or "").strip()
-                body = str(section.get("body") or "").strip()
-                if heading:
-                    heading_paragraph = document.add_heading(heading, level=2)
-                    heading_paragraph.paragraph_format.space_before = Pt(10)
-                    heading_paragraph.paragraph_format.space_after = Pt(4)
-                if body:
-                    body_paragraph = _document_add_paragraph_with_links(document, body)
-                    body_paragraph.paragraph_format.space_after = Pt(7)
-                for bullet in section.get("bullets") or ():
-                    bullet_paragraph = _document_add_paragraph_with_links(document, str(bullet), style="List Bullet")
-                    bullet_paragraph.paragraph_format.space_after = Pt(3)
-                add_images([str(path) for path in section.get("image_paths") or ()])
-                add_images(
-                    [str(path) for path in section.get("screenshot_paths") or ()],
-                    allow_browser_screenshots=True,
-                    embedded_target=embedded_screenshots,
-                )
+            for index, content in enumerate(sections):
+                if not (lead and index == 0):
+                    add_section(index, content)
         except ValueError as exc:
             return ToolResult(
                 invocation.invocation_id,
@@ -9400,16 +10016,19 @@ def _spreadsheet_canonical_row_hyperlink(value: str) -> str:
 
 
 def _spreadsheet_is_aggregate_row_url(url: str) -> bool:
+    from nullion.search_coverage import search_term
+
     parsed = urlparse(url)
-    path = (parsed.path or "").strip("/")
-    path_parts = {part.lower() for part in path.split("/") if part}
-    if path_parts.intersection({"search", "s"}):
-        return True
-    query_keys = {key.lower() for key in dict(parse_qsl(parsed.query, keep_blank_values=True))}
-    return bool(query_keys.intersection({"k", "q", "query", "search"}))
+    # A query key alone can also identify a product or filter within a record.
+    return bool(parsed.query and (parsed.path.rstrip("/").casefold() in {"/search", "/s"} or search_term(url)))
 
 
-def _spreadsheet_cell_value_and_hyperlink(value: object) -> tuple[object, str | None]:
+def _spreadsheet_cell_value_and_hyperlink(value: object, *, preserve_url=False) -> tuple[object, str | None]:
+    # A captured destination carries its original fragment and query. Only
+    # authored spreadsheet links can be redirect wrappers.
+    def destination(url):
+        return url if preserve_url else _spreadsheet_canonical_row_hyperlink(url)
+
     if isinstance(value, dict):
         link_candidate: str | None = None
         for key in _SPREADSHEET_LINK_KEYS:
@@ -9418,7 +10037,7 @@ def _spreadsheet_cell_value_and_hyperlink(value: object) -> tuple[object, str | 
                 if link_candidate:
                     break
         if link_candidate:
-            hyperlink = _spreadsheet_canonical_row_hyperlink(link_candidate)
+            hyperlink = destination(link_candidate)
             display_value: object = link_candidate
             for key in _SPREADSHEET_LINK_LABEL_KEYS:
                 label = value.get(key)
@@ -9436,17 +10055,17 @@ def _spreadsheet_cell_value_and_hyperlink(value: object) -> tuple[object, str | 
             label = markdown.group(1).strip()
             link = _spreadsheet_http_url(markdown.group(2))
             if link:
-                hyperlink = _spreadsheet_canonical_row_hyperlink(link)
+                hyperlink = destination(link)
                 return (label or hyperlink), hyperlink
         autolink = _SPREADSHEET_AUTOLINK_RE.fullmatch(value)
         if autolink:
             link = _spreadsheet_http_url(autolink.group(1))
             if link:
-                hyperlink = _spreadsheet_canonical_row_hyperlink(link)
+                hyperlink = destination(link)
                 return hyperlink, hyperlink
         link = _spreadsheet_http_url(value)
         if link:
-            hyperlink = _spreadsheet_canonical_row_hyperlink(link)
+            hyperlink = destination(link)
             return hyperlink, hyperlink
 
     return _json_scalar_for_spreadsheet(value), None
@@ -9494,15 +10113,15 @@ def _spreadsheet_columns(raw_columns: object, rows: list[object], *, literal_dat
     return discovered or ["Value"]
 
 
-def _spreadsheet_row_values(row: object, columns: list[str]) -> list[tuple[object, str | None]]:
+def _spreadsheet_row_values(row: object, columns: list[str], *, preserve_url=False) -> list[tuple[object, str | None]]:
     if isinstance(row, dict):
-        return [_spreadsheet_cell_value_and_hyperlink(row.get(column)) for column in columns]
-    if isinstance(row, (list, tuple)):
-        values = [_spreadsheet_cell_value_and_hyperlink(value) for value in row]
-        if len(values) < len(columns):
-            values.extend([(None, None)] * (len(columns) - len(values)))
-        return values[: len(columns)]
-    return [_spreadsheet_cell_value_and_hyperlink(row), *((None, None),) * max(0, len(columns) - 1)]
+        values = [row.get(column) for column in columns]
+    elif isinstance(row, (list, tuple)):
+        values = list(row[:len(columns)])
+    else:
+        values = [row]
+    values.extend([None] * (len(columns) - len(values)))
+    return [_spreadsheet_cell_value_and_hyperlink(value, preserve_url=preserve_url) for value in values]
 
 
 def _write_delimited_spreadsheet_rows(
@@ -9511,9 +10130,10 @@ def _write_delimited_spreadsheet_rows(
     columns: list[str],
     rows: list[object],
     delimiter: str,
+    preserve_url: bool = False,
 ) -> dict[str, object]:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    row_values_by_row = [_spreadsheet_row_values(row, columns) for row in rows]
+    row_values_by_row = [_spreadsheet_row_values(row, columns, preserve_url=preserve_url) for row in rows]
     with output_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, delimiter=delimiter)
         writer.writerow(columns)
@@ -9854,9 +10474,7 @@ def _inline_svg_media_for_pdf(content: str) -> tuple[str, list[dict[str, object]
     from nullion.artifact_evidence import inline_svg_fragments, inline_svg_xml_document, svg_data_image_document
 
     fragments = inline_svg_fragments(content)
-    parser = _HtmlImageSrcParser()
-    parser.feed(content)
-    svg_data_sources = tuple(dict.fromkeys(source for source in parser.sources
+    svg_data_sources = tuple(dict.fromkeys(source for source in html_image_sources(content)
         if source.casefold().startswith("data:image/svg+xml")))
     if not fragments and not svg_data_sources:
         return content, []
@@ -10035,134 +10653,190 @@ def _local_raster_image_too_small(image_path: Path, *, min_bytes: int = 128) -> 
         return True
 
 
-def _spreadsheet_numeric_cell_value(value: object) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
-    if not text:
-        return None
-    percent = text.endswith("%")
-    text = text.strip("%").replace(",", "")
-    text = re.sub(r"^[^\d.+-]+", "", text)
-    try:
-        number = float(text)
-    except ValueError:
-        return None
-    return number / 100.0 if percent else number
-
-
 def _spreadsheet_formula_cached_values(ws) -> dict[str, float]:
     try:
-        from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
+        from openpyxl.cell.cell import TYPE_FORMULA
+        from openpyxl.utils.cell import range_boundaries
     except ModuleNotFoundError:
         return {}
 
-    def cell_number(reference: str) -> float | None:
+    import ast
+    import operator
+    from math import isfinite
+
+    # A preview may omit a calculation. It must never substitute zero for
+    # a pending, cyclic or unsupported dependency.
+    from openpyxl.formula.tokenizer import Tokenizer, TokenizerError
+
+    resolved: dict[tuple[str, str], float | None] = {}
+    active: set[tuple[str, str]] = set()
+
+    def number_for(cell):
+        if cell.data_type == "e":
+            raise ValueError("Excel error")
+        if cell.data_type != TYPE_FORMULA:
+            # Aggregate functions ignore text and logical values in referenced cells.
+            if cell.data_type == "n" and isinstance(cell.value, (float, int)):
+                return float(cell.value)
+            return None
+        key = cell.parent.title, cell.coordinate
+        if key in active:
+            raise ValueError("Circular reference")
+        if key not in resolved:
+            active.add(key)
+            try:
+                value = evaluate(cell.value, cell.parent) if isinstance(cell.value, str) else None
+                resolved[key] = value if value is not None and isfinite(value) else None
+            except (TokenizerError, ValueError, ArithmeticError, RecursionError, TypeError):
+                resolved[key] = None
+            finally:
+                active.remove(key)
+        if resolved[key] is None:
+            raise ValueError("Unresolved formula")
+        return resolved[key]
+
+    sizes = {sh.title: (sh.max_column, sh.max_row) for sh in ws.parent}
+
+    def reference_cells(sheet, reference):
+        name, sep, address = reference.rpartition("!")
+        if sep:
+            name = name.removeprefix("'").removesuffix("'").replace("''", "'")
+            matches = [item for item in ws.parent if item.title.casefold() == name.casefold()]
+            if len(matches) != 1:
+                raise ValueError("Unknown sheet")
+            sheet = matches[0]
+        left, top, right, bottom = range_boundaries(address)
+        width, height = sizes[sheet.title]
+        if left is None and right is None:
+            left, right = 1, width
+        if top is None and bottom is None:
+            top, bottom = 1, height
+        if not all((left, top, right, bottom)) or left > right or top > bottom:
+            raise ValueError("Unsupported range")
+        return sheet, (left, top, right, bottom)
+
+    def cells(sheet, bounds):
+        left, top, right, bottom = bounds
+        width, height = sizes[sheet.title]
+        for row in sheet.iter_rows(min_col=left, min_row=top, max_col=min(right, width),
+                                   max_row=min(bottom, height)):
+            yield from row
+
+    def aggregate(sheet, name, args):
+        if name == "SUMIF":
+            # Preview exact, literal text criteria only. Excel calculates the rest.
+            if len(args) != 3 or args[1].subtype != "TEXT" or any(
+                    args[i].subtype != "RANGE" for i in (0, 2)):
+                raise ValueError("Unsupported conditional sum")
+            criteria = args[1].value[1:-1].replace('""', '"')
+            if not criteria.isalpha() or criteria.upper() in {"TRUE", "FALSE"}:
+                raise ValueError("Unsupported criterion")
+            source, bounds = reference_cells(sheet, args[0].value)
+            target, other = reference_cells(sheet, args[2].value)
+            dx, dy = other[0]-bounds[0], other[1]-bounds[1]
+            if (bounds[2]+dx, bounds[3]+dy) != other[2:]:
+                raise ValueError("Different range shapes")
+            total = 0.0
+            width, height = sizes[target.title]
+            for cell in cells(source, bounds):
+                if cell.data_type in {"f", "e"}:
+                    raise ValueError("Unresolved criterion")
+                if cell.data_type == "s" and cell.value and cell.value.casefold() == criteria.casefold():
+                    row, col = cell.row + dy, cell.column + dx
+                    if row <= height and col <= width:
+                        total += number_for(target.cell(row, col)) or 0.0
+            return total
+        values = []
+        for arg in args:
+            if arg.subtype == "NUMBER":
+                values.append(float(arg.value))
+            elif arg.subtype == "RANGE":
+                values.extend(n for c in cells(*reference_cells(sheet, arg.value))
+                              if (n := number_for(c)) is not None)
+            else:
+                raise ValueError("Unsupported argument")
+        if name == "AVERAGE":
+            return sum(values) / len(values)
+        return {"SUM": sum, "MIN": min, "MAX": max, "COUNT": len}[name](values) if values else 0
+
+    def evaluate(formula, sheet):
+        tokens = iter(t for t in Tokenizer(formula).items if t.type != "WHITE-SPACE")
+        expression = []
+        for token in tokens:
+            if token.type == "FUNC" and token.subtype == "OPEN":
+                name = token.value[:-1].upper()
+                if name not in {"SUM", "MIN", "MAX", "COUNT", "AVERAGE", "SUMIF"}:
+                    return None
+                args = []
+                for arg in tokens:
+                    if arg.type == "FUNC" and arg.subtype == "CLOSE":
+                        break
+                    if arg.type == "OPERATOR-PREFIX" and arg.value in {"-", "+"}:
+                        sign = arg.value
+                        arg = next(tokens, None)
+                        if arg is None or arg.subtype != "NUMBER":
+                            return None
+                        arg.value = sign + arg.value
+                    if arg.type == "SEP" and arg.subtype == "ARG" and len(args) % 2:
+                        args.append(None)
+                    elif arg.type == "OPERAND" and not len(args) % 2:
+                        args.append(arg)
+                    else:
+                        return None
+                else:
+                    return None
+                if not len(args) % 2:
+                    return None
+                expression.append(str(aggregate(sheet, name, args[::2])))
+            elif token.subtype == "RANGE":
+                source, bounds = reference_cells(sheet, token.value)
+                if bounds[:2] != bounds[2:]:
+                    return None
+                cell = next(cells(source, bounds), None)
+                number = number_for(cell) if cell is not None else None
+                if number is None and cell is not None and cell.value is not None:
+                    return None
+                expression.append(str(number or 0))
+            elif token.subtype == "NUMBER" or token.value in {"+", "-", "*", "/", "(", ")"}:
+                expression.append(token.value)
+            else:
+                return None
         try:
-            row_index, column_index = coordinate_to_tuple(reference.replace("$", ""))
-            return _spreadsheet_numeric_cell_value(ws.cell(row=row_index, column=column_index).value)
-        except Exception:
+            return arithmetic(ast.parse(" ".join(expression), mode="eval").body)
+        except SyntaxError:
             return None
 
-    def range_numbers(reference: str) -> list[float]:
-        try:
-            min_col, min_row, max_col, max_row = range_boundaries(reference.replace("$", ""))
-        except Exception:
-            number = cell_number(reference)
-            return [] if number is None else [number]
-        values: list[float] = []
-        for row_index in range(min_row, max_row + 1):
-            for column_index in range(min_col, max_col + 1):
-                number = _spreadsheet_numeric_cell_value(ws.cell(row=row_index, column=column_index).value)
-                if number is not None:
-                    values.append(number)
-        return values
+    binary = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 
-    def evaluate(formula: str) -> float | None:
-        expression = formula.strip()
-        if expression.startswith("="):
-            expression = expression[1:].strip()
+    def arithmetic(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (float, int)):
+            return float(node.value)
+        if isinstance(node, ast.BinOp) and type(node.op) in binary:
+            return binary[type(node.op)](arithmetic(node.left), arithmetic(node.right))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            return arithmetic(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)
+        raise ValueError("Unsupported worksheet expression")
 
-        def replace_function(match: re.Match[str]) -> str:
-            function_name = match.group(1).upper()
-            args = [
-                number
-                for raw_arg in match.group(2).split(",")
-                for number in range_numbers(raw_arg.strip())
-            ]
-            if not args:
-                return "0"
-            if function_name == "SUM":
-                return str(sum(args))
-            if function_name == "AVERAGE":
-                return str(sum(args) / len(args))
-            if function_name == "MIN":
-                return str(min(args))
-            if function_name == "MAX":
-                return str(max(args))
-            if function_name == "COUNT":
-                return str(len(args))
-            return "0"
-
-        expression = re.sub(
-            r"\b(SUM|AVERAGE|MIN|MAX|COUNT)\s*\(([^()]*)\)",
-            replace_function,
-            expression,
-            flags=re.IGNORECASE,
-        )
-        if ":" in expression:
-            return None
-
-        def replace_cell(match: re.Match[str]) -> str:
-            number = cell_number(match.group(0))
-            return "0" if number is None else str(number)
-
-        expression = re.sub(r"\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}", replace_cell, expression)
-        if not re.fullmatch(r"[0-9eE+\-*/().\s]+", expression):
-            return None
-        try:
-            value = eval(expression, {"__builtins__": {}}, {})
-        except Exception:
-            return None
-        return float(value) if isinstance(value, (int, float)) else None
-
-    cached_values: dict[str, float] = {}
     for row in ws.iter_rows():
         for cell in row:
-            value = cell.value
-            if isinstance(value, str) and value.startswith("="):
-                cached_value = evaluate(value)
-                if cached_value is not None:
-                    cached_values[cell.coordinate] = cached_value
-    return cached_values
+            if cell.data_type == TYPE_FORMULA:
+                try:
+                    number_for(cell)
+                except ValueError:
+                    continue
+    return {key: value for (title, key), value in resolved.items() if title == ws.title and value is not None}
 
 
-def _inject_spreadsheet_cached_formula_values(output_path: Path, cached_values: dict[str, float]) -> None:
-    if not cached_values:
+def _inject_spreadsheet_cached_formula_values(output_path: Path, sheet_values: dict[str, dict[str, float]]) -> None:
+    if not any(sheet_values.values()):
         return
-    try:
-        from openpyxl import load_workbook
-    except ModuleNotFoundError:
-        return
-    try:
-        workbook = load_workbook(output_path, read_only=True, data_only=False)
-        sheet_names = list(workbook.sheetnames)
-        workbook.close()
-    except Exception:
-        return
-    if not sheet_names:
-        return
-    sheet_index = 1
-    worksheet_member = f"xl/worksheets/sheet{sheet_index}.xml"
     namespace = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
     try:
         with zipfile.ZipFile(output_path, "r") as source, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as target:
             for member in source.infolist():
                 data = source.read(member.filename)
-                if member.filename == worksheet_member:
+                if cached_values := sheet_values.get(member.filename):
                     root = ElementTree.fromstring(data)
                     for cell_element in root.iter(f"{namespace}c"):
                         reference = cell_element.attrib.get("r")
@@ -10422,7 +11096,8 @@ def _build_spreadsheet_create_handler(
             for sheet_spec in workbook_sheet_specs
         }
         formulas_required = bool(invocation.arguments.get("formulas_required"))
-        workbook_has_formula = any(
+        source_record_export = rows_source is not None or (invocation.flow_context or {}).get("source_record_export") is True
+        workbook_has_formula = formulas_required and not source_record_export and any(
             _spreadsheet_rows_have_formula(
                 list(sheet_spec.get("rows") or []),
                 sheet_columns_by_name.get(str(sheet_spec.get("sheet_name") or "").strip()),
@@ -10553,13 +11228,14 @@ def _build_spreadsheet_create_handler(
         if output_path.suffix.lower() in {".csv", ".tsv"}:
             output = _write_delimited_spreadsheet_rows(
                 output_path=output_path,
+                preserve_url=source_record_export,
                 columns=columns,
                 rows=rows,
                 delimiter="\t" if output_path.suffix.lower() == ".tsv" else ",",
             )
             return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", output, None)
 
-        row_values_by_row = [_spreadsheet_row_values(row, columns) for row in rows]
+        row_values_by_row = [_spreadsheet_row_values(row, columns, preserve_url=source_record_export) for row in rows]
         if Workbook is None or WorksheetImage is None or Font is None:
             return ToolResult(
                 invocation.invocation_id,
@@ -10607,30 +11283,16 @@ def _build_spreadsheet_create_handler(
             and not row_values[column_index][1]
             and _spreadsheet_required_text_missing(row_values[column_index][0])
         ]
-        if missing_image_rows or missing_link_cells:
-            return ToolResult(
-                invocation.invocation_id,
-                invocation.tool_name,
-                "failed",
-                {
-                    "path": str(output_path),
-                    "rows": len(rows),
-                    "columns": len(workbook_columns),
-                    "embedded_images": [],
-                    "embedded_screenshots": [],
-                    "reason": "incomplete_required_row_values",
-                    "missing_image_rows": missing_image_rows,
-                    "missing_link_cells": missing_link_cells,
-                },
-                "spreadsheet_create cannot attach a mixed/incomplete table; rows with requested image or hyperlink cells must provide row-specific values.",
-            )
-
+        # Missing optional cells are coverage information, never a reason
+        # to discard the other rows. Explicit media requirements are checked
+        # against actual embedded images below.
         wb = Workbook()
         ws = wb.active
         sheet_name = primary_sheet_name.strip() or "Sheet1"
         ws.title = re.sub(r"[\[\]:*?/\\]", " ", sheet_name)[:31] or "Sheet1"
         ws.append(workbook_columns)
         for cell in ws[1]:
+            cell.data_type = "s"
             cell.font = Font(bold=True)
 
         embedded_images: list[str] = []
@@ -10699,10 +11361,17 @@ def _build_spreadsheet_create_handler(
                 ]
             )
             for col_index, (_value, hyperlink) in enumerate(values, start=1):
+                cell = ws.cell(row=row_index, column=col_index)
+                # A captured title, field or link label is always data, including
+                # values beginning with "=". Explicit formula requests remain typed.
+                if (source_record_export or hyperlink) and isinstance(_value, str):
+                    cell.data_type = "s"
                 if hyperlink:
                     if _spreadsheet_is_aggregate_row_url(hyperlink):
                         aggregate_row_links.append(hyperlink)
-                    cell = ws.cell(row=row_index, column=col_index)
+                        # Keep the URL itself visible instead of presenting a
+                        # search as a direct link under the item's name.
+                        cell.value = hyperlink
                     cell.hyperlink = hyperlink
                     cell.font = Font(color="0563C1", underline="single")
             image_path_text = row_image_paths[row_index - 2]
@@ -10757,14 +11426,17 @@ def _build_spreadsheet_create_handler(
             created_sheet_names.append(extra_ws.title)
             extra_ws.append(extra_columns)
             for cell in extra_ws[1]:
+                cell.data_type = "s"
                 cell.font = Font(bold=True)
             for extra_row in extra_rows:
-                extra_values = _spreadsheet_row_values(extra_row, extra_columns)
+                extra_values = _spreadsheet_row_values(extra_row, extra_columns, preserve_url=source_record_export)
                 extra_ws.append([value for value, _hyperlink in extra_values])
                 current_row = extra_ws.max_row
                 for column_index, (_value, hyperlink) in enumerate(extra_values, start=1):
+                    cell = extra_ws.cell(row=current_row, column=column_index)
+                    if (source_record_export or hyperlink) and isinstance(_value, str):
+                        cell.data_type = "s"
                     if hyperlink:
-                        cell = extra_ws.cell(row=current_row, column=column_index)
                         cell.hyperlink = hyperlink
                         cell.font = Font(color="0563C1", underline="single")
             for column_cells in extra_ws.columns:
@@ -10863,24 +11535,6 @@ def _build_spreadsheet_create_handler(
                     "screenshot paths were embedded. Fetch, generate, or collect local raster image files "
                     "first, then retry with image_paths or screenshot_paths."
                 ),
-            )
-
-        if aggregate_row_links and len(rows) > 1:
-            return ToolResult(
-                invocation.invocation_id,
-                invocation.tool_name,
-                "failed",
-                {
-                    "path": str(output_path),
-                    "rows": len(rows),
-                    "columns": len(workbook_columns),
-                    "embedded_images": embedded_images,
-                    "embedded_screenshots": embedded_screenshots,
-                    "optimized_image_paths": list(dict.fromkeys(optimized_image_paths)),
-                    "reason": "non_row_specific_links",
-                    "aggregate_row_links": list(dict.fromkeys(aggregate_row_links)),
-                },
-                "spreadsheet_create row links must be direct row-specific source/item URLs; aggregate homepage/search/result URLs cannot be used as per-row links.",
             )
 
         applied_conditional_formats: list[dict[str, str]] = []
@@ -10997,7 +11651,27 @@ def _build_spreadsheet_create_handler(
         if screenshot_column_index is not None:
             ws.column_dimensions[ws.cell(row=1, column=screenshot_column_index).column_letter].width = 22
 
-        cached_formula_values = _spreadsheet_formula_cached_values(ws)
+        formats = invocation.arguments.get("number_formats")
+        for item in formats if isinstance(formats, list) else ():
+            if not isinstance(item, dict):
+                continue
+            code = item.get("format_code")
+            name = item.get("sheet_name") or ws.title
+            if not isinstance(code, str) or not code.strip() or name not in wb.sheetnames:
+                continue
+            target = wb[name]
+            for header in target[1]:
+                if header.value == item.get("column"):
+                    for cell in target[header.column_letter][1:]:
+                        if cell.data_type in {"n", "f"}:
+                            cell.number_format = code
+                    dimension = target.column_dimensions[header.column_letter]
+                    dimension.width = max(dimension.width, 16)
+
+        cached_formula_values = {
+            f"xl/worksheets/sheet{index}.xml": _spreadsheet_formula_cached_values(sheet)
+            for index, sheet in enumerate(wb.worksheets, 1)
+        }
         output_path.parent.mkdir(parents=True, exist_ok=True)
         wb.save(output_path)
         _inject_spreadsheet_cached_formula_values(output_path, cached_formula_values)
@@ -11020,6 +11694,9 @@ def _build_spreadsheet_create_handler(
                 "optimized_image_paths": list(dict.fromkeys(optimized_image_paths)),
                 "embedded_charts": embedded_charts,
                 "conditional_formats": applied_conditional_formats,
+                **({"missing_image_rows": missing_image_rows} if missing_image_rows else {}),
+                **({"missing_link_cells": missing_link_cells} if missing_link_cells else {}),
+                **({"aggregate_row_links": list(dict.fromkeys(aggregate_row_links))} if aggregate_row_links else {}),
                 "formulas_required": formulas_required,
                 "skipped_images": skipped_images,
                 "remote_image_urls": remote_image_urls,
@@ -11634,45 +12311,6 @@ def _pdf_text_html(text: str) -> str:
     )
     rendered = markdown(_normalize_pdf_report_text(text))
     return rendered.replace("<table>", '<table class="report-table">')
-
-
-def _pdf_markdown_table_html(
-    lines: list[str],
-    start_index: int,
-    *,
-    line_html: Callable[[str], str],
-) -> tuple[str | None, int]:
-    if start_index + 1 >= len(lines):
-        return None, start_index
-    header = lines[start_index]
-    separator = lines[start_index + 1]
-    if "|" not in header or "|" not in separator:
-        return None, start_index
-    separator_cells = [cell.strip() for cell in separator.strip().strip("|").split("|")]
-    if not separator_cells or not all(re.fullmatch(r":?-{3,}:?", cell or "") for cell in separator_cells):
-        return None, start_index
-    headers = [cell.strip() for cell in header.strip().strip("|").split("|")]
-    if len(headers) != len(separator_cells):
-        return None, start_index
-    rows: list[list[str]] = []
-    index = start_index + 2
-    while index < len(lines):
-        row = lines[index]
-        if "|" not in row or not row.strip():
-            break
-        cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
-        if len(cells) != len(headers):
-            break
-        rows.append(cells)
-        index += 1
-    if not rows:
-        return None, start_index
-    thead = "".join(f"<th>{line_html(cell)}</th>" for cell in headers)
-    tbody = "".join(
-        "<tr>" + "".join(f"<td>{line_html(cell)}</td>" for cell in row) + "</tr>"
-        for row in rows
-    )
-    return f'<table class="report-table"><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>', index
 
 
 _PDF_SECTION_MARKER_RE = re.compile(r"^\s*(?:[-*•]\s*)?\d+[\).]\s+\S+")
@@ -12619,13 +13257,7 @@ def _build_pdf_create_handler(
                     trusted_filesystem_selectors=invocation.trusted_filesystem_selectors,
                 )
                 embedded_html_images.extend(embedded)
-                parser = _HtmlImageSrcParser()
-                try:
-                    parser.feed(inlined_page)
-                    parser.close()
-                except Exception:
-                    parser.sources = []
-                for source in parser.sources:
+                for source in html_image_sources(inlined_page):
                     if _html_local_image_source_path(source) is not None:
                         unresolved_local_html_images.append(source)
                 inlined_html_pages.append(inlined_page)
@@ -13351,9 +13983,9 @@ def _build_workspace_summary_handler(
             resolved_allowed_roots=resolved_allowed_roots,
             include_principal_workspace=include_principal_workspace,
         )
-        max_entries = _env_int("NULLION_WORKSPACE_SUMMARY_MAX_ENTRIES", 20_000, minimum=1)
-        max_sample_files = _env_int("NULLION_WORKSPACE_SUMMARY_SAMPLE_FILES", 40, minimum=0)
-        max_extensions = _env_int("NULLION_WORKSPACE_SUMMARY_EXTENSIONS", 40, minimum=1)
+        max_entries = integer_setting("NULLION_WORKSPACE_SUMMARY_MAX_ENTRIES", 20_000, minimum=1)
+        max_sample_files = integer_setting("NULLION_WORKSPACE_SUMMARY_SAMPLE_FILES", 40, minimum=0)
+        max_extensions = integer_setting("NULLION_WORKSPACE_SUMMARY_EXTENSIONS", 40, minimum=1)
         seen_directories: set[Path] = set()
         seen_files: set[Path] = set()
         extensions: Counter[str] = Counter()
@@ -13496,8 +14128,8 @@ def _build_terminal_exec_handler(
     terminal_attestation_verifier: TerminalAttestationVerifier | None = None,
 ) -> ToolHandler:
     cwd = Path(workspace_root).resolve() if workspace_root is not None else None
-    execution_cwd = cwd if cwd is not None and cwd.is_dir() else None
-    resolved_allowed_roots = (
+    configured_cwd = cwd if cwd is not None and cwd.is_dir() else None
+    configured_roots = (
         tuple(Path(root).expanduser().resolve() for root in allowed_roots)
         if allowed_roots is not None
         else (() if cwd is None else (cwd,))
@@ -13515,6 +14147,8 @@ def _build_terminal_exec_handler(
                 error="Missing required argument: command",
             )
 
+        resolved_allowed_roots = _filesystem_roots_for_principal(invocation.principal_id, configured_roots)
+        execution_cwd = configured_cwd if resolved_allowed_roots == configured_roots else resolved_allowed_roots[0]
         shell_failure = _terminal_shell_preflight_failure(invocation, execution_cwd=execution_cwd)
         if shell_failure is not None:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", shell_failure,
@@ -13770,6 +14404,10 @@ def _build_terminal_exec_handler(
             "shell": completed.shell,
             "timeout_seconds": timeout_seconds,
         }
+        from nullion.response_fulfillment_contract import terminal_local_files
+
+        if local_files := terminal_local_files(raw_command, completed.stdout or "", cwd=command_cwd, started_at=started_at):
+            output["local_files"] = local_files
         deletion_receipt = _terminal_delete_receipt(deletion_observations)
         if deletion_receipt is not None:
             output['action_receipt'] = deletion_receipt
@@ -13953,7 +14591,9 @@ def _web_fetch_is_textual(content_type: str, data: bytes) -> bool:
         return False
 
 
-def _fetch_web_url_once(url: str, timeout_seconds: int, *, allow_redirects: bool = True) -> dict[str, object]:
+def _fetch_web_url_once(url: str, timeout_seconds: float, *, allow_redirects: bool = True,
+                        raw_body: bool = False, max_body_bytes: int = _WEB_FETCH_MAX_BODY_BYTES,
+                        redirect_allowed: Callable[[str], bool] | None = None) -> dict[str, object]:
     resolution = _resolve_web_fetch_resolution(url)
     parsed = urlparse(url)
     host = parsed.hostname
@@ -13978,6 +14618,8 @@ def _fetch_web_url_once(url: str, timeout_seconds: int, *, allow_redirects: bool
     )
     if not allow_redirects:
         request._nullion_disallow_redirects = True
+    if redirect_allowed is not None:
+        request._nullion_redirect_allowed = redirect_allowed
     request._nullion_web_fetch_resolution = resolution
     opener = _build_web_fetch_opener()
     with opener.open(request, timeout=timeout_seconds) as response:
@@ -13985,11 +14627,11 @@ def _fetch_web_url_once(url: str, timeout_seconds: int, *, allow_redirects: bool
         get_url = getattr(response, "geturl", None)
         page_url = (get_url() if callable(get_url) else None) or url
         content_type = response.headers.get_content_type()
-        data = response.read(_WEB_FETCH_MAX_BODY_BYTES + 1)
-    truncated = len(data) > _WEB_FETCH_MAX_BODY_BYTES
+        data = response.read(max_body_bytes + 1)
+    truncated = len(data) > max_body_bytes
     if truncated:
-        data = data[:_WEB_FETCH_MAX_BODY_BYTES]
-    if not _web_fetch_is_textual(content_type, data):
+        data = data[:max_body_bytes]
+    if raw_body or not _web_fetch_is_textual(content_type, data):
         return {
             "url": url,
             "page_url": page_url,
@@ -14002,9 +14644,7 @@ def _fetch_web_url_once(url: str, timeout_seconds: int, *, allow_redirects: bool
             "_body_bytes": data,
         }
     body = data[:65536].decode("utf-8", "ignore")  # 64 KB of text
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
-    title = None if title_match is None else re.sub(r"\s+", " ", unescape(title_match.group(1))).strip() or None
-    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()
+    title, text, full_text = _web_fetch_readable_text(body, content_type, page_url)
     return {
         "url": url,
         "page_url": page_url,
@@ -14013,7 +14653,41 @@ def _fetch_web_url_once(url: str, timeout_seconds: int, *, allow_redirects: bool
         "title": title,
         "text": text,
         "body": body,
+        **({"full_page_text": full_text} if full_text is not None else {}),
+        "fetch_provenance": "anonymous_public_http",
     }
+
+
+def _web_fetch_readable_text(body: str, content_type: str, page_url: str) -> tuple[str | None, str, str | None]:
+    if content_type in {"text/html", "application/xhtml+xml"}:
+        from parsel import Selector
+        from trafilatura import bare_extraction
+
+        from nullion.html_source_reads import visible_text_parts
+
+        page = Selector(text=body, type="html")
+        visible_title = " ".join(page.xpath("string(//title[1])").get(default="").split())
+        article = bare_extraction(body, url=page_url, fast=True, include_comments=False,
+                                  with_metadata=not visible_title)
+        title = visible_title or (article.title if article is not None else None)
+        text = article.text if article is not None else None
+        full_text = " ".join(" ".join(visible_text_parts(page, body_only=True)).split())
+        supplement = full_text if text and " ".join(text.split()) != full_text else None
+        return title, text or full_text, supplement
+    if content_type in {"text/xml", "application/xml", "application/rss+xml", "application/atom+xml"}:
+        from parsel import Selector
+
+        from nullion.web_feed_reads import read_feed_text
+
+        page = Selector(text=body, type="xml")
+        root = page.xpath("local-name(/*)").get()
+        if content_type in {"application/rss+xml", "application/atom+xml"} or root in {"rss", "feed", "RDF"}:
+            if (feed := read_feed_text(body, page_url)) is not None:
+                title, text = feed
+                return title, text, None
+        title = " ".join(page.xpath("string((//*[local-name()='title'])[1])").get(default="").split()) or None
+        return title, " ".join(" ".join(page.xpath("//text()").getall()).split()), None
+    return None, body, None
 
 
 def _default_web_fetcher(url: str, timeout_seconds: int) -> dict[str, object]:
@@ -14046,16 +14720,6 @@ def _browser_image_url(value: object, *, base_url: str | None = None) -> str | N
     return None
 
 
-def _browser_image_srcset_urls(value: object, *, base_url: str | None = None) -> list[str]:
-    urls: list[str] = []
-    for candidate in str(value or "").split(","):
-        raw_url = candidate.strip().split()[0] if candidate.strip() else ""
-        image_url = _browser_image_url(raw_url, base_url=base_url)
-        if image_url:
-            urls.append(image_url)
-    return urls
-
-
 _PLACEHOLDER_IMAGE_HOSTS = frozenset(
     {
         "dummyimage.com",
@@ -14075,127 +14739,10 @@ def _is_placeholder_image_url(url: str) -> bool:
     return host.startswith("placeholder.") or host.endswith(".placeholder.com")
 
 
-class _BrowserImageCandidateHTMLParser(HTMLParser):
-    def __init__(self, *, base_url: str | None = None) -> None:
-        super().__init__(convert_charrefs=True)
-        self.base_url = base_url
-        self.candidates: list[dict[str, object]] = []
-        self._script_type: str | None = None
-        self._script_chunks: list[str] = []
-
-    def _append(self, raw_url: object, *, role: str, attributes: dict[str, str]) -> None:
-        image_url = _browser_image_url(raw_url, base_url=self.base_url)
-        if not image_url:
-            return
-        self.candidates.append(
-            {
-                "source_url": image_url,
-                "page_url": self.base_url,
-                "role": role,
-                "alt": attributes.get("alt") or "",
-                "title": attributes.get("title") or "",
-                "width": attributes.get("width") or "",
-                "height": attributes.get("height") or "",
-            }
-        )
-
-    def _append_srcset(self, raw_srcset: object, *, role: str, attributes: dict[str, str]) -> None:
-        for image_url in _browser_image_srcset_urls(raw_srcset, base_url=self.base_url):
-            self._append(image_url, role=role, attributes=attributes)
-
-    def _append_style_urls(self, raw_style: object, *, role: str, attributes: dict[str, str]) -> None:
-        for match in re.finditer(r"url\(([^)]+)\)", str(raw_style or ""), flags=re.IGNORECASE):
-            raw_url = match.group(1).strip().strip("\"'")
-            self._append(raw_url, role=role, attributes=attributes)
-
-    def _append_json_ld_images(self, value: object, *, attributes: dict[str, str]) -> None:
-        if isinstance(value, str):
-            self._append(value, role="json_ld_image", attributes=attributes)
-            return
-        if isinstance(value, list):
-            for item in value:
-                self._append_json_ld_images(item, attributes=attributes)
-            return
-        if not isinstance(value, dict):
-            return
-        for key, nested in value.items():
-            normalized_key = str(key or "").strip().lower()
-            if normalized_key in {"image", "thumbnail", "thumbnailurl", "contenturl", "url"}:
-                self._append_json_ld_images(nested, attributes=attributes)
-            elif isinstance(nested, (dict, list)):
-                self._append_json_ld_images(nested, attributes=attributes)
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag_name = tag.lower()
-        attributes = {str(name).lower(): str(value or "") for name, value in attrs}
-        self._append_style_urls(attributes.get("style"), role="style_background", attributes=attributes)
-        if tag_name == "img":
-            for attr_name in (
-                "src",
-                "data-src",
-                "data-original",
-                "data-lazy-src",
-                "data-image",
-                "data-image-src",
-                "data-full-src",
-                "data-large-src",
-                "data-original-src",
-                "data-media-url",
-                "data-thumb",
-                "data-thumbnail",
-            ):
-                self._append(attributes.get(attr_name), role=f"img_{attr_name}", attributes=attributes)
-            for attr_name in ("srcset", "data-srcset", "data-lazy-srcset"):
-                self._append_srcset(attributes.get(attr_name), role=f"img_{attr_name}", attributes=attributes)
-            return
-        if tag_name == "source":
-            for attr_name in ("srcset", "data-srcset", "data-lazy-srcset"):
-                self._append_srcset(attributes.get(attr_name), role=f"source_{attr_name}", attributes=attributes)
-            return
-        if tag_name == "meta":
-            key = (attributes.get("property") or attributes.get("name") or "").strip().lower()
-            if key in {"og:image", "og:image:url", "twitter:image", "twitter:image:src"}:
-                self._append(attributes.get("content"), role=key, attributes=attributes)
-            return
-        if tag_name == "link":
-            rel_tokens = {
-                token.strip().lower()
-                for token in (attributes.get("rel") or "").replace(",", " ").split()
-                if token.strip()
-            }
-            if "image_src" in rel_tokens:
-                self._append(attributes.get("href"), role="link_image_src", attributes=attributes)
-            return
-        if tag_name == "script":
-            script_type = (attributes.get("type") or "").strip().lower()
-            if script_type in {"application/ld+json", "application/json+ld"}:
-                self._script_type = script_type
-                self._script_chunks = []
-
-    def handle_data(self, data: str) -> None:
-        if self._script_type:
-            self._script_chunks.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() != "script" or not self._script_type:
-            return
-        script_text = "".join(self._script_chunks).strip()
-        self._script_type = None
-        self._script_chunks = []
-        if not script_text:
-            return
-        try:
-            payload = json.loads(script_text)
-        except json.JSONDecodeError:
-            return
-        self._append_json_ld_images(payload, attributes={})
-
-
 def _browser_image_candidates_from_html(html: str, *, page_url: str | None = None) -> list[dict[str, object]]:
-    parser = _BrowserImageCandidateHTMLParser(base_url=page_url)
-    parser.feed(html)
-    parser.close()
-    return parser.candidates
+    from nullion.plugins.browser_plugin.browser_media import image_candidates_from_html
+
+    return image_candidates_from_html(html, page_url=page_url)
 
 
 def _dedupe_browser_image_candidates(candidates: Iterable[dict[str, object]]) -> list[dict[str, object]]:
@@ -14422,6 +14969,7 @@ def _build_browser_image_collect_handler() -> ToolHandler:
             if resolved_image_url:
                 candidates.append({"source_url": resolved_image_url, "page_url": page_url, "role": "explicit"})
         skipped: list[dict[str, object]] = []
+        html_page_url = page_url
         if page_url and not html:
             try:
                 fetched_page = _default_web_fetcher(page_url, min(6, max(1, int(deadline - perf_counter()))))
@@ -14434,8 +14982,9 @@ def _build_browser_image_collect_handler() -> ToolHandler:
                     body = fetched_page.get("body")
                     if isinstance(body, str):
                         html = body
+                        html_page_url = fetched_page.get("page_url") or page_url
         if isinstance(html, str) and html.strip():
-            candidates.extend(_browser_image_candidates_from_html(html, page_url=page_url))
+            candidates.extend(_browser_image_candidates_from_html(html, page_url=html_page_url))
 
         candidates = sorted(
             _dedupe_browser_image_candidates(candidates),
@@ -14909,28 +15458,44 @@ def _build_file_download_handler(
     return handler
 
 
-def _json_get(url: str, timeout_seconds: int, *, attempts: int = 3) -> object:
-    request = urllib.request.Request(url, headers={"User-Agent": "Nullion/1.0"})
-    last_error: Exception | None = None
-    for _attempt in range(max(1, attempts)):
-        try:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                urllib.request.HTTPSHandler(context=_web_fetch_tls_context()),
-            )
-            with opener.open(request, timeout=timeout_seconds) as response:
-                payload = response.read(500_000)
-            break
-        except (OSError, TimeoutError, urllib.error.URLError) as exc:
-            last_error = exc
-    else:
-        assert last_error is not None
-        raise last_error
-    return json.loads(payload.decode("utf-8"))
+@lru_cache(maxsize=1)
+def _weather_pool():
+    from nullion.http_transport import SharedHttpClient
+    return SharedHttpClient()
 
 
-def _weather_json_get(url: str, timeout_seconds: int) -> object:
-    return _json_get(url, timeout_seconds, attempts=1)
+def _weather_remaining_time(timeout: float | None = None) -> float:
+    remaining = tool_execution_remaining_seconds()
+    if tool_execution_cancelled() or (remaining is not None and remaining <= 0):
+        raise TimeoutError("The weather check stopped before the next request.")
+    limit = timeout if timeout is not None else _weather_http_timeout_seconds()
+    return limit if remaining is None else min(limit, remaining)
+
+
+def _weather_json_get(url: str, timeout_seconds: float) -> object:
+    """Pool only public weather requests. Never replay a slow forecast or forward cookies."""
+    import httpx
+    from nullion.http_transport import http_pool_limits
+
+    client = _weather_pool().get(lambda: httpx.Client(
+        verify=_web_fetch_tls_context(), trust_env=False, limits=http_pool_limits(),
+        headers={"User-Agent": "Nullion/1.0"}, follow_redirects=False))
+    request = client.build_request("GET", url, timeout=_weather_remaining_time(timeout_seconds))
+    request.headers.pop("cookie", None)
+    try:
+        with closing(client.send(request, stream=True)) as response:
+            response.raise_for_status()
+            payload = bytearray()
+            for chunk in response.iter_bytes():
+                _weather_remaining_time(timeout_seconds)
+                if len(payload) + len(chunk) > 500_000:
+                    raise ValueError("The weather response exceeded the read limit.")
+                payload.extend(chunk)
+            return json.loads(payload)
+    except httpx.TimeoutException:
+        raise TimeoutError("The weather source did not respond in time.") from None
+    except httpx.HTTPError as error:
+        raise OSError(f"Weather request failed ({type(error).__name__}).") from None
 
 
 def _weather_http_timeout_seconds() -> int:
@@ -14943,8 +15508,17 @@ def _weather_http_timeout_seconds() -> int:
     return 5
 
 
-_WEATHER_LOCATION_CACHE_LOCK = threading.Lock()
-_WEATHER_LOCATION_CACHE: dict[tuple[int, str], tuple[float, dict[str, object]]] = {}
+class _WeatherLocationCondition(threading.Condition):
+    """Keep cachetools' single lookup, but let each waiter honor its own tool deadline."""
+
+    def wait(self, timeout=None):
+        # Condition.wait_for rechecks the pending key after each wake-up.
+        interval = min(0.1, timeout) if timeout is not None else 0.1
+        return super().wait(timeout=_weather_remaining_time(interval))
+
+
+_WEATHER_LOCATION_CACHE_LOCK = _WeatherLocationCondition()
+_WEATHER_LOCATION_CACHE = TLRUCache(256, ttu=lambda key, _value, now: now + key[2])
 
 
 def _weather_location_cache_ttl_seconds() -> int:
@@ -14955,47 +15529,6 @@ def _weather_location_cache_ttl_seconds() -> int:
         except ValueError:
             pass
     return 24 * 60 * 60
-
-
-def _weather_location_cache_key(location_text: str, json_get: Callable[[str, int], object]) -> tuple[int, str]:
-    normalized = " ".join(str(location_text or "").strip().lower().split())
-    return (id(json_get), normalized)
-
-
-def _cached_weather_location(
-    location_text: str,
-    *,
-    json_get: Callable[[str, int], object],
-) -> dict[str, object] | None:
-    ttl_seconds = _weather_location_cache_ttl_seconds()
-    if ttl_seconds <= 0:
-        return None
-    key = _weather_location_cache_key(location_text, json_get)
-    now = perf_counter()
-    with _WEATHER_LOCATION_CACHE_LOCK:
-        cached = _WEATHER_LOCATION_CACHE.get(key)
-        if not cached:
-            return None
-        cached_at, location = cached
-        if now - cached_at > ttl_seconds:
-            _WEATHER_LOCATION_CACHE.pop(key, None)
-            return None
-        return dict(location)
-
-
-def _remember_weather_location(
-    location_text: str,
-    location: dict[str, object],
-    *,
-    json_get: Callable[[str, int], object],
-) -> dict[str, object]:
-    ttl_seconds = _weather_location_cache_ttl_seconds()
-    if ttl_seconds <= 0:
-        return location
-    key = _weather_location_cache_key(location_text, json_get)
-    with _WEATHER_LOCATION_CACHE_LOCK:
-        _WEATHER_LOCATION_CACHE[key] = (perf_counter(), dict(location))
-    return location
 
 
 def _coerce_float_arg(value: object, *, name: str) -> float | None:
@@ -15024,9 +15557,15 @@ def _resolve_open_meteo_location(
         }
     if not location_text:
         raise ValueError("Provide location_text or latitude and longitude.")
-    cached_location = _cached_weather_location(location_text, json_get=json_get)
-    if cached_location is not None:
-        return cached_location
+    ttl = _weather_location_cache_ttl_seconds()
+    if not ttl:
+        return _geocode_weather_location.__wrapped__(location_text, json_get, ttl)
+    return dict(_geocode_weather_location(location_text, json_get, ttl))
+
+
+@cached(cache=_WEATHER_LOCATION_CACHE, condition=_WEATHER_LOCATION_CACHE_LOCK,
+        key=lambda location, getter, ttl: (getter, " ".join(location.casefold().split()), ttl))
+def _geocode_weather_location(location_text, json_get, ttl):
     source_url = ""
     results: object = None
     searched_locations: list[str] = []
@@ -15035,7 +15574,7 @@ def _resolve_open_meteo_location(
         searched_locations.append(candidate_location)
         query = urlencode({"name": candidate_location, "count": 1, "language": "en", "format": "json"})
         source_url = f"https://geocoding-api.open-meteo.com/v1/search?{query}"
-        payload = json_get(source_url, _weather_http_timeout_seconds())
+        payload = json_get(source_url, _weather_remaining_time())
         results = payload.get("results") if isinstance(payload, dict) else None
         if isinstance(results, list) and results:
             break
@@ -15048,7 +15587,7 @@ def _resolve_open_meteo_location(
                 json_get=json_get,
             )
             if nominatim_result is not None:
-                return _remember_weather_location(location_text, nominatim_result, json_get=json_get)
+                return nominatim_result
     if not isinstance(results, list) or not results:
         searched = ", ".join(searched_locations)
         raise ValueError(f"Could not resolve location: {location_text}" + (f" (tried: {searched})" if searched else ""))
@@ -15065,7 +15604,7 @@ def _resolve_open_meteo_location(
         precise = _resolve_nominatim_weather_location(location_text, json_get=json_get)
         if precise is None or precise.get("postal_code") != requested_postcode:
             raise ValueError("The location source matched multiple postal areas and could not resolve the requested one.")
-        return _remember_weather_location(location_text, precise, json_get=json_get)
+        return precise
     resolved_latitude = _coerce_float_arg(first.get("latitude"), name="latitude")
     resolved_longitude = _coerce_float_arg(first.get("longitude"), name="longitude")
     if resolved_latitude is None or resolved_longitude is None:
@@ -15076,15 +15615,16 @@ def _resolve_open_meteo_location(
         str(first.get("country") or "").strip(),
     ]
     label = ", ".join(part for part in label_parts if part) or location_text
-    return _remember_weather_location(location_text, {
+    return {
         "latitude": resolved_latitude,
         "longitude": resolved_longitude,
         "name": label,
+        "public_locality": True,
         **({"postal_code": requested_postcode} if requested_postcode else {}),
         "country": first.get("country"),
         "timezone": first.get("timezone"),
         "source_url": source_url,
-    }, json_get=json_get)
+    }
 
 
 def _weather_location_text_candidates(location_text: str) -> list[str]:
@@ -15121,7 +15661,7 @@ def _resolve_nominatim_weather_location(
 ) -> dict[str, object] | None:
     query = urlencode({"q": location_text, "format": "jsonv2", "limit": 1, "addressdetails": 1})
     source_url = f"https://nominatim.openstreetmap.org/search?{query}"
-    payload = json_get(source_url, _weather_http_timeout_seconds())
+    payload = json_get(source_url, _weather_remaining_time())
     if not isinstance(payload, list) or not payload:
         return None
     first = payload[0]
@@ -15263,14 +15803,29 @@ def _build_weather_forecast_handler(
     json_get: Callable[[str, int], object],
 ) -> ToolHandler:
     def _handler(invocation: ToolInvocation) -> ToolResult:
+        timings = {}
+        failed_phase = None
         try:
             arguments = dict(invocation.arguments)
+            span = None
+            if "duration_minutes" in arguments:
+                try:
+                    span = TimeWindow.elapsed(invocation.flow_context, arguments["duration_minutes"])
+                    if "hourly_hours" in arguments or span.end - span.start > timedelta(days=7):
+                        raise ValueError("Use duration_minutes up to 10080 without hourly_hours.")
+                except (TypeError, ValueError, OverflowError) as exc:
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                                      {"reason": "invalid_tool_arguments", "executed": False,
+                                       "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+                                                    "approval_bypass": False}}, error=str(exc))
             has_coordinates = arguments.get("latitude") is not None and arguments.get("longitude") is not None
             if not str(arguments.get("location_text") or "").strip() and not has_coordinates:
                 try:
                     from nullion.preferences import load_profile
+                    from nullion.users import owner_details_allowed_for_tool
 
-                    profile = load_profile()
+                    profile = (load_profile() if owner_details_allowed_for_tool(
+                        invocation.principal_id, invocation.flow_context) else {})
                 except Exception:
                     profile = {}
                 profile_location = (
@@ -15281,7 +15836,23 @@ def _build_weather_forecast_handler(
                 if profile_location:
                     arguments["location_text"] = profile_location
                     arguments["location_source"] = "saved_profile"
+                else:
+                    return ToolResult(
+                        invocation.invocation_id, invocation.tool_name, "failed",
+                        {"reason": "invalid_tool_arguments", "executed": False,
+                         "validation": {"code": "missing_location"},
+                         "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+                                      "approval_bypass": False, "argument_constraints": {"anyOf": [
+                                          {"required": ["location_text"]},
+                                          {"required": ["latitude", "longitude"]},
+                                      ]}}},
+                        "Provide a known location or both latitude and longitude.",
+                    )
+            failed_phase = "location"
+            started = perf_counter()
             location = _resolve_open_meteo_location(arguments, json_get=json_get)
+            timings[failed_phase] = round((perf_counter() - started) * 1000, 1)
+            failed_phase = None
             forecast_days = arguments.get("forecast_days", 3)
             try:
                 days = min(7, max(1, int(forecast_days)))
@@ -15290,7 +15861,11 @@ def _build_weather_forecast_handler(
             timezone = str(arguments.get("timezone") or location.get("timezone") or "auto").strip() or "auto"
             include_hourly = _coerce_bool_arg(arguments.get("include_hourly"), default=False)
             hourly_limit: int | None = None
-            if include_hourly:
+            if span is not None:
+                include_hourly = True
+                zone = None if timezone == "auto" else ZoneInfo(timezone)
+                hourly_limit = span.hourly_samples(zone, include_end_sample=True)
+            elif include_hourly:
                 requested_hours = arguments.get("hourly_hours")
                 try:
                     hourly_limit = min(168, max(1, int(requested_hours))) if requested_hours is not None else min(168, days * 24)
@@ -15308,21 +15883,30 @@ def _build_weather_forecast_handler(
                 "forecast_days": days,
             }
             if include_hourly:
+                # Open-Meteo otherwise starts the hourly series at local midnight.
+                query_args["forecast_hours"] = hourly_limit
                 query_args["hourly"] = (
                     "temperature_2m,apparent_temperature,precipitation_probability,"
                     "precipitation,weather_code,wind_speed_10m,wind_gusts_10m"
                 )
             query = urlencode(query_args)
             forecast_url = f"https://api.open-meteo.com/v1/forecast?{query}"
-            payload = json_get(forecast_url, _weather_http_timeout_seconds())
+            failed_phase = "forecast"
+            started = perf_counter()
+            payload = json_get(forecast_url, _weather_remaining_time())
+            timings[failed_phase] = round((perf_counter() - started) * 1000, 1)
             if not isinstance(payload, dict):
                 raise ValueError("Weather forecast response was not a JSON object.")
+            daily_rows = _daily_open_meteo_forecast(payload)
             hourly_rows = _hourly_open_meteo_forecast(payload, limit_hours=hourly_limit) if include_hourly else []
             current = dict(payload["current"]) if isinstance(payload.get("current"), dict) else {}
             if current:
                 current["summary"] = _weather_code_label(current.get("weather_code"))
             output = {
                 "provider": "open-meteo",
+                "show_current_summary": (arguments.get("show_current_summary") is True
+                                         and not include_hourly and not has_coordinates
+                                         and "forecast_days" not in arguments and "hourly_hours" not in arguments),
                 "source_url": forecast_url,
                 "geocoding_source_url": location.get("source_url"),
                 "location": {
@@ -15335,22 +15919,37 @@ def _build_weather_forecast_handler(
                 },
                 "location_source": arguments.get("location_source") or "tool_arguments",
                 "current": current,
-                "daily": _daily_open_meteo_forecast(payload),
+                "daily": daily_rows,
                 "hourly": hourly_rows,
+                "forecast_day_window": include_hourly and span is None and "hourly_hours" not in arguments,
+                **({"source_record_collections": [
+                    {"path": [key], "identity_fields": [field], "cardinality": cardinality}
+                    for key, field, cardinality, records in (
+                        ("hourly", "time", "many", hourly_rows),
+                        ("daily", "date", "many", daily_rows),
+                        ("current", "time", "one", [current]),
+                    ) if any(row.get(field) and any(v is not None for k,v in row.items()
+                                                   if k not in {field, "summary", "interval"})
+                             for row in records)
+                ]} if location.get("public_locality") and arguments.get("location_source", "tool_arguments") == "tool_arguments" else {}),
+                **({"requested_window": {"start": span.start.isoformat(), "end": span.end.isoformat(),
+                    "precipitation_interval": "Precipitation and probability cover the hour ending at each timestamp."}}
+                   if span is not None else {}),
                 "units": {
                     "temperature": "fahrenheit",
                     "wind_speed": "mph",
                     "precipitation": "inch",
                 },
             }
-            return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", output)
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", output,
+                response_requirements={"_timings_ms": timings})
         except Exception as exc:
+            if failed_phase:
+                timings.setdefault(failed_phase, round((perf_counter() - started) * 1000, 1))
             return ToolResult(
-                invocation.invocation_id,
-                invocation.tool_name,
-                "failed",
-                {"reason": "weather_forecast_failed"},
-                str(exc),
+                invocation.invocation_id, invocation.tool_name, "failed",
+                {"reason": "weather_forecast_failed"}, str(exc),
+                response_requirements={"_timings_ms": timings, "_failed_phase": failed_phase},
             )
 
     return _handler
@@ -15361,6 +15960,8 @@ def register_weather_forecast_tool(
     *,
     json_get: Callable[[str, int], object] | None = None,
 ) -> ToolRegistry:
+    from nullion.read_delivery import present_current_weather
+
     try:
         registry.get_spec("weather_forecast")
         return registry
@@ -15370,17 +15971,17 @@ def register_weather_forecast_tool(
         ToolSpec(
             name="weather_forecast",
             description=(
-                "Fetch current, hourly, and multi-day public forecast data from Open-Meteo using structured "
-                "coordinates or a resolvable location. Use for read-only weather forecast questions "
-                "before browser navigation or general web search when this tool is available. "
-                "Current observations and daily forecast summaries describe different time spans; "
-                "use current.summary for conditions at current.time, and daily rows for the day's forecast."
+                "For weather alone call this directly first. For a simple current reading in English use "
+                "location_text and show_current_summary=true only. For hourly or daily forecasts, comparisons, "
+                "or other languages omit that flag. Use current.summary for now, daily rows for the forecast."
             ),
             risk_level=ToolRiskLevel.LOW,
             side_effect_class=ToolSideEffectClass.READ,
             requires_approval=False,
             timeout_seconds=20,
             capability_tags=("public_web", "weather", "forecast"),
+            concurrent_read=True,
+            read_presentation=present_current_weather,
         ),
         _build_weather_forecast_handler(json_get or _weather_json_get),
     )
@@ -15412,6 +16013,7 @@ def register_market_quote_tool(
             timeout_seconds=20,
             input_schema=_default_input_schema_for_tool("market_quote"),
             capability_tags=("public_web", "market_data", "quote"),
+            concurrent_read=True,
             read_presentation=present_market_quote,
         ),
         _build_market_quote_handler(quote_fetcher or _default_market_quote_fetcher),
@@ -15420,20 +16022,11 @@ def register_market_quote_tool(
 
 
 
-def _build_kernel_tool_registry(
-    *,
-    plugin_registration_allowed: bool,
-    workspace_root: str | Path | None = None,
-    allowed_roots: list[Path] | tuple[Path, ...] | None = None,
-    terminal_executor_backend: TerminalExecutorBackend | None = None,
-    terminal_attestation_verifier: TerminalAttestationVerifier | None = None,
-    direct_web_fetch_enabled: bool | None = None,
-) -> ToolRegistry:
-    filesystem_allowed_roots = tuple(Path(root).resolve() for root in allowed_roots) if allowed_roots is not None else (() if workspace_root is None else (Path(workspace_root).resolve(),))
-    registry = ToolRegistry(
-        plugin_registration_allowed=plugin_registration_allowed,
-        filesystem_allowed_roots=filesystem_allowed_roots,
-    )
+def _register_access_tools(
+    registry: ToolRegistry, *, workspace_root, allowed_roots, terminal_executor_backend,
+    terminal_attestation_verifier, direct_web_fetch_enabled,
+) -> None:
+    """One definition of the kernel's file, terminal and web tools for startup and reload."""
     if allowed_roots is not None:
         workspace_root = None
     if _env_flag("NULLION_FILE_ACCESS_ENABLED"):
@@ -15535,10 +16128,9 @@ def _build_kernel_tool_registry(
                 name="document_create",
                 produced_artifact_extensions=('.docx', '.pdf', '.html', '.htm'),
                 description=(
-                    "Create a real .docx document artifact from structured paragraphs, sections, and existing image files. "
-                    "The built-in generator applies a report-quality layout profile; provide structured content instead of raw dumps. "
-                    "Use this as the first local document-delivery rung; if it cannot complete, request local shell "
-                    "execution as the last-resort local fallback when no external account auth is required."
+                    "Render HTML, DOCX or PDF from sections, tables and images. Each section needs a body with the "
+                    "finding and its plain URL, paragraphs, bullets or images. Heading alone has no content. "
+                    "Use custom HTML when the report requires a layout or visualization the document tool cannot render."
                 ),
                 risk_level=ToolRiskLevel.MEDIUM,
                 side_effect_class=ToolSideEffectClass.WRITE,
@@ -15662,7 +16254,9 @@ def _build_kernel_tool_registry(
                     "work when no safer dedicated structured tool can satisfy the task. Use dedicated structured tools and "
                     "reusable Python-backed local tools first when they can satisfy the task. "
                     "For inspection, prefer indexed metadata and narrowly scoped, bounded reads; avoid whole-tree scans "
-                    "and temporary files requiring cleanup. Start with the default short timeout. Reuse captured output "
+                    "and temporary files requiring cleanup. Run required observations separately from optional probes "
+                    "that can fail. Pass plain commands for independent reads, using separate native calls in Code Mode. "
+                    "Start with the default short timeout. Reuse captured output "
                     "after a failure or timeout, state incomplete coverage, and narrow any necessary follow-up instead "
                     "of repeating a broader scan. A nonzero pipeline exit does not invalidate every captured row or "
                     "prove complete coverage; avoid truncation pipelines that cause upstream SIGPIPE."
@@ -15690,6 +16284,29 @@ def _build_kernel_tool_registry(
             register_browser_image_collect_tool(registry)
         register_weather_forecast_tool(registry)
         register_market_quote_tool(registry)
+
+
+def _build_kernel_tool_registry(
+    *,
+    plugin_registration_allowed: bool,
+    workspace_root: str | Path | None = None,
+    allowed_roots: list[Path] | tuple[Path, ...] | None = None,
+    terminal_executor_backend: TerminalExecutorBackend | None = None,
+    terminal_attestation_verifier: TerminalAttestationVerifier | None = None,
+    direct_web_fetch_enabled: bool | None = None,
+) -> ToolRegistry:
+    filesystem_allowed_roots = tuple(Path(root).resolve() for root in allowed_roots) if allowed_roots is not None else (() if workspace_root is None else (Path(workspace_root).resolve(),))
+    registry = ToolRegistry(
+        plugin_registration_allowed=plugin_registration_allowed,
+        filesystem_allowed_roots=filesystem_allowed_roots,
+    )
+    registry._access_builder = partial(
+        _register_access_tools, terminal_executor_backend=terminal_executor_backend,
+        terminal_attestation_verifier=terminal_attestation_verifier,
+    )
+    registry._access_builder(registry, workspace_root=workspace_root, allowed_roots=allowed_roots,
+                             direct_web_fetch_enabled=direct_web_fetch_enabled)
+    registry._access_members.update(registry._specs)
     if _connector_access_enabled():
         register_connector_plugin(registry)
     if _env_flag("NULLION_SKILL_PACK_ACCESS_ENABLED", default=False):
@@ -15788,19 +16405,7 @@ def create_default_tool_registry(
 
 
 
-def build_default_tool_registry(
-    *,
-    workspace_root: str | Path | None = None,
-    allowed_roots: list[Path] | tuple[Path, ...] | None = None,
-    terminal_executor_backend: TerminalExecutorBackend | None = None,
-    terminal_attestation_verifier: TerminalAttestationVerifier | None = None,
-) -> ToolRegistry:
-    return create_core_tool_registry(
-        workspace_root=workspace_root,
-        allowed_roots=allowed_roots,
-        terminal_executor_backend=terminal_executor_backend,
-        terminal_attestation_verifier=terminal_attestation_verifier,
-    )
+build_default_tool_registry = create_default_tool_registry
 
 
 def _source_request_failure_metadata(exc: Exception) -> dict[str, object]:
@@ -15934,18 +16539,20 @@ def _connector_credential_candidate_names(connection: object | None, provider_id
 def _account_read_tool_timeout_seconds() -> int:
     return min(
         90,
-        _env_int("NULLION_ACCOUNT_READ_TOOL_TIMEOUT_SECONDS", 45, minimum=20),
+        integer_setting("NULLION_ACCOUNT_READ_TOOL_TIMEOUT_SECONDS", 45, minimum=20),
     )
 
 
 def _email_search_detail_fetch_limit() -> int:
     return min(
         5,
-        _env_int("NULLION_EMAIL_SEARCH_DETAIL_FETCH_LIMIT", 3, minimum=0),
+        integer_setting("NULLION_EMAIL_SEARCH_DETAIL_FETCH_LIMIT", 3, minimum=0),
     )
 
 
 def register_connector_plugin(registry: ToolRegistry) -> None:
+    from nullion.email_read_batch import MAX_MESSAGES
+
     email_tool_timeout_seconds = _account_read_tool_timeout_seconds()
     try:
         registry.get_spec("connector_request")
@@ -15961,7 +16568,9 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                     "skill instructions, keep requests under that provider's configured base URL, and never "
                     "reveal the credential value. If connector skill docs show path-only routes such as "
                     "/app/native/path, pass that connector-relative path directly or combine it with the "
-                    "configured connector gateway base; do not prepend the native third-party host. Use public "
+                    "configured connector gateway base; do not prepend the native third-party host. For an MCP "
+                    "server, POST one JSON-RPC 2.0 message in json: initialize, notifications/initialized, then "
+                    "tools/list or tools/call. Session and protocol headers are added for you. Use public "
                     "web/browser tools for generic public URLs instead."
                 ),
                 risk_level=ToolRiskLevel.HIGH,
@@ -15980,13 +16589,14 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
             ToolSpec(
                 name="email_search",
                 description=(
-                    "Search messages through an active Google Mail connector. Use this for inbox checks, "
+                    "Search messages through an active Google Mail connector. For the latest inbox mail use "
+                    "query=\"in:inbox\". A bare word searches message text. Preserve requested filters. Use for inbox checks, "
                     "triage, and finding message ids. Search results are metadata-only but include enough "
-                    "headers/snippets for broad inbox triage and prioritization. For broad multi-message "
-                    "summaries, start from these previews and read only the few selected messages whose full "
-                    "body is needed. Call email_read with a returned id before summarizing full body content "
-                    "or claiming a specific message body was read. Follow next_page_request with its exact "
-                    "query, provider and page_token when more listing coverage is needed; do not emulate "
+                    "headers or snippets for a bounded subset, counted by preview_count. Other rows carry message IDs. "
+                    "Use previews to choose plausible matches and read their exact IDs before broadening a search. "
+                    "Call email_read before making a claim that depends on a full message. "
+                    "Use a focused query and a larger page when listing coverage is needed, then follow "
+                    "next_page_request with its exact query, provider, limit and page token; do not emulate "
                     "available cursor pagination by splitting the query into date/category partitions. "
                     "resultSizeEstimate is approximate, not a verified count."
                     + _EMAIL_STATUS_EVIDENCE_CONTRACT
@@ -15997,6 +16607,7 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 timeout_seconds=email_tool_timeout_seconds,
                 input_schema=_email_search_input_schema(supports_pagination=True),
                 capability_tags=("email", "connector", "account_read"),
+                concurrent_read=True,
                 continuation_tools=("email_read",),
             ),
             _build_connector_email_search_handler(),
@@ -16011,7 +16622,8 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 description=(
                     "Read full messages through an active Google Mail connector. Use id for one exact "
                     "email_search.results[].id value. When several observed IDs are independently needed, pass ids "
-                    "with independent_messages=true in one call, including inside Code Mode. Check each message status "
+                    f"with independent_messages=true in groups of up to {MAX_MESSAGES} distinct IDs, including inside Code Mode. "
+                    "Check each message status "
                     "before claiming coverage. In Code Mode use on_error=\"return\" to preserve successful items if "
                     "one selected read fails. Reuse successful child receipts and retry only unresolved IDs when needed. "
                     "Do not infer IDs or pass placeholders. Use this whenever "
@@ -16028,6 +16640,8 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 capability_tags=("email", "connector", "account_read"),
                 same_request_read_cache=True,
                 independent_batch=("ids", "independent_messages"),
+                reads_part_of_batch=True,
+                read_batch_reuse=_reusable_mail_messages,
                 research_followups=_email_attachment_followups,
             ),
             _build_connector_email_read_handler(),
@@ -16065,10 +16679,10 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
             ToolSpec(
                 name="calendar_list",
                 description=(
-                    "List calendar events through an active Google Calendar connector for a specific time window. "
+                    "List calendar events. For relative dates pass window alone (e.g. this_weekend), never calculate dates. "
                     "Use this for agenda, schedule, availability, and calendar checks. If the user asks for a "
                     "calendar check without a time window, choose a near-term window such as today through the "
-                    "next 7 days instead of asking for options first."
+                    "next 7 days (window=next_7_days) instead of asking for options first."
                 ),
                 risk_level=ToolRiskLevel.LOW,
                 side_effect_class=ToolSideEffectClass.READ,
@@ -16115,6 +16729,7 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 input_schema=_calendar_update_input_schema(),
                 capability_tags=("calendar", "connector", "account_write"),
                 continuation_tools=("calendar_list", "calendar_delete"),
+                approval_target_review=_calendar_approval_target,
             ),
             _build_connector_calendar_update_handler(),
         ),
@@ -16133,6 +16748,7 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 input_schema=_calendar_respond_input_schema(),
                 capability_tags=("calendar", "connector", "account_write"),
                 continuation_tools=("calendar_list",),
+                approval_target_review=_calendar_approval_target,
             ),
             _build_connector_calendar_respond_handler(),
         ),
@@ -16151,6 +16767,7 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 input_schema=_calendar_delete_input_schema(),
                 capability_tags=("calendar", "connector", "account_write"),
                 continuation_tools=("calendar_list",),
+                approval_target_review=_calendar_approval_target,
             ),
             _build_connector_calendar_delete_handler(),
         ),
@@ -16202,13 +16819,15 @@ def _connector_credential_value(connection: object | None, provider_id: str) -> 
 
 
 def _connector_request_headers(connection: object | None, provider_id: str) -> dict[str, str]:
-    headers = {
+    credential = _connector_credential_value(connection, provider_id)
+    auth_header = getattr(connection, "auth_header", None)
+    return {
+        **(getattr(connection, "request_headers", None) or {}),
         "Accept": "application/json",
-        "Authorization": f"Bearer {_connector_credential_value(connection, provider_id)}",
+        **({auth_header: credential} if auth_header else {"Authorization": f"Bearer {credential}"}),
         "Connection": "close",
         "User-Agent": "Nullion connector_request/0.1",
     }
-    return headers
 
 
 @dataclass(frozen=True, repr=False)
@@ -16220,11 +16839,15 @@ class _EmailReadBatchBinding:
     allowed_bases: tuple[str, ...]
     headers: tuple[tuple[str, str], ...]
 
+    @property
+    def scope_id(self):
+        return _connector_read_binding(self.connection_identity, dict(self.headers), self.endpoint, self.allowed_bases)
+
 
 _EMAIL_READ_BATCH_BINDING: ContextVar[_EmailReadBatchBinding | None] = ContextVar(
     "email_read_batch_binding", default=None)
-_EMAIL_CONNECTION_OBSERVATION: ContextVar[Callable[[str], None] | None] = ContextVar(
-    "email_connection_observation", default=None)
+_CONNECTOR_READ_OBSERVATION: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "connector_read_observation", default=None)
 
 
 def _connector_connection_identity(connection: object | None) -> tuple[object, ...]:
@@ -16232,7 +16855,7 @@ def _connector_connection_identity(connection: object | None) -> tuple[object, .
         "provider_profile", "credential_ref", "credential_scope", "active", "permission_mode"))
 
 
-def _mail_connection_binding(identity: tuple[object, ...], headers: Mapping[str, str],
+def _connector_read_binding(identity: tuple[object, ...], headers: Mapping[str, str],
                              request_url: str, allowed_bases: Iterable[str]) -> str:
     from nullion.workflow_recovery import fingerprint
     origin = urlparse(request_url)
@@ -16261,7 +16884,7 @@ def _connector_connection_allows_write(connection: object | None) -> bool:
     return mode in {"write", "read_write", "readwrite", "rw", "read_and_write"}
 
 
-_CALENDAR_ACCOUNT_WRITE_TOOLS = frozenset({"calendar_create", "calendar_update", "calendar_respond", "calendar_delete"})
+_CALENDAR_ACCOUNT_WRITE_TOOLS = CALENDAR_CHANGE_TOOLS
 
 
 def _native_email_send_provider_has_write_connection(provider_id: str = "imap_smtp_provider") -> bool:
@@ -16412,16 +17035,6 @@ def _gmail_header_map(message: dict[str, object]) -> dict[str, str]:
     return mapped
 
 
-def _gmail_decode_body_data(data: object) -> str:
-    if not isinstance(data, str) or not data.strip():
-        return ""
-    padded = data + ("=" * ((4 - len(data) % 4) % 4))
-    try:
-        return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", "replace")
-    except Exception:
-        return ""
-
-
 def _gmail_decode_attachment_bytes(data: object) -> bytes:
     if not isinstance(data, str) or not data.strip():
         return b""
@@ -16432,62 +17045,11 @@ def _gmail_decode_attachment_bytes(data: object) -> bytes:
         return b""
 
 
-_EMAIL_HTML_DROP_BLOCK_RE = re.compile(
-    r"(?is)<\s*(?:script|style|head|noscript|svg|template)\b[^>]*>.*?<\s*/\s*(?:script|style|head|noscript|svg|template)\s*>"
-)
-_EMAIL_HTML_BLOCK_BREAK_RE = re.compile(
-    r"(?i)<\s*/?\s*(?:br|p|div|tr|table|tbody|thead|section|article|header|footer|li|ul|ol|h[1-6])\b[^>]*>"
-)
 _EMAIL_LINK_MAX_COUNT = 24
 _EMAIL_LINK_TEXT_MAX_CHARS = 180
 _EMAIL_LINK_URL_MAX_CHARS = 2048
 _EMAIL_VISIBLE_URL_RE = re.compile(r"(?i)\bhttps?://[^\s<>()\"']+")
 _EMAIL_LINK_FOLLOWUP_TOOLS = ("browser_navigate", "browser_extract_text", "web_fetch")
-
-
-class _EmailHtmlLinkParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.links: list[dict[str, str]] = []
-        self._active_links: list[dict[str, object]] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() != "a":
-            return
-        href = ""
-        for name, value in attrs:
-            if name.lower() == "href" and value:
-                href = value
-                break
-        if not href:
-            return
-        self._active_links.append({"url": href, "text_parts": []})
-
-    def handle_data(self, data: str) -> None:
-        if not data or not self._active_links:
-            return
-        for link in self._active_links:
-            parts = link.get("text_parts")
-            if isinstance(parts, list):
-                parts.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() != "a" or not self._active_links:
-            return
-        link = self._active_links.pop()
-        url = _normalize_email_link_url(str(link.get("url") or ""))
-        if not url:
-            return
-        parts = link.get("text_parts")
-        text = (
-            _clean_email_link_text(" ".join(str(part) for part in parts))
-            if isinstance(parts, list)
-            else ""
-        )
-        entry = {"url": url}
-        if text:
-            entry["text"] = text
-        self.links.append(entry)
 
 
 def _strip_email_invisible_text(text: str) -> str:
@@ -16512,10 +17074,9 @@ def _clean_email_body_text(text: str) -> str:
 
 
 def _plain_text_from_email_html(html_body: str) -> str:
-    text = _EMAIL_HTML_DROP_BLOCK_RE.sub(" ", str(html_body or ""))
-    text = _EMAIL_HTML_BLOCK_BREAK_RE.sub("\n", text)
-    text = re.sub(r"(?is)<[^>]+>", " ", text)
-    return _clean_email_body_text(text)
+    from nullion.html_source_reads import visible_text
+
+    return _clean_email_body_text(visible_text(str(html_body or ""), exclude_svg=True))
 
 
 def _clean_email_link_text(text: str) -> str:
@@ -16545,13 +17106,19 @@ def _email_link_entries_from_visible_text(text: str) -> list[dict[str, str]]:
 
 
 def _email_link_entries_from_html(html_body: str) -> list[dict[str, str]]:
-    parser = _EmailHtmlLinkParser()
-    try:
-        parser.feed(str(html_body or ""))
-        parser.close()
-    except Exception:
-        return []
-    return parser.links
+    from parsel import Selector
+
+    entries = []
+    document = Selector(text=str(html_body or ""), type="html")
+    for anchor in document.css("a[href]"):
+        try:
+            url = _normalize_email_link_url(anchor.attrib["href"])
+        except ValueError:
+            continue
+        if url:
+            label = _clean_email_link_text(" ".join(anchor.xpath(".//text()").getall()))
+            entries.append({"url": url, "text": label} if label else {"url": url})
+    return entries
 
 
 def _gmail_message_attachments(message: dict[str, object], *, limit: int = 25) -> list[dict[str, object]]:
@@ -16603,30 +17170,6 @@ def _gmail_message_attachments(message: dict[str, object], *, limit: int = 25) -
     return attachments[:limit]
 
 
-def _gmail_message_body_parts(message: dict[str, object]) -> list[tuple[str, str]]:
-    payload = message.get("payload")
-    if not isinstance(payload, dict):
-        return []
-    candidates: list[tuple[str, str]] = []
-
-    def visit(part: object) -> None:
-        if not isinstance(part, dict):
-            return
-        mime_type = str(part.get("mimeType") or "").strip().lower()
-        body = part.get("body")
-        if isinstance(body, dict):
-            text = _gmail_decode_body_data(body.get("data"))
-            if text.strip():
-                candidates.append((mime_type, text))
-        children = part.get("parts")
-        if isinstance(children, list):
-            for child in children:
-                visit(child)
-
-    visit(payload)
-    return candidates
-
-
 def _email_text_signal_score(text: str) -> int:
     cleaned = _clean_email_body_text(text)
     if not cleaned:
@@ -16647,37 +17190,24 @@ def _email_text_signal_score(text: str) -> int:
     return max(0, len(words) - (css_markers * 8))
 
 
-def _gmail_message_body_text(message: dict[str, object], *, limit: int | None = None, prefer_payload: bool = False) -> str:
-    candidates = _gmail_message_body_parts(message)
-    cleaned_candidates: list[tuple[str, str]] = []
-    for mime, value in candidates:
-        cleaned = _plain_text_from_email_html(value) if mime == "text/html" else _clean_email_body_text(value)
-        if cleaned:
-            cleaned_candidates.append((mime, cleaned))
-    text = next(
-        (value for mime, value in cleaned_candidates if mime == "text/plain" and _email_text_signal_score(value) >= 12),
-        "",
-    )
-    if not text:
-        text = next((value for mime, value in cleaned_candidates if mime == "text/html"), "")
-    if not text and cleaned_candidates:
-        text = max((value for _, value in cleaned_candidates), key=_email_text_signal_score)
-    snippet = message.get("snippet")
-    snippet_text = _clean_email_body_text(str(snippet or "")) if isinstance(snippet, str) else ""
-    if snippet_text and (not text or (not prefer_payload and _email_text_signal_score(snippet_text) > _email_text_signal_score(text) * 2)):
-        text = snippet_text
-    return text[:limit]
+def _gmail_message_body_text(candidates: list[tuple[str, str]]) -> str:
+    cleaned_candidates = [
+        (mime, _plain_text_from_email_html(value) if mime == "text/html" else _clean_email_body_text(value))
+        for mime, value in candidates
+    ]
+    plain = next((value for mime, value in cleaned_candidates if mime == "text/plain"), "")
+    html = next((value for mime, value in cleaned_candidates if mime == "text/html"), "")
+    return plain if plain and (not html or _email_text_signal_score(plain) >= 12) else html
 
 
-def _gmail_message_links(message: dict[str, object], *, limit: int = _EMAIL_LINK_MAX_COUNT) -> list[dict[str, str]]:
+def _gmail_message_links(parts: list[tuple[str, str]], snippet: object, *, limit: int = _EMAIL_LINK_MAX_COUNT) -> list[dict[str, str]]:
     entries: list[dict[str, str]] = []
-    for mime, value in _gmail_message_body_parts(message):
+    for mime, value in parts:
         if mime == "text/html":
             entries.extend(_email_link_entries_from_html(value))
             entries.extend(_email_link_entries_from_visible_text(_plain_text_from_email_html(value)))
         else:
             entries.extend(_email_link_entries_from_visible_text(value))
-    snippet = message.get("snippet")
     if isinstance(snippet, str):
         entries.extend(_email_link_entries_from_visible_text(snippet))
 
@@ -16731,18 +17261,22 @@ def _compact_gmail_message(message: dict[str, object], *, include_body: bool = F
         compact["attachment_requires_tool"] = "email_attachment_read"
         compact["next_tool"] = "email_attachment_read"
     if include_body:
-        body = _gmail_message_body_text(message)
+        from nullion.gmail_body import gmail_body_alternatives
+
+        parts = gmail_body_alternatives(message.get("payload"))
+        payload_body = _gmail_message_body_text(parts)
+        preview = str(compact.get("snippet") or "")
+        use_preview = bool(preview and (
+            not payload_body or _email_text_signal_score(preview) > _email_text_signal_score(payload_body) * 2
+        ))
+        body = preview if use_preview else payload_body
         if body:
             compact["body"] = body
-            payload_body = _gmail_message_body_text(message, prefer_payload=True)
-            if payload_body != body:
-                # A readable snippet remains useful, but cannot replace the
-                # retained payload when a later date/amount needs inspection.
-                compact["body_payload"] = payload_body
+            if use_preview:
                 compact["body_is_preview"] = True
-            elif not _gmail_message_body_parts(message):
-                compact["body_is_preview"] = True
-        links = _gmail_message_links(message)
+                if payload_body:
+                    compact["body_payload"] = payload_body
+        links = _gmail_message_links(parts, snippet)
         if links:
             compact["links"] = links
             if _email_links_include_http_url(links):
@@ -16760,14 +17294,18 @@ def _compact_google_calendar_event(event: dict[str, object]) -> dict[str, object
         "location": event.get("location"),
         "description": event.get("description"),
         "htmlLink": event.get("htmlLink"),
+        "recurringEventId": event.get("recurringEventId"),
     }
+    organizer = event.get("organizer")
+    if isinstance(organizer, dict):
+        compact["organizer"] = {key: organizer[key] for key in ("email", "displayName", "self") if organizer.get(key)}
     attendees = event.get("attendees")
     if isinstance(attendees, list):
         compact["attendees"] = [
             {
                 key: attendee.get(key)
-                for key in ("email", "displayName", "responseStatus")
-                if isinstance(attendee, dict) and attendee.get(key) not in (None, "", [], {})
+                for key in ("email", "displayName", "responseStatus", "self")
+                if isinstance(attendee, dict) and attendee.get(key) not in (None, "", [], {}, False)
             }
             for attendee in attendees[:20]
             if isinstance(attendee, dict)
@@ -16864,6 +17402,17 @@ def _connector_json_payload_from_response(
     return payload
 
 
+def _observed_connector_read(invocation, *, provider_id, url, params):
+    """Bind to the connection that actually issued this request, including credential changes."""
+    observations = []
+    token = _CONNECTOR_READ_OBSERVATION.set(observations.append)
+    try:
+        data = _connector_json_request(invocation, provider_id=provider_id, url=url, params=params)
+        return data, observations[0] if observations else None
+    finally:
+        _CONNECTOR_READ_OBSERVATION.reset(token)
+
+
 def _connector_json_request(
     invocation: ToolInvocation,
     *,
@@ -16895,9 +17444,9 @@ def _connector_json_request(
     request_url, resolution = _connector_request_target(url, params or {}, connection, provider_id, allowed_bases=allowed_bases)
     headers = _connector_request_headers(connection, provider_id) if binding is None else dict(binding.headers)
     late_binding = (invocation.research_followup_metadata or {}).get("connection_binding")
-    observe_connection = _EMAIL_CONNECTION_OBSERVATION.get()
+    observe_connection = _CONNECTOR_READ_OBSERVATION.get()
     if late_binding is not None or observe_connection is not None:
-        connection_binding = _mail_connection_binding(
+        connection_binding = _connector_read_binding(
             _connector_connection_identity(connection), headers, request_url, allowed_bases)
         if late_binding is not None and connection_binding != late_binding:
             raise _MailConnectionChanged("The mailbox connection changed since the source message was read.")
@@ -17206,7 +17755,11 @@ def _connector_request_target(raw_url: str, raw_params: object, connection: obje
 
 
 def _build_connector_request_handler() -> ToolHandler:
+    from nullion.connector_mcp import (forget_mcp_session, is_mcp_message, mcp_request_headers,
+                                       read_mcp_event_stream, remember_mcp_session)
+
     def handler(invocation: ToolInvocation) -> ToolResult:
+        mcp_session = None
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         raw_url = invocation.arguments.get("url")
         if not provider_id:
@@ -17247,6 +17800,11 @@ def _build_connector_request_handler() -> ToolHandler:
             payload, payload_headers = _connector_request_payload(invocation, method)
             headers = _connector_request_headers(connection, provider_id)
             headers.update(payload_headers)
+            message = invocation.arguments.get("json")
+            if method == "POST" and is_mcp_message(message):
+                mcp_session = _connector_read_binding(
+                    (invocation.principal_id, *_connector_connection_identity(connection)), headers, url, (url,))
+                headers.update(mcp_request_headers(message, mcp_session))
             request = urllib.request.Request(
                 url,
                 data=payload,
@@ -17260,7 +17818,11 @@ def _build_connector_request_handler() -> ToolHandler:
             with opener.open(request, timeout=20) as response:
                 status_code = getattr(response, "status", 200)
                 content_type = response.headers.get_content_type()
-                body = response.read(1_000_000).decode("utf-8", "ignore")
+                if mcp_session is not None and content_type == "text/event-stream" and "id" in message:
+                    body = json.dumps(read_mcp_event_stream(response, message, timeout=20))
+                else:
+                    body = response.read(1_000_000).decode("utf-8", "ignore")
+                response_headers = response.headers
             output: dict[str, object] = {
                 "url": url,
                 "provider_id": provider_id,
@@ -17272,6 +17834,8 @@ def _build_connector_request_handler() -> ToolHandler:
                 output["json"] = json.loads(body)
             except Exception:
                 output["text"] = body[:20000]
+            if mcp_session is not None:
+                remember_mcp_session(message, mcp_session, response_headers, output.get("json"))
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
@@ -17280,6 +17844,8 @@ def _build_connector_request_handler() -> ToolHandler:
                 error=None,
             )
         except urllib.error.HTTPError as exc:
+            if exc.code == 404 and mcp_session is not None:
+                forget_mcp_session(mcp_session)
             output, error = _connector_http_error_output(
                 exc,
                 provider_id=provider_id,
@@ -17319,7 +17885,7 @@ def _build_connector_email_search_handler() -> ToolHandler:
     def handler(invocation: ToolInvocation) -> ToolResult:
         from nullion.workflow_reasoning import cursor_page_evidence
         raw_query = invocation.arguments.get("query")
-        raw_limit = invocation.arguments.get("limit", 10)
+        raw_limit = invocation.arguments.get("limit", _EMAIL_SEARCH_DEFAULT_RESULTS)
         if not isinstance(raw_query, str) or not raw_query.strip():
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -17336,14 +17902,14 @@ def _build_connector_email_search_handler() -> ToolHandler:
                 output={},
                 error="limit must be a positive integer",
             )
-        limit = min(raw_limit, 10)
+        limit = min(raw_limit, _GMAIL_LIST_MAX_RESULTS)
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         try:
             if not provider_id:
                 provider_id = _default_email_connector_provider_id(invocation.principal_id)
             connection = _connector_connection_for_invocation(invocation, provider_id)
             endpoint = _email_messages_endpoint_for_provider(connection, provider_id)
-            listing = _connector_json_request(
+            listing, read_binding = _observed_connector_read(
                 invocation,
                 provider_id=provider_id,
                 url=endpoint,
@@ -17352,6 +17918,9 @@ def _build_connector_email_search_handler() -> ToolHandler:
             )
             raw_messages = listing.get("messages")
             messages = raw_messages if isinstance(raw_messages, list) else []
+            # A zero-result response may omit the repeated messages field.
+            listed = isinstance(raw_messages, list) or ("messages" not in listing and (
+                listing.get("resultSizeEstimate") == 0 or bool(listing.get("nextPageToken"))))
             results: list[dict[str, object]] = []
             detail_fetch_limit = _email_search_detail_fetch_limit()
             metadata_candidates = []
@@ -17365,17 +17934,21 @@ def _build_connector_email_search_handler() -> ToolHandler:
                     metadata_candidates.append((len(results), message_id))
                 results.append(_compact_gmail_message(item, include_body=False))
 
+            detail_invocation = replace(invocation, research_followup_metadata={
+                **(invocation.research_followup_metadata or {}), "connection_binding": read_binding,
+            }) if read_binding else invocation
+
             def hydrate(message_id):
                 if tool_execution_cancelled() or tool_execution_remaining_seconds() == 0:
                     return None
                 try:
                     detail = _connector_json_request(
-                        invocation,
+                        detail_invocation,
                         provider_id=provider_id,
                         url=f"{endpoint}/{quote(message_id, safe='')}",
                         params={"format": "metadata", "fields": "id,threadId,labelIds,snippet,payload(headers)"},
                     )
-                    return _compact_gmail_message(detail, include_body=False)
+                    return _compact_gmail_message(detail, include_body=False) if detail.get("id") == message_id else None
                 except Exception:
                     return None
 
@@ -17398,6 +17971,7 @@ def _build_connector_email_search_handler() -> ToolHandler:
                     "provider_id": provider_id,
                     "resultSizeEstimate": listing.get("resultSizeEstimate"),
                     "result_count": len(results),
+                    "preview_count": sum(bool(row.get("headers") or row.get("snippet")) for row in results),
                     "limit": limit,
                     "has_more": bool(listing.get("nextPageToken")),
                     "next_page_token": listing.get("nextPageToken") or None,
@@ -17406,9 +17980,10 @@ def _build_connector_email_search_handler() -> ToolHandler:
                         "page_token": listing["nextPageToken"]}} if listing.get("nextPageToken") else None),
                     "source_pagination": cursor_page_evidence(
                         scope={'principal_id': invocation.principal_id, 'provider_id': provider_id,
+                               'connection': read_binding or _connector_connection_identity(connection),
                                'query': raw_query.strip()},
                         cursor=invocation.arguments.get('page_token'), next_cursor=listing.get('nextPageToken'),
-                        result_count=len(results)),
+                        result_count=len(results), page_complete=listed and len(messages) == len(results)),
                     "results": results,
                     "body_included": False,
                     **_email_body_continuation_metadata(results),
@@ -17440,37 +18015,14 @@ def _email_attachment_safe_filename(value: object, *, mime_type: str = "") -> tu
     return filename, stem, suffix
 
 
-def _extract_pdf_text(data: bytes, *, limit: int = 12000) -> tuple[str, int, bool]:
-    from pypdf import PdfReader
-
-    reader = PdfReader(BytesIO(data))
-    page_count = len(reader.pages)
-    parts: list[str] = []
-    total_chars = 0
-    truncated = False
-    for page in reader.pages:
-        page_text = (page.extract_text() or "").strip()
-        if not page_text:
-            continue
-        parts.append(page_text)
-        total_chars += len(page_text)
-        if total_chars > limit:
-            truncated = True
-            break
-    text = "\n\n".join(parts).replace("\r\n", "\n").replace("\r", "\n").strip()
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    if len(text) > limit:
-        text = text[:limit].rstrip()
-        truncated = True
-    return text, page_count, truncated
-
-
-def _email_attachment_text_preview(data: bytes, *, mime_type: str, filename: str, limit: int = 6000) -> str:
+def _email_attachment_text_preview(data: bytes, *, mime_type: str, filename: str, limit: int = 6000, metadata=None) -> str:
     normalized_type = mime_type.split(";", 1)[0].strip().lower()
     suffix = Path(filename).suffix.lower()
     if normalized_type == "application/pdf" or suffix == ".pdf":
         try:
-            text, _page_count, _truncated = _extract_pdf_text(data, limit=limit)
+            text, pages, truncated = _extract_pdf_text(data, limit=limit)
+            if text and metadata is not None:
+                metadata.update(page_count=pages, text_extraction_method="pypdfium2", text_preview_truncated=truncated)
         except Exception:
             return ""
         return text
@@ -17586,20 +18138,9 @@ def _build_connector_email_attachment_read_handler() -> ToolHandler:
                     )
                 ],
             }
-            text_preview = _email_attachment_text_preview(data, mime_type=mime_type, filename=filename)
+            text_preview = _email_attachment_text_preview(data, mime_type=mime_type, filename=filename, metadata=output)
             if text_preview:
                 output["text_preview"] = text_preview
-                normalized_type = mime_type.split(";", 1)[0].strip().lower()
-                if normalized_type == "application/pdf" or suffix == ".pdf":
-                    try:
-                        _pdf_text, page_count, preview_truncated = _extract_pdf_text(data, limit=6000)
-                    except Exception:
-                        page_count = 0
-                        preview_truncated = False
-                    if page_count:
-                        output["page_count"] = page_count
-                        output["text_extraction_method"] = "pypdf"
-                        output["text_preview_truncated"] = preview_truncated
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
@@ -17692,12 +18233,62 @@ def _email_attachment_followups(result: ToolResult) -> Iterable[tuple[str, Mappi
                                                 'attachment_id': attachment_id}, {**metadata, 'connection_binding': binding}
 
 
+def _mail_read_scope(invocation, connection_binding):
+    """Opaque receipt scope. An account can serve several independent users."""
+    from nullion.workflow_recovery import fingerprint
+
+    return fingerprint((invocation.principal_id, connection_binding))
+
+
+def _mail_batch_binding(invocation, provider_id):
+    connection = _connector_connection_for_invocation(invocation, provider_id)
+    return _EmailReadBatchBinding(invocation.principal_id, provider_id,
+        _connector_connection_identity(connection), _email_messages_endpoint_for_provider(connection, provider_id),
+        _connector_allowed_base_urls(connection, provider_id), tuple(_connector_request_headers(connection, provider_id).items()))
+
+
+def _reusable_mail_messages(invocation, receipts):
+    """Match only successful native children in this request, principal and mailbox."""
+    from nullion.source_context_projection import native_mail_messages, usable_mail_read
+
+    ids = invocation.arguments.get("ids", [invocation.arguments.get("id")])
+    if not isinstance(ids, list) or not ids or not all(isinstance(key, str) for key in ids):
+        return None
+    positions = {key: pos for pos, key in enumerate(ids)}
+    candidates = {}
+    for receipt in receipts:
+        if not usable_mail_read(receipt):
+            continue
+        for prefix, native in native_mail_messages(receipt.output, require_body=False):
+            key = native["message"].get("id")
+            if not isinstance(key, str) or key not in positions:
+                continue
+            scope = native.get("evidence_scope") or {}
+            binding = scope.get("mail_connection_binding") if isinstance(scope, dict) else None
+            if binding:
+                # Earlier receipts own the original pointers. A regrouped
+                # alias in the same request cannot become a fresh observation.
+                candidates.setdefault((native.get("provider_id"), binding, key), {
+                    "output": native, "reused_from": {"invocation_id": receipt.invocation_id, "json_pointer": prefix}})
+    if not candidates:
+        return None
+    try:
+        provider = (str(invocation.arguments.get("provider_id") or "").strip()
+                    or _default_email_connector_provider_id(invocation.principal_id))
+        active = _mail_batch_binding(invocation, provider).scope_id
+    except Exception:
+        return None  # The ordinary adapter reports unavailable connections.
+    matches = {pos: candidate for key, pos in positions.items()
+               if (candidate := candidates.get((provider, active, key)))}
+    return ReadBatchReuse(active, matches) if matches else None
+
+
 def _build_connector_email_read_handler() -> ToolHandler:
     def prepare_batch(invocation, provider_id):
-        connection = _connector_connection_for_invocation(invocation, provider_id)
-        binding = _EmailReadBatchBinding(invocation.principal_id, provider_id,
-            _connector_connection_identity(connection), _email_messages_endpoint_for_provider(connection, provider_id),
-            _connector_allowed_base_urls(connection, provider_id), tuple(_connector_request_headers(connection, provider_id).items()))
+        binding = _mail_batch_binding(invocation, provider_id)
+        reuse = invocation.read_batch_reuse
+        if reuse and binding.scope_id != reuse.scope_id:
+            raise _MailConnectionChanged("The mail connection changed while preparing the read.")
 
         def read(child):
             token = _EMAIL_READ_BATCH_BINDING.set(binding)
@@ -17706,7 +18297,7 @@ def _build_connector_email_read_handler() -> ToolHandler:
             finally:
                 _EMAIL_READ_BATCH_BINDING.reset(token)
 
-        return read
+        return read, _mail_read_scope(invocation, binding.scope_id)
 
     def handler(invocation: ToolInvocation) -> ToolResult:
         if isinstance(invocation.arguments.get("ids"), list):
@@ -17723,23 +18314,32 @@ def _build_connector_email_read_handler() -> ToolHandler:
             if not provider_id:
                 provider_id = _default_email_connector_provider_id(invocation.principal_id)
             binding = _EMAIL_READ_BATCH_BINDING.get()
+            reuse = invocation.read_batch_reuse
+            if reuse and binding is None:
+                if _mail_batch_binding(invocation, provider_id).scope_id != reuse.scope_id:
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                        {"reason": "email_source_unavailable", "executed": False},
+                        "The mail connection changed while preparing the read.")
+                item = reuse.items[0]
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", copy.deepcopy(item["output"]),
+                    response_requirements={"_native_mail_scope": _mail_read_scope(invocation, reuse.scope_id),
+                        "_native_reused_observation": {
+                        "origin_invocation_id": item["reused_from"]["invocation_id"],
+                        "json_pointer": item["reused_from"]["json_pointer"],
+                        "same_request": True, "external_read_executed": False}})
             if binding is None:
                 connection = _connector_connection_for_invocation(invocation, provider_id)
                 endpoint = _email_messages_endpoint_for_provider(connection, provider_id)
             else:
                 endpoint = binding.endpoint
-            connection_observation = []
-            token = _EMAIL_CONNECTION_OBSERVATION.set(connection_observation.append)
-            try:
-                message = _connector_json_request(
-                    invocation,
-                    provider_id=provider_id,
-                    url=f"{endpoint}/{quote(raw_id.strip(), safe='')}",
-                    params={"format": "full"},
-                )
-            finally:
-                _EMAIL_CONNECTION_OBSERVATION.reset(token)
+            message, read_binding = _observed_connector_read(
+                invocation, provider_id=provider_id, url=f"{endpoint}/{quote(raw_id.strip(), safe='')}",
+                params={"format": "full"},
+            )
             compact_message = _compact_gmail_message(message, include_body=True)
+            if compact_message.get("id") != raw_id.strip():
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                    {"reason": "email_message_identity_mismatch"}, "The provider did not return the selected message.")
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
@@ -17749,38 +18349,22 @@ def _build_connector_email_read_handler() -> ToolHandler:
                     "provider_id": provider_id,
                     "message": compact_message,
                     "evidence_scope": {**_email_message_evidence_scope(compact_message),
-                        **({"mail_connection_binding": connection_observation[0]} if connection_observation else {})},
+                        **({"mail_connection_binding": read_binding} if read_binding else {})},
                 },
+                response_requirements=({"_native_mail_scope": _mail_read_scope(invocation, read_binding)}
+                                       if read_binding else {}),
                 error=None,
             )
         except Exception as exc:
-            return _email_read_source_required_failure_result(invocation, raw_id, exc)
+            return _email_read_failure_result(invocation, raw_id, exc)
 
     return handler
 
 
 def _build_connector_calendar_list_handler() -> ToolHandler:
     def handler(invocation: ToolInvocation) -> ToolResult:
-        raw_start = invocation.arguments.get("start")
-        raw_end = invocation.arguments.get("end")
         raw_max = invocation.arguments.get("max", 10)
         query = str(invocation.arguments.get("query") or "").strip()
-        if not isinstance(raw_start, str) or not raw_start.strip():
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={},
-                error="Missing required argument: start",
-            )
-        if not isinstance(raw_end, str) or not raw_end.strip():
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={},
-                error="Missing required argument: end",
-            )
         if not isinstance(raw_max, int) or raw_max <= 0:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -17789,7 +18373,11 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
                 output={},
                 error="max must be a positive integer",
             )
-        limit = min(raw_max, 50)
+        window = _validated_calendar_window(invocation)
+        if isinstance(window, ToolResult):
+            return window
+        raw_start, raw_end = window
+        limit = min(raw_max, _GOOGLE_CALENDAR_PAGE_MAX_RESULTS)
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         page_token = invocation.arguments.get('page_token')
         if page_token is not None and (not isinstance(page_token, str) or not page_token):
@@ -17803,7 +18391,7 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
 
             source_binding = calendar_connection_binding(connection)
             endpoint = _calendar_events_endpoint_for_provider(connection, provider_id)
-            listing = _connector_json_request(
+            listing, read_binding = _observed_connector_read(
                 invocation,
                 provider_id=provider_id,
                 url=endpoint,
@@ -17830,7 +18418,8 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
                 if isinstance(item, dict)
             ]
             selected = _calendar_selected_results_payload(results, query=query)
-            complete = not page_token and not next_token and len(items) <= limit and "items" in listing
+            page_complete = len(items) <= limit and "items" in listing
+            complete = not page_token and not next_token and page_complete
             start, end = raw_start.strip(), raw_end.strip()
             observed = calendar_memory_observation(
                 invocation, connection, started_at=started_at, source_binding=source_binding, rows=results,
@@ -17858,8 +18447,9 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
                         'page_token': next_token} if next_token else None),
                     'source_pagination': cursor_page_evidence(scope={'tool': 'calendar_list',
                         'principal_id': invocation.principal_id,
+                        'connection': read_binding or source_binding or _connector_connection_identity(connection),
                         'provider_id': provider_id, 'start': raw_start.strip(), 'end': raw_end.strip(), 'query': query},
-                        cursor=page_token, next_cursor=next_token, result_count=len(results)),
+                        cursor=page_token, next_cursor=next_token, result_count=len(results), page_complete=page_complete),
                     **selected,
                 },
                 error=None,
@@ -18114,24 +18704,74 @@ def _build_connector_calendar_update_handler() -> ToolHandler:
     return handler
 
 
+def _own_calendar_attendee(event: object) -> dict[str, object] | None:
+    attendees = event.get("attendees") if isinstance(event, dict) else None
+    own = [row for row in attendees if isinstance(row, dict) and row.get("self") is True] if isinstance(attendees, list) else []
+    return dict(own[0]) if len(own) == 1 else None
+
+
+_NOT_A_CALENDAR_GUEST = "The connected account is not a guest on this event, so there is no response to change."
+
+
+def _calendar_approval_target(invocation: ToolInvocation) -> dict[str, object] | ToolResult:
+    """Read the exact event before asking. An unreadable event must never produce a card."""
+    raw_event_id = invocation.arguments.get("event_id")
+    if not isinstance(raw_event_id, str) or _invalid_concrete_resource_id_reason(raw_event_id):
+        return _invalid_calendar_event_id_result(invocation, raw_event_id)
+    provider_id = str(invocation.arguments.get("provider_id") or "").strip()
+    try:
+        provider_id, connection = _calendar_write_provider_and_connection(invocation)
+        event = _connector_json_request(
+            invocation,
+            provider_id=provider_id,
+            url=_calendar_event_endpoint_for_provider(
+                connection,
+                provider_id,
+                calendar_id=_calendar_id_from_invocation(invocation),
+                event_id=raw_event_id.strip(),
+            ),
+        )
+        if event.get("id") != raw_event_id.strip():
+            raise ValueError("The calendar returned a different event.")
+        if event.get("status") == "cancelled":
+            raise ValueError("This calendar event was already cancelled.")
+        if invocation.tool_name == "calendar_respond" and _own_calendar_attendee(event) is None:
+            raise ValueError(_NOT_A_CALENDAR_GUEST)
+    except PermissionError as exc:
+        return _calendar_write_read_only_result(invocation, str(exc))
+    except Exception as exc:
+        return ToolResult(
+            invocation_id=invocation.invocation_id,
+            tool_name=invocation.tool_name,
+            status="failed",
+            output={"provider_id": provider_id, "event_id": raw_event_id, "reason": "calendar_event_unavailable"},
+            error=f"The calendar event could not be read, so nothing was changed. {exc}",
+        )
+    compact = _compact_google_calendar_event(event)
+    return {
+        "type": "calendar_event",
+        **{key: compact[key] for key in ("id", "summary", "start", "end", "location", "organizer") if key in compact},
+        "recurrence": "occurrence" if event.get("recurringEventId") else "series" if event.get("recurrence") else "",
+    }
+
+
 def _build_connector_calendar_respond_handler() -> ToolHandler:
     def handler(invocation: ToolInvocation) -> ToolResult:
         raw_event_id = invocation.arguments.get("event_id")
         if not isinstance(raw_event_id, str) or _invalid_concrete_resource_id_reason(raw_event_id):
             return _invalid_calendar_event_id_result(invocation, raw_event_id)
         response_status = str(invocation.arguments.get("response_status") or "").strip()
-        if response_status not in {"accepted", "declined", "tentative", "needsAction"}:
+        if response_status not in {"accepted", "declined", "tentative"}:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="failed",
                 output={"event_id": raw_event_id},
-                error="response_status must be one of accepted, declined, tentative, or needsAction.",
+                error="response_status must be one of accepted, declined, or tentative.",
             )
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         try:
             provider_id, connection = _calendar_write_provider_and_connection(invocation)
-            attendee_email = str(invocation.arguments.get("attendee_email") or "").strip()
             endpoint = _calendar_event_endpoint_for_provider(
                 connection,
                 provider_id,
@@ -18143,31 +18783,19 @@ def _build_connector_calendar_respond_handler() -> ToolHandler:
                 provider_id=provider_id,
                 url=endpoint,
             )
-            existing_attendees = existing_event.get("attendees") if isinstance(existing_event, dict) else None
-            attendees = [dict(item) for item in existing_attendees if isinstance(item, dict)] if isinstance(existing_attendees, list) else []
-            if attendee_email:
-                matched = False
-                for attendee in attendees:
-                    if str(attendee.get("email") or "").strip().casefold() == attendee_email.casefold():
-                        attendee["responseStatus"] = response_status
-                        matched = True
-                if not matched:
-                    attendees.append({"email": attendee_email, "responseStatus": response_status})
-            else:
-                matched = False
-                for attendee in attendees:
-                    if attendee.get("self") is True:
-                        attendee["responseStatus"] = response_status
-                        matched = True
-                if not matched:
-                    raise ValueError("Could not find the current user's attendee record; provide attendee_email.")
+            own_attendee = _own_calendar_attendee(existing_event)
+            if own_attendee is None:
+                raise ValueError(_NOT_A_CALENDAR_GUEST)
             event = _connector_json_request(
                 invocation,
                 provider_id=provider_id,
                 url=endpoint,
                 params=_calendar_send_updates_params(invocation),
                 method="PATCH",
-                json_payload={"attendees": attendees},
+                # attendeesOmitted marks this list as partial, so the provider
+                # updates this participant and leaves every other guest alone.
+                json_payload={"attendeesOmitted": True,
+                              "attendees": [{**own_attendee, "responseStatus": response_status}]},
             )
             return _calendar_write_result(
                 invocation,
@@ -18391,26 +19019,45 @@ def _build_web_search_handler(
                 error=f"limit must be at least 1, got {limit}",
             )
 
+        from nullion.public_search_batch import search_query_context
+
+        with search_query_context(invocation) as diagnostics:
+            return query_result(invocation, raw_query, limit, diagnostics)
+
+    def query_result(invocation, raw_query, limit, diagnostics):
         try:
             results = web_searcher(raw_query, limit)
         except Exception as exc:  # pragma: no cover - caller-provided searcher guard
-            status_code = getattr(exc, "code", None)
+            from nullion.chat_backend import SearchUnavailable
+
+            failure = exc if isinstance(exc, SearchUnavailable) else exc.__cause__
+            status_code = getattr(exc, "code", None) or diagnostics.get("provider_status")
             systemic_http_failure = isinstance(status_code, int) and (
                 status_code in {401, 402, 403, 408, 429} or status_code >= 500
             )
             failure_scope = "tool" if systemic_http_failure or isinstance(exc, urllib.error.URLError) else "invocation"
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={
-                    "query": raw_query,
-                    "reason": "web_search_failed",
-                    "failure_scope": failure_scope,
-                    **({"status_code": status_code} if isinstance(status_code, int) else {}),
-                },
-                error=str(exc),
-            )
+            diagnostics = {
+                **diagnostics,
+                **({"search_attempts": failure.attempts} if isinstance(failure, SearchUnavailable) else {}),
+                **({"status_code": status_code} if isinstance(status_code, int) else {}),
+            }
+            # A provider error does not disable built-in engines which completed
+            # the query and found no usable matches. Keep the provider diagnostic.
+            attempts = set(failure.attempts.values()) if isinstance(failure, SearchUnavailable) else set()
+            no_matches = {"empty", "no_safe_links"}
+            if attempts & no_matches:
+                failure_scope = "invocation"
+            if attempts and attempts <= no_matches:
+                results = []
+            else:
+                return ToolResult(
+                    invocation_id=invocation.invocation_id,
+                    tool_name=invocation.tool_name,
+                    status="failed",
+                    output={"query": raw_query, "reason": "web_search_failed",
+                            "failure_scope": failure_scope, **diagnostics},
+                    error=str(exc),
+                )
 
         usable_results = [
             result
@@ -18431,6 +19078,7 @@ def _build_web_search_handler(
                     "query": raw_query,
                     "reason": "no_usable_search_results",
                     "failure_scope": "invocation",
+                    **diagnostics,
                     "result_count": len(results),
                     "candidates": candidates,
                 },
@@ -18444,7 +19092,7 @@ def _build_web_search_handler(
             invocation_id=invocation.invocation_id,
             tool_name=invocation.tool_name,
             status="completed",
-            output={"result_kind": "public_search_results", "query": raw_query, "results": usable_results},
+            output={"result_kind": "public_search_results", "query": raw_query, "results": usable_results, **diagnostics},
             error=None,
         )
 
@@ -18556,14 +19204,20 @@ def _build_file_search_handler(
 
     def handler(invocation: ToolInvocation) -> ToolResult:
         raw_pattern = invocation.arguments.get("pattern")
-        if not isinstance(raw_pattern, str) or not raw_pattern:
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={},
-                error="Missing required argument: pattern",
-            )
+        raw_extension = invocation.arguments.get("extension")
+        sort_by = invocation.arguments.get("sort_by", "discovery")
+        extension = raw_extension.lstrip(".").lower() if isinstance(raw_extension, str) else None
+        invalid = (
+            (raw_extension is not None and (not extension or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", extension)))
+            or (raw_pattern is not None and (not isinstance(raw_pattern, str) or not raw_pattern))
+            or (not raw_pattern and not extension)
+            or sort_by not in ("discovery", "created_at", "modified_at")
+            or (invocation.arguments.get("search_contents") is True and not raw_pattern)
+        )
+        if invalid:
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                {"reason": "invalid_tool_arguments", "executed": False},
+                "Choose a pattern or extension, a supported sort_by, and supply a pattern for content search.")
 
         search_roots = _effective_filesystem_roots(
             invocation=invocation,
@@ -18598,13 +19252,17 @@ def _build_file_search_handler(
         if isinstance(raw_limit, int) and raw_limit > 0:
             limit = min(raw_limit, 500)
 
-        pattern = raw_pattern.lower()
+        pattern = raw_pattern.lower() if raw_pattern else None
+        ranked = sort_by != "discovery"
         search_contents = bool(invocation.arguments.get("search_contents"))
-        max_entries = _env_int("NULLION_FILE_SEARCH_MAX_ENTRIES", 25_000, minimum=1)
-        max_content_bytes = _env_int("NULLION_FILE_SEARCH_CONTENT_MAX_BYTES", 65_536, minimum=1)
+        max_entries = integer_setting("NULLION_FILE_SEARCH_MAX_ENTRIES", 25_000, minimum=1)
+        max_content_bytes = integer_setting("NULLION_FILE_SEARCH_CONTENT_MAX_BYTES", 65_536, minimum=1)
         matches: list[str] = []
         match_details: list[dict[str, object]] = []
         seen_matches: set[str] = set()
+        ranked_matches: list[tuple[float, str, dict[str, object]]] = []
+        without_timestamp = 0
+        unranked_paths: list[str] = []
         scanned_entries = 0
         scanned_files = 0
         truncated = False
@@ -18614,10 +19272,17 @@ def _build_file_search_handler(
             nonlocal scan_errors
             scan_errors += 1
 
+        def ranking_deadline_reached() -> bool:
+            remaining = tool_execution_remaining_seconds()
+            return tool_execution_cancelled() or (remaining is not None and remaining <= 0.25)
+
         for root in search_roots:
             for current_dir, dirnames, filenames in os.walk(
                 root, topdown=True, followlinks=False, onerror=record_scan_error,
             ):
+                if ranked and ranking_deadline_reached():
+                    truncated = True
+                    break
                 scanned_entries += 1
                 if scanned_entries > max_entries:
                     truncated = True
@@ -18627,7 +19292,7 @@ def _build_file_search_handler(
                 scoped_dirnames: list[str] = []
                 for dirname in sorted(dirnames):
                     scanned_entries += 1
-                    if scanned_entries > max_entries:
+                    if scanned_entries > max_entries or (ranked and ranking_deadline_reached()):
                         truncated = True
                         break
                     candidate_dir = current_path / dirname
@@ -18645,14 +19310,20 @@ def _build_file_search_handler(
 
                 for filename in sorted(filenames):
                     scanned_entries += 1
-                    if scanned_entries > max_entries:
+                    if scanned_entries > max_entries or (ranked and ranking_deadline_reached()):
                         truncated = True
                         break
+                    if extension and not filename.lower().endswith("." + extension):
+                        continue
+                    filename_match = pattern is None or pattern in filename.lower()
+                    if ranked and not filename_match and not search_contents:
+                        continue
                     candidate_file = current_path / filename
                     if candidate_file.is_symlink():
                         continue
                     try:
-                        if not stat.S_ISREG(candidate_file.stat().st_mode):
+                        file_stat = candidate_file.stat()
+                        if not stat.S_ISREG(file_stat.st_mode):
                             continue
                         resolved_path = candidate_file.resolve()
                     except OSError as exc:
@@ -18661,7 +19332,6 @@ def _build_file_search_handler(
                     if not _path_within_any_root(resolved_path, search_roots):
                         continue
                     scanned_files += 1
-                    filename_match = pattern in filename.lower()
                     content_match = False
                     if not filename_match and search_contents:
                         content_match = _file_contains_pattern(
@@ -18675,37 +19345,64 @@ def _build_file_search_handler(
                     if resolved_text in seen_matches:
                         continue
                     seen_matches.add(resolved_text)
-                    matches.append(resolved_text)
-                    match_details.append({
+                    detail: dict[str, object] = {
                         "path": resolved_text,
                         "match_type": "filename" if filename_match else "content",
-                    })
-                    if len(matches) >= limit:
-                        break
-                if len(matches) >= limit:
+                    }
+                    if ranked:
+                        birth = getattr(file_stat, "st_birthtime", None)
+                        modified = file_stat.st_mtime
+                        detail["created_at"] = datetime.fromtimestamp(birth, UTC).isoformat() if birth is not None else None
+                        detail["modified_at"] = datetime.fromtimestamp(modified, UTC).isoformat()
+                        timestamp = birth if sort_by == "created_at" else modified
+                        if timestamp is None:
+                            without_timestamp += 1
+                            if len(unranked_paths) < limit:
+                                unranked_paths.append(resolved_text)
+                        else:
+                            ranked_matches.append((-timestamp, resolved_text, detail))
+                    else:
+                        matches.append(resolved_text)
+                        match_details.append(detail)
+                        if len(matches) >= limit:
+                            break
+                if len(matches) >= limit or truncated:
                     break
-                if truncated:
-                    break
-            if len(matches) >= limit:
-                break
-            if truncated:
+            if len(matches) >= limit or truncated:
                 break
 
+        if ranked:
+            import heapq
+
+            for _, path, detail in heapq.nsmallest(limit, ranked_matches):
+                matches.append(path)
+                match_details.append(detail)
+
+        complete = (not search_contents and not truncated and not scan_errors
+                    and not without_timestamp and len(matches) < limit)
         return ToolResult(
             invocation_id=invocation.invocation_id,
             tool_name=invocation.tool_name,
             status="completed",
             output={
                 "matches": matches,
+                **({"match_count": len(matches)} if complete else {}),
                 "pattern": raw_pattern,
                 "match_details": match_details,
                 "searched_roots": [str(root) for root in search_roots],
                 "searched_file_count": scanned_files,
                 "truncated": truncated,
                 "search_contents": search_contents,
+                **({"extension": extension} if extension else {}),
+                **({"sort_by": sort_by, "ranking_coverage": {
+                    "complete": not search_contents and not truncated and not scan_errors and not without_timestamp,
+                    "eligible_count": len(ranked_matches),
+                    "missing_timestamp_count": without_timestamp,
+                    **({"unranked_matches": unranked_paths} if unranked_paths else {}),
+                }} if ranked else {}),
                 "search_coverage": {
                     "mode": "filename_and_content_prefix" if search_contents else "filename",
-                    "complete": not search_contents and not truncated and not scan_errors and len(matches) < limit,
+                    "complete": complete,
                     "error_count": scan_errors,
                     "scope": "configured_roots_excluding_symlinks_and_pruned_directories",
                 },
@@ -18747,11 +19444,14 @@ def register_search_plugin(
                     requires_approval=False,
                     timeout_seconds=20,
                     capability_tags=("public_source_discovery",),
+                    search_endpoint=getattr(web_searcher, "search_endpoint", None),
+                    search_billing_provider=getattr(web_searcher, "billing_provider", None),
                     same_request_read_cache=True,
                     input_schema=_default_input_schema_for_tool("web_search"),
                     independent_batch=("queries", "independent_queries"),
                     continuation_tools=(
                         "web_fetch",
+                        "browser_read_pages",
                         "browser_navigate",
                     ),
                 ),
@@ -18948,7 +19648,7 @@ def _build_email_read_handler(
         try:
             message = _call_provider_with_principal(email_reader, raw_id, principal_id=invocation.principal_id)
         except Exception as exc:  # pragma: no cover - provider guard
-            return _email_read_source_required_failure_result(invocation, raw_id, exc)
+            return _email_read_failure_result(invocation, raw_id, exc)
         return ToolResult(
             invocation_id=invocation.invocation_id,
             tool_name=invocation.tool_name,
@@ -19012,26 +19712,8 @@ def _build_calendar_list_handler(
     calendar_lister: Callable[[str, str, int], list[dict[str, object]]],
 ) -> ToolHandler:
     def handler(invocation: ToolInvocation) -> ToolResult:
-        raw_start = invocation.arguments.get("start")
-        raw_end = invocation.arguments.get("end")
         raw_max = invocation.arguments.get("max", 10)
         query = str(invocation.arguments.get("query") or "").strip()
-        if not isinstance(raw_start, str) or not raw_start:
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={},
-                error="Missing required argument: start",
-            )
-        if not isinstance(raw_end, str) or not raw_end:
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={},
-                error="Missing required argument: end",
-            )
         if not isinstance(raw_max, int) or raw_max <= 0:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -19040,6 +19722,10 @@ def _build_calendar_list_handler(
                 output={},
                 error="max must be a positive integer",
             )
+        window = _validated_calendar_window(invocation)
+        if isinstance(window, ToolResult):
+            return window
+        raw_start, raw_end = window
         try:
             results = calendar_lister(raw_start, raw_end, raw_max)
             if not isinstance(results, list) or any(not isinstance(item, dict) for item in results):
@@ -19457,6 +20143,9 @@ def register_workspace_plugin(
     if workspace_root is None and allowed_roots is None:
         raise ValueError("workspace_plugin requires workspace_root or allowed_roots")
     registry.require_plugin_registration_allowed()
+    if not _env_flag("NULLION_FILE_ACCESS_ENABLED"):
+        return registry
+    prior = set(registry._specs)
     registry.mark_plugin_installed("workspace_plugin")
     try:
         registry.get_spec("file_search")
@@ -19466,7 +20155,9 @@ def register_workspace_plugin(
                 name="file_search",
                 description=(
                     "Search for local files inside the configured workspace or allowed roots. "
-                    "Use root to target a specific allowed folder and search_contents for text inside files."
+                    "Use root to target an allowed folder and search_contents for text inside files. "
+                    "For file recency, set extension and sort_by to created_at or modified_at with a small limit. "
+                    "Read the returned path with file_read. Report partial ranking when coverage is incomplete."
                 ),
                 risk_level=ToolRiskLevel.LOW,
                 side_effect_class=ToolSideEffectClass.READ,
@@ -19514,6 +20205,8 @@ def register_workspace_plugin(
                 allowed_roots=allowed_roots,
             ),
         )
+    if registry._access_builder is not None:
+        registry._access_members.update(registry._specs.keys() - prior)
     return registry
 
 
@@ -19664,6 +20357,8 @@ def _build_list_reminders_handler(runtime) -> ToolHandler:
 
         try:
             from nullion.connections import workspace_id_for_principal
+            from nullion.cron_changes import REMINDER_COLLECTION, inventory_changes
+            from nullion.cron_lookup import only_target
             workspace = workspace_id_for_principal(invocation.principal_id)
             denial = _cron_workspace_access_denial(invocation, workspace)
             if denial is not None:
@@ -19687,7 +20382,11 @@ def _build_list_reminders_handler(runtime) -> ToolHandler:
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="completed",
-                output={"reminders": pending, "count": len(pending),
+                output={"reminders": pending, "count": len(pending), **only_target(pending, "task_id", "reminder", "cancel or change"),
+                    **({"recent_changes": inventory_changes(
+                        REMINDER_COLLECTION, runtime.checkpoint_path, invocation.arguments, names="reminders",
+                        visible=lambda row: _reminder_owner_workspace_id(row["chat_id"]) == workspace)}
+                       if callable(getattr(runtime, "commit_reminder_change", None)) else {}),
                     "inventory_scope": {"scheduler_kind": "reminder", "coverage": "single_kind_only", "pending_only": True}},
             )
         except Exception as exc:  # noqa: BLE001
@@ -19948,6 +20647,8 @@ def register_reminder_tools(
     because they write/read directly from ``runtime.store``.  Wire them in after
     the registry is created but before it is attached to the runtime.
     """
+    from nullion.cron_changes import CHANGE_PERIOD_PROPERTIES, recorded_from
+
     registry.register(
         ToolSpec(
             name="set_reminder",
@@ -19986,14 +20687,16 @@ def register_reminder_tools(
                 "additionalProperties": False,
             },
         ),
-        _build_set_reminder_handler(runtime, default_chat_id=default_chat_id),
+        recorded_from("chat", _build_set_reminder_handler(runtime, default_chat_id=default_chat_id)),
     )
     registry.register(
         ToolSpec(
             name="list_reminders",
             description=(
                 "List all pending one-off reminders. This is not for scheduled cron jobs; "
-                "use list_crons/run_cron for cron jobs."
+                "use list_crons/run_cron for cron jobs. "
+                "recent_changes lists the newest changes to reminders with their local time: created, edited and deleted. "
+                "Set changes_since and changes_until for a certain period."
             ),
             risk_level=ToolRiskLevel.LOW,
             side_effect_class=ToolSideEffectClass.READ,
@@ -20003,7 +20706,7 @@ def register_reminder_tools(
             continuation_tools=("delete_reminder", "update_reminder"),
             input_schema={
                 "type": "object",
-                "properties": {},
+                "properties": dict(CHANGE_PERIOD_PROPERTIES),
                 "additionalProperties": False,
             },
         ),
@@ -20030,7 +20733,7 @@ def register_reminder_tools(
                 "additionalProperties": False,
             },
         ),
-        _build_delete_reminder_handler(runtime),
+        recorded_from("chat", _build_delete_reminder_handler(runtime)),
     )
     registry.register(
         ToolSpec(
@@ -20063,7 +20766,7 @@ def register_reminder_tools(
                 "additionalProperties": False,
             },
         ),
-        _build_update_reminder_handler(runtime),
+        recorded_from("chat", _build_update_reminder_handler(runtime)),
     )
 
 
@@ -20085,21 +20788,10 @@ def _claim_scheduler_creation_capsule(invocation: ToolInvocation) -> bool:
     capsule_key = _scheduler_creation_capsule_key(invocation)
     if not capsule_key:
         return True
-    now = datetime.now(UTC).timestamp()
     with _SCHEDULER_CREATION_CAPSULE_LOCK:
-        expired_before = now - _SCHEDULER_CREATION_CAPSULE_TTL_SECONDS
-        expired_keys = [
-            key for key, claimed_at in _SCHEDULER_CREATION_CAPSULES.items()
-            if claimed_at < expired_before
-        ]
-        for key in expired_keys:
-            _SCHEDULER_CREATION_CAPSULES.pop(key, None)
-        while len(_SCHEDULER_CREATION_CAPSULES) >= _SCHEDULER_CREATION_CAPSULE_LIMIT:
-            oldest_key = min(_SCHEDULER_CREATION_CAPSULES, key=_SCHEDULER_CREATION_CAPSULES.get)
-            _SCHEDULER_CREATION_CAPSULES.pop(oldest_key, None)
         if capsule_key in _SCHEDULER_CREATION_CAPSULES:
             return False
-        _SCHEDULER_CREATION_CAPSULES[capsule_key] = now
+        _SCHEDULER_CREATION_CAPSULES[capsule_key] = True
     return True
 
 
@@ -20117,7 +20809,7 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
         normalized_workspace = str(workspace_id or "").strip()
         normalized_channel = str(delivery_channel or "").strip()
         normalized_target = str(delivery_target or "").strip()
-        for job in list_crons(workspace_id=normalized_workspace):
+        for job in list_crons(workspace_id=normalized_workspace, refresh_next_runs=False, require_readable=True):
             if str(getattr(job, "name", "") or "").strip().casefold() != normalized_name:
                 continue
             if str(getattr(job, "delivery_channel", "") or "").strip() != normalized_channel:
@@ -20133,6 +20825,10 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
         value = str(identifier or "").strip()
         if not value:
             return "", ""
+        from nullion.users import parse_messaging_chat
+
+        if (chat := parse_messaging_chat(value)) is not None and chat.place is not None:
+            return chat.channel, chat.place
         channel, separator, target = value.partition(":")
         normalized_channel = normalize_cron_delivery_channel(channel)
         if separator and normalized_channel and target.strip():
@@ -20180,7 +20876,7 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
 
     def handle(invocation: ToolInvocation) -> ToolResult:
         from nullion.cron_delivery import normalize_cron_delivery_channel
-        from nullion.crons import add_cron, cron_display_fields, update_cron
+        from nullion.crons import add_cron, cron_display_fields, preflight_cron_create_schedule, update_cron
         from nullion.users import user_id_for_authenticated_principal
         args = invocation.arguments or {}
         name     = str(args.get("name", "")).strip()
@@ -20211,6 +20907,13 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
         delivery_target = explicit_target
         if not delivery_target and (not delivery_channel or delivery_channel == default_channel):
             delivery_target = default_target
+        if not _cron_admin_workspace_allowed(workspace_id):
+            chosen = bool(str(args.get("delivery_channel") or "").strip() or explicit_target)
+            destination = _member_job_destination(
+                workspace_id, delivery_channel, explicit_target if chosen else delivery_target, chosen=chosen)
+            if destination is None:
+                return _member_job_destination_denial(invocation)
+            delivery_channel, delivery_target = destination
         if not name or not schedule or not task:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -20219,8 +20922,25 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                 output={},
                 error="name, schedule and task are all required",
             )
+        try:
+            preflight_cron_create_schedule(schedule, enabled, args.get("schedule_timezone"))
+        except ValueError as exc:
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                              {"reason": "invalid_cron_schedule", "executed": False}, str(exc))
         existing = None
         flow_context = invocation.flow_context if isinstance(invocation.flow_context, dict) else {}
+        lookup_started = perf_counter()
+        if flow_context.get("allow_duplicate_cron_creation") is not True:
+            try:
+                existing = _matching_existing_cron(
+                    name=name,
+                    workspace_id=workspace_id,
+                    delivery_channel=delivery_channel,
+                    delivery_target=delivery_target,
+                )
+            except (sqlite3.Error, ValueError, TypeError):
+                return _scheduler_unreadable(invocation)
+        logger.debug("Cron create duplicate lookup took %.1f ms", (perf_counter() - lookup_started) * 1000)
         if (
             flow_context.get("allow_multiple_scheduler_creations") is not True
             and flow_context.get("allow_duplicate_cron_creation") is not True
@@ -20239,13 +20959,6 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                     "cron unless structured flow state explicitly allows multiple scheduler creations."
                 ),
             )
-        if flow_context.get("allow_duplicate_cron_creation") is not True:
-            existing = _matching_existing_cron(
-                name=name,
-                workspace_id=workspace_id,
-                delivery_channel=delivery_channel,
-                delivery_target=delivery_target,
-            )
         if existing is not None:
             updates = {
                 "name": name,
@@ -20259,10 +20972,12 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
             }
             if "execution_window" in args:
                 updates["execution_window"] = args["execution_window"]
+            if "schedule_timezone" in args:
+                updates["schedule_timezone"] = args["schedule_timezone"]
             if artifact_options is not None:
                 updates["artifact_delivery_options"] = {**dict(existing.artifact_delivery_options or {}), **artifact_options}
             try:
-                job = update_cron(existing.id, **updates)
+                job = update_cron(existing.id, _current=existing, **updates)
             except Exception as exc:
                 return ToolResult(
                     invocation_id=invocation.invocation_id,
@@ -20312,7 +21027,8 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                     "created_new": False,
                     "name": job.name,
                     "schedule": job.schedule,
-                    "task": job.task,
+                    "schedule_timezone": job.schedule_timezone,
+                    "task_digest": _receipt_fingerprint(job.task),
                     "workspace_id": job.workspace_id,
                     "delivery_channel": job.delivery_channel,
                     "delivery_target": job.delivery_target,
@@ -20332,7 +21048,7 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                         object_name=job.name,
                         summary=update_message,
                         details=[
-                            *_cron_change_details(changes),
+                            *_cron_change_details(changes, existing=existing, updated=job),
                             f"Schedule: {schedule_description}.",
                             *( [f"Next run: {next_description}."] if next_description else [] ),
                             f"Workspace: {job.workspace_id}.",
@@ -20355,6 +21071,7 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                 workspace_id=workspace_id,
                 artifact_delivery_options=artifact_options,
                 execution_window=args.get("execution_window"),
+                schedule_timezone=args.get("schedule_timezone"),
                 creator_user_id=(None if flow_context.get("scheduled_task_run") else
                                  user_id_for_authenticated_principal(invocation.principal_id)),
             )
@@ -20382,8 +21099,9 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                 "id": job.id,
                 "name": job.name,
                 "schedule": job.schedule,
-                "task": job.task,
+                "task_digest": _receipt_fingerprint(job.task),
                 "workspace_id": job.workspace_id,
+                "schedule_timezone": job.schedule_timezone,
                 "delivery_channel": job.delivery_channel,
                 "delivery_target": job.delivery_target,
                 "html_image_delivery_mode": getattr(job, "html_image_delivery_mode", ""),
@@ -20393,7 +21111,7 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                 "next_run_description": next_description,
                 "message": create_message,
                 **({"deferred_execution": {"version": 1, "phase": "accepted", "owner": "cron_delivery",
-                    "handle": job.id, "configuration": {"schedule": job.schedule, "task": job.task,
+                    "handle": job.id, "configuration": {"schedule": job.schedule, "task_digest": _receipt_fingerprint(job.task),
                         "enabled": job.enabled, "delivery_channel": job.delivery_channel,
                         "delivery_target": job.delivery_target}}} if job.enabled else {}),
                 "action_receipt": _action_receipt(
@@ -20455,14 +21173,35 @@ def _build_list_crons_handler():
                               {"reason": "cron_inventory_unavailable"}, "The scheduler inventory could not be read.")
         total_count = len(jobs)
         target_id = str(args.get("target_id") or "").strip()
+        from nullion.cron_changes import recent_cron_changes
+        try:
+            changes = recent_cron_changes(workspace_id=inventory_workspace, job_id=target_id or None,
+                                          since=args.get("changes_since"), until=args.get("changes_until"))
+        except (ValueError, TypeError, OverflowError):
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, "Invalid changes_since or changes_until date")
+        except (KeyError, OSError, sqlite3.Error):
+            changes = {"changes": [], "unavailable": True, "note": "The recorded changes could not be read."}
         query = str(args.get("query") or "").strip().casefold()
+        search_match = {}
         if target_id:
             jobs = [job for job in jobs if job.id == target_id]
         elif query:
             # This is retrieval over a model-supplied tool argument, never
             # classification or decomposition of the user's message.
+            from nullion.cron_lookup import closest_cron_names, loosely_named_crons
+
+            every_job = jobs
             jobs = [job for job in jobs if query in str(job.id).casefold() or query in str(job.name).casefold()
                     or query in str(job.task).casefold()]
+            if not jobs and (jobs := loosely_named_crons(query, every_job)):
+                search_match = {"search_match": {"kind": "closest", "note":
+                    "No task has this exact text. These share the most words with it. To run one: if exactly one is "
+                    "clearly the task the user means, use its id without asking. To turn one on or off, edit or delete "
+                    "it: name the task found and ask first, unless its name clearly fits the request. "
+                    "If several could be meant, ask which one."}}
+            elif not jobs and every_job and creator_filter == "all":
+                search_match = {"search_match": {"kind": "none", "closest_names": closest_cron_names(query, every_job),
+                    "note": "No task fits this search. closest_names are suggestions to show the user, not matches."}}
         requester = user_id_for_authenticated_principal(invocation.principal_id)
         if creator_filter in ("self", "other_users") and not requester:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
@@ -20494,6 +21233,8 @@ def _build_list_crons_handler():
         if not isinstance(offset, int) or offset < 0 or not isinstance(limit, int) or not 1 <= limit <= 1000:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, "Invalid inventory pagination")
         matching_count = len(jobs)
+        # Counted over every page, so nobody has to count the rows, which can be shortened.
+        enabled_count = sum(bool(job.enabled) for job in jobs)
         inventory_version = hashlib.sha256(json.dumps([(job.id, job.name, job.enabled, job.schedule,
             getattr(job, "schedule_timezone", None), getattr(job, "creator_user_id", None))
             for job in jobs] + [inventory_scope, creator_attribution], ensure_ascii=False).encode()).hexdigest()
@@ -20507,6 +21248,7 @@ def _build_list_crons_handler():
                 "Scheduled-task inventory changed; restart pagination at offset 0.")
         jobs = jobs[offset:offset + limit]
         pagination = {"offset": offset, "limit": limit, "matched_count": matching_count,
+            "enabled_count": enabled_count, "disabled_count": matching_count - enabled_count,
             "inventory_version": inventory_version,
             "has_more": offset + len(jobs) < matching_count,
             "next_offset": offset + len(jobs) if offset + len(jobs) < matching_count else None}
@@ -20517,8 +21259,9 @@ def _build_list_crons_handler():
                 status="completed",
                 output={"crons": [], "count": 0,
                         "inventory_scope": inventory_scope, "creator_attribution": creator_attribution,
+                        **({"recent_changes": changes} if offset == 0 else {}),
                         **pagination,
-                        **({"query": query, "total_count": total_count} if query else {}),
+                        **({"query": query, "total_count": total_count, **search_match} if query else {}),
                         "message": "No scheduled tasks on this page." if matching_count else
                             "No scheduled tasks have the requested recorded creator in this scope." if creator_filter != "all" else
                             "This scheduled task is absent from the requested scope." if target_id else
@@ -20528,7 +21271,7 @@ def _build_list_crons_handler():
         lines = []
         crons = []
         cron_tz = cron_display_timezone()
-        health = tracker_statuses(_runtime_db_path(), jobs)
+        health = tracker_statuses(_runtime_db_path(), jobs, reconcile=False)
         for index, j in enumerate(jobs, start=offset + 1):
             display = cron_display_fields(j, tz=cron_tz)
             lines.append(_cron_display_line(index, j, display))
@@ -20566,6 +21309,11 @@ def _build_list_crons_handler():
                 }
             )
         header = f"Here are your {len(crons)} crons:"
+        # A close match has its own note. A page or a creator filter does not show every candidate.
+        from nullion.cron_lookup import only_target
+        whole_list = matching_count == len(crons) and creator_filter == "all" and not search_match
+        target = only_target(crons if query else [row for row in crons if row["enabled"]], "id", "scheduled job",
+                             "turn on, turn off, pause or change" if query else "turn off or pause") if whole_list else {}
         return ToolResult(
             invocation_id=invocation.invocation_id,
             tool_name=invocation.tool_name,
@@ -20574,9 +21322,10 @@ def _build_list_crons_handler():
                 "crons": crons,
                 "inventory_scope": inventory_scope,
                 "creator_attribution": creator_attribution,
-                "count": len(crons),
+                **({"recent_changes": changes} if offset == 0 else {}),
+                "count": len(crons), **target,
                 **pagination,
-                **({"query": query, "total_count": total_count} if query else {}),
+                **({"query": query, "total_count": total_count, **search_match} if query else {}),
                 "message": f"{header}\n\n" + "\n\n".join(lines),
             },
             error=None,
@@ -20619,6 +21368,12 @@ def _cron_workspace_denial(
     )
 
 
+def _scheduler_unreadable(invocation: ToolInvocation) -> ToolResult:
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                      {"executed": False, "reason": "scheduler_unreadable"},
+                      "I could not read the scheduled tasks. No changes were made.")
+
+
 _CRON_RECEIPT_FIELD_LABELS = {
     "name": "Name",
     "schedule": "Schedule",
@@ -20637,6 +21392,9 @@ def _cron_update_changes(existing: object | None, updated: object, updates: dict
         label = _CRON_RECEIPT_FIELD_LABELS.get(field, field.replace("_", " ").title())
         before = getattr(existing, field, None) if existing is not None else None
         after = getattr(updated, field, None)
+        if field == "task":
+            changes.append({"field": field, "label": label, "changed": before != after})
+            continue
         before_text = _receipt_value_summary(before)
         after_text = _receipt_value_summary(after)
         changes.append(
@@ -20645,18 +21403,27 @@ def _cron_update_changes(existing: object | None, updated: object, updates: dict
                 "label": label,
                 "before": before_text or "(blank)",
                 "after": after_text or "(blank)",
-                "changed": before_text != after_text,
+                "changed": before != after,
             }
         )
     return changes
 
 
-def _cron_change_details(changes: list[dict[str, object]]) -> list[str]:
+def _cron_change_details(changes: list[dict[str, object]], *, existing, updated) -> list[str]:
+    from nullion.crons import cron_display_fields
+
     details: list[str] = []
     for change in changes:
         label = str(change.get("label") or "Field")
         before = str(change.get("before") or "(blank)")
         after = str(change.get("after") or "(blank)")
+        if change.get("field") == "task":
+            details.append(f"{label} updated." if change["changed"] else f"{label} unchanged.")
+            continue
+        if change.get("field") == "schedule":
+            after = cron_display_fields(updated)["schedule_description"]
+            if existing is not None:
+                before = cron_display_fields(existing)["schedule_description"]
         if change.get("changed") is False:
             details.append(f"{label} was already set to {after}.")
         elif before and before != "(blank)":
@@ -20688,7 +21455,7 @@ def _build_delete_cron_handler():
                 reason="invalid_cron_id",
                 required_source_tool="list_crons",
             )
-        job = get_cron(cron_id)
+        job = get_cron(cron_id, refresh_next_runs=False)
         workspace_id = workspace_id_for_principal(invocation.principal_id)
         admin_cross_workspace = job is not None and job.workspace_id != workspace_id and _cron_admin_workspace_allowed(workspace_id)
         if job is not None and job.workspace_id != workspace_id and not admin_cross_workspace:
@@ -20728,10 +21495,32 @@ def _build_delete_cron_handler():
     return handle
 
 
+def _member_job_destination(workspace_id: str, channel: str, target: str, *, chosen: bool) -> tuple[str, str] | None:
+    """Return where a member's job reports, or None when that chat isn't theirs."""
+    from types import SimpleNamespace
+
+    from nullion.cron_delivery import member_job_destinations
+
+    own = member_job_destinations(SimpleNamespace(workspace_id=workspace_id))
+    for own_channel, own_target in own:
+        if channel in {"", own_channel} and target in {"", own_target}:
+            return own_channel, own_target
+    if chosen:
+        return None
+    return own[0] if own else ("", "")
+
+
+def _member_job_destination_denial(invocation: ToolInvocation) -> ToolResult:
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "denied",
+                      {"reason": "delivery_destination_denied", "executed": False},
+                      "A member's scheduled task can only report to that member's own chat. "
+                      "Leave out delivery_channel and delivery_target to use it.")
+
+
 def _build_update_cron_handler():
     def handle(invocation: ToolInvocation) -> ToolResult:
         from nullion.connections import workspace_id_for_principal
-        from nullion.crons import get_cron, update_cron
+        from nullion.crons import InvalidCronSchedule, get_cron, update_cron
 
         args = invocation.arguments or {}
         cron_id = str(args.get("id", "")).strip()
@@ -20751,7 +21540,13 @@ def _build_update_cron_handler():
                 reason="invalid_cron_id",
                 required_source_tool="list_crons",
             )
-        existing = get_cron(cron_id)
+        try:
+            existing = get_cron(cron_id, refresh_next_runs=False)
+        except (sqlite3.Error, ValueError, TypeError):
+            return _scheduler_unreadable(invocation)
+        if existing is None:
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                {"id": cron_id, "executed": False, "reason": "cron_not_found"}, "Scheduled task not found.")
         workspace_id = workspace_id_for_principal(invocation.principal_id)
         admin_cross_workspace = (
             existing is not None
@@ -20771,6 +21566,7 @@ def _build_update_cron_handler():
             "html_image_delivery_mode",
             "artifact_delivery_options",
             "execution_window",
+            "schedule_timezone",
         )
         updates: dict[str, object] = {}
         for field in mutable_fields:
@@ -20794,6 +21590,19 @@ def _build_update_cron_handler():
             denial = _cron_workspace_access_denial(invocation, str(updates["workspace_id"]))
             if denial is not None:
                 return denial
+        owner = str(updates.get("workspace_id") or existing.workspace_id or "workspace_admin")
+        chosen = bool(updates.keys() & {"delivery_channel", "delivery_target"})
+        if not _cron_admin_workspace_allowed(owner) and (chosen or "workspace_id" in updates):
+            from nullion.cron_delivery import normalize_cron_delivery_channel
+
+            channel = str(updates.get("delivery_channel", existing.delivery_channel) or "")
+            target = str(updates.get("delivery_target", "" if "delivery_channel" in updates
+                                     else existing.delivery_target) or "")
+            destination = _member_job_destination(
+                owner, normalize_cron_delivery_channel(channel) or channel, target, chosen=chosen)
+            if destination is None:
+                return _member_job_destination_denial(invocation)
+            updates["delivery_channel"], updates["delivery_target"] = destination
         if not updates:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -20803,7 +21612,10 @@ def _build_update_cron_handler():
                 error="at least one cron field is required",
             )
         try:
-            job = update_cron(cron_id, **updates)
+            job = update_cron(cron_id, _current=existing, **updates)
+        except InvalidCronSchedule as exc:
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                              {"id": cron_id, "reason": "invalid_cron_schedule", "executed": False}, str(exc))
         except Exception as exc:
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -20841,6 +21653,7 @@ def _build_update_cron_handler():
                 "name": job.name,
                 "schedule": job.schedule,
                 "workspace_id": job.workspace_id,
+                "schedule_timezone": job.schedule_timezone,
                 "delivery_channel": job.delivery_channel,
                 "delivery_target": job.delivery_target,
                 "html_image_delivery_mode": getattr(job, "html_image_delivery_mode", ""),
@@ -20848,6 +21661,7 @@ def _build_update_cron_handler():
                 "admin_cross_workspace": admin_cross_workspace,
                 "next_run": job.next_run,
                 "has_task": bool(str(job.task or "").strip()),
+                "task_digest": _receipt_fingerprint(job.task),
                 "has_last_result": bool(str(job.last_result or "").strip()),
                 "changed_fields": [change["field"] for change in changes if change.get("changed") is not False],
                 "changes": changes,
@@ -20858,7 +21672,7 @@ def _build_update_cron_handler():
                     object_id=job.id,
                     object_name=job.name,
                     summary=update_message,
-                    details=_cron_change_details(changes),
+                    details=_cron_change_details(changes, existing=existing, updated=job),
                     changes=changes,
                 ),
             },
@@ -20870,7 +21684,7 @@ def _build_update_cron_handler():
 def _build_toggle_cron_handler():
     def handle(invocation: ToolInvocation) -> ToolResult:
         from nullion.connections import workspace_id_for_principal
-        from nullion.crons import get_cron, list_crons, toggle_cron
+        from nullion.crons import InvalidCronSchedule, get_cron, list_crons, toggle_cron
         args = invocation.arguments or {}
         cron_id = str(args.get("id", "")).strip()
         raw_ids = args.get("ids")
@@ -20905,13 +21719,15 @@ def _build_toggle_cron_handler():
                 error="id, ids, or all_current_workspace is required",
             )
         workspace_id = workspace_id_for_principal(invocation.principal_id)
+        snapshots = {}
+        single = not all_current_workspace and (bool(cron_id) or len(ids) == 1)
         if all_current_workspace:
-            target_ids = tuple(
-                str(job.id)
-                for job in list_crons(workspace_id=workspace_id)
-                if str(getattr(job, "id", "") or "").strip()
-                and bool(getattr(job, "enabled", False)) != enabled
-            )
+            try:
+                snapshots = {job.id: job for job in list_crons(workspace_id=workspace_id,
+                    refresh_next_runs=False, require_readable=True) if job.enabled != enabled}
+            except (sqlite3.Error, ValueError, RuntimeError, OSError):
+                return _scheduler_unreadable(invocation)
+            target_ids = tuple(snapshots)
         else:
             target_ids = (cron_id,) if cron_id else ids
         invalid_ids = [
@@ -20935,127 +21751,107 @@ def _build_toggle_cron_handler():
                 output={"ids": list(target_ids), "invalid_ids": invalid_ids},
                 error="One or more cron ids are invalid. Use exact ids returned by list_crons.",
             )
-        if not all_current_workspace and len(target_ids) == 1:
-            cron_id = target_ids[0]
-            existing = get_cron(cron_id)
-            admin_cross_workspace = (
-                existing is not None
-                and existing.workspace_id != workspace_id
-                and _cron_admin_workspace_allowed(workspace_id)
-            )
-            if existing is not None and existing.workspace_id != workspace_id and not admin_cross_workspace:
-                return _cron_workspace_denial(
-                    invocation=invocation,
-                    cron_id=cron_id,
-                    owner_workspace_id=existing.workspace_id,
-                )
-            job = toggle_cron(cron_id, enabled)
+        results: list[dict[str, object]] = []
+        missing_ids: list[str] = []
+        invalid_schedule_ids: list[str] = []
+        unreadable_ids: list[str] = []
+        denied: list[ToolResult] = []
+        not_done: list[dict[str, object]] = []
+
+        def skip(target_id, job, reason):
+            not_done.append({"id": target_id, "name": getattr(job, "name", None) or target_id, "reason": reason})
+
+        for target_id in target_ids:
+            existing = None
+            try:
+                existing = (snapshots[target_id] if all_current_workspace
+                            else get_cron(target_id, refresh_next_runs=False))
+                if existing is None:
+                    missing_ids.append(target_id)
+                    skip(target_id, None, "it was not found")
+                    continue
+                admin_cross_workspace = existing.workspace_id != workspace_id
+                if admin_cross_workspace and not _cron_admin_workspace_allowed(workspace_id):
+                    denied.append(_cron_workspace_denial(invocation=invocation, cron_id=target_id,
+                                                         owner_workspace_id=existing.workspace_id))
+                    skip(target_id, None, "it belongs to another workspace")
+                    continue
+                job = toggle_cron(target_id, enabled, _current=existing)
+            except InvalidCronSchedule as exc:
+                if single:
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                                      {"id": target_id, "reason": "invalid_schedule"}, error=str(exc))
+                invalid_schedule_ids.append(target_id)
+                skip(target_id, existing, "its saved schedule is not valid")
+                continue
+            except (sqlite3.Error, ValueError, RuntimeError, OSError):
+                unreadable_ids.append(target_id)
+                skip(target_id, existing, "it changed or could not be read")
+                continue
             if job is None:
+                missing_ids.append(target_id)
+                skip(target_id, existing, "it was not found")
+                continue
+            if single:
+                state = "enabled" if enabled else "disabled"
+                toggle_message = f"{job.name} is now turned {'on' if enabled else 'off'}."
                 return ToolResult(
                     invocation_id=invocation.invocation_id,
                     tool_name=invocation.tool_name,
-                    status="failed",
-                    output={"id": cron_id},
-                    error=f"No cron found with id={cron_id!r}",
+                    status="completed",
+                    output={
+                        "id": job.id,
+                        "name": job.name,
+                        "workspace_id": job.workspace_id,
+                        "enabled": job.enabled,
+                        "admin_cross_workspace": admin_cross_workspace,
+                        "message": toggle_message,
+                        "action_receipt": _action_receipt(
+                            action="updated",
+                            object_type="cron",
+                            object_id=job.id,
+                            object_name=job.name,
+                            summary=toggle_message,
+                            details=[f"Workspace: {job.workspace_id}."] if admin_cross_workspace else [],
+                            changes=[
+                                {
+                                    "field": "enabled",
+                                    "label": "Status",
+                                    "before": "enabled" if bool(getattr(existing, "enabled", False)) else "disabled",
+                                    "after": state,
+                                    "changed": bool(getattr(existing, "enabled", None)) != bool(job.enabled),
+                                }
+                            ],
+                        ),
+                    },
+                    error=None,
                 )
-            state = "enabled" if enabled else "disabled"
-            toggle_message = f"Cron '{job.name}' ({cron_id}) is now {state}."
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="completed",
-                output={
-                    "id": job.id,
-                    "name": job.name,
-                    "workspace_id": job.workspace_id,
-                    "enabled": job.enabled,
-                    "admin_cross_workspace": admin_cross_workspace,
-                    "message": toggle_message,
-                    "action_receipt": _action_receipt(
-                        action="updated",
-                        object_type="cron",
-                        object_id=job.id,
-                        object_name=job.name,
-                        summary=toggle_message,
-                        details=[f"Status: {state}.", f"Workspace: {job.workspace_id}."],
-                        changes=[
-                            {
-                                "field": "enabled",
-                                "label": "Status",
-                                "before": "enabled" if bool(getattr(existing, "enabled", False)) else "disabled",
-                                "after": state,
-                                "changed": bool(getattr(existing, "enabled", None)) != bool(job.enabled),
-                            }
-                        ],
-                    ),
-                },
-                error=None,
-            )
 
-        results: list[dict[str, object]] = []
-        details: list[str] = []
-        missing_ids: list[str] = []
-        denied: list[ToolResult] = []
-        for target_id in target_ids:
-            existing = get_cron(target_id)
-            admin_cross_workspace = (
-                existing is not None
-                and existing.workspace_id != workspace_id
-                and _cron_admin_workspace_allowed(workspace_id)
-            )
-            if existing is not None and existing.workspace_id != workspace_id and not admin_cross_workspace:
-                denied.append(
-                    _cron_workspace_denial(
-                        invocation=invocation,
-                        cron_id=target_id,
-                        owner_workspace_id=existing.workspace_id,
-                    )
-                )
-                continue
-            job = toggle_cron(target_id, enabled)
-            if job is None:
-                missing_ids.append(target_id)
-                continue
-            changed = bool(getattr(existing, "enabled", None)) != bool(job.enabled)
-            item = {
-                "id": job.id,
-                "name": job.name,
-                "workspace_id": job.workspace_id,
-                "enabled": job.enabled,
-                "changed": changed,
-                "admin_cross_workspace": admin_cross_workspace,
-            }
-            results.append(item)
-            state = "enabled" if enabled else "disabled"
-            details.append(f"{state.title()}: {job.name} ({job.id}).")
-        if denied:
-            first = denied[0]
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={
-                    "ids": list(target_ids),
-                    "results": results,
-                    "missing_ids": missing_ids,
-                    "denied_id": first.output.get("id") if isinstance(first.output, dict) else None,
-                },
-                error=first.error,
-            )
-        if missing_ids:
-            return ToolResult(
-                invocation_id=invocation.invocation_id,
-                tool_name=invocation.tool_name,
-                status="failed",
-                output={"ids": list(target_ids), "results": results, "missing_ids": missing_ids},
-                error="One or more cron jobs were not found.",
-            )
-        state = "enabled" if enabled else "disabled"
-        verb = "Enabled" if enabled else "Disabled"
+            results.append({"id": job.id, "name": job.name, "workspace_id": job.workspace_id,
+                            "enabled": job.enabled, "changed": existing.enabled != job.enabled,
+                            "admin_cross_workspace": admin_cross_workspace})
+        if single and denied:
+            return denied[0]
+        if not_done and not results:
+            output = {"ids": list(target_ids), "results": results, "missing_ids": missing_ids,
+                      "invalid_schedule_ids": invalid_schedule_ids, "unconfirmed_ids": unreadable_ids}
+            if single:
+                output["id"] = target_ids[0]
+            if denied:
+                output["denied_id"] = (denied[0].output or {}).get("id")
+            error = (denied[0].error if denied else
+                     "A scheduled task changed or could not be read. Refresh the list before trying again."
+                     if unreadable_ids else "One or more cron jobs need a valid schedule before they can be enabled."
+                     if invalid_schedule_ids else f"No cron found with id={target_ids[0]!r}" if single else
+                     "One or more cron jobs were not found.")
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", output, error=error)
+        state = "on" if enabled else "off"
         if not results:
-            summary = f"No cron jobs needed to be {state}."
+            summary = f"No scheduled tasks needed to be turned {state}."
         else:
-            summary = f"{verb} {len(results)} cron job{'s' if len(results) != 1 else ''}."
+            summary = f"Turned {state} {len(results)} scheduled task{'s' if len(results) != 1 else ''}."
+        if not_done:
+            summary += f" {len(not_done)} could not be turned {state}."
         return ToolResult(
             invocation_id=invocation.invocation_id,
             tool_name=invocation.tool_name,
@@ -21065,6 +21861,8 @@ def _build_toggle_cron_handler():
                 "results": results,
                 "enabled": enabled,
                 "updated_count": len(results),
+                **({"not_done": not_done, "missing_ids": missing_ids, "invalid_schedule_ids": invalid_schedule_ids,
+                    "unconfirmed_ids": unreadable_ids} if not_done else {}),
                 "source_record_collections": [{"path": ["results"], "identity_fields": ["id"]}],
                 "all_current_workspace": all_current_workspace,
                 "message": summary,
@@ -21072,7 +21870,10 @@ def _build_toggle_cron_handler():
                     action="updated",
                     object_type="cron",
                     summary=summary,
-                    details=details,
+                    objects=[str(item["name"]) for item in results],
+                    # Without a name there is only the code it was asked for with, which says nothing to the reader.
+                    not_done=[f"{'One task' if item['name'] == item['id'] else item['name']}: {item['reason']}"
+                              for item in not_done],
                 ),
             },
             error=None,
@@ -21086,139 +21887,18 @@ def _build_run_cron_handler(cron_runner: Callable[..., str | dict[str, object] |
 
         return DEFAULT_CRON_NO_OUTPUT_MESSAGE
 
-    def _cron_lookup_parts(value: object) -> tuple[str, tuple[str, ...]]:
-        from nullion.text_match import ascii_match_text
+    def _cron_name_candidates(reference, jobs):
+        from nullion.cron_lookup import loosely_named_crons, only_named_cron, search_cron_names
 
-        text = ascii_match_text(value).casefold()
-        tokens: list[str] = []
-        current: list[str] = []
-        for char in text:
-            if char.isalnum():
-                current.append(char)
-            elif current:
-                tokens.append("".join(current))
-                current = []
-        if current:
-            tokens.append("".join(current))
-        expanded_tokens: list[str] = []
-        for token in tokens:
-            expanded_tokens.append(token)
-            for suffix in ("ing", "ers", "er", "ed", "s"):
-                if token.endswith(suffix) and len(token) - len(suffix) >= 4:
-                    expanded_tokens.append(token[: -len(suffix)])
-        return "".join(tokens), tuple(dict.fromkeys(expanded_tokens))
-
-    def _cron_name_match_rank(query: str, candidate_name: str) -> int | None:
-        query_text = str(query or "").strip()
-        candidate_text = str(candidate_name or "").strip()
-        if not query_text or not candidate_text:
-            return None
-        if query_text.casefold() == candidate_text.casefold():
-            return 0
-
-        query_compact, query_tokens = _cron_lookup_parts(query_text)
-        candidate_compact, candidate_tokens = _cron_lookup_parts(candidate_text)
-        if not query_compact or not candidate_compact:
-            return None
-        if query_compact == candidate_compact:
-            return 1
-        if query_tokens and query_tokens == candidate_tokens:
-            return 1
-        if query_tokens and all(token in candidate_tokens for token in query_tokens):
-            return 2
-        if len(query_compact) >= 6 and query_compact in candidate_compact:
-            return 3
-        return None
-
-    def _cron_reference_match_rank(query: str, candidate_text: str) -> int | None:
-        rank = _cron_name_match_rank(query, candidate_text)
-        if rank is not None:
-            return rank
-        _query_compact, query_tokens = _cron_lookup_parts(query)
-        _candidate_compact, candidate_tokens = _cron_lookup_parts(candidate_text)
-        overlap = set(query_tokens).intersection(candidate_tokens)
-        if len(overlap) >= 2:
-            return 5
-        fuzzy_overlap = _fuzzy_cron_token_overlap(query_tokens, candidate_tokens)
-        if len(fuzzy_overlap) >= 1 and len(query_tokens) <= 4:
-            return 6
-        return None
-
-    def _fuzzy_cron_token_overlap(query_tokens: tuple[str, ...], candidate_tokens: tuple[str, ...]) -> set[str]:
-        from difflib import SequenceMatcher
-
-        matches: set[str] = set()
-        candidate_set = {token for token in candidate_tokens if len(token) >= 6}
-        for query_token in query_tokens:
-            if len(query_token) < 6:
-                continue
-            for candidate_token in candidate_set:
-                length_delta = abs(len(query_token) - len(candidate_token))
-                if length_delta > max(2, len(candidate_token) // 4):
-                    continue
-                if SequenceMatcher(None, query_token, candidate_token).ratio() >= 0.86:
-                    matches.add(query_token)
-                    break
-        return matches
-
-    def _significant_cron_tokens(value: object) -> set[str]:
-        _compact, tokens = _cron_lookup_parts(value)
-        return {token for token in tokens if len(token) >= 5}
-
-    def _cron_search_text(candidate: object) -> str:
-        return " ".join(
-            (
-                str(getattr(candidate, "name", "") or ""),
-                str(getattr(candidate, "task", "") or ""),
-            )
-        )
-
-    def _descriptive_cron_matches(query: str, jobs: list[object]) -> list[object]:
-        query_tokens = _significant_cron_tokens(query)
-        if not query_tokens:
-            return []
-        scored: list[tuple[int, object]] = []
-        for candidate in jobs:
-            if not bool(getattr(candidate, "enabled", True)):
-                continue
-            candidate_tokens = _significant_cron_tokens(_cron_search_text(candidate))
-            overlap = query_tokens.intersection(candidate_tokens)
-            fuzzy_overlap = _fuzzy_cron_token_overlap(tuple(query_tokens), tuple(candidate_tokens))
-            score = len(overlap) * 2 + len(fuzzy_overlap)
-            if score:
-                scored.append((score, candidate))
-        if not scored:
-            return []
-        best_score = max(score for score, _candidate in scored)
-        return [candidate for score, candidate in scored if score == best_score]
-
-    def _unique_cron_name_match(query: str, jobs: list[object]) -> tuple[object | None, list[object]]:
-        ranked: list[tuple[int, object]] = []
-        for candidate in jobs:
-            rank = _cron_name_match_rank(query, str(getattr(candidate, "name", "") or ""))
-            if rank is None and bool(getattr(candidate, "enabled", True)):
-                search_rank = _cron_reference_match_rank(query, _cron_search_text(candidate))
-                if search_rank is not None:
-                    rank = search_rank + 2
-            if rank is not None:
-                ranked.append((rank, candidate))
-        if not ranked:
-            descriptive_matches = _descriptive_cron_matches(query, jobs)
-            if len(descriptive_matches) == 1:
-                return descriptive_matches[0], descriptive_matches
-            if descriptive_matches:
-                return None, descriptive_matches
-            return None, []
-        best_rank = min(rank for rank, _candidate in ranked)
-        matches = [candidate for rank, candidate in ranked if rank == best_rank]
-        if len(matches) == 1:
-            return matches[0], matches
-        descriptive_matches = _descriptive_cron_matches(query, matches)
-        if len(descriptive_matches) == 1:
-            return descriptive_matches[0], descriptive_matches
-        if descriptive_matches:
-            return None, descriptive_matches
-        return None, matches
+        exact = [job for job in jobs if job.name.strip().casefold() == reference.casefold()]
+        if exact:
+            return exact, True
+        if (only := only_named_cron(reference, jobs)) is not None:
+            return [only], True
+        if fits := loosely_named_crons(reference, jobs):
+            return sorted(fits, key=lambda job: not job.enabled)[:10], False
+        enabled = [job for job in jobs if job.enabled]
+        return search_cron_names(reference, enabled), False
 
     def _numbered_cron_matches(matches: list[object]) -> list[dict[str, object]]:
         return [
@@ -21501,6 +22181,11 @@ def _build_run_cron_handler(cron_runner: Callable[..., str | dict[str, object] |
                     "results": results,
                     "started_count": completed_count,
                     "failed_count": failed_count,
+                    **({"not_done": [
+                        {"id": item.get("id"), "name": item.get("name") or item.get("id"),
+                         "reason": item.get("error") or "it could not start"}
+                        for item in results if item.get("status") != "completed"
+                    ]} if completed_count and failed_count else {}),
                     "started_results": [item for item in results if item["status"] == "completed"],
                     "source_record_collections": [{"path": ["started_results"], "identity_fields": ["id"]}],
                     "message": message,
@@ -21536,23 +22221,26 @@ def _build_run_cron_handler(cron_runner: Callable[..., str | dict[str, object] |
         job = get_cron(raw_id) if raw_id else None
         if job is not None and job.workspace_id != workspace_id:
             job = None
-        if job is None and raw_name:
-            job, matches = _unique_cron_name_match(raw_name, list_crons(workspace_id=workspace_id))
-            if job is None and matches:
-                numbered_matches = _numbered_cron_matches(matches)
+        if not raw_id and raw_name:
+            jobs = list_crons(workspace_id=workspace_id, refresh_next_runs=False)
+            matches, exact = _cron_name_candidates(raw_name, jobs)
+            if exact and len(matches) == 1:
+                job, = matches
+            elif matches:
+                numbered = _numbered_cron_matches(matches)
+                choices = "\n".join(f"{item['selection_index']}. {item['name']}" + ("" if item["enabled"] else " (turned off)")
+                                    for item in numbered)
                 return ToolResult(
                     invocation_id=invocation.invocation_id,
                     tool_name=invocation.tool_name,
                     status="failed",
                     output={
+                        "reason": "cron_selection_required",
                         "name": raw_name,
-                        "matches": numbered_matches,
-                        "message": "\n".join(
-                            f"{item['selection_index']}. {item['name']}" for item in numbered_matches
-                        ),
-                        "presentation_hint": "Ask the user to choose by number.",
+                        "matches": numbered,
+                        "message": f"Which scheduled task should I run?\n\n{choices}\n\nReply with the number.",
                     },
-                    error="Multiple crons matched; ask the user to choose by number.",
+                    error="Choose a scheduled task by number.",
                 )
         if job is None:
             lookup = raw_id or raw_name
@@ -21718,13 +22406,15 @@ def _build_run_cron_handler(cron_runner: Callable[..., str | dict[str, object] |
                 "handle": job.id, "configuration": {"run_stamp": stamp, "task_group_id": progress_group_id,
                     "enabled": job.enabled, "schedule": job.schedule,
                     "schedule_timezone": getattr(job, "schedule_timezone", None),
-                    "task": job.task, "delivery_channel": job.delivery_channel, "delivery_target": job.delivery_target}}
+                    "task_digest": _receipt_fingerprint(job.task), "delivery_channel": job.delivery_channel, "delivery_target": job.delivery_target}}
         if delivery_status_text == "deferred" and progress_group_id and progress_status_text:
             output["task_group_id"] = progress_group_id
             output["progress_status_text"] = progress_status_text
             # Keep the legacy key populated so existing platform status helpers
             # can render the same card without parsing the user-visible receipt.
             output["planner_status_text"] = progress_status_text
+            if isinstance(runner_output, dict) and isinstance(card := runner_output.get("planner_card"), dict):
+                output["planner_card"] = card
         if removed_media_count:
             output["foreground_media_directive_count"] = removed_media_count
         if isinstance(runner_output, dict):
@@ -21786,6 +22476,8 @@ def register_cron_tools(
     """
     from nullion.read_delivery import present_cron_inventory
 
+    from nullion.cron_changes import recorded_from
+
     def _register(spec: ToolSpec, handler: Callable[..., object]) -> None:
         if spec.side_effect_class is not ToolSideEffectClass.READ:
             spec.replay_safe_after_completion = True
@@ -21802,7 +22494,8 @@ def register_cron_tools(
         ToolSpec(
             name="create_cron",
             description=(
-                "Create a continuing recurring scheduled cron job. For condition-based monitoring within a chosen finite window use create_live_tracker. "
+                "Create a continuing recurring scheduled cron job. One call creates one job; for several jobs, "
+                "plan one required outcome of kind action per job. For condition-based monitoring within a chosen finite window use create_live_tracker. "
                 "If temporary versus continuing intent is unclear, ask a numbered clarification before creating either. "
                 "Required args: name (human-readable label), schedule (5-field cron expression, "
                 "e.g. '0 9 * * 1-5' for weekdays at 9 AM), task (the natural-language instruction "
@@ -21820,10 +22513,10 @@ def register_cron_tools(
             timeout_seconds=10,
             capability_tags=("scheduler", "cron"),
         ),
-        _build_create_cron_handler(
+        recorded_from("chat", _build_create_cron_handler(
             default_delivery_channel=default_delivery_channel,
             default_delivery_target=default_delivery_target,
-        ),
+        )),
     )
     _register(
         ToolSpec(
@@ -21838,7 +22531,10 @@ def register_cron_tools(
                 "For requests about who created jobs, use creator_filter and report unknown_creator_count separately. "
                 "A workspace or delivery target does not identify the creator. If an admin asks about other users across workspaces, "
                 "use include_all_workspaces with creator_filter=other_users. A zero match count is a valid result. "
-                "Optional args: query, workspace_id, include_all_workspaces, creator_filter."
+                "recent_changes lists the newest changes to jobs with their local time: created, edited, turned on or off and "
+                "deleted, made in any chat, in the app or by Nullion itself. Use it for questions about when or how jobs changed; "
+                "saved chats miss changes made in the app. Set changes_since and changes_until for a certain period. query and creator_filter do not filter recent_changes. "
+                "Optional args: query, workspace_id, include_all_workspaces, creator_filter, changes_since, changes_until."
             ),
             risk_level=ToolRiskLevel.LOW,
             side_effect_class=ToolSideEffectClass.READ,
@@ -21860,7 +22556,7 @@ def register_cron_tools(
             timeout_seconds=10,
             capability_tags=("scheduler", "cron"),
         ),
-        _build_delete_cron_handler(),
+        recorded_from("chat", _build_delete_cron_handler()),
     )
     _register(
         ToolSpec(
@@ -21870,7 +22566,7 @@ def register_cron_tools(
                 "Optional mutable fields: name, schedule, task, enabled, workspace_id, delivery_channel, "
                 "delivery_target, html_image_delivery_mode, artifact_delivery_options. "
                 "When changing notification requirements, also set artifact_delivery_options.alert_delivery_mode. "
-                "Use artifact_delivery_options.doctor_monitoring_enabled (bool) and doctor_streak_limit (integer 1–1000) to customize Doctor monitoring. Without an override, the thresholds are 3 failed checks and 12 verified no-match checks. "
+                "Use artifact_delivery_options.doctor_monitoring_enabled (bool) and doctor_streak_limit (integer 1–1000) to customize Doctor monitoring. Without an override, the thresholds are 3 failed checks (the first failed check for verified_matches_only, repeated weekly) and 12 verified no-match checks. "
                 "preserve existing delivery options when updating it."
             ),
             risk_level=ToolRiskLevel.MEDIUM,
@@ -21879,7 +22575,7 @@ def register_cron_tools(
             timeout_seconds=10,
             capability_tags=("scheduler", "cron"),
         ),
-        _build_update_cron_handler(),
+        recorded_from("chat", _build_update_cron_handler()),
     )
     _register(
         ToolSpec(
@@ -21896,7 +22592,7 @@ def register_cron_tools(
             timeout_seconds=10,
             capability_tags=("scheduler", "cron"),
         ),
-        _build_toggle_cron_handler(),
+        recorded_from("chat", _build_toggle_cron_handler()),
     )
     _register(
         ToolSpec(
@@ -21906,11 +22602,12 @@ def register_cron_tools(
                 "and pass exact cron ids as ids; this starts each selected cron as one structured operation. "
                 "When the structured request selects every enabled scheduled task in the current workspace, "
                 "pass all_enabled=true. "
-                "For one cron, use the exact visible cron name from list_crons when it is known, or pass the "
-                "user's partial/descriptive reference as name so the scheduler can resolve it against the "
-                "structured cron records. Use id only when names are ambiguous or the user explicitly provides "
-                "an id. Required args: ids, id, or name. Matching is conservative and punctuation-insensitive; "
-                "ambiguous references return numbered candidate options instead of running a job."
+                "For one cron, use the exact id or exact visible name returned by list_crons. "
+                "People rarely use the full saved name. If exactly one saved cron fits what the user asked to run, also one "
+                "that is turned off, run it without asking and name it in the answer. "
+                "A part of a name runs the cron when all its words are in the name of only one cron; otherwise it returns candidates. "
+                "Ask with numbered choices only when more than one could be meant, and wait for that selection. "
+                "Required args: ids, id, or name."
             ),
             risk_level=ToolRiskLevel.MEDIUM,
             side_effect_class=ToolSideEffectClass.WRITE,
@@ -21932,7 +22629,7 @@ def register_cron_tools(
                     },
                     "name": {
                         "type": "string",
-                        "description": "Exact, partial, or descriptive cron name/reference to resolve conservatively.",
+                        "description": "Saved name to run, or a part of it that fits only one cron.",
                     },
                 },
                 "additionalProperties": False,

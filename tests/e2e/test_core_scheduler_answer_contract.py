@@ -7,6 +7,17 @@ import time
 import pytest
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='container E2E only')
 
+def _request_scope(kw, name, capability, **options):
+    tools = {tool['name']: tool for tool in kw['tools']}
+    schema = tools['request_tool_scope']['input_schema']
+    assert name in schema['properties']['tool_names']['items']['enum']
+    return {'stop_reason': 'tool_use', 'content': [{
+        'type': 'tool_use', 'id': 'scope', 'name': 'request_tool_scope',
+        'input': {'capabilities': [capability], 'tool_names': [name],
+                  'required_tool_names': [name], **options},
+    }]}
+
+
 @pytest.mark.parametrize('prompt', ['Are you still tracking my flight? How often?', '¿Sigues vigilando mi vuelo? ¿Cada cuánto?', 'フライトの監視は続いていますか？頻度は？'])
 def test_scheduler_question_synthesizes_relevant_answer(tmp_path, monkeypatch, prompt):
     from fastapi.testclient import TestClient
@@ -37,10 +48,8 @@ def test_scheduler_question_synthesizes_relevant_answer(tmp_path, monkeypatch, p
             if not names:
                 return {'stop_reason':'end_turn','content':[{'type':'text','text':json.dumps({
                     'scheduler_action':'inspect', 'requested_tool_names':['list_crons'], 'confidence':1})}]}
-            assert 'terminal_exec' in names
             if 'list_crons' not in names:
-                return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'scope','name':'request_tool_scope',
-                    'input':{'capabilities':['scheduler_read'],'scheduler_action':'inspect','tool_names':['list_crons']}}]}
+                return _request_scope(kw, 'list_crons', 'scheduler_read', scheduler_action='inspect')
             if self.phase == 0:
                 self.phase = 1
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'read','name':'list_crons','input':{'query':'Alpha'}}]}
@@ -93,7 +102,8 @@ def test_core_exec_scope_preserves_real_runtime_approval_gate(tmp_path,monkeypat
         def create(self,**kw):
             protocol_reply = workflow_provider_reply(kw, completion=True)
             if protocol_reply is not None: return protocol_reply
-            assert 'terminal_exec' in {t['name'] for t in kw.get('tools',[])}
+            if 'terminal_exec' not in {t['name'] for t in kw.get('tools', [])}:
+                return _request_scope(kw, 'terminal_exec', 'local_shell')
             return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'exec','name':'terminal_exec',
                 'input':{'command':'printf fixture'}}]}
     provider=Model();runtime.model_client=provider

@@ -274,12 +274,13 @@ def test_connections_registry_env_inference_principal_resolution_and_prompt(tmp_
     )
     assert connections.infer_email_plugin_provider(path=imap_path) == "imap_smtp_provider"
 
-    monkeypatch.setattr(
-        connections,
-        "load_user_registry",
-        lambda: UserRegistry(multi_user_enabled=True, users=[NullionUser("u1", "User", role="member", workspace_id="workspace_member")]),
-    )
-    monkeypatch.setattr(connections, "resolve_messaging_user", lambda channel, identity, settings: SimpleNamespace(workspace_id="workspace_member"))
+    from nullion import users
+
+    people = UserRegistry(multi_user_enabled=True, users=[NullionUser(
+        "u1", "User", role="member", workspace_id="workspace_member",
+        messaging_channel="slack", messaging_user_id="U1")])
+    monkeypatch.setattr(users, "load_user_registry", lambda **_: people)
+    monkeypatch.setattr(connections, "load_user_registry", lambda: people)
     assert connections.workspace_id_for_principal("user:u1") == "workspace_member"
     assert connections.workspace_id_for_principal("slack:U1") == "workspace_member"
     assert connections.multi_user_connections_active() is True

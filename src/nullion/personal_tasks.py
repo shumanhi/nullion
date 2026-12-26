@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from nullion.tools import ToolInvocation, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+from nullion.tools import ToolInvocation, ToolRegistryOverlay, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
 _EVENT_TYPE = "workspace.personal_task"
 _NAMES = frozenset({"personal_tasks_list", "personal_task_save"})
@@ -84,34 +84,14 @@ def _records(connection, conversation_id):
     return records
 
 
-class PersonalTaskToolRegistry:
+class PersonalTaskToolRegistry(ToolRegistryOverlay):
     def __init__(self, delegate, *, runtime, workspace_id):
         self._delegate = delegate
         self._runtime = runtime
         self._workspace_id = workspace_id
         self._conversation_id = f"workspace:{workspace_id}:personal_tasks"
 
-    def get_spec(self, name):
-        return _SPECS[name] if name in _NAMES else self._delegate.get_spec(name)
-
-    def list_specs(self):
-        return [*self._delegate.list_specs(), *_SPECS.values()]
-
-    def list_tool_definitions(self, *args, **kwargs):
-        definitions = list(self._delegate.list_tool_definitions(*args, **kwargs))
-        definitions.extend({"name": spec.name, "description": spec.description, "input_schema": spec.input_schema,
-                            "capability_tags": list(spec.capability_tags), "side_effect_class": spec.side_effect_class.value,
-                            "risk_level": spec.risk_level.value, "requires_approval": False} for spec in _SPECS.values())
-        return definitions
-
-    def can_invoke_tool(self, name):
-        if name in _NAMES:
-            return True
-        predicate = getattr(self._delegate, 'can_invoke_tool', None)
-        return bool(predicate(name)) if callable(predicate) else any(spec.name == name for spec in self._delegate.list_specs())
-
-    def __getattr__(self, name):
-        return getattr(self._delegate, name)
+    _extra_specs = _SPECS
 
     def invoke(self, invocation: ToolInvocation):
         if invocation.tool_name not in _NAMES:

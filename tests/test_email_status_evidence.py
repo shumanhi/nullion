@@ -84,12 +84,12 @@ def test_email_preview_is_typed_unfulfilled_evidence(prompt):
 
 
 def test_direct_terminal_shortcut_cannot_record_email_preview_as_verified():
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
     from nullion.response_sanitizer import _email_read_summary
     from nullion.tools import ToolRegistry
     read=ToolResult('read','email_read','completed',{'message':MESSAGE})
     state={'tool_results':[read],'tool_registry':ToolRegistry(),'user_message':'確認して','principal_id':'user',
-           'conversation_id':'telegram:1','cleanup_done':True}
+           'conversation_id':'telegram:1'}
     result=_complete_agent_turn(state,final_text=_email_read_summary(read.output),response_fulfilled=True)['result']
     assert result.response_fulfilled is False
     assert result.response_presentation['kind']=='unverified_email_answer'

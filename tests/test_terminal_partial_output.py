@@ -21,7 +21,7 @@ def test_timeout_keeps_captured_streams_and_incomplete_status(tmp_path, stdout, 
     if stdout:
         assert 'known row' in result.output['stdout']
     assert not result.output.get('artifact_paths')
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     compact = _compact_tool_output_for_model_context('terminal_exec', result.output)
     assert compact['output_complete'] is False and compact['execution_outcome'] == 'timeout'
 

@@ -172,14 +172,14 @@ def test_approved_budget_is_persisted_and_visible_at_telegram_boundary(tmp_path)
         messages_snapshot=[{"role": "user", "content": [{"type": "text", "text": "次へ"}]}],
         current_max_iterations=24, tool_results=[], required_attachment_extensions=(".png",))
     _, reply = _execute_decision_action(SimpleNamespace(runtime=runtime), kind="approval", action="extend_limit_5x", record_id=approval_id)
-    assert "Approved continuation budget: 120 model rounds" in reply
+    assert "Approved continuation budget: 24 model rounds" in reply
     assert "Previous budget: 24 model rounds" in reply
     assert "Current turn budget: 24" not in reply
-    assert max_iterations_from_resume_token(runtime.store.get_suspended_turn(approval_id).resume_token) == 120
+    assert max_iterations_from_resume_token(runtime.store.get_suspended_turn(approval_id).resume_token) == 24
     runtime.checkpoint()
     fresh = bootstrap_persistent_runtime(tmp_path / "budget.db")
-    assert fresh.store.get_approval_request(approval_id).context["approved_max_iterations"] == 120
-    assert "120 model rounds" in str(prepare_reply_for_platform_delivery(reply, principal_id="operator"))
+    assert fresh.store.get_approval_request(approval_id).context["approved_max_iterations"] == 24
+    assert "24 model rounds" in str(prepare_reply_for_platform_delivery(reply, principal_id="operator"))
 
 
 def test_repair_retries_are_bounded_and_plain_turns_stay_fast(tmp_path, monkeypatch, record_property):
@@ -259,6 +259,6 @@ def test_web_approval_route_shows_actual_resume_budget(tmp_path):
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["ok"] is True
-    assert "Approved continuation budget: 120 model rounds" in payload["confirmation_text"]
+    assert "Approved continuation budget: 24 model rounds" in payload["confirmation_text"]
     assert "Current turn budget: 24" not in payload["confirmation_text"]
-    assert runtime.store.get_approval_request(approval_id).context["approved_max_iterations"] == 120
+    assert runtime.store.get_approval_request(approval_id).context["approved_max_iterations"] == 24

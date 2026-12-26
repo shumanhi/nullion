@@ -4,34 +4,29 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import logging
-import os
 import queue
+from collections import Counter
 import threading
+
+from nullion.runtime_home import integer_setting
 
 logger = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
-_QUEUE: queue.Queue[tuple[str, Callable[[], None]]] | None = None
+_QUEUE: queue.Queue[tuple[str, Callable[[], None], object]] | None = None
+_DRAIN = threading.Condition()
+_PENDING: Counter[int] = Counter()
 _WORKERS_STARTED = 0
 _SLOTS: threading.BoundedSemaphore | None = None
-
-
-def _env_int(name: str, default: int, *, minimum: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return max(int(raw), minimum)
-    except ValueError:
-        return default
+TURN_MEMORY_CAPTURE = "chat-turn-memory-capture"
 
 
 def _max_workers() -> int:
-    return _env_int("NULLION_BUILDER_BACKGROUND_WORKERS", 1, minimum=1)
+    return integer_setting("NULLION_BUILDER_BACKGROUND_WORKERS", 1, minimum=1)
 
 
 def _pending_limit() -> int:
-    return _env_int("NULLION_BUILDER_BACKGROUND_PENDING_LIMIT", 2, minimum=1)
+    return integer_setting("NULLION_BUILDER_BACKGROUND_PENDING_LIMIT", 2, minimum=1)
 
 
 def _worker_loop() -> None:
@@ -39,16 +34,31 @@ def _worker_loop() -> None:
         task_queue = _QUEUE
         if task_queue is None:
             return
-        label, worker = task_queue.get()
+        label, worker, runtime = task_queue.get()
         try:
             worker()
         except Exception:
             logger.debug("Builder background task failed: %s", label, exc_info=True)
         finally:
-            slots = _SLOTS
-            if slots is not None:
-                slots.release()
+            _release_slot(label)
+            _finished(runtime)
             task_queue.task_done()
+            # Do not retain the last request and its model on an idle worker.
+            del worker, runtime
+
+
+def _finished(runtime):
+    with _DRAIN:
+        _PENDING[id(runtime)] -= 1
+        if not _PENDING[id(runtime)]:
+            del _PENDING[id(runtime)]
+            _DRAIN.notify_all()
+
+
+def wait_builder_tasks(runtime, *, timeout):
+    """Drain only this instance, including jobs waiting for an available worker."""
+    with _DRAIN:
+        return _DRAIN.wait_for(lambda: not _PENDING[id(runtime)], timeout)
 
 
 def _ensure_workers() -> None:
@@ -67,16 +77,20 @@ def _ensure_workers() -> None:
         thread.start()
 
 
-def _acquire_slot() -> bool:
+def _acquire_slot(label: str) -> bool:
     with _LOCK:
         _ensure_workers()
         slots = _SLOTS
         if slots is None:
             return False
-        return slots.acquire(blocking=False)
+        # Consent and preference captures queue behind existing work. They
+        # must not be silently dropped or create one new thread per turn.
+        return label == TURN_MEMORY_CAPTURE or slots.acquire(blocking=False)
 
 
-def _release_slot() -> None:
+def _release_slot(label: str) -> None:
+    if label == TURN_MEMORY_CAPTURE:
+        return
     slots = _SLOTS
     if slots is not None:
         try:
@@ -85,24 +99,27 @@ def _release_slot() -> None:
             pass
 
 
-def schedule_builder_background_task(label: str, worker: Callable[[], None]) -> bool:
+def schedule_builder_background_task(label: str, worker: Callable[[], None], *, runtime=None) -> bool:
     """Submit non-user-visible Builder work without blocking the reply path."""
 
     normalized_label = str(label or "builder").strip() or "builder"
-    if not _acquire_slot():
+    if not _acquire_slot(normalized_label):
         logger.info("Builder background queue full; skipping task label=%s", normalized_label)
         return False
     task_queue = _QUEUE
     if task_queue is None:
-        _release_slot()
+        _release_slot(normalized_label)
         return False
+    with _DRAIN:
+        _PENDING[id(runtime)] += 1
     try:
-        task_queue.put_nowait((normalized_label, worker))
+        task_queue.put_nowait((normalized_label, worker, runtime))
     except Exception:
-        _release_slot()
+        _finished(runtime)
+        _release_slot(normalized_label)
         logger.debug("Unable to queue Builder background task: %s", normalized_label, exc_info=True)
         return False
     return True
 
 
-__all__ = ["schedule_builder_background_task"]
+__all__ = ["schedule_builder_background_task", "wait_builder_tasks"]

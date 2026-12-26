@@ -40,7 +40,7 @@ def test_raw_cdp_click_returns_receipt_before_navigation_replaces_the_document(t
     from playwright.async_api import async_playwright
 
     from nullion.plugins.browser_plugin.backends import cdp_backend
-    from nullion.plugins.browser_plugin.browser_tools import _browser_click_id_script
+    from nullion.plugins.browser_plugin.browser_tools import _browser_click_id_script, _browser_snapshot_script
 
     entry = tmp_path / "entry.html"
     entry.write_text('<a href="outcome.html" data-nullion-eid="next">続ける</a>', encoding="utf-8")
@@ -66,10 +66,13 @@ def test_raw_cdp_click_returns_receipt_before_navigation_replaces_the_document(t
                 commands.append(method)
                 return await original_send(method, *args, **kwargs)
 
+            assert not json.loads(await raw.evaluate(_browser_click_id_script("next"))).get("clicked")
+            control, = (await page.evaluate(_browser_snapshot_script()))["elements"]
+            issued = control["element_id"]
             raw._client.send = record_command
             try:
-                receipt = json.loads(await raw.evaluate(_browser_click_id_script("next")))
-                assert receipt["clicked"] is True and receipt["element_id"] == "next"
+                receipt = json.loads(await raw.evaluate(_browser_click_id_script(issued)))
+                assert receipt["clicked"] is True and receipt["element_id"] == issued
                 assert commands == ["Runtime.evaluate"]
                 await page.wait_for_url(outcome.as_uri(), timeout=5000)
                 assert await page.locator("main").inner_text() == "受付時間 14:20"

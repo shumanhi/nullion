@@ -1,7 +1,6 @@
 import pytest
 from types import SimpleNamespace
-from nullion.agent_orchestrator import _CompletionReviewDecision, _CompletionReviewMaterialRequirement
-from nullion.cron_delivery import _apply_cron_alert_delivery_policy, _retain_verified_cron_alert_decision
+from nullion.cron_delivery import _apply_cron_alert_delivery_policy, _cron_alert_delivery_decision
 from nullion.tools import ToolResult
 
 
@@ -13,21 +12,21 @@ def fixture():
         'cron_run_time_context': {'current_datetime': '2028-04-09T12:00:00Z'},
         'cron_prior_delivery_history': {'no_prior_delivered_messages': True},
         'cron_known_user_context': 'Collection A', 'cron_source_action_contract': {}}
-    review = _CompletionReviewDecision('complete', all_material_requirements_enumerated=True,
-        material_requirements=(_CompletionReviewMaterialRequirement('r1', 'Verified condition', 'fact', True, True, ('read',)),),
-        scheduled_alert_delivery=('send', 'verified_match'))
-    _retain_verified_cron_alert_decision(job, result, review)
+    class Provider:
+        def create(self, **kwargs):
+            return {'content': [{'type': 'text', 'text': '{"decision":"send","reason":"verified_match"}'}]}
+    _apply_cron_alert_delivery_policy(job, result, model_client=Provider())
     return job, result
 
 
-def test_valid_bound_alert_needs_no_second_model_decision():
+def test_current_bound_alert_needs_no_second_model_decision():
     job, result = fixture()
     _apply_cron_alert_delivery_policy(job, result, model_client=None)
     assert result['cron_alert_delivery_decision'] == 'send'
     assert result['response_fulfilled'] is True and not result.get('cron_report_failed')
 
 
-@pytest.mark.parametrize('change', [None, 'output', 'retained', 'unverified', 'account', 'script', 'secret'])
+@pytest.mark.parametrize('change', [None, 'output', 'retained', 'unverified', 'account', 'account_batch', 'account_secret', 'script', 'secret'])
 def test_alert_classifier_sees_selected_current_source_field(change):
     import json
     from nullion.request_outcomes import apply_scope
@@ -36,14 +35,20 @@ def test_alert_classifier_sees_selected_current_source_field(change):
     result.pop('_verified_cron_alert_decision')
     key = 'Ouverture prioritaire'
     field = ' ' + 'Préambule ' * 65 + key + ' — fermeture confirmée'
-    if change == 'secret':
+    if change in {'secret', 'account_secret'}:
         field += ' refresh_token=fixture-secret-value'
-    tool = {'account': 'email_read', 'script': 'browser_run_js'}.get(change, 'browser_extract_text')
-    source = ToolResult('browser', tool, 'completed',
-                        {'text': field, 'result_kind': 'browser_rendered_text', 'rendered_text_verified': True})
+    if change in {'account_batch', 'account_secret'}:
+        source = ToolResult('source', 'email_read', 'completed',
+            {'messages': [{'output': {'message': {'body': field}}}]})
+        pointer = '/messages/0/output/message/body'
+    else:
+        tool = {'account': 'email_read', 'script': 'browser_run_js'}.get(change, 'browser_extract_text')
+        source = ToolResult('source', tool, 'completed',
+                            {'text': field, 'result_kind': 'browser_rendered_text', 'rendered_text_verified': True})
+        pointer = '/text'
     result['tool_results'] = [source]
-    evidence = {'invocation_id': 'browser', 'json_pointer': '/text', 'value': field}
-    if change == 'secret':
+    evidence = {'invocation_id': 'source', 'json_pointer': pointer, 'value': field}
+    if change in {'secret', 'account_secret'}:
         evidence.update(offset=field.index('fixture-secret-value'), value='fixture-secret-value')
     outcomes = apply_scope({}, {'required_outcomes': [{'id': 'availability', 'description': 'Vérifier le tarif'}],
         'outcome_updates': [{'id': 'availability', 'status': 'verified',
@@ -58,10 +63,12 @@ def test_alert_classifier_sees_selected_current_source_field(change):
     class Provider:
         def create(self, **kwargs):
             prompt = kwargs['messages'][0]['content'][0]['text']
+            if change in {'secret', 'account_secret'}:
+                assert 'fixture-secret-value' not in prompt
             selected = prompt.split('Exact source fields selected during this run', 1)[1]
             selected = selected.split('\n', 1)[1].split('\n\nVerified compact tool evidence', 1)[0]
             rows = json.loads(selected)
-            assert bool(rows) is (change is None)
+            assert bool(rows) is (change in {None, 'account_batch'})
             if rows:
                 assert rows[0]['value'] == field
             return {'content': [{'type': 'text', 'text': json.dumps({
@@ -69,7 +76,96 @@ def test_alert_classifier_sees_selected_current_source_field(change):
             })}]}
 
     _apply_cron_alert_delivery_policy(job, result, model_client=Provider(), workflow_checkpoint={'outcomes': outcomes})
-    assert result['response_fulfilled'] is (change is None)
+    assert result['response_fulfilled'] is (change in {None, 'account_batch'})
+
+
+@pytest.mark.parametrize('tool', ['browser_read_pages', 'browser_run_task'])
+@pytest.mark.parametrize('pointer,seen', [
+    ('/documents/1/text', True), ('/details/0/record/details', True), ('/items/0/numeric_snippets/0', True),
+    ('/details/0/record/price', True), ('/pages/0/page_url', True),
+    # What the browser task wrote itself is not a captured page.
+    ('/summary', False), ('/text', False), ('/documents/0/text', False),
+    # Nor is the read status our own tool added.
+    ('/pages/0/read_note', False),
+])
+def test_alert_classifier_sees_the_selected_passages_of_a_group_read(tool, pointer, seen):
+    import json
+    from nullion.request_outcomes import _pointer, _receipt
+
+    job, result = fixture()
+    result.pop('_verified_cron_alert_decision')
+    venue, tickets = 'https://venue.test/soirees', 'https://tickets.test/e/42'
+    source = ToolResult('source', tool, 'completed', {
+        'result_kind': 'browser_page_collection', 'summary': 'La soirée a lieu samedi.', 'text': '土曜日に開催',
+        'pages': [{'status': 'completed', 'page_url': venue, 'read_note': 'Page lue'}, {'status': 'completed', 'page_url': tickets}],
+        'documents': [{'url': venue, 'text': '次の公演 refresh_token=fixture-secret-value'},
+                      {'url': tickets, 'text': 'Soirée Méduse\nSalle Nord\nsam. 13 févr. 2027, 22 h'}],
+        'details': [{'source_page_url': tickets, 'record': {'details': 'Soirée Méduse, 13 févr. 2027', 'price': 61}}],
+        'items': [{'source_page_url': tickets, 'numeric_snippets': ['土曜日 2月13日 22時']}]})
+    result['tool_results'] = [source]
+    value = _pointer(source.output, pointer)
+    # A plan already refuses some of these as a fact. What it saved is checked again here.
+    outcomes = {'event': {'kind': 'read_coverage', 'required': True, 'description': 'Prochaine soirée', 'status': 'verified',
+        'evidence': [{'invocation_id': 'source', 'json_pointer': pointer, 'value': value, 'receipt': _receipt(source)}]}}
+    shown = []
+
+    class Provider:
+        def create(self, **kwargs):
+            prompt = kwargs['messages'][0]['content'][0]['text']
+            assert 'fixture-secret-value' not in prompt
+            selected = prompt.split('Exact source fields selected during this run', 1)[1]
+            shown.extend(json.loads(selected.split('\n', 1)[1].split('\n\nVerified compact tool evidence', 1)[0]))
+            return {'content': [{'type': 'text', 'text': json.dumps(
+                {'decision': 'send', 'reason': 'verified_match'} if shown else
+                {'decision': 'silent', 'reason': 'insufficient_evidence'})}]}
+
+    _apply_cron_alert_delivery_policy(job, result, model_client=Provider(), workflow_checkpoint={'outcomes': outcomes})
+    assert [(row['value'], row['source']['page_url']) for row in shown] == (
+        [(value, venue if pointer.startswith('/pages') else tickets)] if seen else [])
+    assert result['cron_alert_delivery_decision'] == ('send' if seen else 'silent')
+
+
+def _verified(results, evidence):
+    from nullion.request_outcomes import _pointer, apply_scope
+
+    by_id = {result.invocation_id: result for result in results}
+    outcomes = apply_scope({}, {
+        'required_outcomes': [{'id': key, 'description': f'Vérifier {key}'} for key, _, _ in evidence],
+        'outcome_updates': [{'id': key, 'status': 'verified', 'evidence': [
+            {'invocation_id': source, 'json_pointer': pointer, 'value': _pointer(by_id[source].output, pointer)}]}
+            for key, source, pointer in evidence]}, results)
+    assert {row['status'] for row in outcomes.values()} == {'verified'}
+    return {'outcomes': outcomes}
+
+
+def test_selected_passages_include_the_pages_a_browser_task_captured():
+    import json
+    from nullion.cron_delivery import _cron_alert_selected_evidence
+
+    page = {'record_kind': 'captured_page_document', 'visible_text_verified': True,
+            'source_url': 'https://tickets.test/e/42', 'main_document_text': 'Soirée Méduse 土曜日 2月13日'}
+    source = ToolResult('source', 'browser_run_task', 'completed',
+                        {'result_kind': 'source_observations', 'captured_documents': [page]})
+    rows = json.loads(_cron_alert_selected_evidence(
+        _verified([source], [('soiree', 'source', '/captured_documents/0/main_document_text')]), [source]))
+    assert [(row['value'], row['source']['page_url']) for row in rows] == [
+        (page['main_document_text'], page['source_url'])]
+
+
+def test_page_passages_never_push_a_selected_mail_field_out():
+    import json
+    from nullion.cron_delivery import _cron_alert_selected_evidence
+
+    pages = ToolResult('pages', 'browser_read_pages', 'completed', {'result_kind': 'browser_page_collection',
+        'documents': [{'url': f'https://venue.test/{n}', 'text': f'{n} ' + 'é' * 1900} for n in range(4)]})
+    mail = ToolResult('mail', 'email_read', 'completed',
+                      {'messages': [{'output': {'message': {'body': '支払期限 ' + 'あ' * 1500}}}]})
+    evidence = [(f'page-{n}', 'pages', f'/documents/{n}/text') for n in range(4)]
+    evidence.append(('mail', 'mail', '/messages/0/output/message/body'))
+    selected = _cron_alert_selected_evidence(_verified([pages, mail], evidence), [pages, mail])
+    rows = json.loads(selected)
+    assert rows[0]['tool_name'] == 'email_read' and 1 < len(rows) < 5
+    assert len(selected) <= 6000
 
 
 def test_silent_unverified_check_is_not_successful_just_because_it_retained_text():
@@ -80,6 +176,33 @@ def test_silent_unverified_check_is_not_successful_just_because_it_retained_text
         cron_report_failed=True, response_fulfilled=False)
     _attach_cron_execution_outcome({'job': job}, result)
     assert result['execution_outcome']['execution_succeeded'] is False
+
+
+def test_alert_pagination_cannot_borrow_another_tools_displayed_scope(monkeypatch):
+    import json
+
+    from nullion.workflow_reasoning import cursor_page_evidence
+
+    job, result = fixture()
+    result.pop('_verified_cron_alert_decision')
+    page = cursor_page_evidence(scope={'query':'fixtures'}, cursor=None, next_cursor=None, result_count=0)
+    output = {'query':'fixtures','source_pagination':page,'results':[]}
+    result['tool_results'] = [ToolResult('admitted','admitted_listing','completed',output),
+        ToolResult('omitted','omitted_listing','completed',output)]
+    monkeypatch.setattr('nullion.cron_delivery._cron_final_repair_tool_evidence',
+        lambda *args, **kwargs: json.dumps([{'tool_name':'admitted_listing','invocation_id':'admitted',
+                                            'output_summary':output}]))
+
+    class Provider:
+        def create(self, **kwargs):
+            prompt = kwargs['messages'][0]['content'][0]['text']
+            scopes = json.loads(prompt.split('Native listing coverage for this run (scope only):\n')[1])['scopes']
+            assert [row['invocation_id'] for row in scopes] == ['admitted']
+            return {'content':[{'type':'text','text':json.dumps({
+                'decision':'silent','reason':'insufficient_evidence'})}]}
+
+    _apply_cron_alert_delivery_policy(job, result, model_client=Provider())
+    assert result['cron_alert_delivery_reason'] == 'insufficient_evidence'
 
 
 def test_unknown_producer_completion_is_not_promoted_by_successful_text_delivery():
@@ -108,81 +231,16 @@ def test_changed_or_forged_review_never_reuses_alert_authority(change):
     assert result['response_fulfilled'] is False and result['cron_report_failed'] is True
 
 
-@pytest.mark.parametrize('intent', [[], {'decision': [], 'reason': 'verified_match'},
-    {'decision': 'send', 'reason': 'no_verified_match'}, {'decision': 'silent', 'reason': 'verified_match'},
-    {'decision': 'send', 'reason': 'verified_match', 'extra': True}])
-def test_malformed_alert_intent_is_a_protocol_error(intent):
-    import json
-    from nullion.agent_orchestrator import _parse_completion_review_decision
-    response = {'content': [{'type': 'text', 'text': json.dumps({
-        'disposition': 'complete', 'scheduled_alert_delivery': intent})}]}
-    assert _parse_completion_review_decision(response, registered_tool_names=set()) is None
-
-
-def test_invalid_review_reports_only_validation_codes():
-    import json
-    from nullion.agent_orchestrator import _parse_completion_review_decision
-    errors = []
-    response = {'content': [{'type': 'text', 'text': json.dumps({
-        'disposition': 'complete', 'scheduled_alert_delivery': {'decision':'silent','reason':'private-source-text'}})}]}
-    assert _parse_completion_review_decision(response, registered_tool_names=set(), diagnostics=errors) is None
-    assert errors == ['invalid_scheduled_alert_delivery']
-
-
-@pytest.mark.parametrize('status', ['incomplete', 'failed', 'cancelled'])
-def test_incomplete_transport_never_certifies_valid_review_json(status):
-    import json
-    from nullion.agent_orchestrator import _parse_completion_review_decision
-    errors = []
-    response = {'content':[{'type':'text','text':json.dumps({'disposition':'complete'})}],
-        'completion':{'status':status}}
-    assert _parse_completion_review_decision(response, registered_tool_names=set(), diagnostics=errors) is None
-    assert errors == ['incomplete_response']
-
-
-def test_review_prompt_schema_is_valid_json_schema_with_typed_alert_pairs():
-    from jsonschema import Draft202012Validator, ValidationError
-    from nullion.agent_orchestrator import _completion_review_response_schema
-    schema = _completion_review_response_schema([SimpleNamespace(requirement_id='r1')], scheduled_alerts_only=True)
-    Draft202012Validator.check_schema(schema)
-    payload = {'disposition':'complete', 'unresolved_requirements':[], 'retry_tool_names':[],
-        'all_material_requirements_enumerated':True, 'material_requirements':[
-            {'requirement_id':'r1','satisfied':True,'draft_covered':True,'evidence_invocation_ids':['e0000']}],
-        'scheduled_alert_delivery':{'decision':'send','reason':'verified_match'}}
-    validator = Draft202012Validator(schema);validator.validate(payload)
-    payload['scheduled_alert_delivery']['reason'] = 'no_verified_match'
-    with pytest.raises(ValidationError):validator.validate(payload)
-    payload['scheduled_alert_delivery'] = None
-    with pytest.raises(ValidationError):validator.validate(payload)
-    payload.update(disposition='retry',unresolved_requirements=['未完了'], user_facing_failure='確認できた結果は7。残りの確認が必要です。')
-    validator.validate(payload)
-
-
-def test_review_schema_allows_only_current_bounded_retained_inspection_before_final_review():
-    from jsonschema import Draft202012Validator, ValidationError
-    from nullion.agent_orchestrator import _completion_review_response_schema
-    requirements = [SimpleNamespace(requirement_id='r1')]
-    schema = _completion_review_response_schema(requirements, inspection_invocation_ids=['e0001'])
-    Draft202012Validator.check_schema(schema)
-    request = {'disposition':'inspect_evidence', 'evidence_requests':[
-        {'invocation_id':'e0001','json_pointer':'/message/body','offset':0,'length':12000}]}
-    validator = Draft202012Validator(schema)
-    validator.validate(request)
-    request['evidence_requests'][0]['invocation_id'] = 'another-request'
-    with pytest.raises(ValidationError):validator.validate(request)
-    request['evidence_requests'][0].update(invocation_id='e0001', length=12001)
-    with pytest.raises(ValidationError):validator.validate(request)
-    request['evidence_requests'][0]['length'] = 12000
-    final_schema = _completion_review_response_schema(requirements)
-    with pytest.raises(ValidationError):Draft202012Validator(final_schema).validate(request)
-
-
-@pytest.mark.parametrize('status', [[], {}, 17])
-def test_malformed_completion_metadata_is_rejected_without_raising(status):
-    import json
-    from nullion.agent_orchestrator import _parse_completion_review_decision
-    errors = []
-    response = {'content':[{'type':'text','text':json.dumps({'disposition':'complete'})}],
-        'completion':{'status':status}}
-    assert _parse_completion_review_decision(response, registered_tool_names=set(), diagnostics=errors) is None
-    assert errors == ['invalid_completion_status']
+@pytest.mark.parametrize('text, valid', [
+    ('{"decision":"send","reason":"verified_match"}', True),
+    ('```json\n{"decision":"silent","reason":"no_verified_match"}\n```', True),
+    ('{"decision":"silent","reason":"verified_match"}', False),
+    ('{"decision":"silent","reason":"no_verified_match","required_page_invocation_id":"old"}', False),
+    ('{"decision":"silent","reason":"insufficient_evidence","required_page_invocation_id":"current"}', True),
+    ('{"decision":"send","reason":"verified_match"', False),
+    ('{"decision":"send","reason":"verified_match","unexpected":true}', False),
+])
+def test_alert_output_uses_strict_decision_schema(text, valid):
+    output = {'content': [{'type': 'text', 'text': text}]}
+    assert (_cron_alert_delivery_decision(output) is not None) is valid
+    assert _cron_alert_delivery_decision({**output, 'completion': {'status': 'incomplete'}}) is None

@@ -85,6 +85,15 @@ def test_native_aggregator_renders_current_work_and_preserves_quiet_final(tmp_pa
                     only_activity = page.locator('.task-activity-bubble[data-task-group-id="group"]')
                     expect(only_activity.locator('.run-activity')).to_have_count(1)
                     expect(only_activity.locator('.task-status-title')).to_have_count(0)
+                    # Chat history can finish loading after the first live line arrives.
+                    # Read the result at once, because the page's own first load can still follow.
+                    restored = page.evaluate("""() => {
+                        renderRestoredMessages([{role:'user',text:'保存済み'}], {preserveLiveTaskCards:true});
+                        return document.getElementById('messages').textContent;
+                    }""")
+                    assert '保存済み' in restored and 'opaque_read' in restored
+                    expect(only_activity.locator('.run-activity')).to_have_count(1)
+                    expect(only_activity).to_contain_text('opaque_read')
             assert registry.get_task('task').status is TaskStatus.RUNNING
             assert observed[-1]['tool_status'] == 'completed' and not observed[-1].get('terminal')
             monkeypatch.setenv('NULLION_ACTIVITY_TRACE_ENABLED', 'false')
@@ -92,6 +101,11 @@ def test_native_aggregator_renders_current_work_and_preserves_quiet_final(tmp_pa
                 update('task_started')
                 expect(card.locator('.run-activity')).to_have_count(0)
                 expect(card).to_contain_text('確認')
+                assert owner.deliver_fn(conversation, '確認待ち\n  ☑ 画面上の文字',
+                    is_status=True, group_id='text-status', status_kind='task_summary') is True
+                text_status = page.locator('.task-status-bubble[data-task-group-id="text-status"]')
+                expect(text_status).to_contain_text('画面上の文字')
+                expect(text_status.locator('.task-status-row')).to_have_count(0)
             monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'off')
             assert owner.deliver_fn(conversation, 'Planner: Sequential Mission\n  ◐ 隠す',
                 is_status=True,group_id='hidden',status_kind='task_summary') is True
@@ -218,7 +232,8 @@ async def test_telegram_aggregator_queue_flushes_current_status_and_confirms_fin
         assert len(receipts)==1 and receipts[0]['attachment_count']==0 and receipts[0]['message_id']
         assert '17' in wire.texts[-1] and sum('17' in value for value in wire.texts)==1
         wire_snapshot = (list(wire.texts),list(status_edits))
-        await push('tool_activity','→ stale_after_final',{'tool_status':'running'})
+        # No delivery is expected here, so do not wait for one.
+        queue.put_nowait(ProgressUpdate('agent','task','group','tool_activity','→ stale_after_final',{'tool_status':'running'}))
         await asyncio.sleep(.09)
         assert (wire.texts,status_edits)==wire_snapshot
         assert not service._task_card_store._pending

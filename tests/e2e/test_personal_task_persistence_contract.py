@@ -160,7 +160,10 @@ def test_personal_task_tools_keep_plain_chat_fast_without_storage_reads(tmp_path
                 if self.calls > 1 or not kwargs.get('tools'):
                     time.sleep(2)
                     raise AssertionError('Unexpected scope/classifier call')
-                assert {row['name'] for row in kwargs['tools']} == {'request_tool_scope','chat_history_search','memory_search'}
+                offered = {row['name']: row for row in kwargs['tools']}
+                assert offered.keys() == {'request_tool_scope', 'PresentUserChoices'}
+                scope = offered['request_tool_scope']
+                assert {'chat_history_search', 'memory_search'} <= set(scope['input_schema']['properties']['tool_names']['items']['enum'])
                 return response('Hello.')
         model = Plain()
         start = time.perf_counter()

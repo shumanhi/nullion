@@ -19,7 +19,7 @@ def test_history_progress_advances_in_one_card_and_avoids_unrelated_history_copy
     from nullion.web_app import create_app
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text, call
     from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page
-    from tests.workflow_provider_protocol import workflow_provider_reply
+    from tests.workflow_provider_protocol import scope_request_if_hidden, workflow_provider_reply
 
     runtime = isolate(tmp_path, monkeypatch)
     save_preferences({'emoji_level': 'none', 'markdown_style': 'plain'})
@@ -49,7 +49,9 @@ def test_history_progress_advances_in_one_card_and_avoids_unrelated_history_copy
             if protocol is not None:
                 return protocol
             if not self.plain and 'chat_history_search' not in {t['name'] for t in kwargs.get('tools', [])}:
-                return text('{}')
+                if 'request_tool_scope' not in {t['name'] for t in kwargs.get('tools', [])}:
+                    return text('{}')
+                return scope_request_if_hidden(kwargs, 'conversation_history', 'chat_history_search')
             self.calls += 1
             if self.plain:
                 return text('Prêt.')
@@ -67,8 +69,8 @@ def test_history_progress_advances_in_one_card_and_avoids_unrelated_history_copy
             page.locator('#user-input').fill(prompt)
             page.locator('#send-btn').click()
             card = page.locator('#messages .status-bubble')
-            expect(card.filter(has_text='1 step completed')).to_have_count(1, timeout=1700)
-            expect(card.filter(has_text='2 steps completed')).to_have_count(1, timeout=2500)
+            expect(card.filter(has_text='2 steps completed')).to_have_count(1, timeout=1700)
+            expect(card.filter(has_text='3 steps completed')).to_have_count(1, timeout=2500)
             expect(card).to_have_count(1)
             assert card.inner_text().startswith('Reviewing')
             assert 'Cedar' not in card.inner_text() and 'private_data' not in card.inner_text()

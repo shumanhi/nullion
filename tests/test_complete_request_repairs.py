@@ -55,6 +55,17 @@ def test_unreviewable_bare_link_is_omitted_without_research_or_changing_other_li
     assert '2026-11-21' in revised and receipt['omitted_link_count']==1
 
 
+def test_calendar_link_review_respects_markdown_destinations_and_literal_code():
+    from nullion.source_link_state import review_links
+
+    target = 'https://hotel.test/(pool)/?arrival=2026-12-13'
+    literal = '[例](https://hotel.test/?arrival=2026-12-14)'
+    draft = f'[予約]({target})\n\n```text\n{literal}\n```'
+    revised, receipt = review_links(draft, request='宿泊情報', results=[calendar_result()], client=None, cache={})
+    assert revised == f'```text\n{literal}\n```'
+    assert receipt['reviewed_link_count'] == 1
+
+
 def test_cache_invalidates_observation_data_after_a_native_page_operation():
     from nullion.plugins.browser_plugin.browser_reads import BrowserReadFirstPolicy
     policy=BrowserReadFirstPolicy();inv=ToolInvocation('read','browser_read_pages','owner',{},capsule_id='request37')

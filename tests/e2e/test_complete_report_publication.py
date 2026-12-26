@@ -144,12 +144,12 @@ def test_publication_gate_rejects_legacy_unfinished_report_on_every_surface(tmp_
 def test_plain_chat_keeps_one_model_call_and_never_loads_completion_contract(tmp_path, monkeypatch):
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.tools import ToolRegistry
-    from nullion import agent_orchestrator
     runtime=setup_runtime(tmp_path, monkeypatch)
     def slow_optional(*a, **k):
         time.sleep(0.5)
-        raise AssertionError('Completion review entered a plain turn')
-    monkeypatch.setattr(agent_orchestrator, '_extract_completion_requirement_contract', slow_optional)
+        raise AssertionError('Optional discovery entered a plain turn')
+    from nullion.agent_turn import model_step
+    monkeypatch.setattr(model_step, '_plan_itemized_lookup', slow_optional)
     class Model:
         calls=0
         def create(self, **kw):
@@ -227,7 +227,7 @@ def test_real_chat_continues_a_partial_source_before_terminal_answer(tmp_path, m
     assert len([t for t in turns[-1]['tool_results'] if t['tool_name']=='lookup_source'])==2
 
 
-def test_required_report_upload_failure_is_failed_delivery_without_report_preview(tmp_path,monkeypatch):
+def test_required_report_upload_failure_is_failed_delivery_with_its_text(tmp_path,monkeypatch):
     from nullion.cron_delivery import CronRunDeliveryCallbacks, run_cron_delivery_workflow, manual_cron_terminal_status_text
     setup_runtime(tmp_path,monkeypatch)
     from nullion.artifacts import artifact_path_for_generated_workspace_file
@@ -237,12 +237,14 @@ def test_required_report_upload_failure_is_failed_delivery_without_report_previe
     def send(*args):sent.append(args[-1]);return 'MEDIA:' not in args[-1]
     result=run_cron_delivery_workflow(job,label='Scheduled task',callbacks=CronRunDeliveryCallbacks(
         effective_channel=lambda j:'telegram',delivery_target=lambda j,c:'22',
-        run_agent_turn=lambda *a:{'text':'PRIVATE-FINDING\nMEDIA:'+str(artifact),'response_fulfilled':True,'artifacts':[str(artifact)],
+        run_agent_turn=lambda *a:{'text':'FINDING-7\nMEDIA:'+str(artifact),'response_fulfilled':True,'artifacts':[str(artifact)],
             'artifact_delivery_required':True,'artifact_delivery_satisfied':True,'required_artifact_extensions':['.html']},
         record_event=lambda event,*a,**kw:events.append(event),block_reason=lambda *a:None,
         save_web_delivery=lambda *a:False,send_platform_delivery=send))
     assert len(sent)==2 and 'MEDIA:' in sent[0]
-    assert 'PRIVATE-FINDING' not in sent[1] and 'not been delivered' in sent[1]
+    # The findings still arrive in the same chat, once, with a clear note that the file is missing.
+    assert sent[1].count('FINDING-7') == 1 and 'could not deliver the required report file' in sent[1]
+    assert 'MEDIA:' not in sent[1] and str(artifact) not in sent[1]
     assert result['cron_delivery_status']=='failed' and not result['cron_delivery_partial_success']
     assert result['execution_outcome']['execution_succeeded'] is False
     assert events[-1]=='cron.delivery.failed'

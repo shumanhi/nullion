@@ -6,7 +6,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
-from pathlib import Path
 import shlex
 import sys
 import threading
@@ -149,8 +148,11 @@ def test_malformed_generation_recovers_and_delivers_real_rendered_file(tmp_path,
         monkeypatch.setenv('NULLION_MESSAGING_INTERACTIVE_FAST_MAX_TOKENS','768')
     def decide(body):
         nonlocal phase
-        instructions=body['instructions']
-        inputs=body['input']
+        # The steps of one question carry their rules as developer messages, so their beginning stays the same.
+        rules=[row['content'] for row in body['input'] if row.get('role')=='developer']
+        assert ('instructions' in body)!=bool(rules), 'Rules must be sent exactly once'
+        instructions=body.get('instructions') or '\n\n'.join(rules)
+        inputs=[row for row in body['input'] if row.get('role')!='developer']
         if 'Workflow action preflight.' in instructions:
             packet=json.loads(inputs[0]['content'])
             reviews.append(packet['proposed_action'])
@@ -262,9 +264,9 @@ def test_malformed_generation_recovers_and_delivers_real_rendered_file(tmp_path,
             assert all(e.get('max_output_tokens')!=768 for e in timings if e.get('model_profile')=='workflow')
         turns=[e for e in events if e.get('event_type')=='conversation.chat_turn']
         assert turns and 'Image generation is not configured' not in turns[-1]['assistant_reply']
-        from nullion.messaging_turn_graph import _coerce_stored_tool_results
+        from nullion.execution_outcome import stored_tool_results
         from nullion.tool_repair_contract import tool_repair_kind
-        failures=[r for r in _coerce_stored_tool_results(turns[-1]['tool_results'])
+        failures=[r for r in stored_tool_results(turns[-1]['tool_results'])
             if r.output.get('reason')=='invalid_tool_arguments']
         assert len(failures)==(0 if failure=='profile_budget' else 1)
         if failures: assert tool_repair_kind(failures[0])=='correct_arguments'

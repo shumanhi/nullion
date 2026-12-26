@@ -1,5 +1,7 @@
 import pytest
 
+from hypothesis import given, strategies as st
+
 from nullion.admin_settings import register_admin_settings_tools, settings_actor_scope
 from nullion.approval_decisions import approve_request_with_mode
 from nullion.chat_operator import execute_approved_tool_call_from_approval_context
@@ -120,3 +122,25 @@ def test_number_only_selects_the_last_typed_settings_preview(settings_runtime):
         runtime.store.add_conversation_event({**row, "created_at": datetime.now(UTC).isoformat(),
             "tool_results": []})
         assert pending_settings_choice(runtime.store, "web:settings") is None
+
+
+@given(selected=st.sets(st.sampled_from(['settings_read', 'settings_update'])),
+       text=st.sampled_from(['設定', 'الإعدادات', '📊', '']))
+def test_explicit_settings_scope_does_not_grant_scheduled_access(selected, text):
+    from nullion.admin_settings import SETTINGS_TOOLS
+    from nullion.cron_execution_tools import CronExecutionToolRegistry
+    from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
+
+    registry = ToolRegistry()
+    register_admin_settings_tools(registry)
+    scope = ScopedTurnToolRegistry(
+        registry, evidence=TurnToolEvidence(current_user_message=text),
+        tool_scope_decision=TurnToolScopeDecision(valid=True, requested_tool_names=tuple(sorted(selected))),
+    )
+    assert {name for name in SETTINGS_TOOLS if scope.can_invoke_tool(name)} == selected
+    scheduled = CronExecutionToolRegistry(registry, allowed_tool_names=SETTINGS_TOOLS)
+    assert SETTINGS_TOOLS.isdisjoint(scheduled.tool_definition_names())
+    for name in SETTINGS_TOOLS:
+        with pytest.raises(KeyError):
+            scheduled.get_spec(name)
+    assert registry.get_spec('settings_update').requires_approval

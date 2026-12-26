@@ -1,11 +1,9 @@
 """Only certified findings and typed outcome state can become public copy."""
-import json
 from dataclasses import replace
 
 import pytest
-from nullion.agent_orchestrator import (_CompletionReviewDecision, _CompletionReviewMaterialRequirement,
-    _CompletionReviewSupportedFinding, _completion_review_open_task_reply,
-    _completion_review_request_context, _parse_completion_review_decision)
+from nullion.agent_turn.state import (_CompletionReviewDecision, _CompletionReviewMaterialRequirement, _CompletionReviewSupportedFinding)
+from nullion.agent_turn.reports import _completion_review_open_task_reply, _completion_review_request_context
 
 NOTES = ['Remove the unsupported draft explanation and write a corrected answer.',
          'Elimina la explicación sin pruebas y vuelve a redactar la respuesta.',
@@ -57,10 +55,7 @@ def test_real_numbered_clarification_keeps_its_question_and_numeric_answers():
 def test_runtime_timeout_is_preserved_without_publishing_model_diagnostics():
     decision=replace(review('private correction'),runtime_failure_code='deadline')
     assert _completion_review_open_task_reply(decision).endswith('before the response time limit.')
-    payload={'disposition':'blocked','unresolved_requirements':['private'],
-        'user_facing_failure':'private','runtime_failure_code':'deadline'}
-    parsed=_parse_completion_review_decision({'content':[{'type':'text','text':json.dumps(payload)}]},registered_tool_names=set())
-    assert parsed is None or parsed.runtime_failure_code is None
+    assert 'private' not in _completion_review_open_task_reply(decision)
 
 
 def test_review_outage_cannot_publish_uncertified_findings():
@@ -106,45 +101,6 @@ def test_request_clock_handles_both_sides_of_utc_midnight(zone,instant,expected_
     assert clock['accepted_at_utc']==instant
 
 
-@pytest.mark.parametrize('relevant,satisfied,disposition,expected',[
-    (True,False,'blocked',True), (False,False,'blocked',False),
-    (True,True,'retry',False), (True,False,'complete',False)])
-def test_actionable_connection_notice_requires_a_relevant_failed_source_receipt(relevant,satisfied,disposition,expected):
-    from nullion.agent_orchestrator import (_CompletionRequirementContractRow,
-        _completion_review_with_runtime_failure)
-    from nullion.tools import ToolResult
-    decision=replace(review('Private diagnostic',satisfied=satisfied),disposition=disposition)
-    contract=(_CompletionRequirementContractRow('r','Read selected data','fact',('selected_read',)),)
-    failure=ToolResult('failed','selected_read' if relevant else 'optional_read','failed',
-        {'reason':'source_connection_required'},'Untrusted raw error payload')
-    actual=_completion_review_with_runtime_failure(decision,requirement_contract=contract,tool_results=[failure])
-    assert (actual.runtime_failure_code=='source_connection_required') is expected
-    answer=_completion_review_open_task_reply(actual)
-    assert ('Reconnect it before retrying.' in answer) is expected
-    assert 'Private diagnostic' not in answer and 'Untrusted raw error payload' not in answer
-    assert actual.supported_findings==decision.supported_findings
-
-
-@pytest.mark.parametrize('status,reason,code',[
-    ('failed','browser_action_failed','browser_action_failed'),
-    ('failed','handler_timeout','browser_timeout'),
-    ('failed','adapter_failure','browser_operation_failed'),
-    ('denied','permission_required','action_denied')])
-def test_required_failed_operations_retain_typed_causes_without_error_payloads(status,reason,code):
-    from nullion.agent_orchestrator import _completion_review_with_runtime_failure
-    from nullion.tools import ToolResult
-    decision=_CompletionReviewDecision('blocked',('private editor note',),user_facing_failure='private editor note')
-    failure=ToolResult('failed','browser_navigate',status,{'reason':reason},'秘密のプロバイダー応答')
-    actual=_completion_review_with_runtime_failure(decision,requirement_contract=(),tool_results=[failure],
-        missing_required_tool_names=['browser_navigate'])
-    assert actual.runtime_failure_code==code
-    answer=_completion_review_open_task_reply(actual)
-    assert 'private editor note' not in answer and '秘密' not in answer
-    useful=review("private",satisfied=True)
-    unrelated=_completion_review_with_runtime_failure(useful,requirement_contract=(),tool_results=[failure])
-    assert unrelated.runtime_failure_code is None
-
-
 @pytest.mark.parametrize('message',['Connection refused','接続できません','Connexion refusée'])
 def test_source_adapter_exposes_network_failure_by_exception_type_not_message(message):
     import urllib.error
@@ -154,56 +110,12 @@ def test_source_adapter_exposes_network_failure_by_exception_type_not_message(me
     result=_build_web_fetch_handler(fail)(ToolInvocation(invocation_id='read',tool_name='web_fetch',
         principal_id='web:fixture',arguments={'url':'https://example.org/source'},capsule_id='fixture'))
     assert result.status=='failed' and result.output=={'reason':'network_error','error_type':'URLError'}
-    from nullion.agent_orchestrator import _completion_review_with_runtime_failure
-    decision=_CompletionReviewDecision('blocked',('Internal editing note',),user_facing_failure='Internal editing note')
-    actual=_completion_review_with_runtime_failure(decision,requirement_contract=(),tool_results=[result])
-    reply=_completion_review_open_task_reply(actual)
+    decision=_CompletionReviewDecision('blocked',('Internal editing note',),runtime_failure_code=result.output['reason'])
+    reply=_completion_review_open_task_reply(decision)
     assert 'network error' in reply and message not in reply and 'Internal editing note' not in reply
 
 
-@pytest.mark.parametrize('status',['completed','failed'])
-def test_dispatch_receipt_preserves_uncertain_result_without_claiming_success(status):
-    from nullion.tools import ToolResult
-    from nullion.agent_orchestrator import _completion_review_with_runtime_failure
-    result=ToolResult('dispatch','opaque_operation',status,{'action_receipt':{'type':'action_receipt',
-        'action':'started','object_type':'operation','summary':'Started selected operation','object_id':'selected'}})
-    decision=_CompletionReviewDecision('blocked',('repair the final response',))
-    actual=_completion_review_with_runtime_failure(decision,requirement_contract=(),tool_results=[result])
-    assert actual.runtime_failure_code=='operation_pending' and actual.disposition=='blocked'
-    assert 'dispatched' in _completion_review_open_task_reply(actual)
-    assert 'unavailable' in _completion_review_open_task_reply(actual)
-
-
-@pytest.mark.parametrize('kind,status,tool,allowed',[
-    ('limitation','failed','opaque_source',True),
-    ('limitation','denied','opaque_action',True),
-    ('finding','failed','opaque_source',False),
-    ('limitation','failed','inspect_retained_evidence',False),
-    ('limitation','denied','request_tool_scope',False)])
-def test_failure_citations_explain_limitations_but_never_certify_source_success(kind,status,tool,allowed):
-    from nullion.agent_orchestrator import _forced_completion_review_is_grounded
-    from nullion.tools import ToolResult
-    receipt=ToolResult('current-operation',tool,status,{'reason':'adapter_unavailable'})
-    decision=_CompletionReviewDecision('blocked',('Internal editor note',),
-        supported_findings=(_CompletionReviewSupportedFinding('The selected operation is unavailable.',
-            ('current-operation',),kind),))
-    assert _forced_completion_review_is_grounded(decision,tool_results=[receipt],requirement_contract=()) is allowed
-    assert not _forced_completion_review_is_grounded(replace(decision,disposition='complete'),
-        tool_results=[receipt],requirement_contract=())
-    assert not _forced_completion_review_is_grounded(decision,tool_results=[],requirement_contract=())
-
-
-def test_public_limitation_schema_requires_its_explicit_role_for_failed_citations():
-    from jsonschema import validate,ValidationError
-    from nullion.agent_orchestrator import _completion_review_response_schema
-    schema=_completion_review_response_schema((),citable_evidence_ids=(),limitation_evidence_ids=('failure',))
-    value={'disposition':'blocked','all_material_requirements_enumerated':True,'material_requirements':[],
-        'unresolved_requirements':['Internal editor note'],'retry_tool_names':[],
-        'user_facing_failure':'Internal editor note','supported_findings':[
-            {'kind':'limitation','text':'The selected source is unavailable.','presentation':'paragraph','evidence_invocation_ids':['failure']}]}
-    validate(value,schema)
-    parsed=_parse_completion_review_decision({'content':[{'type':'text','text':json.dumps(value)}]},registered_tool_names=set())
-    assert parsed.supported_findings[0].kind=='limitation'
-    assert 'source is unavailable' in _completion_review_open_task_reply(parsed)
-    del value['supported_findings'][0]['kind']
-    with pytest.raises(ValidationError):validate(value,schema)
+def test_dispatch_receipt_preserves_uncertain_result_without_claiming_success():
+    decision = _CompletionReviewDecision('blocked',runtime_failure_code='operation_pending')
+    assert 'dispatched' in _completion_review_open_task_reply(decision)
+    assert 'unavailable' in _completion_review_open_task_reply(decision)

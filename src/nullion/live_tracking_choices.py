@@ -4,6 +4,7 @@ No intent classification or model call is needed for an explicit numbered UI
 selection. All other turns keep their existing route.
 """
 
+from nullion.cron_changes import recorded_from
 from nullion.live_tracking import ContinuationWindowEnded, local_time, public_tracker
 from nullion.sqlite_connections import is_storage_busy
 from nullion.tools import ToolResult, _action_receipt
@@ -229,7 +230,7 @@ def _expiry_choice_reply(runtime, *, prompt, conversation_id, principal_id, repl
         if len(pending) > 1 and not selected_target:
             return _choose_tracker_reply(pending, int(selected))
     try:
-        job, changed = store.choose_extension(
+        job, changed = recorded_from("chat", store.choose_extension)(
             offer_id, int(selected), workspace_id_for_principal(principal_id), conversation_id,
         )
         if not changed:

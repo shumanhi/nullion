@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Event
+import pytest
 
 from nullion.approvals import approve, create_approval_request, create_boundary_permit, create_permission_grant
 from nullion.audit import make_audit_record
@@ -20,6 +24,7 @@ from nullion.policy import BoundaryKind, BoundaryPolicyRule, PolicyMode
 from nullion.progress import ProgressState, ProgressUpdate
 from nullion.reminders import ReminderRecord
 from nullion.runtime import bootstrap_persistent_runtime, bootstrap_runtime_store
+from nullion.runtime_database_backup import backup_path_for, backup_runtime_database
 import nullion.runtime_persistence as runtime_persistence
 from nullion.runtime_persistence import (
     get_latest_runtime_restore_metadata,
@@ -125,17 +130,13 @@ def test_sqlite_save_and_restore_use_runtime_file_lock(monkeypatch, tmp_path) ->
     original_lock = runtime_persistence._runtime_store_file_lock
 
     @contextmanager
-    def fake_lock(target):
-        if target == checkpoint:
-            lock_targets.append(target)
+    def observed_lock(target, **options):
+        with original_lock(target, **options):
+            if target == checkpoint:
+                lock_targets.append(target)
             yield
-        else:
-            # Other runtime instances may checkpoint concurrently. Keep their
-            # actual locks and observe only this test's save/restore operations.
-            with original_lock(target):
-                yield
 
-    monkeypatch.setattr(runtime_persistence, "_runtime_store_file_lock", fake_lock)
+    monkeypatch.setattr(runtime_persistence, "_runtime_store_file_lock", observed_lock)
 
     first = RuntimeStore()
     first.add_audit_record(make_audit_record("first", "operator"))
@@ -143,10 +144,65 @@ def test_sqlite_save_and_restore_use_runtime_file_lock(monkeypatch, tmp_path) ->
     second.add_audit_record(make_audit_record("second", "operator"))
 
     save_runtime_store(first, checkpoint)
+    backup_runtime_database(checkpoint)
     save_runtime_store(second, checkpoint)
     restore_runtime_store_backup(checkpoint)
 
     assert lock_targets == [checkpoint, checkpoint, checkpoint]
+    assert [record.action for record in load_runtime_store(checkpoint).list_audit_records()] == ["first"]
+    assert lock_targets == [checkpoint] * 4  # load serializes memory migration too
+
+
+@pytest.mark.parametrize("database_alias", [False, True])
+def test_sqlite_restore_waits_to_replace_the_database_until_cron_write_commits(
+    monkeypatch, tmp_path, database_alias,
+) -> None:
+    from nullion import crons
+
+    checkpoint = tmp_path / "runtime.db"
+    if database_alias:
+        try:
+            checkpoint.symlink_to(tmp_path / "physical.db")
+        except OSError as exc:
+            pytest.skip(f"Symlinks unavailable: {exc}")
+    monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", checkpoint)
+    save_runtime_store(RuntimeStore(), checkpoint)
+    backup_runtime_database(checkpoint)
+    cron_commit_pending = Event()
+    allow_cron_commit = Event()
+    restore_reached_replacement = Event()
+    original_connection = crons.sqlite_connection
+    original_replacement_lock = runtime_persistence.runtime_store_replacement_lock
+
+    @contextmanager
+    def wait_before_commit(*args, **kwargs):
+        with original_connection(*args, **kwargs) as connection:
+            yield connection
+            if connection.in_transaction:
+                cron_commit_pending.set()
+                assert allow_cron_commit.wait(5)
+
+    @contextmanager
+    def observe_replacement(path):
+        restore_reached_replacement.set()
+        with original_replacement_lock(path):
+            yield
+
+    monkeypatch.setattr(crons, "sqlite_connection", wait_before_commit)
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        write = worker.submit(crons.add_cron, "Planification", "0 12 * * *", "Vérifier.", False)
+        try:
+            assert cron_commit_pending.wait(3)
+            monkeypatch.setattr(runtime_persistence, "runtime_store_replacement_lock", observe_replacement)
+            restore = worker.submit(restore_runtime_store_backup, checkpoint)
+            assert restore_reached_replacement.wait(3)
+            assert not restore.done()
+        finally:
+            allow_cron_commit.set()
+        assert write.result(timeout=4).id
+        assert restore.result(timeout=4) == checkpoint
+    assert crons.list_crons() == []
+    assert checkpoint.is_symlink() == database_alias
 
 
 def test_runtime_backup_listing_includes_recovered_sqlite_snapshots(tmp_path) -> None:
@@ -157,6 +213,7 @@ def test_runtime_backup_listing_includes_recovered_sqlite_snapshots(tmp_path) ->
     second.add_audit_record(make_audit_record("second", "operator"))
 
     save_runtime_store(first, checkpoint)
+    backup_runtime_database(checkpoint)
     save_runtime_store(second, checkpoint)
     recovered = checkpoint.with_name("runtime.db.corrupt-123")
     recovered.write_bytes(checkpoint.read_bytes())
@@ -304,9 +361,9 @@ def test_persistent_runtime_checkpoint_skips_sqlite_merge_when_file_unchanged(tm
     load_calls = {"count": 0}
     original_load = runtime_persistence._load_runtime_store_sqlite_collections
 
-    def count_sqlite_load(path, collections):  # noqa: ANN001
+    def count_sqlite_load(path, collections, **kwargs):  # noqa: ANN001
         load_calls["count"] += 1
-        return original_load(path, collections)
+        return original_load(path, collections, **kwargs)
 
     monkeypatch.setattr(runtime_persistence, "_load_runtime_store_sqlite_collections", count_sqlite_load)
 
@@ -333,9 +390,9 @@ def test_persistent_runtime_checkpoint_merges_when_file_changed_by_another_proce
     load_calls = {"count": 0}
     original_load = runtime_persistence._load_runtime_store_sqlite_collections
 
-    def count_sqlite_load(path, collections):  # noqa: ANN001
+    def count_sqlite_load(path, collections, **kwargs):  # noqa: ANN001
         load_calls["count"] += 1
-        return original_load(path, collections)
+        return original_load(path, collections, **kwargs)
 
     monkeypatch.setattr(runtime_persistence, "_load_runtime_store_sqlite_collections", count_sqlite_load)
 
@@ -347,6 +404,94 @@ def test_persistent_runtime_checkpoint_merges_when_file_changed_by_another_proce
     assert "initial.turn" in loaded_actions
     assert "external.web.turn" in loaded_actions
     assert "telegram.followup" in loaded_actions
+
+
+def test_sqlite_checkpoint_compares_reused_audit_keys_by_payload(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(checkpoint)
+    old = make_audit_record("report.partial", "scheduler")
+    stable = make_audit_record("report.unchanged", "scheduler")
+    runtime.store.add_audit_record(old)
+    runtime.store.add_audit_record(stable)
+    runtime.checkpoint(force=True)
+
+    new = replace(old, action="report.delivered")
+    runtime_persistence.checkpoint_runtime_events(runtime.store, checkpoint, (), audit_records=(new,))
+    seen = []
+    validate = runtime_persistence._validate_sqlite_runtime_row
+
+    def validate_changed(collection, row):
+        if collection == "audit_records":
+            seen.append(row["action"])
+        return validate(collection, row)
+
+    monkeypatch.setattr(runtime_persistence, "_validate_sqlite_runtime_row", validate_changed)
+    runtime.checkpoint(force=True)
+    assert seen == ["report.delivered"]
+    assert [row.action for row in load_runtime_store(checkpoint).list_audit_records()] == [
+        "report.unchanged", "report.delivered",
+    ]
+
+
+def test_sqlite_checkpoint_encodes_current_nested_history_after_merge(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(checkpoint)
+    local = make_audit_record("local", "fixture", {"nested": {"flag": True}})
+    runtime.store.add_audit_record(local)
+    runtime.checkpoint(force=True)
+    before = checkpoint.stat()
+    persistence = runtime_persistence
+    persistence.checkpoint_runtime_events(runtime.store, checkpoint, (make_event("external", "fixture"),))
+    os.utime(checkpoint, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert checkpoint.stat().st_size == before.st_size
+    merge = persistence._merge_previous_checkpoint_records
+
+    def update_during_merge(store, previous):
+        local.details["nested"]["flag"] = 1
+        return merge(store, previous)
+
+    monkeypatch.setattr(persistence, "_merge_previous_checkpoint_records", update_during_merge)
+    runtime.checkpoint(force=True)
+
+    restored = load_runtime_store(checkpoint)
+    assert type(restored.audit_records[0].details["nested"]["flag"]) is int
+    assert restored.events[-1].event_type == "external"
+
+
+def test_sqlite_checkpoint_merges_external_history_if_comparison_fails(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(checkpoint)
+    runtime.store.add_event(make_event("local", "fixture"))
+    runtime.checkpoint(force=True)
+    runtime_persistence.checkpoint_runtime_events(runtime.store, checkpoint, (make_event("external", "fixture"),))
+
+    def comparison_unavailable(*args):
+        raise RuntimeError("could not snapshot concurrent history")
+
+    monkeypatch.setattr(runtime_persistence, "_encode_sqlite_history_snapshot", comparison_unavailable)
+    runtime.checkpoint(force=True)
+
+    assert [event.event_type for event in load_runtime_store(checkpoint).events] == ["local", "external"]
+
+
+def test_sqlite_checkpoint_neither_creates_nor_rotates_existing_update_backups(tmp_path):
+    checkpoint = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(checkpoint)
+    runtime.store.add_audit_record(make_audit_record("before.update", "test"))
+    runtime.checkpoint(force=True)
+    assert list_runtime_store_backups(checkpoint) == []
+
+    backup = backup_runtime_database(checkpoint)
+    assert backup == backup_path_for(checkpoint, 0)
+    prior = backup.read_bytes()
+    runtime.store.add_audit_record(make_audit_record("after.update", "test"))
+    runtime.checkpoint(force=True)
+    runtime.checkpoint(force=True)
+    assert backup.read_bytes() == prior
+    assert not backup_path_for(checkpoint, 1).exists()
+    assert [row.action for row in load_runtime_store(checkpoint).list_audit_records()] == [
+        "before.update", "after.update",
+    ]
 
 
 def test_sqlite_load_quarantines_semantically_invalid_rows(tmp_path) -> None:
@@ -470,11 +615,18 @@ def test_sqlite_runtime_checkpoint_preserves_cron_jobs_in_shared_table(tmp_path)
     assert reminder_rows == [("rem",)]
 
 
+@pytest.mark.parametrize("database_alias", [False, True])
 def test_sqlite_corrupt_checkpoint_rebuild_restores_auxiliary_cron_jobs(
     tmp_path,
     monkeypatch,
+    database_alias,
 ) -> None:
     checkpoint = tmp_path / "runtime.db"
+    if database_alias:
+        try:
+            checkpoint.symlink_to(tmp_path / "physical.db")
+        except OSError as exc:
+            pytest.skip(f"Symlinks unavailable: {exc}")
     save_runtime_store(RuntimeStore(), checkpoint)
     cron_payload = {
         "id": "cron-recovered",
@@ -520,6 +672,7 @@ def test_sqlite_corrupt_checkpoint_rebuild_restores_auxiliary_cron_jobs(
 
     assert calls == 1
     assert len(corrupt_backups) == 1
+    assert checkpoint.is_symlink() == database_alias
     assert rows and rows[0][0] == "cron-recovered"
     assert json.loads(rows[0][1])["delivery_target"] == "100001"
     assert [record.action for record in load_runtime_store(checkpoint).list_audit_records()] == ["after.rebuild"]
@@ -1016,13 +1169,14 @@ def test_sqlite_runtime_load_quarantines_unreadable_memory_rows(tmp_path) -> Non
         ).fetchone()[0]
         quarantined = conn.execute(
             "SELECT collection, original_key, payload, reason FROM memory_migration_failures "
-            "WHERE collection = ? AND original_key = ?",
-            ("preferences", "bad"),
+            "WHERE collection = ?",
+            ("preferences",),
         ).fetchone()
 
     assert active_bad_rows == 0
     assert quarantined is not None
     assert quarantined[0] == "preferences"
+    assert quarantined[1].startswith("row:")
     assert quarantined[2] == "fernet:v1:not-a-valid-token"
     assert quarantined[3]
 
@@ -1214,3 +1368,60 @@ def test_stale_mini_agent_reconciliation_can_scope_to_owned_conversation_prefix(
     assert repaired == []
     assert runtime.store.get_mini_agent_run("run-web-live").status is MiniAgentRunStatus.RUNNING
     assert runtime.store.get_mini_agent_run("run-telegram-active").status is MiniAgentRunStatus.RUNNING
+
+
+def test_memory_checkpoint_migration_is_idempotent(tmp_path):
+    from hypothesis import given, settings, strategies as st
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+
+    @settings(max_examples=20, deadline=None)
+    @given(st.lists(st.sampled_from([UserMemoryKind.PREFERENCE, UserMemoryKind.FACT,
+                                    UserMemoryKind.ENVIRONMENT_FACT]), max_size=7),
+           st.sampled_from([None, "古いキー", "12345678901", "１２３４５６７８９０１２"]))
+    def check(kinds, old_key):
+        with TemporaryDirectory(dir=tmp_path) as folder:
+            db = Path(folder) / "runtime.db"
+            store = RuntimeStore()
+            now = datetime.now(UTC)
+            for i, kind in enumerate(kinds):
+                store.add_user_memory_entry(UserMemoryEntry(
+                    f"entry-{i}", "owner", kind, f"key-{i}", "記憶", "test", now, now))
+            save_runtime_store(store, db)
+            def rows():
+                with sqlite3.connect(db) as conn:
+                    return conn.execute("SELECT item_key, payload, updated_at FROM memory ORDER BY rowid").fetchall()
+            before = rows()
+            if old_key and kinds:
+                with sqlite3.connect(db) as conn:
+                    conn.execute("UPDATE memory SET item_key=? WHERE rowid=(SELECT min(rowid) FROM memory)", (old_key,))
+            result = migrate_sqlite_runtime_memory_payloads(db)
+            assert result["already_encrypted_rows"] == len(kinds)
+            assert not result["failures"]
+            after = rows()
+            if old_key and kinds:
+                assert after[0][0].startswith("encrypted:")
+                assert after[0][1] == before[0][1]
+            else:
+                assert after == before
+            migrate_sqlite_runtime_memory_payloads(db)
+            assert rows() == after
+
+    check()
+
+
+def test_quarantine_ignores_stale_snapshots_and_preserves_reused_rowids(tmp_path):
+    from nullion.runtime_persistence import _quarantine_sqlite_runtime_row
+
+    path = tmp_path / "runtime.db"
+    save_runtime_store(RuntimeStore(), path)
+    with sqlite3.connect(path) as conn:
+        for token in ("fernet:v1:bad1", "fernet:v1:bad2"):
+            conn.execute("INSERT INTO memory VALUES (?, ?, ?, ?)", ("preferences", "private", token, "now"))
+            args = dict(checkpoint_path=path, table_name="memory", collection="preferences",
+                        rowid=1, item_key="private", reason="invalid")
+            _quarantine_sqlite_runtime_row(conn, **args, payload="old")
+            assert conn.execute("SELECT payload FROM memory").fetchall() == [(token,)]
+            _quarantine_sqlite_runtime_row(conn, **args, payload=token)
+        assert conn.execute("SELECT original_key, payload FROM memory_migration_failures ORDER BY payload").fetchall() == [
+            ("row:1", "fernet:v1:bad1"), ("row:1", "fernet:v1:bad2")]

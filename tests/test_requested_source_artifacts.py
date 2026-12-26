@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from nullion.agent_orchestrator import _CompletionRequirementContractRow
+from nullion.agent_turn.policy import _CompletionRequirementContractRow
 from nullion.artifacts import artifact_descriptor_for_path, requested_source_artifact_candidates
 from nullion.artifact_lifecycle import select_delivery_paths
 from nullion.tools import ToolResult
@@ -58,7 +58,7 @@ def test_multiple_requested_sources_still_require_final_version_selection(tmp_pa
 
 
 def test_terminal_receipt_cannot_claim_success_when_requested_attachment_is_unselected():
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
     from nullion.tools import ToolRegistry
     state = {'tool_results': [], 'artifacts': [], 'tool_registry': ToolRegistry(),
         'principal_id':'member', 'conversation_id':'web:capture', 'user_message':'現在の画像を送って。',
@@ -82,17 +82,17 @@ def test_stale_scope_cannot_publish_evidence_only_tool_output(tmp_path, requeste
 
 @pytest.mark.parametrize('selected', ['none', 'other', 'capture'])
 def test_verified_capture_also_requires_selected_delivery_identity(tmp_path, monkeypatch, selected):
-    from nullion import agent_orchestrator as agent
+    import nullion.agent_turn.completion as turn_completion
     from nullion.tools import ToolRegistry
     path = tmp_path/'capture.png'; path.write_bytes(b'valid capture')
     other = tmp_path/'other.png'; other.write_bytes(b'unrelated')
     # A positive capture-verification dependency is insufficient by itself:
     # this boundary owns the final selection, not capture verification.
-    monkeypatch.setattr(agent, '_completed_required_artifact_paths_for_turn', lambda *a, **kw: (str(path),))
+    monkeypatch.setattr(turn_completion, '_completed_required_artifact_paths_for_turn', lambda *a, **kw: (str(path),))
     paths = [] if selected=='none' else [str(other if selected=='other' else path)]
     state = {'tool_results': [], 'artifacts': paths, 'tool_registry': ToolRegistry(),
         'principal_id':'member', 'conversation_id':'web:selection', 'user_message':'画像を送って。',
         'tool_flow_context':{'requires_artifact_delivery':True,'required_artifact_extensions':['.png']}}
-    result = agent._complete_agent_turn(state, final_text='Current cart: Cedar.', response_fulfilled=True)['result']
+    result = turn_completion._complete_agent_turn(state, final_text='Current cart: Cedar.', response_fulfilled=True)['result']
     assert result.response_fulfilled is (selected=='capture')
     assert result.artifact_delivery_satisfied is (selected=='capture')

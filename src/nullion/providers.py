@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from nullion.connections import env_key_from_reference as _env_key_from_reference
+from nullion.runtime_home import which_local_tool as _which_local_tool
 import base64
 import email
 from email import policy
@@ -9,6 +11,7 @@ import html
 import imaplib
 import inspect
 import json
+import logging
 import mimetypes
 import os
 from pathlib import Path
@@ -22,6 +25,7 @@ import sys
 import tempfile
 import textwrap
 from email.utils import getaddresses
+from functools import partial
 from urllib.parse import quote, urlencode
 import urllib.error
 import urllib.request
@@ -145,44 +149,19 @@ def _provider_key_for_media(provider: str) -> str:
 
 
 def _media_settings_for_model(provider: str, model: str):
-    from nullion.config import load_settings
+    from nullion.config import load_settings, provider_environment
 
-    env = dict(os.environ)
-    env["NULLION_MODEL_PROVIDER"] = provider
-    env["NULLION_MODEL"] = model
-    key = _provider_key_for_media(provider)
-    if key:
-        if provider.strip().lower() == "anthropic":
-            env["ANTHROPIC_API_KEY"] = key
-        else:
-            env["OPENAI_API_KEY"] = key
-            env["NULLION_OPENAI_API_KEY"] = key
-    if provider.strip().lower() in {"openrouter", "openrouter-key"}:
-        env.setdefault("NULLION_OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+    env = provider_environment(provider, model, api_key=_provider_key_for_media(provider),
+                               stored=_read_credentials_json() or {})
     if provider.strip().lower() == "custom":
         custom_base_url = os.environ.get("NULLION_MEDIA_CUSTOM_BASE_URL", "").strip()
         if custom_base_url:
             env["NULLION_OPENAI_BASE_URL"] = custom_base_url
-    settings = load_settings(env=env)
-    settings.model.provider = provider
-    settings.model.openai_model = model
-    return settings
+    return load_settings(env=env)
 
 
 def _whisper_cpp_model_path() -> Path:
     return Path.home() / ".nullion" / "models" / "ggml-base.en.bin"
-
-
-def _which_local_tool(name: str) -> str:
-    if shutil.which(name):
-        return name
-    if getattr(shutil.which, "__module__", "shutil") != "shutil":
-        return ""
-    for prefix in ("/opt/homebrew/bin", "/usr/local/bin"):
-        candidate = Path(prefix) / name
-        if candidate.exists() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return ""
 
 
 def _first_env(*names: str) -> str:
@@ -207,7 +186,7 @@ def _request_json(
     method: str = "GET",
     headers: dict[str, str] | None = None,
     payload: dict[str, object] | None = None,
-    timeout_seconds: int = 20,
+    timeout_seconds: float = 20,
 ) -> dict[str, object]:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request_headers = dict(headers or {})
@@ -220,14 +199,6 @@ def _request_json(
     if not isinstance(parsed, dict):
         raise RuntimeError("search provider returned non-object JSON payload")
     return parsed
-
-
-def _extract_rows(payload: dict[str, object], *, provider_name: str) -> list[object]:
-    for key in ("results", "messages", "items", "data"):
-        rows = payload.get(key)
-        if isinstance(rows, list):
-            return rows
-    raise RuntimeError(f"{provider_name} returned no results list")
 
 
 def _clamped_limit(limit: int, *, max_limit: int = 20) -> int:
@@ -247,6 +218,19 @@ def _result(title: object, url: object, snippet: object = "") -> dict[str, objec
     return item
 
 
+_BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
+_GOOGLE_SEARCH_URL = "https://www.googleapis.com/customsearch/v1"
+_PERPLEXITY_SEARCH_URL = "https://api.perplexity.ai/search"
+_INSTANT_SEARCH_URL = "https://api.duckduckgo.com/"
+
+
+def _provider_timeout():
+    """Leave half of the search's time for the free engines, in case the provider stalls."""
+    from nullion.public_search_batch import search_timeout
+
+    return search_timeout(attempts=2)
+
+
 def _brave_web_search(query: str, limit: int) -> list[dict[str, object]]:
     api_key = _require_env(
         "NULLION_BRAVE_SEARCH_API_KEY",
@@ -255,25 +239,17 @@ def _brave_web_search(query: str, limit: int) -> list[dict[str, object]]:
     )
     count = _clamped_limit(limit)
     payload = _request_json(
-        "https://api.search.brave.com/res/v1/web/search?"
+        _BRAVE_SEARCH_URL + "?"
         + urlencode({"q": query, "count": str(count)}),
         headers={
             "Accept": "application/json",
             "X-Subscription-Token": api_key,
         },
+        timeout_seconds=_provider_timeout(),
     )
-    web = payload.get("web")
-    rows = web.get("results") if isinstance(web, dict) else []
-    if not isinstance(rows, list):
-        return []
-    results: list[dict[str, object]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = _result(row.get("title"), row.get("url"), row.get("description"))
-        if item is not None:
-            results.append(item)
-    return results[:count]
+    from nullion.provider_payloads import BraveResults, BraveHit, project_search_response
+
+    return project_search_response(payload, envelope=BraveResults, hit=BraveHit, limit=count)
 
 
 def _google_custom_search(query: str, limit: int) -> list[dict[str, object]]:
@@ -289,21 +265,14 @@ def _google_custom_search(query: str, limit: int) -> list[dict[str, object]]:
     )
     count = _clamped_limit(limit, max_limit=10)
     payload = _request_json(
-        "https://www.googleapis.com/customsearch/v1?"
+        _GOOGLE_SEARCH_URL + "?"
         + urlencode({"key": api_key, "cx": cx, "q": query, "num": str(count)}),
         headers={"Accept": "application/json"},
+        timeout_seconds=_provider_timeout(),
     )
-    rows = payload.get("items")
-    if not isinstance(rows, list):
-        return []
-    results: list[dict[str, object]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = _result(row.get("title"), row.get("link"), row.get("snippet"))
-        if item is not None:
-            results.append(item)
-    return results[:count]
+    from nullion.provider_payloads import GoogleResults, GoogleHit, project_search_response
+
+    return project_search_response(payload, envelope=GoogleResults, hit=GoogleHit, limit=count)
 
 
 def _perplexity_search(query: str, limit: int) -> list[dict[str, object]]:
@@ -314,7 +283,7 @@ def _perplexity_search(query: str, limit: int) -> list[dict[str, object]]:
     )
     count = _clamped_limit(limit)
     payload = _request_json(
-        "https://api.perplexity.ai/search",
+        _PERPLEXITY_SEARCH_URL,
         method="POST",
         headers={
             "Accept": "application/json",
@@ -325,27 +294,17 @@ def _perplexity_search(query: str, limit: int) -> list[dict[str, object]]:
             "max_results": count,
             "max_tokens_per_page": 1024,
         },
+        timeout_seconds=_provider_timeout(),
     )
-    rows = payload.get("results")
-    if not isinstance(rows, list):
-        return []
-    results: list[dict[str, object]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = _result(row.get("title"), row.get("url"), row.get("snippet"))
-        if item is None:
-            continue
-        if isinstance(row.get("date"), str) and row.get("date"):
-            item["date"] = row["date"]
-        results.append(item)
-    return results[:count]
+    from nullion.provider_payloads import SearchResults, DatedHit, project_search_response
+
+    return project_search_response(payload, envelope=SearchResults, hit=DatedHit, limit=count)
 
 
 def _duckduckgo_instant_answer_search(query: str, limit: int) -> list[dict[str, object]]:
     count = _clamped_limit(limit)
     payload = _request_json(
-        "https://api.duckduckgo.com/?"
+        _INSTANT_SEARCH_URL + "?"
         + urlencode({"q": query, "format": "json", "no_redirect": "1", "no_html": "1"}),
         headers={"Accept": "application/json"},
     )
@@ -494,7 +453,9 @@ def _model_audio_transcribe(provider: str, model: str, path: str, language: str 
         raise RuntimeError("custom audio transcription requires NULLION_MEDIA_CUSTOM_BASE_URL")
     client = OpenAI(api_key=api_key, base_url=base_url or None)
     kwargs: dict[str, object] = {"model": model}
-    if language:
+    if language and "gpt-transcribe" in model.lower():
+        kwargs["extra_body"] = {"languages": [language]}
+    elif language:
         kwargs["language"] = language
     with Path(path).expanduser().open("rb") as handle:
         result = client.audio.transcriptions.create(file=handle, **kwargs)
@@ -882,32 +843,25 @@ def _openrouter_image_generate(
     *,
     source_path: str | None = None,
 ) -> dict[str, object]:
-    content: str | list[dict[str, object]]
+    # The Images API serves every OpenRouter image model. Chat Completions
+    # refuses the ones that only produce images.
+    payload: dict[str, object] = {"model": model, "prompt": prompt}
     if source_path:
         source = Path(source_path).expanduser()
         media_type = mimetypes.guess_type(str(source))[0] or "image/png"
         encoded = base64.b64encode(source.read_bytes()).decode("ascii")
-        content = [
-            {"type": "text", "text": prompt},
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:{media_type};base64,{encoded}"},
-            },
+        payload["input_references"] = [
+            {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{encoded}"}},
         ]
-    else:
-        content = prompt
-
-    payload: dict[str, object] = {
-        "model": model,
-        "messages": [{"role": "user", "content": content}],
-        "modalities": ["image", "text"],
-        "stream": False,
-    }
     image_config = _openrouter_image_config(size)
-    if image_config:
-        payload["image_config"] = image_config
+    if "aspect_ratio" in image_config:
+        payload["aspect_ratio"] = image_config["aspect_ratio"]
+    # 1K is the default, and some models accept no resolution at all.
+    resolution = {"0.5K": "512"}.get(image_config.get("image_size", ""), image_config.get("image_size"))
+    if resolution and resolution != "1K":
+        payload["resolution"] = resolution
     request = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
+        "https://openrouter.ai/api/v1/images",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -932,17 +886,12 @@ def _openrouter_image_generate(
             close_http_error_response(exc)
         raise RuntimeError(f"OpenRouter image generation failed ({exc.code}): {detail}") from exc
 
-    choices = response_payload.get("choices") if isinstance(response_payload, dict) else None
-    message = choices[0].get("message") if isinstance(choices, list) and choices else None
-    images = message.get("images") if isinstance(message, dict) else None
-    first = images[0] if isinstance(images, list) and images else None
+    data = response_payload.get("data") if isinstance(response_payload, dict) else None
+    first = data[0] if isinstance(data, list) and data else None
     image_url = None
     if isinstance(first, dict):
-        image_url_payload = first.get("image_url") or first.get("imageUrl")
-        if isinstance(image_url_payload, dict):
-            image_url = image_url_payload.get("url")
-        elif isinstance(image_url_payload, str):
-            image_url = image_url_payload
+        encoded_image = first.get("b64_json")
+        image_url = f"data:image/png;base64,{encoded_image}" if encoded_image else first.get("url")
     if not isinstance(image_url, str) or not image_url:
         raise RuntimeError(
             "OpenRouter image generation returned no image. Confirm the configured model supports image output."
@@ -1003,7 +952,7 @@ def _gemini_imagen_generate(
     if source_path:
         raise RuntimeError(
             "The configured Gemini Imagen model supports text-to-image only. "
-            "Use a Gemini image model such as gemini-3.1-flash-image-preview or gemini-2.5-flash-image for image edits."
+            "Use a Gemini image model such as gemini-3.1-flash-image for image edits."
         )
     image_config = _openrouter_image_config(size)
     parameters: dict[str, object] = {"sampleCount": 1}
@@ -1128,6 +1077,26 @@ def _gemini_image_generate(
     )
 
 
+def _xai_image_response(client, model: str, prompt: str, size: str | None, source: Path | None):
+    """xAI sizes images by ratio and tier, and takes edits as JSON."""
+    from openai.types import ImagesResponse
+
+    config = _openrouter_image_config(size)
+    body: dict[str, object] = {"model": model, "prompt": prompt, "response_format": "b64_json"}
+    if config.get("aspect_ratio") in {
+        "1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "1:2", "2:1", "21:9", "5:2",
+    }:
+        body["aspect_ratio"] = config["aspect_ratio"]
+    if config.get("image_size") in {"2K", "4K"}:
+        body["resolution"] = "2k"
+    if source is None:
+        return client.post("/images/generations", body=body, cast_to=ImagesResponse)
+    media_type = mimetypes.guess_type(str(source))[0] or "image/png"
+    encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+    body["image"] = {"type": "image_url", "url": f"data:{media_type};base64,{encoded}"}
+    return client.post("/images/edits", body=body, cast_to=ImagesResponse)
+
+
 def _model_image_generate(
     provider: str,
     model: str,
@@ -1178,7 +1147,9 @@ def _model_image_generate(
             raise RuntimeError("custom image generation requires NULLION_MEDIA_CUSTOM_BASE_URL")
     client = OpenAI(api_key=api_key, base_url=base_url or None)
     source_image = Path(source_path).expanduser() if source_path else None
-    if source_image is not None:
+    if provider_l == "xai":
+        response = _xai_image_response(client, model, prompt, size, source_image)
+    elif source_image is not None:
         with source_image.open("rb") as image_file:
             response = client.images.edit(
                 model=model,
@@ -1221,6 +1192,22 @@ def _google_workspace_himalaya_account_args(principal_id: str | None) -> list[st
     return ["--account", connection.provider_profile]
 
 
+def _himalaya_pattern(text: str) -> str:
+    """Quote one search value, so its words cannot be read as query operators."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _himalaya_message_detail(message_id: str, text: str) -> dict[str, object]:
+    """Himalaya prints a message as its readable headers, a blank line and the body."""
+    headers, _, body = text.replace("\r\n", "\n").partition("\n\n")
+    message = email.message_from_string(headers + "\n\n", policy=policy.default)
+    return {
+        **_message_to_summary(message_id, message),
+        "cc": _message_addresses(message, "Cc"),
+        "body": body.strip(),
+    }
+
+
 def _google_workspace_email_search(
     query: str,
     limit: int,
@@ -1229,6 +1216,7 @@ def _google_workspace_email_search(
 ) -> list[dict[str, object]]:
     if shutil.which("himalaya") is None:
         raise RuntimeError("google_workspace_provider requires himalaya to be installed")
+    pattern = _himalaya_pattern(query)
     completed = subprocess.run(
         [
             "himalaya",
@@ -1240,13 +1228,13 @@ def _google_workspace_email_search(
             "--page-size",
             str(limit),
             "subject",
-            query,
+            pattern,
             "or",
             "from",
-            query,
+            pattern,
             "or",
             "body",
-            query,
+            pattern,
         ],
         capture_output=True,
         text=True,
@@ -1281,6 +1269,8 @@ def _google_workspace_email_read(
             "--output",
             "json",
             *_google_workspace_himalaya_account_args(principal_id),
+            "--preview",
+            *(part for name in ("From", "To", "Cc", "Subject", "Date") for part in ("--header", name)),
             message_id,
         ],
         capture_output=True,
@@ -1295,6 +1285,8 @@ def _google_workspace_email_read(
     if not stdout:
         raise RuntimeError("google_workspace_provider returned empty email payload")
     payload = json.loads(stdout)
+    if isinstance(payload, str):
+        return _himalaya_message_detail(message_id, payload)
     if not isinstance(payload, dict):
         raise RuntimeError("google_workspace_provider returned non-object email payload")
     return payload
@@ -1386,8 +1378,9 @@ def _custom_api_email_search(
         f"{base_url}/email/search?{urlencode({'q': query, 'limit': str(_clamped_limit(limit))})}",
         headers=_custom_api_headers(connection),
     )
-    rows = _extract_rows(payload, provider_name="custom_api_provider")
-    return [row for row in rows if isinstance(row, dict)]
+    from nullion.provider_payloads import project_custom_email_search
+
+    return project_custom_email_search(payload)
 
 
 def _custom_api_email_read(
@@ -1405,13 +1398,6 @@ def _custom_api_email_read(
     if not isinstance(message, dict):
         raise RuntimeError("custom_api_provider returned non-object email payload")
     return message
-
-
-def _env_key_from_reference(value: object, *, default: str = "ACCOUNT") -> str:
-    from nullion.connections import normalize_connection_text
-
-    text = re.sub(r"[^A-Z0-9_]+", "_", normalize_connection_text(value).upper()).strip("_")
-    return text or default
 
 
 def _imap_smtp_connection(principal_id: str | None):
@@ -1524,31 +1510,14 @@ def _message_addresses(message: email.message.EmailMessage, header_name: str) ->
 
 
 def _message_body(message: email.message.EmailMessage) -> str:
-    if message.is_multipart():
-        html_fallback = ""
-        for part in message.walk():
-            content_disposition = str(part.get("Content-Disposition", "")).lower()
-            if "attachment" in content_disposition:
-                continue
-            content_type = part.get_content_type()
-            if content_type == "text/plain":
-                try:
-                    return str(part.get_content()).strip()
-                except Exception:
-                    payload = part.get_payload(decode=True) or b""
-                    return payload.decode(part.get_content_charset() or "utf-8", errors="replace").strip()
-            if content_type == "text/html" and not html_fallback:
-                try:
-                    html_fallback = str(part.get_content()).strip()
-                except Exception:
-                    payload = part.get_payload(decode=True) or b""
-                    html_fallback = payload.decode(part.get_content_charset() or "utf-8", errors="replace").strip()
-        return html_fallback
+    part = message.get_body(preferencelist=("plain", "html"))
+    if part is None:
+        return ""
     try:
-        return str(message.get_content()).strip()
-    except Exception:
-        payload = message.get_payload(decode=True) or b""
-        return payload.decode(message.get_content_charset() or "utf-8", errors="replace").strip()
+        return part.get_content().strip()
+    except (LookupError, UnicodeError):
+        payload = part.get_payload(decode=True) or b""
+        return payload.decode("utf-8", errors="replace").strip()
 
 
 def _message_to_summary(message_id: str, message: email.message.EmailMessage) -> dict[str, object]:
@@ -1595,15 +1564,17 @@ def _imap_fetch_message(client: imaplib.IMAP4, message_id: str, fetch_spec: str)
 
 
 def _imap_search_ids(client: imaplib.IMAP4, query: str) -> list[str]:
-    attempts = (
-        ("SEARCH", "CHARSET", "UTF-8", "TEXT", query),
-        ("SEARCH", "TEXT", query),
-        ("SEARCH", "ALL"),
-    )
+    # A literal carries spaces, quotes and non-English text without IMAP quoting.
+    attempts = [("SEARCH", "CHARSET", "UTF-8", "TEXT")]
+    if query.isascii():
+        attempts.append(("SEARCH", "TEXT"))
     last_error: Exception | None = None
     for args in attempts:
+        client.literal = query.encode("utf-8")
         try:
             status, data = client.uid(*args)
+        except imaplib.IMAP4.abort as exc:
+            raise RuntimeError(f"imap_smtp_provider email search failed: {exc}") from exc
         except imaplib.IMAP4.error as exc:
             last_error = exc
             continue
@@ -1766,34 +1737,71 @@ def _imap_smtp_email_send(
 
 
 
+def _search_with_free_engines(primary, provider_id, query, limit):
+    """Use the selected provider. If it can't answer, the free engines take over for this request."""
+    from nullion.public_search_batch import provider_unavailable, search_timeout
+    from nullion.research_ranking import on_requested_site, requested_sites
+
+    if provider_unavailable(provider_id):
+        search_timeout()
+        return search_web(query, limit)
+    search_timeout()
+    failure = None
+    try:
+        rows = primary(query, limit)
+        # A provider can ignore a site: limit, as the free engines can.
+        if sites := requested_sites(query):
+            rows = [row for row in rows if on_requested_site(row["url"], sites)]
+        if rows:
+            return rows
+    except Exception as error:
+        failure, status = error, getattr(error, "code", None)
+        if isinstance(error, urllib.error.HTTPError):
+            close_http_error_response(error)
+        # Any other failure can be about this query alone.
+        if status in {401, 402, 403, 429} or isinstance(status, int) and status >= 500:
+            provider_unavailable(provider_id, reason=status)
+        elif isinstance(error, OSError) and status is None:
+            provider_unavailable(provider_id, reason="timeout" if isinstance(error, TimeoutError) else "network_error")
+        logging.getLogger(__name__).info("Public search provider %s failed: %s.", provider_id, status or type(error).__name__)
+    try:
+        search_timeout()
+        return search_web(query, limit)
+    except Exception as fallback_error:
+        if failure is None:
+            return []  # The provider answered that it found nothing.
+        raise failure from fallback_error
+
+
+def plugin_provider_available(*, plugin_name: str, provider_name: str) -> bool:
+    """Whether a binding can work here. An unusable one must not hide a connected account's tool."""
+    if (plugin_name, provider_name) == ("calendar_plugin", "google_workspace_provider"):
+        return _GOOGLE_WORKSPACE_SCRIPT.exists()
+    return True
+
+
 def resolve_plugin_provider_kwargs(*, plugin_name: str, provider_name: str) -> dict[str, object]:
     if plugin_name == "search_plugin":
+        from nullion.chat_backend import DDG_SEARCH_URL
+
         if provider_name == "builtin_search_provider":
-            return {
-                "web_fetcher": fetch_url_snapshot,
-                "web_searcher": search_web,
+            searcher, endpoint = partial(search_web), DDG_SEARCH_URL
+        elif provider_name in {"duckduckgo_instant_answer_provider", "duckduckgo_search_provider"}:
+            searcher, endpoint = partial(_duckduckgo_instant_answer_search), _INSTANT_SEARCH_URL
+        else:
+            providers = {
+                "brave_search_provider": (_brave_web_search, _BRAVE_SEARCH_URL),
+                "google_custom_search_provider": (_google_custom_search, _GOOGLE_SEARCH_URL),
+                "google_search_provider": (_google_custom_search, _GOOGLE_SEARCH_URL),
+                "perplexity_search_provider": (_perplexity_search, _PERPLEXITY_SEARCH_URL),
             }
-        if provider_name == "brave_search_provider":
-            return {
-                "web_fetcher": fetch_url_snapshot,
-                "web_searcher": _brave_web_search,
-            }
-        if provider_name in {"google_custom_search_provider", "google_search_provider"}:
-            return {
-                "web_fetcher": fetch_url_snapshot,
-                "web_searcher": _google_custom_search,
-            }
-        if provider_name == "perplexity_search_provider":
-            return {
-                "web_fetcher": fetch_url_snapshot,
-                "web_searcher": _perplexity_search,
-            }
-        if provider_name in {"duckduckgo_instant_answer_provider", "duckduckgo_search_provider"}:
-            return {
-                "web_fetcher": fetch_url_snapshot,
-                "web_searcher": _duckduckgo_instant_answer_search,
-            }
-        raise ValueError(f"unknown provider binding for search_plugin: {provider_name}")
+            if provider_name not in providers:
+                raise ValueError(f"unknown provider binding for search_plugin: {provider_name}")
+            primary, endpoint = providers[provider_name]
+            searcher = partial(_search_with_free_engines, primary, provider_name)
+            searcher.billing_provider = provider_name
+        searcher.search_endpoint = endpoint
+        return {"web_fetcher": fetch_url_snapshot, "web_searcher": searcher}
     if plugin_name == "email_plugin":
         if provider_name == "google_workspace_provider":
             return {
@@ -1831,4 +1839,4 @@ def resolve_plugin_provider_kwargs(*, plugin_name: str, provider_name: str) -> d
     raise ValueError(f"unsupported plugin provider resolution: {plugin_name}")
 
 
-__all__ = ["resolve_plugin_provider_kwargs"]
+__all__ = ["plugin_provider_available", "resolve_plugin_provider_kwargs"]

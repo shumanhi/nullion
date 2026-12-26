@@ -46,9 +46,9 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
     from nullion.telegram_app import _deliver_reply
     from nullion.tools import ToolRegistry
 
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     if isolated:
-        monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', sys.executable)
+        monkeypatch.setenv('NULLION_BROWSER_WORKER_PYTHON', sys.executable)
     for key, value in {'NULLION_HOME': str(tmp_path / 'home'), 'NULLION_BROWSER_BLOCK_PRIVATE': 'false',
             'NULLION_BROWSER_HEADLESS': 'true', 'NULLION_BROWSER_USE_SANDBOX': 'false',
             'NULLION_BROWSER_BACKEND': 'playwright', 'NULLION_WORKSPACE_STORAGE_ROOT': str(tmp_path / 'workspaces'),
@@ -56,8 +56,6 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
             'NULLION_COMPLETION_REVIEW_TIMEOUT_SECONDS': '20',
             'ANONYMIZED_TELEMETRY': 'false'}.items(): monkeypatch.setenv(key, value)
     monkeypatch.delenv('NULLION_BROWSER_USE_CDP_URL', raising=False)
-    for name in ('_schedule_web_builder_reflection', '_schedule_web_no_tool_memory_capture'):
-        monkeypatch.setattr(web_app, name, lambda *a, **kw: None)
     class Page(BaseHTTPRequestHandler):
         requests = 0
         def do_GET(self):
@@ -120,13 +118,15 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
                             'source_id': page['source_id'], 'query': '選択 17'}}]}
                 if self.browser_calls == (2 if failure == 'indexed_controls' else 1):
                     invalid = {'label': '比較', 'value': '€73' if failure != 'value' else '€9',
-                        'quote': '候補 A 10:45 €73 2h 17m' if failure != 'value' else '候補 A\n10:45\n€\n73\n2h 17m'}
+                        'quote': '候補 A 10:45 €37 2h 17m' if failure != 'value' else '候補 A\n10:45\n€\n73\n2h 17m'}
                     observations = ([{'label': '時間', 'value': '10:45', 'quote': '10:45'}] if failure == 'mixed' else []) + [invalid]
                     if failure in {'comparison', 'comparison_document'}:
                         observations = [{'label': '候補', 'value': value, 'quote': value} for value in [
                             '候補 A\n10:45\n€\n73\n2h 17m', '候補 B\n11:30\n€\n84\n3h 05m']]
                         if failure == 'comparison_document':
-                            observations = [{'label': 'ページ全体', 'value': '候補 A', 'quote': '\n'.join(row['quote'] for row in observations)}]
+                            passage = '\n'.join(row['quote'] for row in observations)
+                            observations = [{'label': 'ページ全体', 'value': passage, 'quote': passage},
+                                            {'label': '金額', 'value': '73', 'quote': passage}]
                     if failure == 'absence':
                         observations = [{'label': str(i), 'value': value, 'quote': value}
                             for i, value in enumerate(['候補 A', '10:45', '€\n73', '2h 17m'])]
@@ -223,9 +223,13 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
             turn = [e for e in runtime.store.list_conversation_events(conversation) if e.get('event_type') == 'conversation.chat_turn'][-1]
             reports = [r['output'] for r in turn['tool_results'] if r['tool_name'] == 'browser_run_task']
             assert len(reports) == 1 and reports[0].get('report_status') == 'completed', reports
-            assert reports[0]['rejection_counts'] == ({} if failure in {'fields', 'absence', 'comparison', 'comparison_document', 'indexed_controls', 'native_properties'} else {('value_not_in_quote' if failure == 'value' else 'quote_not_captured'): 1})
+            if failure == 'comparison_document':
+                record, = reports[0]['observations']
+                assert record['native_observation_index'] == 0 and '候補 B' in record['quote']
+                assert record['value'] == record['quote'] and record['covers_main_document']
+            assert reports[0]['rejection_counts'] == ({} if failure in {'fields', 'absence', 'comparison', 'comparison_document', 'indexed_controls', 'native_properties'} else {('value_not_in_cited_text' if failure == 'value' else 'quote_not_captured'): 1})
             if failure not in {'fields', 'absence', 'comparison', 'comparison_document', 'indexed_controls', 'native_properties'}: assert reports[0]['observations'][-1]['quote'] == '候補 A\n10:45\n€\n73\n2h 17m'
-            assert model.browser_calls == (1 if failure in {'value', 'fields', 'absence', 'comparison', 'comparison_document', 'native_properties'} else 2)
+            assert model.browser_calls == (1 if failure in {'fields', 'absence', 'comparison', 'comparison_document', 'native_properties'} else 2)
             if failure == 'native_properties':
                 assert any(r.get('evidence_kind') == 'captured_source_url' and r['value'] == url for r in reports[0]['observations'])
                 assert any(r.get('control_state', {}).get('observed_property') == 'checked'
@@ -236,7 +240,8 @@ def test_invalid_done_is_repaired_in_same_real_browser_before_visible_delivery(
             if failure == 'absence': assert model.review_calls == 0 and '配達予定日の表示がありません' in text
             if failure == 'fields': assert model.review_calls == 0 and text.count('- **') == 1
             if failure == 'value':
-                assert reports[0]['evidence_value_repair_count'] == 1
+                # The page's value never replaces the reported one. The model corrects its own report.
+                assert reports[0]['evidence_value_repair_count'] == 0
                 assert model.review_calls == 0, 'An exact but irrelevant quote must not bypass outcome review'
             history = client.get('/api/chat/history/'+conversation, params={'turn_ids': json.dumps([turn['turn_id']])})
             assert history.json()['terminal_replies'][0]['text'] == text
@@ -255,7 +260,7 @@ def test_rejection_at_the_real_sdk_step_limit_stays_bounded_without_parsing_feed
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     python = sys.executable
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
     for key, value in {'NULLION_HOME': str(tmp_path / 'home'), 'NULLION_BROWSER_BLOCK_PRIVATE': 'false',

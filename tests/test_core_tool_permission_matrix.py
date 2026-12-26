@@ -414,7 +414,12 @@ def test_core_tools_run_directly_or_after_permission_grant(monkeypatch, tmp_path
     assert fake_opener.urls == ["https://core-tools.test/report"]
 
 
-def test_global_operator_terminal_grant_authorizes_member_by_default(monkeypatch, tmp_path: Path) -> None:
+def test_admin_terminal_grant_does_not_authorize_a_member(monkeypatch, tmp_path: Path) -> None:
+    from nullion import users
+    from nullion.users import NullionUser, UserRegistry, save_user_registry
+
+    monkeypatch.setattr(users, "_USERS_PATH", tmp_path / "users.json")
+    save_user_registry(UserRegistry(True, [NullionUser("member", "Member", role="member")]))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     terminal_backend = FakeTerminalBackend()
@@ -444,9 +449,10 @@ def test_global_operator_terminal_grant_authorizes_member_by_default(monkeypatch
         principal_id="user:member",
     )
 
-    assert member_terminal.status == "completed"
-    assert member_terminal.output["stdout"] == "terminal ok\n"
-    assert terminal_backend.calls == [("printf member", str(workspace.resolve()), 20, TerminalExecutionPolicy(None, ()))]
+    assert member_terminal.output["reason"] == "approval_required"
+    assert terminal_backend.calls == []
+    assert _invoke(executor, "admin-terminal", "terminal_exec", {"command": "printf admin"},
+                   principal_id="telegram_chat").status == "completed"
 
 
 def test_member_tool_block_overrides_global_operator_terminal_grant(monkeypatch, tmp_path: Path) -> None:

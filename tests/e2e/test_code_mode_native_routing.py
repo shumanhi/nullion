@@ -40,7 +40,7 @@ def test_single_scoped_read_is_direct_with_ambient_recall(tmp_path, monkeypatch)
             self.round += 1
             names = {row['name'] for row in kwargs['tools']}
             if self.round == 1:
-                assert 'chat_history_search' in names
+                assert 'request_tool_scope' in names and 'browser_read_pages' not in names
                 return call('request_tool_scope', {'capabilities': ['web'],
                     'tool_names': ['browser_read_pages'], 'required_tool_names': ['browser_read_pages']})
             if self.round == 2:

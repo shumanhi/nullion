@@ -57,7 +57,7 @@ async def test_graph_tool_arguments_and_checkpoint_survive_real_adapters(tmp_pat
     provider = Provider()
     model = nullion_client_as_langchain_chat_model(provider)
     tools = nullion_tools_as_langchain_tools(registry, allowed_tools=['file_write', 'file_read'],
-        principal_id='workspace:cedar', cleanup_scope='framework-contract', tool_result_callback=results.append)
+        principal_id='workspace:workspace_admin', cleanup_scope='framework-contract', tool_result_callback=results.append)
     saver = InMemorySaver()
     if engine == 'langchain':
         from langchain.agents import create_agent

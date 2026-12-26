@@ -68,7 +68,12 @@ def test_update_api_is_observation_only_until_protected_post(environment,tmp_pat
         assert first.json()['operation_id']==second.json()['operation_id']
         stream=client.get(first.json()['stream_url'])
         assert stream.status_code==200 and '"success": true' in stream.text
-        assert client.get(first.json()['stream_url'],headers={'Last-Event-ID':'1'}).status_code==200
+        assert stream.headers['content-type'].startswith('text/event-stream')
+        assert stream.headers['x-accel-buffering'] == 'no'
+        resumed=client.get(first.json()['stream_url'],headers={'Last-Event-ID':'1'})
+        assert resumed.status_code==200
+        assert 'id: 1' not in resumed.text.splitlines()
+        assert 'id: 2' in resumed.text.splitlines()
     with sqlite3.connect(home/'runtime.db') as conn:
         assert conn.execute('SELECT COUNT(*) FROM update_operations').fetchone()==(1,)
         assert conn.execute('SELECT status FROM update_operations').fetchone()==('completed',)
@@ -481,7 +486,8 @@ def test_telegram_outbox_failure_restart_and_slow_transport_leave_api_responsive
     import threading
     import httpx
     import telegram
-    from nullion.telegram_app import _send_operator_telegram_message,_run_confirmed_telegram_delivery
+    from nullion.telegram_app import _run_confirmed_telegram_delivery
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     from nullion.result_aggregator import ResultAggregator
     from nullion.task_queue import TaskRegistry
     home,runtime=environment
@@ -500,7 +506,7 @@ def test_telegram_outbox_failure_restart_and_slow_transport_leave_api_responsive
     monkeypatch.setattr(telegram,'Bot',Bot)
     monkeypatch.setenv('NULLION_MESSAGING_DELIVERY_MAX_ATTEMPTS','1')
     def deliver(conversation_id,text,**kw):
-        return _run_confirmed_telegram_delivery(lambda:_send_operator_telegram_message(
+        return _run_confirmed_telegram_delivery(lambda:_send_operator_telegram_delivery(
             '123456:fixture-token','2222',text,principal_id='operator'))
     database=home/'runtime.db'
     first=ResultAggregator(deliver_fn=deliver,task_registry=TaskRegistry(),outbox_path=database)
@@ -509,8 +515,11 @@ def test_telegram_outbox_failure_restart_and_slow_transport_leave_api_responsive
         'status':'pending','attempts':0,'retry_at':0})
     async def scenario():
         await first._deliver_outbox('telegram-fixture')
-        assert first._outbox.get('telegram-fixture')['status']=='failed'
+        record=first._outbox.get('telegram-fixture')
+        assert record['status']=='failed' and record['retry_at']>time.time()
         state['fail']=False
+        # A restart keeps the wait before the next try. Skip the wait itself.
+        first._outbox.put('telegram-fixture',{**record,'retry_at':0})
         restarted=ResultAggregator(deliver_fn=deliver,task_registry=TaskRegistry(),outbox_path=database)
         before=time.perf_counter()
         recovery=asyncio.create_task(restarted._deliver_outbox('telegram-fixture'))

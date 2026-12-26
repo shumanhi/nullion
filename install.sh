@@ -449,6 +449,7 @@ finalize_runtime_database() {
     if NULLION_ENV_FILE="$NULLION_ENV_FILE" \
        NULLION_INSTALL_DIR="$NULLION_INSTALL_DIR" \
        NULLION_CHECKPOINT_PATH="${NULLION_INSTALL_DIR}/runtime.db" \
+       NULLION_UPDATE_PREPARED=1 \
        "$VENV_DIR/bin/python" - "$NULLION_ENV_FILE" "${NULLION_INSTALL_DIR}/runtime.db" "$NULLION_INSTALL_DIR" >/tmp/nullion_runtime_finalize.out 2>/tmp/nullion_runtime_finalize.err <<'PY'
 import json
 import logging
@@ -732,13 +733,28 @@ checkpoint_env_value_if_set() {
     return 0
 }
 
+# Google Calendar needs a wrapper script that Nullion does not ship. Everyone else uses a connector.
+google_workspace_script_setting() {
+    printf '%s' "${NULLION_GOOGLE_WORKSPACE_SCRIPT:-$(env_value NULLION_GOOGLE_WORKSPACE_SCRIPT)}"
+}
+
+google_calendar_wrapper_installed() {
+    local script
+    script="$(google_workspace_script_setting)"
+    [[ -f "${script:-$HOME/.nullion/providers/google-workspace/google_api.py}" ]]
+}
+
 checkpoint_plugin_setup() {
     local enabled_plugins="search_plugin,browser_plugin,workspace_plugin,media_plugin"
     local provider_bindings="search_plugin=${SEARCH_PROVIDER:-builtin_search_provider},media_plugin=local_media_provider"
 
     if [[ "${EMAIL_CALENDAR_ENABLED:-false}" == "true" ]]; then
-        enabled_plugins="${enabled_plugins},email_plugin,calendar_plugin"
-        provider_bindings="${provider_bindings},email_plugin=google_workspace_provider,calendar_plugin=google_workspace_provider"
+        enabled_plugins="${enabled_plugins},email_plugin"
+        provider_bindings="${provider_bindings},email_plugin=google_workspace_provider"
+        if google_calendar_wrapper_installed; then
+            enabled_plugins="${enabled_plugins},calendar_plugin"
+            provider_bindings="${provider_bindings},calendar_plugin=google_workspace_provider"
+        fi
     elif [[ "${CUSTOM_EMAIL_API_ENABLED:-false}" == "true" ]]; then
         enabled_plugins="${enabled_plugins},email_plugin"
         provider_bindings="${provider_bindings},email_plugin=custom_api_provider"
@@ -1030,6 +1046,27 @@ ensure_git() {
     print_ok "git installed."
 }
 
+backup_runtime_before_install() {
+    local source_dir="$1" target_ref="${2:-}"
+    local database="$NULLION_INSTALL_DIR/runtime.db"
+    local helper="src/nullion/runtime_database_backup.py"
+    [[ -f "$database" ]] || return 0
+
+    if [[ -n "$target_ref" ]]; then
+        local script
+        script="$(git -C "$source_dir" show "$target_ref:$helper" 2>/dev/null)" || return 0
+        print_info "Backing up the runtime database before updating..."
+        if ! "$PYTHON" - "$database" <<< "$script"; then
+            print_info "Runtime database backup could not be saved. Continuing the installer."
+        fi
+    elif [[ -f "$source_dir/$helper" ]]; then
+        print_info "Backing up the runtime database before updating..."
+        if ! "$PYTHON" "$source_dir/$helper" "$database"; then
+            print_info "Runtime database backup could not be saved. Continuing the installer."
+        fi
+    fi
+}
+
 checkout_latest_release() {
     local source_dir="$1"
     local latest_tag
@@ -1041,6 +1078,7 @@ checkout_latest_release() {
     fi
     git -C "$source_dir" fetch --quiet --prune --prune-tags --force origin "refs/tags/*:refs/tags/*"
     if [[ "$NULLION_VERSION" == "main" ]]; then
+        backup_runtime_before_install "$source_dir" origin/main
         git -C "$source_dir" reset --quiet --hard origin/main
         git -C "$source_dir" clean --quiet -ffd
         print_ok "Checked out main."
@@ -1051,6 +1089,7 @@ checkout_latest_release() {
         print_err "No release tags found in Nullion repository."
         exit 1
     fi
+    backup_runtime_before_install "$source_dir" "$latest_tag"
     git -C "$source_dir" reset --quiet --hard "$latest_tag"
     git -C "$source_dir" clean --quiet -ffd
     NULLION_VERSION="${latest_tag#v}"
@@ -1173,6 +1212,7 @@ fi
 if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" ]]; then
     SOURCE_DIR="$SCRIPT_DIR"
     print_info "Installing from local source at $SOURCE_DIR"
+    backup_runtime_before_install "$SOURCE_DIR"
 else
     print_info "Cloning Nullion from GitHub..."
     ensure_git
@@ -1246,12 +1286,11 @@ fi
 "$VENV_DIR/bin/python" - <<'PY'
 import PIL
 import pypdf
+import pypdfium2
 PY
 verify_python_runtime
 
-install_playwright_runtime || true
-print_info "Installing visual browser navigation in its own environment..."
-"$VENV_DIR/bin/python" "$SOURCE_DIR/src/nullion/plugins/browser_plugin/stagehand_setup.py" --home "$NULLION_INSTALL_DIR"
+install_playwright_runtime
 if ! verify_python_runtime; then
     repair_pydantic_runtime
     if ! verify_python_runtime; then
@@ -1643,7 +1682,7 @@ case "$PROVIDER_CHOICE" in
     3)
         MODEL_PROVIDER="openrouter"
         MODEL_BASE_URL="https://openrouter.ai/api/v1"
-        MODEL_NAME="openai/gpt-4o"
+        MODEL_NAME="openai/gpt-5.5"
         echo
         echo -e "  Get an API key at ${CYAN}https://openrouter.ai/keys${RESET}"
         while true; do
@@ -1662,7 +1701,7 @@ case "$PROVIDER_CHOICE" in
     4)
         MODEL_PROVIDER="gemini"
         MODEL_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai/"
-        MODEL_NAME="models/gemini-2.5-flash"
+        MODEL_NAME="models/gemini-3.8-flash"
         echo
         echo -e "  Get an API key at ${CYAN}https://aistudio.google.com/app/apikey${RESET}"
         echo -n "  Paste your Gemini API key (hidden): "
@@ -1684,7 +1723,7 @@ case "$PROVIDER_CHOICE" in
     6)
         MODEL_PROVIDER="groq"
         MODEL_BASE_URL="https://api.groq.com/openai/v1"
-        MODEL_NAME="llama-3.3-70b-versatile"
+        MODEL_NAME="openai/gpt-oss-120b"
         echo -e "  Get an API key at ${CYAN}https://console.groq.com/keys${RESET}"
         echo -n "  Paste your Groq API key (hidden): "
         prompt_read -rs OPENAI_KEY
@@ -1704,7 +1743,7 @@ case "$PROVIDER_CHOICE" in
     8)
         MODEL_PROVIDER="deepseek"
         MODEL_BASE_URL="https://api.deepseek.com/v1"
-        MODEL_NAME="deepseek-chat"
+        MODEL_NAME="deepseek-flash"
         echo -e "  Get an API key at ${CYAN}https://platform.deepseek.com/api_keys${RESET}"
         echo -n "  Paste your DeepSeek API key (hidden): "
         prompt_read -rs OPENAI_KEY
@@ -1714,7 +1753,7 @@ case "$PROVIDER_CHOICE" in
     9)
         MODEL_PROVIDER="xai"
         MODEL_BASE_URL="https://api.x.ai/v1"
-        MODEL_NAME="grok-4"
+        MODEL_NAME="grok-4.7"
         echo -e "  Get an API key at ${CYAN}https://console.x.ai/${RESET}"
         echo -n "  Paste your xAI API key (hidden): "
         prompt_read -rs OPENAI_KEY
@@ -1724,7 +1763,7 @@ case "$PROVIDER_CHOICE" in
     10)
         MODEL_PROVIDER="together"
         MODEL_BASE_URL="https://api.together.xyz/v1"
-        MODEL_NAME="meta-llama/Llama-3.3-70B-Instruct-Turbo"
+        MODEL_NAME="zai-org/GLM-5.3"
         echo -e "  Get an API key at ${CYAN}https://api.together.xyz/settings/api-keys${RESET}"
         echo -n "  Paste your Together API key (hidden): "
         prompt_read -rs OPENAI_KEY
@@ -1863,7 +1902,7 @@ if [[ "$SKIP_SEARCH_SETUP" == "false" ]]; then
 print_info "For the best web-search experience, use Brave Search API. It includes monthly free credits and is faster than browser-only research."
 print_info "Create a key at https://api-dashboard.search.brave.com/app/keys"
 print_menu_item "1" "Brave Search API" "Monthly free credits; better live search results" "[recommended]"
-print_menu_item "2" "Headless browser fallback" "No extra key; uses the browser instead of direct fetch"
+print_menu_item "2" "Built-in browser search (free)" "No extra key; uses the browser instead of direct fetch"
 print_menu_item "3" "Google Custom Search API" "Requires API key plus search engine ID"
 print_menu_item "4" "Perplexity Search API" "Ranked AI-oriented web results"
 print_menu_item "5" "DuckDuckGo Instant Answers" "Legacy keyless adapter; browser remains the default fallback"
@@ -1881,7 +1920,7 @@ case "$SEARCH_CHOICE" in
         ;;
     2)
         SEARCH_PROVIDER="builtin_search_provider"
-        print_info "Using headless browser fallback. You can switch to Brave Search API later from Settings for faster web research."
+        print_info "Using the built-in browser search. You can switch to Brave Search API later from Settings for faster web research."
         ;;
     3)
         SEARCH_PROVIDER="google_custom_search_provider"
@@ -1976,7 +2015,7 @@ if [[ "$EXISTING_ACCOUNT_DONE" == "true" || ",$EXISTING_ENABLED_PLUGINS," == *",
 fi
 
 if [[ "$EMAIL_CALENDAR_ENABLED" == "false" && "$CUSTOM_EMAIL_API_ENABLED" == "false" && "$CONNECTOR_CREDENTIALS_ENABLED" == "false" ]]; then
-    print_menu_item "1" "Gmail / Google Calendar" "Local setup with Himalaya plus the Google API wrapper" "[recommended]"
+    print_menu_item "1" "Gmail" "Local setup with Himalaya; use a connector for Google Calendar" "[recommended]"
     print_menu_item "2" "Connector skill credentials" "Maton, Composio, Nango, Activepieces, n8n, or custom gateway"
     print_menu_item "3" "Custom email API bridge" "Bind Nullion email tools to your own HTTP bridge"
     print_menu_item "4" "Skip" "Set up account/API tools later in the web UI"
@@ -2006,7 +2045,7 @@ if [[ "$EMAIL_CALENDAR_ENABLED" == "false" && "$CUSTOM_EMAIL_API_ENABLED" == "fa
             echo "  After Himalaya has a Gmail account profile, open:"
             echo "    Settings → Users → Workspace connections"
             echo "  Then add a Gmail / Google Workspace connection using that profile name."
-            print_ok "Email/calendar plugins will be enabled."
+            print_ok "The email plugin will be enabled."
             ;;
         2)
             CONNECTOR_SKILLS_ENABLED=true
@@ -2104,7 +2143,7 @@ media_model_supports() {
             [[ "$provider" =~ ^(openai|groq|custom)$ && "$model" =~ (transcribe|whisper|audio) ]]
             ;;
         image_ocr)
-            [[ "$provider" =~ ^(anthropic|codex)$ || "$model" =~ (gpt-4o|gpt-4\.1|gpt-5|vision|vl|llava|pixtral|gemini|claude|sonnet|opus|haiku) ]]
+            [[ "$provider" =~ ^(anthropic|codex)$ || "$model" =~ (gpt-4o|gpt-4\.1|gpt-5|gpt-6|vision|vl|llava|pixtral|mistral-large|mistral-medium|grok-4|gemini|claude|sonnet|opus|haiku) ]]
             ;;
         image_generate)
             if [[ "$provider" == "openai" ]]; then
@@ -2115,7 +2154,7 @@ media_model_supports() {
             ;;
         video)
             if [[ "$provider" == "openai" ]]; then
-                [[ "$model" =~ (gpt-4o|gpt-4\.1|gpt-5|video|sora) ]]
+                [[ "$model" =~ (gpt-4o|gpt-4\.1|gpt-5|gpt-6|video|sora) ]]
             else
                 [[ "$model" =~ (video|veo|gemini|vision|vl) ]]
             fi
@@ -2143,21 +2182,20 @@ media_provider_default_model() {
     local capability="$1"
     local provider="$2"
     case "$capability:$provider" in
-        audio:openai) echo "gpt-4o-transcribe" ;;
+        audio:openai) echo "gpt-transcribe" ;;
         audio:groq) echo "whisper-large-v3-turbo" ;;
-        image_ocr:openai) echo "gpt-4o" ;;
+        image_ocr:openai) echo "gpt-5.5" ;;
         image_ocr:anthropic) echo "claude-sonnet-4-6" ;;
-        image_ocr:openrouter) echo "openai/gpt-4o" ;;
-        image_ocr:gemini) echo "models/gemini-2.5-flash" ;;
-        image_ocr:mistral) echo "pixtral-large-latest" ;;
-        image_generate:openai) echo "gpt-image-1" ;;
-        image_generate:openrouter) echo "google/gemini-3.1-flash-image-preview" ;;
-        image_generate:gemini) echo "gemini-3.1-flash-image-preview" ;;
-        image_generate:xai) echo "grok-2-image" ;;
-        image_generate:together) echo "black-forest-labs/FLUX.1-schnell-Free" ;;
-        video:openai) echo "gpt-4o" ;;
-        video:openrouter) echo "openai/gpt-4o" ;;
-        video:gemini) echo "models/gemini-2.5-flash" ;;
+        image_ocr:openrouter) echo "openai/gpt-5.5" ;;
+        image_ocr:gemini) echo "models/gemini-3.8-flash" ;;
+        image_ocr:mistral) echo "mistral-large-latest" ;;
+        image_generate:openai) echo "gpt-image-2.6-flare" ;;
+        image_generate:openrouter) echo "google/gemini-3.1-flash-image" ;;
+        image_generate:gemini) echo "gemini-3.1-flash-image" ;;
+        image_generate:xai) echo "grok-imagine-image-2.0" ;;
+        video:openai) echo "gpt-5.5" ;;
+        video:openrouter) echo "openai/gpt-5.5" ;;
+        video:gemini) echo "models/gemini-3.8-flash" ;;
         *) echo "" ;;
     esac
 }
@@ -2476,13 +2514,13 @@ if [[ "$MEDIA_ENABLED" == "false" ]] && confirm "Configure media tools now?"; th
                 AUDIO_TRANSCRIBE_ENABLED=true
                 print_ok "$(media_provider_label "$MODEL_PROVIDER") · ${MODEL_NAME} will be used for audio transcription."
             else
-                prompt_media_api_provider "audio" "Audio transcription" "AUDIO_TRANSCRIBE" "openai" "gpt-4o-transcribe" "false"
+                prompt_media_api_provider "audio" "Audio transcription" "AUDIO_TRANSCRIBE" "openai" "gpt-transcribe" "false"
             fi
             ;;
         3)
             if media_model_supports audio "$MODEL_PROVIDER" "$MODEL_NAME" && current_media_model_usable "$MODEL_PROVIDER"; then
                 MEDIA_ENABLED=true
-                prompt_media_api_provider "audio" "Audio transcription" "AUDIO_TRANSCRIBE" "openai" "gpt-4o-transcribe" "false"
+                prompt_media_api_provider "audio" "Audio transcription" "AUDIO_TRANSCRIBE" "openai" "gpt-transcribe" "false"
             fi
             ;;
     esac
@@ -2516,14 +2554,14 @@ if [[ "$MEDIA_ENABLED" == "false" ]] && confirm "Configure media tools now?"; th
                 IMAGE_OCR_PROVIDER="$MODEL_PROVIDER"
                 IMAGE_OCR_MODEL="$MODEL_NAME"
             else
-                prompt_media_api_provider "image_ocr" "Image text extraction" "IMAGE_OCR" "openai" "gpt-4o" "false"
+                prompt_media_api_provider "image_ocr" "Image text extraction" "IMAGE_OCR" "openai" "gpt-5.5" "false"
             fi
             IMAGE_OCR_ENABLED=true
             ;;
         3)
             if media_model_supports image_ocr "$MODEL_PROVIDER" "$MODEL_NAME" && current_media_model_usable "$MODEL_PROVIDER"; then
                 MEDIA_ENABLED=true
-                prompt_media_api_provider "image_ocr" "Image text extraction" "IMAGE_OCR" "openai" "gpt-4o" "false"
+                prompt_media_api_provider "image_ocr" "Image text extraction" "IMAGE_OCR" "openai" "gpt-5.5" "false"
             fi
             ;;
     esac
@@ -2544,7 +2582,7 @@ if [[ "$MEDIA_ENABLED" == "false" ]] && confirm "Configure media tools now?"; th
                 ;;
             2)
                 MEDIA_ENABLED=true
-                prompt_media_api_provider "image_generate" "Image generation" "IMAGE_GENERATE" "openai" "gpt-image-1" "false"
+                prompt_media_api_provider "image_generate" "Image generation" "IMAGE_GENERATE" "openai" "gpt-image-2.6-flare" "false"
                 ;;
         esac
     else
@@ -2553,7 +2591,7 @@ if [[ "$MEDIA_ENABLED" == "false" ]] && confirm "Configure media tools now?"; th
         prompt_read -rp "  Enter 1 or 2: " IMAGE_GEN_CHOICE
         if [[ "$IMAGE_GEN_CHOICE" == "1" ]]; then
             MEDIA_ENABLED=true
-            prompt_media_api_provider "image_generate" "Image generation" "IMAGE_GENERATE" "openai" "gpt-image-1" "false"
+            prompt_media_api_provider "image_generate" "Image generation" "IMAGE_GENERATE" "openai" "gpt-image-2.6-flare" "false"
         fi
     fi
 
@@ -2573,7 +2611,7 @@ if [[ "$MEDIA_ENABLED" == "false" ]] && confirm "Configure media tools now?"; th
                 ;;
             2)
                 MEDIA_ENABLED=true
-                prompt_media_api_provider "video" "Video understanding" "VIDEO_INPUT" "openai" "gpt-4o" "false"
+                prompt_media_api_provider "video" "Video understanding" "VIDEO_INPUT" "openai" "gpt-5.5" "false"
                 ;;
         esac
     else
@@ -2582,7 +2620,7 @@ if [[ "$MEDIA_ENABLED" == "false" ]] && confirm "Configure media tools now?"; th
         prompt_read -rp "  Enter 1 or 2: " VIDEO_CHOICE
         if [[ "$VIDEO_CHOICE" == "1" ]]; then
             MEDIA_ENABLED=true
-            prompt_media_api_provider "video" "Video understanding" "VIDEO_INPUT" "openai" "gpt-4o" "false"
+            prompt_media_api_provider "video" "Video understanding" "VIDEO_INPUT" "openai" "gpt-5.5" "false"
         fi
     fi
 elif [[ "$MEDIA_ENABLED" == "false" ]]; then
@@ -2698,11 +2736,16 @@ if [[ -z "$OPENAI_KEY" ]]; then
     OPENAI_KEY="$(first_existing_provider_key_value)"
 fi
 
+GOOGLE_WORKSPACE_SCRIPT="$(google_workspace_script_setting)"
 ENABLED_PLUGINS="search_plugin,browser_plugin,workspace_plugin,media_plugin"
 PROVIDER_BINDINGS="search_plugin=${SEARCH_PROVIDER},media_plugin=local_media_provider"
 if [[ "$EMAIL_CALENDAR_ENABLED" == "true" ]]; then
-    ENABLED_PLUGINS="${ENABLED_PLUGINS},email_plugin,calendar_plugin"
-    PROVIDER_BINDINGS="${PROVIDER_BINDINGS},email_plugin=google_workspace_provider,calendar_plugin=google_workspace_provider"
+    ENABLED_PLUGINS="${ENABLED_PLUGINS},email_plugin"
+    PROVIDER_BINDINGS="${PROVIDER_BINDINGS},email_plugin=google_workspace_provider"
+    if google_calendar_wrapper_installed; then
+        ENABLED_PLUGINS="${ENABLED_PLUGINS},calendar_plugin"
+        PROVIDER_BINDINGS="${PROVIDER_BINDINGS},calendar_plugin=google_workspace_provider"
+    fi
 elif [[ "$CUSTOM_EMAIL_API_ENABLED" == "true" ]]; then
     ENABLED_PLUGINS="${ENABLED_PLUGINS},email_plugin"
     PROVIDER_BINDINGS="${PROVIDER_BINDINGS},email_plugin=custom_api_provider"
@@ -2765,6 +2808,7 @@ fi
     [[ -n "$CONNECTOR_GATEWAY" ]] && echo "NULLION_CONNECTOR_GATEWAY=\"$CONNECTOR_GATEWAY\""
     [[ -n "$CUSTOM_API_BASE_URL" ]] && echo "NULLION_CUSTOM_API_BASE_URL=\"$CUSTOM_API_BASE_URL\""
     [[ -n "$CUSTOM_API_TOKEN" ]] && echo "NULLION_CUSTOM_API_TOKEN=\"$CUSTOM_API_TOKEN\""
+    [[ -n "$GOOGLE_WORKSPACE_SCRIPT" ]] && echo "NULLION_GOOGLE_WORKSPACE_SCRIPT=\"$GOOGLE_WORKSPACE_SCRIPT\""
     echo "NULLION_ENABLED_PLUGINS=\"${ENABLED_PLUGINS}\""
     echo "NULLION_PROVIDER_BINDINGS=\"${PROVIDER_BINDINGS}\""
     echo "NULLION_ACTIVITY_TRACE_ENABLED=false"

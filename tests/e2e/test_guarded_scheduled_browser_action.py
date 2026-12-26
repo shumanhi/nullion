@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason
     "only_other_option", "available", "network_denied", "missing_unmarked_control", "closed_marked",
     "submit", "already_in_cart", "submission_no_match", "submission_redirect",
     "submission_not_acknowledged", "duplicate_option_id", "wrong_option_metadata", "label_points_elsewhere",
-    "raw_cdp_submit", "raw_cdp_submission_redirect",
+    "raw_cdp_submit", "raw_cdp_submission_redirect", "saved_purchase", "saved_checkout", "saved_cancel", "raw_cdp_saved_purchase",
 ])
 def test_scheduled_action_checks_and_submits_only_the_exact_saved_option(tmp_path, monkeypatch, case):
     from nullion import crons
@@ -66,7 +66,7 @@ def test_scheduled_action_checks_and_submits_only_the_exact_saved_option(tmp_pat
     visits = []
     form_mode = case in {"submit", "already_in_cart", "submission_no_match", "submission_redirect",
                          "submission_not_acknowledged", "duplicate_option_id",
-                         "wrong_option_metadata", "label_points_elsewhere"}
+                         "wrong_option_metadata", "label_points_elsewhere", "saved_purchase", "saved_checkout", "saved_cancel"}
     cart = {"unrelated": 3}
     if case == "already_in_cart":
         cart["approved"] = 1
@@ -88,7 +88,7 @@ def test_scheduled_action_checks_and_submits_only_the_exact_saved_option(tmp_pat
                       <div class="row"><label for="general">一般入場</label>
                         <input type="radio" name="tier" id="general" value="{other_id}" checked></div>
                     </div>
-                    <button type="submit">Ajouter</button>
+                    <button type="submit">{"Acheter" if case == "saved_purchase" else "Ajouter"}</button>
                 </form>"""
             else:
                 self.send_error(404)
@@ -139,7 +139,7 @@ def test_scheduled_action_checks_and_submits_only_the_exact_saved_option(tmp_pat
     }
     if form_mode:
         plan.update(submission_mode="form_post", submission={
-            "url": base + "/submit", "option_field": "article",
+            "url": base + ({"saved_checkout":"/checkout/submit", "saved_cancel":"/orders/cancelBooking"}.get(case) or "/submit"), "option_field": "article",
             "fields": {"nombre":"1", "événement":"événement"},
             "success_field": "statut", "success_value": 0,
             "option_field_checks": [{"field":"événement", "attribute":"data-event"}],
@@ -191,7 +191,8 @@ def test_scheduled_action_checks_and_submits_only_the_exact_saved_option(tmp_pat
                     "closed_marked":"no_match", "submit":"submitted", "already_in_cart":"submitted",
                     "submission_no_match":"no_match", "submission_redirect":"unverified",
                     "submission_not_acknowledged":"unverified", "duplicate_option_id":"unverified",
-                    "wrong_option_metadata":"unverified", "label_points_elsewhere":"unverified"}[case]
+                    "wrong_option_metadata":"unverified", "label_points_elsewhere":"unverified",
+                    "saved_purchase":"unverified", "saved_checkout":"unverified", "saved_cancel":"unverified"}[case]
         assert result["guarded_browser_outcome"] == expected, result
         if case == "network_denied":
             assert not visits
@@ -204,6 +205,10 @@ def test_scheduled_action_checks_and_submits_only_the_exact_saved_option(tmp_pat
             expected_cart["approved"] = 2 if case == "already_in_cart" else 1
             assert crons.get_cron(job.id).enabled is False
         assert cart == expected_cart
+        if case in {"saved_purchase", "saved_checkout", "saved_cancel"}:
+            # A job never buys. The message says what is left, and nothing was sent.
+            assert result["reason"] == "press_left_to_person" and len(notices) == 1 and "Not done" in notices[0], (result, notices)
+            return
         assert len(notices) == int(expected in {"available", "submitted"})
         if notices:
             assert approved_label in notices[0]

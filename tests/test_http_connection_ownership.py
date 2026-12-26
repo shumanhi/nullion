@@ -100,6 +100,34 @@ def test_uncertain_restart_does_not_run_cli_or_repeat_post(monkeypatch, failure)
     tray.close()
 
 
+def test_tray_menu_returns_while_restart_request_is_running(monkeypatch):
+    from threading import Event
+
+    tray = tray_app.NullionTray(host="127.0.0.1", port=8742, poll_interval=10)
+    started, release, finished = Event(), Event(), Event()
+    calls = []
+
+    def restart():
+        calls.append("restart")
+        started.set()
+        try:
+            assert release.wait(timeout=3)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(tray, "restart_nullion", restart)
+    try:
+        tray._request_full_restart()
+        assert started.wait(timeout=3)
+        tray._request_full_restart()
+        assert calls == ["restart"]
+        assert not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=3)
+        tray.close()
+
+
 def test_model_variants_share_pool_without_caching_auth_or_request_deadlines(monkeypatch):
     from nullion import model_clients
 

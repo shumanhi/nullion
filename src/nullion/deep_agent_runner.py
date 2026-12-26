@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from nullion.artifacts import matching_task_artifacts, required_task_extension
+
+from nullion.mini_agent_config import _float_env as _float_env
+from nullion.runtime_home import integer_setting
 from nullion.preferences import current_presentation_prompt
 from nullion.research_budget import research_scope
 
 import asyncio
 from collections import deque
-from contextlib import suppress
-import csv
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 import inspect
 import json
@@ -17,32 +20,34 @@ import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Iterable
-from urllib.parse import urlparse
+from typing import Any, Iterable, NamedTuple
 from uuid import uuid4
 import zipfile
-import xml.etree.ElementTree as ET
 
 from nullion.artifacts import (
     artifact_descriptor_for_path,
     artifact_path_for_generated_workspace_file,
     artifact_root_for_principal,
-    media_candidate_paths_from_text,
+    artifact_locations,
+    artifact_paths_from_output_descriptors,
 )
 from nullion.deep_agent_profiles import (
     deep_agent_skill_files_for_task,
     deep_agent_subagents_for_task,
 )
-from nullion.langchain_adapters import nullion_client_as_langchain_chat_model, nullion_tools_as_langchain_tools
+from nullion.langchain_adapters import call_model_create, nullion_client_as_langchain_chat_model, nullion_tools_as_langchain_tools
 from nullion.response_sanitizer import is_safe_raw_tool_payload_replacement_reply, sanitize_user_visible_reply
 from nullion.response_fulfillment_contract import (
-    artifact_media_embedding_obligation_outstanding,
+    artifact_media_required_extensions,
+    selected_media_paths,
     artifact_paths_from_tool_results,
 )
 from nullion.run_activity import format_tool_activity_line, should_suppress_tool_activity
+from nullion.structured_handoff import column_label, context_records, file_records, tool_records, expected_rows
 from nullion.tools import ToolInvocation
 from nullion.task_queue import TaskResult
-from nullion.workspace_storage import workspace_storage_roots_for_principal
+from nullion.execution_outcome import tool_output_failed
+from nullion.workspace_storage import unique_workspace_files, workspace_file_roots_for_principal, workspace_storage_roots_for_principal
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +59,10 @@ def _task_tool_flow_context(config: Any) -> dict[str, Any]:
     request_context = {key:value for key, value in (
         ("conversation_id",getattr(config.task,"conversation_id",None)),
         ("original_user_message",getattr(config.task,"description",None))) if isinstance(value,str)}
+    for key in ("delegated_task_id", "delegated_group_id"):
+        metadata.pop(key, None)
+    if group_id := getattr(config.task, "group_id", None):
+        request_context.update(delegated_task_id=config.task.task_id, delegated_group_id=group_id)
     return {**metadata, **request_context, "browser_session_scope": config.task.task_id,
             "required_embedded_media_extensions": normalize_artifact_media_required_extensions(required)}
 
@@ -89,32 +98,62 @@ _DEEP_AGENT_EVIDENCE_FALLBACK_TIMEOUT_SECONDS_ENV = "NULLION_DEEP_AGENT_EVIDENCE
 _DEFAULT_DEEP_AGENT_EVIDENCE_FALLBACK_TIMEOUT_SECONDS = 20.0
 _DEEP_AGENT_COMPLETION_DECISION_TIMEOUT_SECONDS_ENV = "NULLION_DEEP_AGENT_COMPLETION_DECISION_TIMEOUT_SECONDS"
 _DEFAULT_DEEP_AGENT_COMPLETION_DECISION_TIMEOUT_SECONDS = 15.0
-_HTML_DYNAMIC_CONTENT_ASSIGNMENT_RE = re.compile(
-    r"""
-    (?:document\s*\.\s*getElementById\(\s*["'](?P<id>[^"']+)["']\s*\)
-      |document\s*\.\s*querySelector\(\s*["']\#(?P<selector_id>[^"']+)["']\s*\))
-    \s*\.\s*(?:innerHTML|outerHTML)\s*=\s*(?P<rhs>[^;]{0,1200})
-    """,
-    re.IGNORECASE | re.VERBOSE | re.DOTALL,
-)
-_HTML_ID_ELEMENT_RE = re.compile(
-    r"""<(?P<tag>[A-Za-z][\w:-]*)\b(?P<attrs>[^>]*)\bid\s*=\s*["'](?P<id>[^"']+)["'][^>]*>(?P<body>.*?)</(?P=tag)>""",
-    re.IGNORECASE | re.DOTALL,
-)
-_HTML_SCRIPT_OR_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.IGNORECASE | re.DOTALL)
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-_HTML_DYNAMIC_PRIMARY_MARKERS = ("map(", "join(", "<article", "<li", "<tr", "<section", "<div", "<table")
-_STRUCTURED_HANDOFF_MAX_FILE_BYTES = 25 * 1024 * 1024
 _STRUCTURED_HANDOFF_SCHEMA = "nullion.context_handoff.structured_records.v1"
-_LEGACY_STRUCTURED_HANDOFF_SCHEMAS = frozenset(
-    {
-        _STRUCTURED_HANDOFF_SCHEMA,
-        "nullion.context_handoff.browser_items.v1",
-    }
-)
-_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>)\\\]]+")
-_MARKDOWN_TABLE_SEPARATOR_RE = re.compile(r"^:?-{3,}:?$")
 _BROWSER_ITEM_IMAGE_COLLECT_CHUNK_SIZE = 8
+
+
+def _approval_pause(config, receipts):
+    pending = _pending_approval_from_tool_results(receipts)
+    if pending is None:
+        return None
+    if not pending.get("approval_id"):
+        return TaskResult(config.task.task_id, "failure", error="The approval could not be saved.")
+    return TaskResult(
+        task_id=config.task.task_id, status="partial", output=pending["message"],
+        completed_action_receipt="\n".join(_approved_receipts(getattr(config, "approved_suspension", None), receipts).values()) or None,
+        resume_token=_resume_token_for_pause(config, reason="approval_required",
+                                             payload={"approval_id": pending.get("approval_id")}),
+    )
+
+
+def _approved_receipts(suspension, results):
+    """Use only actual completed calls for this task, retaining earlier successes."""
+    from nullion.agent_turn.approvals import delegated_action_ids
+    from nullion.chat_operator import _approved_pending_tool_resume_reply
+    from nullion.execution_outcome import latest_invocation_receipts
+
+    actions = delegated_action_ids(suspension)
+    return {
+        key: _approved_pending_tool_resume_reply(row)
+        for row in latest_invocation_receipts(results)
+        if (key := actions.get((row.tool_name, row.invocation_id)))
+        and row.status == "completed" and not tool_output_failed(row.output)
+    }
+
+
+async def _recover_interrupted_task(config, tool_registry, tool_results, progress_queue, *, error=None):
+    """A pause owns the next action. Otherwise keep completed outputs before considering recovery."""
+    if pause := _approval_pause(config, tool_results):
+        return pause
+    approval = getattr(config, "approved_suspension", None)
+    receipt = "\n".join(_approved_receipts(approval, tool_results).values())
+    files = await asyncio.to_thread(_task_files, config, tool_results)
+    if files.deliverable or receipt:
+        message = receipt or "I saved the available files before the task stopped."
+        return TaskResult(
+            config.task.task_id, "partial", output=message,
+            error=error or "The remaining steps did not finish.",
+            report_presentation={"fulfillment_satisfied": False, "approved_action_receipt": bool(receipt)},
+            **files.receipt(),
+        )
+    if approval or error:
+        return None
+    for recover in (_artifact_task_fallback_from_tool_evidence, _context_task_fallback_from_tool_evidence):
+        found = await recover(config, tool_registry=tool_registry, tool_results=tool_results,
+                              progress_queue=progress_queue)
+        if found is not None:
+            return found
+    return None
 
 
 class DeepAgentMiniAgentRunner:
@@ -150,7 +189,8 @@ class DeepAgentMiniAgentRunner:
                     admitted_action_ids=admitted_action_ids,
                     cancelled_event=cancelled)
                 if budget.writer_forced_stop and result.status == 'success':
-                    result = replace(result, status='partial' if result.artifacts else 'failure',
+                    has_delivery = result.artifacts or result.report_presentation.get('approved_action_receipt')
+                    result = replace(result, status='partial' if has_delivery else 'failure',
                         report_presentation={**result.report_presentation, 'fulfillment_satisfied':False,
                             'research_budget':budget.usage()})
                 return result
@@ -173,20 +213,21 @@ class DeepAgentMiniAgentRunner:
         cancelled_event: Any,
     ) -> TaskResult:
         task = config.task
-        await _emit_progress(
-            progress_queue,
-            config=config,
-            kind="task_started",
-            message=task.title,
-        )
         try:
             config = _config_with_resolved_context_in(config, context_bus)
-            artifact_preflight = await _artifact_task_fallback_from_tool_evidence(
-                config,
-                tool_registry=tool_registry,
-                tool_results=tool_results,
-                progress_queue=progress_queue,
-            )
+            if getattr(config, "approved_suspension", None):
+                artifact_preflight = None
+            elif (task.metadata or {}).get("local_artifact_step"):
+                artifact_preflight = await asyncio.to_thread(
+                    _verify_task_files, config, context_in=config.context_in, tool_results=()
+                )
+            else:
+                artifact_preflight = await _artifact_task_fallback_from_tool_evidence(
+                    config,
+                    tool_registry=tool_registry,
+                    tool_results=tool_results,
+                    progress_queue=progress_queue,
+                )
             if artifact_preflight is not None:
                 result = artifact_preflight
             else:
@@ -206,100 +247,46 @@ class DeepAgentMiniAgentRunner:
                 else:
                     result = await asyncio.wait_for(guarded_run_coro, timeout=config.timeout_s)
         except DeepAgentUserInputRequested as exc:
-            await _emit_progress(
-                progress_queue,
-                config=config,
-                kind="input_needed",
-                message=exc.question,
-                data={"options": exc.options},
-            )
             result = TaskResult(
                 task_id=task.task_id,
                 status="partial",
-                output=f"Waiting for user input: {exc.question}",
+                output=exc.question,
                 resume_token=_resume_token_for_pause(
                     config,
                     reason="user_input",
                     payload={"question": exc.question, "options": exc.options},
                 ),
             )
-        except DeepAgentInnerTimeoutError as exc:
+        except (DeepAgentInnerTimeoutError, asyncio.TimeoutError) as exc:
             cancelled_event.set()
-            logger.warning("DeepAgent mini-agent %s inner operation timed out: %s", config.agent_id, exc)
-            artifact_fallback = await _artifact_task_fallback_from_tool_evidence(
-                config,
-                tool_registry=tool_registry,
-                tool_results=tool_results,
-                progress_queue=progress_queue,
-            )
-            if artifact_fallback is not None:
-                result = artifact_fallback
-            else:
-                context_fallback = await _context_task_fallback_from_tool_evidence(
-                    config,
-                    tool_registry=tool_registry,
-                    tool_results=tool_results,
-                    progress_queue=progress_queue,
-                )
-                if context_fallback is not None:
-                    result = context_fallback
-                else:
-                    result = TaskResult(
-                        task_id=task.task_id,
-                        status="failure",
-                        error=str(exc) or "A mini-agent operation timed out before the outer task budget was reached.",
-                    )
-        except asyncio.TimeoutError:
-            cancelled_event.set()
-            logger.warning("DeepAgent mini-agent %s timed out after %.0fs", config.agent_id, config.timeout_s)
-            artifact_fallback = await _artifact_task_fallback_from_tool_evidence(
-                config,
-                tool_registry=tool_registry,
-                tool_results=tool_results,
-                progress_queue=progress_queue,
-            )
-            if artifact_fallback is not None:
-                result = artifact_fallback
-            else:
-                context_fallback = await _context_task_fallback_from_tool_evidence(
-                    config,
-                    tool_registry=tool_registry,
-                    tool_results=tool_results,
-                    progress_queue=progress_queue,
-                )
-                if context_fallback is not None:
-                    result = context_fallback
-                else:
-                    result = TaskResult(
-                        task_id=task.task_id,
-                        status="failure",
-                        error=f"Timed out after {config.timeout_s:.0f}s",
-                    )
+            timeout = ((str(exc) or "A mini-agent operation timed out before the outer task budget was reached.")
+                       if isinstance(exc, DeepAgentInnerTimeoutError) else f"Timed out after {config.timeout_s:.0f}s")
+            logger.warning("DeepAgent mini-agent %s timed out: %s", config.agent_id, timeout)
+            result = await _recover_interrupted_task(config, tool_registry, tool_results, progress_queue)
+            if result is None:
+                result = TaskResult(task_id=task.task_id, status="failure", error=timeout)
         except Exception as exc:
             cancelled_event.set()
             logger.warning("DeepAgent mini-agent %s failed: %s", config.agent_id, exc, exc_info=True)
-            result = TaskResult(task_id=task.task_id, status="failure", error=str(exc))
+            # Never include an exception or provider payload in the saved receipt.
+            result = await _recover_interrupted_task(
+                config, tool_registry, tool_results, progress_queue, error="The remaining steps failed."
+            ) or TaskResult(task_id=task.task_id, status="failure", error=str(exc))
 
         report_layout = {}
         if _is_scheduled_background_config(config) and isinstance(result.output, str):
             from nullion.chat_text import render_report_envelope
             result.output = render_report_envelope(result.output, diagnostics=report_layout)
-            if report_layout: result.report_presentation = report_layout
+            result.report_presentation.update(report_layout)
 
         from nullion.tool_repair_contract import resolve_plan_revisions
         for row in tool_results:
             resolve_plan_revisions(tool_results, row, preflight_proceeded=row.invocation_id in admitted_action_ids)
-        contract_failure = _artifact_contract_failure_for_task_result(task, result)
-        if contract_failure is not None:
-            result = TaskResult(
-                task_id=task.task_id,
-                status="failure",
-                error=contract_failure,
-                context_out=getattr(result, "context_out", None),
-            )
+        from nullion.agent_turn.planning import _bind_task_files
+        result = await asyncio.to_thread(_bind_task_files, task, result)
 
         from nullion.request_delivery_requirements import required_action_receipt_delivery
-        if required_action_receipt_delivery(tool_results):
+        if not result.report_presentation.get("approved_action_receipt") and required_action_receipt_delivery(tool_results):
             # If the helper never returned, retain the existing native receipt
             # fallback rather than treating deferred copy as verified.
             if isinstance(result.output, str):
@@ -320,21 +307,8 @@ class DeepAgentMiniAgentRunner:
             response_presentation=dict(getattr(result, 'report_presentation', None) or {}))
         publish_completion(result.verified_turn_result, task.description, reason='producer_finalized',
             conversation_id=task.conversation_id, principal_id=task.principal_id)
-        if result.status == "success" and task.context_key_out and result.context_out is not None:
-            context_bus.publish(
-                task.context_key_out,
-                result.context_out,
-                group_id=task.group_id,
-                agent_id=config.agent_id,
-                task_id=task.task_id,
-            )
-
-        await _emit_progress(
-            progress_queue,
-            config=config,
-            kind=_completion_progress_kind(result),
-            message=result.output or result.error,
-        )
+        # Only the dispatcher can publish task context, after it commits the
+        # task status. A cancelled worker must never unblock its dependents.
         return result
 
     async def _run_inner(
@@ -349,21 +323,11 @@ class DeepAgentMiniAgentRunner:
         tool_results: list[Any] | None = None,
         admitted_action_ids: set[str] | None = None,
     ) -> TaskResult:
-        try:
-            from deepagents import create_deep_agent
-        except Exception as exc:  # pragma: no cover - depends on optional package
-            raise RuntimeError("Deep Agents backend requires the deepagents package") from exc
-
-        model = os.environ.get("NULLION_DEEP_AGENTS_MODEL", "").strip()
-        if not model:
-            model = nullion_client_as_langchain_chat_model(anthropic_client)
-
         task = config.task
         context_in = config.context_in
         if context_in is None and task.context_key_in:
             context_in = context_bus.get(task.context_key_in, group_id=task.group_id)
 
-        system_prompt = _system_prompt_for_task(config, context_in=context_in, tool_registry=tool_registry)
         if tool_results is None:
             tool_results = []
 
@@ -383,78 +347,31 @@ class DeepAgentMiniAgentRunner:
             if exhausted_plan_revision_tool(tool_results):
                 raise DeepAgentStalledLoopError('preflight_revision_stalled: proposals changed without admitted execution')
 
-        tools = [
-            *nullion_tools_as_langchain_tools(
-                tool_registry,
-                allowed_tools=list(task.allowed_tools),
-                principal_id=task.principal_id,
-                cleanup_scope=task.task_id,
-                policy_store=policy_store,
-                tool_result_callback=record_tool_result,
-                tool_flow_context=_task_tool_flow_context(config),
-            ),
-            *_deep_agent_meta_tools(config, progress_queue=progress_queue),
-        ]
-        agent = create_deep_agent(
-            model=model,
-            tools=tools,
-            system_prompt=system_prompt,
-            skills=_deep_agent_external_skills_for_task(config),
-            subagents=_deep_agent_subagents_for_task(config),
-        )
-        payload = {"messages": [{"role": "user", "content": task.description}]}
-        skill_files = _deep_agent_skill_files_for_task(config)
-        if skill_files:
-            payload["files"] = skill_files
-        try:
-            for tool in tools:
-                resume = getattr(getattr(tool, 'coroutine', None), '_nullion_code_mode_resume', None)
-                if callable(resume):
-                    await resume()
-            response = await _invoke_agent_with_heartbeat(
-                agent,
-                payload,
-                config=_deep_agent_graph_config(config),
-                progress_queue=progress_queue,
-                mini_agent_config=config,
-            )
-        except Exception as exc:
-            if not _is_graph_recursion_limit(exc):
-                raise
-            await _emit_progress(
-                progress_queue,
-                config=config,
-                kind="progress_note",
-                message="Recovering final answer from verified tool evidence.",
-                data={"phase": "graph_limit_recovery"},
-            )
-            artifact_fallback = await _artifact_task_fallback_from_tool_evidence(
-                config,
-                tool_registry=tool_registry,
-                tool_results=tool_results,
-                progress_queue=progress_queue,
-            )
-            if artifact_fallback is not None:
-                return artifact_fallback
-            context_fallback = await _context_task_fallback_from_tool_evidence(
-                config,
-                tool_registry=tool_registry,
-                tool_results=tool_results,
-                progress_queue=progress_queue,
-            )
-            if context_fallback is not None:
-                return context_fallback
-            fallback_text = await _fallback_answer_from_tool_evidence(
-                config,
-                tool_results=tool_results,
-                model_client=anthropic_client,
-            )
-            response = {"content": [{"type": "text", "text": fallback_text}]}
-        finally:
-            for tool in tools:
-                finish = getattr(getattr(tool, 'coroutine', None), '_nullion_code_mode_finish', None)
-                if callable(finish):
-                    finish()
+        if approval := getattr(config, "approved_suspension", None):
+            from nullion.langchain_adapters import resume_delegated_invocation
+            await resume_delegated_invocation(
+                approval, registry=tool_registry, store=policy_store, task=task,
+                flow=_task_tool_flow_context(config), callback=record_tool_result)
+            if pause := _approval_pause(config, tool_results):
+                return pause
+            completed = _approved_receipts(approval, tool_results)
+            if approval.approval_id not in completed:
+                raise DeepAgentStalledLoopError("The approved action could not be completed.")
+            receipt = "\n".join(completed.values())
+            program = tool_results[-1]
+            if program.tool_name == "code_mode" and (program.status != "completed" or tool_output_failed(program.output)):
+                return await _recover_interrupted_task(
+                    config, tool_registry, tool_results, progress_queue,
+                    error="The approved action completed, but the remaining steps failed.")
+            response = {"final": receipt}
+        else:
+            response = await self._invoke_fresh_agent(
+                config, anthropic_client, tool_registry, policy_store, progress_queue,
+                tool_results, context_in, record_tool_result)
+            if isinstance(response, TaskResult):
+                return response
+            if pause := _approval_pause(config, tool_results):
+                return pause
         output_text = _extract_response_text(response)
         if not output_text:
             try:
@@ -490,118 +407,133 @@ class DeepAgentMiniAgentRunner:
                     error=str(exc) or output_text,
                     context_out=output_text,
                 )
-        await _persist_context_handoff_from_tool_evidence(
+        records = await _prepare_context_handoff(
             config,
             tool_registry=tool_registry,
             tool_results=tool_results,
             progress_queue=progress_queue,
         )
-        artifacts = artifact_paths_from_tool_results(tool_results)
-        artifacts = _relocate_external_artifact_paths_for_task(config, artifacts)
-        deliverable_artifacts = _deliverable_artifact_paths_for_task(config, artifacts)
-        if deliverable_artifacts and _task_requires_user_file_delivery(task):
+        files = await asyncio.to_thread(_task_files, config, tool_results)
+        deliverable_artifacts = files.deliverable
+        if deliverable_artifacts and _task_requires_user_file_delivery(task) and not approval:
             output_text = _artifact_delivery_success_output_text(deliverable_artifacts)
-        pending_approval = _pending_approval_from_tool_results(tool_results)
-        if pending_approval is not None:
-            await _emit_progress(
-                progress_queue,
-                config=config,
-                kind="approval_needed",
-                message=pending_approval["message"],
-                data={
-                    "approval_id": pending_approval.get("approval_id"),
-                    "resume_supported": True,
-                },
-            )
-            return TaskResult(
-                task_id=task.task_id,
-                status="partial",
-                output=pending_approval["message"],
-                artifacts=deliverable_artifacts,
-                context_out=output_text,
-                resume_token=_resume_token_for_pause(
+        if artifact_failure := files.failure:
+            if approval:
+                return TaskResult(
+                    task.task_id, "partial", output=receipt, error=artifact_failure,
+                    report_presentation={"fulfillment_satisfied": False, "approved_action_receipt": True},
+                    **files.receipt(),
+                )
+            if _task_requires_user_file_delivery(task):
+                repaired_artifact = await _retry_spreadsheet_after_remote_image_failure(
                     config,
-                    reason="approval_required",
-                    payload={"approval_id": pending_approval.get("approval_id")},
-                ),
-            )
-        artifact_failure = (
-            _artifact_delivery_failure_for_task(
-                config,
-                artifacts,
-                deliverable_artifacts,
-                tool_results=tool_results,
-                context_in=context_in,
-            )
-            if _task_requires_user_file_delivery(task)
-            else None
-        )
-        if artifact_failure:
-            repaired_artifact = await _retry_spreadsheet_after_remote_image_failure(
-                config,
-                tool_registry=tool_registry,
-                tool_results=tool_results,
-                progress_queue=progress_queue,
-            )
-            if repaired_artifact is not None:
-                return repaired_artifact
-            artifact_fallback = await _artifact_task_fallback_from_tool_evidence(
-                config,
-                tool_registry=tool_registry,
-                tool_results=tool_results,
-                progress_queue=progress_queue,
-            )
-            if artifact_fallback is not None:
-                return artifact_fallback
+                    tool_registry=tool_registry,
+                    tool_results=tool_results,
+                    progress_queue=progress_queue,
+                )
+                if repaired_artifact is not None:
+                    return repaired_artifact
+                artifact_fallback = await _artifact_task_fallback_from_tool_evidence(
+                    config,
+                    tool_registry=tool_registry,
+                    tool_results=tool_results,
+                    progress_queue=progress_queue,
+                )
+                if artifact_fallback is not None:
+                    return artifact_fallback
             return TaskResult(
                 task_id=task.task_id,
                 status="failure",
                 error=artifact_failure,
                 context_out=output_text,
             )
-        if deliverable_artifacts and _html_static_primary_content_required(task):
-            static_delivery_failure = _html_static_delivery_failure_for_paths(deliverable_artifacts)
-            if static_delivery_failure is not None:
-                return TaskResult(
-                    task_id=task.task_id,
-                    status="failure",
-                    error=static_delivery_failure,
-                    context_out=output_text,
-                )
-        artifact_verification_failure = _artifact_verification_failure_for_task(
-            config,
-            context_in=context_in,
-            output_text=output_text,
-            tool_results=tool_results,
-            deliverable_artifacts=deliverable_artifacts,
-        )
-        if artifact_verification_failure is not None:
-            return TaskResult(
-                task_id=task.task_id,
-                status="failure",
-                error=artifact_verification_failure,
-                context_out=output_text,
+        if _is_artifact_verifier_task(task):
+            return await asyncio.to_thread(
+                _verify_task_files, config, context_in=context_in, tool_results=tool_results, output_text=output_text
             )
-        verifier_success_output = _artifact_verification_success_output_for_task(
-            config,
-            context_in=context_in,
-        )
-        if verifier_success_output:
-            output_text = verifier_success_output
         context_out = _context_out_for_task(
             config,
             output_text=output_text,
             deliverable_artifacts=deliverable_artifacts,
             tool_results=tool_results,
+            records=records,
             context_in=context_in,
         )
         return TaskResult(
             task_id=task.task_id,
             status="success",
             output=output_text,
-            artifacts=deliverable_artifacts,
+            **files.receipt(),
             context_out=context_out,
+            report_presentation={"approved_action_receipt": True} if approval else {},
+        )
+
+    async def _invoke_fresh_agent(self, config, anthropic_client, tool_registry, policy_store,
+                                  progress_queue, tool_results, context_in, record_tool_result):
+        task = config.task
+        try:
+            from deepagents import create_deep_agent
+        except Exception as exc:  # pragma: no cover - depends on optional package
+            raise RuntimeError("Deep Agents backend requires the deepagents package") from exc
+
+        model = nullion_client_as_langchain_chat_model(anthropic_client)
+
+        system_prompt = _system_prompt_for_task(config, context_in=context_in, tool_registry=tool_registry)
+        tools = [
+            *nullion_tools_as_langchain_tools(
+                tool_registry,
+                allowed_tools=list(task.allowed_tools),
+                principal_id=task.principal_id,
+                cleanup_scope=task.task_id,
+                policy_store=policy_store,
+                tool_result_callback=record_tool_result,
+                tool_flow_context=_task_tool_flow_context(config),
+            ),
+            *_deep_agent_meta_tools(config, progress_queue=progress_queue),
+        ]
+        agent = create_deep_agent(
+            model=model,
+            tools=tools,
+            system_prompt=system_prompt,
+            skills=_deep_agent_external_skills_for_task(config),
+            subagents=_deep_agent_subagents_for_task(config),
+        )
+        payload = {"messages": [{"role": "user", "content": task.description}]}
+        skill_files = _deep_agent_skill_files_for_task(config)
+        if skill_files:
+            payload["files"] = skill_files
+        try:
+            return await _invoke_agent_with_heartbeat(
+                agent,
+                payload,
+                config=_deep_agent_graph_config(config),
+                progress_queue=progress_queue,
+                mini_agent_config=config,
             )
+        except Exception as exc:
+            if not _is_graph_recursion_limit(exc):
+                raise
+            await _emit_progress(
+                progress_queue,
+                config=config,
+                kind="progress_note",
+                message="Recovering final answer from verified tool evidence.",
+                data={"phase": "graph_limit_recovery"},
+            )
+            recovered = await _recover_interrupted_task(config, tool_registry, tool_results, progress_queue)
+            if recovered is not None:
+                return recovered
+            fallback_text = await _fallback_answer_from_tool_evidence(
+                config,
+                tool_results=tool_results,
+                model_client=anthropic_client,
+            )
+            return {"content": [{"type": "text", "text": fallback_text}]}
+        finally:
+            for tool in tools:
+                finish = getattr(getattr(tool, 'coroutine', None), '_nullion_code_mode_finish', None)
+                if callable(finish):
+                    finish()
 
 
 def _config_with_resolved_context_in(config: Any, context_bus: Any) -> Any:
@@ -640,23 +572,20 @@ def _completed_tool_results(tool_results: list[Any]) -> list[Any]:
     ]
 
 
-async def _persist_context_handoff_from_tool_evidence(
+async def _prepare_context_handoff(
     config: Any,
     *,
     tool_registry: Any,
     tool_results: list[Any],
     progress_queue: asyncio.Queue,
-) -> None:
+) -> list[dict[str, Any]]:
+    """Keep the typed records even without permission to persist a file."""
     task = getattr(config, "task", None)
-    if not getattr(task, "context_key_out", None):
-        return
-    if "file_write" not in _task_allowed_tool_names(task):
-        return
-    if _tool_results_include_durable_data_handoff(tool_results):
-        return
-    records = _browser_item_handoff_records_from_tool_results(tool_results)
-    if not records:
-        return
+    records = tool_records(tool_results, provenance=True)
+    if (not records or not getattr(task, "context_key_out", None)
+            or "file_write" not in _task_allowed_tool_names(task)
+            or _tool_results_include_durable_data_handoff(tool_results, roots=_handoff_roots(config, tool_registry))):
+        return records
     path = _context_handoff_path_for_task(task)
     payload = {
         "schema": _STRUCTURED_HANDOFF_SCHEMA,
@@ -696,63 +625,30 @@ async def _persist_context_handoff_from_tool_evidence(
             str(getattr(task, "task_id", "") or ""),
             str(getattr(result, "error", "") or ""),
         )
-
-
-def _tool_results_include_durable_data_handoff(tool_results: list[Any]) -> bool:
-    for item in _context_workspace_files_from_tool_results(tool_results):
-        if _workspace_file_has_parseable_handoff_records(item.get("path")):
-            return True
-    return False
-
-
-def _workspace_file_has_parseable_handoff_records(value: Any) -> bool:
-    path = _existing_file_path(value)
-    if path is None:
-        return False
-
-    def add_from_value(candidate: Any) -> bool:
-        for item in _browser_item_candidates_from_value(candidate):
-            if _normalized_browser_item_record(item) is not None:
-                return True
-        return False
-
-    return bool(_append_browser_item_records_from_file(path, add_from_value=add_from_value))
-
-
-def _browser_item_handoff_records_from_tool_results(
-    tool_results: list[Any],
-    *,
-    limit: int = 500,
-) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for result in tool_results or []:
-        status = str(getattr(result, "status", "") or "").strip().lower()
-        if status not in {"completed", "success", "succeeded"}:
-            continue
-        tool_name = str(getattr(result, "tool_name", "") or "").strip()
-        if tool_name not in {
-            "browser_extract_detail",
-            "browser_extract_items",
-            "browser_extract_text",
-            "browser_run_js",
-        }:
-            continue
-        for item in _browser_item_candidates_from_value(getattr(result, "output", None)):
-            normalized = _normalized_browser_item_record(item)
-            if normalized is None:
-                continue
-            signature = _browser_item_record_signature(normalized)
-            if signature in seen:
-                continue
-            seen.add(signature)
-            record = {"index": len(records) + 1, **normalized}
-            record["source_fields"] = item
-            record["source_tool"] = tool_name
-            records.append(record)
-            if len(records) >= limit:
-                return records
     return records
+
+
+def _handoff_roots(config, tool_registry=None) -> tuple[Path, ...]:
+    """Use only the same workspace and explicit filesystem grants as the task."""
+    principal = getattr(config.task, "principal_id", None)
+    grant = getattr(tool_registry, "filesystem_allowed_roots", None)
+    roots = workspace_file_roots_for_principal(principal, create=False) if principal else ()
+    from nullion.tools import _filesystem_roots_for_principal
+    allowed = _filesystem_roots_for_principal(principal, (grant() if callable(grant) else ()) or ())
+    return tuple(dict.fromkeys(Path(p).resolve() for p in (*roots, *(allowed or ()))))
+
+
+def _admitted_handoff_paths(files, roots):
+    # Filesystem descriptors may come from a different task or a page. Follow
+    # symlinks before comparing paths, and pass only the resolved path onward.
+    for item in files:
+        if (path := _existing_file_path(item.get("path"))) and any(path.is_relative_to(root) for root in roots):
+            yield path
+
+
+def _tool_results_include_durable_data_handoff(tool_results: list[Any], *, roots) -> bool:
+    files = _context_workspace_files_from_tool_results(tool_results)
+    return any(file_records(path, limit=1) for path in _admitted_handoff_paths(files, roots))
 
 
 def _context_handoff_path_for_task(task: Any) -> Path:
@@ -774,9 +670,11 @@ async def _artifact_task_fallback_from_tool_evidence(
         return None
     if "spreadsheet_create" not in _task_allowed_tool_names(config.task):
         return None
-    item_records = _browser_item_records_from_tool_results(tool_results)
-    if not item_records:
-        item_records = _browser_item_records_from_context(getattr(config, "context_in", None))
+    context = getattr(config, "context_in", None)
+    requested_rows = expected_rows(context)
+    item_records = _browser_item_records_from_context(
+        context, roots=_handoff_roots(config, tool_registry), observed=tool_records(tool_results),
+    )
     if not item_records:
         return None
     required_image_urls = _browser_item_media_urls(item_records)
@@ -854,36 +752,30 @@ async def _artifact_task_fallback_from_tool_evidence(
                     "output_path": str(output_path),
                 },
                 capsule_id=config.task.task_id,
-                flow_context=_task_tool_flow_context(config),
+                flow_context={**_task_tool_flow_context(config), "source_record_export": True},
             ),
     )
     tool_results.append(result)
     _emit_tool_progress(progress_queue, config=config, result=result)
     if str(getattr(result, "status", "") or "").lower() not in {"completed", "success", "succeeded"}:
         return None
-    artifacts = artifact_paths_from_tool_results([result])
-    artifacts = _relocate_external_artifact_paths_for_task(config, artifacts)
-    deliverable_artifacts = _deliverable_artifact_paths_for_task(config, artifacts)
-    if not deliverable_artifacts:
-        return None
-    media_failure = _artifact_fallback_media_delivery_failure(deliverable_artifacts, collected_image_urls)
-    if media_failure is not None:
-        return _artifact_fallback_failure_result(
-            config,
-            media_failure,
-            tool_results=tool_results,
-            context_in=getattr(config, "context_in", None),
-        )
-    content_obligations = {
-        "item_count": len(rows),
+    files = await asyncio.to_thread(_task_files, config, [result], obligations={
         "spreadsheet_row_floor": len(rows),
         "spreadsheet_row_contract": True,
-        "image_count": len(collected_image_urls),
-        "requires_media": bool(required_image_urls and collected_image_urls),
-    }
-    if _artifact_content_delivery_failure_for_obligations(deliverable_artifacts, content_obligations) is not None:
+        "required_media": len(collected_image_urls),
+        "requires_media": bool(collected_image_urls),
+    })
+    if files.failure:
+        return _artifact_fallback_failure_result(
+            config, files.failure, tool_results=tool_results, context_in=getattr(config, "context_in", None),
+        )
+    deliverable_artifacts = files.deliverable
+    if not deliverable_artifacts:
         return None
     output_text = _artifact_delivery_success_output_text(deliverable_artifacts)
+    short = bool(requested_rows and len(rows) < requested_rows)
+    if short:
+        output_text += f"\nPartial report — I included {len(rows)} of {requested_rows} requested rows."
     context_out = _context_out_for_task(
         config,
         output_text=output_text,
@@ -893,9 +785,10 @@ async def _artifact_task_fallback_from_tool_evidence(
     )
     return TaskResult(
         task_id=config.task.task_id,
-        status="success",
+        status="partial" if short else "success",
+        report_presentation={"fulfillment_satisfied": False} if short else {},
         output=output_text,
-        artifacts=deliverable_artifacts,
+        **files.receipt(),
         context_out=context_out,
     )
 
@@ -970,9 +863,8 @@ async def _retry_spreadsheet_after_remote_image_failure(
     _emit_tool_progress(progress_queue, config=config, result=retry_result)
     if str(getattr(retry_result, "status", "") or "").lower() not in {"completed", "success", "succeeded"}:
         return None
-    artifacts = artifact_paths_from_tool_results([retry_result])
-    artifacts = _relocate_external_artifact_paths_for_task(config, artifacts)
-    deliverable_artifacts = _deliverable_artifact_paths_for_task(config, artifacts)
+    files = await asyncio.to_thread(_task_files, config, [retry_result])
+    deliverable_artifacts = files.deliverable
     if not deliverable_artifacts:
         return None
     output_text = _artifact_delivery_success_output_text(deliverable_artifacts)
@@ -987,7 +879,7 @@ async def _retry_spreadsheet_after_remote_image_failure(
         task_id=config.task.task_id,
         status="success",
         output=output_text,
-        artifacts=deliverable_artifacts,
+        **files.receipt(),
         context_out=context_out,
     )
 
@@ -1158,18 +1050,18 @@ async def _context_task_fallback_from_tool_evidence(
     task = getattr(config, "task", None)
     if _task_requires_user_file_delivery(task):
         return None
-    if not getattr(task, "context_key_out", None):
+    if not (getattr(task, "context_key_out", None) or getattr(config, "has_dependent_consumer", False)):
         return None
     if not _completed_tool_results(tool_results):
         return None
-    await _persist_context_handoff_from_tool_evidence(
+    records = await _prepare_context_handoff(
         config,
         tool_registry=tool_registry,
         tool_results=tool_results,
         progress_queue=progress_queue,
     )
     workspace_files = _context_workspace_files_from_tool_results(tool_results)
-    if not workspace_files:
+    if not workspace_files and not records:
         return None
     output_text = _generic_tool_evidence_answer(config, _completed_tool_results(tool_results))
     context_out = _context_out_for_task(
@@ -1177,6 +1069,7 @@ async def _context_task_fallback_from_tool_evidence(
         output_text=output_text,
         deliverable_artifacts=[],
         tool_results=tool_results,
+        records=records,
         context_in=getattr(config, "context_in", None),
     )
     return TaskResult(
@@ -1210,763 +1103,9 @@ def _task_allowed_tool_names(task: Any) -> set[str]:
     return names
 
 
-def _browser_item_records_from_tool_results(tool_results: list[Any], *, limit: int = 250) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for result in tool_results or []:
-        status = str(getattr(result, "status", "") or "").strip().lower()
-        if status not in {"completed", "success", "succeeded"}:
-            continue
-        tool_name = str(getattr(result, "tool_name", "") or "").strip()
-        if tool_name not in {
-            "browser_extract_detail",
-            "browser_extract_items",
-            "browser_extract_text",
-            "browser_run_js",
-        }:
-            continue
-        for item in _browser_item_candidates_from_value(getattr(result, "output", None)):
-            record = _normalized_browser_item_record(item)
-            if record is None:
-                continue
-            signature = _browser_item_record_signature(record)
-            if signature in seen:
-                continue
-            seen.add(signature)
-            records.append(record)
-            if len(records) >= limit:
-                return records
-    return records
-
-
-def _browser_item_records_from_context(context_in: Any, *, limit: int = 250) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    seen_urls: set[str] = set()
-
-    def add_item(item: dict[str, Any]) -> bool:
-        record = _normalized_browser_item_record(item)
-        if record is None:
-            return False
-        url = str(record.get("url") or "").strip()
-        if url and url in seen_urls:
-            return False
-        signature = _browser_item_record_signature(record)
-        if signature in seen:
-            return False
-        seen.add(signature)
-        if url:
-            seen_urls.add(url)
-        records.append(record)
-        return len(records) >= limit
-
-    def add_from_value(value: Any) -> bool:
-        for item in _browser_item_candidates_from_value(value):
-            if add_item(item):
-                return True
-        return False
-
-    add_from_value(context_in)
-    direct_records = list(records)
-
-    file_record_sets: list[list[dict[str, Any]]] = []
-    for item in _context_workspace_files_from_context(context_in):
-        path = _existing_file_path(item.get("path"))
-        if path is None:
-            continue
-        file_records = _browser_item_records_from_file(path, limit=limit)
-        if file_records:
-            file_record_sets.append(file_records)
-    if file_record_sets:
-        best_file_records = _select_best_browser_item_record_set(file_record_sets)
-        if not direct_records or len(_exportable_browser_item_records(best_file_records)) > len(
-            _exportable_browser_item_records(direct_records)
-        ):
-            records = best_file_records
-        else:
-            records = direct_records
-    else:
-        records = direct_records
-    if records:
-        _enrich_browser_item_records_from_context_workspace_files(records, context_in)
-    return records
-
-
-def _enrich_browser_item_records_from_context_workspace_files(
-    records: list[dict[str, Any]],
-    context_in: Any,
-) -> None:
-    if not records:
-        return
-    records_by_url = {
-        str(record.get("url") or "").strip(): record
-        for record in records
-        if str(record.get("url") or "").strip()
-    }
-    if not records_by_url:
-        return
-    for source_record in _browser_item_records_from_context_workspace_files(context_in):
-        url = str(source_record.get("url") or "").strip()
-        target = records_by_url.get(url)
-        if target is None:
-            continue
-        _merge_browser_item_record_fields(target, source_record)
-
-
-def _browser_item_records_from_context_workspace_files(context_in: Any, *, limit: int = 500) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-
-    def add_item(item: dict[str, Any]) -> bool:
-        record = _normalized_browser_item_record(item)
-        if record is None:
-            return False
-        signature = _browser_item_record_signature(record)
-        if signature in seen:
-            return False
-        seen.add(signature)
-        records.append(record)
-        return len(records) >= limit
-
-    def add_from_value(value: Any) -> bool:
-        for item in _browser_item_candidates_from_value(value):
-            if add_item(item):
-                return True
-        return False
-
-    for item in _context_workspace_files_from_context(context_in):
-        path = _existing_file_path(item.get("path"))
-        if path is None:
-            continue
-        if _append_browser_item_records_from_file(path, add_from_value=add_from_value):
-            break
-    return records
-
-
-def _browser_item_records_from_file(path: Path, *, limit: int = 250) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-
-    def add_item(item: dict[str, Any]) -> bool:
-        record = _normalized_browser_item_record(item)
-        if record is None:
-            return False
-        signature = _browser_item_record_signature(record)
-        if signature in seen:
-            return False
-        seen.add(signature)
-        records.append(record)
-        return len(records) >= limit
-
-    def add_from_value(value: Any) -> bool:
-        for item in _browser_item_candidates_from_value(value):
-            if add_item(item):
-                return True
-        return False
-
-    _append_browser_item_records_from_file(path, add_from_value=add_from_value)
-    return records
-
-
-def _select_best_browser_item_record_set(record_sets: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    if not record_sets:
-        return []
-
-    def score(records: list[dict[str, Any]]) -> tuple[int, int, int, int]:
-        exportable = _exportable_browser_item_records(records)
-        with_url = sum(1 for record in exportable if str(record.get("url") or "").strip())
-        with_image = sum(1 for record in exportable if str(record.get("image_url") or "").strip())
-        return (len(exportable), with_url, with_image, len(records))
-
-    return max(record_sets, key=score)
-
-
-def _merge_browser_item_record_fields(target: dict[str, Any], source: dict[str, Any]) -> None:
-    for key in ("image_url", "source_text"):
-        if not str(target.get(key) or "").strip() and str(source.get(key) or "").strip():
-            target[key] = source[key]
-    target_extras = target.get("extra_fields")
-    if not isinstance(target_extras, dict):
-        target_extras = {}
-        target["extra_fields"] = target_extras
-    source_extras = source.get("extra_fields")
-    if isinstance(source_extras, dict):
-        for key, value in source_extras.items():
-            if key not in target_extras and str(value or "").strip():
-                target_extras[key] = value
-
-
-def _append_browser_item_records_from_file(path: Path, *, add_from_value) -> bool:  # noqa: ANN001
-    suffix = path.suffix.lower()
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return False
-    if suffix in {".json", ".txt"}:
-        if size > _STRUCTURED_HANDOFF_MAX_FILE_BYTES:
-            return False
-        try:
-            text = path.read_text(encoding="utf-8")
-            if suffix == ".json":
-                return bool(add_from_value(json.loads(text)))
-            return bool(add_from_value(text))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            logger.debug("Could not read structured text handoff file %s", path, exc_info=True)
-            return False
-    if suffix not in {".csv", ".tsv"}:
-        return False
-    delimiter = "\t" if suffix == ".tsv" else ","
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=delimiter)
-            for row in reader:
-                if add_from_value(row):
-                    return True
-    except (OSError, UnicodeDecodeError, csv.Error):
-        logger.debug("Could not read structured delimited handoff file %s", path, exc_info=True)
-    return False
-
-
-def _browser_item_candidates_from_value(value: Any, *, depth: int = 0) -> list[dict[str, Any]]:
-    if depth > 5:
-        return []
-    candidates: list[dict[str, Any]] = []
-    if isinstance(value, dict):
-        lowered = {str(key).strip().lower(): item for key, item in value.items()}
-        is_item_mapping = _looks_like_browser_item_mapping(lowered)
-        if is_item_mapping:
-            candidates.append(dict(value))
-        for key in (
-            "items",
-            "record",
-            "records",
-            "rows",
-            "data",
-            "output",
-            "result",
-            "summary",
-            "result_summary",
-            "payload",
-            "source_fields",
-            "sourcefields",
-            "fields",
-            "text",
-            "content",
-            "body",
-        ):
-            if is_item_mapping and key in {"source_fields", "sourcefields", "fields", "text", "content", "body"}:
-                continue
-            nested = lowered.get(key)
-            if nested is not None and nested is not value:
-                candidates.extend(_browser_item_candidates_from_value(nested, depth=depth + 1))
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            candidates.extend(_browser_item_candidates_from_value(item, depth=depth + 1))
-    elif isinstance(value, str):
-        parsed = _json_like_browser_value_from_text(value)
-        if parsed is not None:
-            candidates.extend(_browser_item_candidates_from_value(parsed, depth=depth + 1))
-        else:
-            candidates.extend(_markdown_table_records_from_text(value))
-    return candidates
-
-
-def _json_like_browser_value_from_text(value: str) -> Any | None:
-    text = value.strip()
-    if not text or len(text.encode("utf-8", errors="ignore")) > _STRUCTURED_HANDOFF_MAX_FILE_BYTES:
-        return None
-    if text.lower().startswith("pretty-print"):
-        text = "\n".join(text.splitlines()[1:]).strip()
-    starts = [index for index in (text.find("{"), text.find("[")) if index >= 0]
-    if starts:
-        text = text[min(starts) :].strip()
-    if not text.startswith(("{", "[")):
-        return None
-    decoder = json.JSONDecoder()
-    try:
-        parsed, _end = decoder.raw_decode(text)
-    except json.JSONDecodeError:
-        return None
-    return parsed
-
-
-def _markdown_table_records_from_text(value: str, *, limit: int = 500) -> list[dict[str, Any]]:
-    lines = [line.strip() for line in str(value or "").splitlines()]
-    records: list[dict[str, Any]] = []
-    index = 0
-    while index + 2 < len(lines):
-        header_line = lines[index]
-        separator_line = lines[index + 1]
-        if not _looks_like_markdown_table_separator(separator_line):
-            index += 1
-            continue
-        headers = _markdown_table_cells(header_line)
-        separators = _markdown_table_cells(separator_line)
-        if not headers or len(headers) < 2 or len(separators) < len(headers):
-            index += 1
-            continue
-        row_index = index + 2
-        while row_index < len(lines):
-            row_line = lines[row_index]
-            if not row_line or "|" not in row_line:
-                break
-            cells = _markdown_table_cells(row_line)
-            if not cells:
-                break
-            row: dict[str, Any] = {}
-            for column_index, header in enumerate(headers):
-                cell = cells[column_index] if column_index < len(cells) else ""
-                if header:
-                    row[header] = cell
-            if row:
-                records.append(row)
-                if len(records) >= limit:
-                    return records
-            row_index += 1
-        index = max(row_index, index + 1)
-    return records
-
-
-def _looks_like_markdown_table_separator(line: str) -> bool:
-    cells = _markdown_table_cells(line)
-    return len(cells) >= 2 and all(_MARKDOWN_TABLE_SEPARATOR_RE.match(cell.strip()) for cell in cells if cell.strip())
-
-
-def _markdown_table_cells(line: str) -> list[str]:
-    text = str(line or "").strip()
-    if "|" not in text:
-        return []
-    if text.startswith("|"):
-        text = text[1:]
-    if text.endswith("|"):
-        text = text[:-1]
-    return [_clean_markdown_table_cell(cell) for cell in text.split("|")]
-
-
-def _clean_markdown_table_cell(cell: str) -> str:
-    text = str(cell or "").strip()
-    link_match = re.fullmatch(r"\[([^\]]+)\]\((https?://[^)]+)\)", text)
-    if link_match:
-        return f"{link_match.group(1).strip()} {link_match.group(2).strip()}".strip()
-    return " ".join(text.replace("<br>", " ").replace("<br/>", " ").replace("<br />", " ").split())
-
-
-def _looks_like_browser_item_mapping(mapping: dict[str, Any]) -> bool:
-    markers = {
-        "title",
-        "name",
-        "url",
-        "href",
-        "link",
-        "image",
-        "image_url",
-        "imageurl",
-        "src",
-        "thumbnail",
-        "thumbnail_url",
-        "text",
-        "content",
-        "body",
-    }
-    if len(set(mapping).intersection(markers)) >= 2:
-        return True
-    if _looks_like_record_collection_envelope(mapping):
-        return False
-    return _mapping_has_url_value(mapping) and _mapping_has_non_url_scalar_value(mapping)
-
-
-def _looks_like_record_collection_envelope(mapping: dict[str, Any]) -> bool:
-    container_keys = {
-        "items",
-        "records",
-        "rows",
-        "data",
-        "output",
-        "result",
-        "payload",
-    }
-    for key, value in mapping.items():
-        normalized_key = str(key or "").strip().lower()
-        if normalized_key not in container_keys:
-            continue
-        if isinstance(value, (list, tuple, dict)):
-            return True
-    return False
-
-
-def _mapping_has_url_value(mapping: dict[str, Any]) -> bool:
-    return any(_direct_url_from_structured_field_value(value) for value in mapping.values())
-
-
-def _mapping_has_non_url_scalar_value(mapping: dict[str, Any]) -> bool:
-    for value in mapping.values():
-        text = _direct_text_from_structured_field_value(value)
-        if not text:
-            continue
-        if _URL_IN_TEXT_RE.fullmatch(text.strip()):
-            continue
-        return True
-    return False
-
-
-def _direct_url_from_structured_field_value(value: Any) -> str:
-    if isinstance(value, str):
-        text = value.strip()
-        if text.lower().startswith(("http://", "https://")):
-            return text
-        return ""
-    if isinstance(value, dict):
-        for nested_value in value.values():
-            if isinstance(nested_value, str):
-                text = nested_value.strip()
-                if text.lower().startswith(("http://", "https://")):
-                    return text
-    return ""
-
-
-def _direct_text_from_structured_field_value(value: Any) -> str:
-    if isinstance(value, (str, int, float, bool)):
-        return " ".join(str(value).split())[:1200]
-    if isinstance(value, dict):
-        for nested_value in value.values():
-            if isinstance(nested_value, (str, int, float, bool)):
-                text = " ".join(str(nested_value).split())[:1200]
-                if text:
-                    return text
-    return ""
-
-
-def _browser_item_record_signature(record: dict[str, Any]) -> tuple[str, str, str]:
-    url = str(record.get("url") or "").strip()
-    title_key = _normalized_record_signature_text(record.get("title"))
-    if url:
-        url_key = _normalized_url_signature_key(url)
-        if title_key:
-            tail_key = _normalized_url_tail_signature_key(url)
-            if tail_key:
-                return ("url-tail-title", tail_key, title_key)
-        return ("url", url_key or url, "")
-    return (
-        "record",
-        title_key,
-        str(record.get("image_url") or "").strip(),
-    )
-
-
-def _normalized_record_signature_text(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
-
-
-def _normalized_url_signature_key(url: str) -> str:
-    parsed = urlparse(str(url or "").strip())
-    if not parsed.scheme or not parsed.netloc:
-        return str(url or "").strip()
-    path = re.sub(r"/+", "/", parsed.path or "/").rstrip("/") or "/"
-    return f"{parsed.scheme.lower()}://{(parsed.netloc or '').lower()}{path}"
-
-
-def _normalized_url_tail_signature_key(url: str) -> str:
-    parsed = urlparse(str(url or "").strip())
-    if not parsed.netloc:
-        return ""
-    segments = [segment for segment in re.split(r"/+", parsed.path or "") if segment]
-    if not segments:
-        return ""
-    tail = segments[-1].strip().casefold()
-    if not tail:
-        return ""
-    return f"{(parsed.netloc or '').lower()}/{tail}"
-
-
-def _first_url_from_structured_values(mappings: list[dict[str, Any]], *, image_only: bool) -> str:
-    fallback = ""
-    for mapping in mappings:
-        for value in mapping.values():
-            url = _first_url_from_value(value, image_only=image_only)
-            if not url:
-                continue
-            if image_only or not _looks_like_image_url(url):
-                return url
-            if not fallback:
-                fallback = url
-    return fallback if image_only else ""
-
-
-def _first_url_from_value(value: Any, *, image_only: bool) -> str:
-    if isinstance(value, str):
-        match = _URL_IN_TEXT_RE.search(value.strip())
-        if not match:
-            return ""
-        url = match.group(0).rstrip(".,;:")
-        if image_only and not _looks_like_image_url(url):
-            return ""
-        return url
-    if isinstance(value, dict):
-        for nested_value in value.values():
-            url = _first_url_from_value(nested_value, image_only=image_only)
-            if url:
-                return url
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            url = _first_url_from_value(item, image_only=image_only)
-            if url:
-                return url
-    return ""
-
-
-def _first_non_url_text_from_structured_values(mappings: list[dict[str, Any]]) -> str:
-    fallback = ""
-    for mapping in mappings:
-        for value in mapping.values():
-            text = _extra_text_for_browser_item_field(value)
-            if not text or _URL_IN_TEXT_RE.fullmatch(text.strip()):
-                continue
-            if not fallback:
-                fallback = text
-            if any(character.isalpha() for character in text):
-                return text
-    return fallback
-
-
-def _normalized_browser_item_record(item: dict[str, Any]) -> dict[str, Any] | None:
-    source_mappings = _structured_source_field_mappings(item)
-    title = _first_text_field_from_mappings(
-        [*source_mappings, item],
-        ("title", "name", "label", "heading"),
-    )
-    url = _first_url_field_from_mappings(
-        [item, *source_mappings],
-        (
-            "url",
-            "href",
-            "link",
-            "canonical_url",
-            "canonicalUrl",
-        ),
-    )
-    if not url:
-        url = _first_url_from_structured_values([item, *source_mappings], image_only=False)
-    image_url = _first_url_field(
-        item,
-        ("image_url", "imageUrl", "image", "src", "thumbnail", "thumbnail_url", "thumbnailUrl", "featured_image"),
-        image_only=True,
-    )
-    if not image_url:
-        image_url = _first_url_field_from_mappings(
-            source_mappings,
-            ("image_url", "imageUrl", "image", "src", "thumbnail", "thumbnail_url", "thumbnailUrl", "featured_image"),
-            image_only=True,
-        )
-    if not image_url:
-        image_url = _first_url_from_structured_values([item, *source_mappings], image_only=True)
-    source_text = _first_text_field_from_mappings(
-        [item, *source_mappings],
-        ("text", "content", "body", "summary", "aria_label", "ariaLabel"),
-    )
-    extra_fields = _extra_browser_item_fields(item, source_mappings=source_mappings)
-    if not title:
-        title = _first_non_url_text_from_structured_values([item, *source_mappings])
-    if not any((title, url, image_url, source_text, extra_fields)):
-        return None
-    if not title:
-        title = url or source_text or "Item"
-    record = {
-        "title": title,
-        "url": url,
-        "image_url": image_url,
-        "source_text": source_text,
-    }
-    if extra_fields:
-        record["extra_fields"] = extra_fields
-    return record
-
-
-def _structured_source_field_mappings(item: dict[str, Any]) -> list[dict[str, Any]]:
-    mappings: list[dict[str, Any]] = []
-    for key in ("source_fields", "sourceFields", "fields"):
-        value = _case_insensitive_mapping_value(item, key)
-        if isinstance(value, dict):
-            mappings.append(dict(value))
-    return mappings
-
-
-def _first_text_field_from_mappings(mappings: list[dict[str, Any]], keys: tuple[str, ...]) -> str:
-    for mapping in mappings:
-        text = _first_text_field(mapping, keys)
-        if text:
-            return text
-    return ""
-
-
-def _first_url_field_from_mappings(
-    mappings: list[dict[str, Any]],
-    keys: tuple[str, ...],
-    *,
-    image_only: bool = False,
-) -> str:
-    for mapping in mappings:
-        url = _first_url_field(mapping, keys, image_only=image_only)
-        if url:
-            return url
-    return ""
-
-
-_BROWSER_ITEM_EXPORT_FIELD_KEYS = {
-    "index",
-    "title",
-    "name",
-    "label",
-    "heading",
-    "url",
-    "href",
-    "link",
-    "canonical_url",
-    "canonicalurl",
-    "image",
-    "image_url",
-    "imageurl",
-    "src",
-    "thumbnail",
-    "thumbnail_url",
-    "thumbnailurl",
-    "featured_image",
-    "body",
-    "content",
-    "text",
-    "aria_label",
-    "arialabel",
-    "source_fields",
-    "sourcefields",
-    "fields",
-    "source_tool",
-    "links",
-    "scripts",
-    "html",
-    "htmllen",
-}
-
-
-def _extra_browser_item_fields(item: dict[str, Any], *, source_mappings: list[dict[str, Any]]) -> dict[str, str]:
-    extras: dict[str, str] = {}
-    for mapping in [*source_mappings, item]:
-        for raw_key, value in mapping.items():
-            key = str(raw_key or "").strip()
-            if not key or key.startswith("_"):
-                continue
-            normalized_key = re.sub(r"[^a-z0-9]+", "", key.lower())
-            if normalized_key in _BROWSER_ITEM_EXPORT_FIELD_KEYS:
-                continue
-            text = _extra_text_for_browser_item_field(value)
-            if not text:
-                continue
-            label = _spreadsheet_label_for_structured_field(key)
-            if label and label not in extras:
-                extras[label] = text
-    return extras
-
-
-def _extra_text_for_browser_item_field(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, (str, int, float, bool)):
-        return " ".join(str(value).split())[:1200]
-    if isinstance(value, dict):
-        for key in ("text", "label", "value", "name", "title", "content"):
-            text = _extra_text_for_browser_item_field(_case_insensitive_mapping_value(value, key))
-            if text:
-                return text
-        return ""
-    if isinstance(value, (list, tuple)):
-        parts = [_extra_text_for_browser_item_field(item) for item in value[:4]]
-        return " ".join(part for part in parts if part)[:1200]
-    return ""
-
-
-def _spreadsheet_label_for_structured_field(key: str) -> str:
-    words = [word for word in re.split(r"[^A-Za-z0-9]+", key) if word]
-    if not words:
-        return ""
-    return " ".join(word[:1].upper() + word[1:] for word in words)[:80]
-
-
-def _first_text_field(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
-    for key in keys:
-        value = _case_insensitive_mapping_value(mapping, key)
-        text = _text_for_browser_item_field(value)
-        if text:
-            return text
-    return ""
-
-
-def _first_url_field(mapping: dict[str, Any], keys: tuple[str, ...], *, image_only: bool = False) -> str:
-    for key in keys:
-        value = _case_insensitive_mapping_value(mapping, key)
-        url = _url_for_browser_item_field(value, image_only=image_only, structured_image_field=image_only)
-        if url:
-            return url
-    return ""
-
-
-def _case_insensitive_mapping_value(mapping: dict[str, Any], key: str) -> Any:
-    if key in mapping:
-        return mapping[key]
-    key_lower = key.lower()
-    for existing_key, value in mapping.items():
-        if str(existing_key).strip().lower() == key_lower:
-            return value
-    return None
-
-
-def _text_for_browser_item_field(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, (str, int, float, bool)):
-        return " ".join(str(value).split())[:1200]
-    if isinstance(value, dict):
-        for key in ("text", "label", "value", "name", "title", "content"):
-            text = _text_for_browser_item_field(_case_insensitive_mapping_value(value, key))
-            if text:
-                return text
-    if isinstance(value, (list, tuple)):
-        parts = [_text_for_browser_item_field(item) for item in value[:4]]
-        return " ".join(part for part in parts if part)[:1200]
-    return ""
-
-
-def _url_for_browser_item_field(value: Any, *, image_only: bool, structured_image_field: bool = False) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        text = value.strip()
-        if not text.lower().startswith(("http://", "https://")):
-            return ""
-        if image_only and not structured_image_field and not _looks_like_image_url(text):
-            return ""
-        return text
-    if isinstance(value, dict):
-        for key in ("url", "href", "src", "source_url", "final_url"):
-            url = _url_for_browser_item_field(
-                _case_insensitive_mapping_value(value, key),
-                image_only=image_only,
-                structured_image_field=True if image_only else structured_image_field,
-            )
-            if url:
-                return url
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            url = _url_for_browser_item_field(
-                item,
-                image_only=image_only,
-                structured_image_field=structured_image_field,
-            )
-            if url:
-                return url
-    return ""
-
-
-def _looks_like_image_url(url: str) -> bool:
-    lower = url.split("?", 1)[0].split("#", 1)[0].lower()
-    return lower.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif")) or "/image" in lower or "/img" in lower
+def _browser_item_records_from_context(context_in: Any, *, roots=(), observed=(), limit=None) -> list[dict[str, Any]]:
+    files = _context_workspace_files_from_context(context_in)
+    return context_records(context_in, _admitted_handoff_paths(files, roots), limit=limit, observed=observed)
 
 
 async def _collect_browser_item_images(
@@ -1977,13 +1116,7 @@ async def _collect_browser_item_images(
     item_records: list[dict[str, Any]],
     progress_queue: asyncio.Queue,
 ) -> dict[str, str]:
-    image_urls = list(
-        dict.fromkeys(
-            str(record.get("image_url") or "").strip()
-            for record in item_records
-            if str(record.get("image_url") or "").strip()
-        )
-    )
+    image_urls = _browser_item_media_urls(item_records)
     if not image_urls:
         return {}
     paths_by_url: dict[str, str] = {}
@@ -2035,30 +1168,10 @@ def _browser_item_media_urls(item_records: list[dict[str, Any]]) -> list[str]:
     return list(
         dict.fromkeys(
             str(record.get("image_url") or "").strip()
-            for record in _exportable_browser_item_records(item_records)
+            for record in item_records
             if str(record.get("image_url") or "").strip()
         )
     )
-
-
-def _artifact_fallback_media_delivery_failure(paths: list[str], required_image_urls: list[str]) -> str | None:
-    if not required_image_urls:
-        return None
-    required_count = len(required_image_urls)
-    for raw_path in paths:
-        path = Path(str(raw_path or ""))
-        if path.suffix.lower() not in {".xlsx", ".xlsm"}:
-            continue
-        summary = _xlsx_artifact_content_summary(path)
-        if summary is None:
-            return f"The spreadsheet artifact could not be inspected as a valid workbook: {path.name}."
-        media_count = int(summary.get("nontrivial_media") or summary.get("media") or 0)
-        if media_count < required_count:
-            return (
-                "The spreadsheet artifact is missing embedded media from structured source rows. "
-                f"Expected {required_count} image item(s); found {media_count}."
-            )
-    return None
 
 
 def _spreadsheet_rows_from_browser_item_records(
@@ -2067,8 +1180,7 @@ def _spreadsheet_rows_from_browser_item_records(
     image_paths_by_url: dict[str, str],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    export_records = _exportable_browser_item_records(item_records)
-    for index, record in enumerate(export_records, start=1):
+    for index, record in enumerate(item_records, start=1):
         title = str(record.get("title") or "").strip() or f"Item {index}"
         url = str(record.get("url") or "").strip()
         row: dict[str, Any] = {
@@ -2084,27 +1196,11 @@ def _spreadsheet_rows_from_browser_item_records(
         extra_fields = record.get("extra_fields")
         if isinstance(extra_fields, dict):
             for key, value in extra_fields.items():
-                label = _spreadsheet_label_for_structured_field(str(key))
+                label = column_label(str(key))
                 if label and label not in row:
                     row[label] = str(value or "").strip()
         rows.append(row)
     return rows
-
-
-def _exportable_browser_item_records(item_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    records = [record for record in item_records if isinstance(record, dict)]
-    rich_records = [record for record in records if _browser_item_record_has_rich_export_value(record)]
-    return rich_records or records
-
-
-def _browser_item_record_has_rich_export_value(record: dict[str, Any]) -> bool:
-    if any(
-        str(record.get(key) or "").strip()
-        for key in ("image_url", "source_text")
-    ):
-        return True
-    extra_fields = record.get("extra_fields")
-    return isinstance(extra_fields, dict) and any(str(value or "").strip() for value in extra_fields.values())
 
 
 def _spreadsheet_columns_from_browser_item_rows(rows: list[dict[str, Any]]) -> list[str]:
@@ -2233,7 +1329,9 @@ def _system_prompt_for_task(config, *, context_in: Any, tool_registry: Any = Non
     )
     if context_in is not None:
         context_label = task.context_key_in or "dependency_context"
-        prompt += f"\n\nContext input ({context_label}):\n{context_in}"
+        from nullion.structured_handoff import prompt_preview
+
+        prompt += f"\n\nContext input ({context_label}):\n{prompt_preview(context_in)}"
     expected_artifacts = _expected_artifact_paths_from_context(config, context_in=context_in)
     if expected_artifacts and _is_artifact_verifier_task(task):
         prompt += (
@@ -2297,81 +1395,70 @@ def _artifact_root_for_prompt(task) -> str:
         return "the current workspace artifacts directory"
 
 
-def _deliverable_artifact_paths_for_task(config, artifact_paths: list[str]) -> list[str]:
-    if not artifact_paths:
-        return []
+class _TaskFiles(NamedTuple):
+    digests: dict[str, str]
+    rejected: list[str]
+    failure: str | None = None
+
+    @property
+    def deliverable(self):
+        return list(self.digests)
+
+    def receipt(self):
+        return dict(artifacts=self.deliverable, artifact_digests=self.digests, rejected_artifacts=self.rejected)
+
+
+def _checked_files(task, digests, obligations):
+    """Check each selected file independently. Preserve the original byte identity."""
+    from nullion.artifact_validation import permits_script_rendering, validate_artifact_paths
+
+    accepted = {}
+    failure = None
+    for path, digest in digests.items():
+        issues = validate_artifact_paths([path], allow_scripts=permits_script_rendering(task)).issues
+        reason = (issues[0].message if issues else
+                  obligations and _artifact_content_delivery_failure_for_obligations([path], obligations))
+        if reason:
+            failure = failure or reason
+        else:
+            accepted[path] = digest
+    return accepted, failure
+
+
+def _task_files(config, tool_results, *, obligations=None):
+    """One publication contract for a completed, interrupted or resumed producer."""
+    from nullion.artifact_lifecycle import identity, publication_file_digests
+    from nullion.artifacts import is_unrequested_internal_sidecar_artifact
+
     task = config.task
-    if getattr(task, "context_key_out", None) and not _task_requires_user_file_delivery(task):
-        return []
-    try:
-        artifact_root = artifact_root_for_principal(task.principal_id)
-    except Exception:
-        logger.debug("Could not resolve artifact root for mini-agent artifact validation", exc_info=True)
-        return list(dict.fromkeys(artifact_paths))
-    deliverable: list[str] = []
-    for raw_path in artifact_paths:
-        try:
-            descriptor = artifact_descriptor_for_path(Path(raw_path), artifact_root=artifact_root)
-        except Exception:
-            descriptor = None
-        if descriptor is not None:
-            deliverable.append(descriptor.path)
-    return list(dict.fromkeys(deliverable))
-
-
-def _required_artifact_extension_for_task(task: Any) -> str | None:
-    metadata = getattr(task, "metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    raw_value = str(metadata.get("required_artifact_kind") or "").strip().lower()
-    if not raw_value:
-        output = getattr(task, "output", None)
-        raw_value = str(getattr(output, "artifact_kind", "") or "").strip().lower()
-    if not raw_value:
-        return None
-    raw_value = raw_value.removeprefix(".")
-    if raw_value == "spreadsheet":
-        return None
-    return f".{raw_value}"
-
-
-def _artifact_paths_matching_required_extension(paths: Iterable[str], task: Any) -> list[str]:
-    required_extension = _required_artifact_extension_for_task(task)
-    cleaned = [str(path) for path in paths if str(path or "").strip()]
-    if required_extension is None:
-        return list(dict.fromkeys(cleaned))
-    return list(
-        dict.fromkeys(
-            path
-            for path in cleaned
-            if Path(path).suffix.lower() == required_extension
-        )
-    )
-
-
-def _artifact_contract_failure_for_task_result(task: Any, result: TaskResult) -> str | None:
-    if getattr(result, "status", None) != "success":
-        return None
-    if not _task_requires_user_file_delivery(task):
-        return None
-    required_extension = _required_artifact_extension_for_task(task)
-    if required_extension is None:
-        return None
-    candidate_paths: list[str] = []
-    candidate_paths.extend(str(path) for path in (getattr(result, "artifacts", None) or ()) if str(path or "").strip())
-    candidate_paths.extend(_artifact_path_candidates_from_value(getattr(result, "context_out", None)))
-    candidate_paths.extend(_artifact_path_candidates_from_value(getattr(result, "output", None)))
-    try:
-        artifact_root = artifact_root_for_principal(task.principal_id)
-    except Exception:
-        artifact_root = None
-    if artifact_root is not None:
-        candidate_paths = _normalize_artifact_path_candidates(candidate_paths, artifact_root=artifact_root)
-    else:
-        candidate_paths = list(dict.fromkeys(candidate_paths))
-    if _artifact_paths_matching_required_extension(candidate_paths, task):
-        return None
-    observed = ", ".join(Path(path).name for path in candidate_paths[:4]) or "no downloadable artifact"
-    return f"The task did not produce the required {required_extension} artifact. Observed {observed}."
+    required = _task_requires_user_file_delivery(task)
+    if (getattr(task, "context_key_out", None) and not required) or _is_artifact_verifier_task(task):
+        return _TaskFiles({}, [])
+    extension = required_task_extension(task)
+    requested = (extension,) if extension else ()
+    paths = [p for p in artifact_paths_from_tool_results(tool_results, required_extensions=requested)
+             if not is_unrequested_internal_sidecar_artifact(p, requested_extensions=requested)]
+    expected = matching_task_artifacts(paths, task)
+    if not expected:
+        return _TaskFiles({}, [], _missing_artifact_reason(task, paths) if required else None)
+    media = {*artifact_media_required_extensions(tool_results),
+             *_task_tool_flow_context(config)["required_embedded_media_extensions"]} if required else set()
+    allowed = selected_media_paths(tool_results, expected, required_extensions=requested) if media else ()
+    eligible = {identity(p) for p in expected if Path(p).suffix.lower() not in media or str(p) in allowed}
+    if not eligible:
+        return _TaskFiles({}, expected, "The artifact still requires embedded image/screenshot media.")
+    verified = publication_file_digests(paths, tool_results)
+    # Preserve relative resources of a linked bundle, while only publishing
+    # the selected files in the requested format.
+    exported = _export_task_files(config, verified)
+    selected = {exported[key]: digest for key, digest in verified.items() if key in eligible and key in exported}
+    if required and selected and obligations is None and getattr(config, "context_in", None):
+        obligations = _artifact_content_obligations_from_context(config.context_in, roots=_handoff_roots(config))
+    accepted, reason = _checked_files(task, selected, obligations)
+    rejected = [path for path in expected if exported.get(identity(path)) not in accepted]
+    if not accepted and required and not reason:
+        reason = "The selected file was missing, empty or changed before delivery."
+    return _TaskFiles(accepted, rejected, reason if not accepted else None)
 
 
 def _context_out_for_task(
@@ -2381,6 +1468,7 @@ def _context_out_for_task(
     deliverable_artifacts: list[str],
     tool_results: list[Any] | None = None,
     context_in: Any = None,
+    records: list[dict[str, Any]] | None = None,
 ) -> object:
     """Publish artifact identity as typed context so dependent tasks stay bound.
 
@@ -2390,23 +1478,26 @@ def _context_out_for_task(
     tasks can verify the exact current-run path without parsing prose.
     """
 
-    workspace_files = _dedupe_context_workspace_files(
+    workspace_files = unique_workspace_files(
         [
             *_context_workspace_files_from_context(context_in),
             *_context_workspace_files_from_tool_results(tool_results),
         ]
     )
-    if not deliverable_artifacts:
-        if workspace_files:
-            return {
-                "output": output_text,
-                "workspace_files": workspace_files,
-                "workspace_file_paths": [str(item.get("path")) for item in workspace_files if item.get("path")],
-                "source_task_id": getattr(config.task, "task_id", None),
-                "source_group_id": getattr(config.task, "group_id", None),
-            }
-        return output_text
     task = config.task
+    if not (workspace_files or deliverable_artifacts or records):
+        return output_text
+    payload = {
+        "output": output_text,
+        "workspace_files": workspace_files,
+        "workspace_file_paths": [str(item["path"]) for item in workspace_files if item.get("path")],
+        "source_task_id": getattr(task, "task_id", None),
+        "source_group_id": getattr(task, "group_id", None),
+    }
+    if records:
+        payload.update(records=records, record_count=len(records))
+    if not deliverable_artifacts:
+        return payload
     try:
         artifact_root = artifact_root_for_principal(task.principal_id)
     except Exception:
@@ -2424,15 +1515,9 @@ def _context_out_for_task(
             descriptors.append(descriptor.to_dict())
         else:
             descriptors.append({"path": str(raw_path), "name": Path(str(raw_path)).name})
-    return {
-        "output": output_text,
-        "artifact_paths": [str(item.get("path")) for item in descriptors if item.get("path")],
-        "artifacts": descriptors,
-        "workspace_files": workspace_files,
-        "workspace_file_paths": [str(item.get("path")) for item in workspace_files if item.get("path")],
-        "source_task_id": getattr(task, "task_id", None),
-        "source_group_id": getattr(task, "group_id", None),
-    }
+    payload.update(artifact_paths=[str(item["path"]) for item in descriptors if item.get("path")],
+                   artifacts=descriptors)
+    return payload
 
 
 def _context_workspace_files_from_context(context_in: Any) -> list[dict[str, object]]:
@@ -2470,6 +1555,9 @@ def _context_workspace_files_from_tool_results(tool_results: list[Any] | None) -
         tool_name = str(getattr(result, "tool_name", "") or "")
         output = getattr(result, "output", None)
         if not isinstance(output, dict):
+            continue
+        # Discovery lists are not selected inputs or created artifacts.
+        if output.get("is_directory") or output.get("type") == "directory" or tool_name == "file_search":
             continue
         entries = output.get("entries")
         if isinstance(entries, list):
@@ -2534,20 +1622,6 @@ def _existing_file_path(value: Any) -> Path | None:
     return None
 
 
-def _dedupe_context_workspace_files(files: list[dict[str, object]], *, limit: int = 200) -> list[dict[str, object]]:
-    deduped: list[dict[str, object]] = []
-    seen: set[str] = set()
-    for item in files:
-        path = str(item.get("path") or "").strip()
-        if not path or path in seen:
-            continue
-        seen.add(path)
-        deduped.append(item)
-        if len(deduped) >= limit:
-            break
-    return deduped
-
-
 def _is_artifact_verifier_task(task: Any) -> bool:
     metadata = getattr(task, "metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
@@ -2584,90 +1658,60 @@ def _task_requires_static_html_delivery(task: Any) -> bool:
     return platform in {"telegram", "slack", "discord", "unknown"}
 
 
-def _html_static_primary_content_required(task: Any) -> bool:
-    metadata = getattr(task, "metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    contract = _delivery_contract_metadata_for_task(task)
-    if "requires_static_primary_content" in contract:
-        return bool(contract.get("requires_static_primary_content"))
-    if _task_requires_static_html_delivery(task):
-        return True
-    artifact_kind = str(metadata.get("required_artifact_kind") or "").strip().lower().removeprefix(".")
-    if artifact_kind != "html":
-        return False
-    finish = getattr(task, "finish", None)
-    output = getattr(task, "output", None)
-    return bool(
-        getattr(finish, "requires_artifact_delivery", False)
-        or getattr(output, "artifact_kind", None)
-        or metadata.get("requires_artifact_delivery")
-        or metadata.get("required_artifact_kind")
-    )
+def _verify_task_files(config, *, context_in, tool_results, output_text="") -> TaskResult:
+    """Verify only the bytes identified by this producer and this read."""
+    from nullion.artifact_lifecycle import publication_file_digests
 
-
-def _artifact_verification_failure_for_task(
-    config,
-    *,
-    context_in: Any,
-    output_text: str,
-    tool_results: list[Any],
-    deliverable_artifacts: list[str],
-) -> str | None:
     task = config.task
-    if not _is_artifact_verifier_task(task):
-        return None
-    expected_paths = _expected_artifact_paths_from_context(config, context_in=context_in)
-    if not expected_paths:
-        return None
-    observed_paths = _observed_artifact_paths_for_verification(
-        config,
-        output_text=output_text,
+    task_id = getattr(task, "task_id", "")
+    automatic = (task.metadata or {}).get("local_artifact_step")
+    if (task.metadata or {}).get("artifact_role") == "deliver_receipt":
+        # Only the aggregator can announce delivery. This step forwards the
+        # preceding check without another model call or another file search.
+        checks = context_in.get("dependencies", ()) if isinstance(context_in, dict) else ()
+        paths = [path for row in checks if isinstance(row, dict) and row.get("status") == "success"
+                 for path in row.get("verified_artifact_digests", {})]
+        if not paths:
+            return TaskResult(task_id, "failure", error="No checked files were ready for delivery.")
+        return TaskResult(task_id, "success", output="Ready for delivery: " + ", ".join(Path(p).name for p in paths))
+
+    expected = _expected_artifact_paths_from_context(config, context_in=context_in)
+    matching = matching_task_artifacts(expected, task)
+    if not matching:
+        observed = ", ".join(Path(path).name for path in expected[:4]) or "no current-run artifact path"
+        required = required_task_extension(task) or "file"
+        return TaskResult(task_id, "failure", error=(
+            f"The upstream artifact context did not contain the required {required} artifact. Observed {observed}."
+        ))
+    observed = matching
+    if not automatic and _artifact_verifier_has_observation_tools(task):
+        observed = _normalize_artifact_path_candidates(
+            [row.output["path"] for row in tool_results
+             if row.status == "completed" and row.tool_name == "file_read"
+             and isinstance(row.output, dict) and isinstance(row.output.get("path"), str)
+             and not tool_output_failed(row.output)],
+            artifact_root=artifact_root_for_principal(task.principal_id),
+        )
+    selected = [path for path in matching if path in observed]
+    if not selected:
+        observed_names = ", ".join(Path(path).name for path in observed[:4]) or "no current-run artifact path"
+        expected_names = ", ".join(Path(path).name for path in matching[:4])
+        return TaskResult(task_id, "failure", error=(
+            "The verifier did not validate the current-run artifact from dependency context. "
+            f"Expected {expected_names}; observed {observed_names}."
+        ))
+    obligations = _artifact_content_obligations_from_context(context_in, roots=_handoff_roots(config))
+    checked, failure = _checked_files(task, publication_file_digests(selected, ()), obligations)
+    if not checked:
+        return TaskResult(task_id, "failure", error=failure or "No valid current-run artifact was available.")
+    if automatic or not _artifact_verifier_has_observation_tools(task) or not output_text or len(checked) != len(matching):
+        label = "artifact" if len(checked) == 1 else "artifacts"
+        output_text = f"Verified current-run {label}: " + ", ".join(Path(path).name for path in checked)
+    context_out = _context_out_for_task(
+        config, output_text=output_text, deliverable_artifacts=list(checked), context_in=context_in,
         tool_results=tool_results,
-        deliverable_artifacts=deliverable_artifacts,
     )
-    required_extension = _required_artifact_extension_for_task(task)
-    if required_extension is not None:
-        expected_matching_paths = _artifact_paths_matching_required_extension(expected_paths, task)
-        if not expected_matching_paths:
-            observed_expected = ", ".join(Path(path).name for path in expected_paths[:4]) or "no current-run artifact path"
-            return (
-                f"The upstream artifact context did not contain the required {required_extension} artifact. "
-                f"Observed {observed_expected}."
-            )
-        expected_paths = expected_matching_paths
-        observed_paths = _artifact_paths_matching_required_extension(observed_paths, task)
-    if not observed_paths and not _artifact_verifier_has_observation_tools(task):
-        if _html_static_primary_content_required(task):
-            static_delivery_failure = _html_static_delivery_failure_for_paths(expected_paths)
-            if static_delivery_failure is not None:
-                return static_delivery_failure
-        content_failure = _artifact_content_delivery_failure_for_context(expected_paths, context_in)
-        if content_failure is not None:
-            return content_failure
-        return None
-    matched_expected_paths = [path for path in expected_paths if path in observed_paths]
-    if matched_expected_paths:
-        if _html_static_primary_content_required(task):
-            static_delivery_failure = _html_static_delivery_failure_for_paths(matched_expected_paths)
-            if static_delivery_failure is not None:
-                return static_delivery_failure
-        content_failure = _artifact_content_delivery_failure_for_context(matched_expected_paths, context_in)
-        if content_failure is not None:
-            return content_failure
-        return None
-    observed_text = ", ".join(Path(path).name for path in observed_paths[:4]) or "no current-run artifact path"
-    expected_text = ", ".join(Path(path).name for path in expected_paths[:4])
-    return (
-        "The verifier did not validate the current-run artifact from dependency context. "
-        f"Expected {expected_text}; observed {observed_text}."
-    )
-
-
-def _artifact_content_delivery_failure_for_context(paths: list[str], context_in: Any) -> str | None:
-    obligations = _artifact_content_obligations_from_context(context_in)
-    if obligations is None:
-        return None
-    return _artifact_content_delivery_failure_for_obligations(paths, obligations)
+    return TaskResult(task_id, "success", output=output_text, context_out=context_out, artifact_digests=checked)
 
 
 def _artifact_content_delivery_failure_for_obligations(
@@ -2689,12 +1733,12 @@ def _artifact_content_delivery_failure_for_obligations(
     return None
 
 
-def _artifact_content_obligations_from_context(context_in: Any) -> dict[str, int | bool] | None:
-    item_records = _exportable_browser_item_records(_browser_item_records_from_context(context_in))
-    if not item_records:
+def _artifact_content_obligations_from_context(context_in: Any, *, roots=()) -> dict[str, int | bool] | None:
+    item_records = _browser_item_records_from_context(context_in, roots=roots)
+    row_count_contract = expected_rows(context_in)
+    if not item_records and not row_count_contract:
         return None
     image_count = sum(1 for record in item_records if str(record.get("image_url") or "").strip())
-    row_count_contract = _structured_row_count_contract_from_context(context_in)
     return {
         "item_count": len(item_records),
         "spreadsheet_row_floor": row_count_contract or 1,
@@ -2702,42 +1746,6 @@ def _artifact_content_obligations_from_context(context_in: Any) -> dict[str, int
         "image_count": image_count,
         "requires_media": image_count > 0,
     }
-
-
-def _structured_row_count_contract_from_context(context_in: Any) -> int | None:
-    if not isinstance(context_in, dict):
-        return None
-    for key in (
-        "expected_rows",
-        "expected_row_count",
-        "required_rows",
-        "required_row_count",
-        "artifact_row_count",
-    ):
-        value = context_in.get(key)
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, int) and value > 0:
-            return value
-    artifacts = context_in.get("artifacts")
-    if isinstance(artifacts, list):
-        for artifact in artifacts:
-            if not isinstance(artifact, dict):
-                continue
-            for key in ("expected_rows", "expected_row_count", "row_count", "data_rows"):
-                value = artifact.get(key)
-                if isinstance(value, bool):
-                    continue
-                if isinstance(value, int) and value > 0:
-                    return value
-    for key in ("output", "result", "summary", "result_summary", "content", "body", "text"):
-        value = context_in.get(key)
-        if not isinstance(value, str):
-            continue
-        count = len(_markdown_table_records_from_text(value))
-        if count > 0:
-            return count
-    return None
 
 
 def _artifact_content_failure_for_summary(
@@ -2764,7 +1772,7 @@ def _artifact_content_failure_for_summary(
             return "The PDF artifact is too small to contain the requested content."
     if bool(obligations.get("requires_media")):
         media_count = int(summary.get("nontrivial_media") or summary.get("media_refs") or 0)
-        required_images = max(1, min(int(obligations.get("image_count") or 0), 10))
+        required_images = int(obligations.get("required_media") or max(1, min(int(obligations.get("image_count") or 0), 10)))
         if media_count < required_images:
             return (
                 f"The {kind} artifact is missing embedded or referenced image media from the collected handoff. "
@@ -2788,166 +1796,146 @@ def _artifact_content_summary_for_path(path: Path) -> dict[str, int | bool | str
     return None
 
 
+@contextmanager
+def _office_artifact_source(path: Path, media_prefix: str):
+    with path.open("rb") as source:
+        with zipfile.ZipFile(source) as package:
+            members = package.infolist()
+            if sum(member.file_size for member in members) > 64 * 1024 * 1024:
+                raise ValueError("Office members exceed the bounded document inspection size")
+            media_sizes = [member.file_size for member in members
+                           if member.filename.startswith(media_prefix) and not member.is_dir()]
+        source.seek(0)
+        yield source, {"media": len(media_sizes), "nontrivial_media": sum(size >= 512 for size in media_sizes)}
+
+
 def _xlsx_artifact_content_summary(path: Path) -> dict[str, int | str] | None:
+    from lxml.etree import LxmlError
+    from openpyxl import load_workbook
+    from openpyxl.utils.exceptions import InvalidFileException
+
     try:
-        with zipfile.ZipFile(path) as workbook:
-            names = workbook.namelist()
-            media_sizes = [
-                info.file_size
-                for info in workbook.infolist()
-                if info.filename.startswith("xl/media/") and not info.is_dir()
-            ]
-            worksheet_names = [
-                name
-                for name in names
-                if name.startswith("xl/worksheets/") and name.endswith(".xml")
-            ]
-            data_rows = 0
-            for worksheet_name in worksheet_names:
-                try:
-                    root = ET.fromstring(workbook.read(worksheet_name))
-                except ET.ParseError:
-                    continue
-                for row in root.iter():
-                    if _xml_local_name(row.tag) != "row":
-                        continue
-                    row_index = _positive_int(row.attrib.get("r"))
-                    if row_index == 1:
-                        continue
-                    if _xlsx_row_has_value(row):
-                        data_rows += 1
-            return {
-                "kind": "spreadsheet",
-                "data_rows": data_rows,
-                "text_units": data_rows,
-                "media": len(media_sizes),
-                "nontrivial_media": sum(1 for size in media_sizes if size >= 512),
-            }
-    except (OSError, zipfile.BadZipFile):
+        with _office_artifact_source(path, "xl/media/") as (source, media):
+            workbook = load_workbook(source, read_only=True, keep_links=False)
+            try:
+                data_rows = 0
+                for worksheet in workbook.worksheets:
+                    worksheet.reset_dimensions()
+                    data_rows += sum(any(value is not None and str(value).strip() for value in row)
+                                     for row in worksheet.iter_rows(min_row=2, values_only=True))
+            finally:
+                workbook.close()
+        return {"kind": "spreadsheet", "data_rows": data_rows, "text_units": data_rows, **media}
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, InvalidFileException, LxmlError):
         return None
 
 
 def _docx_artifact_content_summary(path: Path) -> dict[str, int | str] | None:
+    from docx import Document
+    from docx.table import Table
+    from lxml.etree import LxmlError
+
+    def block_text(container):
+        for item in container.iter_inner_content():
+            if isinstance(item, Table):
+                for row in item.rows:
+                    for cell in row.cells:
+                        yield from block_text(cell)
+            else:
+                yield item.text
+
     try:
-        with zipfile.ZipFile(path) as package:
-            text_units, text_chars = _openxml_text_summary(
-                package,
-                [name for name in package.namelist() if name.startswith("word/") and name.endswith(".xml")],
-            )
-            media_sizes = [
-                info.file_size
-                for info in package.infolist()
-                if info.filename.startswith("word/media/") and not info.is_dir()
-            ]
-            return {
-                "kind": "document",
-                "text_units": text_units,
-                "text_chars": text_chars,
-                "media": len(media_sizes),
-                "nontrivial_media": sum(1 for size in media_sizes if size >= 512),
-            }
-    except (OSError, zipfile.BadZipFile):
+        with _office_artifact_source(path, "word/media/") as (source, media):
+            units = [value.strip() for value in block_text(Document(source)) if value.strip()]
+        return {"kind": "document", "text_units": len(units), "text_chars": sum(map(len, units)), **media}
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, LxmlError):
         return None
 
 
 def _pptx_artifact_content_summary(path: Path) -> dict[str, int | str] | None:
+    from lxml.etree import LxmlError
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    def shape_text(shapes):
+        for shape in shapes:
+            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                yield from shape_text(shape.shapes)
+            elif shape.has_table:
+                yield from (cell.text for cell in shape.table.iter_cells() if not cell.is_spanned)
+            elif shape.has_text_frame:
+                yield shape.text_frame.text
+
     try:
-        with zipfile.ZipFile(path) as package:
-            slide_names = [
-                name
-                for name in package.namelist()
-                if name.startswith("ppt/slides/") and name.endswith(".xml")
-            ]
-            text_units, text_chars = _openxml_text_summary(package, slide_names)
-            media_sizes = [
-                info.file_size
-                for info in package.infolist()
-                if info.filename.startswith("ppt/media/") and not info.is_dir()
-            ]
-            return {
-                "kind": "presentation",
-                "slides": len(slide_names),
-                "text_units": text_units,
-                "text_chars": text_chars,
-                "media": len(media_sizes),
-                "nontrivial_media": sum(1 for size in media_sizes if size >= 512),
-            }
-    except (OSError, zipfile.BadZipFile):
+        with _office_artifact_source(path, "ppt/media/") as (source, media):
+            deck = Presentation(source)
+            units = [value.strip() for slide in deck.slides for value in shape_text(slide.shapes) if value.strip()]
+        return {"kind": "presentation", "slides": len(deck.slides), "text_units": len(units),
+                "text_chars": sum(map(len, units)), **media}
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, LxmlError):
         return None
-
-
-def _openxml_text_summary(package: zipfile.ZipFile, xml_names: list[str]) -> tuple[int, int]:
-    text_units = 0
-    text_chars = 0
-    for xml_name in xml_names:
-        try:
-            root = ET.fromstring(package.read(xml_name))
-        except (KeyError, ET.ParseError):
-            continue
-        for node in root.iter():
-            if _xml_local_name(node.tag) != "t":
-                continue
-            text = (node.text or "").strip()
-            if not text:
-                continue
-            text_units += 1
-            text_chars += len(text)
-    return text_units, text_chars
 
 
 def _html_artifact_content_summary(path: Path) -> dict[str, int | str] | None:
+    from lxml.etree import LxmlError
+    from nullion.html_source_reads import html_image_sources, visible_text
+
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
+        body = " ".join(visible_text(text).split())
+    except (OSError, ValueError, LxmlError):
         return None
-    body = _HTML_SCRIPT_OR_STYLE_RE.sub(" ", text)
-    body = _HTML_TAG_RE.sub(" ", body)
-    visible_text = " ".join(body.split())
-    image_refs = len(re.findall(r"<img\b", text, flags=re.IGNORECASE))
+    image_refs = len(html_image_sources(text))
     return {
         "kind": "html",
-        "text_units": 1 if visible_text else 0,
-        "text_chars": len(visible_text),
+        "text_units": 1 if body else 0,
+        "text_chars": len(body),
         "media_refs": image_refs,
         "nontrivial_media": image_refs,
     }
 
 
 def _pdf_artifact_content_summary(path: Path) -> dict[str, int | bool | str] | None:
+    from pypdf import PdfReader
+    from pypdf.errors import PyPdfError
+    from pypdf.generic import IndirectObject
+
+    def resource_identity(page, key, page_number):
+        names = (key,) if isinstance(key, str) else tuple(key)
+        owner = page
+        try:
+            for name in names[:-1]:
+                owner = owner["/Resources"]["/XObject"][name]
+            reference = owner["/Resources"]["/XObject"].raw_get(names[-1])
+        except KeyError:
+            # Inline images have page-local keys and no indirect object.
+            return page_number, names
+        if isinstance(reference, IndirectObject):
+            return reference.idnum, reference.generation
+        return page_number, names
+
     try:
-        data = path.read_bytes()
-    except OSError:
+        with path.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            reader = PdfReader(source)
+            media_refs = 0
+            resources = set()
+            for page_number, page in enumerate(reader.pages):
+                # pypdf provides image keys, including nested forms. Look up
+                # indirect IDs without decoding the referenced image bitmaps.
+                keys = page.images.keys()
+                media_refs += len(keys)
+                resources.update(resource_identity(page, key, page_number) for key in keys)
+            valid_pdf = bool(reader.pages)
+    except (OSError, PyPdfError, ValueError, TypeError, KeyError, RecursionError):
         return None
-    media_refs = data.count(b"/Subtype /Image") + data.count(b"/Image")
     return {
         "kind": "pdf",
-        "valid_pdf": data.startswith(b"%PDF"),
-        "bytes": len(data),
+        "valid_pdf": valid_pdf,
+        "bytes": size,
         "media_refs": media_refs,
-        "nontrivial_media": media_refs,
+        "nontrivial_media": len(resources),
     }
-
-
-def _xlsx_row_has_value(row: ET.Element) -> bool:
-    for cell in row.iter():
-        tag = _xml_local_name(cell.tag)
-        if tag == "v" and (cell.text or "").strip():
-            return True
-        if tag == "t" and (cell.text or "").strip():
-            return True
-    return False
-
-
-def _xml_local_name(tag: str) -> str:
-    return str(tag).rsplit("}", 1)[-1]
-
-
-def _positive_int(value: Any) -> int | None:
-    try:
-        number = int(str(value or "").strip())
-    except (TypeError, ValueError):
-        return None
-    return number if number > 0 else None
 
 
 def _artifact_verifier_has_observation_tools(task: Any) -> bool:
@@ -2959,83 +1947,6 @@ def _artifact_verifier_has_observation_tools(task: Any) -> bool:
     return bool(tools.intersection({"file_read", "file_search", "workspace_summary"}))
 
 
-def _artifact_verification_success_output_for_task(config, *, context_in: Any) -> str | None:
-    task = getattr(config, "task", None)
-    if not _is_artifact_verifier_task(task) or _artifact_verifier_has_observation_tools(task):
-        return None
-    expected_paths = _expected_artifact_paths_from_context(config, context_in=context_in)
-    if not expected_paths:
-        return None
-    names = [Path(path).name for path in expected_paths if str(path or "").strip()]
-    if len(names) == 1:
-        return f"Verified current-run artifact: {names[0]}"
-    if names:
-        return "Verified current-run artifacts: " + ", ".join(names)
-    return "Verified current-run artifact."
-
-
-def _html_static_delivery_failure_for_paths(paths: list[str]) -> str | None:
-    """Reject delivered HTML whose primary report content only appears after JS runs."""
-
-    for raw_path in paths:
-        path = Path(raw_path)
-        if path.suffix.lower() not in {".html", ".htm"}:
-            continue
-        try:
-            html = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        empty_targets = _html_dynamic_primary_targets_without_static_content(html)
-        if not empty_targets:
-            continue
-        target_text = ", ".join(empty_targets[:4])
-        return (
-            "The HTML artifact is not statically deliverable: primary content for empty container(s) "
-            f"{target_text} is populated only by JavaScript. Include the delivered rows, cards, tables, "
-            "or lists in static HTML so Telegram, mobile previews, and no-script viewers can render them."
-        )
-    return None
-
-
-def _html_dynamic_primary_targets_without_static_content(html: str) -> list[str]:
-    target_ids: list[str] = []
-    for match in _HTML_DYNAMIC_CONTENT_ASSIGNMENT_RE.finditer(html):
-        rhs = str(match.group("rhs") or "").lower()
-        if not any(marker in rhs for marker in _HTML_DYNAMIC_PRIMARY_MARKERS):
-            continue
-        target_id = str(match.group("id") or match.group("selector_id") or "").strip()
-        if target_id:
-            target_ids.append(target_id)
-    if not target_ids:
-        return []
-
-    static_bodies = _static_html_element_bodies_by_id(html)
-    empty_targets: list[str] = []
-    for target_id in dict.fromkeys(target_ids):
-        body = static_bodies.get(target_id)
-        if body is None:
-            continue
-        if not _html_fragment_has_static_user_content(body):
-            empty_targets.append(target_id)
-    return empty_targets
-
-
-def _static_html_element_bodies_by_id(html: str) -> dict[str, str]:
-    html_without_scripts = _HTML_SCRIPT_OR_STYLE_RE.sub("", html)
-    return {
-        str(match.group("id") or "").strip(): str(match.group("body") or "")
-        for match in _HTML_ID_ELEMENT_RE.finditer(html_without_scripts)
-        if str(match.group("id") or "").strip()
-    }
-
-
-def _html_fragment_has_static_user_content(fragment: str) -> bool:
-    if re.search(r"<\s*(?:a|article|figure|img|li|p|section|table|td|th|tr)\b", fragment, re.IGNORECASE):
-        return True
-    text = _HTML_TAG_RE.sub(" ", fragment)
-    return len(" ".join(text.split())) >= 24
-
-
 def _expected_artifact_paths_from_context(config, *, context_in: Any) -> list[str]:
     task = getattr(config, "task", None)
     if context_in is None or task is None:
@@ -3045,65 +1956,27 @@ def _expected_artifact_paths_from_context(config, *, context_in: Any) -> list[st
     except Exception:
         logger.debug("Could not resolve artifact root for expected artifact extraction", exc_info=True)
         return []
-    return _normalize_artifact_path_candidates(
-        _artifact_path_candidates_from_value(context_in),
-        artifact_root=artifact_root,
-    )
-
-
-def _observed_artifact_paths_for_verification(
-    config,
-    *,
-    output_text: str,
-    tool_results: list[Any],
-    deliverable_artifacts: list[str],
-) -> list[str]:
-    task = config.task
-    try:
-        artifact_root = artifact_root_for_principal(task.principal_id)
-    except Exception:
-        logger.debug("Could not resolve artifact root for observed artifact extraction", exc_info=True)
-        return []
-    candidates: list[str] = []
-    candidates.extend(deliverable_artifacts)
-    candidates.extend(_artifact_path_candidates_from_value(output_text))
-    for result in tool_results or ():
-        output = getattr(result, "output", None)
-        candidates.extend(_artifact_path_candidates_from_value(output))
-    return _normalize_artifact_path_candidates(candidates, artifact_root=artifact_root)
+    if (isinstance(context_in, dict) and context_in.get("schema") == "nullion.dependency_context.v1"
+            and _is_artifact_verifier_task(task)):
+        # The flattened view contains workspace inputs as well as outputs.
+        # The task bus records the selected outputs separately by producer.
+        paths = [path for row in context_in.get("dependencies", ())
+                 if row.get("status") == "success" and row.get("task_id") in task.dependencies
+                 for path in artifact_locations(row.get("artifact_paths"))]
+    else:
+        paths = _artifact_path_candidates_from_value(context_in)
+    return _normalize_artifact_path_candidates(paths, artifact_root=artifact_root)
 
 
 def _artifact_path_candidates_from_value(value: Any) -> list[str]:
-    candidates: list[str] = []
-    if value is None:
-        return candidates
-    if isinstance(value, str):
-        candidates.extend(str(path) for path in media_candidate_paths_from_text(value))
-        return candidates
-    if isinstance(value, dict):
-        for key in ("path", "artifact_path"):
-            raw_path = value.get(key)
-            if isinstance(raw_path, str) and raw_path.strip():
-                candidates.append(raw_path)
-        for key in ("artifact_paths", "artifacts", "files"):
-            raw_values = value.get(key)
-            if isinstance(raw_values, (list, tuple)):
-                for item in raw_values:
-                    if isinstance(item, str) and key == "artifact_paths" and item.strip():
-                        candidates.append(item)
-                    else:
-                        candidates.extend(_artifact_path_candidates_from_value(item))
-            elif isinstance(raw_values, dict):
-                candidates.extend(_artifact_path_candidates_from_value(raw_values))
-        for key in ("output", "summary", "message", "text", "content"):
-            nested = value.get(key)
-            if nested is not value:
-                candidates.extend(_artifact_path_candidates_from_value(nested))
-        return candidates
-    if isinstance(value, (list, tuple, set)):
-        for item in value:
-            candidates.extend(_artifact_path_candidates_from_value(item))
-    return candidates
+    """Only typed file locations, never paths copied from a model answer."""
+    if not isinstance(value, dict):
+        return []
+    return [
+        *artifact_paths_from_output_descriptors(value),
+        *(path for key in ("path", "artifact_path", "artifact_paths", "artifacts", "files")
+          for path in artifact_locations(value.get(key))),
+    ]
 
 
 def _normalize_artifact_path_candidates(candidates: list[str], *, artifact_root: Path) -> list[str]:
@@ -3123,118 +1996,55 @@ def _normalize_artifact_path_candidates(candidates: list[str], *, artifact_root:
     return list(dict.fromkeys(paths))
 
 
-def _relocate_external_artifact_paths_for_task(config, artifact_paths: list[str]) -> list[str]:
-    if not artifact_paths:
-        return []
+def _export_task_files(config, verified):
+    """Map each sealed source to its actual deliverable. Keep linked bundles together."""
+    from nullion.artifacts import file_digest
+
+    if not verified:
+        return {}
     task = config.task
     try:
-        artifact_root = artifact_root_for_principal(task.principal_id)
+        root = artifact_root_for_principal(task.principal_id).resolve()
     except Exception:
-        logger.debug("Could not resolve artifact root for external artifact relocation", exc_info=True)
-        return list(dict.fromkeys(artifact_paths))
+        logger.warning("Could not resolve the task's export directory", exc_info=True)
+        return {}
 
-    # A relocated bundle must retain relative links as well as public names.
-    # Only selected external files are copied; never export their parent tree.
-    external_sources = []
-    for raw in artifact_paths:
-        if not isinstance(raw, str) or not raw:
-            continue
-        try:
-            source = Path(raw).expanduser().resolve()
-            if source.is_file() and artifact_descriptor_for_path(source, artifact_root=artifact_root) is None:
-                external_sources.append(source)
-        except Exception:
-            continue  # Preserve the existing per-file failure isolation below.
+    paths = [Path(key) for key in verified]
+    parents = [path.parent for path in paths if not path.is_relative_to(root)]
     try:
-        common_root = Path(os.path.commonpath([str(source.parent) for source in external_sources]))
-    except ValueError:
-        common_root = None
+        common = Path(os.path.commonpath(parents)) if parents else None
+    except ValueError:  # Multiple drives.
+        common = None
     export_root = None
-    relocated: list[str] = []
-    for raw_path in artifact_paths:
-        if not isinstance(raw_path, str) or not raw_path:
-            continue
-        source_path = Path(raw_path).expanduser()
+    exported = {}
+    for source in paths:
         try:
-            descriptor = artifact_descriptor_for_path(source_path, artifact_root=artifact_root)
-        except Exception:
-            descriptor = None
-        if descriptor is not None:
-            relocated.append(descriptor.path)
-            continue
-
-        try:
-            resolved_source = source_path.resolve()
-        except Exception:
-            continue
-        if not resolved_source.is_file():
-            continue
-        suffix = resolved_source.suffix or ".bin"
-        try:
-            if export_root is None or common_root is None:
-                allocated = artifact_path_for_generated_workspace_file(
-                    principal_id=task.principal_id, suffix=suffix,
-                    stem=resolved_source.stem or 'artifact',
-                    filename=resolved_source.name if resolved_source.suffix else resolved_source.name + suffix)
-                export_root = allocated.parent
-            relative = resolved_source.relative_to(common_root) if common_root is not None else Path(resolved_source.name)
-            if not relative.suffix:
-                relative = relative.with_suffix(suffix)
-            target_path = export_root / relative
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(resolved_source, target_path)
-            target_descriptor = artifact_descriptor_for_path(target_path, artifact_root=artifact_root)
-        except Exception:
-            logger.debug("Could not relocate external artifact %s", resolved_source, exc_info=True)
-            continue
-        if target_descriptor is not None:
-            relocated.append(target_descriptor.path)
-
-    return list(dict.fromkeys(relocated or artifact_paths))
+            target = source
+            if not source.is_relative_to(root):
+                suffix = source.suffix or ".bin"
+                if export_root is None or common is None:
+                    export_root = artifact_path_for_generated_workspace_file(
+                        principal_id=task.principal_id, suffix=suffix, stem=source.stem or "artifact",
+                        filename=source.name if source.suffix else source.name + suffix).parent
+                relative = source.relative_to(common) if common else Path(source.name)
+                target = export_root / (relative if relative.suffix else relative.with_suffix(suffix))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                if file_digest(target) != verified[str(source)]:
+                    continue
+            descriptor = artifact_descriptor_for_path(target, artifact_root=root)
+            if descriptor:
+                exported[str(source)] = descriptor.path
+        except (OSError, ValueError, RuntimeError):
+            logger.debug("Could not export a selected file", exc_info=True)
+    return exported
 
 
-def _artifact_delivery_failure_for_task(
-    config,
-    artifact_paths: list[str],
-    deliverable_artifacts: list[str],
-    *,
-    tool_results: list[Any] | None = None,
-    context_in: Any = None,
-) -> str | None:
-    task = config.task
-    if deliverable_artifacts and artifact_media_embedding_obligation_outstanding(tool_results):
-        return (
-            "The mini-agent created a downloadable file, but the current tool evidence still requires "
-            "embedded image/screenshot media inside the artifact."
-        )
-    if deliverable_artifacts:
-        required_extension = _required_artifact_extension_for_task(task)
-        if required_extension is not None and not _artifact_paths_matching_required_extension(deliverable_artifacts, task):
-            observed = ", ".join(Path(path).name for path in deliverable_artifacts[:4]) or "no downloadable artifact"
-            return (
-                f"The mini-agent created downloadable artifact(s), but none matched the required "
-                f"{required_extension} artifact kind. Observed {observed}."
-            )
-        content_failure = _artifact_content_delivery_failure_for_context(deliverable_artifacts, context_in)
-        if content_failure is not None:
-            return content_failure
-        return None
-    if not artifact_paths and not _task_requires_user_file_delivery(task):
-        return None
-    try:
-        artifact_root = artifact_root_for_principal(task.principal_id)
-    except Exception:
-        artifact_root = None
-    root_text = str(artifact_root) if artifact_root is not None else "the workspace artifacts directory"
-    if artifact_paths:
-        return (
-            "The mini-agent created a file outside the downloadable workspace, so it was not delivered. "
-            f"Final user-facing files must be written under {root_text}."
-        )
-    return (
-        "The mini-agent did not create a downloadable file for this request. "
-        f"Final user-facing files must be written under {root_text}."
-    )
+def _missing_artifact_reason(task, paths):
+    if paths:
+        observed = ", ".join(Path(path).name for path in paths[:4])
+        return f"No file matched the required {required_task_extension(task)} artifact kind. Observed {observed}."
+    return "The task did not create a downloadable file in its workspace."
 
 
 def _artifact_delivery_success_output_text(deliverable_artifacts: list[str]) -> str:
@@ -3262,14 +2072,6 @@ def _task_requires_user_file_delivery(task) -> bool:
             return False
         return bool(metadata.get("requires_artifact_delivery") or metadata.get("required_artifact_kind"))
     return False
-
-
-def _completion_progress_kind(result: TaskResult) -> str:
-    if result.status == "success":
-        return "task_complete"
-    if result.status == "partial":
-        return "input_needed" if (result.output or "").startswith("Waiting for user input:") else "progress_note"
-    return "task_failed"
 
 
 def _deep_agent_external_skills_for_task(config) -> list[str] | None:
@@ -3354,7 +2156,13 @@ def _deep_agent_meta_tools(config, *, progress_queue: asyncio.Queue) -> list[Any
 
     async def request_user_input(question: str, options: list[str] | None = None) -> str:
         if config.can_request_user_input:
-            raise DeepAgentUserInputRequested(str(question), [str(option) for option in (options or [])])
+            labels = []
+            if options:
+                from nullion.chat_text import PresentUserChoices
+
+                menu = PresentUserChoices(question=question, options=options).user_message()
+                labels = list(menu.choices)
+            raise DeepAgentUserInputRequested(question, labels)
         return "User input is not available in this context."
 
     tools = [
@@ -3369,7 +2177,7 @@ def _deep_agent_meta_tools(config, *, progress_queue: asyncio.Queue) -> list[Any
             StructuredTool.from_function(
                 coroutine=request_user_input,
                 name="request_user_input",
-                description="Ask the user a question and pause the task.",
+                description="Ask the user a question and pause. For a choice, provide 2 to 8 distinct unnumbered options.",
             )
         )
     return tools
@@ -3424,29 +2232,10 @@ def _is_graph_recursion_limit(exc: BaseException) -> bool:
     return type(exc).__name__ == "GraphRecursionError"
 
 
-def _float_env(name: str, default: float, *, minimum: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        return default
-    return max(minimum, value)
-
-
 def _evidence_fallback_timeout_seconds() -> float:
     return _float_env(
         _DEEP_AGENT_EVIDENCE_FALLBACK_TIMEOUT_SECONDS_ENV,
         _DEFAULT_DEEP_AGENT_EVIDENCE_FALLBACK_TIMEOUT_SECONDS,
-        minimum=0.1,
-    )
-
-
-def _completion_decision_timeout_seconds() -> float:
-    return _float_env(
-        _DEEP_AGENT_COMPLETION_DECISION_TIMEOUT_SECONDS_ENV,
-        _DEFAULT_DEEP_AGENT_COMPLETION_DECISION_TIMEOUT_SECONDS,
         minimum=0.1,
     )
 
@@ -3509,7 +2298,7 @@ async def _fallback_answer_from_tool_evidence(
     }
     try:
         response = await asyncio.wait_for(
-            _call_model_create(create, create_kwargs),
+            call_model_create(create, create_kwargs),
             timeout=_evidence_fallback_timeout_seconds(),
         )
     except TimeoutError as exc:
@@ -3617,13 +2406,6 @@ def _tool_evidence_payload(tool_results: list[Any], *, max_results: int = 12, ma
     return evidence
 
 
-async def _call_model_create(create: Any, create_kwargs: dict[str, Any]) -> Any:
-    if inspect.iscoroutinefunction(create):
-        return await create(**create_kwargs)
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, lambda: create(**create_kwargs))
-
-
 def _parse_evidence_fallback_decision(raw_text: str) -> dict[str, str] | None:
     raw_text = str(raw_text or "").strip()
     if not raw_text:
@@ -3693,14 +2475,20 @@ async def _invoke_agent_with_events(
     mini_agent_config: Any,
 ) -> Any:
     final_output: Any = None
+    root_run = None
     emitted: set[tuple[str, str]] = set()
     loop_guard = _DeepAgentToolLoopGuard()
     async for event in agent.astream_events(payload, config=config, version="v2"):
         stall_reason = loop_guard.observe(event)
         if stall_reason is not None:
             raise DeepAgentStalledLoopError(stall_reason)
-        if event.get("event") == "on_chain_end" and event.get("name") == "LangGraph":
-            final_output = (event.get("data") or {}).get("output")
+        # LangChain v2 identifies the root by parent_ids, independent of
+        # the configured graph name. A nested graph can also be named LangGraph.
+        if event.get("parent_ids") == []:
+            if event.get("event") == "on_chain_start" and root_run is None:
+                root_run = event.get("run_id")
+            if event.get("event") == "on_chain_end" and root_run in (None, event.get("run_id")):
+                final_output = (event.get("data") or {}).get("output")
         progress_update = _progress_update_from_deep_agent_event(event)
         if progress_update is None:
             continue
@@ -3716,9 +2504,9 @@ async def _invoke_agent_with_events(
             message=message,
             data=data,
         )
-    if final_output is not None:
-        return final_output
-    return await agent.ainvoke(payload, config=config)
+    # Streaming executed the graph, including its writes. An absent output
+    # is an empty answer to resolve from receipts, never a second invocation.
+    return final_output if final_output is not None else {}
 
 
 async def _invoke_agent_with_heartbeat(
@@ -3781,24 +2569,6 @@ def _deep_agent_heartbeat_seconds() -> float:
         return 45.0
 
 
-def _progress_message_from_deep_agent_event(event: dict[str, Any]) -> str | None:
-    progress_update = _progress_update_from_deep_agent_event(event)
-    if progress_update is None:
-        return None
-    return progress_update[1]
-
-
-def _int_env(name: str, default: int, *, minimum: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return max(minimum, value)
-
-
 def _stable_event_signature(value: Any) -> str:
     if value is None:
         return "null"
@@ -3839,12 +2609,12 @@ def _repeated_cycle_length(signatures: list[str], *, min_repeats: int, max_cycle
 
 class _DeepAgentToolLoopGuard:
     def __init__(self) -> None:
-        self._min_repeats = _int_env("NULLION_DEEP_AGENT_STALL_MIN_REPEATS", 3, minimum=2)
-        self._max_cycle_len = _int_env("NULLION_DEEP_AGENT_STALL_MAX_CYCLE_LEN", 6, minimum=1)
+        self._min_repeats = integer_setting("NULLION_DEEP_AGENT_STALL_MIN_REPEATS", 3, minimum=2)
+        self._max_cycle_len = integer_setting("NULLION_DEEP_AGENT_STALL_MAX_CYCLE_LEN", 6, minimum=1)
         min_events_default = self._min_repeats * 2
-        self._min_events = _int_env("NULLION_DEEP_AGENT_STALL_MIN_TOOL_EVENTS", min_events_default, minimum=self._min_repeats)
+        self._min_events = integer_setting("NULLION_DEEP_AGENT_STALL_MIN_TOOL_EVENTS", min_events_default, minimum=self._min_repeats)
         history_cap_default = max(32, self._max_cycle_len * self._min_repeats * 2)
-        self._history: deque[str] = deque(maxlen=_int_env("NULLION_DEEP_AGENT_STALL_HISTORY_CAP", history_cap_default, minimum=8))
+        self._history: deque[str] = deque(maxlen=integer_setting("NULLION_DEEP_AGENT_STALL_HISTORY_CAP", history_cap_default, minimum=8))
 
     def observe(self, event: dict[str, Any]) -> str | None:
         signature = _tool_call_signature(event)
@@ -3897,8 +2667,9 @@ def _progress_update_from_deep_agent_event(event: dict[str, Any]) -> tuple[str, 
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         output = data.get("output")
         if _tool_output_requires_approval(output):
-            return "approval_needed", f"{name} needs approval before continuing.", {"phase": "approval_needed", "tool": name}
-        if _tool_output_failed(output):
+            # Publish one approval after the dispatcher persists the suspension.
+            return None
+        if tool_output_failed(output):
             return "progress_note", f"{name} reported a recoverable failure.", {"phase": "tool_failed", "tool": name}
         return "progress_note", f"{name} completed.", {"phase": "tool_end", "tool": name}
     if event_name == "on_retry":
@@ -3929,16 +2700,6 @@ def _redacted_preview(value: Any, *, limit: int = 160) -> str | None:
         value = redacted
     text = str(value)
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
-
-
-def _tool_output_failed(output: Any) -> bool:
-    status = getattr(output, "status", None)
-    if status is None and isinstance(output, dict):
-        status = output.get("status")
-    error = getattr(output, "error", None)
-    if error is None and isinstance(output, dict):
-        error = output.get("error")
-    return str(status or "").lower() in {"failed", "failure", "error", "denied"} or bool(error)
 
 
 def _tool_output_requires_approval(output: Any) -> bool:
@@ -4007,14 +2768,9 @@ def _message_role(message: Any) -> str | None:
 
 
 def _pending_approval_from_tool_results(tool_results: list[Any]) -> dict[str, str | None] | None:
-    # An exact-invocation approval keeps its identity when it executes.
-    # Use its newest receipt while preserving the order of distinct approvals.
-    latest = {(result.tool_name, result.invocation_id): result for result in tool_results
-              if getattr(result, 'invocation_id', None)}
-    for result in tool_results:
-        identity = getattr(result, 'invocation_id', None)
-        if identity and latest.get((result.tool_name, identity)) is not result:
-            continue
+    from nullion.execution_outcome import latest_invocation_receipts
+
+    for result in latest_invocation_receipts(tool_results):
         if getattr(result, "recovered_by", ()):
             continue
         output = getattr(result, "output", None)

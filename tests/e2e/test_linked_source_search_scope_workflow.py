@@ -19,7 +19,7 @@ def test_linked_image_research_can_use_declared_search_without_extra_plain_turn_
     from nullion import web_app,chat_store
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass,ToolResult,_build_web_search_handler
+    from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass,ToolResult
     monkeypatch.setenv('HOME',str(tmp_path));monkeypatch.setenv('NULLION_HOME',str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE',str(tmp_path/'none.env'));monkeypatch.setenv('NULLION_MEMORY_ENABLED','0')
     monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE','off');chat_store._store=None
@@ -43,6 +43,7 @@ def test_linked_image_research_can_use_declared_search_without_extra_plain_turn_
         searches.append(query);return [{'title':'Cedar musician','url':'https://artist.example/cedar','snippet':'Cedar performs house music.'}]
     # The real settings refresh owns search registration. Fake only its external
     # provider binding, with test-only credentials isolated under this HOME.
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv('NULLION_PROVIDER_BINDINGS','search_plugin=brave_search_provider')
     monkeypatch.setenv('NULLION_BRAVE_SEARCH_API_KEY','local-fixture-not-a-real-key')
     monkeypatch.setattr('nullion.providers.resolve_plugin_provider_kwargs',lambda **kwargs:{'web_searcher':search})

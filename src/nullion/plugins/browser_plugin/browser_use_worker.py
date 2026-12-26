@@ -1,11 +1,13 @@
-"""Run the optional browser dependency in its own Python environment.
+"""Run Crawl4AI page reads or navigation in a cancellable child process.
 
-Only model requests cross the authenticated loopback bridge; the parent keeps
-its configured model client. Browser Use SDK pins never alter that environment.
+The authenticated loopback bridge forwards model requests to the parent's
+configured client.
 """
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import copy_context
 import json
 import logging
 import os
@@ -40,14 +42,75 @@ def _signal_worker(process, *, force=False):
             logger.warning('Exited browser worker group cleanup denied pid=%s', process.pid)
 
 
-def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, python=None, progress_callback=None, browser_mode="configured", browser_connection=None, engine="stagehand"):
+def _stop_worker(process):
+    """Signal the worker's process group until the worker exits. The report is already decided, so a failure is only logged."""
+    force = process.poll() is not None
+    for _ in range(2):
+        exited = process.poll() is not None
+        # An exited Windows PID can be reused; taskkill cannot
+        # identify its old descendants after the parent exits.
+        if exited and platform.system() == 'Windows':
+            return
+        signalled = True
+        try:
+            _signal_worker(process, force=force)
+        except ProcessLookupError:
+            pass
+        except Exception as failure:
+            # macOS refuses the signal while a worker is still exiting.
+            signalled = False
+            logger.warning('Browser worker signal failed pid=%s error=%s', process.pid, type(failure).__name__)
+        force = True
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            continue
+        if signalled or exited:
+            return
+    if process.poll() is None:
+        logger.error('Browser worker is still running pid=%s', process.pid)
+
+
+def _saved_findings(path):
+    """The findings the worker saved before it failed, or None when it had none."""
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    # What a blocked page says about itself is not a finding.
+    if not isinstance(saved, dict) or not any(
+            row.get('evidence_kind') != 'source_blocker' for row in saved.get('observations') or ()):
+        return None
+    # The worker may have removed screenshots after it saved this.
+    saved['artifact_paths'] = [kept for kept in saved.get('artifact_paths') or () if Path(kept).is_file()]
+    return saved
+
+
+@contextmanager
+def browser_model_bridge(client, *, progress_callback=None, max_tokens=8192, request_timeout=120,
+                         max_requests=None):
     token = secrets.token_urlsafe(32)
+    calls = 0
+    lock = threading.Lock()
+    caller_context = copy_context()
+
+    def paid_call(**request):
+        """The child process has no request to count in, so its calls are counted here."""
+        from nullion.research_budget import count_browser_model_call
+
+        started, response = time.monotonic(), None
+        try:
+            response = client.create(**request)
+            return response
+        finally:
+            count_browser_model_call(started, response)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_POST(self):
+            nonlocal calls
             if self.path not in {'/model', '/progress'} or self.headers.get('Authorization') != 'Bearer ' + token:
                 self.send_error(403)
                 return
@@ -80,7 +143,14 @@ def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, py
                     self.send_response(204)
                     self.end_headers()
                     return
-                result = client.create(messages=data['messages'], tools=data.get('tools') or [], system=data.get('system'), max_tokens=8192, timeout=120)
+                if max_requests is not None:
+                    with lock:
+                        if calls >= max_requests:
+                            self.send_error(429)
+                            return
+                        calls += 1
+                result = caller_context.copy().run(paid_call, messages=data['messages'], tools=data.get('tools') or [],
+                    system=data.get('system'), max_tokens=max_tokens, timeout=request_timeout)
                 encoded = json.dumps(result, default=str).encode()
                 self.send_response(200)
             except Exception:
@@ -98,32 +168,43 @@ def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, py
     # A cancelled worker can leave an external model request in flight.
     # Closing its bridge must not wait beyond the tool's own deadline.
     bridge.daemon_threads = True
-    thread = threading.Thread(target=bridge.serve_forever, daemon=True)
+    thread = threading.Thread(target=bridge.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
     thread.start()
+    try:
+        yield {'model': str(getattr(client, 'model', 'configured-model')),
+               'bridge_url': f'http://127.0.0.1:{bridge.server_port}/model', 'token': token}
+    finally:
+        bridge.shutdown()
+        bridge.server_close()
+        thread.join(timeout=2)
+
+
+def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, python=None, progress_callback=None, browser_mode="configured", browser_connection=None):
     from nullion.plugins.browser_plugin.browser_resources import browser_resource_directory, browser_temporary_root
     from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
     process = None
     result = None
-    try:
+    with browser_model_bridge(client, progress_callback=progress_callback) as bridge:
         with browser_resource_directory(nullion_runtime_home() / "browser-task-scratch") as scratch, browser_resource_directory(browser_temporary_root()) as sdk_temp:
             job = Path(scratch) / 'job.json'
             result_file = Path(scratch) / 'result.json'
+            findings_file = Path(scratch) / 'findings.json'
             from uuid import uuid4
             tab_lease_path = nullion_runtime_home() / 'browser-tab-leases' / (uuid4().hex + '.json')
             from nullion.tools import tool_execution_owner
-            job.write_text(json.dumps({'task': task.model_dump(), 'principal_id': principal_id, 'timeout': timeout, 'browser_mode': browser_mode, 'browser_connection': browser_connection, 'engine': engine,
+            job.write_text(json.dumps({'task': task.model_dump(), 'principal_id': principal_id, 'timeout': timeout, 'browser_mode': browser_mode, 'browser_connection': browser_connection, 'engine': 'crawl4ai',
                 'owner': tool_execution_owner(),
-                'fallback_site_packages': site.getsitepackages(), 'model': str(getattr(client, 'model', 'configured-model')), 'bridge_url': f'http://127.0.0.1:{bridge.server_port}/model', 'token': token,
+                'fallback_site_packages': site.getsitepackages(), **bridge,
                 'resource_lease': str(Path(scratch) / '.lease'),
-                'tab_lease_path': str(tab_lease_path),
+                'tab_lease_path': str(tab_lease_path), 'findings_path': str(findings_file),
                 'policy': {'allowed_domains': list(policy.allowed_domains), 'blocked_domains': list(policy.blocked_domains), 'block_private': policy.block_private}}, ensure_ascii=False))
             job.chmod(0o600)
-            env = {key: value for key, value in os.environ.items() if key in {'PATH', 'HOME', 'TMPDIR', 'DISPLAY', 'XAUTHORITY', 'PLAYWRIGHT_BROWSERS_PATH', 'NULLION_HOME', 'NULLION_DATA_DIR', 'NULLION_CHECKPOINT_PATH', 'NULLION_STAGEHAND_CDP_URL'} or key.startswith(('NULLION_BROWSER_', 'NULLION_WORKSPACE_'))}
+            env = {key: value for key, value in os.environ.items() if key in {'PATH', 'HOME', 'TMPDIR', 'DISPLAY', 'XAUTHORITY', 'PLAYWRIGHT_BROWSERS_PATH', 'NULLION_HOME', 'NULLION_DATA_DIR', 'NULLION_CHECKPOINT_PATH'} or key.startswith(('NULLION_BROWSER_', 'NULLION_WORKSPACE_'))}
             env.update(TMPDIR=str(sdk_temp), TEMP=str(sdk_temp), TMP=str(sdk_temp), PYTHONPATH=str(Path(__file__).resolve().parents[3]), ANONYMIZED_TELEMETRY='false', PYTHONUNBUFFERED='1')
-            env.pop('NULLION_STAGEHAND_PYTHON', None)
+            env.pop('NULLION_BROWSER_WORKER_PYTHON', None)
             try:
                 with (Path(scratch) / 'worker.log').open('wb') as log:
-                    process = subprocess.Popen([python or os.environ['NULLION_STAGEHAND_PYTHON'], str(Path(__file__).resolve()), str(job), str(result_file)], env=env, stdout=log, stderr=log, start_new_session=True)
+                    process = subprocess.Popen([python or sys.executable, str(Path(__file__).resolve()), str(job), str(result_file)], env=env, stdout=log, stderr=log, start_new_session=True)
                     from nullion.tools import tool_execution_cancelled
                     deadline = time.monotonic() + timeout + 25
                     published=None
@@ -159,21 +240,25 @@ def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, py
                     raise RuntimeError('Isolated browser worker: ' + result['worker_error']['type'] + ': ' + result['worker_error']['message'])
                 logger.info('Adaptive browser worker report status=%s observations=%s rejected=%s elapsed_seconds=%s', result.get('report_status'), len(result.get('observations', [])), result.get('rejected_observations'), result.get('elapsed_seconds'))
                 return result
+            except InterruptedError:
+                raise
+            except Exception as failure:
+                from nullion.tools import filesystem_error_metadata, tool_execution_cancelled
+                result = _saved_findings(findings_file)
+                if tool_execution_cancelled():
+                    raise InterruptedError('Browser task was cancelled by its owning request') from failure
+                if result is None:
+                    raise
+                cause = filesystem_error_metadata(failure, reason='browser_interaction_interrupted')
+                result.update(cause, failure_reason=cause['reason'])
+                if cause.get('requires_operator_action'):
+                    result['blocker'] = f"{failure.strerror}. {result.get('blocker') or ''}".strip()
+                logger.warning('Browser worker failed after saving findings error=%s observations=%s',
+                               type(failure).__name__, len(result['observations']))
+                return result
             finally:
                 if process is not None:
-                    try:
-                        # An exited Windows PID can be reused; taskkill cannot
-                        # identify its old descendants after the parent exits.
-                        if process.poll() is None or platform.system() != "Windows":
-                            _signal_worker(process, force=process.poll() is not None)
-                    except ProcessLookupError:
-                        pass
-                    if process.poll() is None:
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            _signal_worker(process, force=True)
-                            process.wait(timeout=5)
+                    _stop_worker(process)
                 # The child may be killed before its finally block or SDK
                 # shutdown completes. Its private target ledger survives it.
                 from nullion.plugins.browser_plugin.browser_tab_lease import cleanup_worker_tab_lease
@@ -184,12 +269,6 @@ def run_isolated_browser_task(task, *, client, principal_id, policy, timeout, py
                         result['browser_tab_cleanup'] = cleanup
                 except Exception:
                     logger.warning('Worker tab cleanup remains pending', exc_info=True)
-    finally:
-        bridge.shutdown()
-        bridge.server_close()
-        thread.join(timeout=2)
-
-
 class BridgeModelClient:
     def __init__(self, job):
         self.model = job['model']
@@ -219,14 +298,57 @@ def _publish_worker_result(path,result):
     os.replace(temporary,path)
 
 
+async def _next_line(timeout):
+    """One line from standard input, or nothing once the parent has gone or the time is over."""
+    loop = asyncio.get_running_loop()
+    arrived = loop.create_future()
+
+    def read():
+        data = b''
+        while not data.endswith(b'\n') and (part := os.read(0, 65536)):
+            data += part
+        try:
+            loop.call_soon_threadsafe(lambda: arrived.done() or arrived.set_result(data))
+        except RuntimeError:
+            pass  # The wait is over and the loop is closed.
+
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        return await asyncio.wait_for(arrived, timeout)
+    except TimeoutError:
+        return b''
+
+
+async def _prepared_page_reader(timeout):
+    """Load what one page read needs, then wait for that read. It serves a single job, like any other worker."""
+    import crawl4ai  # noqa: F401  Longer pages and listings use it.
+    from playwright.async_api import async_playwright
+    from portalocker import Lock, LOCK_SH
+
+    from nullion.plugins.browser_plugin import browser_tools, crawl4ai_records  # noqa: F401
+    from nullion.plugins.browser_plugin.public_page_reads import execute_public_page_reads
+
+    async with async_playwright() as playwright:
+        line = await _next_line(timeout)
+        if not line.endswith(b'\n'):
+            return
+        paths = json.loads(line)
+        job = json.loads(Path(paths['job']).read_text())
+        with Lock(job['resource_lease'], mode='r+', flags=LOCK_SH, timeout=0):
+            result_path = Path(paths['result'])
+            result = await execute_public_page_reads(job, result_path, playwright=playwright)
+            # A batch that opened its pages has published them already.
+            if not result_path.is_file():
+                _publish_worker_result(result_path, result)
+
+
 async def _worker(job,result_path=None):
+    if job.get('engine') == 'public_page_reads':
+        from nullion.plugins.browser_plugin.public_page_reads import execute_public_page_reads
+        return await execute_public_page_reads(job, result_path)
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
-    if job.get("engine") == "browser_use":
-        # Baseline for the explicitly selected historical comparison only.
-        from nullion.plugins.browser_plugin.browser_use_adapter import run_browser_task
-    else:
-        from nullion.plugins.browser_plugin.stagehand_adapter import run_stagehand_task as run_browser_task
+    from nullion.plugins.browser_plugin.adaptive_browser import run_adaptive_browser_task
     policy = BrowserPolicy()
     policy.allowed_domains = frozenset(job['policy']['allowed_domains'])
     policy.blocked_domains = frozenset(job['policy']['blocked_domains'])
@@ -234,7 +356,8 @@ async def _worker(job,result_path=None):
     try:
         client = BridgeModelClient(job)
         connection_args = {'browser_connection': job['browser_connection']} if job.get('browser_connection') is not None else {}
-        result=await run_browser_task(BrowserTask.model_validate(job['task']), client=client, principal_id=job['principal_id'], policy=policy, timeout=job['timeout'], progress_callback=client.progress, browser_mode=job.get("browser_mode", "configured"), tab_lease_path=job.get('tab_lease_path'), **connection_args)
+        result=await run_adaptive_browser_task(BrowserTask.model_validate(job['task']), client=client, principal_id=job['principal_id'], policy=policy, timeout=job['timeout'], progress_callback=client.progress, browser_mode=job.get("browser_mode", "configured"), tab_lease_path=job.get('tab_lease_path'),
+            save_findings=lambda findings: _publish_worker_result(Path(job['findings_path']), findings), **connection_args)
     except Exception as exc:
         from nullion.tools import filesystem_error_metadata
         result={'worker_error':{'type':type(exc).__name__,'message':str(exc)[:300],
@@ -246,6 +369,10 @@ async def _worker(job,result_path=None):
 
 
 if __name__ == '__main__':
+    if sys.argv[1] == '--prepared':
+        sys.path.extend(path for path in json.loads(sys.argv[3]) if path not in sys.path)
+        asyncio.run(_prepared_page_reader(float(sys.argv[2])))
+        sys.exit()
     job = json.loads(Path(sys.argv[1]).read_text())
     # Prefer this worker's isolated dependencies; reuse app-only packages
     # from the parent environment only when they are absent here.

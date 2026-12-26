@@ -253,3 +253,216 @@ def test_inventory_revision_keeps_all_observed_names_without_detail_rereads(tmp_
         assert {r['name'] for r in stored['inventory_index']}==set(model.rows)
         assert not any(t['tool_name']=='inspect_retained_evidence' for row in turns for t in row['tool_results'])
         assert all(not row['enabled'] for row in client.get('/api/crons').json())
+
+
+def test_manual_run_claims_jobs_while_history_checkpoint_is_busy(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from nullion import crons
+    from nullion.cron_delivery import manual_cron_deferred_receipt
+    from nullion.cron_scheduler_state import load_job
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.runtime_persistence import runtime_store_file_lock
+    from nullion.tools import ToolInvocation, ToolRegistry, register_cron_tools
+
+    runtime = bootstrap_persistent_runtime(tmp_path / 'runtime.db')
+    monkeypatch.setattr(crons, '_RUNTIME_DB_PATH', runtime.checkpoint_path)
+    jobs = [crons.add_cron(name, '0 12 * * *', '監視結果を表示') for name in ('東京', 'São Paulo', 'Zürich')]
+    started_jobs = []
+
+    def dispatch(job):
+        started_jobs.append(job.id)
+        return manual_cron_deferred_receipt()
+
+    registry = ToolRegistry()
+    register_cron_tools(registry, cron_runner=dispatch)
+
+    def start(job):
+        started = time.monotonic()
+        result = registry.invoke(ToolInvocation(job.id, 'run_cron', 'web:latency', {'id': job.id}))
+        return result, time.monotonic() - started
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        with runtime_store_file_lock(runtime.checkpoint_path):
+            samples = [pool.submit(start, job) for job in jobs]
+            results = [sample.result(timeout=2) for sample in samples]
+    elapsed = [seconds for _, seconds in results]
+    assert statistics.mean(elapsed) < 1 and max(elapsed) < 1.5, elapsed
+    assert set(started_jobs) == {job.id for job in jobs}
+    for job, (result, _) in zip(jobs, results, strict=True):
+        assert result.status == 'completed' and result.output['delivery_status'] == 'deferred', result
+        current = load_job(runtime.checkpoint_path, job.id)
+        assert current.last_result == 'running' and current.last_run == result.output['last_run']
+        duplicate, _ = start(job)
+        assert duplicate.status == 'failed', duplicate
+    assert len(started_jobs) == len(jobs)
+
+
+def test_scheduler_only_update_uses_direct_tools_from_chat(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion import crons, web_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'off')
+    runtime = bootstrap_persistent_runtime(tmp_path / 'runtime.db')
+    monkeypatch.setattr(crons, '_RUNTIME_DB_PATH', runtime.checkpoint_path)
+    job = crons.add_cron('運航監視', '0 9 * * *', '航空便の運航状況を確認')
+
+    class Provider:
+        calls = 0
+
+        def create(self, **kwargs):
+            protocol = workflow_provider_reply(kwargs, completion=True)
+            if protocol is not None:
+                return protocol
+            self.calls += 1
+            tools = {tool['name'] for tool in kwargs.get('tools', ())}
+            if self.calls == 1:
+                name = 'request_tool_scope'
+                arguments = {'capabilities': ['scheduler_mutate'], 'scheduler_action': 'mutate',
+                             'tool_names': ['list_crons', 'update_cron'], 'required_tool_names': ['update_cron']}
+            elif self.calls == 2:
+                assert {'list_crons', 'update_cron'} <= tools and 'code_mode' not in tools, tools
+                name = 'list_crons'
+                arguments = {'query': job.name, 'limit': 1}
+            elif self.calls == 3:
+                assert 'update_cron' in tools and 'code_mode' not in tools, tools
+                assert job.id in json.dumps(kwargs['messages']), 'The model did not receive the observed cron ID'
+                name = 'update_cron'
+                arguments = {'id': job.id, 'schedule': '0 12 * * *'}
+            else:
+                assert self.calls == 4
+                return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': '実行時刻を正午に変更しました。'}]}
+            return {'stop_reason': 'tool_use', 'content': [
+                {'type': 'tool_use', 'id': str(self.calls), 'name': name, 'input': arguments}]}
+
+    provider = Provider()
+    runtime.model_client = provider
+    app = web_app.create_app(runtime, orchestrator=AgentOrchestrator(model_client=provider), registry=ToolRegistry())
+    with TestClient(app) as client:
+        response = client.post('/api/chat', json={'text': '運航監視を正午に変更して。', 'conversation_id': 'web:cron-direct-update'})
+        assert response.status_code == 200, response.text
+        reply = response.json()['text']
+        assert job.name in reply and '0 12 * * *' not in reply, reply
+        assert crons.get_cron(job.id).schedule == '0 12 * * *'
+    with sqlite3.connect(runtime.checkpoint_path) as db:
+        events = [json.loads(row[0]) for row in db.execute(
+            '''SELECT payload FROM conversation_events
+               WHERE json_extract(payload, '$.event_type') IN ('conversation.tool_timing', 'conversation.model_timing')
+               AND json_extract(payload, '$.conversation_id') = 'web:cron-direct-update'
+               ORDER BY updated_at''')]
+    assert [event['tool_name'] for event in events if event['event_type'] == 'conversation.tool_timing'] == [
+        'request_tool_scope', 'list_crons', 'update_cron']
+    assert sum(event['event_type'] == 'conversation.model_timing' for event in events) <= 4
+
+
+def test_revision_does_not_copy_unrelated_conversation_diagnostics(tmp_path, monkeypatch):
+    from nullion import runtime_store
+    from nullion.conversation_runtime import ConversationTurnDisposition
+    from nullion.runtime import bootstrap_persistent_runtime
+
+    runtime = bootstrap_persistent_runtime(tmp_path / 'runtime.db')
+    conversation = 'telegram:revision-latency'
+    timings = []
+    diagnostic_copies = []
+    deepcopy = runtime_store.deepcopy
+
+    def observe_copy(value):
+        if isinstance(value, dict) and value.get('fixture_diagnostic') is True:
+            diagnostic_copies.append(value['event_id'])
+            time.sleep(0.02)
+        return deepcopy(value)
+
+    for index, revision in enumerate(('正午に変更して', 'Cámbialo para el mediodía', 'À midi finalement')):
+        cid = f'{conversation}-{index}'
+        original = runtime.process_conversation_message(
+            conversation_id=cid, user_message='運航監視', checkpoint=False)
+        for sample in range(12):
+            runtime.store.add_conversation_event({
+                'conversation_id': cid, 'event_type': 'conversation.model_timing',
+                'event_id': f'{cid}-diagnostic-{sample}', 'fixture_diagnostic': True})
+        for task_id, branch_id in [('affected', original.turn.branch_id), ('unrelated', 'another-branch')]:
+            runtime.store.add_conversation_event({
+                'conversation_id': cid, 'event_type': 'conversation.task_spawned', 'task_id': task_id,
+                'turn_id': original.turn.turn_id, 'branch_id': branch_id})
+        with monkeypatch.context() as observe:
+            observe.setattr(runtime_store, 'deepcopy', observe_copy)
+            started = time.monotonic()
+            result = runtime.process_conversation_message(
+                conversation_id=cid, user_message=revision, checkpoint=False,
+                dispatch_disposition=ConversationTurnDisposition.REVISE,
+                dispatch_dependency_turn_ids=(original.turn.turn_id,),
+                dispatch_reason='model_structured_revision')
+            timings.append(time.monotonic() - started)
+        assert result.turn.parent_turn_id == original.turn.turn_id
+        assert result.turn.disposition is ConversationTurnDisposition.REVISE
+        cancelled = runtime.store.list_conversation_events(cid, event_types=('conversation.task_cancelled',))
+        assert [event['task_id'] for event in cancelled] == ['affected']
+    assert diagnostic_copies == []
+    assert statistics.mean(timings) < 0.3 and max(timings) < 0.6, timings
+
+
+def test_partial_cron_reference_waits_for_numbered_selection(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from nullion import crons, web_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.cron_delivery import manual_cron_deferred_receipt
+    from nullion.tools import ToolRegistry, register_cron_tools
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr(crons, '_RUNTIME_DB_PATH', runtime.checkpoint_path)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
+    target = crons.add_cron('東京 航空便', '0 9 * * *', '運航状況を確認')
+    # Only one fitting job would start at once, so two of them fit here.
+    other = crons.add_cron('東京 天気', '0 9 * * *', '天気を確認')
+    crons.add_cron('大阪 鉄道', '0 9 * * *', '交通状況を確認')
+    started = []
+
+    def dispatch(job):
+        started.append(job.id)
+        return manual_cron_deferred_receipt()
+
+    registry = ToolRegistry()
+    register_cron_tools(registry, cron_runner=dispatch)
+
+    class Provider:
+        dispatched_candidate_lookup = False
+
+        def create(self, **kwargs):
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            names = {entry['name'] for entry in kwargs.get('tools', ())}
+            if 'list_crons' in names:
+                assert not self.dispatched_candidate_lookup, 'Selection must be handled from the saved receipt'
+                self.dispatched_candidate_lookup = True
+                return call('list_crons', {'query': '東京'})
+            return call('request_tool_scope', {
+                'capabilities': ['scheduler_run'],
+                'scheduler_action': 'run',
+                'scheduler_selection_policy': 'user_selected',
+                'tool_names': ['list_crons', 'run_cron'],
+                'required_tool_names': ['run_cron'],
+            })
+
+    model = Provider()
+    conversation = 'web:numbered-cron-choice'
+    app = web_app.create_app(runtime, orchestrator=AgentOrchestrator(model_client=model), registry=registry)
+    with TestClient(app) as client:
+        first = client.post('/api/chat', json={'conversation_id': conversation, 'text': '東京のタスクを実行。'})
+        assert first.status_code == 200, first.text
+        assert '1. 東京 航空便' in first.json()['text'] and '2. 東京 天気' in first.json()['text'], first.text
+        assert '大阪' not in first.json()['text'] and started == []
+        second = client.post('/api/chat', json={'conversation_id': conversation, 'text': '1'})
+        assert second.status_code == 200, second.text
+        assert '東京 航空便' in second.json()['text'], second.text
+        assert started == [target.id]
+
+    turns = runtime.store.list_conversation_events(conversation)
+    receipts = [item['output'] for row in turns for item in row.get('tool_results', ()) if item['tool_name'] == 'run_cron']
+    assert [item['matches'][0]['id'] for item in receipts if item.get('reason') == 'cron_selection_required'] == [target.id]
+    assert other.id not in started
+    assert any(item.get('id') == target.id and item.get('delivery_status') == 'deferred' for item in receipts)

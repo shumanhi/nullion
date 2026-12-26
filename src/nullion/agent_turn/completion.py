@@ -1,0 +1,1807 @@
+"""Close a turn once, preserving completed work and outstanding obligations."""
+
+from __future__ import annotations
+
+import logging
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Mapping
+from uuid import uuid4
+
+from nullion.agent_turn.artifacts import (
+    _artifact_roots_for_agent_turn,
+    _artifact_verification_roots,
+    _bind_selected_package_artifacts,
+    _completed_required_artifact_paths_for_turn,
+    _completed_required_artifact_reply,
+    _refresh_scoped_delivery_context,
+    _required_attachment_extensions_from_turn_state,
+    _required_delivery_tools,
+    _required_embedded_media_extensions_from_turn_state,
+    _scheduled_verified_report_paths,
+    _turn_has_artifact_delivery_contract,
+)
+from nullion.agent_turn.destinations import (
+    _checked_public_research_sources,
+    _fresh_public_link_research,
+)
+from nullion.agent_turn.policy import (
+    _completed_tool_names,
+    _completion_review_original_request,
+    _public_read_request,
+    _missing_scope_action_final_reply,
+    _scheduler_action_contract_missing,
+    _scope_required_tool_names,
+    research_answer_complete,
+    _state_is_scheduled_task_run,
+)
+from nullion.agent_turn.receipts import _mixed_manual_cron_receipt
+from nullion.agent_turn.resources import _browser_resource, _keep_browser_page
+from nullion.agent_turn.selection import (
+    _artifact_selection_update,
+    _introduced_files,
+    _select_turn_delivery_paths,
+    _verify_interrupted_delivery_paths,
+)
+from nullion.agent_turn.state import (
+    TurnResult,
+    _agent_turn_thinking_text,
+    _agent_turn_was_cancelled,
+    _AgentTurnGraphState,
+    _CompletionReviewDecision,
+    answer_headline,
+)
+from nullion.browser_capture_contract import (
+    completed_capture_paths,
+    delivered_capture_paths,
+)
+from nullion.research_budget import QUESTION_LIMIT, ResearchBudget
+from nullion.response_fulfillment_contract import (
+    artifact_paths_from_tool_results,
+    evaluate_response_fulfillment,
+)
+from nullion.response_sanitizer import sanitize_user_visible_reply
+from nullion.source_selection import SOURCE_CHECK_FAILURE, only_failed_source_check, pending_source_selection
+from nullion.tool_repair_contract import (
+    terminally_unavailable_tool_names as _terminally_unavailable_tool_names,
+)
+from nullion.tools import ToolRegistry, ToolResult, normalize_tool_status
+from nullion.workflow_reasoning import deferred_execution_receipts
+
+logger = logging.getLogger(__name__)
+
+
+def _cancelled_agent_turn_update(state: _AgentTurnGraphState) -> dict[str, object]:
+    return _complete_agent_turn(state, final_text="Stopped by /stop.", response_fulfilled=False)
+
+
+def _current_prepared_answer(state):
+    """Bind the answer to the receipts it saw, including any earlier failures."""
+    from nullion.browser_verified_records import verified_browser_pages
+    from nullion.execution_outcome import PreparedAnswer, prepared_answer_matches
+
+    answer = state.get("completion_prepared_answer")
+    if not isinstance(answer, PreparedAnswer) or not answer.outcome.user_visible_message:
+        return None
+    results = state.get("tool_results") or ()
+    later = results[answer.receipt_count :]
+    # A failed batch may still contain fresh rows. Those must reach the
+    # normal capture renderer, not be eclipsed by an earlier draft.
+    if any(row.status != "failed" for row in later) or (later and verified_browser_pages(later)):
+        return None
+    if prepared_answer_matches(
+        answer,
+        _completion_review_original_request(state),
+        results[: answer.receipt_count],
+        state.get("artifacts") or (),
+    ):
+        return answer
+    return None
+
+
+def _preserved_source_answer_on_failure(state, failure_reply: str | None) -> tuple[str, dict] | None:
+    if _state_is_scheduled_task_run(state):
+        return None
+    if (state.get("response_presentation") or {}).get("reviewed_source_recovery") is True:
+        # The common reviewer already published its grounded, structured facts.
+        # Literal source salvage must not replace that answer with raw excerpts.
+        return None
+    from nullion.browser_verified_records import captured_browser_reply
+
+    results = state.get("tool_results") or ()
+    artifacts = state.get("artifacts") or ()
+    metadata = {
+        **(state.get("response_presentation") or {}),
+        "source_report_status": "partial",
+        "fulfillment_satisfied": False,
+    }
+    if prepared := _current_prepared_answer(state):
+        reply = prepared.outcome.user_visible_message
+        # A resumed terminal error is already the chosen reply. It is not
+        # a separate set of findings to annotate with a second file notice.
+        if not prepared.finalized and _turn_has_artifact_delivery_contract(state) and not _completed_required_artifact_paths_for_turn(
+            state, list(artifacts)
+        ):
+            from nullion.chat_text import UserMessage, render_user_message
+
+            reply = render_user_message(
+                UserMessage(
+                    paragraphs=(reply,),
+                    footer="The requested file could not be attached. The findings above are available in text.",
+                )
+            )
+        return reply, {
+            **metadata,
+            "source_answer_preserved": True,
+            "source_answer_terminal_failure": failure_reply,
+        }
+    if captured := captured_browser_reply(
+        results,
+        previous=getattr(state.get("workflow_checkpoint"), "browser_provider_snapshots", ()),
+        request_invocation_ids=state.get("invocation_metadata") or {},
+    ):
+        reply, count = captured
+        return reply, {
+            **metadata,
+            "verified_browser_results": bool(count),
+            "verified_browser_page_count": count,
+            "retained_research_findings": True,
+        }
+    return None
+
+
+def _render_scheduled_report_presentation(state, final_text):
+    if not (state.get("tool_flow_context") or {}).get("scheduled_task_run"):
+        return state, final_text
+    from nullion.chat_text import render_report_envelope
+
+    layout = {}
+    rendered = render_report_envelope(final_text, diagnostics=layout, include_title=False)
+    if layout:
+        state = {**state, "response_presentation": {**dict(state.get("response_presentation") or {}), **layout}}
+    return state, rendered
+
+
+def offer_next_questions(reply, follow_up, results):
+    """Put the writer's optional menu below an answer: (reply, options). Only its options are numbered.
+
+    A question that Nullion needs answered comes first, because a number can mean only one menu.
+    """
+    from nullion.chat_text import render_choice_reply
+    from nullion.live_tracking_tools import pending_tracking_clarification
+    from nullion.markdown_tables import reserve_choice_numbers
+
+    if not isinstance(follow_up, dict) or pending_tracking_clarification(results):
+        return reply, ()
+    try:
+        return render_choice_reply(reserve_choice_numbers(reply), follow_up)
+    except ValueError:
+        return reply, ()  # Optional suggestions cannot veto the answer.
+
+
+def _finish_itemized_research(state, source_completed, *, reply=None, submitted=False, reviewed_items=None,
+                              reached_call_limit=False, **failure):
+    """Publish the committed items when tools or the writer reach a terminal result."""
+    from nullion.request_outcomes import (
+        apply_research_answer,
+    )
+
+    from .destinations import _publication_receipts, _publication_scope
+
+    registry = state["tool_registry"]
+    receipts = state["tool_results"]
+    results = list(_publication_receipts(receipts, _publication_scope(receipts, registry=registry)))
+    checkpoint = state["workflow_checkpoint"]
+    retained = state.get("retained_itemized_results") or ()
+    if reply is None:
+        captions = (state.get("itemized_layout") or {}).get("captions", {})
+        reply = apply_research_answer(
+            {"items": [], "captions": captions},
+            checkpoint,
+            results,
+            registry,
+            source_completed,
+            retained_items=retained,
+            read_attempts=receipts,
+            reached_call_limit=reached_call_limit,
+            request_text=_public_read_request(state),
+            headline=answer_headline(state, state.get("itemized_layout")),
+        )
+    fulfilled = (
+        (submitted or bool(retained))
+        and research_answer_complete(checkpoint, results, source_completed, registry)
+    )
+    reviewed = retained if reviewed_items is None else reviewed_items
+    if reply and (submitted or retained) and not _state_is_scheduled_task_run(state):
+        layout = state.get("itemized_layout") or {}
+        # A draft menu can assume matches that did not qualify. Use the shared
+        # partial-result continuation when no supported matches survived.
+        if (layout.get("follow_up")
+                and (fulfilled or any(item.supports_follow_up for item in reviewed))
+                and not any(row.get("itemized", {}).get("exact_format_excerpt")
+                            for row in checkpoint.outcomes.values())):
+            reply, options = offer_next_questions(reply, layout.get("follow_up"), receipts)
+            if options:
+                state = {
+                    **state,
+                    "response_presentation": {
+                        **(state.get("response_presentation") or {}),
+                        "numbered_choices": options,
+                    },
+                }
+    return _complete_agent_turn(
+        state,
+        final_text=reply,
+        response_fulfilled=fulfilled,
+        completion_failure_reply=None if fulfilled else reply,
+        normal_finalization=fulfilled,
+        retain_verified_partial=not fulfilled,
+        **({} if fulfilled else failure),
+    )
+
+
+def _complete_agent_turn(
+    state: _AgentTurnGraphState,
+    *,
+    final_text: str | None,
+    suspended_for_approval: bool = False,
+    approval_id: str | None = None,
+    reached_iteration_limit: bool = False,
+    raw_tool_payload_blocked: bool = False,
+    response_fulfilled: bool | None = None,
+    model_timed_out: bool = False,
+    model_response_failed: bool = False,
+    completion_failure_reply: str | None = None,
+    normal_finalization: bool = False,
+    review_at_limit: bool = False,
+    preparation_applied: bool = False,
+    native_confirmation_only: bool = False,
+    research_fallback: bool = False,
+    retain_verified_partial: bool = False,
+) -> dict[str, object]:
+    return _TurnCompletion(
+        state=state,
+        final_text=final_text,
+        suspended_for_approval=suspended_for_approval,
+        approval_id=approval_id,
+        reached_iteration_limit=reached_iteration_limit,
+        raw_tool_payload_blocked=raw_tool_payload_blocked,
+        response_fulfilled=response_fulfilled,
+        model_timed_out=model_timed_out,
+        model_response_failed=model_response_failed,
+        completion_failure_reply=completion_failure_reply,
+        normal_finalization=normal_finalization,
+        review_at_limit=review_at_limit,
+        preparation_applied=preparation_applied,
+        native_confirmation_only=native_confirmation_only,
+        research_fallback=research_fallback,
+        retain_verified_partial=retain_verified_partial,
+    ).resolve()
+
+
+def _complete_verified_scheduled_summary(state: _AgentTurnGraphState, text: str | None) -> dict[str, object]:
+    """Use a single summary, or retain independently verified file delivery."""
+    from nullion.response_sanitizer import (
+        is_raw_tool_payload_reply,
+        is_safe_raw_tool_payload_replacement_reply,
+    )
+
+    state, text = _render_scheduled_report_presentation(state, text)
+    results = state.get("tool_results") or ()
+    unsafe = is_raw_tool_payload_reply(reply=text, tool_results=results) or (
+        is_safe_raw_tool_payload_replacement_reply(reply=text, tool_results=results)
+    )
+    if text and not unsafe:
+        text = sanitize_user_visible_reply(
+            user_message=state.get("user_message"),
+            reply=text,
+            tool_results=results,
+            presentation_metadata=state.setdefault("response_presentation", {}),
+            defer_action_receipts=True,
+        )
+    if not text or unsafe or (state.get("response_presentation") or {}).get("fulfillment_satisfied") is False:
+        text = "Report attached. The chat summary could not be delivered."
+        state = {
+            **state,
+            "response_presentation": {
+                **(state.get("response_presentation") or {}),
+                "report_summary_unavailable": True,
+            },
+        }
+        return _complete_agent_turn(state, final_text=text, response_fulfilled=False, normal_finalization=True)
+    return _complete_agent_turn(state, final_text=text, normal_finalization=True)
+
+
+@dataclass(slots=True)
+class _TurnCompletion:
+    """Apply native receipts and preserve useful work at every terminal exit."""
+
+    state: _AgentTurnGraphState
+    final_text: str | None
+    suspended_for_approval: bool
+    approval_id: str | None
+    reached_iteration_limit: bool
+    raw_tool_payload_blocked: bool
+    response_fulfilled: bool | None
+    model_timed_out: bool
+    model_response_failed: bool
+    completion_failure_reply: str | None
+    normal_finalization: bool
+    review_at_limit: bool
+    preparation_applied: bool
+    native_confirmation_only: bool
+    research_fallback: bool
+    retain_verified_partial: bool
+    native_failure_reply: str | None = field(init=False)
+    scheduled_verified: bool = field(init=False)
+    ready_paths: tuple[str, ...] = field(init=False)
+    scheduled_file_changed: bool = field(init=False)
+    budget: ResearchBudget | None = field(init=False)
+    retained_terminal_output: bool = field(init=False)
+    workflow: Any = field(init=False)
+    source_selection: Any = field(init=False)
+    tool_registry: ToolRegistry = field(init=False)
+    cleanup_scope: str = field(init=False)
+    required_artifact_extensions: list[str] = field(init=False)
+    artifact_delivery_required: bool = field(init=False)
+    artifact_delivery_satisfied: bool = field(init=False)
+    retained_destination_reply: str | None = field(init=False)
+    budget_continuation_scope: dict = field(init=False)
+    results: list[ToolResult] = field(init=False)
+    research_submission: dict | None = field(init=False)
+
+    @property
+    def awaiting_input(self) -> bool:
+        return (self.state.get("response_presentation") or {}).get("needs_input") is True
+
+    def resolve(self):
+        self._prepare_content()
+        self._apply_producer_status()
+        self._apply_action_receipts()
+        selection = self._select_deliverables()
+        if selection is not None:
+            return selection
+        self._record_outcomes()
+        self._preserve_research()
+        self._name_unopened_pages()
+        self._attach_tracking_question()
+        self._prepare_continuation()
+        self._publish()
+        return self._result()
+
+    def _prepare_content(self):
+        if self.research_fallback and _state_is_scheduled_task_run(self.state):
+            from nullion.read_delivery import has_current_account_reads
+
+            if has_current_account_reads(self.state.get("tool_results") or (), self.state["tool_registry"]):
+                # The generic research fallback renders workflow descriptions and
+                # proof values. A private scheduled report owns its presentation.
+                self.final_text = self.completion_failure_reply = "Some scheduled checks remain incomplete."
+                self.state = {
+                    **self.state,
+                    "response_presentation": {
+                        **(self.state.get("response_presentation") or {}),
+                        "scheduled_account_research_fallback": True,
+                    },
+                }
+        self.native_failure_reply = (
+            self.completion_failure_reply
+            if self.model_response_failed
+            and not (self.state.get("response_presentation") or {}).get("retained_research_findings")
+            else None
+        )
+        self.scheduled_verified = self.state.get("scheduled_verified_delivery") is True
+        self.ready_paths = (
+            _scheduled_verified_report_paths(self.state, self.state.get("workflow_checkpoint"))
+            if self.scheduled_verified
+            else ()
+        )
+        self.scheduled_file_changed = self.scheduled_verified and not self.ready_paths
+        if self.scheduled_verified:
+            self.preparation_applied = True
+        if self.ready_paths:
+            self.state = {
+                **self.state,
+                "artifacts": list(self.ready_paths),
+                "response_presentation": {
+                    **(self.state.get("response_presentation") or {}),
+                    "scheduled_report_files_verified": True,
+                },
+            }
+        elif self.scheduled_file_changed:
+            self.final_text = self.completion_failure_reply = (
+                "A scheduled report file changed after verification and was withheld."
+            )
+            self.response_fulfilled = False
+            self.state = {
+                **self.state,
+                "artifacts": [],
+                "response_presentation": {
+                    "kind": "scheduled_failure",
+                    "fulfillment_satisfied": False,
+                    "report_file_conflict": True,
+                },
+            }
+        from nullion.research_budget import BROWSER_MODEL, current_budget
+
+        self.budget = current_budget()
+        if self.budget is not None:
+            self.state.setdefault("work_usage", {}).update(self.budget.usage())
+            store = self.state.get("runtime_store")
+            stages = self.budget.stage_usage()
+            # A task that only used the browser never starts research, but its model calls are recorded too.
+            recorded = self.budget.active or bool((stages.get(BROWSER_MODEL) or {}).get("calls"))
+            stages = stages if recorded else {}
+            if over := {name: row for name, row in stages.items() if row["over"]}:
+                logger.warning("research stage over its limit conversation_id=%s stages=%s",
+                               self.state.get("conversation_id"), over)
+            if recorded and callable(getattr(store, "add_conversation_event", None)):
+                try:
+                    store.add_conversation_event(
+                        {
+                            "event_type": "conversation.research_budget",
+                            "conversation_id": self.state.get("conversation_id"),
+                            "turn_id": self.state.get("turn_id"),
+                            "execution_id": self.state.get("cleanup_scope"),
+                            "created_at": datetime.now(UTC).isoformat(),
+                            "phase": "writing" if self.budget.writing() else "research",
+                            "effort": self.budget.effort,
+                            "reason": self.budget.reason,
+                            "usage": self.budget.usage(),
+                            "limits": self.budget.limits(),
+                            "stages": stages,
+                        }
+                    )
+                except Exception:
+                    logger.debug("Research usage could not be recorded", exc_info=True)
+        self.state = {
+            **self.state,
+            "completion_interruption": {
+                "model_timed_out": self.model_timed_out,
+                "model_response_failed": self.model_response_failed,
+                "reached_iteration_limit": self.reached_iteration_limit,
+                "raw_tool_payload_blocked": self.raw_tool_payload_blocked,
+            },
+        }
+        from nullion.completion_pipeline import current_preparation_failure
+
+        self.state, self.final_text = _render_scheduled_report_presentation(self.state, self.final_text)
+        self.retained_terminal_output = False
+        if (
+            not self.preparation_applied
+            and not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+            and not self.awaiting_input
+            and not pending_source_selection(self.state.get("tool_results"))
+            and callable(self.state.get("completion_preparer"))
+        ):
+            from nullion.completion_pipeline import (
+                CompletionFileConflictError,
+                prepare_completion,
+            )
+            from nullion.execution_outcome import prepared_answer_matches
+
+            try:
+                prepared_state, prepared_text, changed = prepare_completion(self.state, self.final_text)
+            except CompletionFileConflictError as exc:
+                from nullion.artifact_lifecycle import record_delivery_manifest
+                from nullion.workflow_reasoning import outcome_binding
+
+                candidates = list(self.state.get("artifacts") or ())
+                excluded = set(exc.paths) or {str(Path(path).resolve()) for path in candidates}
+                kept = [path for path in candidates if str(Path(path).resolve()) not in excluded]
+                notice = "A prepared file changed before delivery and was withheld."
+                record_delivery_manifest(
+                    self.state.get("tool_results") or (),
+                    kept,
+                    candidate_paths=candidates,
+                    review_status="completed",
+                    failure_message=notice if not kept else None,
+                )
+                self.state = {
+                    **self.state,
+                    "artifacts": kept,
+                    "response_presentation": {
+                        **dict(self.state.get("response_presentation") or {}),
+                        "report_file_conflict": True,
+                    },
+                    "completion_preparation_failure": {
+                        "code": "native_file_changed",
+                        "binding": outcome_binding("", {}, None, self.state.get("tool_results") or (), kept),
+                    },
+                }
+                from nullion.chat_text import UserMessage, render_user_message
+
+                self.final_text = render_user_message(
+                    UserMessage(paragraphs=(self.final_text,) if self.final_text else (), footer=notice)
+                )
+                prepared_state, prepared_text, changed = self.state, self.final_text, False
+            except Exception:
+                logger.warning("Completion content preparation failed", exc_info=True)
+                prepared_state, prepared_text, changed = self.state, self.final_text, False
+            if changed:
+                self.state, self.final_text = prepared_state, prepared_text
+                composed = self.state.get("completion_prepared_answer")
+                if not current_preparation_failure(self.state) and prepared_answer_matches(
+                    composed,
+                    _completion_review_original_request(self.state),
+                    self.state.get("tool_results") or (),
+                    self.state.get("artifacts") or (),
+                ):
+                    # A recovered composer supersedes its own timeout/dump; it does
+                    # not certify any source/action or selected file requirement.
+                    self.response_fulfilled = (
+                        False if self.state.get("completion_preparation_claim") is False else None
+                    )
+                    self.completion_failure_reply = None
+                    self.model_timed_out = self.model_response_failed = self.reached_iteration_limit = (
+                        self.raw_tool_payload_blocked
+                    ) = False
+                    self.normal_finalization = True
+                    self.retained_terminal_output = bool(
+                        self.state.get("artifacts")
+                        or (self.state.get("response_presentation") or {}).get("report_recovered_source_findings")
+                    )
+        if (
+            not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+            and not self.model_timed_out
+            and not self.model_response_failed
+            and not current_preparation_failure(self.state)
+        ):
+            # A production deadline does not invalidate a replacement already
+            # executed and verified through native receipts and current bytes.
+            from nullion.producer_completion import reconcile_artifact_method
+
+            self.state, method_changed = reconcile_artifact_method(
+                self.state,
+                _scope_required_tool_names(self.state.get("tool_registry"), self.state.get("tool_results")),
+            )
+            if method_changed:
+                _refresh_scoped_delivery_context(self.state, self.state["tool_registry"])
+                self.response_fulfilled = None  # Recheck every native output/action obligation below.
+        preparation_failed = bool(current_preparation_failure(self.state))
+        if preparation_failed:
+            # An editorial verdict cannot certify a report the producer failed to
+            # compose. Valid selected files and retained partial findings still
+            # follow their independent delivery contracts.
+            self.response_fulfilled = False
+
+    def _apply_producer_status(self):
+        terminal_recovery_code = self.state.get("terminal_recovery_code")
+        if terminal_recovery_code not in {"preflight_revision_stalled", "scope_selection_stalled"}:
+            terminal_recovery_code = None
+        if terminal_recovery_code:
+            self.state = {
+                **self.state,
+                "response_presentation": {
+                    **dict(self.state.get("response_presentation") or {}),
+                    "terminal_recovery_code": terminal_recovery_code,
+                    "recovery_exhausted": True,
+                },
+            }
+        pending_scheduler_action = (
+            _scheduler_action_contract_missing(
+                tool_registry=self.state.get("tool_registry"),
+                tool_results=list(self.state.get("tool_results") or ()),
+            )
+            if self.state.get("runtime_store") is not None
+            else None
+        )
+        # This is the common terminal boundary, including shortcuts that never
+        # pass through the ordinary finalize node. A successful tool receipt is
+        # execution evidence, not proof that the user's goal was met.
+        from nullion.report_completion import partial_report_receipt
+
+        content_receipt = self.state.get("completion_content_receipt")
+        if (
+            isinstance(content_receipt, Mapping)
+            and content_receipt.get("status") == "partial"
+            and partial_report_receipt(
+                _completion_review_original_request(self.state), content_receipt, self.state.get("artifacts") or []
+            )
+        ):
+            # File existence and an optional editorial grade cannot discharge a
+            # producer's explicit, current-byte-bound unfinished research receipt.
+            self.response_fulfilled = False
+            self.completion_failure_reply = self.final_text
+        if (
+            self.response_fulfilled is True
+            and (self.state.get("response_presentation") or {}).get("report_caption_only") is True
+        ):
+            # An unknown content verdict may become verified from current source
+            # and file evidence. Refresh only a producer-declared generic caption,
+            # preserving authored report summaries and explicit partial receipts.
+            self.final_text = _completed_required_artifact_reply(self.state.get("artifacts") or [])
+        if (
+            self.review_at_limit
+            and self.response_fulfilled is None
+            and self.state.get("artifacts")
+            and _turn_has_artifact_delivery_contract(self.state)
+            and self.state.get("completion_preparation_claim") is not False
+            and not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+            and not pending_scheduler_action
+            and pending_source_selection(self.state.get("tool_results")) is None
+        ):
+            # An exhausted execution allowance does not require an AI grade to
+            # deliver a finished native file contract. Reuse the ordinary runtime
+            # checks: missing actions, media, versions or explicit partial content
+            # still prevent this completion. Never grant additional execution.
+            completed_paths = _completed_required_artifact_paths_for_turn(
+                self.state, list(self.state["artifacts"])
+            )
+            if completed_paths and set(completed_paths) == set(self.state["artifacts"]):
+                caption = _completed_required_artifact_reply(completed_paths)
+                native = evaluate_response_fulfillment(
+                    store=self.state.get("runtime_store"),
+                    conversation_id=self.state.get("conversation_id", ""),
+                    user_message=_completion_review_original_request(self.state),
+                    reply=caption,
+                    tool_results=self.state.get("tool_results") or (),
+                    artifact_paths=completed_paths,
+                    artifact_roots=_artifact_verification_roots(self.state, self.state.get("tool_results") or ()),
+                    required_attachment_extensions=_required_attachment_extensions_from_turn_state(self.state),
+                    required_embedded_media_extensions=_required_embedded_media_extensions_from_turn_state(
+                        self.state
+                    ),
+                    required_tool_names=tuple(
+                        _scope_required_tool_names(
+                            self.state.get("tool_registry"), self.state.get("tool_results") or ()
+                        )
+                    ),
+                )
+                if native.satisfied:
+                    self.final_text, self.response_fulfilled, self.reached_iteration_limit = caption, True, False
+        if self.review_at_limit and self.response_fulfilled is True and self.state.get("artifacts"):
+            from nullion.artifact_lifecycle import record_delivery_manifest
+
+            self.final_text = _completed_required_artifact_reply(self.state["artifacts"])
+            record_delivery_manifest(
+                self.state.get("tool_results") or (),
+                self.state["artifacts"],
+                review_status="completed",
+                required_extensions=_required_attachment_extensions_from_turn_state(self.state),
+            )
+        if terminal_recovery_code and not self.retained_terminal_output:
+            from nullion.review_publication import render_incomplete_review
+
+            self.final_text = self.completion_failure_reply = render_incomplete_review(
+                _CompletionReviewDecision("blocked", runtime_failure_code=terminal_recovery_code)
+            )
+            self.response_fulfilled = False
+            if _state_is_scheduled_task_run(self.state) and not self.state.get("artifacts"):
+                self.state["response_presentation"] = {
+                    **self.state["response_presentation"],
+                    "kind": "scheduled_failure",
+                }
+        if self.raw_tool_payload_blocked or (
+            self.response_fulfilled is None
+            and (self.reached_iteration_limit or _agent_turn_was_cancelled(self.state))
+        ):
+            self.response_fulfilled = False
+        if self.response_fulfilled is False and not self.completion_failure_reply:
+            self.completion_failure_reply = self.final_text
+
+    def _apply_action_receipts(self):
+        from nullion.workflow_recovery import observe_state
+
+        self.workflow = observe_state(self.state)
+        self.source_selection = pending_source_selection(self.state.get("tool_results"))
+        if (
+            self.source_selection is not None
+            and not self.suspended_for_approval
+            and not self.reached_iteration_limit
+            and not self.model_timed_out
+        ):
+            self.final_text = self.source_selection.reply
+            self.response_fulfilled = None
+            self.completion_failure_reply = None
+            self.state = {**self.state, "response_presentation": self.source_selection.presentation}
+        elif (
+            only_failed_source_check(self.state.get("tool_results"))
+            and not self.suspended_for_approval
+            and not self.awaiting_input
+            and not self.reached_iteration_limit
+            and not self.model_timed_out
+            and not self.state.get("artifacts")
+            and not _agent_turn_was_cancelled(self.state)
+            and self.response_fulfilled is not False
+        ):
+            mixed = self.workflow is not None and len(self.workflow.outcomes) > 1
+            self.final_text = self.completion_failure_reply = (
+                f"{self.final_text}\n\n{SOURCE_CHECK_FAILURE}" if mixed and self.final_text else SOURCE_CHECK_FAILURE
+            )
+            self.response_fulfilled = False
+        # Direct terminal shortcuts must not promote an email preview to proof.
+        # Normal finalization recovers this presentation through the model first.
+        from nullion.source_context_projection import usable_mail_read
+        if not self.suspended_for_approval and any(map(usable_mail_read, self.state.get("tool_results") or ())):
+            presentation = dict(self.state.get("response_presentation") or {})
+            if not presentation:
+                sanitize_user_visible_reply(
+                    user_message=self.state.get("user_message"),
+                    reply=self.final_text,
+                    tool_results=self.state.get("tool_results"),
+                    presentation_metadata=presentation,
+                )
+            if (
+                presentation.get("kind") in {"source_preview", "source_summary"}
+                and presentation.get("fulfillment_satisfied") is False
+            ):
+                self.final_text = self.completion_failure_reply = (
+                    "I read the email, but couldn't verify the answer to your question. "
+                    "The available source records were not turned into a verified answer."
+                )
+                self.response_fulfilled = False
+                self.state = {
+                    **self.state,
+                    "response_presentation": {"kind": "unverified_email_answer", "fulfillment_satisfied": False},
+                }
+            elif (self.response_fulfilled is True and self.final_text and not self.awaiting_input
+                  and not self.native_confirmation_only and not self.state.get("artifacts")
+                  and not _agent_turn_was_cancelled(self.state) and not _state_is_scheduled_task_run(self.state)
+                  and not _turn_has_artifact_delivery_contract(self.state)):
+                from nullion.source_context_projection import unresolved_mail_batch
+                from nullion.request_delivery_requirements import required_action_receipt_delivery
+
+                results = self.state.get("tool_results") or ()
+                if not required_action_receipt_delivery(results) and unresolved_mail_batch(results):
+                    self.final_text += "\n\nI couldn’t read every selected message. The summary may be incomplete."
+                    self.completion_failure_reply = self.final_text
+                    self.response_fulfilled = False
+        self.tool_registry = self.state.get("tool_registry")
+        required_tools = _required_delivery_tools(
+            self.state, self.state.get("tool_results") or [], self.state.get("artifacts") or []
+        )
+        completed_tools = _completed_tool_names(self.state.get("tool_results"))
+        from nullion.intent_router import has_unambiguous_numbered_selection
+
+        # Options that the model wrote as text are its question too.
+        own_menu = self.final_text if has_unambiguous_numbered_selection("1", self.final_text) else None
+        if (
+            required_tools - completed_tools
+            and self.state.get("runtime_store") is not None
+            and self.source_selection is None
+            and self.response_fulfilled is None
+            and not self.suspended_for_approval
+            and not self.awaiting_input
+        ):
+            # Direct terminal paths must retain the same typed failure contract as
+            # model finalization, rather than recording a failed action as success.
+            decision = evaluate_response_fulfillment(
+                store=self.state["runtime_store"],
+                conversation_id=self.state["conversation_id"],
+                user_message=self.state["user_message"],
+                reply=self.final_text or "",
+                preserve_authored_reply=self.normal_finalization,
+                tool_results=self.state.get("tool_results") or [],
+                required_tool_names=required_tools,
+                artifact_paths=self.state.get("artifacts") or [],
+                artifact_roots=_artifact_roots_for_agent_turn(
+                    self.state["runtime_store"], self.state["principal_id"]
+                ),
+            )
+            if not decision.satisfied:
+                self.final_text = self.completion_failure_reply = decision.reply
+                self.response_fulfilled = False
+        missing_scope_action = _scheduler_action_contract_missing(
+            tool_registry=self.tool_registry,
+            tool_results=list(self.state.get("tool_results") or []),
+        )
+        if missing_scope_action and not self.suspended_for_approval:
+            self.final_text = _missing_scope_action_final_reply(
+                missing_scope_action, tool_results=self.state.get("tool_results"),
+                tool_registry=self.tool_registry, answer=own_menu or self.final_text, asked=self.awaiting_input,
+            )
+            self.completion_failure_reply = self.final_text
+            self.response_fulfilled = False
+        if (
+            self.source_selection is None
+            and not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+            and not self.awaiting_input
+            and self.response_fulfilled is not True
+            and (
+                self.response_fulfilled is False
+                or self.model_timed_out
+                or self.reached_iteration_limit
+                or any(
+                    normalize_tool_status(result.status) in {"failed", "denied"}
+                    for result in self.state.get("tool_results") or []
+                )
+            )
+        ):
+            preserved = _preserved_source_answer_on_failure(self.state, self.completion_failure_reply)
+            if preserved is not None:
+                self.final_text, presentation = preserved
+                self.completion_failure_reply = self.final_text
+                self.response_fulfilled = False
+                self.state = {**self.state, "response_presentation": presentation}
+        capture_fulfilled = bool(
+            completed_capture_paths(
+                getattr(self.tool_registry, "turn_tool_scope_decision", None), self.state.get("tool_results")
+            )
+            or delivered_capture_paths(
+                getattr(self.tool_registry, "turn_tool_scope_decision", None),
+                self.state.get("tool_results"),
+                str(self.final_text or ""),
+            )
+        )
+        if (
+            capture_fulfilled
+            and self.response_fulfilled is not False
+            and not self.suspended_for_approval
+            and not missing_scope_action
+        ):
+            self.response_fulfilled = True
+
+    def _name_what_was_not_created(self):
+        """The refused part is said by Nullion itself, because the model's answer may leave it out."""
+        from nullion.execution_outcome import missing_scheduler_creations, uncreated_scheduler_names
+        from nullion.response_sanitizer import _action_receipt_reply_over_drift
+
+        if _agent_turn_was_cancelled(self.state) or self.suspended_for_approval:
+            return
+        if names := uncreated_scheduler_names(self.state.get("tool_results")):
+            line = "Not created: " + ", ".join(names) + ". Ask for it again in its own message."
+            for field_name in ("final_text", "completion_failure_reply"):
+                if (text := getattr(self, field_name)) and line not in text:
+                    setattr(self, field_name, f"{text}\n\n{line}")
+            self.response_fulfilled = False
+        elif not self.awaiting_input and self.workflow is not None and (
+                counts := missing_scheduler_creations(self.workflow.outcomes, self.state.get("tool_results"))):
+            line = "Created {} of the {} requested jobs or reminders. Ask for the missing ones again.".format(*counts)
+            for field_name in ("final_text", "completion_failure_reply"):
+                if (text := getattr(self, field_name)) and line not in text:
+                    # With the receipts in it, no later step replaces this text by the receipts alone.
+                    receipts = _action_receipt_reply_over_drift(text, list(self.state.get("tool_results")))
+                    kept = None if receipts and receipts.startswith(text.strip()) else text
+                    setattr(self, field_name, "\n\n".join(filter(None, (kept, receipts, line))))
+            self.response_fulfilled = False
+
+    def _possible_submission_warnings(self):
+        from nullion.source_observation_contract import POSSIBLY_SUBMITTED, failed_sites, failed_sites_text
+
+        if _agent_turn_was_cancelled(self.state):
+            return []
+        return [failed_sites_text([site]) for site in dict.fromkeys(failed_sites(self.state.get("tool_results") or ()))
+                if site[1] == POSSIBLY_SUBMITTED]
+
+    def _warn_about_a_possible_submission(self):
+        """Every reply says it, so nobody books twice. It does not depend on what the model wrote."""
+        for warning in self._possible_submission_warnings():
+            for name in ("final_text", "completion_failure_reply"):
+                text = getattr(self, name)
+                if text and warning not in text:
+                    setattr(self, name, f"{text}\n\n{warning}")
+
+    def _select_deliverables(self):
+        artifact_candidates = artifact_paths_from_tool_results(self.state.get("tool_results") or [])
+        delivery_interrupted = (
+            self.model_timed_out or self.model_response_failed or self.state.get("research_evidence_incomplete")
+        )
+        partial_digests = {}
+        if self.state.get("artifacts"):
+            from nullion.artifact_lifecycle import record_delivery_manifest
+
+            selected, ambiguous, equivalent_reply = (
+                (list(self.ready_paths), False, None)
+                if self.ready_paths
+                else _select_turn_delivery_paths(
+                    self.state, self.state["artifacts"], self.state.get("tool_results") or (), self.final_text
+                )
+            )
+            self.final_text = equivalent_reply or self.final_text
+            if (
+                delivery_interrupted
+                and self.source_selection is None
+                and not self.suspended_for_approval
+                and not _agent_turn_was_cancelled(self.state)
+                and not self.awaiting_input
+            ):
+                partial_only = ambiguous
+                if partial_only:
+                    selected, ambiguous, _ = _select_turn_delivery_paths(
+                        self.state,
+                        self.state["artifacts"],
+                        self.state.get("tool_results") or (),
+                        None,
+                        allow_partial=True,
+                    )
+                if selected:
+                    candidates = selected
+                    selected, partial_digests = _verify_interrupted_delivery_paths(
+                        self.state, candidates, require_seal=partial_only
+                    )
+                    ambiguous = partial_only and not selected
+                    if len(selected) < len(candidates):
+                        self.response_fulfilled = False
+            if (
+                ambiguous
+                and not self.state.get("artifact_selection_nudged")
+                and not self.suspended_for_approval
+                and not self.model_timed_out
+                and not self.model_response_failed
+                and not _agent_turn_was_cancelled(self.state)
+            ):
+                # Stopping production does not discard completed files. One final
+                # read-only choice may select them; it cannot reopen production.
+                selection = _artifact_selection_update(
+                    self.state, self.state["artifacts"], "The prepared files are ready for delivery."
+                )
+                return {
+                    **self.state,
+                    **selection,
+                    "artifact_terminal_selection_only": True,
+                    "completion_recovery_pending": True,
+                }
+            # A pending action does not revoke already-created deliverables. They
+            # must remain available for its preview while execution stays paused.
+            if ambiguous or _agent_turn_was_cancelled(self.state):
+                selected = []
+                if ambiguous and not self.suspended_for_approval:
+                    self.final_text = self.completion_failure_reply = (
+                        "I created files, but couldn't confirm which final versions to deliver."
+                    )
+                    self.response_fulfilled = False
+            self.state = {**self.state, "artifacts": selected}
+            record_delivery_manifest(
+                self.state.get("tool_results"),
+                selected,
+                candidate_paths=self.state.get("artifacts"),
+                verified_digests=partial_digests or None,
+                reply_presents_files=len(selected) > 1 and len(_introduced_files(
+                    selected, self.final_text, self.state.get("tool_results") or ())) == len(selected),
+            )
+        self.cleanup_scope = self.state.get("cleanup_scope") or f"turn-{uuid4().hex}"
+        self.required_artifact_extensions = list(_required_attachment_extensions_from_turn_state(self.state))
+        missing_html_variants = bool(self.state.get("artifact_missing_html_variants"))
+        from nullion.scheduled_artifact_contract import (
+            missing_deliverables,
+            scoped_deliverables,
+        )
+
+        scheduled_slots = scoped_deliverables(self.state)
+        scheduled_missing = missing_deliverables(
+            scheduled_slots,
+            self.state.get("artifacts") or (),
+            self.state.get("tool_results") or (),
+            self.tool_registry,
+        )
+        self.artifact_delivery_required = (
+            _turn_has_artifact_delivery_contract(self.state)
+            or missing_html_variants
+            or any(row["required"] for row in scheduled_slots)
+        )
+        if scheduled_missing and not self.suspended_for_approval:
+            self.response_fulfilled = False
+            self.state = {
+                **self.state,
+                "response_presentation": {
+                    **(self.state.get("response_presentation") or {}),
+                    "missing_scheduled_deliverables": list(scheduled_missing),
+                },
+            }
+        if missing_html_variants and not self.suspended_for_approval:
+            self.response_fulfilled = False
+            self.state = {
+                **self.state,
+                "response_presentation": {
+                    **(self.state.get("response_presentation") or {}),
+                    "missing_html_variants": list(self.state["artifact_missing_html_variants"]),
+                },
+            }
+        if (
+            self.artifact_delivery_required
+            and self.response_fulfilled is False
+            and not self.suspended_for_approval
+            and not self.awaiting_input
+        ):
+            # Direct terminal paths (including repair exhaustion) must carry the
+            # same final artifact decision as normal finalization. Outer recovery
+            # must not restart generation after this turn already reviewed files.
+            presentation = dict(self.state.get("response_presentation") or {})
+            presentation.update(artifact_terminal=True, fulfillment_satisfied=False)
+            self.state = {**self.state, "response_presentation": presentation}
+            from nullion.artifact_lifecycle import record_delivery_manifest
+
+            record_delivery_manifest(
+                self.state.get("tool_results"),
+                self.state.get("artifacts") or [],
+                candidate_paths=artifact_candidates,
+                review_status="partial" if delivery_interrupted and self.state.get("artifacts") else None,
+                verified_digests=partial_digests or None,
+                failure_message=self.completion_failure_reply or self.final_text
+                if not self.state.get("artifacts")
+                else None,
+                failure_is_reply=True,
+            )
+        self.artifact_delivery_satisfied = not self.artifact_delivery_required or bool(
+            self.state.get("artifacts")
+            and (
+                completed_delivery_paths := _completed_required_artifact_paths_for_turn(
+                    self.state,
+                    list(self.state.get("artifacts") or []),
+                    allow_partial_report=True,
+                )
+            )
+            and {str(Path(path).resolve()) for path in completed_delivery_paths}.issubset(
+                {str(Path(path).resolve()) for path in self.state["artifacts"]}
+            )
+        )
+        if missing_html_variants or scheduled_missing:
+            self.artifact_delivery_satisfied = False
+        if (
+            self.response_fulfilled is True
+            and not self.artifact_delivery_satisfied
+            and not self.suspended_for_approval
+        ):
+            # Semantic source evidence cannot certify an attachment that final
+            # selection did not retain. Keep any useful answer, but never persist a
+            # successful execution receipt for an undeliverable requested file.
+            self.response_fulfilled = False
+        if (
+            self.response_fulfilled is None
+            and self.source_selection is None
+            and not self.awaiting_input
+            and not self.suspended_for_approval
+            and not self.model_timed_out
+            and not self.model_response_failed
+            and not self.reached_iteration_limit
+            and not _agent_turn_was_cancelled(self.state)
+        ):
+            # The primary producer has finished. Native receipts and output
+            # contracts still enforce actions, selected files and actual delivery;
+            # there is no secondary model grade to wait for or imitate.
+            native = evaluate_response_fulfillment(
+                store=self.state.get("runtime_store"),
+                conversation_id=self.state.get("conversation_id", ""),
+                user_message=_completion_review_original_request(self.state),
+                reply=self.final_text or "",
+                tool_results=self.state.get("tool_results") or (),
+                artifact_paths=self.state.get("artifacts") or (),
+                artifact_roots=_artifact_verification_roots(self.state, self.state.get("tool_results") or ()),
+                required_attachment_extensions=self.required_artifact_extensions,
+                required_embedded_media_extensions=_required_embedded_media_extensions_from_turn_state(self.state),
+                required_tool_names=tuple(
+                    _scope_required_tool_names(
+                        self.state.get("tool_registry"), self.state.get("tool_results") or ()
+                    )
+                ),
+            )
+            self.response_fulfilled = native.satisfied
+
+    def _record_outcomes(self):
+        if self.workflow is not None and self.workflow.outcomes:
+            from nullion.request_outcomes import (
+                pending,
+                read_coverage_footer,
+                satisfied,
+                snapshot,
+            )
+
+            if (
+                self.response_fulfilled is True
+                and self.artifact_delivery_required
+                and self.artifact_delivery_satisfied
+                and self.state.get("verified_package_selection")
+                and not self.suspended_for_approval
+            ):
+                _bind_selected_package_artifacts(self.state, self.workflow)
+
+            if (
+                not self.suspended_for_approval
+                and self.source_selection is None
+                and not _agent_turn_was_cancelled(self.state)
+                and not self.awaiting_input
+            ):
+                drafts = self.state.get("inline_draft_submission") or {}
+                draft_ids = [
+                    key for key, row in pending(self.workflow.outcomes).items() if row["kind"] == "inline_draft"
+                ]
+                if draft_ids:
+                    if all(key in drafts for key in draft_ids):
+                        self.final_text = "\n\n".join(f"**Draft**\n\n{drafts[key]}" for key in draft_ids)
+                        for key in draft_ids:
+                            self.workflow.outcomes[key]["status"] = "verified"
+                    else:
+                        self.final_text = "I haven’t prepared the requested draft for review yet."
+                        self.response_fulfilled = False
+                    if self.response_fulfilled is False:
+                        self.completion_failure_reply = self.final_text
+                if self.final_text and (
+                    footer := read_coverage_footer(self.workflow.outcomes, self.state.get("tool_results") or ())
+                ):
+                    self.final_text = f"{self.final_text.rstrip()}\n\n{footer}"
+                    if self.response_fulfilled is False:
+                        self.completion_failure_reply = self.final_text
+            outcomes_satisfied = satisfied(self.workflow.outcomes)
+            if (
+                outcomes_satisfied
+                and self.state.get("research_answer_applied")
+                and self.budget is not None
+                and any(
+                    row["required"] and row["kind"] in {"action", "artifact"}
+                    for row in self.workflow.outcomes.values()
+                )
+            ):
+                from nullion.request_outcomes import research_outcomes_supported
+
+                outcomes_satisfied = research_outcomes_supported(
+                    self.workflow,
+                    self.state.get("tool_results") or (),
+                    self.budget.source_completed,
+                    registry=self.state["tool_registry"],
+                    mixed_delivery=True,
+                )
+            if not outcomes_satisfied:
+                self.response_fulfilled = False
+                self.completion_failure_reply = self.final_text
+            self.state = {
+                **self.state,
+                "response_presentation": {
+                    **dict(self.state.get("response_presentation") or {}),
+                    "request_outcomes": snapshot(self.workflow.outcomes),
+                },
+            }
+
+    def _preserve_research(self):
+        self.budget_continuation_scope = {}
+        if (
+            self.reached_iteration_limit
+            and self.response_fulfilled is not True
+            and not self.suspended_for_approval
+            and not _state_is_scheduled_task_run(self.state)
+        ):
+            from nullion.research_budget import capture_research_scope
+
+            self.budget_continuation_scope = capture_research_scope(self.tool_registry)
+        if (
+            self.reached_iteration_limit
+            and self.response_fulfilled is False
+            and self.workflow is not None
+            and self.budget is not None
+            and not self.suspended_for_approval
+            and not _state_is_scheduled_task_run(self.state)
+        ):
+            from nullion.request_outcomes import (
+                incomplete_research_reply,
+                research_findings,
+                retained_research_source_links,
+            )
+
+            self.results = self.state.get("tool_results") or ()
+            findings = research_findings(
+                self.workflow,
+                self.results,
+                self.budget.source_completed,
+                authored=self.state.get("research_findings") or (),
+                registry=self.tool_registry,
+            )
+            parts = []
+            if findings:
+                parts.append(incomplete_research_reply(None, findings[:3]))
+            links = retained_research_source_links(
+                self.workflow, self.results, self.budget.source_completed, existing_reply="\n".join(parts)
+            )
+            if links:
+                parts.append(links)
+            if parts:
+                self.state = {
+                    **self.state,
+                    "response_presentation": {
+                        **(self.state.get("response_presentation") or {}),
+                        "tool_limit_evidence": "\n\n".join(parts),
+                    },
+                }
+        self.retained_destination_reply = None
+        if (
+            self.response_fulfilled is False
+            and self.state.get("destination_research_draft")
+            and (
+                self.model_timed_out
+                or self.model_response_failed
+                or self.reached_iteration_limit
+                or self.research_fallback
+            )
+            and not self.suspended_for_approval
+            and self.source_selection is None
+            and not _agent_turn_was_cancelled(self.state)
+            and not self.awaiting_input
+            and self.workflow is not None
+            and self.budget is not None
+            and not self.artifact_delivery_required
+            and not _state_is_scheduled_task_run(self.state)
+        ):
+            from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+            from nullion.request_outcomes import (
+                append_verified_source_links,
+                ground_research_links,
+                incomplete_research_reply,
+            )
+
+            remaining = [
+                row for row in self.workflow.outcomes.values() if row["required"] and row["status"] != "verified"
+            ]
+            if all(row["kind"] in {"source_link", "listed_link"} for row in remaining):
+                self.results = self.state.get("tool_results") or ()
+                self.final_text = append_verified_source_links(
+                    self.state["destination_research_draft"], self.workflow, self.results
+                )
+                self.final_text = ground_research_links(
+                    self.final_text,
+                    self.results,
+                    self.budget.source_completed,
+                    self.workflow.discovered_sources,
+                    url_allowed=BrowserPolicy().is_allowed,
+                )
+                if limitations := incomplete_research_reply(self.workflow, ()):
+                    self.final_text += "\n\n" + limitations
+                self.retained_destination_reply = self.completion_failure_reply = self.final_text
+        if (
+            self.model_timed_out
+            and self.artifact_delivery_required
+            and not self.artifact_delivery_satisfied
+            and not self.suspended_for_approval
+            and not self.scheduled_file_changed
+            and not (self.state.get("response_presentation") or {}).get("source_answer_preserved")
+        ):
+            from nullion.chat_text import UserMessage, render_user_message
+
+            notice = (
+                "The response timed out before I could finish the remaining files."
+                if self.state.get("artifacts")
+                else "This request could not create the required report file. The model timed out while preparing it."
+            )
+            presentation = self.state.get("response_presentation") or {}
+            retained = any(
+                presentation.get(key)
+                for key in (
+                    "retained_research_findings",
+                    "verified_browser_results",
+                    "reviewed_source_recovery",
+                )
+            )
+            self.final_text = self.completion_failure_reply = render_user_message(
+                UserMessage(
+                    paragraphs=(self.final_text,)
+                    if retained and self.final_text and not self.raw_tool_payload_blocked
+                    else (),
+                    footer=notice,
+                )
+            )
+
+    def _prepare_continuation(self):
+        self.research_submission = None
+        public_writer_timed_out = (
+            self.model_timed_out
+            and self.workflow is not None
+            and not self.state.get("research_findings")
+            and not _state_is_scheduled_task_run(self.state)
+            and not self.artifact_delivery_required
+            and _fresh_public_link_research(
+                self.state.get("tool_results") or (),
+                self.workflow.outcomes,
+                include_listed_links=True,
+                allow_fact_only=True,
+            )
+        )
+        if (
+            self.workflow is not None
+            and self.budget is not None
+            and self.budget.reason
+            and (self.state.get("tool_flow_context") or {}).get("allow_research_budget_pause") is True
+            and self.response_fulfilled is False
+            and not self.suspended_for_approval
+            and not public_writer_timed_out
+            and not _agent_turn_was_cancelled(self.state)
+            and self.source_selection is None
+            and not self.awaiting_input
+        ):
+            from nullion.research_budget import research_pause
+
+            self.research_submission = research_pause(
+                self.budget,
+                outcomes=self.workflow.outcomes,
+                results=self.state.get("tool_results") or (),
+                registry=self.tool_registry,
+                unavailable=_terminally_unavailable_tool_names(self.state.get("tool_results") or ()),
+            )
+        whole_request = (self.research_submission or {}).get("reason") == QUESTION_LIMIT
+        if self.research_submission is not None:
+            from nullion.request_outcomes import research_findings
+
+            self.results = self.state.get("tool_results") or ()
+            findings = research_findings(
+                self.workflow,
+                self.results,
+                self.budget.source_completed,
+                authored=self.state.get("research_findings") or (),
+                registry=self.tool_registry,
+            )
+            accepted = {row["invocation_id"] for row in deferred_execution_receipts(self.results)}
+            setup_messages = [
+                row.output["action_receipt"].get("summary")
+                for row in self.results
+                if row.invocation_id in accepted
+            ]
+            self.research_submission["findings"] = list(
+                dict.fromkeys(
+                    [
+                        *(line for line in setup_messages if isinstance(line, str) and line.strip()),
+                        *findings,
+                    ]
+                )
+            )
+            if (
+                not whole_request
+                and not self.research_submission["findings"]
+                and self.normal_finalization
+                and self.state.get("research_answer_applied")
+                and self.final_text
+                and not self.raw_tool_payload_blocked
+                and not _state_is_scheduled_task_run(self.state)
+                and not _turn_has_artifact_delivery_contract(self.state)
+            ):
+                from nullion.request_outcomes import (
+                    RESEARCH_ANSWER_OUTCOME_KINDS,
+                    current_run_verified_evidence,
+                    incomplete_research_reply,
+                )
+
+                required = {key: row for key, row in self.workflow.outcomes.items() if row["required"]}
+                facts = {key: row for key, row in required.items() if row["kind"] == "fact"}
+                if all(
+                    row["kind"] in RESEARCH_ANSWER_OUTCOME_KINDS
+                    or (row["kind"] == "read_coverage" and row["status"] == "verified")
+                    for row in required.values()
+                ) and any(
+                    self.budget.source_completed(result)
+                    for _, result, _, _ in current_run_verified_evidence(facts, self.results)
+                ):
+                    # The validated draft contains findings in its prose alone.
+                    # Deliver it normally so the user's answer is already visible.
+                    if limits := incomplete_research_reply(self.workflow, ()):
+                        self.final_text = self.completion_failure_reply = f"{self.final_text.rstrip()}\n\n{limits}"
+                    self.research_submission = None
+        self.results = self.state.get("tool_results") or ()
+        if (
+            not whole_request
+            and (self.research_submission is not None or self.reached_iteration_limit or (
+                self.budget is not None and self.budget.reason == "planned_reads_complete"
+                and self.workflow is not None and self.normal_finalization
+                and all(row["status"] == "pending" for row in self.workflow.outcomes.values() if row["required"])
+            ))
+            and self.response_fulfilled is False
+            and self.workflow is not None
+            and self.budget is not None
+            and not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+            and self.source_selection is None
+            and not self.awaiting_input
+            and not deferred_execution_receipts(self.results)
+            and not _state_is_scheduled_task_run(self.state)
+            and not _turn_has_artifact_delivery_contract(self.state)
+            and _fresh_public_link_research(
+                self.results,
+                self.workflow.outcomes,
+                include_listed_links=self.retain_verified_partial,
+                allow_fact_only=self.retain_verified_partial,
+            )
+        ):
+            from nullion.chat_text import ReplySection, UserMessage, render_user_message
+            from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+            from nullion.request_outcomes import (
+                ground_research_links,
+                incomplete_research_reply,
+                retained_research_source_links,
+                verified_research_page_findings,
+            )
+
+            policy = BrowserPolicy()
+            partial = self.retained_destination_reply or (
+                self.final_text if self.retain_verified_partial else None
+            )
+            if not partial:
+                passages = self._public_excerpts()
+                if not passages:
+                    passages = verified_research_page_findings(
+                        self.workflow, self.results, self.budget.source_completed
+                    )
+                partial_reply = incomplete_research_reply(self.workflow, passages)
+                verified_sources = retained_research_source_links(
+                    self.workflow,
+                    self.results,
+                    self.budget.source_completed,
+                    include_fact_sources=True,
+                    include_opened_pages=False,
+                    existing_reply=partial_reply if passages else "",
+                    url_allowed=policy.is_allowed,
+                )
+                if passages or verified_sources:
+                    partial = partial_reply
+                    if verified_sources:
+                        partial += "\n\n" + verified_sources
+                elif checked_sources := _checked_public_research_sources(
+                    self.results, self.budget.source_completed
+                ):
+                    checked_reply = render_user_message(
+                        UserMessage(
+                            sections=(ReplySection(heading="Sources checked", items=tuple(checked_sources)),),
+                        )
+                    )
+                    partial = checked_reply + "\n\n" + incomplete_research_reply(self.workflow, ())
+            if partial:
+                self.final_text = self.completion_failure_reply = (
+                    self.retained_destination_reply
+                    or ground_research_links(
+                        partial,
+                        self.results,
+                        self.budget.source_completed,
+                        self.workflow.discovered_sources,
+                        url_allowed=policy.is_allowed,
+                    )
+                )
+                # A delivered partial is terminal for this turn. Keep the limit in
+                # telemetry without asking a platform to replace the answer with a card.
+                self.state = {
+                    **self.state,
+                    "response_presentation": {
+                        **(self.state.get("response_presentation") or {}),
+                        "partial_research_limit": "iteration_limit"
+                        if self.reached_iteration_limit
+                        else self.budget.reason,
+                    },
+                }
+                self.reached_iteration_limit = False
+                self.budget_continuation_scope = {}
+                self.research_submission = None
+        if self.research_submission is not None:
+            if expired := self.state.get("expired_browser_receipts"):
+                self.research_submission["expired_browser_receipts"] = sorted(expired)
+            flow = self.state.get("tool_flow_context") or {}
+            browser_scope = flow.get("browser_session_scope")
+            if browser_scope and (browser := _browser_resource(self.tool_registry)) is not None:
+                lease_id = browser.retain_paused_sessions(
+                    source_scope=self.cleanup_scope,
+                    browser_scope=browser_scope,
+                    request_owner=flow.get("browser_session_owner"),
+                )
+                if lease_id:
+                    self.research_submission["browser_session"] = {"lease_id": lease_id, "scope": browser_scope}
+
+    def _show_answer_on_limit_card(self):
+        """The person decides with the finished answer in front of them, warnings included."""
+        if self.research_submission is None:
+            return
+        if warnings := self._possible_submission_warnings():
+            self.research_submission["warnings"] = warnings
+        answer = self.final_text
+        # At a call limit the answer is what the writer handed in, or the text that ended the request.
+        # A text beside another step is not.
+        written = self.research_submission.get("reason") == QUESTION_LIMIT or self.state.get("research_answer_applied")
+        if not written and self.state.get("research_final_text") and isinstance(answer, str) and answer.strip():
+            from nullion.response_sanitizer import holds_written_tool_call
+
+            # Broken form data or a written-out tool request is not an answer.
+            if not answer.lstrip().startswith(("{", "[{", "```")) and not holds_written_tool_call(answer, tags=True):
+                written, answer = True, f"This answer is not confirmed against the sources.\n\n{answer.strip()}"
+        if (written and isinstance(answer, str) and answer.strip() and not self.raw_tool_payload_blocked
+                and not self.model_timed_out and not self.model_response_failed):
+            from nullion.markdown_tables import reserve_choice_numbers
+
+            # On this card 1 and 2 mean Continue and Stop.
+            self.research_submission["answer"] = reserve_choice_numbers(answer).strip()
+
+    def _public_excerpts(self):
+        from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+        from nullion.request_outcomes import verified_research_passages
+
+        policy = BrowserPolicy()
+        return list(dict.fromkeys(row["excerpt"] for row in verified_research_passages(
+            self.workflow, self.state.get("tool_results") or ()) if row["excerpt"] and policy.is_allowed(row["source"])))
+
+    def _name_unopened_pages(self):
+        from nullion.request_outcomes import name_unopened_pages_once
+
+        if not self.final_text or self.suspended_for_approval or _state_is_scheduled_task_run(self.state):
+            return
+        shown = name_unopened_pages_once(
+            self.final_text, (self.state.get("response_presentation") or {}).get("numbered_choices") or ())
+        if self.completion_failure_reply == self.final_text:
+            self.completion_failure_reply = shown
+        self.final_text = shown
+
+    def _attach_tracking_question(self):
+        from nullion.chat_text import tool_user_choice
+        from nullion.live_tracking_tools import pending_tracking_clarification
+
+        if self.suspended_for_approval or _agent_turn_was_cancelled(self.state) or self.source_selection is not None:
+            return
+        results = self.state.get("tool_results") or ()
+        question = pending_tracking_clarification(results)
+        if not question:
+            return
+        presentation = dict(self.state.get("response_presentation") or {})
+        if question.get("extension_choice_id") or presentation.get("numbered_choices") or self.awaiting_input:
+            return
+        preserve = (self.state.get("research_answer_applied") or self.retain_verified_partial
+                    or any(presentation.get(key) for key in ("source_answer_preserved",
+                           "retained_research_findings", "reviewed_source_recovery", "verified_browser_results")))
+        answer = self.retained_destination_reply or (self.final_text if preserve else None)
+        if not answer:
+            answer = "\n".join(self._public_excerpts())
+        if answer and self.state.get("research_answer_applied"):
+            from nullion.markdown_tables import reserve_choice_numbers
+
+            answer = reserve_choice_numbers(answer)
+        self.final_text = self.completion_failure_reply = "\n\n".join(filter(None, (answer, question["clarification"])))
+        self.response_fulfilled = False
+        self._warn_about_a_possible_submission()
+        if answer:
+            from nullion.request_delivery_requirements import record_reviewed_choice_reply
+            record_reviewed_choice_reply(results, self.state.get("user_message"), self.final_text)
+        presentation.update(kind="clarification", needs_input=True)
+        if menu := tool_user_choice(question):
+            presentation["numbered_choices"] = menu.choices
+            from nullion.turn_context_policy import only_public_reads_requested
+
+            presentation["choice_settings"] = question.get("choice_settings")
+            presentation["choice_scope_is_plain"] = only_public_reads_requested(self.state.get("tool_registry"))
+        self.state = {**self.state, "response_presentation": presentation}
+
+    def _publish(self):
+        if self.workflow is not None:
+            self.workflow.finish(
+                self.state.get("tool_results") or (),
+                verified=self.response_fulfilled is True,
+                suspended=self.suspended_for_approval or self.research_submission is not None,
+                failed=self.response_fulfilled is False or self.model_timed_out or self.reached_iteration_limit,
+            )
+            from nullion.workflow_recovery import persist_state
+
+            persist_state(self.state)
+        from nullion.request_delivery_requirements import (
+            required_action_receipt_delivery,
+        )
+
+        if required_action_receipt_delivery(self.state.get("tool_results")):
+            self.final_text = (
+                sanitize_user_visible_reply(
+                    user_message=self.state.get("user_message"),
+                    reply=self.final_text,
+                    tool_results=self.state.get("tool_results"),
+                    source="agent",
+                )
+                or self.final_text
+            )
+            if self.response_fulfilled is False:
+                self.completion_failure_reply = self.final_text
+        if (
+            not self.native_confirmation_only
+            and not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+        ):
+            from nullion.completion_pipeline import remaining_execution_calls
+            from nullion.source_link_state import review_links
+
+            can_review = not (
+                self.scheduled_verified
+                or self.model_timed_out
+                or self.reached_iteration_limit
+                or remaining_execution_calls(self.state) == 0
+            )
+            self.final_text, link_review = review_links(
+                self.final_text,
+                request=_completion_review_original_request(self.state),
+                results=self.state.get("tool_results") or (),
+                client=getattr(self.state.get("orchestrator"), "model_client", None) if can_review else None,
+                usage=self.state.setdefault("work_usage", {}),
+                cache=self.state.setdefault("completion_requirement_contract_cache", {}).setdefault(
+                    "source_link_reviews", {}
+                ),
+            )
+            if link_review:
+                self.state = {
+                    **self.state,
+                    "response_presentation": {
+                        **dict(self.state.get("response_presentation") or {}),
+                        "source_link_state_review": link_review,
+                    },
+                }
+                add_event = getattr(self.state.get("runtime_store"), "add_conversation_event", None)
+                if callable(add_event):
+                    try:
+                        add_event(
+                            {
+                                "event_id": "link-state:" + uuid4().hex,
+                                "event_type": "conversation.link_state_review",
+                                "conversation_id": self.state.get("conversation_id"),
+                                "created_at": datetime.now(UTC).isoformat(),
+                                **link_review,
+                            }
+                        )
+                    except Exception:
+                        logger.debug("Link-state timing could not be recorded", exc_info=True)
+        if self.native_failure_reply and self.final_text == self.native_failure_reply:
+            self.state = {
+                **self.state,
+                "response_presentation": {
+                    **(self.state.get("response_presentation") or {}),
+                    "model_response_failure_notice": True,
+                },
+            }
+        self._warn_about_a_possible_submission()
+        self._name_what_was_not_created()
+        if _mixed_manual_cron_receipt(self.state, self.state.get("tool_results") or ()):
+            self.state = {
+                **self.state,
+                "response_presentation": {
+                    **(self.state.get("response_presentation") or {}),
+                    "manual_cron_independent_outcomes": True,
+                },
+            }
+        if (
+            (self.retain_verified_partial or self.research_fallback)
+            and self.response_fulfilled is False
+            and self.final_text
+            and self.research_submission is None
+            and self.source_selection is None
+            and not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+            and not _state_is_scheduled_task_run(self.state)
+            and not self.artifact_delivery_required
+            and not self.awaiting_input
+        ):
+            from nullion.chat_text import UserMessage, render_user_message
+            from nullion.intent_router import has_unambiguous_numbered_selection
+
+            if not has_unambiguous_numbered_selection("1", self.final_text):
+                options = ("Keep looking with the same requirements", "Stop here")
+                choices = render_user_message(UserMessage(paragraphs=("Reply with a number",), choices=options))
+                self.final_text = self.completion_failure_reply = f"{self.final_text.rstrip()}\n\n{choices}"
+                self.state = {
+                    **self.state,
+                    "response_presentation": {
+                        **(self.state.get("response_presentation") or {}),
+                        "numbered_choices": options,
+                        "pending_request": {
+                            "original_request": _completion_review_original_request(self.state),
+                            "research_stop_option": 2,
+                        },
+                    },
+                }
+        presentation = self.state.get("response_presentation") or {}
+        pending_reply = presentation.get("pending_request") or {}
+        if (
+            self.response_fulfilled is not True
+            and self.workflow is not None
+            and self.research_submission is None
+            and not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+            and "browser_confirmation" not in pending_reply
+            and (page := _keep_browser_page(
+                {**self.state, "cleanup_scope": self.cleanup_scope}, self.tool_registry,
+                self.state.get("tool_results") or (), self.workflow.outcomes))
+        ):
+            self.state = {
+                **self.state,
+                "response_presentation": {
+                    **presentation,
+                    "pending_request": {
+                        "original_request": _completion_review_original_request(self.state),
+                        **pending_reply,
+                        "browser_page": page,
+                    },
+                },
+            }
+        # Transport adapters reuse this notice verbatim. Record it only after
+        # the shared response has its final links and continuation choices.
+        if (
+            (self.model_timed_out or self.model_response_failed)
+            and not self.state.get("artifacts")
+            and self.final_text
+        ):
+            from nullion.artifact_lifecycle import record_delivery_manifest
+
+            # Preserve a native interruption at the shared delivery boundary rather
+            # than replacing its cause with an attachment/upload error.
+            self.results = list(self.state.get("tool_results") or ())
+            if not self.results:
+                self.results.append(
+                    ToolResult(
+                        f"execution-status-{uuid4().hex}",
+                        "execution_status",
+                        "failed",
+                        {"result_kind": "execution_status", "suppress_activity": True},
+                    )
+                )
+                self.state = {**self.state, "tool_results": self.results}
+            record_delivery_manifest(
+                self.results,
+                [],
+                review_status="unavailable",
+                failure_message=self.final_text,
+                failure_is_reply=True,
+                selection_diagnostic={
+                    "reason": "model_response_timeout" if self.model_timed_out else "model_response_failed"
+                },
+            )
+        self._show_answer_on_limit_card()
+
+    def _result(self):
+        result = TurnResult(
+            turn_id=f"turn-{uuid4().hex}",
+            final_text=self.final_text,
+            tool_results=list(self.state.get("tool_results") or []),
+            suspended_for_approval=self.suspended_for_approval,
+            approval_id=self.approval_id,
+            artifacts=list(dict.fromkeys(self.state.get("artifacts") or [])),
+            thinking_text=_agent_turn_thinking_text(self.state),
+            reached_iteration_limit=self.reached_iteration_limit,
+            raw_tool_payload_blocked=self.raw_tool_payload_blocked,
+            response_fulfilled=self.response_fulfilled,
+            completion_failure_reply=self.completion_failure_reply if self.response_fulfilled is False else None,
+            model_timed_out=self.model_timed_out,
+            model_response_failed=self.state["completion_interruption"]["model_response_failed"],
+            artifact_delivery_required=self.artifact_delivery_required,
+            artifact_delivery_satisfied=self.artifact_delivery_satisfied,
+            required_artifact_extensions=self.required_artifact_extensions,
+            response_presentation=dict(self.state.get("response_presentation") or {}),
+            messages_snapshot=list(self.state.get("messages") or [])
+            if self.reached_iteration_limit or self.research_submission or _state_is_scheduled_task_run(self.state)
+            else [],
+            completed_invocation_signatures=list(self.state.get("completed_invocation_signatures") or []),
+            completed_action_results=dict(self.state.get("completed_action_results") or {}),
+            workflow_checkpoint=self.workflow.to_dict() if self.workflow is not None else {},
+            outcome_review_receipt=None,
+            completion_review_handoff=None,
+            work_usage=dict(self.state.get("work_usage") or {}),
+            completed_read_results=dict(self.state.get("completed_read_results") or {}),
+            invocation_metadata=dict(self.state.get("invocation_metadata") or {}),
+            retained_read_context=deepcopy(
+                (self.state.get("tool_flow_context") or {}).get("retained_read_context") or {}
+            ),
+            code_mode_session_id=self.state.get("code_mode_session_id"),
+            research_budget_pause=self.research_submission,
+            research_findings=tuple(self.state.get("research_findings") or ()),
+            budget_continuation_scope=self.budget_continuation_scope,
+            budget_continuation_request=self.state.get("user_message") if self.budget_continuation_scope else None,
+        )
+        from nullion.execution_outcome import prepare_answer
+
+        if isinstance(self.final_text, str) and self.final_text.strip():
+            # One content owner for primary answers, native failures and reports.
+            # This binds the chosen text and current files, never certifies quality
+            # or acknowledges an upload that has not happened.
+            result.prepared_answer = prepare_answer(
+                _completion_review_original_request(self.state),
+                self.final_text,
+                result.tool_results,
+                result.artifacts,
+                complete=self.response_fulfilled is True, finalized=True,
+            )
+        from nullion.completion_pipeline import publish_completion
+
+        # Scheduled execution hands its prepared evidence to report composition;
+        # it is not yet at the workflow's public terminal boundary.
+        if not _state_is_scheduled_task_run(self.state) or callable(self.state.get("completion_preparer")):
+            publish_completion(
+                result,
+                _completion_review_original_request(self.state),
+                reason="producer_finalized"
+                if not self.suspended_for_approval
+                and not self.reached_iteration_limit
+                and not self.research_submission
+                else None,
+                conversation_id=self.state.get("conversation_id", ""),
+                principal_id=self.state.get("principal_id", ""),
+            )
+        from nullion.research_recording import record
+
+        record(self.state, "terminal", results=result.tool_results, answer=result.final_text,
+               fulfilled=result.response_fulfilled, turn_id=result.turn_id, usage=result.work_usage)
+        return {"result": result}

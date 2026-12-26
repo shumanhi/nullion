@@ -10,6 +10,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, tzinfo
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -99,6 +100,22 @@ def format_clock_time(hour: int, minute: int, *, second: int | None = None,
     return f'{hour % 12 or 12}:{minute:02d}{seconds} {"AM" if hour < 12 else "PM"}'
 
 
+def format_calendar_date(day, date_format: str) -> str:
+    return day.strftime({'YYYY-MM-DD': '%Y-%m-%d', 'MM/DD/YYYY': '%m/%d/%Y',
+                         'DD/MM/YYYY': '%d/%m/%Y'}[date_format])
+
+
+def format_readable_date(day, date_format: str, *, today) -> str:
+    """A date for reading: "Sat, Dec 26" when it is near, "Jun 4, 2019" when it is not.
+
+    The preset format stands for no choice. Any other format is the person's own and stays.
+    """
+    if date_format != _DEFAULTS['date_format']:
+        return format_calendar_date(day, date_format)
+    near = abs(day.toordinal() - today.toordinal()) <= 180
+    return f'{day:%a}, {day:%b} {day.day}' if near else f'{day:%b} {day.day}, {day.year}'
+
+
 def format_user_datetime(value: datetime | str, *, prefs: Preferences | None = None,
                          timezone_name: str | None = None, date_style: str = 'short',
                          include_timezone: bool = True, include_seconds: bool = False,
@@ -115,8 +132,7 @@ def format_user_datetime(value: datetime | str, *, prefs: Preferences | None = N
     elif date_style == 'long':
         date = f'{local:%B} {local.day}, {local.year}'
     elif date_style == 'configured':
-        date = local.strftime({'YYYY-MM-DD': '%Y-%m-%d', 'MM/DD/YYYY': '%m/%d/%Y',
-                              'DD/MM/YYYY': '%d/%m/%Y'}[policy['date_format']])
+        date = format_calendar_date(local, policy['date_format'])
     else:
         date = f'{local:%b} {local.day}, {local.year}'
     clock = format_clock_time(local.hour, local.minute,
@@ -349,7 +365,11 @@ def presentation_policy(prefs) -> PresentationPolicy:
 
 def build_presentation_prompt(prefs: Preferences) -> str:
     """One style policy for user-visible content; no consent or task authority."""
-    policy = presentation_policy(prefs)
+    return _presentation_prompt(presentation_policy(prefs))
+
+
+@lru_cache(maxsize=64)
+def _presentation_prompt(policy: PresentationPolicy) -> str:
     get = lambda name, default: getattr(policy, name, default)
     lines = ["## Shared presentation policy (user-visible prose only):",
         _EMOJI_LINES.get(get('emoji_level', 'none'), _EMOJI_LINES['none']),
@@ -358,14 +378,22 @@ def build_presentation_prompt(prefs: Preferences) -> str:
         _MARKDOWN_LINES.get(get('markdown_style', 'light'), _MARKDOWN_LINES['light']),
         _TONE_LINES.get(get('tone', 'friendly'), _TONE_LINES['friendly']),
         _COMPLEXITY_LINES.get(get('language_complexity', 'standard'), _COMPLEXITY_LINES['standard']),
-        "Keep multiple findings readable with meaningful groups and one finding per item. "
+        "Put one short bold headline that names the subject above a reply with a list, sections or several facts, "
+        "with one fitting emoji in front of it if emojis are allowed above. It claims nothing that the reply doesn’t. "
+        "Leave the headline out of a short reply or small talk, and where the message has a title or subject already, such as an email or a scheduled task. "
+        "Lead with the answer. Group each subject’s details with its links. Keep headings short and descriptive when used. "
+        "For one simple result, use a direct sentence. For updates, lead with what changed or needs attention. "
+        "Group related records into one finding when the evidence connects them. Flag possible overlaps without "
+        "assuming duplicates or double-counting the same amount. Preserve distinct deadlines, uncertainty and requested detail. "
+        "Keep distinct items separate in the requested format. "
         "Keep summaries short without dropping required facts. Present exactly one numbered options list for actual choices "
         "and accept numeric replies; keep recommendations, evidence, and explanatory steps outside that pick-list as bullets or prose. "
         "Confirmation and consent questions are choices too: offer numbered affirmative and decline options, "
         "rather than requiring the user to type an exact word such as confirm. Preserve required platform approval controls and identity checks. "
         "Apply these preferences to human text fields only, never protocol keys, evidence quotes, identifiers, URLs, code, or artifact bytes."]
     if get('emoji_level', 'none') == 'expressive':
-        lines.append('Use relevant emoji accents on headings when useful; keep evidence quotes and literal values unchanged.')
+        lines.append('Use relevant emoji accents on headings when useful; keep evidence quotes and literal values unchanged. '
+                     'A chat reply without a headline, even one sentence or a question, opens with one emoji that fits what it says.')
     return '\n'.join(lines)
 
 
@@ -400,7 +428,11 @@ def build_preferences_prompt(prefs: Preferences, *, now: datetime | None = None,
         lines.append("Include a brief rationale, assumptions, and tradeoffs when useful, without exposing hidden chain-of-thought.")
 
     tz_hint = f"The user's timezone is {prefs.timezone}." if prefs.timezone else ""
-    date_hint = f"Format dates as {prefs.date_format}."
+    # The preset stands for no choice, as in format_readable_date.
+    date_hint = ('Write dates in replies and documents for a person to read, in the language of the answer and also in their tables: '
+        '"Thu, Dec 3" when near, "Jun 4, 2019" when not, never as 2019-06-04. Keep YYYY-MM-DD in data: tool arguments, code, '
+        'and CSV, JSON or spreadsheet cells. Copy a date exactly inside a quote or a file name.'
+        if prefs.date_format == _DEFAULTS["date_format"] else f"Format dates as {prefs.date_format}.")
     time_hint = (f"Use {prefs.time_format} time format. "
         "Display times in the user's saved timezone, including reports, alerts, source timestamps and deadlines. "
         "For 12h, use AM/PM (for example, 4:05 PM), never a 24-hour clock. "

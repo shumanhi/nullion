@@ -1,5 +1,4 @@
 from copy import deepcopy
-import json
 
 import pytest
 
@@ -48,26 +47,3 @@ def test_cosmetic_report_fallback_preserves_bound_links_and_native_labels():
     text = render_report_message(message, bound_source_urls=['https://other.example/item'])
     assert 'https://catalog.example/item' in text and 'https://other.example/item' in text
     assert message['sources'][1]['label'] in text
-
-
-def test_only_finding_bound_runtime_records_supply_missing_report_links():
-    from nullion.agent_orchestrator import (_completion_review_source_links,
-        _parse_completion_review_decision, _CompletionRequirementContractRow as Contract)
-    from nullion.tools import ToolResult
-    from tests.test_reviewed_presentation_correction import correction_payload
-    records = [ToolResult(identity, 'opaque_read', 'completed', {'sources': [{'source_url': url}]})
-        for identity, url in [('selected/source-record/1', 'https://selected.example/item'),
-                              ('other/source-record/2', 'https://other.example/item'),
-                              ('browser-parent', 'https://navigation.example/inventory')]]
-    refs = {'e0001': records[0].invocation_id, 'e0002': records[1].invocation_id}
-    links = _completion_review_source_links(records, {r.invocation_id: 'proof' for r in records[:2]}, refs)
-    assert 'browser-parent' not in links
-    payload = correction_payload()
-    for row in payload['material_requirements'] + payload['supported_findings']:
-        row['evidence_invocation_ids'] = ['e0001']
-    review = _parse_completion_review_decision({'content': [{'type': 'text', 'text': json.dumps(payload)}]},
-        registered_tool_names={'opaque_read'}, requirement_contract=(Contract('r', '選択結果', 'fact', ('opaque_read',)),),
-        report_source_links=links)
-    assert review and 'https://selected.example/item' in review.corrected_reply
-    assert 'https://other.example/item' not in review.corrected_reply
-    assert 'https://navigation.example/inventory' not in review.corrected_reply

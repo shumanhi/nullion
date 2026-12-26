@@ -72,13 +72,13 @@ def test_unknown_outbox_does_not_retry_even_after_reopen(tmp_path, persistent):
 
 
 def test_runtime_report_receipt_is_typed_and_identity_follows_exact_bytes(tmp_path):
-    from nullion.cron_delivery import _complete_typed_html_artifact_recovery
+    from nullion.cron_delivery import _complete_typed_artifact_recovery
     from nullion.tools import ToolResult
     report=tmp_path/'report.html'
     report.write_text('<html><body><h1>Selected report</h1><p>Verified record: 7.</p></body></html>')
     result={'tool_results':[]}
     def accept():
-        _complete_typed_html_artifact_recovery(result,artifact_path=report,required_extensions=('.html',),
+        _complete_typed_artifact_recovery(result,artifact_path=report,required_extensions=('.html',),
             request='照合結果',content_outcome={'status':'partial','remaining_work':['Selected comparison not finished']})
         return result['tool_results'][-1]
     first=accept();assert isinstance(first,ToolResult) and first.invocation_id
@@ -100,3 +100,21 @@ def test_invalid_adapter_retry_policy_cannot_authorize_replay():
     async def send():raise TimeoutError('Lost acknowledgement')
     with pytest.raises(UnconfirmedDelivery):
         asyncio.run(retry_messaging_delivery_operation(send,replay_safe=False,retry_policy=lambda exc:'invalid'))
+
+
+def test_bound_cron_upload_requires_transport_to_accept_verified_digests():
+    from nullion.cron_delivery import _call_platform_delivery
+
+    calls = []
+
+    def legacy_delivery(job, channel, target, text, *, exact_artifact_paths=None):
+        calls.append(exact_artifact_paths)
+        return True
+
+    path = "/fixture/report.html"
+    args = (legacy_delivery, None, "telegram", "42", "Scheduled report")
+    assert not _call_platform_delivery(
+        *args, exact_artifact_paths=(path,), verified_artifact_digests={path: "bound-digest"})
+    assert calls == []
+    assert _call_platform_delivery(*args, exact_artifact_paths=(path,))
+    assert calls == [(path,)]

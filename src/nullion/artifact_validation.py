@@ -6,13 +6,13 @@ import csv
 from dataclasses import dataclass
 import gzip
 import io
-from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
 import tarfile
 from xml.etree import ElementTree
 import zipfile
+import zlib
 
 
 MAX_TEXT_ARTIFACT_BYTES = 5 * 1024 * 1024
@@ -32,15 +32,16 @@ _TEXT_SUFFIXES = {
     ".yml",
 }
 _JSON_SUFFIXES = {".json", ".jsonl"}
-_IMAGE_SIGNATURES = {
-    ".png": b"\x89PNG\r\n\x1a\n",
-    ".jpg": b"\xff\xd8\xff",
-    ".jpeg": b"\xff\xd8\xff",
-    ".gif": b"GIF",
-    ".webp": b"RIFF",
-    ".bmp": b"BM",
+_IMAGE_FORMATS = {
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".gif": "GIF",
+    ".webp": "WEBP",
+    ".bmp": "BMP",
+    ".tif": "TIFF",
+    ".tiff": "TIFF",
 }
-_TIFF_SUFFIXES = {".tif", ".tiff"}
 _XML_SUFFIXES = {".xml", ".svg", ".kml"}
 _MP4_CONTAINER_SUFFIXES = {".mp4", ".m4a", ".m4v", ".mov", ".avif", ".heic", ".heif"}
 _EBML_CONTAINER_SUFFIXES = {".webm", ".mkv"}
@@ -60,8 +61,8 @@ _OFFICE_REQUIRED_MEMBERS = {
     ".pptx": ("[Content_Types].xml", "ppt/presentation.xml"),
 }
 _HTML_DYNAMIC_RENDER_TARGET_RE = re.compile(
-    r"document\s*\.\s*getElementById\s*\(\s*['\"](?P<target>[^'\"]+)['\"]\s*\)"
-    r"\s*\.\s*(?:innerHTML|textContent|appendChild)\b",
+    r"""document\s*\.\s*(?:getElementById\s*\(\s*['"](?P<id>[^'"]+)|querySelector\s*\(\s*['"]\#(?P<selector>[^'"]+))"""
+    r"""['"]\s*\)\s*\.\s*(?:innerHTML|outerHTML|textContent|appendChild)\b""",
     flags=re.IGNORECASE,
 )
 
@@ -129,54 +130,6 @@ def _check_pdf_page_contents(source) -> None:
             raise ValueError(f"PDF page {index + 1} Contents must reference a stream or array of streams")
 
 
-class _HtmlShapeParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.html_count = 0
-        self.body_count = 0
-        self.main_count = 0
-        self.table_count = 0
-        self.anchor_hrefs: list[str] = []
-        self.classes: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        normalized = tag.lower()
-        if normalized == "html":
-            self.html_count += 1
-        elif normalized == "body":
-            self.body_count += 1
-        elif normalized == "main":
-            self.main_count += 1
-        elif normalized == "table":
-            self.table_count += 1
-        attr_map = {name.lower(): value or "" for name, value in attrs}
-        if normalized == "a" and attr_map.get("href"):
-            self.anchor_hrefs.append(attr_map["href"])
-        for class_name in attr_map.get("class", "").split():
-            self.classes.append(class_name)
-
-
-class _HtmlVisibleTextParser(HTMLParser):
-    _HIDDEN_TAGS = frozenset({"head", "script", "style", "template", "noscript"})
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._hidden_depth = 0
-        self.parts: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:  # noqa: ARG002
-        if tag.lower() in self._HIDDEN_TAGS:
-            self._hidden_depth += 1
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in self._HIDDEN_TAGS and self._hidden_depth:
-            self._hidden_depth -= 1
-
-    def handle_data(self, data: str) -> None:
-        if not self._hidden_depth and str(data or "").strip():
-            self.parts.append(str(data))
-
-
 def normalize_required_artifact_content_tokens(value: object) -> tuple[str, ...]:
     raw_values = value if isinstance(value, (list, tuple, set, frozenset)) else ()
     normalized: list[str] = []
@@ -201,12 +154,11 @@ def missing_required_artifact_content_tokens(
         return ()
     visible = str(content or "")
     if str(suffix or "").strip().lower() in {".html", ".htm"}:
-        parser = _HtmlVisibleTextParser()
+        from nullion.html_source_reads import report_document, visible_text_parts
+
         try:
-            parser.feed(visible)
-            parser.close()
-            visible = " ".join(parser.parts)
-        except Exception:
+            visible = " ".join(visible_text_parts(report_document(visible)))
+        except (ValueError, IndexError):
             visible = ""
     visible = " ".join(visible.split())
     missing: list[str] = []
@@ -240,17 +192,24 @@ def missing_required_artifact_content_tokens_from_path(
     )
 
 
-def validate_artifact_paths(paths: list[str] | tuple[str, ...]) -> ArtifactValidationResult:
+def permits_script_rendering(task) -> bool:
+    """Only an explicit render-capable delivery contract can opt out of static HTML."""
+    contract = (getattr(task, "metadata", None) or {}).get("delivery_contract")
+    return (isinstance(contract, dict) and contract.get("supports_javascript") is True
+            and contract.get("requires_static_primary_content") is False)
+
+
+def validate_artifact_paths(paths: list[str] | tuple[str, ...], *, allow_scripts=False) -> ArtifactValidationResult:
     issues: list[ArtifactValidationIssue] = []
     for raw_path in dict.fromkeys(str(path or "").strip() for path in paths):
         if not raw_path:
             continue
         path = Path(raw_path).expanduser()
-        issues.extend(_validate_one_artifact(path))
+        issues.extend(_validate_one_artifact(path, allow_scripts=allow_scripts))
     return ArtifactValidationResult(tuple(issues))
 
 
-def _validate_one_artifact(path: Path) -> list[ArtifactValidationIssue]:
+def _validate_one_artifact(path: Path, *, allow_scripts=False) -> list[ArtifactValidationIssue]:
     path_text = str(path)
     try:
         stat = path.stat()
@@ -266,7 +225,7 @@ def _validate_one_artifact(path: Path) -> list[ArtifactValidationIssue]:
         if suffix in _JSON_SUFFIXES:
             return _validate_json_artifact(path)
         if suffix == ".html" or suffix == ".htm":
-            return _validate_html_artifact(path)
+            return _validate_html_artifact(path, allow_scripts=allow_scripts)
         if suffix in _TEXT_SUFFIXES:
             return _validate_text_artifact(path, stat.st_size)
         if suffix in _XML_SUFFIXES:
@@ -278,10 +237,8 @@ def _validate_one_artifact(path: Path) -> list[ArtifactValidationIssue]:
                 "pdf_signature_invalid",
                 "PDF artifact does not start with a PDF header.",
             )
-        if suffix in _IMAGE_SIGNATURES:
+        if suffix in _IMAGE_FORMATS:
             return _validate_image_artifact(path, suffix)
-        if suffix in _TIFF_SUFFIXES:
-            return _validate_tiff_artifact(path)
         if suffix in _MP4_CONTAINER_SUFFIXES:
             return _validate_mp4_family_artifact(path, suffix)
         if suffix in _EBML_CONTAINER_SUFFIXES:
@@ -379,53 +336,36 @@ def _validate_csv_artifact(path: Path, text: str) -> list[ArtifactValidationIssu
     return []
 
 
-def _validate_html_artifact(path: Path) -> list[ArtifactValidationIssue]:
+def _validate_html_artifact(path: Path, *, allow_scripts=False) -> list[ArtifactValidationIssue]:
     text = path.read_text(encoding="utf-8")
     stripped = text.lstrip().lower()
     issues: list[ArtifactValidationIssue] = []
     if "<html" not in stripped[:1000] and "<!doctype html" not in stripped[:1000]:
         issues.append(_issue(str(path), "html_root_missing", "HTML artifact is missing a document root."))
-    parser = _HtmlShapeParser()
-    parser.feed(text)
-    if parser.html_count > 1 or parser.body_count > 1 or parser.main_count > 1:
-        issues.append(
-            _issue(
-                str(path),
-                "html_duplicate_document_root",
-                "HTML artifact appears to contain duplicate document/page roots.",
-            )
-        )
-    issues.extend(_validate_html_static_primary_content(path, text))
-    issues.extend(_validate_html_report_consistency(path, text, parser))
-    return issues
+    # Keep duplicate roots visible. An HTML5 tree builder would merge them.
+    from bs4 import BeautifulSoup
 
-
-def _validate_html_static_primary_content(path: Path, text: str) -> list[ArtifactValidationIssue]:
-    for target in {
-        match.group("target").strip()
-        for match in _HTML_DYNAMIC_RENDER_TARGET_RE.finditer(text)
-        if match.group("target").strip()
-    }:
-        if _html_has_empty_render_target(text, target):
-            return [
-                _issue(
-                    str(path),
-                    "html_primary_content_script_dependent",
-                    "HTML artifact relies on client-side JavaScript to populate visible content.",
-                )
-            ]
-    return []
-
-
-def _html_has_empty_render_target(text: str, target: str) -> bool:
-    escaped = re.escape(target)
-    return bool(
-        re.search(
-            rf"<(?P<tag>[a-z][\w:-]*)\b(?=[^>]*\bid\s*=\s*['\"]{escaped}['\"])[^>]*>\s*</(?P=tag)>",
-            text,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
+    document = BeautifulSoup(text, "html.parser")
+    if any(len(document.find_all(tag, limit=2)) == 2 for tag in ("html", "body", "main")):
+        issues.append(_issue(str(path), "html_duplicate_document_root",
+                             "HTML artifact appears to contain duplicate document/page roots."))
+    if allow_scripts:
+        return issues
+    # Inspect markup without executing scripts. A code sample outside a
+    # script tag is never evidence that a container depends on JavaScript.
+    targets = dict.fromkeys(
+        match["id"] or match["selector"]
+        for script in document.find_all("script")
+        for match in _HTML_DYNAMIC_RENDER_TARGET_RE.finditer(script.string or "")
     )
+    for target in targets:
+        element = document.find(id=target)
+        if element is not None and not element.get_text(strip=True) and not element.find(["img", "video", "svg"]):
+            issues.append(_issue(str(path), "html_primary_content_script_dependent",
+                                 f"HTML report is not statically deliverable. The {target} container "
+                                 "needs visible content before JavaScript runs."))
+            break
+    return issues
 
 
 def _validate_xml_artifact(path: Path, suffix: str) -> list[ArtifactValidationIssue]:
@@ -438,40 +378,6 @@ def _validate_xml_artifact(path: Path, suffix: str) -> list[ArtifactValidationIs
     return []
 
 
-def _validate_html_report_consistency(path: Path, text: str, parser: _HtmlShapeParser) -> list[ArtifactValidationIssue]:
-    issues: list[ArtifactValidationIssue] = []
-    metric_match = re.search(
-        r'<div\s+class=["\']label["\']>\s*Public mentions found\s*</div>\s*'
-        r'<div\s+class=["\']metric["\']>\s*(\d+)\s*</div>',
-        text,
-        flags=re.IGNORECASE,
-    )
-    if not metric_match:
-        return issues
-    declared_mentions = int(metric_match.group(1))
-    reddit_links = sum(1 for href in parser.anchor_hrefs if "reddit.com/" in href.lower())
-    chart_bars = sum(1 for class_name in parser.classes if class_name == "barwrap")
-    observed_counts = [count for count in (reddit_links, chart_bars) if count > 0]
-    if observed_counts and any(count != declared_mentions for count in observed_counts):
-        details = ", ".join(
-            f"{name}={value}"
-            for name, value in (
-                ("declared", declared_mentions),
-                ("reddit_links", reddit_links),
-                ("chart_bars", chart_bars),
-            )
-            if value
-        )
-        issues.append(
-            _issue(
-                str(path),
-                "html_report_count_mismatch",
-                f"HTML report totals disagree with rendered evidence ({details}).",
-            )
-        )
-    return issues
-
-
 def _validate_prefix(path: Path, prefix: bytes, code: str, message: str) -> list[ArtifactValidationIssue]:
     with path.open("rb") as handle:
         head = handle.read(len(prefix))
@@ -481,21 +387,13 @@ def _validate_prefix(path: Path, prefix: bytes, code: str, message: str) -> list
 
 
 def _validate_image_artifact(path: Path, suffix: str) -> list[ArtifactValidationIssue]:
-    prefix = _IMAGE_SIGNATURES[suffix]
-    with path.open("rb") as handle:
-        head = handle.read(max(12, len(prefix)))
-    if not head.startswith(prefix):
-        return [_issue(str(path), "image_signature_invalid", f"{suffix} artifact has an invalid image signature.")]
-    if suffix == ".webp" and head[8:12] != b"WEBP":
-        return [_issue(str(path), "image_signature_invalid", "WebP artifact has an invalid WEBP signature.")]
-    return []
+    from PIL import Image
 
-
-def _validate_tiff_artifact(path: Path) -> list[ArtifactValidationIssue]:
-    with path.open("rb") as handle:
-        head = handle.read(4)
-    if head not in {b"II*\x00", b"MM\x00*"}:
-        return [_issue(str(path), "image_signature_invalid", "TIFF artifact has an invalid image signature.")]
+    try:
+        with Image.open(path, formats=[_IMAGE_FORMATS[suffix]]) as image:
+            image.verify()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return [_issue(str(path), "image_signature_invalid", f"{suffix} artifact is not a valid {_IMAGE_FORMATS[suffix]} image.")]
     return []
 
 
@@ -508,13 +406,21 @@ def _validate_mp4_family_artifact(path: Path, suffix: str) -> list[ArtifactValid
 
 
 def _validate_audio_artifact(path: Path, suffix: str) -> list[ArtifactValidationIssue]:
+    decodable_formats = {".wav": {"WAV", "WAVEX"}, ".flac": {"FLAC"}}
+    if suffix in decodable_formats:
+        import soundfile
+
+        try:
+            with soundfile.SoundFile(path) as audio:
+                if audio.format in decodable_formats[suffix] and len(audio.read(frames=1)) == 1:
+                    return []
+        except (OSError, soundfile.LibsndfileError):
+            pass
+        return [_issue(str(path), "audio_decode_invalid", f"{suffix} artifact contains no decodable audio.")]
+
     with path.open("rb") as handle:
         head = handle.read(16)
     if suffix == ".mp3" and (head.startswith(b"ID3") or _looks_like_mp3_frame(head)):
-        return []
-    if suffix == ".wav" and head.startswith(b"RIFF") and head[8:12] == b"WAVE":
-        return []
-    if suffix == ".flac" and head.startswith(b"fLaC"):
         return []
     if suffix in {".ogg", ".oga", ".opus"} and head.startswith(b"OggS"):
         return []
@@ -553,12 +459,27 @@ def _validate_office_artifact(path: Path, suffix: str) -> list[ArtifactValidatio
     return []
 
 
+def _zip_has_bad_member(archive: zipfile.ZipFile) -> bool:
+    members = archive.infolist()
+    if len({member.filename for member in members}) == len(members):
+        return archive.testzip() is not None
+    # ZipFile.testzip looks up members by filename. Read each duplicate
+    # entry by ZipInfo so every independent CRC is verified.
+    for member in members:
+        with archive.open(member) as stream:
+            while stream.read(1024 * 1024):
+                pass
+    return False
+
+
 def _validate_zip_artifact(path: Path, suffix: str) -> list[ArtifactValidationIssue]:
     try:
         with zipfile.ZipFile(path) as archive:
-            archive.testzip()
-    except zipfile.BadZipFile:
-        return [_issue(str(path), "zip_invalid", f"{suffix} artifact is not a valid zip package.")]
+            bad_member = _zip_has_bad_member(archive)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error):
+        bad_member = True
+    if bad_member:
+        return [_issue(str(path), "zip_invalid", f"{suffix} artifact contains an invalid or unreadable ZIP member.")]
     return []
 
 

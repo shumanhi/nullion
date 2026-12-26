@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+import json
 import logging
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from portalocker import Lock
 from portalocker.exceptions import LockException
 
 from nullion.approvals import ApprovalStatus, create_approval_request
-from nullion.config import _parse_env_line, load_settings, read_env_file_values
+from nullion.config import load_settings, read_env_file_values
 from nullion.events import make_event
 
 
@@ -59,18 +60,27 @@ def _env_lock(path: Path, *, timeout=3):
 
 
 def _write_env_locked(path: Path, updates: dict[str, str]) -> None:
-    lines = path.read_text().splitlines() if path.exists() else []
-    written = set()
-    for index, line in enumerate(lines):
-        parsed = _parse_env_line(line)
-        if parsed is not None and (key := parsed[0]) in updates:
-            lines[index] = f'{key}="{updates[key]}"'
-            written.add(key)
-    lines.extend(f'{key}="{value}"' for key, value in updates.items() if key not in written)
+    from dotenv.parser import parse_stream
+
+    # Keep comments and unrelated multiline bindings intact in one atomic write.
+    remaining = dict(updates)
+    chunks = []
+    if path.exists():
+        with path.open(encoding="utf-8") as source:
+            for binding in parse_stream(source):
+                key = binding.key
+                if key is None or key not in updates:
+                    chunks.append(binding.original.string)
+                    continue
+                remaining.pop(key, None)
+                chunks.append(f"{key}={json.dumps(updates[key], ensure_ascii=False)}\n")
+    if chunks and not chunks[-1].endswith("\n"):
+        chunks.append("\n")
+    chunks.extend(f"{key}={json.dumps(value, ensure_ascii=False)}\n" for key, value in remaining.items())
     with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as temporary:
         temp_path = Path(temporary.name)
         try:
-            temporary.write("\n".join(lines) + "\n")
+            temporary.writelines(chunks)
             temporary.close()
             os.replace(temp_path, path)
         finally:

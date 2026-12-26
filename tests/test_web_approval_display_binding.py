@@ -70,6 +70,21 @@ def test_native_delete_review_survives_real_checkpoint_contention_and_skips_unch
     assert restored.store.get_suspended_turn(aid).resume_token['conversation_turn_id']=='native-current-turn'
 
 
+def test_successful_approval_card_binding_does_not_queue_full_snapshot(tmp_path, monkeypatch):
+    from nullion import web_app
+    from nullion.runtime_persistence import load_runtime_store
+
+    runtime, approval_id, _ = native_delete_review(tmp_path, monkeypatch)
+    monkeypatch.setattr(web_app, '_schedule_web_checkpoint',
+        lambda *_: pytest.fail('The targeted approval binding already committed'))
+    payload = web_app._web_approval_required_payload(
+        {'approval_id': approval_id}, runtime=runtime, turn_id='current-native-turn')
+    assert payload['approval_id'] == approval_id
+    stored = load_runtime_store(runtime.checkpoint_path)
+    assert stored.get_suspended_turn(approval_id).resume_token['conversation_turn_id'] == 'current-native-turn'
+    assert stored.get_approval_request(approval_id).status.value == 'pending'
+
+
 @pytest.mark.parametrize('kind', ['email','web'])
 def test_verified_approval_scope_overrides_conflicting_transport_fields(tmp_path,monkeypatch,kind):
     from nullion.approvals import create_approval_request

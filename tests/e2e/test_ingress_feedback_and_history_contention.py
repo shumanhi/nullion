@@ -19,6 +19,8 @@ def test_telegram_completed_replies_do_not_pollute_screenshot_followup_during_cl
     from nullion import telegram_app
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.config import load_settings
+    from nullion.runtime_persistence import runtime_store_file_lock
+    from nullion.runtime_receipts import wait_runtime_receipts
     from nullion.telegram_transport import build_telegram_bot
     from nullion.tools import ToolRegistry
     from tests.e2e.test_delivery_acknowledgement_boundary import TOKEN, TelegramWire, install_wire
@@ -28,13 +30,13 @@ def test_telegram_completed_replies_do_not_pollute_screenshot_followup_during_cl
     runtime.active_tool_registry = ToolRegistry()
     started_cleanup, release_cleanup = threading.Event(), threading.Event()
     first_delivered = threading.Event()
-    real_checkpoint = type(runtime).checkpoint
-    def checkpoint(self, *args, **kwargs):
-        if self is runtime and first_delivered.is_set():
-            started_cleanup.set()
-            assert release_cleanup.wait(8)
-        return real_checkpoint(self, *args, **kwargs)
-    monkeypatch.setattr(type(runtime), 'checkpoint', checkpoint)
+    def hold_receipt_writer():
+        if first_delivered.wait(8):
+            with runtime_store_file_lock(runtime.checkpoint_path):
+                started_cleanup.set()
+                release_cleanup.wait(12)
+    owner = threading.Thread(target=hold_receipt_writer, daemon=True)
+    owner.start()
     wire = TelegramWire(); original = wire.handle
     typing = []
     async def handle(request):
@@ -44,6 +46,7 @@ def test_telegram_completed_replies_do_not_pollute_screenshot_followup_during_cl
         result = await original(request)
         if request.url.path.endswith('/sendMessage') and len(wire.texts) == 1:
             first_delivered.set()
+            assert await asyncio.to_thread(started_cleanup.wait, 2)
         return result
     wire.handle = handle; install_wire(monkeypatch, wire)
     class Model:
@@ -83,17 +86,22 @@ def test_telegram_completed_replies_do_not_pollute_screenshot_followup_during_cl
                         await asyncio.sleep(.01)
                     if index == 1:
                         assert await asyncio.to_thread(started_cleanup.wait, 2)
-                    assert await service._turn_dispatch_tracker.active_turn_ids('telegram:77') == ()
+                    # The mock captures bytes before returning the transport acknowledgement.
+                    # Wait for the turn to retire while the receipt writer stays blocked.
+                    acknowledgement_deadline = time.monotonic() + 2
+                    while active := await service._turn_dispatch_tracker.active_turn_ids('telegram:77'):
+                        assert time.monotonic() < acknowledgement_deadline, active
+                        await asyncio.sleep(.01)
                     assert not any('Which request' in s or 'database is locked' in s for s in wire.texts)
                 # Wire delivery can precede the handler's final event-loop
                 # turn. Assert it exits while checkpointing is still blocked.
                 finished, _ = await asyncio.wait(tasks[:1], timeout=2)
-                assert finished, 'Delivered turns must not wait for the background snapshot'
-                from nullion.runtime_checkpoints import _CHECKPOINT_INFLIGHT
-                assert id(runtime) in _CHECKPOINT_INFLIGHT, 'The slow snapshot fixture must still be active'
+                assert finished, 'Delivered turns must not wait for the queued receipt'
+                assert not wait_runtime_receipts(runtime, timeout=0), 'A receipt must still be queued'
             finally:
                 release_cleanup.set(); await asyncio.gather(*tasks)
     asyncio.run(replay())
+    owner.join(2)
     from nullion.runtime_checkpoints import wait_runtime_checkpoints
     assert wait_runtime_checkpoints(runtime, timeout=5)
     assert len(wire.texts) == 3 and 'ticket board at 6:00 PM' in wire.texts[-1], wire.texts

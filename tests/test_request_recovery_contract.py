@@ -117,7 +117,7 @@ def test_exec_remains_available_but_executor_denials_are_not_bypassed(tmp_path,m
         requested_tool_names=('file_read',),valid=True))
     recovered=RequestRecoveryContract.from_registry(original).bind(base)
     if focused:
-        from nullion.agent_orchestrator import _FocusedRecoveryToolRegistry
+        from nullion.agent_turn.recovery import _FocusedRecoveryToolRegistry
         recovered=_FocusedRecoveryToolRegistry(recovered,{'request_tool_scope','archive_create','file_read','file_write','file_patch','terminal_exec'})
     assert recovered.can_invoke_tool('terminal_exec')
     invocation=ToolInvocation('exec','terminal_exec','web:review',{'command':'pwd'})
@@ -161,7 +161,7 @@ def test_core_exec_discovery_is_not_a_terminal_work_requirement():
 
 
 def test_nested_recovery_filters_cannot_unwrap_action_authority():
-    from nullion.agent_orchestrator import _block_tools_for_recovery,_focus_tools_for_completion_recovery
+    from nullion.agent_turn.recovery import _block_tools_for_recovery, _focus_tools_for_completion_recovery
     base,_=fixture_registry()
     original=ScopedTurnToolRegistry(base,evidence=TurnToolEvidence(),tool_scope_decision=TurnToolScopeDecision(
         requested_tool_names=('catalog',),valid=True))

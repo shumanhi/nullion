@@ -75,19 +75,24 @@ jobs:
           python -m coverage report --fail-under=70
 
   docker-e2e:
-    name: Docker e2e suite
+    name: Docker e2e suite ${{ matrix.shard }}/6
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - name: Run Docker E2E suite
         env:
           NULLION_E2E_BATCH_FILES: "12"
+          NULLION_E2E_SHARD: ${{ matrix.shard }}/6
         run: ./scripts/e2e-docker.sh tests/e2e --maxfail=1 --tb=short -vv
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: e2e-artifacts
+          name: e2e-artifacts-${{ matrix.shard }}
           path: .e2e-artifacts
           include-hidden-files: true
           if-no-files-found: ignore

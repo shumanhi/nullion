@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Iterable
 
 from nullion.task_queue import TaskRecord, TaskStatus
@@ -61,7 +62,41 @@ def format_task_status_line(
     return line
 
 
-def format_task_status_summary(
+@dataclass(frozen=True, slots=True)
+class TaskStatusRow:
+    task_id: str
+    glyph: str
+    label: str
+
+    def line(self) -> str:
+        return format_task_status_sublist_line(f"{self.glyph} {self.label}")
+
+
+@dataclass(frozen=True, slots=True)
+class TaskStatusCard:
+    planner: str
+    subject: str
+    title: str
+    rows: tuple[TaskStatusRow, ...]
+
+    heading: str = ""
+    note: str = ""
+
+    def render_text(self) -> str:
+        sections = [self.heading, ""] if self.heading else []
+        if self.planner:
+            sections.append(f"Planner: {self.planner}")
+        if self.subject:
+            sections.append(f"For: {self.subject}")
+        if self.title:
+            sections.append(f"→ {self.title}:")
+        sections.extend(row.line() if self.title else row.line().strip() for row in self.rows)
+        if self.note:
+            sections.append(f"  {self.note}")
+        return "\n".join(sections)
+
+
+def build_task_status_card(
     tasks: Iterable[TaskRecord],
     *,
     planner_summary: str = "",
@@ -69,40 +104,35 @@ def format_task_status_summary(
     status_lines: dict[str, str] | None = None,
     default_status: TaskStatus | str | None = None,
     include_next_request_hint: bool = False,
-) -> str:
+    parallel: bool | None = None,
+) -> TaskStatusCard:
     task_list = list(tasks)
-    lines: list[str] = []
-    if planner_summary:
-        lines.append(f"Planner: {planner_summary}")
-    subject_text = compact_task_status_subject(subject)
-    if subject_text:
-        lines.append(f"For: {subject_text}")
     count_label = f"{len(task_list)} task{'s' if len(task_list) != 1 else ''}"
-    if planner_summary.lower().startswith("parallel mission"):
-        header = f"→ Running {count_label} in parallel"
+    if parallel is None:
+        parallel = planner_summary.lower().startswith("parallel mission")
+    if parallel:
+        title = f"Running {count_label} in parallel"
     else:
-        header = f"→ Working on {count_label}"
+        title = f"Working on {count_label}"
     if include_next_request_hint:
-        header = f"{header} - {NEXT_REQUEST_HINT}"
-    lines.append(f"{header}:")
+        title = f"{title} - {NEXT_REQUEST_HINT}"
     known_lines = status_lines or {}
     tasks_by_id = _tasks_by_id(task_list)
+    rows = []
     for task in task_list:
-        fallback = _dependency_safe_task_status_line(
-            task,
-            tasks_by_id=tasks_by_id,
-            line=format_task_status_line(
-                task,
-                status=default_status if default_status is not None else None,
-            ),
-        )
-        line = _dependency_safe_task_status_line(
-            task,
-            tasks_by_id=tasks_by_id,
-            line=known_lines.get(task.task_id, fallback),
-        )
-        lines.append(format_task_status_sublist_line(line))
-    return "\n".join(lines)
+        line = known_lines.get(task.task_id, format_task_status_line(task, status=default_status))
+        line = _dependency_safe_task_status_line(task, tasks_by_id=tasks_by_id, line=line).strip()
+        glyph, separator, label = line.partition(" ")
+        # Status overrides are produced by the runtime. Preserve any older
+        # unlabeled line as a display row without deriving a task state from it.
+        if not separator or glyph not in {"☐", "◑", "◒", "◐", "◓", "☑", "✓", "!", "✕", "⊘", "▣", "▤"}:
+            glyph, label = "", line
+        rows.append(TaskStatusRow(str(task.task_id), glyph, label))
+    return TaskStatusCard(planner_summary, compact_task_status_subject(subject), title, tuple(rows))
+
+
+def format_task_status_summary(tasks: Iterable[TaskRecord], **options) -> str:
+    return build_task_status_card(tasks, **options).render_text()
 
 
 def format_task_status_sublist_line(line: str) -> str:

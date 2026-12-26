@@ -33,6 +33,8 @@ def test_read_policy_is_enforced_even_when_primary_selects_adaptive_browser_firs
     from tests.e2e.test_web_surface_contracts import _free_port, _UvicornThread
     from tests.workflow_provider_protocol import workflow_provider_reply
     runtime = isolate(tmp_path, monkeypatch)
+    if mode == 'direct_batch':
+        monkeypatch.setenv('NULLION_CODE_MODE', 'off')
     # This replay measures an already-authorized public read. Keep the real
     # permission boundary active and persist consent exactly as settings do.
     from nullion.preferences import save_preferences
@@ -72,6 +74,8 @@ def test_read_policy_is_enforced_even_when_primary_selects_adaptive_browser_firs
                 print(self.errors[-1])
                 raise
         def respond(self, **kwargs):
+            if any(tool['name'] == 'SelectTurnRelationship' for tool in kwargs.get('tools', [])):
+                return call('SelectTurnRelationship', {'relationship': 'separate', 'confidence': 1.0})
             if any(tool['name'] == 'browser_decision' for tool in kwargs.get('tools', [])):
                 self.inner_calls += 1
                 time.sleep(2)
@@ -83,9 +87,13 @@ def test_read_policy_is_enforced_even_when_primary_selects_adaptive_browser_firs
             if not kwargs.get('tools'): return text('{}')
             self.phase += 1
             if mode == 'direct_batch' and self.phase == 1:
+                return call('request_tool_scope', {'capabilities':['web'],
+                    'tool_names':['web_search','browser_read_pages'],
+                    'required_tool_names':['web_search','browser_read_pages']})
+            if mode == 'direct_batch' and self.phase == 2:
                 assert {'web_search','browser_read_pages'} <= {tool['name'] for tool in kwargs['tools']}
                 return call('web_search',{'queries':['現在の選択肢','otras opciones'], 'independent_queries':True})
-            if mode == 'direct_batch' and self.phase == 2:
+            if mode == 'direct_batch' and self.phase == 3:
                 return call('browser_read_pages',{'independent_pages':True,'pages':[
                     {'url':base+'/first','read_kind':'text'},{'url':base+'/second','read_kind':'text'}]})
             if self.phase == 1:
@@ -93,7 +101,7 @@ def test_read_policy_is_enforced_even_when_primary_selects_adaptive_browser_firs
                     'tool_names':['browser_run_task'], 'required_tool_names':['browser_run_task']})
             if self.phase == 2:
                 return call('browser_run_task', {'task':'現在の値とリンクを確認', 'url':base, 'max_steps':10})
-            assert self.phase == 3, f'Unexpected extra model decision: {self.phase}'
+            assert self.phase == 3 + int(mode == 'direct_batch'), f'Unexpected extra model decision: {self.phase}'
             evidence = json.dumps(kwargs['messages'])
             assert 'Alpha option' in evidence and '$17' in evidence and base+'/item' in evidence, evidence
             return text(f'**Current option**\n- Alpha: $17. [Open listing]({base}/item)')
@@ -111,6 +119,7 @@ def test_read_policy_is_enforced_even_when_primary_selects_adaptive_browser_firs
         finally:
             with search_lock:searching -= 1
     register_search_plugin(registry,web_searcher=public_search)
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv('NULLION_PROVIDER_BINDINGS', 'search_plugin=brave_search_provider')
     monkeypatch.setenv('NULLION_BRAVE_SEARCH_API_KEY', 'local-fixture-not-a-real-key')
     monkeypatch.setattr('nullion.providers.resolve_plugin_provider_kwargs',
@@ -183,7 +192,7 @@ def test_read_policy_is_enforced_even_when_primary_selects_adaptive_browser_firs
                         assert results[0]['response_requirements']['_native_completed_reads']['read_only'] is True
                         assert 'action_receipt' not in results[0]['output']
                     else:
-                        assert not results and not any(r['tool_name']=='request_tool_scope' for r in turn['tool_results'])
+                        assert not results and sum(r['tool_name']=='request_tool_scope' for r in turn['tool_results']) == 1
                         search = next(r for r in turn['tool_results'] if r['tool_name']=='web_search')
                         read = next(r for r in turn['tool_results'] if r['tool_name']=='browser_read_pages')
                         assert search['output']['completed_queries']==2 and read['output']['completed_pages']==2

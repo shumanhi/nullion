@@ -184,7 +184,7 @@ def test_retained_policy_hides_external_reads_even_if_requested(name,tags):
 @pytest.mark.parametrize('scope_valid', [True, False])
 def test_completed_selected_parent_supplies_exact_reads_without_a_permission_grant(tmp_path,disposition,scope_valid):
     from nullion.chat_operator import _registry_with_inflight_revision_evidence
-    from nullion.agent_orchestrator import _continuation_model_evidence_message
+    from nullion.agent_turn.context import _continuation_model_evidence_message
     runtime=bootstrap_persistent_runtime(tmp_path/'runtime.db');cid='web:retained';base=ToolRegistry()
     for name,effect in [('read',ToolSideEffectClass.READ),('write',ToolSideEffectClass.WRITE),('request_tool_scope',ToolSideEffectClass.READ)]:
         base.register(ToolSpec(name,'Fixture',ToolRiskLevel.LOW,effect,False,3),lambda inv:None)
@@ -224,8 +224,53 @@ def test_completed_history_never_crosses_its_selected_scope(tmp_path,case):
     if case=='reset':runtime.store.add_conversation_event({'event_type':'conversation.session_reset','conversation_id':cid})
     registry=SimpleNamespace(turn_tool_scope_decision=TurnToolScopeDecision(valid=True,
         evidence_policy='fresh' if case=='fresh' else 'retained'))
-    linked=SimpleNamespace(turn=SimpleNamespace(conversation_id='other' if case=='other_conversation' else cid,
-        parent_turn_id=None if case=='missing_parent' else 'parent',
-        disposition=Disposition.INDEPENDENT if case=='independent' else Disposition.CONTINUE))
+    linked=SimpleNamespace(turn=ConversationTurn('current','other' if case=='other_conversation' else cid,'branch',
+        None if case=='missing_parent' else 'parent',
+        Disposition.INDEPENDENT if case=='independent' else Disposition.CONTINUE,'β','running',datetime.now(timezone.utc)))
     assert _registry_with_inflight_revision_evidence(registry,runtime=runtime,conversation_id=cid,principal_id=cid,
         decision=None,base_registry=base,conversation_result=linked) is registry
+
+
+@pytest.mark.parametrize('same_workspace',[True,False])
+def test_pages_behind_the_direct_parent_stay_in_their_workspace(tmp_path,same_workspace):
+    from nullion.chat_operator import _registry_with_inflight_revision_evidence
+    runtime=bootstrap_persistent_runtime(tmp_path/'runtime.db');cid='web:retained';base=ToolRegistry()
+    base.register(ToolSpec('browser_read_pages','Read public pages',ToolRiskLevel.LOW,ToolSideEffectClass.READ,False,3,
+        capability_tags=('web',)),lambda inv:None)
+    own=workspace_id_for_principal(cid)
+    for turn_id,parent,workspace,reads in (
+            ('first',None,own if same_workspace else 'other',
+             [{'tool_name':'browser_read_pages','status':'completed','output':{'text':'53'}}]),
+            ('parent','first',own,[])):
+        runtime.store.add_conversation_turn(ConversationTurn(turn_id,cid,'branch',parent,
+            Disposition.CONTINUE if parent else Disposition.INDEPENDENT,'α','completed',datetime.now(timezone.utc)))
+        runtime.store.add_conversation_event({'event_type':'conversation.chat_turn','conversation_id':cid,'turn_id':turn_id,
+            'workspace_id':workspace,'tool_results':reads})
+    registry=SimpleNamespace(turn_tool_scope_decision=TurnToolScopeDecision(valid=True,evidence_policy='retained'))
+    linked=SimpleNamespace(turn=ConversationTurn('current',cid,'branch','parent',Disposition.CONTINUE,'β','running',
+        datetime.now(timezone.utc)))
+    result=_registry_with_inflight_revision_evidence(registry,runtime=runtime,conversation_id=cid,principal_id=cid,
+        decision=None,base_registry=base,conversation_result=linked)
+    if same_workspace:
+        assert result.turn_continuation_evidence.parent_turn_ids==('first',)
+    else:
+        assert result is registry
+
+
+
+@pytest.mark.parametrize('requested', [None, [{}], ['unoffered']])
+def test_retain_only_scope_cannot_enable_fresh_reads_without_an_offered_receipt(requested):
+    from nullion.tools import ToolInvocation
+
+    base = ToolRegistry()
+    base.register(ToolSpec('browser_read_pages', 'Read public pages', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 3, capability_tags=('web',)), lambda _: None)
+    registry = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(
+        context_linked=True, retained_read_available=True))
+    result, scope = registry.apply_scope_request(ToolInvocation(
+        invocation_id='scope', tool_name='request_tool_scope', principal_id='web:fixture',
+        flow_context={'retained_read_context': {'evidence_policy': 'undecided', 'records': {'offered': {}}}},
+        arguments={'capabilities': ['web'], 'required_tool_names': ['browser_read_pages'],
+                   'evidence_policy': 'retained', 'retained_receipt_ids': requested}))
+    assert result.status == 'failed' and result.output['reason'] == 'retained_receipt_selection_required'
+    assert scope is registry

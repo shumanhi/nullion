@@ -103,6 +103,21 @@ EXPECTED_PLUGIN_TOOLS = {
 }
 
 
+def _configure_mock_endpoint(monkeypatch, provider: str, base_url: str) -> None:
+    """Assign the mock endpoint to its provider, and refuse every other host."""
+    monkeypatch.setenv("NULLION_MODEL_PROVIDER", provider)
+    monkeypatch.setenv("NULLION_OPENAI_BASE_URL", base_url)
+    resolve = socket.getaddrinfo
+
+    def local_only(host, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        if name not in {None, "", "127.0.0.1", "localhost", "::1"}:
+            raise AssertionError(f"Model test tried to reach {name}")
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_only)
+
+
 def _web_app(tmp_path: Path):
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
@@ -367,9 +382,9 @@ def test_config_api_exposes_every_supported_provider_and_runtime_toggle(tmp_path
     assert payload["providers_configured"]["together"] is True
     assert payload["providers_configured"]["ollama"] is True
     assert payload["model_provider"] == "openai"
-    assert payload["memory_long_term_limit"] == 25
-    assert payload["memory_mid_term_limit"] == 15
-    assert payload["memory_short_term_limit"] == 10
+    assert payload["memory_long_term_limit"] == 100
+    assert payload["memory_mid_term_limit"] == 100
+    assert payload["memory_short_term_limit"] == 100
     for key in (
         "doctor_enabled",
         "smart_cleanup_enabled",
@@ -547,7 +562,8 @@ def test_anthropic_provider_serializes_messages_tools_and_thinking_without_live_
 
     assert captured["model"] == "claude-e2e"
     assert captured["system"] == "System instruction"
-    assert captured["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert captured["thinking"] == {"type": "adaptive"}
+    assert captured["output_config"] == {"effort": "low"}
     assert captured["tools"][0]["name"] == "web_fetch"
     assert result["content"] == [
         {"type": "thinking", "text": "private chain"},
@@ -565,7 +581,7 @@ def test_model_test_exercises_openai_compatible_provider_against_mock_api(
 
     _OpenAICompatibleHandler.calls = []
     port = _free_port()
-    monkeypatch.setenv("NULLION_OPENAI_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    _configure_mock_endpoint(monkeypatch, provider, f"http://127.0.0.1:{port}/v1")
 
     app, _runtime, _registry = _web_app(tmp_path)
     with _MockApiServer(_OpenAICompatibleHandler, port):
@@ -596,8 +612,7 @@ def test_model_test_exercises_openai_compatible_provider_against_mock_api(
         assert request_payload["reasoning_effort"] == "low"
     elif provider == "openrouter":
         assert "reasoning_effort" not in request_payload
-        assert "reasoning" not in request_payload
-        assert "extra_body" not in request_payload
+        assert request_payload["reasoning"] == {"effort": "low"}
     else:
         assert "reasoning_effort" not in request_payload
         assert "reasoning" not in request_payload
@@ -629,7 +644,7 @@ def test_model_test_exercises_openai_compatible_provider_output_variants(
     _OpenAICompatibleResponseVariantsHandler.calls = []
 
     port = _free_port()
-    monkeypatch.setenv("NULLION_OPENAI_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    _configure_mock_endpoint(monkeypatch, provider, f"http://127.0.0.1:{port}/v1")
 
     app, _runtime, _registry = _web_app(tmp_path)
     with _MockApiServer(_OpenAICompatibleResponseVariantsHandler, port):
@@ -657,8 +672,7 @@ def test_model_test_exercises_openai_compatible_provider_output_variants(
         assert request_payload["reasoning_effort"] == "low"
     elif provider == "openrouter":
         assert "reasoning_effort" not in request_payload
-        assert "reasoning" not in request_payload
-        assert "extra_body" not in request_payload
+        assert request_payload["reasoning"] == {"effort": "low"}
     else:
         assert "reasoning_effort" not in request_payload
         assert "reasoning" not in request_payload
@@ -788,7 +802,7 @@ def test_settings_save_hot_swaps_running_messaging_service_config(tmp_path: Path
             model=candidate_settings.model.openai_model,
         )
 
-    monkeypatch.setattr(telegram_app, "_build_chat_model_client_with_fallback", fake_build_chat_model_client)
+    monkeypatch.setattr(telegram_app, "_build_chat_model_client", fake_build_chat_model_client)
     monkeypatch.setattr(telegram_app, "AgentOrchestrator", lambda model_client: SimpleNamespace(model_client=model_client))
 
     app, runtime, _registry = _web_app(tmp_path)
@@ -943,7 +957,7 @@ def test_openai_compatible_provider_reasoning_translation_is_covered(provider: s
     kwargs = _chat_reasoning_kwargs(provider, model, "high")
 
     if provider == "openrouter":
-        assert kwargs == {}
+        assert kwargs == {"extra_body": {"reasoning": {"effort": "high"}}}
     elif provider in {"openai", "gemini", "ollama"}:
         assert kwargs == {"reasoning_effort": "high"}
     elif provider == "mistral":
@@ -1304,7 +1318,7 @@ def test_openrouter_model_test_endpoint_is_responsive_to_configured_openai_base_
 
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}/e2e-openrouter/v1"
-    monkeypatch.setenv("NULLION_OPENAI_BASE_URL", base_url)
+    _configure_mock_endpoint(monkeypatch, "openrouter", base_url)
 
     _OpenAICompatibleHandler.calls = []
     with _MockApiServer(_OpenAICompatibleHandler, port):
@@ -1404,8 +1418,22 @@ def test_plugin_provider_custom_api_email_behavior_is_fully_mockable(monkeypatch
 
 
 def test_plugin_provider_imap_smtp_email_behavior_is_fully_mockable(tmp_path: Path, monkeypatch) -> None:
-    from nullion.providers import _imap_connect, _imap_smtp_email_read, _imap_smtp_email_search
+    from email.message import EmailMessage
+
+    from nullion.providers import _imap_smtp_email_read, _imap_smtp_email_search
     from nullion import providers
+
+    forwarded = EmailMessage()
+    forwarded.set_content("Forwarded private body")
+    main = EmailMessage()
+    main.set_content("<p>転送メールの外側にある本文</p>", subtype="html")
+    message = EmailMessage()
+    message["From"] = "sender@example.test"
+    message["To"] = "user@example.test"
+    message["Subject"] = "test"
+    message.make_mixed()
+    message.add_attachment(forwarded, filename="forwarded.eml")
+    message.attach(main)
 
     class FakeImapClient:
         def __init__(self, *args):
@@ -1419,10 +1447,8 @@ def test_plugin_provider_imap_smtp_email_behavior_is_fully_mockable(tmp_path: Pa
             if args[0] == "SEARCH":
                 return ("OK", [b"11 10"])
             if args[0] == "FETCH":
-                message_id = str(args[1])
-                payload = b"From: sender@example.test\r\nTo: user@example.test\r\nDate: Mon, 1 Jan 2000 00:00:00 +0000\r\nSubject: test\r\n\r\nBody"
                 if "RFC822" in args[2]:
-                    return ("OK", [(b"FETCH", payload)])
+                    return ("OK", [(b"FETCH", message.as_bytes())])
                 return ("OK", [(b"FETCH", b"Subject: test\r\nFrom: sender@example.test\r\nTo: user@example.test\r\nDate: now\r\n")])
             raise AssertionError(f"unexpected imap command: {args}")
 
@@ -1446,6 +1472,8 @@ def test_plugin_provider_imap_smtp_email_behavior_is_fully_mockable(tmp_path: Pa
     assert read_result["id"] == "10"
     assert read_result["subject"] == "test"
     assert read_result["from"] == "sender@example.test"
+    assert read_result["body"] == "<p>転送メールの外側にある本文</p>"
+    assert read_result["attachments"] == [{"filename": "forwarded.eml", "content_type": "message/rfc822"}]
 
 
 def test_plugin_provider_local_media_command_hooks_are_fully_mockable(monkeypatch, tmp_path: Path) -> None:

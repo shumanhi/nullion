@@ -2,7 +2,7 @@
 
 Only the external browser worker and model are deterministic providers.
 """
-from tests.workflow_provider_protocol import workflow_provider_reply, fixture_source_plan, fixture_source_assessment
+from tests.workflow_provider_protocol import workflow_provider_reply
 import asyncio
 import copy
 import json
@@ -29,7 +29,7 @@ RETURN = '225\nNortheast Regional\nDEPARTS\n12:00\np\nARRIVES\n3:25\np\n3h 25m\n
 def test_partial_producer_continues_missing_side_without_restarting_or_losing_fields(tmp_path, monkeypatch, prompt, mode, request):
     from fastapi.testclient import TestClient
     from nullion import web_app, chat_store
-    from nullion.agent_orchestrator import AgentOrchestrator, _COMPLETION_REVIEW_MAX_ATTEMPTS
+    from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.plugins.browser_plugin import register_browser_tools, browser_use_adapter, browser_use_worker
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.tools import ToolRegistry

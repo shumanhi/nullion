@@ -4,51 +4,21 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-from nullion.agent_orchestrator import (
-    AgentOrchestrator,
-    _BlockedToolRegistry,
-    _artifact_file_search_budget_guard_result,
-    _artifact_tool_delivery_nudge_for_missing_requirements,
-    _completed_required_artifact_paths_for_turn,
-    _conversation_visible_content,
-    _compact_completed_artifact_producer_history,
-    _compact_focused_artifact_source_history,
-    _execute_agent_turn_tool_uses,
-    _expand_planner_group_tool_scopes,
-    _expand_planner_local_artifact_tool_scope,
-    _focus_tools_for_ready_artifact_production,
-    _agent_turn_finalize_node,
-    _agent_turn_model_node,
-    _missing_scope_action_nudge,
-    _scheduler_action_contract_missing,
-    _scheduler_read_completion_text,
-    _scope_request_stalled_after_completed_tool,
-    _message_payload_shape,
-    _tool_result_message_payload,
-    _weather_forecast_completion_text,
-    _browser_extract_evidence_completion_text,
-    _maybe_widen_scope_after_missing_connector_app_scope,
-    _maybe_widen_scope_after_required_source_tool_failure,
-    _maybe_widen_scope_after_scope_denial,
-    _maybe_widen_scope_after_repeated_tool_failure,
-    _mini_agent_run_metadata_for_task,
-    _scope_recovery_capabilities_for_failed_result,
-    _mini_agent_run_with_current_task_metadata,
-    _should_block_failed_tool_during_recovery,
-    _effective_task_timeout_seconds,
-    _failed_dependency_ids,
-    _group_uses_planner_budget,
-    _context_input_for_task,
-    _deferred_background_tool_completion_text,
-    _incomplete_dependency_ids,
-    _task_depends_on_any,
-    _task_result_artifact_contract_failure,
-    _repeated_tool_failure_message,
-    _recoverable_tool_contract_failure,
-    _scheduler_scope_guard_result,
-    _terminal_tool_failure_text,
-    _with_structured_output_path_from_turn,
-)
+import pytest
+
+from nullion.agent_orchestrator import AgentOrchestrator
+from nullion.agent_turn.recovery import (_BlockedToolRegistry, _artifact_file_search_budget_guard_result, _artifact_tool_delivery_nudge_for_missing_requirements, _compact_completed_artifact_producer_history, _compact_focused_artifact_source_history, _focus_tools_for_ready_artifact_production, _maybe_widen_scope_after_missing_connector_app_scope, _maybe_widen_scope_after_required_source_tool_failure, _maybe_widen_scope_after_scope_denial, _maybe_widen_scope_after_repeated_tool_failure, _scope_recovery_capabilities_for_failed_result, _should_block_failed_tool_during_recovery)
+from nullion.agent_turn.artifacts import _completed_required_artifact_paths_for_turn, _with_structured_output_path_from_turn
+from nullion.agent_turn.context import _model_continuation_content, _tool_result_message_payload
+from nullion.agent_turn.execution import _execute_agent_turn_tool_uses
+from nullion.agent_turn.planning import (_expand_planner_group_tool_scopes, _expand_planner_local_artifact_tool_scope, _mini_agent_run_metadata_for_task, _mini_agent_run_with_current_task_metadata, _effective_task_timeout_seconds, _group_uses_planner_budget, _context_input_for_task, _bind_task_files)
+from nullion.agent_turn.finalize import _agent_turn_finalize_node
+from nullion.agent_turn.model_step import _agent_turn_model_node
+from nullion.agent_turn.policy import (_missing_scope_action_nudge, _scheduler_action_contract_missing, _scope_request_stalled, _recoverable_tool_contract_failure, _scheduler_scope_guard_result)
+from nullion.agent_turn.receipts import (_scheduler_read_completion_text, _weather_forecast_completion_text, _deferred_background_tool_completion_text, _repeated_tool_failure_message, _terminal_tool_failure_text)
+from nullion.agent_turn.telemetry import _message_payload_shape
+from nullion.agent_turn.listings import _browser_extract_evidence_completion_text
+from nullion.task_queue import TaskDependencies
 from nullion.chat_operator import (
     _deferred_run_cron_receipt_reply,
     _run_chat_turn_common_retries,
@@ -851,6 +821,16 @@ def test_scheduler_mutation_recovery_unwraps_read_only_scope_without_base_regist
     assert [tool.tool_name for tool in result.tool_results][-1] == "toggle_cron"
 
 
+@pytest.mark.parametrize("tool_name", ["market_quote", "weather_forecast"])
+def test_unexecuted_call_with_argument_repair_is_not_terminal(tool_name: str) -> None:
+    failure = ToolResult("read", tool_name, "failed", {
+        "reason": "invalid_tool_arguments", "executed": False,
+        "recovery": {"kind": "correct_arguments", "retry_tool_name": tool_name,
+                     "argument_constraints": {"required": ["query"]}},
+    })
+    assert _terminal_tool_failure_text(failure) is None
+
+
 def test_weather_forecast_failure_is_terminal_after_bounded_retries() -> None:
     text = _terminal_tool_failure_text(
         ToolResult(
@@ -994,7 +974,7 @@ def test_browser_extract_evidence_completion_respects_explicit_artifact_contract
 
 
 def test_repeated_scope_requests_after_completed_tool_are_stalled() -> None:
-    assert _scope_request_stalled_after_completed_tool(
+    assert _scope_request_stalled(
         [
             ToolResult("scope-1", "request_tool_scope", "completed", {"available_tools": ["archive_extract"]}),
             ToolResult("extract-1", "archive_extract", "completed", {"entries": []}),
@@ -1002,13 +982,14 @@ def test_repeated_scope_requests_after_completed_tool_are_stalled() -> None:
             ToolResult("scope-3", "request_tool_scope", "completed", {"available_tools": ["spreadsheet_create"]}),
         ]
     )
-    assert not _scope_request_stalled_after_completed_tool(
+    assert not _scope_request_stalled(
         [
             ToolResult("extract-1", "archive_extract", "completed", {"entries": []}),
             ToolResult("scope-1", "request_tool_scope", "completed", {"available_tools": ["spreadsheet_create"]}),
         ]
     )
-    assert not _scope_request_stalled_after_completed_tool(
+    # A failed step does not excuse asking for the same tools twice.
+    assert _scope_request_stalled(
         [
             ToolResult("extract-1", "archive_extract", "failed", {"reason": "bad_archive_file"}),
             ToolResult("scope-1", "request_tool_scope", "completed", {"available_tools": ["file_read"]}),
@@ -1269,11 +1250,7 @@ def test_failed_dependency_scan_does_not_pierce_active_dependency() -> None:
         dependencies=["task-producer"],
     )
 
-    assert _failed_dependency_ids(
-        verifier,
-        {"task-source"},
-        {task.task_id: task for task in (source, producer, verifier)},
-    ) == []
+    assert TaskDependencies((source, producer, verifier)).failed_roots(verifier.task_id) == []
 
 
 def test_failed_dependency_scan_still_reports_blocked_intermediate_root() -> None:
@@ -1314,11 +1291,7 @@ def test_failed_dependency_scan_still_reports_blocked_intermediate_root() -> Non
         dependencies=["task-producer"],
     )
 
-    assert _failed_dependency_ids(
-        verifier,
-        {"task-source"},
-        {task.task_id: task for task in (source, producer, verifier)},
-    ) == ["task-source"]
+    assert TaskDependencies((source, producer, verifier)).failed_roots(verifier.task_id) == ["task-source"]
 
 
 def test_recoverable_artifact_producer_defers_downstream_failure_cascade() -> None:
@@ -1375,10 +1348,11 @@ def test_recoverable_artifact_producer_defers_downstream_failure_cascade() -> No
     )
     tasks_by_id = {task.task_id: task for task in (source, producer, verifier, receipt)}
 
-    assert _failed_dependency_ids(verifier, {"task-source"}, tasks_by_id) == ["task-source"]
-    assert _task_depends_on_any(tasks_by_id, verifier, {"task-producer"}) is True
-    assert _task_depends_on_any(tasks_by_id, receipt, {"task-producer"}) is True
-    assert _task_depends_on_any(tasks_by_id, source, {"task-producer"}) is False
+    dependencies = TaskDependencies(tasks_by_id.values())
+    assert dependencies.failed_roots(verifier.task_id) == ["task-source"]
+    assert "task-producer" in dependencies.ancestors(verifier.task_id)
+    assert "task-producer" in dependencies.ancestors(receipt.task_id)
+    assert "task-producer" not in dependencies.ancestors(source.task_id)
 
 
 def test_runner_reblocks_queued_task_with_incomplete_dependencies() -> None:
@@ -1432,7 +1406,7 @@ def test_runner_reblocks_queued_task_with_incomplete_dependencies() -> None:
         orchestrator = AgentOrchestrator(model_client=object())
         orchestrator._task_registry = registry
         orchestrator._pool = GuardedPool()
-        assert _incomplete_dependency_ids(producer, group) == ["task-source"]
+        assert TaskDependencies(group.tasks).incomplete(producer.task_id) == ["task-source"]
         await orchestrator._run_task_inner(
             producer,
             runner=SimpleNamespace(),
@@ -2045,7 +2019,7 @@ def test_terminal_model_context_truncation_preserves_start_and_end(monkeypatch) 
 def test_weather_model_context_keeps_current_daily_and_next_24_hours_only() -> None:
     hourly = [
         {"time": f"2026-07-{13 + (index // 24):02d}T{index % 24:02d}:00", "temperature_f": 70 + index}
-        for index in range(48)
+        for index in range(14, 62)
     ]
     result = ToolResult(
         invocation_id="weather-1",
@@ -2066,10 +2040,10 @@ def test_weather_model_context_keeps_current_daily_and_next_24_hours_only() -> N
 
     assert payload["output"]["current"]["temperature_2m"] == 84
     assert payload["output"]["daily"] == [{"date": "2026-07-13"}, {"date": "2026-07-14"}]
-    assert len(payload["output"]["hourly_next_24"]) == 24
-    assert payload["output"]["hourly_next_24"][0]["time"] == "2026-07-13T14:00"
+    assert len(payload["output"]["hourly"]) == 24
+    assert payload["output"]["hourly"][0]["time"] == "2026-07-13T14:00"
     assert payload["output"]["hourly_compaction"]["total"] == 48
-    assert "\"hourly\"" not in payload_text
+    assert payload["output"]["hourly"] == hourly[:24]
 
 
 def test_web_search_model_context_keeps_all_compact_source_records() -> None:
@@ -2100,6 +2074,26 @@ def test_web_search_model_context_keeps_all_compact_source_records() -> None:
     assert len(payload_text) < 10_000
 
 
+def test_scoped_public_search_context_carries_native_discovery_ids():
+    from nullion.request_outcomes import _evidence, _resolve_excerpt_reference
+
+    url = "https://example.com/exhibit"
+    result = ToolResult("search-discovery", "web_search", "completed", {
+        "result_kind": "public_search_results",
+        "results": [{"title": "展覧会", "url": url, "snippet": "4月に開催されます。"}],
+    })
+    normal = json.loads(_tool_result_message_payload(result))
+    scoped = json.loads(_tool_result_message_payload(result, public_search_evidence=True))
+    assert "evidence_refs" not in normal["output"]["results"][0]
+    identity = scoped["output"]["results"][0]["evidence_refs"]["url"]
+    ref = {"evidence_ref": identity}
+    proof = _resolve_excerpt_reference(ref, [result])
+    assert proof["value"] == url
+    assert proof["json_pointer"] == "/results/0/url"
+    with pytest.raises(ValueError, match="page actually read"):
+        _evidence([ref], "verified", [result], kind="source_link", research_answer=True)
+
+
 def test_completed_tool_use_history_compacts_large_artifact_inputs_and_counts_them() -> None:
     large_content = "HTML-START " + ("detail " * 20_000) + " HTML-END"
     content = [
@@ -2111,7 +2105,7 @@ def test_completed_tool_use_history_compacts_large_artifact_inputs_and_counts_th
         }
     ]
 
-    compacted = _conversation_visible_content(content)
+    compacted = _model_continuation_content(content)
     compacted_input = compacted[0]["input"]
     compacted_json = json.dumps(compacted_input)
 
@@ -2392,6 +2386,7 @@ def test_focused_artifact_model_context_is_compacted_to_verified_evidence_packet
         ],
     ]
     state = {
+        "tool_registry": registry,
         "tool_flow_context": {
             "requires_artifact_delivery": True,
             "required_artifact_extensions": [".html"],
@@ -5716,7 +5711,7 @@ def test_user_selected_scheduler_run_uses_run_cron_resolver_after_listing() -> N
                 return {
                     "stop_reason": "tool_use",
                     "content": [
-                        {"type": "tool_use", "id": "list", "name": "list_crons", "input": {}}
+                        {"type": "tool_use", "id": "list", "name": "list_crons", "input": {"query": "Stage live scheduler manual run abc123"}}
                     ],
                 }
             return {
@@ -5733,6 +5728,7 @@ def test_user_selected_scheduler_run_uses_run_cron_resolver_after_listing() -> N
                 invocation.tool_name,
                 "completed",
                 {
+                    "query": invocation.arguments["query"],
                     "crons": [
                         {"id": "cron-a", "name": "Daily digest", "enabled": True},
                         {"id": "cron-b", "name": "Stage live scheduler manual run abc123", "enabled": True},
@@ -5782,7 +5778,7 @@ def test_user_selected_scheduler_run_uses_run_cron_resolver_after_listing() -> N
     ]
     assert result.tool_results[-1].output["selection_policy"] == "user_selected"
     assert result.tool_results[-1].output["selected_from_tool"] == "list_crons"
-    assert run_arguments == [{"name": "please run Stage live scheduler manual run abc123 now"}]
+    assert run_arguments == [{"id": "cron-b"}]
     assert result.final_text == "Manual scheduled task run started."
 
 
@@ -5881,9 +5877,20 @@ def test_delegated_scheduler_run_does_not_guess_between_multiple_enabled_crons()
         "list_crons",
     ]
     assert run_arguments == []
-    assert "specific scheduled task" in result.final_text.lower()
-    assert "1." in result.final_text
-    assert "2." in result.final_text
+    assert result.final_text.endswith("1. First enabled\n2. Second enabled")
+
+
+def test_a_list_of_every_job_is_not_offered_as_the_jobs_that_fit() -> None:
+    from nullion.agent_turn.policy import _missing_scope_action_final_reply
+    from nullion.tools import ToolResult
+
+    def reply(count, **output):
+        rows = [{"id": str(at), "name": f"Job {at}"} for at in range(count)]
+        return _missing_scope_action_final_reply("scheduler run", tool_results=[
+            ToolResult("l", "list_crons", "completed", {"crons": rows, **output})])
+
+    assert "Job 0" not in reply(11) and "Job 0" not in reply(3, has_more=True)
+    assert "3. Job 2" in reply(3) and "10. Job 9" in reply(11, query="job")
 
 
 def test_scheduler_inspect_scope_hides_blocked_run_cron_from_tool_results() -> None:
@@ -6394,8 +6401,8 @@ def test_live_dispatch_group_ids_uses_actual_runner_tasks_only() -> None:
             return self._done
 
     orchestrator._runner_tasks_by_group = {
-        "live-group": {Task(False), Task(True)},
-        "finished-group": {Task(True)},
+        "live-group": {"running": Task(False), "done": Task(True)},
+        "finished-group": {"finished": Task(True)},
     }
 
     assert orchestrator.live_dispatch_group_ids() == {"live-group"}
@@ -7133,7 +7140,7 @@ def test_bare_scheduler_run_scope_cannot_gain_reminder_mutation_effects() -> Non
 
 
 def test_mini_agent_runner_concurrency_limit_is_bounded(monkeypatch) -> None:
-    from nullion.agent_orchestrator import _mini_agent_runner_concurrency_limit
+    from nullion.agent_turn.planning import _mini_agent_runner_concurrency_limit
 
     monkeypatch.delenv("NULLION_MINI_AGENT_RUNNER_CONCURRENCY", raising=False)
     assert _mini_agent_runner_concurrency_limit() == 3
@@ -7789,7 +7796,7 @@ def test_agent_recovers_email_read_source_failure_to_email_search(monkeypatch) -
     assert "same email read step failed" not in result.final_text.lower()
 
 
-def test_agent_returns_structured_source_summary_after_invalid_read_when_source_records_exist() -> None:
+def test_agent_preserves_preview_finding_after_invalid_read_without_claiming_a_paid_invoice() -> None:
     class Client:
         def __init__(self) -> None:
             self.calls: list[dict] = []
@@ -7882,8 +7889,8 @@ def test_agent_returns_structured_source_summary_after_invalid_read_when_source_
     )
 
     assert [tool.tool_name for tool in result.tool_results] == ["email_search", "email_read"]
-    assert result.final_text.startswith("I found structured source evidence")
-    assert "Payment sent" in result.final_text
+    assert "matching email result with payment evidence" in result.final_text
+    assert "Payment sent" not in result.final_text and "matching email thread" not in result.final_text
     assert "message id" not in result.final_text.lower()
     assert "record id" not in result.final_text.lower()
 
@@ -7975,8 +7982,8 @@ def test_agent_rejects_malformed_connector_scope_without_fallback_tools(monkeypa
         max_iterations=4,
     )
 
-    assert client.tool_sets[0] == {"request_tool_scope", "terminal_exec"}
-    assert client.tool_sets[1] == {"request_tool_scope", "terminal_exec"}
+    assert client.tool_sets[0] == {"request_tool_scope", "PresentUserChoices"}
+    assert client.tool_sets[1] == {"request_tool_scope", "terminal_exec", "PresentUserChoices"}
     assert "email_search" not in client.tool_sets[1]
     assert "connector_request" not in client.tool_sets[1]
     assert [tool.tool_name for tool in result.tool_results] == ["request_tool_scope"]
@@ -8448,57 +8455,6 @@ def test_cron_tool_failure_recovers_to_visible_same_family_tool_without_scope_ad
     ]
 
 
-def test_scheduled_artifact_task_can_recover_after_dependency_failure(monkeypatch) -> None:
-    monkeypatch.setenv("NULLION_PLANNER_DEPENDENCY_RECOVERY_ATTEMPTS", "1")
-    orchestrator = AgentOrchestrator(model_client=object())
-    task = SimpleNamespace(
-        allowed_tools=["file_write"],
-        retry_count=0,
-        metadata={"scheduled_task_run": True},
-    )
-
-    assert orchestrator._can_recover_blocked_artifact_task(task, ["task-upstream"]) is True
-
-
-def test_dependency_recovery_still_requires_artifact_scope(monkeypatch) -> None:
-    monkeypatch.setenv("NULLION_PLANNER_DEPENDENCY_RECOVERY_ATTEMPTS", "1")
-    orchestrator = AgentOrchestrator(model_client=object())
-    task = SimpleNamespace(
-        allowed_tools=["browser_extract_text"],
-        retry_count=0,
-        metadata={"scheduled_task_run": True},
-    )
-
-    assert orchestrator._can_recover_blocked_artifact_task(task, ["task-upstream"]) is False
-
-
-def test_dependency_recovery_does_not_run_verifier_or_receipt_without_artifact(monkeypatch) -> None:
-    monkeypatch.setenv("NULLION_PLANNER_DEPENDENCY_RECOVERY_ATTEMPTS", "1")
-    orchestrator = AgentOrchestrator(model_client=object())
-
-    verifier = SimpleNamespace(
-        allowed_tools=["file_read", "file_search"],
-        retry_count=0,
-        metadata={
-            "artifact_role": "verify",
-            "requires_artifact_delivery": True,
-            "required_artifact_kind": "xlsx",
-        },
-    )
-    receipt = SimpleNamespace(
-        allowed_tools=[],
-        retry_count=0,
-        metadata={
-            "artifact_role": "deliver_receipt",
-            "requires_artifact_delivery": True,
-            "required_artifact_kind": "xlsx",
-        },
-    )
-
-    assert orchestrator._can_recover_blocked_artifact_task(verifier, ["task-create"]) is False
-    assert orchestrator._can_recover_blocked_artifact_task(receipt, ["task-verify"]) is False
-
-
 def test_orchestrator_rejects_successful_artifact_task_with_wrong_required_kind() -> None:
     task = TaskRecord(
         task_id="task-create",
@@ -8523,223 +8479,16 @@ def test_orchestrator_rejects_successful_artifact_task_with_wrong_required_kind(
         artifacts=["/tmp/records.csv"],
     )
 
-    failure = _task_result_artifact_contract_failure(task, result)
+    rejected = _bind_task_files(task, result)
+    assert rejected.status == 'failure' and not rejected.artifacts
+    failure = rejected.error
 
     assert failure is not None
     assert "required .xlsx artifact" in failure
     assert "records.csv" in failure
 
 
-def test_dependency_recovery_expands_downloaded_artifact_scope() -> None:
-    from nullion.task_queue import TaskRegistry
-
-    registry = TaskRegistry()
-    upstream = TaskRecord(
-        task_id="task-collect",
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        principal_id="telegram:123",
-        title="Collect data",
-        description="Collect structured source data.",
-        status=TaskStatus.FAILED,
-        priority=TaskPriority.NORMAL,
-        allowed_tools=["file_download"],
-        dependencies=[],
-        result=TaskResult("task-collect", "failure", error="not enough verified source data"),
-    )
-    producer = TaskRecord(
-        task_id="task-create",
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        principal_id="telegram:123",
-        title="Create artifact",
-        description="Create the requested artifact.",
-        status=TaskStatus.BLOCKED,
-        priority=TaskPriority.NORMAL,
-        allowed_tools=["spreadsheet_create"],
-        dependencies=["task-collect"],
-        metadata={
-            "requires_artifact_delivery": True,
-            "required_artifact_kind": "xlsx",
-        },
-    )
-    group = TaskGroup(
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        original_message="structured artifact request",
-        tasks=[upstream, producer],
-        planner_metadata={"disposition": "sequential_mission"},
-    )
-
-    async def run_recovery() -> TaskRecord | None:
-        await registry.add_group(group)
-        orchestrator = AgentOrchestrator(model_client=object())
-        orchestrator._task_registry = registry
-        return await orchestrator._recover_blocked_artifact_task(
-            producer,
-            group=group,
-            failed_dependency_ids=["task-collect"],
-            tasks_by_id={"task-collect": upstream, "task-create": producer},
-            available_tools=[
-                "spreadsheet_create",
-                "file_download",
-                "file_read",
-                "workspace_summary",
-                "file_search",
-                "archive_extract",
-            ],
-        )
-
-    recovered = asyncio.run(run_recovery())
-
-    assert recovered is not None
-    assert recovered.status is TaskStatus.QUEUED
-    assert recovered.dependencies == []
-    assert recovered.retry_count == 1
-    assert recovered.allowed_tools == [
-        "spreadsheet_create",
-        "file_download",
-        "file_read",
-        "workspace_summary",
-        "file_search",
-        "archive_extract",
-    ]
-
-
-def test_recovered_artifact_producer_completes_stale_delivery_failures(tmp_path) -> None:
-    from nullion.task_queue import TaskRegistry
-
-    artifact = tmp_path / "recovered_workbook.xlsx"
-    artifact.write_bytes(b"PK\x03\x04 workbook")
-    earlier = datetime.now(UTC) - timedelta(minutes=2)
-    later = datetime.now(UTC)
-    registry = TaskRegistry()
-    collect = TaskRecord(
-        task_id="task-collect",
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        principal_id="telegram:123",
-        title="Collect source records",
-        description="Collect source records.",
-        status=TaskStatus.FAILED,
-        priority=TaskPriority.NORMAL,
-        allowed_tools=["browser_run_js"],
-        dependencies=[],
-        completed_at=earlier,
-        result=TaskResult("task-collect", "failure", error="Source record extraction was partial."),
-    )
-    producer = TaskRecord(
-        task_id="task-create",
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        principal_id="telegram:123",
-        title="Create workbook",
-        description="Create the requested workbook.",
-        status=TaskStatus.COMPLETE,
-        priority=TaskPriority.NORMAL,
-        allowed_tools=["spreadsheet_create"],
-        dependencies=[],
-        completed_at=later,
-        result=TaskResult(
-            "task-create",
-            "success",
-            output="Created workbook.",
-            artifacts=[str(artifact)],
-        ),
-        metadata={"requires_artifact_delivery": True, "required_artifact_kind": "xlsx"},
-    )
-    verify = TaskRecord(
-        task_id="task-verify",
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        principal_id="telegram:123",
-        title="Verify artifact",
-        description="Verify the requested workbook.",
-        status=TaskStatus.FAILED,
-        priority=TaskPriority.NORMAL,
-        allowed_tools=["file_read", "file_search"],
-        dependencies=["task-create"],
-        completed_at=earlier,
-        result=TaskResult("task-verify", "failure", error="Upstream artifact was not ready."),
-        metadata={
-            "artifact_role": "verify",
-            "requires_artifact_delivery": True,
-            "required_artifact_kind": "xlsx",
-        },
-    )
-    receipt = TaskRecord(
-        task_id="task-receipt",
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        principal_id="telegram:123",
-        title="Deliver receipt",
-        description="Confirm delivery of the requested workbook.",
-        status=TaskStatus.FAILED,
-        priority=TaskPriority.NORMAL,
-        allowed_tools=[],
-        dependencies=["task-verify"],
-        completed_at=earlier,
-        result=TaskResult("task-receipt", "failure", error="Verifier was not complete."),
-        metadata={
-            "artifact_role": "deliver_receipt",
-            "requires_artifact_delivery": True,
-            "required_artifact_kind": "xlsx",
-        },
-    )
-    unrelated_verify = TaskRecord(
-        task_id="task-unrelated-verify",
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        principal_id="telegram:123",
-        title="Verify separate artifact",
-        description="Verify a separate requested workbook.",
-        status=TaskStatus.FAILED,
-        priority=TaskPriority.NORMAL,
-        allowed_tools=["file_read"],
-        dependencies=["task-collect"],
-        completed_at=earlier,
-        result=TaskResult("task-unrelated-verify", "failure", error="Separate source record failed."),
-        metadata={
-            "artifact_role": "verify",
-            "requires_artifact_delivery": True,
-            "required_artifact_kind": "xlsx",
-        },
-    )
-    group = TaskGroup(
-        group_id="grp-planner",
-        conversation_id="telegram:123",
-        original_message="Create a workbook from source records.",
-        tasks=[collect, producer, verify, receipt, unrelated_verify],
-        planner_metadata={"disposition": "sequential_mission"},
-    )
-
-    async def reconcile() -> None:
-        await registry.add_group(group)
-        orchestrator = AgentOrchestrator(model_client=object())
-        orchestrator._task_registry = registry
-        await orchestrator._complete_artifact_delivery_tasks_after_producer_success(
-            producer_task=producer,
-            group=group,
-            policy_store=None,
-        )
-
-    asyncio.run(reconcile())
-
-    updated_verify = registry.get_task("task-verify")
-    updated_receipt = registry.get_task("task-receipt")
-    assert updated_verify is not None
-    assert updated_receipt is not None
-    assert updated_verify.status is TaskStatus.COMPLETE
-    assert updated_receipt.status is TaskStatus.COMPLETE
-    assert updated_verify.result is not None
-    assert updated_verify.result.artifacts == [str(artifact)]
-    assert updated_receipt.result is not None
-    assert updated_receipt.result.artifacts == [str(artifact)]
-    assert registry.get_task("task-collect").status is TaskStatus.FAILED
-    assert registry.get_task("task-unrelated-verify").status is TaskStatus.FAILED
-
-
-def test_supervisor_status_does_not_flap_failed_source_during_artifact_path(monkeypatch) -> None:
+def test_successful_producer_does_not_mask_failed_source_on_planner_card(monkeypatch) -> None:
     monkeypatch.setenv("NULLION_MINI_AGENT_SUPERVISION_INTERVAL_SECONDS", "0.01")
     from nullion.task_queue import TaskRegistry
 
@@ -8823,10 +8572,10 @@ def test_supervisor_status_does_not_flap_failed_source_during_artifact_path(monk
     asyncio.run(run_supervisor())
 
     assert emitted
-    assert "☑ Collect product data" in emitted[-1]
+    assert "☑ Collect product data" not in emitted[-1]
     assert "☑ Create Excel file" in emitted[-1]
     assert "◐ Verify artifact" in emitted[-1]
-    assert "✕ Collect product data" not in emitted[-1]
+    assert "✕ Collect product data" in emitted[-1]
 
 
 def test_supervisor_fails_artifact_verifier_after_failed_dependency_and_records_doctor_action(
@@ -8889,9 +8638,6 @@ def test_supervisor_fails_artifact_verifier_after_failed_dependency_and_records_
         await orchestrator._supervise_dispatch_group(
             "grp-planner",
             policy_store=runtime.store,
-            runner=SimpleNamespace(),
-            tool_registry=ToolRegistry(),
-            approval_store=runtime.store,
         )
 
     asyncio.run(run_supervisor())
@@ -8948,7 +8694,7 @@ def test_supervisor_does_not_timeout_task_while_runner_is_active(monkeypatch) ->
             )
 
         active_task = asyncio.create_task(finish_active_task(), name="task-task-create")
-        orchestrator._runner_tasks_by_group = {"grp-active": {active_task}}
+        orchestrator._runner_tasks_by_group = {"grp-active": {"task-create": active_task}}
         await orchestrator._supervise_dispatch_group("grp-active", policy_store=None)
 
     asyncio.run(run_supervisor())
@@ -9024,7 +8770,7 @@ def test_supervisor_does_not_timeout_blocked_dependency_waiter(monkeypatch) -> N
 
 
 def test_browser_item_context_preserves_records_without_duplicate_fields():
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
     items = [{"title": f"項目 {i}", "link_text": f"項目 {i}", "url": f"https://example.org/{i}",
               "canonical_url": f"https://example.org/{i}", "price": 0, "available": False,
               "compact_text": "確認された情報", "price_candidates": [], "image_alt": ""} for i in range(40)]

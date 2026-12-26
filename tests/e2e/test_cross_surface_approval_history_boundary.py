@@ -20,7 +20,7 @@ def test_telegram_callback_keeps_native_web_final_through_projection_retry_and_p
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.runtime_store import conversation_event_observer
     from nullion.suspended_turns import SuspendedTurn
-    from nullion.tools import ToolExecutor,ToolInvocation
+    from nullion.tools import ToolInvocation
     from tests.e2e.test_terminal_redirection_approval_contract import terminal_runtime,allow_selected_file
     from tests.e2e.test_quoted_reply_review_and_cleanup import text,call
     from tests.e2e.test_web_surface_contracts import _UvicornThread,_free_port,_open_page
@@ -39,7 +39,8 @@ def test_telegram_callback_keeps_native_web_final_through_projection_retry_and_p
     flow={'conversation_id':conversation}
     if anchor!='legacy':flow['browser_session_scope']=source_turn if anchor=='scope' else 'foreign-turn'
     inv = ToolInvocation('owned-native-delete','terminal_exec',conversation,{'command':command},flow_context=flow)
-    blocked = ToolExecutor(store=runtime.store,registry=registry).invoke(inv)
+    from tests.e2e.test_terminal_redirection_approval_contract import product_invoke
+    blocked = product_invoke(runtime,registry,inv)
     aid = blocked.output['approval_id']
     expected_turn = source_turn if anchor!='legacy' else 'approval-resume:'+aid
     runtime.process_conversation_message(conversation_id=conversation,chat_id='review',user_message=prompt,

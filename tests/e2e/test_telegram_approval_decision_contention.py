@@ -14,7 +14,8 @@ from tests.e2e.test_approval_exact_action_boundaries import email_fixture
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Container E2E")
 
 
-def test_telegram_keeps_approval_card_when_decision_cannot_be_saved(tmp_path, monkeypatch):
+@pytest.mark.parametrize("other_turn_active", [False, True])
+def test_telegram_keeps_approval_card_when_decision_cannot_be_saved(tmp_path, monkeypatch, other_turn_active):
     from nullion import runtime_persistence, telegram_app
     from nullion.approval_resume import approval_resume_claimed
     from nullion.approvals import ApprovalStatus
@@ -32,6 +33,8 @@ def test_telegram_keeps_approval_card_when_decision_cannot_be_saved(tmp_path, mo
         return {"message": "Sent approved email", "message_id": "native-fixture-message"}
 
     runtime, _, executor, invocation, _ = email_fixture(tmp_path, monkeypatch, sender, "telegram")
+    consumer = bootstrap_persistent_runtime(runtime.checkpoint_path) if other_turn_active else runtime
+    consumer.active_tool_registry = runtime.active_tool_registry
     approval_id = executor.invoke(invocation).output["approval_id"]
     runtime.store.add_suspended_turn(SuspendedTurn(
         approval_id=approval_id, conversation_id=invocation.principal_id,
@@ -39,6 +42,8 @@ def test_telegram_keeps_approval_card_when_decision_cannot_be_saved(tmp_path, mo
         created_at=datetime.now(UTC),
     ))
     runtime.checkpoint()
+    runtime = consumer
+    assert runtime_persistence.read_approval_checkpoint(runtime.checkpoint_path, approval_id).get_approval_request(approval_id)
 
     class Notice:
         async def edit_text(self, text, **kwargs):
@@ -74,6 +79,17 @@ def test_telegram_keeps_approval_card_when_decision_cannot_be_saved(tmp_path, mo
     def tap_card():
         asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=Query()), None))
 
+    if other_turn_active:
+        assert runtime.store.get_approval_request(approval_id) is None
+        runtime._active_requests = 1
+        with monkeypatch.context() as patch:
+            patch.setattr(Query, "data", telegram_app._build_callback_data(
+                kind="approval", action="allow_once", record_id="unknown"))
+            tap_card()
+        assert notices.pop()[1] and not card_edits and not views and not sent
+
+        assert Query.data.endswith(approval_id)
+        assert runtime_persistence.read_approval_checkpoint(runtime.checkpoint_path, approval_id).get_approval_request(approval_id)
     connection = sqlite3.connect(runtime.checkpoint_path, timeout=0)
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -88,6 +104,7 @@ def test_telegram_keeps_approval_card_when_decision_cannot_be_saved(tmp_path, mo
     finally:
         connection.close()
 
+    assert runtime.store.get_suspended_turn(approval_id).message == "資料を送ってください。"
     reloaded = bootstrap_persistent_runtime(runtime.checkpoint_path)
     assert reloaded.store.get_approval_request(approval_id).status is ApprovalStatus.PENDING
     assert not approval_resume_claimed(reloaded, "tool-use:" + approval_id)

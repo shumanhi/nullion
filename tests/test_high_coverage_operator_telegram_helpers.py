@@ -2286,7 +2286,7 @@ def test_chat_memory_capture_persists_durable_email_confirmation_preference(monk
     monkeypatch.setattr(
         builder_background,
         "schedule_builder_background_task",
-        lambda _label, worker: (worker() or True),
+        lambda _label, worker, **_kwargs: (worker() or True),
     )
 
     chat_operator._schedule_chat_turn_memory_capture(
@@ -2304,53 +2304,34 @@ def test_chat_memory_capture_persists_durable_email_confirmation_preference(monk
     assert entry.value == "Always ask for confirmation before sending emails."
 
 
-def test_chat_memory_capture_falls_back_when_narrow_extractor_is_empty(monkeypatch, tmp_path) -> None:
+def test_empty_memory_capture_never_rewrites_existing_consent(monkeypatch, tmp_path) -> None:
+    import nullion.builder_background as background
+    import nullion.builder_memory as memory
+    from nullion.runtime_persistence import load_runtime_store
+
     monkeypatch.setenv("NULLION_MEMORY_NO_TOOL_CAPTURE_ENABLED", "1")
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     owner = "workspace:workspace_admin"
+    preference = UserMemoryEntry(entry_id=f"{owner}:email_confirmation_preference",
+        key="email_confirmation_preference", value="Always confirm before sending emails.",
+        kind=UserMemoryKind.PREFERENCE, owner=owner, source="explicit_memory_tool")
+    runtime.store.add_user_memory_entry(preference)
+    runtime.checkpoint()
+    calls = []
 
     class EmptyModel:
-        def create(self, **_kwargs):  # noqa: ANN001
-            return {"content": [{"type": "text", "text": "{\"entries\": []}"}]}
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return {"content": [{"type": "text", "text": '{"entries": []}'}]}
 
-    import nullion.builder_background as builder_background
-    import nullion.builder_memory as builder_memory
-
-    def fake_manage_turn_memory(runtime_arg, _model, **kwargs):  # noqa: ANN001, ANN003
-        assert runtime_arg is runtime
-        assert kwargs["owner"] == owner
-        runtime.store.add_user_memory_entry(
-            UserMemoryEntry(
-                entry_id=f"{owner}:email_confirmation_preference",
-                key="email_confirmation_preference",
-                value="Always confirm before sending emails.",
-                kind=UserMemoryKind.PREFERENCE,
-                owner=owner,
-                source="builder_memory",
-            )
-        )
-        runtime.checkpoint()
-        return builder_memory.BuilderMemoryResult(written=1)
-
-    monkeypatch.setattr(
-        builder_background,
-        "schedule_builder_background_task",
-        lambda _label, worker: (worker() or True),
-    )
-    monkeypatch.setattr(builder_memory, "manage_turn_memory", fake_manage_turn_memory)
-
+    monkeypatch.setattr(background, "schedule_builder_background_task", lambda label, worker, **_kwargs: worker() or True)
+    monkeypatch.setattr(memory, "manage_turn_memory", lambda *a, **k: pytest.fail("second extraction"))
     chat_operator._schedule_chat_turn_memory_capture(
-        runtime,
-        SimpleNamespace(model_client=EmptyModel()),
-        owner=owner,
-        user_message="Always confirm before sending emails.",
-        assistant_reply="Understood. I will confirm before sending any email.",
-        tool_results=[],
+        runtime, SimpleNamespace(model_client=EmptyModel()), owner=owner,
+        user_message="¿Cuántos continentes hay en el mundo?", assistant_reply="Siete.", tool_results=[],
     )
-
-    [entry] = runtime.store.list_user_memory_entries(kind=UserMemoryKind.PREFERENCE)
-    assert entry.key == "email_confirmation_preference"
-    assert entry.value == "Always confirm before sending emails."
+    assert len(calls) == 1
+    assert load_runtime_store(runtime.checkpoint_path).get_user_memory_entry(preference.entry_id) == preference
 
 
 def test_chat_memory_context_reinforces_selected_entries(monkeypatch, tmp_path) -> None:
@@ -2368,7 +2349,9 @@ def test_chat_memory_context_reinforces_selected_entries(monkeypatch, tmp_path) 
         )
     )
 
-    text = chat_operator._memory_context_for_chat(runtime, chat_id="123", settings=None)
+    settings = load_settings(env={"NULLION_TELEGRAM_OPERATOR_CHAT_ID": "123"})
+    assert chat_operator._memory_context_for_chat(runtime, chat_id="456", settings=settings) is None
+    text = chat_operator._memory_context_for_chat(runtime, chat_id="123", settings=settings)
 
     assert text == "Reply Style: Use more emojis for time-sensitive, well-structured replies."
     reinforced = runtime.store.get_user_memory_entry(f"{owner}:reply_style")
@@ -2666,7 +2649,6 @@ def test_chat_operator_conversation_memory_approval_and_artifact_helpers(tmp_pat
     )
     runtime.store.add_approval_request(approval)
     assert chat_operator._auto_approval_command_for_message(runtime, "approve", chat_id="123") is None
-    assert chat_operator._approval_id_from_command("/approve ap-chat") == "ap-chat"
     monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace_member")
     chat_operator._remember_chat_turn(runtime, chat_id="123", user_message="go", assistant_reply="Tool approval requested: ap-chat")
     assert runtime.store.list_conversation_events("telegram:123")[-1]["workspace_id"] == "workspace_member"
@@ -3210,15 +3192,15 @@ def test_local_file_discovery_results_are_not_uploaded_as_attachments(monkeypatc
                 "completed",
                 {
                     "available_tools": ["create_cron", "spreadsheet_create", "pdf_create"],
-                    "artifact_extensions": [".xlsx", ".pdf"],
-                    "embedded_media_artifact_extensions": [".xlsx"],
+                    "artifact_extensions": [],
+                    "embedded_media_artifact_extensions": [],
                 },
             ),
             ToolResult(
                 "cron",
                 "create_cron",
                 "completed",
-                {"message": "Cron created."},
+                {"message": "Cron created.", "artifact_delivery_options": {"artifact_deliverables": [{"extension": ".pdf"}, {"extension": ".xlsx"}]}},
             ),
         ],
         required_attachment_extensions=(".xlsx", ".pdf"),
@@ -3584,7 +3566,7 @@ def test_chat_operator_foreground_delivery_uses_only_current_turn_artifacts(tmp_
             )
 
     promoted_screenshot_reply = chat_operator._render_chat_turn(
-        runtime,
+        bootstrap_persistent_runtime(tmp_path / "scoped-rate-runtime.db"),
         message="/chat 料金だけ調べて",
         chat_id="123",
         settings=settings,
@@ -3602,6 +3584,7 @@ def test_chat_operator_artifact_followup_does_not_reattach_stale_existing_file(
     monkeypatch,
 ) -> None:
     from nullion.conversation_runtime import ConversationTurnDisposition
+    from nullion.agent_orchestrator import TurnResult
     from nullion.turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
 
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path))
@@ -3625,11 +3608,14 @@ def test_chat_operator_artifact_followup_does_not_reattach_stale_existing_file(
         reason="model_structured_follow_up",
     )
 
+    calls = []
+
     class NormalOrchestrator:
         model_client = None
 
         def run_turn(self, **kwargs):
-            return SimpleNamespace(final_text="Normal turn handled.", tool_results=[])
+            calls.append(kwargs["user_message"])
+            return TurnResult("artifact-followup", "Normal turn handled.")
 
     monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -3652,6 +3638,7 @@ def test_chat_operator_artifact_followup_does_not_reattach_stale_existing_file(
         turn_dispatch_decision=decision,
     )
 
+    assert calls == ["وصل الملف السابق مرة أخرى"]
     assert reply == "Normal turn handled."
     assert "MEDIA:" not in reply
     assert artifact.name not in reply
@@ -3878,6 +3865,7 @@ def test_chat_operator_numeric_reply_runs_structured_cron_selection_without_arti
                 "run_cron",
                 "failed",
                 {
+                    "reason": "cron_selection_required",
                     "matches": [
                         {"selection_index": 1, "id": "cron-daily", "name": "Daily Pre-Market Stock Research"},
                         {"selection_index": 2, "id": "cron-mid", "name": "Mid-Market Stock Alert"},
@@ -10535,6 +10523,7 @@ def test_chat_operator_connector_skill_scope_retry_reuses_accepted_skill(monkeyp
             "id": "skill",
             "label": "Using learned skill",
             "status": "done",
+            "skill_titles": ("Google Drive connector workflow",),
             "detail": "  \u29c1 Google Drive connector workflow",
         }
     ]
@@ -10966,6 +10955,10 @@ def test_chat_operator_scheduler_mutation_fallback_recovers_after_history_misrou
     assert retried is True
     assert visible_tool_calls == [{"list_crons", "toggle_cron"}]
     assert result.final_text == "Updated scheduler state."
+    assert [tool.tool_name for tool in result.tool_results] == ["chat_history_search", "toggle_cron"]
+    # Verification is shared across retries, after the mutation returns.
+    assert chat_operator._append_scheduler_read_verification_if_missing(
+        result, active_tool_registry=retry_registry, base_tool_registry=registry, principal_id="operator")
     assert [tool.tool_name for tool in result.tool_results] == ["chat_history_search", "toggle_cron", "list_crons"]
     assert {definition["name"] for definition in retry_registry.list_tool_definitions()} == {"list_crons", "toggle_cron"}
 
@@ -14321,6 +14314,7 @@ def test_resumed_turn_limit_persistence_failure_stays_visible_and_partial(
         request_id="req-resume-limit",
         message_id="msg-resume-limit",
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        resume_token={"conversation_turn_id": "turn-source"},
         messages_snapshot=[
             {
                 "role": "user",
@@ -14530,13 +14524,11 @@ def test_recent_model_issue_records_respect_recovery_watermark(tmp_path) -> None
             ("doctor_signals", "signal-model-api", json.dumps(payload), updated.isoformat()),
         )
 
-    key = chat_operator._model_issue_runtime_key(runtime)
-    chat_operator._MODEL_ISSUE_RECOVERED_AT_BY_RUNTIME.pop(key, None)
-    assert chat_operator._recent_model_issue_doctor_records(runtime)
+    from nullion.health_probes import model_recovery
 
-    chat_operator._MODEL_ISSUE_RECOVERED_AT_BY_RUNTIME[key] = updated + timedelta(seconds=1)
+    assert chat_operator._recent_model_issue_doctor_records(runtime)
+    model_recovery(runtime, None).recovered_at = updated + timedelta(seconds=1)
     assert chat_operator._recent_model_issue_doctor_records(runtime) == []
-    chat_operator._MODEL_ISSUE_RECOVERED_AT_BY_RUNTIME.pop(key, None)
 
 
 def test_chat_operator_slash_prefixed_paths_are_normal_chat(tmp_path, monkeypatch) -> None:
@@ -14693,39 +14685,13 @@ def test_chat_operator_task_frame_and_activity_helpers(tmp_path, monkeypatch) ->
     assert telegram_app._telegram_active_turn_accepts_unstructured_followup(runtime, "telegram:123") is False
 
 
-def test_chat_operator_compound_backend_and_error_paths(tmp_path, monkeypatch) -> None:
+def test_chat_operator_without_orchestrator_reports_backend_unavailable(tmp_path, monkeypatch) -> None:
     runtime = bootstrap_persistent_runtime(tmp_path / "compound-runtime.db")
     settings = load_settings(env={"NULLION_TELEGRAM_OPERATOR_CHAT_ID": "123", "NULLION_TELEGRAM_CHAT_ENABLED": "true"})
-    result = runtime.process_conversation_message(
-        conversation_id="telegram:123",
-        chat_id="123",
-        user_message="first and second",
-    )
-    monkeypatch.setattr(chat_operator, "split_compound_intent", lambda prompt: ["first", "second"])
-    monkeypatch.setattr(
-        chat_operator,
-        "_generate_backend_reply",
-        lambda runtime, **kwargs: f"reply {kwargs['prompt']}",
-    )
-    monkeypatch.setattr(chat_operator, "_append_chat_artifacts_to_reply", lambda runtime, **kwargs: kwargs["reply"])
-    monkeypatch.setattr(chat_operator, "_enforce_chat_response_fulfillment", lambda runtime, **kwargs: kwargs["reply"])
-    monkeypatch.setattr(chat_operator, "render_chat_response_for_telegram", lambda contract: contract.draft.text)
-    monkeypatch.setattr(chat_operator, "update_active_task_frame_from_outcomes", lambda *args, **kwargs: None)
-    compound = chat_operator._execute_compound_chat_turn(
-        runtime,
-        chat_id="123",
-        prompt="first and second",
-        conversation_context="User: before\nAssistant: ok",
-        memory_context=None,
-        conversation_result=result,
-        append_activity_trace=False,
-    )
-    assert "reply first" in compound and "reply second" in compound
 
     def unavailable(*args, **kwargs):
         raise chat_operator.ChatBackendUnavailableError("quota exceeded")
 
-    monkeypatch.setattr(chat_operator, "split_compound_intent", lambda prompt: [prompt])
     monkeypatch.setattr(chat_operator, "_generate_backend_reply", unavailable)
     monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -15280,10 +15246,7 @@ def test_chat_operator_remaining_helper_branches(tmp_path, monkeypatch) -> None:
         approval_mode="skill",
     )
     class AutoRuntime:
-        def store_builder_proposal(self, proposal, actor):
-            return SimpleNamespace(status="pending", proposal_id="prop-auto")
-
-        def accept_stored_builder_skill_proposal_result(self, proposal_id, actor):
+        def learn_builder_skill(self, proposal):
             return SimpleNamespace(
                 skill=SimpleNamespace(title="Auto skill", skill_id="skill-auto"),
                 created=True,
@@ -15295,10 +15258,7 @@ def test_chat_operator_remaining_helper_branches(tmp_path, monkeypatch) -> None:
     assert chat_operator._NEWLY_LEARNED_SKILLS[auto_runtime] == ["Auto skill"]
 
     class DuplicateRuntime:
-        def store_builder_proposal(self, proposal, actor):
-            return SimpleNamespace(status="pending", proposal_id="prop-duplicate")
-
-        def accept_stored_builder_skill_proposal_result(self, proposal_id, actor):
+        def learn_builder_skill(self, proposal):
             return SimpleNamespace(
                 skill=SimpleNamespace(title="Auto skill", skill_id="skill-auto"),
                 created=False,
@@ -15322,7 +15282,9 @@ def test_chat_operator_remaining_helper_branches(tmp_path, monkeypatch) -> None:
         context={},
     )
     runtime.store.add_approval_request(pending)
-    monkeypatch.setattr(chat_operator, "handle_operator_command", lambda *args, **kwargs: "Approved request ap-auto.")
+    from nullion.operator_commands import ApprovalCommandSuccess
+    monkeypatch.setattr(chat_operator, "handle_operator_command", lambda *args, **kwargs:
+                        ApprovalCommandSuccess("Approved request ap-auto.", "ap-auto"))
     monkeypatch.setattr(chat_operator, "resume_approved_telegram_request", lambda *args, **kwargs: "resumed")
     assert chat_operator.handle_chat_operator_message(
         runtime,
@@ -15440,8 +15402,6 @@ def test_telegram_basic_helpers_cards_and_doctor_copy(monkeypatch) -> None:
     assert "timeout threshold" in telegram_app._doctor_diagnosis_text(action)
     assert "Inspect recent run activity" in telegram_app._doctor_suggestion_text(action)
     assert "Doctor: Workflow timed out" in telegram_app._doctor_card_text(action)
-    assert telegram_app._extract_safe_alternatives("I can't do that\n- Summarize the policy\n1. Draft a safe note") == []
-    assert telegram_app._extract_safe_alternatives("Sure, I can help") == []
 
 
 def test_telegram_local_bot_api_transport_configuration(monkeypatch) -> None:
@@ -15468,31 +15428,10 @@ def test_telegram_local_bot_api_transport_configuration(monkeypatch) -> None:
     assert bot.kwargs["base_file_url"] == "http://127.0.0.1:8081/file/bot"
     assert bot.kwargs["local_mode"] is True
 
-    class FakeBuilder:
-        def __init__(self):
-            self.calls = []
-
-        def base_url(self, value):
-            self.calls.append(("base_url", value))
-            return self
-
-        def base_file_url(self, value):
-            self.calls.append(("base_file_url", value))
-            return self
-
-        def local_mode(self, value):
-            self.calls.append(("local_mode", value))
-            return self
-
-        def connect_timeout(self, value):
-            self.calls.append(("connect_timeout", value))
-            return self
-
-    builder = FakeBuilder()
-    assert telegram_transport.configure_telegram_application_builder(builder) is builder
-    assert ("base_url", "http://127.0.0.1:8081/bot") in builder.calls
-    assert ("base_file_url", "http://127.0.0.1:8081/file/bot") in builder.calls
-    assert ("local_mode", True) in builder.calls
+    polling_bot = telegram_transport.build_telegram_polling_bot("123:token")
+    assert polling_bot.base_url == "http://127.0.0.1:8081/bot123:token"
+    assert polling_bot.base_file_url == "http://127.0.0.1:8081/file/bot123:token"
+    assert polling_bot.local_mode is True
 
 
 def test_telegram_cards_and_decision_actions(tmp_path, monkeypatch) -> None:
@@ -15537,14 +15476,14 @@ def test_telegram_cards_and_decision_actions(tmp_path, monkeypatch) -> None:
     runtime.store.approvals = [_approval("ap-deny")]
     assert telegram_app._execute_decision_action(service, kind="approval", action="deny", record_id="ap-deny") == (
         "Denied web access",
-        "🚫 🛡️ Denied web access. I'll stop here.\n\nRequest:\n`web_fetch`",
+        "Denied web access. I'll stop here.\n\nRequest:\n`web_fetch`",
     )
     assert runtime.denied == ["operator:ap-deny"]
     # A bare tool label belongs in the review detail once. A typed network
     # boundary still supplies the real target in its acknowledgement.
     acknowledgement, decision_text = telegram_app._approval_decision_messages(boundary_approval, "deny")
     assert acknowledgement == "Denied web access"
-    assert decision_text.startswith("🚫 🛡️ Denied web access: `example.com`. I'll stop here.")
+    assert decision_text.startswith("Denied web access: `example.com`. I'll stop here.")
     assert "`https://example.com`" in decision_text
 
     runtime.store.actions = [{"action_id": "doc-1", "status": "pending", "summary": "Ready"}]
@@ -15571,7 +15510,7 @@ def test_telegram_cards_and_decision_actions(tmp_path, monkeypatch) -> None:
     runtime.store.get_reminder = lambda task_id: SimpleNamespace(text="stretch")
     assert telegram_app._execute_decision_action(service, kind="reminder", action="cancel", record_id="rem-1") == (
         "Cancelled",
-        "\u23f0 Reminder cancelled.",
+        "Reminder cancelled.",
     )
     assert telegram_app._execute_decision_action(service, kind="reminder", action="edit_time", record_id="rem-1")[0] == "Edit"
 
@@ -15683,11 +15622,6 @@ def test_telegram_decision_snapshot_cards_and_delivery_edges(tmp_path, monkeypat
     assert primary_card is approval_card
     assert supplemental_card is reminder_card
 
-    alternatives = telegram_app._extract_safe_alternatives("I won't do that\n- Write a summary")
-    markup = telegram_app._build_suggestion_markup(alternatives)
-    if telegram_app.InlineKeyboardButton is not None:
-        assert markup is None
-
     class EditOnly:
         def __init__(self) -> None:
             self.edits = []
@@ -15757,16 +15691,16 @@ def test_telegram_card_error_and_run_polling_helpers(tmp_path, monkeypatch) -> N
         async def edit_text(self, text, **kwargs):
             self.edits.append((text, kwargs))
 
-    asyncio.run(telegram_app._send_telegram_delivery_failure(FailureMessage(), SimpleNamespace(text="bad", attachments=()), do_quote=False))
+    asyncio.run(telegram_app._send_telegram_text(FailureMessage(), "Delivery unavailable", do_quote=False))
     edit_only = SimpleNamespace(edits=[], edit_text=lambda text, **kwargs: edit_only.edits.append((text, kwargs)))
 
     async def async_edit(text, **kwargs):
         edit_only.edits.append((text, kwargs))
 
     edit_only.edit_text = async_edit
-    asyncio.run(telegram_app._send_telegram_delivery_failure(edit_only, SimpleNamespace(text="bad", attachments=()), do_quote=False))
+    asyncio.run(telegram_app._send_telegram_text(edit_only, "Delivery unavailable", do_quote=False))
     with pytest.raises(AttributeError):
-        asyncio.run(telegram_app._send_telegram_delivery_failure(object(), SimpleNamespace(text="bad", attachments=()), do_quote=False))
+        asyncio.run(telegram_app._send_telegram_text(object(), "Delivery unavailable", do_quote=False))
 
     settings = load_settings(env={
         "NULLION_TELEGRAM_BOT_TOKEN": "123456:abcdefghijklmnopqrstuvwxyz",
@@ -15792,7 +15726,7 @@ def test_telegram_card_error_and_run_polling_helpers(tmp_path, monkeypatch) -> N
     async def fake_send_or_edit_status(bot, status_messages, **kwargs):
         status_calls.append(kwargs)
 
-    monkeypatch.setattr(telegram_app, "_send_operator_telegram_message", fake_send_operator_message, raising=False)
+    monkeypatch.setattr("nullion.telegram_entrypoint._send_operator_telegram_delivery", fake_send_operator_message)
     monkeypatch.setattr(telegram_app, "_send_or_edit_telegram_status_message", fake_send_or_edit_status, raising=False)
     monkeypatch.setattr(type(svc), "register_handlers", lambda self, app: setattr(app, "registered", True))
     async def monitor_noop():
@@ -16097,16 +16031,18 @@ def test_operator_commands_cover_builder_memory_models_and_misc_routes(tmp_path,
     monkeypatch.setattr(operator_commands, "_do_restart", lambda *args, **kwargs: "restart")
     monkeypatch.setattr(operator_commands, "current_runtime_config", lambda model_client=None: SimpleNamespace(provider="openai", model="gpt", admin_forced_model=None, memory_enabled=True, web_access=True, browser_enabled=True, file_access=True, terminal_enabled=True, telegram_configured=True))
     monkeypatch.setattr(operator_commands, "_read_credentials", lambda: {"provider": "openai", "keys": {"openai": "sk"}, "models": {"openai": "gpt,gpt-mini"}})
-    monkeypatch.setattr(operator_commands, "_write_credentials", lambda creds: None)
+    monkeypatch.setattr(operator_commands, "_credentials_path", lambda: tmp_path / "credentials.json")
     monkeypatch.setattr(operator_commands, "persist_model_name", lambda model: None)
 
     assert "Builder proposals" in operator_commands.handle_operator_command(runtime, "/proposals")
     assert "Ship coverage workflow" in operator_commands.handle_operator_command(runtime, "/proposal 1")
+    pending = runtime.store.get_builder_proposal("prop-1")
+    runtime.store.add_builder_proposal(replace(pending, proposal_id="prop-2"))
+    runtime.store.add_builder_proposal(replace(pending, proposal_id="prop-3"))
     assert "Accepted Builder proposal" in operator_commands.handle_operator_command(runtime, "/accept-proposal prop-1")
-    runtime.store.add_builder_proposal(replace(runtime.store.get_builder_proposal("prop-1"), status="pending", accepted_skill_id=None, resolved_at=None))
-    assert "Rejected Builder proposal" in operator_commands.handle_operator_command(runtime, "/reject-proposal prop-1")
-    runtime.store.add_builder_proposal(replace(runtime.store.get_builder_proposal("prop-1"), status="pending", resolved_at=None))
-    assert "Archived Builder proposal" in operator_commands.handle_operator_command(runtime, "/archive-proposal prop-1")
+    assert "Rejected Builder proposal" in operator_commands.handle_operator_command(runtime, "/reject-proposal prop-2")
+    assert "Archived Builder proposal" in operator_commands.handle_operator_command(runtime, "/archive-proposal prop-3")
+    assert runtime.store.get_builder_proposal("prop-1").status == "accepted"
     assert "Saved skills" in operator_commands.handle_operator_command(runtime, "/skills")
     assert "Skill history" in operator_commands.handle_operator_command(runtime, "/skill-history 1")
     assert "Updated skill" in operator_commands.handle_operator_command(runtime, "/update-skill 1 title Better Coverage")
@@ -16114,6 +16050,8 @@ def test_operator_commands_cover_builder_memory_models_and_misc_routes(tmp_path,
     assert "Memory" in operator_commands.handle_operator_command(runtime, "/memory", memory_owner="workspace:workspace_admin")
     assert "Deleted memory item" in operator_commands.handle_operator_command(runtime, "/memory delete mem-1", memory_owner="workspace:workspace_admin")
     assert "models" in operator_commands.handle_operator_command(runtime, "/models").lower()
+    monkeypatch.setenv("NULLION_ENV_FILE", str(tmp_path / ".env"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-made-up")
     assert "Switched" in operator_commands.handle_operator_command(runtime, "/model openai gpt-mini", service=SimpleNamespace(swap_provider_model_client=lambda provider, model: None))
     assert "Backups" in operator_commands.handle_operator_command(runtime, "/backups")
     assert "Restored latest backup" in operator_commands.handle_operator_command(runtime, "/restore")
@@ -16186,8 +16124,8 @@ def test_chat_model_options_credentials_cache_invalidates_on_runtime_db_change(m
     monkeypatch.setattr(operator_commands, "_credentials_path", lambda: creds_file)
     monkeypatch.setattr(nullion.credential_store, "migrate_credentials_json_to_db", _fake_migrate)
 
-    operator_commands._CREDENTIALS_CACHE_KEY = None
-    operator_commands._CREDENTIALS_CACHE_VALUE = None
+    monkeypatch.setattr("nullion.runtime_config._CREDENTIALS_CACHE_KEY", None)
+    monkeypatch.setattr("nullion.runtime_config._CREDENTIALS_CACHE_VALUE", None)
 
     assert {"provider": "openai", "model": "gpt-1"} in operator_commands.chat_model_options(
         current_provider="openai",
@@ -16229,8 +16167,9 @@ def test_operator_commands_status_doctor_readme_and_reminder_paths(tmp_path, mon
         "permission_grants": [{"grant_state": "active"}],
     }
     monkeypatch.setattr(operator_commands, "build_runtime_status_snapshot", lambda store: snapshot)
+    monkeypatch.setattr(operator_commands, "build_status_snapshot", lambda store, *, include_history: snapshot)
     monkeypatch.setattr(operator_commands, "compute_approval_pressure", lambda snapshot: {"pending_approval_requests": 1})
-    monkeypatch.setattr(operator_commands, "current_runtime_config", lambda model_client=None: SimpleNamespace(provider="openai", model="gpt", memory_enabled=True, web_access=True, browser_enabled=False, file_access=True, terminal_enabled=False, telegram_configured=True))
+    monkeypatch.setattr(operator_commands, "current_runtime_config", lambda model_client=None, *, status_read=False: SimpleNamespace(provider="openai", model="gpt", memory_enabled=True, web_access=True, browser_enabled=False, file_access=True, terminal_enabled=False, telegram_configured=True))
 
     assert "Approvals: 1 pending" in operator_commands._render_status(runtime)
     assert "Some tasks are blocked" in operator_commands._render_health(runtime)
@@ -16382,7 +16321,10 @@ async def test_telegram_delivery_download_streamer_and_service_helpers(tmp_path,
             attachments=(attachment,),
         ),
     )
-    await telegram_app._deliver_reply(message, "MEDIA:" + str(attachment), principal_id="telegram_chat")
+    from nullion.tools import ToolResult
+
+    made = [ToolResult("save", "file_write", "completed", {"path": str(attachment)})]
+    await telegram_app._deliver_reply(message, "MEDIA:" + str(attachment), principal_id="telegram_chat", tool_results=made)
     assert message.documents[-1]["data"] == b"artifact"
 
     monkeypatch.setattr(
@@ -16408,9 +16350,6 @@ async def test_telegram_delivery_download_streamer_and_service_helpers(tmp_path,
         streaming_mode=telegram_app.ChatStreamingMode.MESSAGE_EDITS,
     )
     assert message.replies[-1][0] == "fallback after streaming failure"
-
-    await telegram_app._send_callback_follow_up(message, "callback reply")
-    assert message.replies[-1][0] == "callback reply"
 
     class FileByteArray:
         async def download_as_bytearray(self):
@@ -16979,7 +16918,7 @@ async def test_telegram_on_message_callback_and_service_builders(tmp_path, monke
     assert typing_calls == []
     await svc.on_message(SimpleNamespace(update_id=4, message=Message("hello")), SimpleNamespace(bot=None))
     assert [item["reply"] for item in deliveries[:3]] == ["help card", "models card", "verbose card"]
-    assert deliveries[-1]["additional_markup"] is None
+    assert "additional_markup" not in deliveries[-1]
     assert svc._seen_ingress_ids
     await svc.on_message(SimpleNamespace(update_id=4, message=Message("duplicate")), SimpleNamespace(bot=None))
 
@@ -17003,11 +16942,11 @@ async def test_telegram_on_message_callback_and_service_builders(tmp_path, monke
     monkeypatch.setattr(
         telegram_app.ChatOperatorService,
         "handle_text_request",
-        lambda self, **kwargs: platform_chat.PlatformChatResponse(text="suggestion handled"),
+        lambda self, **kwargs: pytest.fail("Retired callbacks must not start a turn"),
     )
-    suggestion = Callback(telegram_app._build_callback_data(kind="suggestion", action="send", record_id="Safer summary"), callback_message)
+    suggestion = Callback("d:sg:se:Résumé", callback_message)
     await svc.on_callback_query(SimpleNamespace(callback_query=suggestion), SimpleNamespace())
-    assert suggestion.answers[-1][0] == "On it!"
+    assert suggestion.answers[-1][0] == "Unknown action"
 
     monkeypatch.setattr(telegram_app, "_execute_decision_action", lambda *args, **kwargs: ("Done", "decision reply"))
     decision = Callback(telegram_app._build_callback_data(kind="proposal", action="accept", record_id="prop-1"), callback_message)
@@ -17175,8 +17114,8 @@ async def test_telegram_streamed_plain_reply_edits_preview_without_duplicate_ter
     async def capture_primary_delivery(message, reply, **kwargs):  # noqa: ANN001, ANN003
         primary_deliveries.append(str(reply))
 
-    def capture_receipt(message, delivery, **kwargs):  # noqa: ANN001, ANN003
-        receipts.append({"message": message, "delivery": delivery, **kwargs})
+    def capture_receipt(receipt):
+        receipts.append(receipt)
 
     def streamed_handler(service, update, **kwargs):  # noqa: ANN001, ANN003
         kwargs["text_delta_callback"]("Hi Himan — ")
@@ -17186,7 +17125,7 @@ async def test_telegram_streamed_plain_reply_edits_preview_without_duplicate_ter
     monkeypatch.setattr(telegram_app, "_download_telegram_attachments", no_download)
     monkeypatch.setattr(telegram_app, "_run_typing_keepalive", no_typing)
     monkeypatch.setattr(telegram_app, "_deliver_reply", capture_primary_delivery)
-    monkeypatch.setattr(telegram_app, "_record_telegram_delivery_receipt", capture_receipt)
+    monkeypatch.setattr("nullion.messaging_adapters.record_platform_delivery_receipt", capture_receipt)
     monkeypatch.setattr(telegram_app, "_call_handle_update_with_activity", streamed_handler)
 
     await svc.on_message(SimpleNamespace(update_id=44, message=message), SimpleNamespace(bot=None))
@@ -17197,8 +17136,8 @@ async def test_telegram_streamed_plain_reply_edits_preview_without_duplicate_ter
     assert primary_deliveries == []
     assert not typing_active.is_set()
     assert len(receipts) == 1
-    assert receipts[0]["transport_ok"] is True
-    assert receipts[0]["delivered_message"].message_id == 91
+    assert receipts[0].text_delivered is True
+    assert receipts[0].message_id == "91"
 
 
 @pytest.mark.asyncio
@@ -17397,7 +17336,7 @@ async def test_telegram_streamed_final_records_receipt_before_slow_activity_fini
         kwargs["text_delta_callback"]("Final answer")
         return "Final answer"
 
-    def capture_receipt(message, delivery, **kwargs):  # noqa: ANN001, ANN003
+    def capture_receipt(receipt):
         receipt_recorded.set()
 
     monkeypatch.setattr(telegram_app, "_download_telegram_attachments", no_download)
@@ -17405,7 +17344,7 @@ async def test_telegram_streamed_final_records_receipt_before_slow_activity_fini
     monkeypatch.setattr(telegram_app, "_stop_typing_keepalive", stop_typing)
     monkeypatch.setattr(telegram_app, "_should_live_stream_telegram_activity", lambda *args, **kwargs: True)
     monkeypatch.setattr(telegram_app, "_TelegramActivityStreamer", SlowActivityStreamer)
-    monkeypatch.setattr(telegram_app, "_record_telegram_delivery_receipt", capture_receipt)
+    monkeypatch.setattr("nullion.messaging_adapters.record_platform_delivery_receipt", capture_receipt)
     monkeypatch.setattr(telegram_app, "_call_handle_update_with_activity", streamed_handler)
 
     message = Message()
@@ -19317,7 +19256,7 @@ def test_telegram_registered_run_cron_registers_cancellable_conversation_id(
     assert result.output["delivery_status"] == "deferred"
 
 
-def test_telegram_service_falls_back_from_codex_oauth_to_platform_openai_key(tmp_path, monkeypatch) -> None:
+def test_failed_codex_sign_in_never_uses_the_platform_openai_key(tmp_path, monkeypatch) -> None:
     from nullion.model_clients import ModelClientConfigurationError
 
     runtime = bootstrap_persistent_runtime(tmp_path / "fallback-model.db")
@@ -19347,10 +19286,9 @@ def test_telegram_service_falls_back_from_codex_oauth_to_platform_openai_key(tmp
     service = telegram_app.build_telegram_operator_service(runtime, settings=settings)
     messaging = telegram_app.build_messaging_operator_service(runtime, settings=settings)
 
-    assert seen_providers == ["codex", "openai", "codex", "openai"]
-    assert service.model_client.provider == "openai"
-    assert service.agent_orchestrator.model_client is service.model_client
-    assert messaging.model_client.provider == "openai"
+    assert seen_providers == ["codex", "codex"]
+    assert service.model_client is None and service.agent_orchestrator is None
+    assert messaging.model_client is None
 
 
 def test_telegram_service_refreshes_model_client_from_live_config(tmp_path, monkeypatch) -> None:
@@ -19377,7 +19315,7 @@ def test_telegram_service_refreshes_model_client_from_live_config(tmp_path, monk
 
     monkeypatch.setattr(
         telegram_app,
-        "_build_chat_model_client_with_fallback",
+        "_build_chat_model_client",
         lambda candidate_settings, *, surface: SimpleNamespace(
             provider=candidate_settings.model.provider,
             model=candidate_settings.model.openai_model,
@@ -19469,7 +19407,7 @@ async def test_telegram_deliver_reply_logs_slow_timing_as_single_payload(monkeyp
         "prepare_reply_for_platform_delivery",
         lambda reply, principal_id=None, **kwargs: SimpleNamespace(text=reply, attachments=()),
     )
-    monkeypatch.setattr(telegram_app, "_record_telegram_delivery_receipt", lambda *args, **kwargs: None)
+    monkeypatch.setattr("nullion.messaging_adapters.record_platform_delivery_receipt", lambda *args, **kwargs: None)
 
     await telegram_app._deliver_reply(
         message,

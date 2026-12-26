@@ -71,19 +71,19 @@ class SharedResources:
 
     @classmethod
     def _build_client(cls) -> Any:
-        api_key_oai = os.environ.get("OPENAI_API_KEY")
-        if api_key_oai:
-            return _build_sync_openai_adapter(api_key_oai)
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if api_key:
-            try:
-                import anthropic
-                return anthropic.AsyncAnthropic(api_key=api_key)
-            except ImportError:
-                pass
-        raise RuntimeError(
-            "No model provider configured. Set OPENAI_API_KEY or ANTHROPIC_API_KEY."
-        )
+        from nullion.config import load_settings
+        from nullion.model_clients import build_model_client_from_settings
+
+        # Use the same client as chat, so both send the parameters and endpoint
+        # that the configured provider accepts.
+        provider = os.environ.get("NULLION_MODEL_PROVIDER") or next((name for name, variable in (
+            ("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")) if os.environ.get(variable)), None)
+        if provider is None:
+            raise RuntimeError(
+                "No model provider configured. Set OPENAI_API_KEY or ANTHROPIC_API_KEY."
+            )
+        return build_model_client_from_settings(
+            load_settings(env={**os.environ, "NULLION_MODEL_PROVIDER": provider}))
 
     @classmethod
     def reset(cls) -> None:
@@ -120,24 +120,25 @@ class WarmAgentPool:
 
     async def start(self) -> None:
         """Initialise the pool to min_size and start the maintenance loop."""
-        self._running = True
-        client = self._shared_client or await SharedResources.get_client()
         async with self._lock:
+            if self._maintain_task is not None and not self._maintain_task.done():
+                return
+            client = self._shared_client or await SharedResources.get_client()
             while len(self._pool) < self.min_size:
-                agent = _spawn_agent(client)
-                self._pool.append(agent)
-        self._available.set()
-        self._maintain_task = asyncio.create_task(self._maintain_loop(), name="warm-pool-maintain")
+                self._pool.append(_spawn_agent(client))
+            self._available.set()
+            self._running = True
+            self._maintain_task = asyncio.create_task(self._maintain_loop(), name="warm-pool-maintain")
         logger.debug("WarmAgentPool: started with %d agents", len(self._pool))
 
     async def stop(self) -> None:
-        self._running = False
-        if self._maintain_task is not None:
-            self._maintain_task.cancel()
-            try:
-                await self._maintain_task
-            except asyncio.CancelledError:
-                pass
+        async with self._lock:
+            self._running = False
+            task, self._maintain_task = self._maintain_task, None
+            if task is not None:
+                task.cancel()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
 
     # ── Acquire / Release ──────────────────────────────────────────────────
 
@@ -273,70 +274,6 @@ def _spawn_agent(client: Any) -> PooledAgent:
         state=AgentState.IDLE,
         anthropic_client=client,
     )
-
-
-def _build_sync_openai_adapter(api_key: str) -> Any:
-    """Build a minimal synchronous OpenAI adapter compatible with the runner."""
-    try:
-        import openai
-    except ImportError:
-        raise RuntimeError("openai package not installed")
-
-    import json as _json
-    client = openai.OpenAI(api_key=api_key)
-    model = os.environ.get("NULLION_MODEL", "gpt-4o")
-
-    class _Adapter:
-        async def messages_create(self, **kwargs) -> Any:
-            msgs = list(kwargs.get("messages", []))
-            system = kwargs.get("system")
-            if system:
-                msgs = [{"role": "system", "content": system}] + msgs
-            tools_raw = kwargs.get("tools") or []
-            kw: dict = dict(model=model, messages=msgs, max_tokens=kwargs.get("max_tokens", 2048))
-            if tools_raw:
-                kw["tools"] = [
-                    {"type": "function", "function": {
-                        "name": t["name"],
-                        "description": t.get("description", ""),
-                        "parameters": t.get("input_schema", {}),
-                    }}
-                    for t in tools_raw
-                ]
-                kw["tool_choice"] = "auto"
-
-            import asyncio as _asyncio
-            loop = _asyncio.get_event_loop()
-            resp = await loop.run_in_executor(None, lambda: client.chat.completions.create(**kw))
-            choice = resp.choices[0]
-            msg = choice.message
-            content = []
-            if msg.content:
-                content.append({"type": "text", "text": msg.content})
-            if msg.tool_calls:
-                from nullion.model_clients import parse_tool_arguments
-
-                for tc in msg.tool_calls:
-                    content.append({
-                        "type": "tool_use", "id": tc.id,
-                        "name": tc.function.name,
-                        "input": parse_tool_arguments(tc.function.arguments),
-                    })
-
-            class _Resp:
-                stop_reason = "tool_use" if msg.tool_calls else "end_turn"
-                pass
-            _Resp.content = content
-            return _Resp()
-
-        @property
-        def messages(self):
-            return self
-
-        async def create(self, **kwargs):
-            return await self.messages_create(**kwargs)
-
-    return _Adapter()
 
 
 class _PooledAgent:

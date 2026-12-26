@@ -36,6 +36,7 @@ def test_model_routes_compact_recovery_using_typed_state_and_prior_question(prom
                 'confidence':1,'target_index':0})}]}
     fn,_=_chat_ambiguity_classifier([{'user':'Prepare the notice.','assistant':'Stopped.'}],model_client=Provider(),
         structured_followup_evidence=True,allow_plain_compact_classification=True,
+        reply_context_text='Prepare the notice.',
         unfinished_execution_context={'turn_id':'failed','state':'unfinished'},
         previous_assistant_message='Receipt 05B33 was supplied. The selected action stopped.')
     assert fn(prompt,SimpleNamespace(active_branch_exists=True))==D.CONTINUE
@@ -63,6 +64,7 @@ def test_attachment_relationship_receives_the_actual_previous_question_and_file_
         [{'user': 'Notify the restaurant.', 'assistant': 'Do you have the receipt?'}],
         model_client=Provider(), structured_followup_evidence=True,
         allow_plain_compact_classification=True,
+        reply_context_text='Notify the restaurant.',
         previous_assistant_message='Do you have the receipt?',
         attachment_context=({'name': 'receipt.png', 'content_type': 'image/png'},))
     assert fn('Please analyze the attached file(s).',

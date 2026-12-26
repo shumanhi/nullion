@@ -53,7 +53,7 @@ def retained_runtime_source_cleanup_result(
     if not owned:
         return None
     from nullion.tools import _terminal_execution_cwd_from_registry
-    cwd = _terminal_execution_cwd_from_registry(registry)
+    cwd = _terminal_execution_cwd_from_registry(registry, invocation.principal_id)
     targets: list[Path] = []
     for raw in paths:
         path = Path(raw).expanduser()

@@ -14,7 +14,11 @@ The rule is simple:
 
 For example, Google is a provider family. It should not be a vague “Gmail
 plugin” that silently enables everything. A user enables `email_plugin` and,
-separately, `calendar_plugin`; both may bind to `google_workspace_provider`.
+separately, a calendar connection. The local Google Workspace provider covers
+Gmail. Google Calendar currently works through a connector under
+**Settings → Users → Connections**. `calendar_plugin` can use
+`google_workspace_provider` only to read events, and only if you supply your own
+script through `NULLION_GOOGLE_WORKSPACE_SCRIPT`.
 
 ## Current catalog
 
@@ -25,10 +29,16 @@ separately, `calendar_plugin`; both may bind to `google_workspace_provider`.
 | `workspace_plugin` | File/project workspace tools inside allowed roots | Available | Local filesystem |
 | `media_plugin` | Audio transcription, image OCR, optional image generation | Available | Local media tools |
 | `email_plugin` | Search/read email | Preview | Google Workspace, IMAP/SMTP and custom HTTP API previews; Microsoft 365 planned |
-| `calendar_plugin` | List and provider-supported create/update/respond/delete operations | Preview | Google Workspace preview; Microsoft 365 and Apple Calendar planned |
+| `calendar_plugin` | List and provider-supported create/update/respond/delete operations | Preview | Google Calendar through a connector; local Google Workspace, Microsoft 365 and Apple Calendar providers planned |
 | `messaging_plugin` | Account-level messaging tools | Planned | Telegram/Slack/Twilio style providers planned |
 
-Telegram and Web are chat adapters today. They are not the same thing as
+Calendar changes ask before they run, on every chat surface: Allow once, Always
+allow, or Deny. Allow once covers that exact action. Always allow is saved
+separately for creating, updating, answering and deleting events, applies to
+every chat and scheduled job, and lasts until you revoke it. Answering an
+invitation changes only your own response.
+
+Web, Telegram, Slack and Discord are chat adapters today. They are not the same thing as
 account-capability plugins.
 
 ## Configure plugins
@@ -94,8 +104,8 @@ Recommended defaults:
 Provider-backed plugins declare explicit bindings:
 
 ```bash
-NULLION_ENABLED_PLUGINS=search_plugin,email_plugin,calendar_plugin
-NULLION_PROVIDER_BINDINGS=search_plugin=brave_search_provider,email_plugin=google_workspace_provider,calendar_plugin=google_workspace_provider
+NULLION_ENABLED_PLUGINS=search_plugin,email_plugin
+NULLION_PROVIDER_BINDINGS=search_plugin=brave_search_provider,email_plugin=google_workspace_provider
 ```
 
 Custom HTTP email API option:
@@ -215,8 +225,8 @@ Recommended install/setup flow:
 5. Save config and restart Nulliøn.
 
 Do not ask “Install Gmail?” and then quietly enable both email and calendar.
-Ask for Email and Calendar separately, then allow both to use Google Workspace
-if the user chooses that provider.
+Ask for Email and Calendar separately. Use the local Google Workspace provider
+for Gmail and a connector for Google Calendar.
 
 ## Building a plugin
 
@@ -273,7 +283,7 @@ These are provider adapters, not kernel features:
   DuckDuckGo Instant Answers for `search_plugin`
 - whisper.cpp, faster-whisper, Tesseract, PaddleOCR, docTR, ComfyUI, Stable
   Diffusion WebUI, and InvokeAI for `media_plugin`
-- Google Workspace for `email_plugin` and `calendar_plugin`
+- Google Workspace for `email_plugin`, and later for `calendar_plugin`
 - Microsoft 365 for `email_plugin` and `calendar_plugin`
 - IMAP/SMTP for `email_plugin`
 - Apple Calendar for `calendar_plugin`

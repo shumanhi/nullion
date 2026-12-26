@@ -22,8 +22,6 @@ def test_web_chat_recovers_persisted_model_alert_with_valid_provider_request(tmp
         monkeypatch.setenv(key, '0')
     monkeypatch.setenv('NULLION_HOME', str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE', str(tmp_path/'missing.env'))
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *args, **kwargs: None)
     requests = []
     reply = '受信しました。続けてください。'
 
@@ -82,8 +80,6 @@ def test_web_chat_identifies_recorded_provider_quota_without_retrying_every_turn
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry
-    for name in ('_schedule_web_builder_reflection', '_schedule_web_no_tool_memory_capture'):
-        monkeypatch.setattr(web_app, name, lambda *a, **kw: None)
     monkeypatch.setenv('NULLION_HOME', str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_TASK_DECOMPOSITION_ENABLED', '0')
     diagnostic='Codex Responses request failed with HTTP 429: ' + json.dumps({'error': {
@@ -130,8 +126,6 @@ def test_web_quota_warning_has_one_visible_and_durable_turn(tmp_path, monkeypatc
     for key,value in {'NULLION_HOME':str(tmp_path/'home'),'NULLION_ENV_FILE':str(tmp_path/'absent.env'),
                       'NULLION_TASK_PLANNER_FEED_MODE':'off','NULLION_MEMORY_ENABLED':'0'}.items():
         monkeypatch.setenv(key,value)
-    for name in ('_schedule_web_builder_reflection', '_schedule_web_no_tool_memory_capture'):
-        monkeypatch.setattr(web_app,name,lambda *a,**kw:None)
     error='Codex Responses request failed with HTTP 429: {"error":{"type":"usage_limit_reached"}}'
     class Provider:
         calls=0

@@ -5,10 +5,10 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
+from itertools import accumulate
 from html import escape, unescape
 from io import StringIO
 import json
-import re
 from unicodedata import normalize
 from urllib.parse import urlsplit
 
@@ -18,6 +18,7 @@ from mistune.renderers.markdown import MarkdownRenderer
 
 from nullion.artifacts import literal_attachment_text
 from nullion.chat_text import _render_table_as_list
+from nullion.markdown_tables import markdown_tables
 
 
 SLACK_MARKDOWN_LIMIT = 12_000
@@ -26,9 +27,7 @@ _MESSAGE_COLUMN_LIMIT = 3
 _MESSAGE_CELL_CHARS = 180
 _MESSAGE_TABLE_CHARS = 1_800
 _PREVIEW_CHARS = 160
-_MAX_IMPLICIT_TABLE_CELLS = 65_536
 _PLUGINS = ('table', 'strikethrough', 'url')
-_TABLE_DELIMITER = re.compile(r':?-+:?\Z')
 
 
 def _web_link(url: str) -> bool:
@@ -67,66 +66,35 @@ def _csv_cell(value):
     return value
 
 
-def _table_cells(line):
-    line = line.strip()
-    cells = []
-    start = 0
-    escaped = False
-    for position, char in enumerate(line):
-        if char == '|' and not escaped:
-            cells.append(line[start:position].strip())
-            start = position + 1
-        escaped = char == '\\' and not escaped
-    cells.append(line[start:].strip())
-    if line.startswith('|'):
-        cells.pop(0)
-    if line.endswith('|') and start == len(line) and cells:
-        cells.pop()
-    return [cell.replace(r'\|', '|') for cell in cells]
-
-
-def _parse_gfm_table(block, match, state):
-    position = match.end()
-    delimiter_line = state.get_line(position)
-    headers, delimiters = _table_cells(match.group()), _table_cells(delimiter_line)
-    if not headers or len(headers) != len(delimiters) or not all(_TABLE_DELIMITER.fullmatch(x) for x in delimiters):
+def _render_parsed_table(block, match, state):
+    if state.parent is not None:
         return None
-    alignments = [('center' if x.endswith(':') else 'left') if x.startswith(':')
-                  else 'right' if x.endswith(':') else None for x in delimiters]
+    parsed = state.env['table_source_map'].get(match.start())
+    if parsed is None:
+        return None
+    end, table = parsed
 
     def cells(values, *, head=False):
-        return [{'type': 'table_cell', 'text': value, 'attrs': {'head': head, 'align': align}}
-                for value, align in zip(values, alignments)]
+        return [{'type': 'table_cell', 'text': value, 'attrs': {'head': head, 'align': alignment}}
+                for value, alignment in zip(values, table.alignments, strict=True)]
 
-    rows = []
-    implicit = 0
-    position += len(delimiter_line)
-    stops = block.compile_sc([rule for rule in block.rules if rule != 'gfm_data_table'])
-    while position < state.cursor_max and stops.match(state.src, position) is None:
-        line = state.get_line(position)
-        row = _table_cells(line)
-        missing = max(0, len(headers) - len(row))
-        implicit += missing
-        if implicit > _MAX_IMPLICIT_TABLE_CELLS:
-            return None
-        rows.append({'type': 'table_row', 'children': cells([*row, *([''] * missing)])})
-        position += len(line)
     state.append_token({'type': 'table', 'children': [
-        {'type': 'table_head', 'children': cells(headers, head=True)},
-        {'type': 'table_body', 'children': rows},
+        {'type': 'table_head', 'children': cells(table.headers, head=True)},
+        {'type': 'table_body', 'children': [{'type': 'table_row', 'children': cells(row)} for row in table.rows]},
     ]})
-    return position
+    return end
 
 
-def _gfm_data_tables(markdown):
-    # Mistune supplies the block/inline AST. Its stock table plugin rejects
-    # ragged rows, while GFM pads short rows and ignores excess cells.
-    markdown.block.register('gfm_data_table', r'^ {0,3}\S[^\n]*\|[^\n]*(?:\n|$)', _parse_gfm_table, before='paragraph')
+def _table_source_map(markdown):
+    # The Markdown grammar and row padding belong to markdown-it. This
+    # bridge transfers parsed cells to our existing Mistune renderers.
+    markdown.block.register('parsed_table', r'^ {0,3}\S[^\n]*\|[^\n]*(?:\n|$)',
+                            _render_parsed_table, before='paragraph')
 
 
 @lru_cache(maxsize=1)
 def _table_parser():
-    return mistune.create_markdown(renderer='ast', plugins=[_gfm_data_tables, 'strikethrough', 'url'])
+    return mistune.create_markdown(renderer='ast', plugins=[_table_source_map, 'strikethrough', 'url'])
 
 
 class _SafeMarkdownRenderer(MarkdownRenderer):
@@ -314,7 +282,15 @@ def inspect_table_answer(text: str) -> TableAnswer | None:
     """Recognize top-level Markdown data tables, leaving prose and code alone."""
     if '|' not in text or '\n' not in text:
         return None
-    tokens, state = _table_parser().parse(text)
+    normalized = text.replace('\r\n', '\n').replace('\r', '\n')
+    layout = markdown_tables(normalized)
+    if not layout:
+        return None
+    offsets = tuple(accumulate((len(line) + 1 for line in normalized.split('\n')), initial=0))
+    parser = _table_parser()
+    state = parser.block.state_cls()
+    state.env['table_source_map'] = {offsets[table.start]: (offsets[table.stop], table) for table in layout}
+    tokens, state = parser.parse(normalized, state)
     tables = tuple(table for token in tokens if token['type'] == 'table'
                    and (table := _table_data(token)).rows)
     return TableAnswer(text, tables, tokens, state) if tables else None

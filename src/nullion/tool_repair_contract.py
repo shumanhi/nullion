@@ -5,6 +5,104 @@ from collections.abc import Mapping
 MAX_UNEXECUTED_PLAN_REVISIONS = 3
 
 
+def missing_required_arguments(schema, arguments) -> list[str]:
+    """Use the same definition of an absent argument in preflight and its repair."""
+    missing = []
+    for raw_name in schema.get("required", ()) or ():
+        name = str(raw_name)
+        value = arguments.get(name)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(name)
+    return missing
+
+
+def non_effecting_failure(result, operation_kind):
+    """A read or explicitly unexecuted call may be corrected without repeating an effect."""
+    from nullion.tools import normalize_tool_status
+
+    return normalize_tool_status(result.status) == 'failed' and (
+        operation_kind == 'read' or isinstance(result.output, Mapping) and result.output.get('executed') is False
+    )
+
+
+def unexecuted_scope_errors(result):
+    """Report a scope-only rejection before any operation was dispatched."""
+    output = result.output
+    if result.tool_name != "code_mode" or result.status != "failed" or not isinstance(output, Mapping):
+        return ()
+    errors = output.get("validation_errors")
+    if (output.get("executed") is False and not output.get("operations")
+            and output.get("executed_calls") == 0 and output.get("reason") == "invalid_tool_arguments"
+            and isinstance(errors, (list, tuple)) and errors
+            and all(isinstance(row, Mapping) and row.get("reason") == "outside_current_scope" for row in errors)):
+        return tuple(errors)
+    return ()
+
+
+def stopped_native_operation(program, results):
+    """Resolve a program stop to its single, newly executed native invocation."""
+    output = program.output
+    if (program.tool_name != 'code_mode' or program.status != 'failed' or not isinstance(output, Mapping)
+            or output.get('reason') != 'code_mode_operation_stopped' or output.get('uncertain_write')
+            or not isinstance(ident := output.get('stopped_native_operation_id'), str) or not ident):
+        return None
+    operations = output.get('operations')
+    if not isinstance(operations, (tuple, list)):
+        return None
+    receipts = [op for op in operations if isinstance(op, Mapping) and op.get('invocation_id') == ident]
+    children = [row for row in results if row.invocation_id == ident]
+    if len(receipts) != 1 or len(children) != 1:
+        return None
+    op, child = receipts[0], children[0]
+    if (op.get('reused') is False and op.get('tool_name') == child.tool_name
+            and op.get('status') == child.status and child is not program):
+        return child, op.get('operation_kind')
+    return None
+
+
+def recent_native_steps(results):
+    """Yield native receipts with the exact program that ran them, newest first."""
+    from nullion.request_outcomes import _reused_observation
+
+    rows = reversed(results)
+    for row in rows:
+        if row.tool_name != "code_mode":
+            yield row, None
+            continue
+        operations = row.output.get("operations") if isinstance(row.output, Mapping) else None
+        if not isinstance(operations, (list, tuple)) or not operations:
+            return
+        for operation in reversed(operations):
+            child = next(rows, None)
+            if (child is None or not isinstance(operation, Mapping)
+                    or operation.get("invocation_id") != child.invocation_id):
+                return
+            # An operation-only cache hit can point to an older row without
+            # appending a native receipt. Do not confer fresh ownership on it.
+            if operation.get("reused") and not _reused_observation(child):
+                return
+            if row.status != "completed" or row.error:
+                stopped, _ = latest_native_repair([child, row])
+                if stopped is not child:
+                    return
+            yield child, row
+
+
+def latest_native_repair(results):
+    """Resolve only the exact native failure that stopped the latest call."""
+
+    if not results:
+        return None, None
+    latest = results[-1]
+    if latest.tool_name == "code_mode":
+        if not (stopped := stopped_native_operation(latest, results[:-1])):
+            return None, None
+        latest, _ = stopped
+    if latest.recovered_by:
+        return None, None
+    return latest, tool_repair_kind(latest)
+
+
 def terminally_unavailable_tool_names(tool_results):
     """Native terminal failures persist across scope discovery within one request."""
     from nullion.tools import normalize_tool_status
@@ -75,16 +173,44 @@ def resolve_plan_revisions(results, completed, *, preflight_proceeded: bool) -> 
 def prerequisite_recovery_tools(result: object) -> tuple[str, ...]:
     """Recognize a structured discovery prerequisite before a call ran."""
     output = getattr(result, 'output', None)
+    if not isinstance(output, Mapping) or output.get('executed') is not False:
+        return ()
+    return _recovery_tools(result, 'discover_source')
+
+
+def inspection_recovery_tools(result):
+    """An observation can follow a dispatched action. This never authorizes replay."""
+    return _recovery_tools(result, 'inspect_current_state')
+
+
+def _recovery_tools(result, kind):
+    output = getattr(result, 'output', None)
     if (getattr(result, 'status', None) != 'failed' or not isinstance(output, Mapping)
-            or output.get('executed') is not False or output.get('terminal_user_action_required') is True):
+            or output.get('terminal_user_action_required') is True or output.get('uncertain_write')):
         return ()
     recovery = output.get('recovery')
-    if not isinstance(recovery, Mapping) or recovery.get('kind') != 'discover_source':
+    if not isinstance(recovery, Mapping) or recovery.get('kind') != kind:
         return ()
     names = recovery.get('tool_names')
     if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) and name.strip() for name in names):
         return ()
     return tuple(names)
+
+
+def validation_category(validation):
+    """Recognize adapter codes and Pydantic error lists without persisting inputs.
+
+    The same error on more rows, with different values, indices or translated
+    diagnostics, is still one failure category.
+    """
+    if isinstance(validation, Mapping):
+        code = validation.get("code")
+        return code if isinstance(code, str) else None
+    if isinstance(validation, (list, tuple)):
+        codes = {issue["type"] for issue in validation if isinstance(issue, Mapping)
+                 and isinstance(issue.get("type"), str) and issue["type"]}
+        return sorted(codes) or None
+    return None
 
 
 def tool_repair_kind(result: object) -> str | None:

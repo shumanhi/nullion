@@ -10,6 +10,8 @@ import re
 import time
 import threading
 
+from nullion.task_status_format import TaskStatusCard
+
 _PLANNER_COUNT_SUFFIX_RE = re.compile(r"\s*(?:[*•]|—|-)\s*\d+(?:\s+\S+)?\s*$", re.IGNORECASE)
 _PLANNER_PREFIX_RE = re.compile(r"^\s*planner\s+", re.IGNORECASE)
 _PLANNER_HEADING_TEXT = "PLANNER"
@@ -30,6 +32,7 @@ class PlatformActivityCapabilities:
 @dataclass(slots=True)
 class PlatformTaskCardState:
     summary: str = ""
+    planner_card: TaskStatusCard | None = None
     activity: dict[str, str] = field(default_factory=dict)
     last_emit_at: float = 0.0
     spinner_frame: int = 0
@@ -208,14 +211,16 @@ class PlatformTaskCardStore:
         include_activity: bool = False,
         planner_feed_enabled: bool = True,
         terminal: bool = False,
+        planner_card: TaskStatusCard | None = None,
     ) -> str | None:
         with self._lock:
             return self._update(target_id=target_id, group_id=group_id, status_kind=status_kind,
                 text=text, activity_id=activity_id, activity_label=activity_label, force=force,
-                include_activity=include_activity, planner_feed_enabled=planner_feed_enabled, terminal=terminal)
+                include_activity=include_activity, planner_feed_enabled=planner_feed_enabled, terminal=terminal,
+                planner_card=planner_card)
 
     def _update(self, *, target_id, group_id, status_kind, text, activity_id, activity_label,
-                force, include_activity, planner_feed_enabled, terminal):
+                force, include_activity, planner_feed_enabled, terminal, planner_card):
         target = str(target_id or "").strip()
         group = str(group_id or "").strip()
         if not target or not group:
@@ -234,6 +239,7 @@ class PlatformTaskCardStore:
         state.terminal = terminal or state.terminal
         if kind == "task_summary":
             state.summary = body
+            state.planner_card = planner_card
             force = True
         elif kind == "tool_activity" and include_activity:
             key = str(activity_id or activity_label or len(state.activity)).strip()
@@ -258,13 +264,16 @@ class PlatformTaskCardStore:
 
     def _render(self, state, now):
         state.last_emit_at = now
-        summary_text, next_spinner_frame = _animate_running_status_summary(
-            state.summary,
-            spinner_frame=state.spinner_frame,
-        )
-        state.spinner_frame = next_spinner_frame
-        return render_task_card_text(summary_text if state.planner_feed_enabled else "",
-            state.activity.values() if state.include_activity else ())
+        summary = ""
+        if state.planner_feed_enabled:
+            if state.planner_card is None:
+                summary, state.spinner_frame = _animate_running_status_summary(
+                    state.summary, spinner_frame=state.spinner_frame)
+                summary = _render_platform_planner_summary(summary)
+            else:
+                summary, state.spinner_frame = _render_platform_planner_card(
+                    state.planner_card, spinner_frame=state.spinner_frame)
+        return _join_task_card_sections(summary, state.activity.values() if state.include_activity else ())
 
     def render_current(self, *, target_id, group_id):
         with self._lock:
@@ -358,6 +367,7 @@ def prepare_platform_task_status_update(
     planner_feed_enabled: bool,
     include_activity: bool,
     terminal: bool = False,
+    planner_card: TaskStatusCard | None = None,
 ) -> PlatformTaskStatusUpdate | None:
     target = str(target_id or "").strip()
     group = str(group_id or "").strip()
@@ -381,6 +391,7 @@ def prepare_platform_task_status_update(
         include_activity=include_activity,
         planner_feed_enabled=planner_feed_enabled,
         terminal=terminal,
+        planner_card=planner_card,
     )
     return PlatformTaskStatusUpdate(
         target_id=target,
@@ -406,6 +417,7 @@ async def deliver_platform_task_status_update(
     send_new: PlatformStatusMessageSender,
     edit_existing: PlatformStatusMessageEditor,
     terminal: bool = False,
+    planner_card: TaskStatusCard | None = None,
 ) -> bool:
     """Prepare, de-dupe, edit, or send a platform-neutral task status card."""
     key = (str(target_id or '').strip(), str(group_id or '').strip())
@@ -437,7 +449,7 @@ async def deliver_platform_task_status_update(
         update = prepare_platform_task_status_update(target_id=target_id, group_id=group_id,
             status_kind=status_kind, text=text, activity_id=activity_id, activity_label=activity_label,
             task_card_store=task_card_store, planner_feed_enabled=planner_feed_enabled,
-            include_activity=include_activity, terminal=terminal)
+            include_activity=include_activity, terminal=terminal, planner_card=planner_card)
         if update is None:
             return False
         if not update.rendered_text:
@@ -447,10 +459,19 @@ async def deliver_platform_task_status_update(
         return await publish(update.rendered_text)
 
 
-def compact_tool_activity_text(text: str, *, label: str = "") -> str:
+@dataclass(frozen=True, slots=True)
+class ToolActivityPresentation:
+    label: str
+    lines: tuple[str, ...] = ()
+
+    def render(self) -> str:
+        return "\n".join((self.label, *(f"  {line}" for line in self.lines))).strip("\n")
+
+
+def compact_tool_activity(text: str, *, label: str = "") -> ToolActivityPresentation:
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     if not lines:
-        return ""
+        return ToolActivityPresentation("")
     activity_label = str(label or "").strip()
     while activity_label and lines:
         first_line = lines[0]
@@ -459,7 +480,7 @@ def compact_tool_activity_text(text: str, *, label: str = "") -> str:
             continue
         break
     if not lines:
-        return activity_label
+        return ToolActivityPresentation(activity_label)
     deduped: list[str] = []
     seen: dict[str, int] = {}
     for line in lines:
@@ -473,12 +494,18 @@ def compact_tool_activity_text(text: str, *, label: str = "") -> str:
     lines = deduped
     head = activity_label or lines[0]
     detail_lines = lines if activity_label else lines[1:]
-    detail = "\n".join(f"  {line}" for line in detail_lines[:3])
-    return "\n".join(part for part in (head, detail) if part)
+    return ToolActivityPresentation(head, tuple(detail_lines[:3]))
+
+
+def compact_tool_activity_text(text: str, *, label: str = "") -> str:
+    return compact_tool_activity(text, label=label).render()
 
 
 def render_task_card_text(summary: str, activity_lines: object = ()) -> str:
-    summary_text = _render_platform_planner_summary(str(summary or "").strip())
+    return _join_task_card_sections(_render_platform_planner_summary(str(summary or "").strip()), activity_lines)
+
+
+def _join_task_card_sections(summary_text, activity_lines):
     activity = [str(line or "").strip() for line in activity_lines or () if str(line or "").strip()]
     if not activity:
         return summary_text
@@ -550,6 +577,28 @@ def _render_platform_activity_line(line: str) -> str:
     if text[:1] in _TOOL_STATUS_GLYPHS:
         return text
     return text
+
+
+def _render_platform_planner_card(card: TaskStatusCard, *, spinner_frame: int) -> tuple[str, int]:
+    lines = [card.heading, ""] if card.heading else []
+    if card.planner:
+        lines.extend([_format_platform_planner_heading(_render_platform_planner_label(card.planner)), ""])
+    if card.subject:
+        lines.append(f"For: {card.subject}")
+    if card.title:
+        lines.append(f"→ {card.title}" + ("" if card.planner and not card.heading else ":"))
+    spinner = _RUNNING_SPINNER_GLYPHS[spinner_frame % len(_RUNNING_SPINNER_GLYPHS)]
+    running = False
+    for row in card.rows:
+        if row.glyph in _RUNNING_SPINNER_GLYPHS:
+            line = f"{spinner} {row.label}"
+            lines.append(f"  {line}" if card.title else line)
+            running = True
+        else:
+            lines.append(row.line() if card.title else row.line().strip())
+    if card.note:
+        lines.append(f"  {card.note}")
+    return "\n".join(lines).strip(), (spinner_frame + 1) % len(_RUNNING_SPINNER_GLYPHS) if running else 0
 
 
 def _render_platform_planner_summary(summary: str) -> str:

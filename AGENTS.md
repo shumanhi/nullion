@@ -1,5 +1,95 @@
 # Nullion Agent Instructions
 
+## Highest-priority architecture rule: one responsibility per stage
+
+- Give every stage one responsibility and one authoritative owner. Pass its output to the next stage through an explicit typed contract. Prefer small, composable stages in the shared execution pipeline.
+- Keep routing, execution, evidence validation, outcome decisions, formatting, and transport in their owning stages. Consumers use upstream results and must not reconstruct them from prose, rerun the work, or introduce a second path for the same decision.
+
+- Before editing, identify the decision, its sole owner, and each consumer. Fix the owner and delete any duplicate decision or exception in consumers. A passing replay alone is insufficient.
+- Review the diff for duplicate ownership and cross-record leakage before testing. Test that unrelated navigation cannot change page identity and that facts cannot move between records, including on retries. Preserve negative coverage and replay saved failures locally before live runs.
+
+### Always use IDs for identity across all tools and surfaces
+
+- The producer owns identity. Preserve scoped task, invocation, record, field, evidence and source IDs through capture, compaction, retries, storage, review, writing, citations and delivery. If a provider supplies no stable ID, assign a capture-scoped ID at ingestion and persist the mapping.
+- Match, join, deduplicate and resume by the owning IDs within their scope. Never replace them with URLs, titles, text, list positions or a convenience fallback. URLs locate pages and links. They do not establish record identity. If identity is ambiguous, keep the records separate and preserve independently supported results.
+- Render each selected citation once per item using its evidence binding. Preserve distinct support for different claims. Never collapse separate records just because they share a link. Keep internal IDs out of user-facing text.
+- Every review must trace these IDs through consumers and flag overrides. For affected paths test the same ID with changed URLs or ordering, distinct IDs sharing a URL or label, and missing IDs, including after retries and compaction.
+
+- When an evidence window is full, preserve the IDs of omitted receipts for inspection. A skipped observation is neither a fulfilled field nor a reason to lose its supported siblings. Distinguish an offered plan, a dispatched request and its actual receipt.
+- Retry only missing work. Keep the original invocation and field path for reused results. Never combine account data across a changed principal, provider or connection. The shared presentation layer must not derive a new answer from an older failure.
+
+### Mandatory architecture review on every review and re-review
+
+Give each reviewer this section and the ownership table below, including delegated reviewers. Before tests, trace the changed decisions from input through delivery across affected callers, retries, resumes and clients. Name the one owner of each decision and the structured data its consumers use. Check for mixed responsibilities, duplicated checks, competing execution or delivery paths, obsolete helpers and prompt rules, and any branch that can overwrite supported work. Preserve permission, approval, cancellation and recovery boundaries.
+
+Every review must report the owners checked, overlap found with file and function references, and any unreviewed paths. State explicitly when no overlap was found. Treat violations as blockers, remove superseded logic at its source and re-review the correction. Passing tests alone cannot establish ownership.
+
+### Mandatory decision ownership for every workflow
+
+Only the structured planner sets required fields and inclusion conditions.
+Never derive these from a date window, missing quotation, sibling outcome,
+source availability, saved preference, or presentation label. For shared
+controls preserve the captured control-to-record relation, never transfer
+a selection to every record on the same page.
+
+Bind cross-page facts once in `PublicationEvidence` using captured record identities
+and observed destinations. Never join on display titles. The writer selects
+captured references. An unsupported field must leave supported siblings intact.
+`reviewed_selection` owns ranking coverage per outcome and field. Discovery and
+acceptance must consume the same decision. Missing preferences may guide a
+bounded lookup and must never become new eligibility requirements.
+
+These requirements apply to new code and repairs, including plain replies, research, scheduled jobs, files, retries, approvals, and every client. Use only the stages a request needs. Never add a model call to satisfy this architecture.
+
+Before changing the pipeline, read [one job per stage](docs/architecture.md#read-this-first-one-job-per-stage). It names the file that owns each stage and the known exceptions. Update it in the same change when an owner moves. Details are in [browser](docs/architecture-browser.md), [files](docs/architecture-files.md), [reports](docs/architecture-reports.md), [recovery](docs/architecture-recovery.md) and the [code map](docs/architecture-code-map.md).
+
+Use the following eight stages as ownership boundaries for every workflow. The shared graph runs only the stages needed. It can return directly from review to writing when the required evidence is complete. These boundaries do not require eight calls, eight graph nodes, or additional validation passes.
+
+At ingress, preserve the principal, request ID, attachments, amendments, approval state and saved preferences in one structured request. All clients use the same pipeline.
+
+| Stage | Sole responsibility | Contract for downstream callers |
+| --- | --- | --- |
+| 1. Planner | The primary agent defines the requested outcomes. Normalize scope, roles, ordering and inclusion conditions once in `request_outcomes`. | Keep prohibitions as constraints. Require action receipts only for requested actions. Only explicit inclusion conditions can exclude a candidate. Preferences guide ranking and enrichment. |
+| 2. Tool selection | Select permitted capabilities for the plan using cached metadata and typed scope decisions. | Pass scoped tool IDs and schemas. Expand scope only when needed. Never turn an available capability into a requirement. |
+| 3. Execution | The shared graph dispatches work under the existing permission, approval, cancellation and budget controls. Tools return execution receipts. | Use the same execution owner on fresh and resumed turns. Preserve invocation IDs, structured failures and action receipts. A successful read alone does not prove an answer. |
+| 4. Capture | Assign or preserve source, record, field and evidence IDs and their provenance. Keep the capture relationships through compaction. | Pass observed values, precision, omissions and receipt references. A missing field stays unknown. Never reconstruct record identity from visible labels or URLs. |
+| 5. Review | Bind each claim to its selected capture once. For itemized research, `research_binding.ItemEvidence` uses `PublicationEvidence` relationships and `research_item_review` owns eligibility, selection, completeness and gaps. | The shared completion policy consumes the review and required action, artifact or delivery receipts. Return supported findings and outstanding IDs. Never substitute a sibling value or reclassify an unsupported claim as an opened link. |
+| 6. Recovery | The graph uses the review to retry only unresolved work within the remaining budget. Discovery consumes the same outstanding IDs. | Preserve plan version, outcome, slot, record, field, provider and receipt scope. Never retarget a failed read by position or repeat a completed action. Stop when complete, blocked or out of budget. Carry useful partial results forward. |
+| 7. Writer | Compose a direct answer from reviewed findings and bound citations. | Explain specific remaining gaps once. Preserve valid files and useful partial answers. Never rescore results, restart execution or replace the answer with a raw inventory. |
+| 8. Presentation | Render the shared result, choices, citations and files consistently. Adapters escape, split, upload and deliver it. | Do not reselect, reverify or discard findings. Reuse delivery identity. Return actual acknowledgements so the completion policy distinguishes a produced file from a delivered file. |
+
+When changing a stage, identify the decision it owns, trace its consumers and remove duplicate decisions at the source. Retain safety, access, provenance and consent checks. A presentation problem must not become a reason to reject a supported answer or repeat work.
+
+### Blocking review rule for every research change
+
+**Reject any patch that adds a second research pipeline or leaves a superseded decision path reachable.** This applies to every tool, provider, model, surface, scheduled job, continuation and recovery. A faster example never justifies an exception.
+
+- Use one shared workflow for planning, authorized batch execution, capture, indexed retrieval, review and delivery. One transition owns the choice to collect more evidence, ask the model, finish or request user input. Tool adapters may implement different I/O. They must never own a second planner, retry loop, evidence store or writer. Route existing callers through the shared owner and delete the replaced paths in the same change.
+- Block any change that passes a provider, model client, submission callback or retry capability to a writer. Only the provider boundary submits a scheduled attempt. Writers prepare inputs and decode the returned data locally. They cannot call a model, schedule a retry, choose a browser mode, dispatch a tool or reopen research. Test both cited and itemized projections for this boundary.
+- Reuse one request-scoped evidence inventory keyed by native IDs. Indexes rank references only. Inspect local captures and batch independent work before paying for another model turn. Preserve original provenance, controls, consent, freshness and source restrictions. Never use wording, domains or example-specific exceptions to select a route.
+- For read-only public research, require a single executable planner submission and at most one final answer submission. No intermediate model calls for navigation, extraction, inspection, review or replanning. Count attempts at the provider boundary. Do not add a classifier or separate review call. Additional work must identify an outstanding requirement ID and a new source, unread range, changed evidence or recoverable failure that can advance it. Never ask for another draft on unchanged evidence and requirements. Do not turn a ranking preference into a mandatory fact. Do not enforce speed by discarding evidence, capping quality or declaring partial answers complete.
+- Before deployment, require an independent review of the actual diff, including removed owners and all surviving callers. Replay saved failures and prior successes, run Hypothesis and exercise the real product boundary across tool families. Count every provider call, compare timings, inspect final answers, citations and missing fields, and test blocked and incomplete inputs. A mock that supplies the ideal first plan cannot establish live performance. Record missing replay data and distinguish simulated from observed results. Keep regressions open until verified.
+
+### Mandatory research handoffs
+
+1. The planner normalizes the requested count, explicit filters and optional preferences once. Discovery must never infer preferences again from prose.
+2. Capture preserves displayed record IDs, source ownership and individual fields, including multiple records from the same page. Give the writer a way to submit fresh usable records.
+3. The LlamaIndex writer composes findings. Never expose navigation or query fields on an ordinary answer. Only discovery can plan a targeted lookup against outstanding requirement IDs. Unopened link counts alone never justify repeating a plan. Preserve distinct subjects, fields and queries. Never silently substitute a different subject or search.
+4. One LangGraph decision selects an authorized explicit destination first, then a proposed search, then automatic discovery. Keep approval, cancellation, source restrictions, capacity, evidence ownership and duplicate-execution checks. Never execute sibling calls alongside publication. Track actual dispatch separately from unmet requirements. A read, failed attempt or empty search cannot satisfy a requirement or retire other work.
+5. Completion uses reviewed results. Preserve useful partial findings and explain outstanding requirements once. A partial delivery must fail a full-success test.
+
+Keep a single lookup transition in discovery for graph decisions and receipts. Generate writer and lookup schemas from shared Pydantic types. Use the final provider arguments for deduplication. Resolve each citation once against its admitted record. Keep reviewed, eligible, complete and displayed counts distinct. Keep raw prompts and source text out of logs and normal history diagnostics. Use the encrypted research recorder on stage and isolated fixtures in tests. Recording must default off for production and distributed installs. Never opt production in without explicit operator authorization. Replay original submissions and receipts locally before any new live test. Never substitute reconstructed decisions or truncated history for a complete replay.
+
+Review the complete diff before Hypothesis. Then run focused API checks. Before repeating a live request, replay its saved stage inputs locally through the affected code. Compare captured counts, available IDs, dispatch, and the displayed result. State which inputs are missing or shortened. A replay of partial history cannot prove that the writer saw the same evidence or that a live response passed. Use a live run to verify remaining gaps and inspect the actual replies. Assert requested count, complete and rendered counts, and fulfillment together. Exercise partial delivery separately.
+
+**Required review before handoff**
+
+1. Trace every affected caller from input to delivery. Identify each changed decision, its single owner, the typed input it consumes, and the callers that reuse its output. Check existing library support first.
+2. Reject a change that makes the same decision twice on unchanged inputs. If an input changes, identify the changed dependency and invalidate only affected results at the owner. Document any independent boundary check. Preserve authorization, consent, freshness, receipt integrity, cancellation, and actual delivery checks.
+3. Delete superseded helpers, routes, prompts, and unused compatibility code in the same change. Never retain a fallback that repeats verification or dispatch. Keep supported recovery on the shared path.
+4. Before live tests, use Hypothesis and focused differential tests across affected callers. Include missing and conflicting fields, changed plans and receipts, duplicate names, renamed records, reordered captures, optional preferences, explicit exclusions, and non-English inputs as applicable. Assert one intended execution, one terminal delivery, and preservation of unrelated facts.
+5. Report removals, changed boundaries, exercised workflows, and verification gaps. A static scan or a passing workflow alone cannot establish equivalence across all paths.
+
 ## Core Architecture: One Execution Pipeline, One Presentation Layer
 
 - This is a product invariant for all current and future clients: equivalent requests with equivalent user/profile context, task state, permissions, selected sources, attachments, approvals and runtime capabilities must enter the same shared execution pipeline. Web is not a separate implementation of the assistant from Telegram, Slack, Discord or another client.
@@ -8,7 +98,7 @@
 - Produce one common result/message contract, including findings, limitations, files, receipts, status and choices. Apply saved presentation preferences in one shared presentation layer. Client output adapters may only render supported markup, escape, split, upload and transport that result, then return actual delivery acknowledgements. Platform limits must not silently change the requested work or drop its result.
 - Branch on explicit normalized capabilities, permissions and runtime facts when necessary, never on a client name as a proxy for different assistant behavior. An unsupported transport feature must use a shared explicit fallback/choice contract rather than starting a different workflow.
 - For every cross-client behavior fix, replay equivalent normalized requests/context and the same controlled model/tool decisions through the affected real client boundaries. Assert equivalent execution policy, tool/action receipts, state changes and semantic outcomes; assert each client's rendered result separately. Include failure, recovery and follow-up cases where relevant. Model stochasticity does not excuse separate policies, and a Web-only pass is not proof that another client works.
-- Keep this invariant and `docs/architecture.md` current in the same branch as implementation and regression coverage. Reject fixes that duplicate business/execution policy in a client adapter or introduce another presentation layer.
+- Keep this invariant, `docs/architecture.md` and its detail files current in the same branch as implementation and regression coverage. Reject fixes that duplicate business/execution policy in a client adapter or introduce another presentation layer.
 - Foreground progress must use shared request progress facts and the existing `UserMessage` presentation contract. Use typed phases/native receipts and counts, never prompt/source prose, fabricated percentages or an extra model call. Verbose tool logs are separate. Reuse one delayed/coalesced editable notice per messaging request; WebSocket and HTTP observers consume the same shared progress. Fast turns need no extra notice, progress transport failures must not delay the final answer, and cancellation/supersession must close and clean up the notice. Typing refreshes must recover from transient failures and reuse connection pools.
 
 ## Context Compression Integrity
@@ -141,7 +231,7 @@
 - Tests live in this repository under `tests/`; E2E workflows live in `tests/e2e/`.
 - All future implementation changes, their affected app documentation, and their unit, integration, regression, and E2E tests must stay in this repository on the same active/pinned branch and ship in the same pull request.
 - Do not create a separate test repository, checkout, branch, or pull request for app work. Older instructions requiring a separate test repository or test pin are superseded by this rule.
-- Run `scripts/test-docker.sh` for unit coverage and `scripts/e2e-docker.sh` for E2E. No second checkout or private access key is required.
+- While implementing, run only targeted tests: `scripts/test-affected.sh --quick` with the `src/` files you edited and the tests you added or changed. Never run the full suite while building. Before a prod patch, run the cases the quick check left out that cover the change. No second checkout or private access key is required.
 - Website, marketing, and docs-site work belongs in `/Users/himanc/Projects/nullion-website`, or the sibling checkout at `../nullion-website`, not in this app repo.
 - If a change needs app, test, and website updates, keep app and tests together here, edit website work in its own repository, and preserve unrelated dirty files.
 
@@ -179,6 +269,7 @@
 - Complete the affected live stage acceptance before asking for a paid push. If stage exposes another bug, fix and verify it locally, apply the revised candidate directly to stage, and replay the failed workflow before pushing.
 - Preserve unrelated stage changes and runtime state. Verify the loaded source, fresh service PIDs, health, and the requested user-visible result after applying a candidate. Production must still use a released installer-managed build.
 - Before restarting stage, announce the restart and check foreground chat activity on the affected clients. Empty planner/task-frame lists are not proof that chat is idle. Wait for an active user request to reach a confirmed terminal result unless the user explicitly authorizes interrupting it.
+- For both stage and production, inspect the lane's SQLite `workflow_checkpoints` immediately before copying files and again before restarting each service. Check every conversation for executing or recovering workflows, including Telegram. Compare workflow IDs, revisions and update times against terminal events and live client activity. Completed chat history can lag active browser and model calls. If activity is unresolved, wait and recheck. Never assume an unchanged revision means an idle worker.
 - Dev is the local-branch lane. It uses port `8752`, `~/.nullion-test`, `~/.nullion-test/runtime.db`, `~/.nullion-test/.env`, and launchd labels such as `com.nullion.test.web`, `com.nullion.test.tray`, and `ai.nullion.test.telegram`.
 - Dev is the primary lane for local branch development and focused testing from `/Users/himanc/Projects/nullion`. Stage may also validate the locally verified candidate against its real running services before a push.
 - The local ops dashboard lives in `scripts/local_ops_dashboard.py` on port `2020`. It may expose user-clicked controls for dev and stage operations, including copying prod DB to stage. It must not silently mutate prod.
@@ -210,6 +301,8 @@
 
 ## Verification Guardrails
 
+- Mandatory testing. For every bug fix or behavior change, add or reuse and run Hypothesis property tests for each affected path before live E2E tests. Cover shared callers, boundary cases, incomplete inputs and failures. Keep minimized counterexamples as regression cases. Report what ran and any gaps. Hypothesis complements focused examples and live verification of the user-visible result.
+
 - Short-lived SQLite operations must close their connections deterministically on success, early return, setup failure and commit/rollback failure. Use the shared SQLite connection owner or an explicit equivalent; a native transaction context alone does not own the handle. Construct read-only database URIs from literal filesystem paths with `Path.resolve().as_uri()`. Cover transaction behavior and repeated-operation resource lifetime in tests.
 
 - For live behavior reports from prod, stage, dev, Telegram, Web, Slack, Discord, or cron delivery, inspect runtime evidence before guessing or patching: relevant logs, `runtime.db` events/tool timings, process/import path, active lane, provider/connector status, and exact user-visible error text. Do not diagnose from screenshots or assumptions alone when logs/runtime state are available.
@@ -225,14 +318,14 @@
 - Artifact delivery regressions must be tested against prior fixed cases before handoff: generated cron reports, email/send receipts with attachments, platform captions, and internal sidecar/state-file suppression.
 - The active pre-commit hook is `.githooks/pre-commit`, selected by `core.hooksPath=.githooks`.
 - The app pre-commit hook checks staged whitespace and allows the repository-local suite.
-- The pre-push hook runs unit coverage and E2E from this checkout in Docker.
+- The pre-push hook runs the full suite with `scripts/test-affected.sh --all`. The PR suite on GitHub also enforces the coverage gate.
+- A test whose time limit fails only while other tests run belongs in `tests/speed_limit_tests.txt`, so it runs alone.
 - Every bug fix must include the right test layers before it is marked ready: a focused regression test for the changed code path and, when the bug affected a user-visible workflow, an E2E test in `tests/e2e` proving the real product boundary that failed.
 - Integration tests may supplement the E2E, but they do not replace it for user-visible workflow bugs unless an E2E cannot be written.
 - If a required E2E cannot be written, record the concrete reason in the final handoff instead of silently skipping it.
 - While implementing, run focused tests for the touched path only. Do not run the full unit suite, all tests, or broad E2E matrix until all code and test updates for the current request are complete and targeted checks are green.
-- After all work for the current request is complete, run the broadest relevant local verification once, or report the exact blocker before push, merge, or final handoff.
-- Before declaring a branch ready to push or asking for paid push approval, run the same Docker E2E command shape that the PR suite will run from this checkout, not a hand-picked subset. At minimum, for app changes that can affect cron delivery, connector/tool registration, chat routing, Telegram/Web/Slack/Discord delivery, artifacts, installer behavior, or shared runtime behavior, run `scripts/e2e-docker.sh` with the full CI-relevant E2E set, including `tests/e2e/test_branch_regression_contracts.py`, `tests/e2e/test_provider_tool_matrix_contracts.py`, `tests/e2e/test_real_workflow_api_contracts.py`, `tests/e2e/test_telegram_runtime_performance_contracts.py`, and `tests/e2e/test_web_surface_contracts.py`, with `NULLION_APP_REPO` pointed at the app checkout under test. If the exact CI Docker command cannot be run locally, stop and report that gap before any push.
-- Do not treat a narrower local Docker slice as equivalent to CI. If only a subset was run, name it as partial coverage and do not present the branch as likely to pass GitHub until the omitted CI E2E files are either run locally or the user explicitly accepts the paid CI risk.
+- After all work for the current request is complete, run the targeted tests once more, or report the exact blocker before final handoff. Name what a quick check left out.
+- The full suite runs once, when the branch is ready to push, and must pass before every push. The user set this rule on 2026-12-24. Do not run it at any other time unless the user asks. Do not describe a targeted run as a full one.
 - Docker, installer, GUI, browser, and end-to-end checks should live in `tests/` and run inside containers or CI runners, not directly against the host desktop.
 - GitHub Actions Windows and Linux installer checks belong in this repository.
 - New E2E tests must exercise the real product boundary that failed. For UI bugs, start the app server and drive the browser with Playwright; for API/workflow bugs, call the real FastAPI route or runner against a real `PersistentRuntime`/SQLite store; for delivery bugs, verify the actual artifact/upload/receipt bytes or rendered UI state.
@@ -254,7 +347,7 @@
 - Do not push directly to `main`. Work on a `nullion/...` branch and open a pull request.
 - Treat every push as a paid CI-triggering action. Do not push, force-push, or rerun remote workflows unless the user explicitly grants permission for that exact individual push after seeing the local verification result.
 - Push permission is single-use. A prior "push", "keep going", "ship", "merge", or release-prep approval in the same conversation does not authorize any later push, force-push, rerun, or new CI-triggering remote action. Ask again and wait for an explicit yes before each push.
-- Before any push, run the strongest relevant local verification first, including the repository-local suite when app changes can affect it. Report the exact command outcome and remaining risk before asking for push approval.
+- Before any push, the full suite must pass: `scripts/test-affected.sh --all`. Report the exact command outcome and remaining risk before asking for push approval.
 - Before any repeat push or force-push to an existing PR branch, inspect the current PR checks and any prior failed, cancelled, or still-running workflow runs for that branch. Read failed job logs first, identify whether the failure is understood and covered by local verification, and report that finding before asking for the next paid push. Do not push again merely because local pre-push hooks pass.
 - Never use `--no-verify`, `NULLION_SKIP_PRIVATE_TESTS=1`, or `NULLION_SKIP_IMPORTANT_CHECKS=1` for a push unless the user explicitly approves bypassing that specific gate.
 - If local verification fails because of hooks, environment, repo metadata, missing deps, or test harness issues, fix that local root cause and rerun locally. Do not discover those failures by burning CI runs.

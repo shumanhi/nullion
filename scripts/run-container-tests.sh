@@ -23,11 +23,20 @@ rm -rf .e2e-artifacts
 export_results() {
   if [[ -d /outputs ]]; then
     [[ ! -d .e2e-artifacts ]] || cp -a .e2e-artifacts/. /outputs/
-    [[ ! -f /tmp/nullion-e2e-coverage.json ]] || cp /tmp/nullion-e2e-coverage.json /outputs/
+    # In a shared container this path could hold another run's report.
+    [[ -n "${NULLION_WARM_TEST_SOURCE:-}" || ! -f /tmp/nullion-e2e-coverage.json ]] || cp /tmp/nullion-e2e-coverage.json /outputs/
     # Keep private evidence private, but owned by the invoking host user so
     # Linux CI can upload it after the root container exits.
     if [[ $(id -u) == 0 && ${NULLION_E2E_OUTPUT_UID:-} =~ ^[0-9]+$ && ${NULLION_E2E_OUTPUT_GID:-} =~ ^[0-9]+$ ]]; then
-      chown -hR "$NULLION_E2E_OUTPUT_UID:$NULLION_E2E_OUTPUT_GID" /outputs
+      local owned=(/outputs)
+      # Lane runs repeat often. Walking all saved history takes most of a minute.
+      if [[ "${NULLION_TEST_LANES:-0}" == 1 ]]; then
+        owned=()
+        for path in /outputs/lanes /outputs/test-map.json.gz /outputs/test-performance; do
+          [[ ! -e "$path" ]] || owned+=("$path")
+        done
+      fi
+      [[ ${#owned[@]} -eq 0 ]] || chown -hR "$NULLION_E2E_OUTPUT_UID:$NULLION_E2E_OUTPUT_GID" "${owned[@]}"
     fi
   fi
 }
@@ -35,6 +44,13 @@ trap export_results EXIT
 export NULLION_APP_REPO="$PWD"
 if [[ -z "${NULLION_WARM_TEST_SOURCE:-}" ]]; then
   python -m pip install --disable-pip-version-check --no-build-isolation '.[test]'
+fi
+if [[ "${NULLION_TEST_LANES:-0}" == 1 ]]; then
+  export NULLION_TEST_MAP=/outputs/test-map.json.gz NULLION_TEST_LANE_EVIDENCE=/outputs/lanes
+  mapfile -d '' -t lane_args < <(python -c 'import json, os, sys
+for value in json.loads(os.environ.get("NULLION_E2E_PYTEST_ARGS_JSON") or "[]"): sys.stdout.write(value + "\0")')
+  python scripts/run_test_lanes.py ${lane_args[@]+"${lane_args[@]}"}
+  exit
 fi
 # Legacy environment selectors remain whitespace-separated. CLI selectors use
 # the JSON array decoded by pytest_target_order so option values stay intact.
@@ -53,7 +69,7 @@ if [[ "${NULLION_TEST_COVERAGE:-0}" == 1 ]]; then
 else
   if [[ "${NULLION_E2E_BATCH_FILES:-0}" -gt 0 ]]; then
     export NULLION_E2E_BATCH_EVIDENCE=/outputs/batches
-    python scripts/run_e2e_batches.py --batch-files "$NULLION_E2E_BATCH_FILES" -- "${pytest_args[@]}"
+    python scripts/run_e2e_batches.py --batch-files "$NULLION_E2E_BATCH_FILES" --shard "${NULLION_E2E_SHARD:-1/1}" -- "${pytest_args[@]}"
   else
     python -m pytest -q "${pytest_args[@]}"
   fi

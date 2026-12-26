@@ -113,10 +113,7 @@ def test_plain_turns_reason_in_existing_call_without_review_dependency(tmp_path,
             calls.append(kw)
             assert WORKFLOW_REASONING_INSTRUCTION in kw['system']
             return text('Bonjour.')
-    def slow_forbidden(*args, **kwargs):
-        time.sleep(.2)
-        raise AssertionError('Plain chat entered an extra outcome model')
-    monkeypatch.setattr(module, '_perform_completion_review', slow_forbidden)
+    assert not hasattr(module, "_perform_completion_review")
     runner = AgentOrchestrator(model_client=Provider()); elapsed = []
     for prompt in ['Bonjour', 'こんにちは', 'Hola', '안녕', 'Hello']:
         started = time.monotonic()
@@ -232,7 +229,9 @@ async def test_real_deep_agent_uses_shared_outcome_repair_before_publishing_cont
         approval_store=runtime.store, context_bus=context, progress_queue=asyncio.Queue())
     assert result.status == 'success', result
     assert result.output == 'Observed value: 7.' and len(calls) == 1
-    assert context.get('observed', group_id='group') == 'Observed value: 7.'
+    # Only the dispatcher may publish after acquiring the completion transition.
+    assert result.context_out == 'Observed value: 7.'
+    assert context.get('observed', group_id='group') is None
     assert provider.review_calls == 0
     assert result.verified_turn_result.response_fulfilled is True
 
@@ -330,7 +329,10 @@ async def test_combined_delivery_ignores_retired_grade_fields(tmp_path, mode):
         assert group.planner_metadata['outcome_verified'] is True
 
 
-def test_mission_approval_resume_retains_actual_pending_batch_and_prior_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize('surface', ['direct', 'web', 'telegram'])
+@pytest.mark.parametrize('waiting',[False,True])
+def test_mission_approval_resume_retains_actual_pending_batch_and_prior_evidence(tmp_path, monkeypatch, surface, waiting):
+    owner = 'telegram:23' if surface == 'telegram' else 'web:mission'
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.missions import MissionRecord, MissionStep, MissionStatus, MissionContinuationPolicy
     from nullion.tools import ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
@@ -343,6 +345,11 @@ def test_mission_approval_resume_retains_actual_pending_batch_and_prior_evidence
         return ToolResult(inv.invocation_id, inv.tool_name, 'completed', {'value': 7, 'updated': True})
     registry.register(ToolSpec('guarded_write', 'Change resource after approval', ToolRiskLevel.HIGH,
         ToolSideEffectClass.WRITE, True, 2), write)
+    if waiting:
+        registry.register(ToolSpec('request_tool_scope', '選択', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 2),
+            lambda inv: ToolResult(inv.invocation_id, inv.tool_name, 'completed', {
+                'source_selection_required': True, 'available_sources': [
+                    {'display_name': label, 'read_tools': ['email_read']} for label in ('輸入', 'Local')]}))
     class Provider:
         calls = 0
         def create(self, **kw):
@@ -350,18 +357,26 @@ def test_mission_approval_resume_retains_actual_pending_batch_and_prior_evidence
             reply = workflow_provider_reply(kw)
             if reply is not None: return reply
             self.calls += 1
+            if self.calls == 4 and waiting:
+                return {'stop_reason': 'tool_use', 'content': [
+                    {'type': 'tool_use', 'id': 'choice', 'name': 'request_tool_scope', 'input': {}}]}
             if self.calls in {1, 3}:
                 return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': str(self.calls),
                     'name': 'resource_read' if self.calls == 1 else 'guarded_write', 'input': {}}]}
             return text('Value: 7. The selected change is complete.' if self.calls >= 4 else 'Value: 7.')
     provider = Provider(); runner = AgentOrchestrator(model_client=provider)
-    mission = MissionRecord('mission', 'web:mission', 'Read then change', 'Report the value and apply the selected change.',
+    mission = MissionRecord('mission', owner, 'Read then change', 'Report the value and apply the selected change.',
         MissionStatus.PENDING, MissionContinuationPolicy.AUTO_FINISH, steps=(
             MissionStep('first', 'Read selected value', 'pending', 'execute'),
             MissionStep('second', 'Apply selected change', 'pending', 'execute')))
-    kw = dict(conversation_id='web:mission', principal_id='web:mission', tool_registry=registry,
+    kw = dict(conversation_id=owner, principal_id=owner, tool_registry=registry,
         policy_store=runtime.store, approval_store=runtime.store, runtime_store=runtime.store)
-    first = runner.run_mission(mission=mission, conversation_history=[], **kw)
+    from datetime import UTC, datetime
+    from nullion.conversation_runtime import ConversationTurn, ConversationTurnDisposition
+    ingress = ConversationTurn('user-turn-1', owner, 'branch-id', None, ConversationTurnDisposition.INDEPENDENT,
+                               mission.goal, "active", datetime.now(UTC))
+    runtime.store.add_conversation_turn(ingress)
+    first = runner.run_mission(mission=mission, conversation_turn_id=ingress.turn_id, conversation_history=[], **kw)
     assert first.status == 'suspended' and len(reads) == 1 and not writes
     suspended = runtime.store.get_suspended_turn(first.suspended_approval_id)
     assert suspended.messages_snapshot[-1]['role'] == 'assistant'
@@ -369,12 +384,45 @@ def test_mission_approval_resume_retains_actual_pending_batch_and_prior_evidence
     request = runtime.store.get_approval_request(first.suspended_approval_id)
     runtime.store.add_approval_request(approve(request, decided_by='fixture'))
     runtime.store.add_permission_grant(create_permission_grant(approval_id=request.approval_id,
-        principal_id='web:mission', permission='tool:guarded_write', granted_by='fixture'))
+        principal_id=owner, permission='tool:guarded_write', granted_by='fixture'))
     runtime.checkpoint(force=True)
     reopened = bootstrap_persistent_runtime(tmp_path/'runtime.db')
     kw.update(policy_store=reopened.store, approval_store=reopened.store, runtime_store=reopened.store)
-    final = AgentOrchestrator(model_client=provider).resume_mission(mission_id='mission', **kw)
-    assert final.status == 'completed', final
+    next_runner = AgentOrchestrator(model_client=provider)
+    reopened.active_tool_registry = registry
+    if surface != 'direct':
+        approval_id = first.suspended_approval_id
+        if surface == 'web':
+            from nullion.web_app import _resume_web_turn_from_snapshot
+            def resume():
+                return _resume_web_turn_from_snapshot(reopened, approval_id=approval_id,
+                    orchestrator=next_runner, registry=registry)
+        else:
+            from nullion.chat_operator import resume_approved_telegram_request
+            def resume():
+                return resume_approved_telegram_request(reopened, approval_id=approval_id, chat_id='23',
+                    model_client=provider, agent_orchestrator=next_runner)
+        message = resume()
+        if waiting:
+            from nullion.turn_dispatch_choices import conversation_choice_event, recorded_choice_label
+            assert '1. 輸入' in str(message) and '2. Local' in str(message), message
+            assert reopened.store.get_mission('mission').status == MissionStatus.WAITING_USER
+            event, option = conversation_choice_event(reopened.store, owner, '2')
+            assert event.get("needs_input") is True and event.get("response_fulfilled") is not True
+            assert event["turn_id"] == ingress.turn_id
+            assert recorded_choice_label(event, option).startswith('Local')
+        else:
+            assert 'selected change is complete' in str(message), message
+            assert reopened.store.get_mission('mission').status == MissionStatus.COMPLETED
+        assert resume() is None
+        assert len(reads) == len(writes) == 1
+        return
+    final = next_runner.resume_mission(mission_id='mission', **kw)
+    assert final.status == ('waiting_user' if waiting else 'completed'), final
+    if waiting:
+        assert final.response_presentation['needs_input']
+        assert len(reads) == len(writes) == 1
+        return
     assert len(reads) == len(writes) == 1
     assert {r.tool_name for r in final.tool_results if r.status == 'completed'} == {'resource_read', 'guarded_write'}
 
@@ -382,7 +430,8 @@ def test_mission_approval_resume_retains_actual_pending_batch_and_prior_evidence
 
 
 def test_review_receipt_survives_temporary_tool_scope_and_delivery_bookkeeping(tmp_path, monkeypatch):
-    from nullion.agent_orchestrator import AgentOrchestrator, _FocusedRecoveryToolRegistry
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.recovery import _FocusedRecoveryToolRegistry
     from nullion.tools import ToolSpec, ToolRiskLevel, ToolSideEffectClass
     runtime, registry, calls = runtime_and_registry(tmp_path, monkeypatch, 'resource_read')
     registry.register(ToolSpec('unrelated_read', 'Read another resource', ToolRiskLevel.LOW,
@@ -588,7 +637,8 @@ def test_accepted_background_setup_finishes_without_waiting_for_future_match(tmp
 @pytest.mark.parametrize('prompt', ['Report the selected resource value.', '選択した対象の値を教えて。'])
 def test_recovered_read_plan_does_not_revive_a_blocked_preparatory_step(tmp_path, monkeypatch, prompt):
     from datetime import datetime, timezone
-    from nullion.agent_orchestrator import AgentOrchestrator, TurnContinuationEvidence, _BlockedToolRegistry
+    from nullion.agent_orchestrator import AgentOrchestrator, TurnContinuationEvidence
+    from nullion.agent_turn.recovery import _BlockedToolRegistry
     from nullion.tools import ToolInvocation, ToolResult, ToolSpec, ToolRiskLevel, ToolSideEffectClass
     from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolScopeDecision, build_turn_tool_evidence
     from nullion.task_frames import (TaskFrame, TaskFrameStatus, TaskFrameOperation, TaskFrameExecutionContract,
@@ -735,3 +785,47 @@ def test_review_retains_runtime_validated_read_selection(tmp_path, monkeypatch, 
         approval_store=runtime.store,max_iterations=5)
     assert result.response_fulfilled is True and result.final_text=='Observed value: 7.'
     assert len(reads) == 1 and provider.review_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dependent", [False, True])
+async def test_timeout_only_hands_a_completed_input_to_a_real_consumer(tmp_path, monkeypatch, dependent):
+    import asyncio
+    from pathlib import Path
+    from nullion.context_bus import ContextBus
+    from nullion.deep_agent_runner import DeepAgentMiniAgentRunner
+    from nullion.mini_agent_runner import MiniAgentConfig
+    from nullion.task_queue import TaskRecord, TaskStatus, TaskPriority
+    from nullion.tools import ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
+
+    runtime, registry, _ = runtime_and_registry(tmp_path, monkeypatch, "resource_read")
+    path = tmp_path/"入力.json"
+    path.write_text('{"n":7}')
+    reads = []
+
+    def read(invocation):
+        reads.append(invocation.invocation_id)
+        return ToolResult(invocation.invocation_id, "input_read", "completed",
+                          {"path": str(path), "content": path.read_text()})
+
+    class Provider(ReasoningProvider):
+        def create(self, **kwargs):
+            if reads:
+                raise TimeoutError("writer deadline")
+            return super().create(**kwargs)
+
+    registry.register(ToolSpec("input_read", "Read data", ToolRiskLevel.LOW,
+                               ToolSideEffectClass.READ, False, 2), read)
+    task = TaskRecord("input", "group", "web:中", "web:中", "入力", "選択した資料",
+                      TaskStatus.RUNNING, TaskPriority.NORMAL, ["input_read"], [])
+    result = await DeepAgentMiniAgentRunner().run(
+        MiniAgentConfig("input", task, timeout_s=12, has_dependent_consumer=dependent),
+        anthropic_client=Provider("input_read"), tool_registry=registry, policy_store=runtime.store,
+        approval_store=runtime.store, context_bus=ContextBus(), progress_queue=asyncio.Queue())
+    assert len(reads) == 1
+    assert not result.artifacts
+    if dependent:
+        assert result.status == "success", result
+        assert Path(result.context_out["workspace_files"][0]["path"]).samefile(path)
+    else:
+        assert result.status == "failure", result

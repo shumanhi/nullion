@@ -39,14 +39,12 @@ def test_agent_turn_limit_extension_approval_is_doctor_card() -> None:
     display = approval_display_from_request(approval)
     actions = _approval_card_actions(approval)
 
-    assert display.title == "🩺 Doctor recommends more tool budget"
+    assert display.title == "🩺 Doctor paused this request"
     assert display.is_web_request is False
     assert "Source: Telegram" in display.detail
     assert "Tool result records so far (including recovery): 41" in display.detail
     assert [action for _label, action in actions] == [
-        "extend_limit_2x",
-        "extend_limit_5x",
-        "extend_limit_10x",
+        "extend_limit_1x",
         "deny",
     ]
 
@@ -72,7 +70,7 @@ def test_web_agent_turn_limit_extension_approval_shows_source() -> None:
 
     display = approval_display_from_request(approval)
 
-    assert display.title == "🩺 Doctor recommends more tool budget"
+    assert display.title == "🩺 Doctor paused this request"
     assert display.is_web_request is True
     assert "Source: Web" in display.detail
     assert "Current turn budget: 24" in display.detail
@@ -98,13 +96,13 @@ def test_research_pause_describes_total_allowance_and_keeps_saved_evidence() -> 
     )
     display = approval_display_from_request(approval)
 
-    assert "from saved progress" in display.copy
-    assert "Calls already used count" in display.copy
+    assert "one more portion of the same size, from the saved progress" in display.copy
+    assert "Nothing more runs until you choose" in display.copy
     assert "32 model calls and 96 research tool calls" in display.detail
     assert "sec" not in display.detail and "research time" not in display.copy
     assert "• 12:50 の上映を確認しました。" in display.detail and "https://example.test/" in display.detail
     assert "legacy draft" not in display.detail
-    assert display.choices == ("Continue at 2×", "Continue at 5×", "Continue at 10×", "Stop with current results")
+    assert display.choices == ("Continue", "Stop")
     assert display.is_web_request is False
 
     del approval.context["research_budget"]["findings"]
@@ -231,7 +229,9 @@ def test_calendar_create_approval_display_uses_event_arguments(monkeypatch) -> N
     assert "write-capable" not in card
     assert "calendar_list" not in card
     assert "account_write" not in card
-    assert [label for label, _action in _approval_card_actions(approval)] == ["Add event", "Deny"]
+    assert [label for label, _action in _approval_card_actions(approval)] == ["Allow once", "Always allow", "Deny"]
+    assert "> Action: Add this event" in card and "> Organizer: You" in card
+    assert "Always allow covers adding any event, in every chat and scheduled job, until you revoke it." in card
 
 
 def test_filesystem_and_account_approval_display_choose_specific_titles() -> None:

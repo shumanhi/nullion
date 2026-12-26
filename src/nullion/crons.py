@@ -11,25 +11,27 @@ Usage
     scheduler = CronScheduler(fire_fn=lambda job: orchestrator.send(job.task))
     scheduler.start()
 
-next_run calculation uses ``croniter`` if installed; falls back to a
-lightweight built-in parser that handles the most common expressions.
+Next-run calculation and schedule display use croniter.
 """
 from __future__ import annotations
 
 from nullion.sqlite_connections import sqlite_connection
 
-from contextlib import nullcontext
 import json
 import logging
 import os
-import re
 import sqlite3
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+from cachetools import TTLCache, cached
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from croniter import CroniterError, croniter
 
 log = logging.getLogger(__name__)
 
@@ -159,76 +161,14 @@ def _cron_fire_time_iso(dt: datetime, tz: tzinfo) -> str:
 
 def _compute_next_run(schedule: str, after: datetime | None = None, *, tz: tzinfo | None = None) -> str | None:
     """Return ISO-8601 string for the next fire time, or None on error."""
-    local_after, cron_tz = _cron_base_time(after, tz=tz)
-    # 1. Try croniter (best accuracy)
-    try:
-        from croniter import croniter          # type: ignore[import]
-        cron = croniter(schedule, local_after)
-        return _cron_fire_time_iso(cron.get_next(datetime), cron_tz)
-    except ImportError:
-        pass
-    except Exception as exc:
-        log.debug("croniter failed for %r: %s — falling back", schedule, exc)
-
-    # 2. Lightweight fallback: parse and advance minute-by-minute (max 1 week)
-    return _fallback_next_run(schedule, local_after, tz=cron_tz)
-
-
-_CRON_RE = re.compile(
-    r"^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)$"
-)
-
-def _field_matches(spec: str, value: int, lo: int, hi: int) -> bool:
-    """Check whether a cron field spec matches an integer value."""
-    if spec == "*":
-        return True
-    for part in spec.split(","):
-        if "-" in part and "/" not in part:
-            a, b = part.split("-", 1)
-            if int(a) <= value <= int(b):
-                return True
-        elif part.startswith("*/"):
-            step = int(part[2:])
-            if (value - lo) % step == 0:
-                return True
-        elif "-" in part and "/" in part:
-            rng, step = part.split("/", 1)
-            a, b = rng.split("-", 1)
-            if int(a) <= value <= int(b) and (value - int(a)) % int(step) == 0:
-                return True
-        else:
-            try:
-                if int(part) == value:
-                    return True
-            except ValueError:
-                pass
-    return False
-
-
-def _fallback_next_run(schedule: str, after: datetime, *, tz: tzinfo | None = None) -> str | None:
-    m = _CRON_RE.match(schedule.strip())
-    if not m:
+    if not isinstance(schedule, str):
         return None
-    if tz is None:
-        tz = after.tzinfo or timezone.utc
-    if after.tzinfo is None:
-        after = after.replace(tzinfo=tz)  # type: ignore[arg-type]
-    min_spec, hr_spec, dom_spec, mon_spec, dow_spec = m.groups()
-    # Advance minute by minute; cap at 1 week to avoid infinite loops
-    dt = after.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    limit = after + timedelta(days=7)
-    while dt <= limit:
-        cron_dow = int(dt.strftime("%w"))
-        if (
-            _field_matches(mon_spec, dt.month,  1, 12)
-            and _field_matches(dom_spec, dt.day,   1, 31)
-            and _field_matches(dow_spec, cron_dow, 0, 7)
-            and _field_matches(hr_spec,  dt.hour,  0, 23)
-            and _field_matches(min_spec, dt.minute, 0, 59)
-        ):
-            return _cron_fire_time_iso(dt, tz)
-        dt += timedelta(minutes=1)
-    return None
+    local_after, cron_tz = _cron_base_time(after, tz=tz)
+    try:
+        return _cron_fire_time_iso(croniter(schedule, local_after).get_next(datetime), cron_tz)
+    except (CroniterError, OverflowError, TypeError) as exc:
+        log.debug("Invalid cron schedule %r: %s", schedule, exc)
+        return None
 
 
 def _timezone_display_name(tz: tzinfo) -> str:
@@ -240,45 +180,18 @@ def _format_local_time(hour: int, minute: int, *, time_format: str = '12h') -> s
     return format_clock_time(hour, minute, time_format=time_format)
 
 
-def _parse_cron_field_values(spec: str, lo: int, hi: int) -> list[int] | None:
-    spec = str(spec or "").strip()
-    if not spec:
+def _cron_display_fields(schedule: str) -> tuple[list[int], ...] | None:
+    """Expand supported five-field schedules with the scheduler's parser."""
+    ranges = (range(60), range(24), range(1, 32), range(1, 13), range(7))
+    if not isinstance(schedule, str) or len(schedule.split()) != len(ranges):
         return None
-    if spec == "*":
-        return list(range(lo, hi + 1))
-    values: set[int] = set()
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            return None
-        step = 1
-        if "/" in part:
-            base, step_text = part.split("/", 1)
-            try:
-                step = int(step_text)
-            except ValueError:
-                return None
-            if step <= 0:
-                return None
-        else:
-            base = part
-        if base == "*":
-            start, end = lo, hi
-        elif "-" in base:
-            start_text, end_text = base.split("-", 1)
-            try:
-                start, end = int(start_text), int(end_text)
-            except ValueError:
-                return None
-        else:
-            try:
-                start = end = int(base)
-            except ValueError:
-                return None
-        if start < lo or end > hi or start > end:
-            return None
-        values.update(range(start, end + 1, step))
-    return sorted(values)
+    try:
+        fields, nth_weekdays = croniter.expand(schedule)
+    except CroniterError:
+        return None
+    if nth_weekdays or any(value != '*' and type(value) is not int for field in fields for value in field):
+        return None
+    return tuple(list(values) if field == ['*'] else field for field, values in zip(fields, ranges, strict=True))
 
 
 def _join_words(items: list[str]) -> str:
@@ -321,7 +234,6 @@ def _job_schedule_timezone(job: CronJob) -> tzinfo:
 
 
 def _validated_schedule_timezone(value: object) -> str:
-    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
     if not isinstance(value, str) or not value.strip():
         raise ValueError("schedule_timezone must name a valid timezone")
     try:
@@ -341,20 +253,17 @@ def _cron_expression_for_display(schedule: str, *, source_tz: tzinfo, display_tz
     """
     if source_tz == display_tz:
         return schedule
-    m = _CRON_RE.match(str(schedule or "").strip())
-    if not m:
+    fields = _cron_display_fields(schedule)
+    if fields is None:
         return None
-    min_spec, hr_spec, dom_spec, mon_spec, dow_spec = m.groups()
-    minutes = _parse_cron_field_values(min_spec, 0, 59)
-    hours = _parse_cron_field_values(hr_spec, 0, 23)
-    dows = _parse_cron_field_values(dow_spec, 0, 7)
-    if minutes is None or hours is None or dows is None or dom_spec != "*" or mon_spec != "*":
+    minutes, hours, _, _, dows = fields
+    if schedule.split()[2:4] != ["*", "*"]:
         return None
     anchor = reference or datetime.now(timezone.utc)
     if anchor.tzinfo is None:
         anchor = anchor.replace(tzinfo=timezone.utc)
     first = anchor.astimezone(source_tz).replace(hour=0, minute=0, second=0, microsecond=0)
-    source_dows = {0 if day == 7 else day for day in dows}
+    source_dows = set(dows)
     observed = set()
     for offset in range(7):
         source_date = first + timedelta(days=offset)
@@ -376,32 +285,38 @@ def _cron_expression_for_display(schedule: str, *, source_tz: tzinfo, display_tz
     return f"{field(local_minutes, 60)} {field(local_hours, 24)} * * {field(local_dows, 7)}"
 
 
+_UNDESCRIBED_SCHEDULE = "Custom schedule"
+
+
+def schedule_for_list(description: str) -> str:
+    """The schedule beside a name in a list. The zone is the reader's own, and a schedule without words says nothing."""
+    text = description.removesuffix(f" ({_timezone_display_name(_cron_timezone())})")
+    return "" if text.startswith(_UNDESCRIBED_SCHEDULE) else text
+
+
+def _minute_step(minutes) -> int | None:
+    """5 for 0, 5, 10 and so on to the full hour."""
+    step = minutes[1] - minutes[0] if len(minutes) > 1 else 0
+    return step if step and list(minutes) == list(range(0, 60, step)) and 60 % step == 0 else None
+
+
 def describe_cron_schedule(schedule: str, *, tz: tzinfo | None = None, time_format: str | None = None) -> str:
     """Return a user-facing schedule summary for a 5-field cron expression."""
     if time_format is None:
         from nullion.preferences import time_presentation_context
         time_format = time_presentation_context()['time_format']
-    m = _CRON_RE.match(str(schedule or "").strip())
-    if not m:
-        return "Custom schedule"
-    min_spec, hr_spec, dom_spec, mon_spec, dow_spec = m.groups()
-    minutes = _parse_cron_field_values(min_spec, 0, 59)
-    hours = _parse_cron_field_values(hr_spec, 0, 23)
-    doms = _parse_cron_field_values(dom_spec, 1, 31)
-    months = _parse_cron_field_values(mon_spec, 1, 12)
-    dows = _parse_cron_field_values(dow_spec, 0, 7)
-    if None in (minutes, hours, doms, months, dows):
-        return "Custom schedule"
-    assert minutes is not None and hours is not None and doms is not None and months is not None and dows is not None
+    fields = _cron_display_fields(schedule)
+    if fields is None:
+        return _UNDESCRIBED_SCHEDULE
+    min_spec, _, dom_spec, _, dow_spec = schedule.split()
+    minutes, hours, doms, months, dows = fields
 
     every_minute = len(minutes) == 60
     every_hour = len(hours) == 24
-    every_day = len(doms) == 31 and len(dows) >= 7
-    every_month = len(months) == 12
     if every_minute and every_hour:
         phrase = "Every minute"
-    elif min_spec.startswith("*/") and every_hour:
-        phrase = f"Every {min_spec[2:]} minutes"
+    elif every_hour and (step := _minute_step(minutes)):
+        phrase = f"Every {step} minutes"
     elif len(minutes) == 1 and every_hour:
         phrase = "Every hour"
         if minutes[0]:
@@ -411,14 +326,17 @@ def describe_cron_schedule(schedule: str, *, tz: tzinfo | None = None, time_form
     elif len(minutes) == 1 and len(hours) <= 4:
         phrase = "At " + _join_words([_format_local_time(hour, minutes[0], time_format=time_format) for hour in hours])
     else:
-        phrase = "Custom schedule"
+        phrase = _UNDESCRIBED_SCHEDULE
 
     qualifiers: list[str] = []
-    if len(dows) < 7:
-        normalized_dows = sorted({0 if day == 7 else day for day in dows})
-        qualifiers.append("on " + _join_words([_DOW_NAMES[day] for day in normalized_dows]))
-    elif len(doms) < 31:
-        qualifiers.append("on day " + _join_words([str(day) for day in doms]))
+    day_matches_every_day = (dom_spec not in {"*", "?"} and dow_spec not in {"*", "?"}
+                             and (len(doms) == 31 or len(dows) == 7))
+    if not day_matches_every_day:
+        day_of_week = ("" if len(dows) == 7 else "on weekdays" if sorted(dows) == [1, 2, 3, 4, 5]
+                       else "on " + _join_words([_DOW_NAMES[day] for day in dows]))
+        day_of_month = "on day " + _join_words([str(day) for day in doms]) if len(doms) < 31 else ""
+        if day_qualifier := " or ".join(filter(None, (day_of_week, day_of_month))):
+            qualifiers.append(day_qualifier)
     if len(months) < 12:
         qualifiers.append("in " + _join_words([_MONTH_NAMES[month] for month in months]))
     if qualifiers:
@@ -452,7 +370,7 @@ def cron_display_fields(job: CronJob, *, tz: tzinfo | None = None) -> dict[str, 
         reference=job.next_run_dt())
     return {
         "schedule_description": (describe_cron_schedule(display_schedule, tz=tz, time_format=policy['time_format'])
-            if display_schedule is not None else "Custom schedule (next check shown in your local time)"),
+            if display_schedule is not None else f"{_UNDESCRIBED_SCHEDULE} (next check shown in your local time)"),
         "next_run_description": describe_cron_next_run(job.next_run, tz=tz, time_format=policy['time_format']),
     }
 
@@ -462,17 +380,42 @@ def cron_schedule_state(job: CronJob) -> str:
         return "disabled"
     if job.next_run_dt() is not None:
         return "scheduled"
-    try:
-        from croniter import croniter
+    return "no_next_run" if _valid_cron_schedule(job.schedule) else "invalid_schedule"
 
-        valid = croniter.is_valid(job.schedule)
-    except ImportError:
-        valid = bool(_CRON_RE.fullmatch(job.schedule.strip()))
-    return "no_next_run" if valid else "invalid_schedule"
+
+def _valid_cron_schedule(schedule: str) -> bool:
+    return croniter.is_valid(schedule)
+
+
+class InvalidCronSchedule(ValueError):
+    """The requested cron expression could not be saved."""
+
+
+def _validate_cron_schedule(schedule: str) -> None:
+    if not _valid_cron_schedule(schedule):
+        raise InvalidCronSchedule(
+            "Enter a valid cron expression and provide any timezone separately in schedule_timezone."
+        )
 
 
 def _compute_job_next_run(job: CronJob, *, after: datetime | None = None) -> str | None:
     return _compute_next_run(job.schedule, after=after, tz=_job_schedule_timezone(job))
+
+
+def _next_run_for_write(job: CronJob) -> str | None:
+    if not job.enabled:
+        return None
+    next_run = _compute_job_next_run(job)
+    if next_run is None:
+        raise InvalidCronSchedule("This schedule has no upcoming occurrence. Change the schedule before enabling it.")
+    return next_run
+
+
+def preflight_cron_create_schedule(schedule: str, enabled: bool, schedule_timezone: str | None) -> None:
+    _validate_cron_schedule(schedule)
+    tz = ZoneInfo(_validated_schedule_timezone(schedule_timezone)) if schedule_timezone is not None else _cron_timezone()
+    if enabled and _compute_next_run(schedule, tz=tz) is None:
+        raise InvalidCronSchedule("This schedule has no upcoming occurrence. Change the schedule before enabling it.")
 
 
 def _refresh_future_next_runs_for_timezone(jobs: list[CronJob]) -> bool:
@@ -572,18 +515,33 @@ def _ensure_cron_table(conn: sqlite3.Connection) -> None:
     )
 
 
-def _load_crons_db_snapshot(*, require_readable: bool = False) -> tuple[list[CronJob], datetime | None] | None:
+@cached(cache=TTLCache(maxsize=256, ttl=60), lock=threading.Lock())
+def _decode_cron_snapshot(path: Path, item_key: str, raw: str) -> CronJob | None:
+    # Warm deserialization only. Check the actual row on every read, including
+    # after another process replaces the store or changes ownership.
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or payload.get("id") != item_key:
+        raise ValueError("The scheduled task record has an invalid identity.")
+    if payload.get(_CRON_DELETED_MARKER) is True:
+        return None
+    return CronJob.from_dict(payload)
+
+
+def _load_crons_db_snapshot(*, require_readable: bool = False, cron_id: str | None = None) -> tuple[list[CronJob], datetime | None] | None:
     db_path = _runtime_db_path()
     if not db_path.exists():
         return None
     try:
-        with sqlite_connection(str(db_path), timeout=10) as conn:
+        with sqlite_connection(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as conn:
             conn.row_factory = sqlite3.Row
-            _ensure_cron_table(conn)
-            rows = conn.execute(
-                f"SELECT payload, updated_at FROM {_CRON_TABLE} WHERE collection = ? ORDER BY rowid",
-                (_CRON_COLLECTION,),
-            ).fetchall()
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_CRON_TABLE,)).fetchone():
+                return [], None
+            query = f"SELECT item_key, payload, updated_at FROM {_CRON_TABLE} WHERE collection = ?"
+            args = (_CRON_COLLECTION,)
+            if cron_id is not None:
+                query += " AND item_key = ?"
+                args += (cron_id,)
+            rows = conn.execute(query + " ORDER BY rowid", args).fetchall()
     except sqlite3.Error as exc:
         log.warning("Failed to load crons from runtime DB %s: %s", db_path, exc)
         if require_readable:
@@ -591,10 +549,16 @@ def _load_crons_db_snapshot(*, require_readable: bool = False) -> tuple[list[Cro
         return None
     jobs: list[CronJob] = []
     for row in rows:
-        payload = json.loads(str(row["payload"]))
-        if isinstance(payload, dict) and payload.get(_CRON_DELETED_MARKER) is True:
+        try:
+            snapshot = _decode_cron_snapshot(db_path, row["item_key"], str(row["payload"]))
+        except (TypeError, ValueError, KeyError) as exc:
+            if require_readable:
+                raise ValueError("The scheduled task record could not be read.") from exc
+            log.warning("Ignoring unreadable scheduled task %s", row["item_key"])
             continue
-        job = CronJob.from_dict(payload)
+        if snapshot is None:
+            continue
+        job = deepcopy(snapshot)
         job._persisted_updated_at = str(row["updated_at"] or "")
         jobs.append(job)
     updated_at = max(
@@ -602,13 +566,6 @@ def _load_crons_db_snapshot(*, require_readable: bool = False) -> tuple[list[Cro
         default=None,
     )
     return jobs, updated_at
-
-
-def _load_crons_db() -> list[CronJob] | None:
-    snapshot = _load_crons_db_snapshot()
-    if snapshot is None:
-        return None
-    return snapshot[0]
 
 
 def load_crons(*, refresh_next_runs: bool = True) -> list[CronJob]:
@@ -655,21 +612,22 @@ def _save_crons_db(
     *,
     deleted_ids: tuple[str, ...] = (),
     replace_missing: bool = False,
+    require_existing_deletions: bool = False,
 ) -> bool:
     db_path = _runtime_db_path()
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        now = datetime.now(timezone.utc).isoformat()
-        job_ids = {str(job.id or "").strip() for job in jobs if str(job.id or "").strip()}
-        try:
-            from nullion.runtime_persistence import runtime_store_file_lock
+        from nullion.cron_changes import record_cron_change
+        from nullion.runtime_persistence import runtime_store_replacement_lock
 
-            lock_context = runtime_store_file_lock(db_path)
-        except Exception:
-            lock_context = nullcontext()
-        with lock_context:
+        job_ids = {str(job.id or "").strip() for job in jobs if str(job.id or "").strip()}
+        with runtime_store_replacement_lock(db_path):
+            if require_existing_deletions and not db_path.exists():
+                return False
             with sqlite_connection(str(db_path), timeout=10) as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 _ensure_cron_table(conn)
+                now = datetime.now(timezone.utc).isoformat()
                 effective_deleted_ids = {
                     str(cron_id or "").strip()
                     for cron_id in deleted_ids
@@ -687,7 +645,20 @@ def _save_crons_db(
                         and str(row[0] or "").strip() not in job_ids
                         and not _payload_is_deleted(row[1])
                     )
+                if require_existing_deletions:
+                    for cron_id in effective_deleted_ids:
+                        existing = conn.execute(
+                            f"SELECT payload FROM {_CRON_TABLE} WHERE collection = ? AND item_key = ?",
+                            (_CRON_COLLECTION, cron_id),
+                        ).fetchone()
+                        if existing is None or _payload_is_deleted(existing[0]):
+                            return False
                 for cron_id in sorted(effective_deleted_ids):
+                    existing = conn.execute(
+                        f"SELECT payload FROM {_CRON_TABLE} WHERE collection = ? AND item_key = ?",
+                        (_CRON_COLLECTION, cron_id),
+                    ).fetchone()
+                    record_cron_change(conn, before=existing[0] if existing else None, after=None, at=now)
                     conn.execute(
                         f"""INSERT OR REPLACE INTO {_CRON_TABLE}
                             (collection, item_key, payload, updated_at)
@@ -709,20 +680,23 @@ def _save_crons_db(
                         raise RuntimeError(f"Scheduled task {job.id} was deleted during this update; reload before trying again.")
                     expected_updated_at = str(getattr(job, "_persisted_updated_at", "") or "")
                     existing_updated_at = str(existing[1] or "") if existing is not None else ""
-                    if expected_updated_at and existing_updated_at and existing_updated_at != expected_updated_at:
+                    if expected_updated_at and existing_updated_at != expected_updated_at:
                         raise RuntimeError(f"Scheduled task {job.id} changed during this update; reload before trying again.")
                     if isinstance(existing_payload, dict):
                         job.creator_user_id = _normalized_cron_creator(existing_payload.get("creator_user_id"))
+                    payload = json.dumps(job.to_dict(), sort_keys=True)
+                    record_cron_change(conn, before=existing[0] if existing else None, after=payload, at=now)
                     conn.execute(
                         f"""INSERT INTO {_CRON_TABLE}
                             (collection, item_key, payload, updated_at)
                             VALUES (?, ?, ?, ?)
                             ON CONFLICT(collection, item_key) DO UPDATE SET
                                 payload=excluded.payload, updated_at=excluded.updated_at""",
-                        (_CRON_COLLECTION, job.id, json.dumps(job.to_dict(), sort_keys=True), now),
+                        (_CRON_COLLECTION, job.id, payload, now),
                     )
-                    job._persisted_updated_at = now
-        return True
+            for job in jobs:
+                job._persisted_updated_at = now
+            return True
     except sqlite3.Error as exc:
         log.warning("Failed to save crons to runtime DB %s: %s", db_path, exc)
         return False
@@ -793,8 +767,8 @@ def add_cron(
     if window and window["status"] == "expired":
         raise ValueError("The fixed workflow window has already ended. Choose a future fixed window or explicitly request a rolling range.")
     _validate_cron_fields(name, schedule, task)
+    _validate_cron_schedule(schedule)
     _validate_tracker_options(artifact_delivery_options)
-    jobs = load_crons()
     job = CronJob(
         id=str(uuid.uuid4())[:8],
         name=name,
@@ -813,7 +787,7 @@ def add_cron(
         next_run=None,
         creator_user_id=creator_user_id,
     )
-    job.next_run = _compute_job_next_run(job) if enabled else None
+    job.next_run = _next_run_for_write(job)
     save_crons([job])
     log.info("Cron created: %r (%s) schedule=%r", job.name, job.id, job.schedule)
     return job
@@ -821,30 +795,21 @@ def add_cron(
 
 def remove_cron(cron_id: str) -> bool:
     """Delete a cron by id. Returns True if removed."""
-    jobs = load_crons()
-    new_jobs = [j for j in jobs if j.id != cron_id]
-    if len(new_jobs) == len(jobs):
+    cron_id = str(cron_id or "").strip()
+    if not cron_id:
         return False
-    saved = _save_crons_db(new_jobs, deleted_ids=(cron_id,))
+    saved = _save_crons_db([], deleted_ids=(cron_id,), require_existing_deletions=True)
     if not saved:
         return False
     log.info("Cron deleted: %s", cron_id)
     return True
 
 
-def toggle_cron(cron_id: str, enabled: bool) -> CronJob | None:
-    """Enable or disable a cron. Returns updated job or None if not found."""
-    jobs = load_crons()
-    for job in jobs:
-        if job.id == cron_id:
-            job.enabled = enabled
-            job.next_run = _compute_job_next_run(job) if enabled else None
-            save_crons([job])
-            return job
-    return None
+def toggle_cron(cron_id: str, enabled: bool, *, _current: CronJob | None = None) -> CronJob | None:
+    return update_cron(cron_id, _current=_current, enabled=enabled)
 
 
-def update_cron(cron_id: str, **kwargs) -> CronJob | None:
+def update_cron(cron_id: str, *, _current: CronJob | None = None, **kwargs) -> CronJob | None:
     """Update mutable fields (name, schedule, task, enabled). Recomputes next_run."""
     from nullion.cron_delivery import normalize_cron_delivery_channel, normalize_html_image_delivery_mode
 
@@ -859,50 +824,63 @@ def update_cron(cron_id: str, **kwargs) -> CronJob | None:
     if "schedule_timezone" in kwargs:
         kwargs["schedule_timezone"] = _validated_schedule_timezone(kwargs["schedule_timezone"])
 
-    jobs = load_crons()
-    for job in jobs:
-        if job.id == cron_id:
-            from nullion.scheduled_browser_action import OPTION as guarded_browser_option
-            current_guard = (job.artifact_delivery_options or {}).get(guarded_browser_option)
-            if current_guard:
-                options = kwargs.get("artifact_delivery_options", job.artifact_delivery_options)
-                new_guard = (options or {}).get(guarded_browser_option)
-                identity_changed = (kwargs.get("task", job.task) != job.task
-                    or kwargs.get("workspace_id", job.workspace_id) != job.workspace_id)
-                if not new_guard or (identity_changed and new_guard == current_guard):
-                    raise ValueError("Changing the guarded action requires a new explicit browser contract.")
-            mutable = {
-                "name",
-                "schedule",
-                "task",
-                "enabled",
-                "delivery_channel",
-                "delivery_target",
-                "workspace_id",
-                "html_image_delivery_mode",
-                "artifact_delivery_options",
-                "execution_window",
-                "schedule_timezone",
-            }
-            for k, v in kwargs.items():
-                if k in mutable:
-                    if k == "delivery_channel":
-                        v = normalize_cron_delivery_channel(v)
-                    elif k == "html_image_delivery_mode":
-                        v = normalize_html_image_delivery_mode(v)
-                    elif k == "artifact_delivery_options":
-                        v = dict(v) if isinstance(v, dict) else {}
-                    setattr(job, k, v)
-            if "schedule" in kwargs and "schedule_timezone" not in kwargs:
-                job.schedule_timezone = _timezone_display_name(_cron_timezone())
-            job.workspace_id = str(job.workspace_id or _DEFAULT_WORKSPACE_ID).strip() or _DEFAULT_WORKSPACE_ID
-            # Validate after applying changes so we check the final state.
-            _validate_cron_fields(job.name, job.schedule, job.task)
-            if "schedule" in kwargs or "enabled" in kwargs or "schedule_timezone" in kwargs:
-                job.next_run = _compute_job_next_run(job) if job.enabled else None
-            save_crons([job])
-            return job
-    return None
+    # Reuse the authorized snapshot. save_crons checks its revision under
+    # BEGIN IMMEDIATE, so a concurrent edit cannot redirect this mutation.
+    if _current is not None and (_current.id != cron_id or not getattr(_current, "_persisted_updated_at", None)):
+        raise RuntimeError("The scheduled task revision is unavailable.")
+    job = deepcopy(_current) if _current is not None else get_cron(cron_id, refresh_next_runs=False)
+    if job is None:
+        return None
+    if "schedule" in kwargs or (kwargs.get("enabled") and not job.enabled):
+        _validate_cron_schedule(kwargs.get("schedule", job.schedule))
+    from nullion.scheduled_browser_action import OPTION as guarded_browser_option
+    current_guard = (job.artifact_delivery_options or {}).get(guarded_browser_option)
+    if current_guard:
+        options = kwargs.get("artifact_delivery_options", job.artifact_delivery_options)
+        new_guard = (options or {}).get(guarded_browser_option)
+        identity_changed = (kwargs.get("task", job.task) != job.task
+            or kwargs.get("workspace_id", job.workspace_id) != job.workspace_id)
+        if not new_guard or (identity_changed and new_guard == current_guard):
+            raise ValueError("Changing the guarded action requires a new explicit browser contract.")
+    mutable = {
+        "name",
+        "schedule",
+        "task",
+        "enabled",
+        "delivery_channel",
+        "delivery_target",
+        "workspace_id",
+        "html_image_delivery_mode",
+        "artifact_delivery_options",
+        "execution_window",
+        "schedule_timezone",
+    }
+    from operator import attrgetter
+    from nullion.cron_scheduler_state import EXECUTION_FIELDS
+
+    identity = attrgetter(*EXECUTION_FIELDS)
+    original = identity(job)
+    for k, v in kwargs.items():
+        if k in mutable:
+            if k == "delivery_channel":
+                v = normalize_cron_delivery_channel(v)
+            elif k == "html_image_delivery_mode":
+                v = normalize_html_image_delivery_mode(v)
+            elif k == "artifact_delivery_options":
+                v = dict(v) if isinstance(v, dict) else {}
+            setattr(job, k, v)
+    if "schedule" in kwargs and "schedule_timezone" not in kwargs:
+        job.schedule_timezone = _timezone_display_name(_cron_timezone())
+    job.workspace_id = str(job.workspace_id or _DEFAULT_WORKSPACE_ID).strip() or _DEFAULT_WORKSPACE_ID
+    if job.last_result == "running" and identity(job) != original:
+        job.last_result = None
+        job.last_run = None
+    # Validate after applying changes so we check the final state.
+    _validate_cron_fields(job.name, job.schedule, job.task)
+    if "schedule" in kwargs or "enabled" in kwargs or "schedule_timezone" in kwargs:
+        job.next_run = _next_run_for_write(job)
+    save_crons([job])
+    return job
 
 
 def _validate_tracker_options(options: object) -> None:
@@ -924,11 +902,11 @@ def _validate_tracker_options(options: object) -> None:
             raise ValueError("doctor_streak_limit must be an integer from 1 to 1000")
 
 
-def get_cron(cron_id: str) -> CronJob | None:
-    for job in load_crons():
-        if job.id == cron_id:
-            return job
-    return None
+def get_cron(cron_id: str, *, refresh_next_runs: bool = True) -> CronJob | None:
+    snapshot = _load_crons_db_snapshot(cron_id=cron_id, require_readable=True)
+    if not snapshot or not snapshot[0]:
+        return None
+    return _return_crons(snapshot[0], persist_refreshed=refresh_next_runs)[0]
 
 
 # ── Scheduler ──────────────────────────────────────────────────────────────────
@@ -963,6 +941,23 @@ class CronScheduler:
 
     def stop(self):
         self._stop.set();self._wake.set()
+
+    def wait_stopped(self, *, timeout):
+        """After stop, wait for admitted producers before flushing their final writes."""
+        from time import monotonic
+
+        deadline = monotonic() + timeout
+
+        def joined(thread):
+            if thread.is_alive():
+                thread.join(max(0.0, deadline - monotonic()))
+            return not thread.is_alive()
+
+        if not joined(self._thread) or not joined(self._status_thread):
+            return False
+        with self._lock:
+            workers = tuple(self._running.values())
+        return all(joined(worker) for worker, _ in workers)
 
     def set_max_parallel_jobs(self,value):
         from nullion.cron_scheduler_state import write_limit
@@ -1031,14 +1026,14 @@ class CronScheduler:
 
     def _run_job(self, job, token):
         from nullion.cron_scheduler_state import (
-            checkpoint_lease_release, checkpoint_run_outcome, execution_result_label, load_jobs, scheduled_token,
+            EXECUTION_FIELDS, checkpoint_lease_release, checkpoint_run_outcome, execution_result_label, load_jobs, scheduled_token,
         )
         try:
             try:
                 current = next((candidate for candidate in load_jobs(self._store_path) if candidate.id == job.id), None)
                 if current is None or not current.enabled or any(
                         getattr(current, key) != getattr(job, key)
-                        for key in ('task', 'workspace_id', 'delivery_channel', 'delivery_target')):
+                        for key in EXECUTION_FIELDS):
                     return
                 with scheduled_token(token):
                     result = self._fire(job)

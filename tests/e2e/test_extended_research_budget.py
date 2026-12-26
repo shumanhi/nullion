@@ -26,8 +26,6 @@ def test_declared_exhaustive_budget_completes_more_than_twenty_four_model_rounds
     for key in ('NULLION_TASK_DECOMPOSITION_ENABLED', 'NULLION_MULTI_AGENT_ENABLED',
                 'NULLION_SKILL_LEARNING_ENABLED', 'NULLION_DOCTOR_ENABLED'):
         monkeypatch.setenv(key, '0')
-    monkeypatch.setattr(web_app, '_schedule_web_builder_reflection', lambda *args, **kwargs: None)
-    monkeypatch.setattr(web_app, '_schedule_web_no_tool_memory_capture', lambda *args, **kwargs: None)
     runtime = bootstrap_persistent_runtime(tmp_path/'runtime.db')
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
         rule_id='research-network', principal_id=GLOBAL_PERMISSION_PRINCIPAL,

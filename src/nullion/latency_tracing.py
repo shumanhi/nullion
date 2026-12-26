@@ -12,6 +12,13 @@ def latency_tracing_enabled() -> bool:
     return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def keeps_detailed_records() -> bool:
+    """Tell whether timings are saved. A scheduled run keeps them with its own report."""
+    from nullion.runtime_store import _CONVERSATION_EVENT_OBSERVER
+
+    return latency_tracing_enabled() or getattr(_CONVERSATION_EVENT_OBSERVER.get(), "keeps_timings", False)
+
+
 @contextmanager
 def latency_span(name: str, **tags: object) -> Iterator[None]:
     if not latency_tracing_enabled():
