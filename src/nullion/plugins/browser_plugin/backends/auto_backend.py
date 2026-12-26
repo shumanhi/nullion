@@ -18,18 +18,23 @@ import platform
 import shutil
 import socket
 import subprocess
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 from urllib.request import urlopen
 
-from nullion.plugins.browser_plugin.browser_config import browser_user_data_dir
+from nullion.plugins.browser_plugin.browser_config import browser_user_data_dir, _preferred_browser_kind
 
 
 _CDP_PORT = 9222
+# How long to wait for a browser that isn't open yet. While its process is visibly still
+# starting, a late answer is better than none: a busy computer took 48 seconds.
+BROWSER_START_SECONDS = 10
+BROWSER_SLOW_START_SECONDS = 60
 _DEFAULT_CDP_HOST = "127.0.0.1"
-_BROWSER_KINDS = ("chrome", "chromium", "brave", "edge")
 _CDP_FALLBACK_NOTICE = (
     "Could not connect to the shared browser through CDP; using Chromium instead. "
     "Authenticated browser session state from the shared browser is not available."
@@ -69,11 +74,6 @@ def _browser_kind_from_text(value: str | None) -> str | None:
     if "google chrome" in text or "chrome" in text:
         return "chrome"
     return None
-
-
-def _preferred_browser_kind() -> str | None:
-    preferred = os.environ.get("NULLION_BROWSER_PREFERRED", "").strip().lower()
-    return preferred if preferred in _BROWSER_KINDS else None
 
 
 def _candidate_matches_preference(candidate: str, preferred: str | None) -> bool:
@@ -223,30 +223,33 @@ def _cdp_owner_browser_kind() -> str | None:
     return _cdp_owner_browser_kind_for_port(port)
 
 
-def _cdp_owner_browser_kind_for_port(port: int) -> str | None:
-    """Best-effort local process owner check for a CDP port."""
-    system = platform.system()
-    if system not in {"Darwin", "Linux"}:
-        return None
+def _cdp_listener_pids(port: int, *, ipv4_only: bool = False) -> set[int]:
+    address = f"-i{'4' if ipv4_only else ''}TCP:{port}"
     try:
         lsof = subprocess.run(
-            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
+            ["lsof", "-nP", address, "-sTCP:LISTEN", "-Fp"],
             check=False,
             capture_output=True,
             text=True,
             timeout=1,
         )
     except Exception:
-        return None
-    pids = [
-        line[1:].strip()
+        return set()
+    return {
+        int(line[1:].strip())
         for line in lsof.stdout.splitlines()
         if line.startswith("p") and line[1:].strip().isdigit()
-    ]
-    for pid in pids:
+    }
+
+
+def _cdp_owner_browser_kind_for_port(port: int) -> str | None:
+    """Best-effort local process owner check for a CDP port."""
+    if platform.system() not in {"Darwin", "Linux"}:
+        return None
+    for pid in sorted(_cdp_listener_pids(port)):
         try:
             ps = subprocess.run(
-                ["ps", "-p", pid, "-o", "comm="],
+                ["ps", "-p", str(pid), "-o", "comm="],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -311,6 +314,12 @@ def _reuse_preferred_cdp_if_available() -> bool:
 
 
 _launched_proc: subprocess.Popen | None = None
+# The last start per port and profile: its process and when it began.
+_starts: dict[tuple[int, str], tuple[subprocess.Popen | None, float]] = {}
+
+
+class ProcessListUnavailable(RuntimeError):
+    """The running programs could not be listed, so a browser may or may not be starting."""
 
 
 def _browser_profile_dir(chrome_path: str) -> str:
@@ -318,47 +327,134 @@ def _browser_profile_dir(chrome_path: str) -> str:
     return str(browser_user_data_dir(kind))
 
 
+def _desktop_browser_commands(chrome_path: str):
+    system = platform.system()
+    if system == "Linux":
+        expected_kind = _browser_kind_from_text(chrome_path)
+        for process in Path("/proc").iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                args = (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            except OSError:
+                continue
+            # Distribution launchers can exec the installed binary at a different path.
+            if args[0] == chrome_path or (expected_kind and _browser_kind_from_text(args[0]) == expected_kind):
+                yield int(process.name), args[1:]
+    elif system == "Darwin":
+        try:
+            processes = subprocess.run(
+                ["ps", "-axww", "-o", "pid=", "-o", "command="],
+                capture_output=True, text=True, timeout=3, check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ProcessListUnavailable("The running programs could not be listed") from error
+        for line in processes.stdout.splitlines():
+            parts = line.strip().split(maxsplit=1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].startswith(chrome_path + " "):
+                yield int(parts[0]), ["--" + flag for flag in parts[1].split(" --")[1:]]
+
+
+def _managed_profile_processes(chrome_path: str) -> list[tuple[int, int]]:
+    expected_profile = Path(_browser_profile_dir(chrome_path)).resolve()
+    matching = []
+    for pid, arguments in _desktop_browser_commands(chrome_path):
+        switches = {}
+        for argument in arguments:
+            name, separator, value = argument.partition("=")
+            if separator and name.startswith("--"):
+                switches[name[2:]] = value
+        profile = switches.get("user-data-dir")
+        port = switches.get("remote-debugging-port", "")
+        if "type" in switches or not profile or Path(profile).resolve() != expected_profile or not port.isdigit():
+            continue
+        number = int(port)
+        if 1024 <= number <= 65535:
+            matching.append((pid, number))
+    return matching
+
+
 def _managed_profile_cdp_port(chrome_path: str) -> int | None:
     """Find the selected local application's exact saved profile, not a nearby login."""
     host, _port = _cdp_endpoint()
-    if host not in {"127.0.0.1", "localhost", "::1"} or platform.system() not in {"Darwin", "Linux"}:
+    if host not in {"127.0.0.1", "localhost", "::1"}:
         return None
     try:
-        processes = subprocess.run(
-            ["ps", "-axww", "-o", "command="], capture_output=True, text=True, timeout=1, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        ports = {port for _, port in _managed_profile_processes(chrome_path) if _is_cdp_reachable_at(host, port)}
+    except ProcessListUnavailable:
         return None
-    expected_profile = Path(_browser_profile_dir(chrome_path)).resolve()
-    ports = set()
-    for command in processes.stdout.splitlines():
-        if not command.strip().startswith(chrome_path + " "):
-            continue
-        switches = {}
-        for part in command.split(" --")[1:]:
-            name, separator, value = part.partition("=")
-            if separator:
-                switches[name] = value
-        profile = switches.get("user-data-dir")
-        port = switches.get("remote-debugging-port", "")
-        if not profile or Path(profile).resolve() != expected_profile or not port.isdigit():
-            continue
-        number = int(port)
-        if 1024 <= number <= 65535 and _is_cdp_reachable_at(host, number):
-            ports.add(number)
     return next(iter(ports)) if len(ports) == 1 else None
 
 
-def _stagehand_launch_flags(host: str) -> list[str]:
-    if host not in {"127.0.0.1", "localhost", "::1"}:
-        return []
-    from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
-    from nullion.plugins.browser_plugin.stagehand_setup import browser_launch_flags
-    return browser_launch_flags(nullion_runtime_home())
+def _managed_cdp_launch_flags(host: str) -> list[str]:
+    return ["--remote-debugging-address=127.0.0.1"] if host in {"127.0.0.1", "localhost", "::1"} else []
 
 
-def _launch_chrome(chrome_path: str) -> None:
-    global _launched_proc
+def _managed_profile_starting(chrome_path: str, port: int) -> bool | None:
+    """The saved profile is already open for this port, but does not answer yet. None if that is unknown."""
+    try:
+        return any(number == port for _, number in _managed_profile_processes(chrome_path))
+    except ProcessListUnavailable:
+        return None
+
+
+@contextmanager
+def _browser_launch_lock(host: str, port: int):
+    """One start at a time per port, also between processes and after a cancelled request."""
+    from hashlib import sha256
+    from portalocker import Lock
+    from ..browser_config import local_desktop_resource, nullion_runtime_home
+
+    endpoint = f"http://{host}:{port}"
+    resource = local_desktop_resource(endpoint) or endpoint
+    lock_root = nullion_runtime_home() / "browser-launch-locks"
+    lock_root.mkdir(parents=True, exist_ok=True)
+    with Lock(str(lock_root / (sha256(resource.encode()).hexdigest() + ".lock")), timeout=BROWSER_SLOW_START_SECONDS + 1):
+        yield
+
+
+def _start_abandoned(stopped: threading.Event | None, deadline: float | None):
+    """A running thread is not cancelled when its awaiting task is cancelled."""
+    from nullion.tools import tool_execution_cancelled
+
+    return lambda: ((stopped is not None and stopped.is_set()) or tool_execution_cancelled()
+                    or (deadline is not None and time.monotonic() >= deadline))
+
+
+def _start_browser_once(launch, *, starting, reachable, abandoned=lambda: False, key=None) -> bool:
+    """Wait for a browser that is still starting. Start one only while none is.
+
+    Starting it again would open another window. One that was closing may be gone a moment later.
+    While the running programs cannot be listed, a browser started moments ago counts as still starting.
+    """
+    began = next_check = time.monotonic()
+    process, started_at = _starts.get(key, (None, None))
+    launched, opening, unknown = False, False, False
+    while not abandoned():
+        now = time.monotonic()
+        if now >= next_check:
+            opening = process is not None and process.poll() is None
+            if not opening:
+                opening = starting()
+                if unknown := opening is None:
+                    opening = started_at is not None and 0 <= now - started_at < 2 * BROWSER_SLOW_START_SECONDS
+            # Ask again for a few seconds before starting one without knowing what is running.
+            wait = not opening and unknown and now - began < BROWSER_START_SECONDS / 2
+            if not opening and not launched and not wait and not abandoned():
+                process, launched, started_at = launch(), True, now
+                if key is not None:
+                    _starts[key] = (process, started_at)
+            next_check = now + 1
+        if reachable():
+            return True
+        waited = now - began
+        if waited >= (BROWSER_SLOW_START_SECONDS if opening else BROWSER_START_SECONDS):
+            return False
+        time.sleep(.2)
+    return False
+
+
+def _launch_chrome(chrome_path: str, *, stopped: threading.Event | None = None, deadline: float | None = None) -> None:
     if _is_cdp_reachable() and _running_cdp_matches_preference():
         return  # already running
     if _reuse_preferred_cdp_if_available():
@@ -381,19 +477,25 @@ def _launch_chrome(chrome_path: str) -> None:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-default-apps",
-        *_stagehand_launch_flags(_cdp_endpoint()[0]),
+        *_managed_cdp_launch_flags(_cdp_endpoint()[0]),
     ]
 
-    _launched_proc = subprocess.Popen(
-        args,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    def launch():
+        global _launched_proc
+        _launched_proc = subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return _launched_proc
 
-    # Wait up to 5 s for the CDP port to open
-    for _ in range(25):
-        time.sleep(0.2)
-        if _is_cdp_reachable():
+    with _browser_launch_lock(_cdp_endpoint()[0], port):
+        # Another request may have started it while this one waited.
+        if _is_cdp_reachable() and _running_cdp_matches_preference():
+            return
+        if _start_browser_once(launch, starting=lambda: _managed_profile_starting(chrome_path, port),
+                               reachable=_is_cdp_reachable, abandoned=_start_abandoned(stopped, deadline),
+                               key=(port, str(user_data_dir))):
             return
 
     raise RuntimeError(
@@ -402,20 +504,32 @@ def _launch_chrome(chrome_path: str) -> None:
     )
 
 
-def reopen_configured_desktop_browser(endpoint: str) -> bool:
+async def prepare_desktop_browser(endpoint: str, *, deadline: float | None = None) -> bool:
+    """Don't start a desktop browser for an abandoned worker or connection."""
+    stopped = threading.Event()
+    try:
+        return await asyncio.to_thread(reopen_configured_desktop_browser, endpoint,
+                                       stopped=stopped, deadline=deadline)
+    finally:
+        stopped.set()
+
+
+def reopen_configured_desktop_browser(endpoint: str, *, stopped: threading.Event | None = None,
+                                     deadline: float | None = None) -> bool:
     """Restart an existing local agent profile without changing its endpoint.
 
     Explicit remote connections remain attach-only. A missing local browser
     can reuse its configured installed application and existing saved profile.
     Never scan ports, replace profiles, or launch a headless substitute here.
     """
-    parsed = urlparse(endpoint)
-    if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
-            or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
-            or os.environ.get("NULLION_BROWSER_HEADLESS", "").lower() == "true"):
+    from ..browser_config import local_desktop_resource
+    from ..browser_resources import desktop_browser_environment
+
+    resource = local_desktop_resource(endpoint)
+    if not resource or os.environ.get("NULLION_BROWSER_HEADLESS", "").strip().lower() == "true":
         return False
-    from nullion.plugins.browser_plugin.backends.cdp_backend import cdp_endpoint_port
-    host, port = parsed.hostname, cdp_endpoint_port(endpoint)
+    parsed = urlparse(resource)
+    host, port = parsed.hostname, parsed.port
     if _is_cdp_reachable_at(host, port):
         return False
     executable = _find_chrome()
@@ -424,22 +538,22 @@ def reopen_configured_desktop_browser(endpoint: str) -> bool:
     profile = Path(_browser_profile_dir(executable))
     if not profile.is_dir():
         return False  # Do not replace an external or not-yet-configured profile.
-    from hashlib import sha256
-    from portalocker import Lock
-    from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
-    lock_root = nullion_runtime_home() / "browser-launch-locks"
-    lock_root.mkdir(parents=True, exist_ok=True)
-    with Lock(str(lock_root / (sha256(endpoint.encode()).hexdigest()+".lock")), timeout=6):
+    with _browser_launch_lock(host, port):
         if _is_cdp_reachable_at(host, port):
             return True
-        subprocess.Popen([executable, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
-            "--no-first-run", "--no-default-browser-check", "--disable-default-apps", *_stagehand_launch_flags(host)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        for _ in range(25):
-            if _is_cdp_reachable_at(host, port):
-                return True
-            time.sleep(.2)
-    return False
+        # A launch lock may outlast the caller.
+        abandoned = _start_abandoned(stopped, deadline)
+        if abandoned():
+            return False
+        def launch():
+            return subprocess.Popen([executable, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+                "--no-first-run", "--no-default-browser-check", "--disable-default-apps", *_managed_cdp_launch_flags(host)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                env=desktop_browser_environment())
+
+        return _start_browser_once(launch, starting=lambda: _managed_profile_starting(executable, port),
+                                   reachable=lambda: _is_cdp_reachable_at(host, port), abandoned=abandoned,
+                                   key=(port, str(profile)))
 
 
 class AutoBackend:
@@ -459,6 +573,7 @@ class AutoBackend:
         self._backend: Any = None
         self._lock = asyncio.Lock()
         self._connection_notice: str | None = None
+        self._start_deadline: float | None = None
 
     def connection_notice(self) -> str | None:
         return self._connection_notice
@@ -504,9 +619,9 @@ class AutoBackend:
             await self._backend.reconnect(session_id)
         else:
             self._backend = None
-            await self._ensure_backend()
+            await self._ensure_backend(retry=True)
 
-    async def _ensure_backend(self) -> Any:
+    async def _ensure_backend(self, *, retry: bool = False) -> Any:
         async with self._lock:
             if self._backend is not None:
                 return self._backend
@@ -527,10 +642,19 @@ class AutoBackend:
                 # 2. Launch Chrome if available
                 chrome = _find_chrome()
                 if chrome:
+                    now = time.monotonic()
+                    if not retry or self._start_deadline is None:
+                        # A second try shares this time, so the user is asked before the read itself ends.
+                        self._start_deadline = now + BROWSER_SLOW_START_SECONDS
+                    if now >= self._start_deadline:
+                        return self._use_playwright_fallback()
+                    stopped = threading.Event()
                     try:
-                        _launch_chrome(chrome)
+                        await asyncio.to_thread(_launch_chrome, chrome, stopped=stopped, deadline=self._start_deadline)
                     except Exception:
                         return self._use_playwright_fallback()
+                    finally:
+                        stopped.set()
                     self._connection_notice = None
                     self._backend = self._make_cdp()
                     return self._backend
@@ -581,6 +705,9 @@ class AutoBackend:
     async def type_field(self, session_id: str, target: dict[str, Any], text: str) -> None:
         await self._call("type_field", session_id, target, text)
 
+    async def capture_text_scope(self, session_id: str, selector: str, script: str):
+        return await self._call("capture_text_scope", session_id, selector, script)
+
     async def extract_text(self, session_id: str, selector: str | None) -> str:
         return await self._call("extract_text", session_id, selector)
 
@@ -606,8 +733,19 @@ class AutoBackend:
     async def find(self, session_id: str, selector: str) -> list[dict[str, str]]:
         return await self._call("find", session_id, selector)
 
+    async def wait_for_document_load(self, session_id, timeout, *, controls=False):
+        return await self._call("wait_for_document_load", session_id, timeout, controls=controls)
+
+    async def watch_new_pages(self, session_id: str, script: str):
+        return await self._call("watch_new_pages", session_id, script)
+
     async def run_js(self, session_id: str, script: str) -> Any:
         return await self._call("run_js", session_id, script)
+
+    async def select_native_option(self, session_id: str, element_id: str, expected_text: str, *, page=None):
+        backend = await self._ensure_backend()
+        select = getattr(backend, "select_native_option", None)
+        return await select(session_id, element_id, expected_text, page=page) if callable(select) else None
 
     async def post_saved_form(self, session_id, source_url, submission, option_value):
         return await self._call("post_saved_form", session_id, source_url, submission, option_value)

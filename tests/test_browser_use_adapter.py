@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings, strategies as st
 from pydantic import ValidationError
 
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, BrowserPolicyViolation
@@ -19,7 +21,7 @@ from nullion.tools import ToolInvocation, ToolRegistry
     ('answered','report',True,False,False)])
 def test_validated_answered_record_is_terminal_without_another_model_decision(tmp_path,monkeypatch,
         goal,next_action,valid,nonempty,finished):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT',str(tmp_path/'workspaces'))
     evidence=PageEvidence('operator',BrowserPolicy())
     state=SimpleNamespace(url='https://example.com/',title='記録',
@@ -133,7 +135,7 @@ def test_admin_private_host_permission_is_scoped_to_worker_without_mutating_poli
         with pytest.raises(BrowserPolicyViolation):active.check_url('https://denied.example.test/')
         return {'artifact_paths':[],'report_status':'partial'}
     async def inline(task,**kwargs):return received(task,**kwargs)
-    monkeypatch.setattr('nullion.plugins.browser_plugin.stagehand_adapter.run_stagehand_task',inline)
+    monkeypatch.setattr('nullion.plugins.browser_plugin.adaptive_browser.run_adaptive_browser_task',inline)
     monkeypatch.setattr(worker,'run_isolated_browser_task',received)
     handle=browser_task_handler(lambda:object(),policy)
     result=handle(ToolInvocation('admin','browser_run_task','admin-fixture',{'task':'比較','url':'http://127.0.0.1/local'}))
@@ -300,7 +302,7 @@ def test_control_display_evidence_uses_exact_visible_text(property_name):
                                          observations=[hidden, disabled, conflicting, manually_indexed])) == 0
     assert [x["reason"] for x in evidence.last_rejections] == [
         "control_property_not_captured", "control_property_not_captured",
-        "control_property_value_mismatch", "quote_not_captured"]
+        "value_not_in_cited_text", "quote_not_captured"]
 
     blocker = BrowserReport(goal_status="blocked", next_action="report", blocker="Control unavailable",
                             observations=[{**disabled, "control_property": "disabled"}])
@@ -309,7 +311,7 @@ def test_control_display_evidence_uses_exact_visible_text(property_name):
 
 
 def test_terminal_report_can_restore_redundant_fields_from_an_exact_capture():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
 
     url = "https://example.com/results"
     text = "選択肢 19:30\n第二候補  20:30\n重複\n重複"
@@ -340,7 +342,7 @@ def test_terminal_report_can_restore_redundant_fields_from_an_exact_capture():
         {"label": "unbound", "value": "第二候補 20:30"},
         {"label": "invented", "source_id": 0, "quote": "第三候補 21:30"},
         {"label": "partial quote", "source_id": 0, "quote": "9:30"},
-        {**observations[2], "quote": "Personas\nvalue: 3"},
+        {**observations[2], "value": "3"},
     ):
         invalid = BrowserReport(goal_status="answered", next_action="report", observations=[unsupported])
         assert evidence.retain(invalid) == 0 and evidence.last_rejections
@@ -348,7 +350,7 @@ def test_terminal_report_can_restore_redundant_fields_from_an_exact_capture():
 
 @pytest.mark.parametrize("view", ["disabled", "hidden", "sdk_only"])
 def test_quote_only_report_does_not_repair_from_unavailable_controls_or_sdk_text(view):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
 
     url = "https://example.com/results"
     display = "時間 19:30"
@@ -370,7 +372,6 @@ def test_quote_only_report_does_not_repair_from_unavailable_controls_or_sdk_text
 
 
 def test_isolated_worker_cleanup_does_not_wait_for_abandoned_model_request(tmp_path, monkeypatch):
-    import json
     import subprocess
     import sys
     import threading
@@ -404,7 +405,7 @@ os._exit(0)
     def launch(args, **kwargs):
         return original([sys.executable, str(program), *args[-2:], str(marker)], **kwargs)
     monkeypatch.setattr(worker.subprocess, 'Popen', launch)
-    monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', sys.executable)
+    monkeypatch.setenv('NULLION_BROWSER_WORKER_PYTHON', sys.executable)
     results = []
     failures = []
     def run():
@@ -461,60 +462,27 @@ def test_worker_cancellation_targets_only_its_owned_process_tree(monkeypatch):
     assert calls[-1][1]['timeout'] == 5 and calls[-1][1]['check'] is False
 
 
-def test_installer_environment_is_discovered_per_lane_without_model_calls(tmp_path, monkeypatch):
+def test_browser_worker_reuses_app_environment_without_model_calls(monkeypatch):
+    import sys
+
     from nullion.plugins.browser_plugin.browser_use_adapter import browser_use_available, browser_use_python
-    from nullion.plugins.browser_plugin.stagehand_setup import worker_python
-    monkeypatch.delenv('NULLION_STAGEHAND_PYTHON', raising=False)
-    monkeypatch.setenv('NULLION_HOME', str(tmp_path))
-    installed = worker_python(tmp_path)
-    installed.parent.mkdir(parents=True)
-    installed.write_text('installed interpreter')
-    installed.chmod(0o700)
-    assert browser_use_python() == str(installed)
+
+    monkeypatch.delenv('NULLION_BROWSER_WORKER_PYTHON', raising=False)
+    assert browser_use_python() == sys.executable
     assert browser_use_available()
-    monkeypatch.setenv('NULLION_STAGEHAND_PYTHON', str(tmp_path / 'missing'))
-    assert not browser_use_available(), 'An explicit broken override must not silently change environments'
+    monkeypatch.setenv('NULLION_BROWSER_WORKER_PYTHON', '/missing/nullion-test-python')
+    assert not browser_use_available()
 
 
-def test_setup_installs_only_worker_dependencies_and_validates_browser(tmp_path, monkeypatch):
-    from nullion.plugins.browser_plugin import stagehand_setup as setup
-    calls = []
-    monkeypatch.setattr(setup.subprocess, 'run', lambda args, **kw: calls.append((args, kw)))
-    result = setup.install_worker(tmp_path)
-    assert result == setup.worker_python(tmp_path)
-    assert calls[0][0] == [setup.sys.executable, '-m', 'venv', str(result.parent.parent)]
-    assert all(call[0][0] == str(result) for call in calls[1:])
-    assert any(call[0][2:4] == ['pip', 'check'] for call in calls)
-    assert any(call[0][2:5] == ['playwright', 'install', 'chromium'] for call in calls)
-    assert all(call[1]['check'] and call[1]['timeout'] <= 1200 for call in calls)
-    result.parent.mkdir(parents=True, exist_ok=True)
-    result.write_text('existing')
-    calls.clear()
-    assert setup.install_worker(tmp_path) == result
-    assert all(call[0][0] == str(result) for call in calls), 'Existing worker must be reused'
-
-
-def test_partial_source_delivery_requires_facts_unknowns_and_completed_scope(monkeypatch):
-    from nullion import agent_orchestrator as agent
+def test_partial_source_delivery_requires_observations_and_preserves_disclosures():
     from nullion.source_observation_contract import partial_source_report_disclosures, partial_source_report_reply
     from nullion.tools import ToolResult
     result = ToolResult('observed', 'source_reader', 'completed', {
         'result_kind': 'source_observations', 'report_status': 'partial',
         'observations': [{'value': '$80', 'quote': '$80 Total'}],
         'unknowns': ['表示されていない項目', 'Dato no mostrado']})
-    scope = {'missing_callable_required_tool_names': [], 'unavailable_required_tool_names': [], 'connector_source_unavailable': False}
-    monkeypatch.setattr(agent, '_completion_review_scope_contract', lambda *a, **kw: scope)
-    monkeypatch.setattr(agent, '_scheduler_action_contract_missing', lambda **kw: None)
-    monkeypatch.setattr(agent, '_turn_has_artifact_delivery_contract', lambda state: False)
-    assert not agent._partial_source_report_delivery_ready({}, [result])
     assert partial_source_report_disclosures([result]) == ['表示されていない項目', 'Dato no mostrado']
     assert '$80 Total' in partial_source_report_reply([result],draft={'intro':'','points':[{'evidence_ids':['e0.0'],'detail':'$80 Total','relevance':'Requested price'}],'limitation_ids':['u0']})
-    scope['missing_callable_required_tool_names'] = ['send_receipt']
-    assert not agent._partial_source_report_delivery_ready({}, [result])
-    scope['missing_callable_required_tool_names'] = []
-    monkeypatch.setattr(agent, '_turn_has_artifact_delivery_contract', lambda state: True)
-    monkeypatch.setattr(agent, '_completed_required_artifact_paths_for_turn', lambda *args: [])
-    assert not agent._partial_source_report_delivery_ready({}, [result]), 'Missing required attachment must still be repaired'
     result.output['observations'] = []
     assert not partial_source_report_disclosures([result]), 'Unknowns alone are not a usable result'
 
@@ -546,12 +514,10 @@ def test_blocked_report_retains_exact_disabled_control_evidence_without_inventor
     context=source_answer_context([result])
     assert context['evidence'][0]['value']==detail
     assert context['evidence'][0]['evidence_kind']=='source_blocker'
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    assert _completion_review_evidence_result_is_positive(result), 'Captured closure is a fact, never an inventory result'
-    from nullion.agent_orchestrator import _project_tool_output_for_repair
+    from nullion.agent_turn.context import _project_tool_output_for_repair
     assert _project_tool_output_for_repair('browser_run_task',compact)['observations'][0]['evidence_kind']=='source_blocker'
-    assert not _completion_review_evidence_result_is_positive(type(result)('unquoted','browser_run_task','completed',
-        {**compact,'observations':[]}))
+    unquoted = type(result)('unquoted','browser_run_task','completed',{**compact,'observations':[]})
+    assert not (source_answer_context([unquoted]) or {}).get('evidence')
 
 
 def test_blocked_report_still_rejects_invented_quote_and_keeps_prior_facts():
@@ -584,7 +550,7 @@ def test_blocker_proof_requires_native_capture_provenance(mutation):
 
 
 def test_on_demand_visual_inspection_cannot_write_or_attach_an_extra_file():
-    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserVisualInspection, _register_visual_inspection
+    from tests.browser_sdk_comparison import BrowserVisualInspection, _register_visual_inspection
     with pytest.raises(ValidationError):
         BrowserVisualInspection(file_name='unrequested.png')
     actions = {}
@@ -700,7 +666,7 @@ def test_same_request_does_not_reopen_worker_after_page_capture_stalls(monkeypat
 
 
 def test_browser_snapshot_model_view_keeps_bounded_instructions():
-    from nullion.agent_orchestrator import _compact_browser_snapshot_for_model_context
+    from nullion.agent_turn.context import _compact_browser_snapshot_for_model_context
 
     prerequisites = "空き時間を見るには人数を選択してください。"
     snapshot = {"page_text_excerpt": prerequisites + "A" * 2500, "elements": []}
@@ -710,7 +676,7 @@ def test_browser_snapshot_model_view_keeps_bounded_instructions():
 
 
 def test_partial_report_does_not_finish_with_a_pending_required_control(tmp_path,monkeypatch):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT',str(tmp_path/'workspaces'))
     async def read():
         return {'url':'https://example.com/','text':'Cedar 37','controls':[
@@ -730,7 +696,7 @@ def test_partial_report_does_not_finish_with_a_pending_required_control(tmp_path
 @pytest.mark.parametrize('label', ['選択状態', 'Estado seleccionado', 'الحالة المحددة'])
 @pytest.mark.parametrize('checked', [False, True])
 def test_captured_url_and_control_property_finish_without_page_text_repair(label, checked):
-    from nullion.plugins.browser_plugin.browser_use_adapter import _record_observations_result
+    from tests.browser_sdk_comparison import _record_observations_result
     from nullion.source_observation_contract import compact_source_observations
     url = 'https://example.com/results?date=2031-04-09&stops=0'
     evidence = PageEvidence('operator', BrowserPolicy())
@@ -758,7 +724,7 @@ def test_captured_url_and_control_property_finish_without_page_text_repair(label
     assert output['observations'][2]['value'] == property_record['value']
 
 
-@pytest.mark.parametrize('mutation', ['wrong_value', 'wrong_quote', 'missing_property', 'missing_control',
+@pytest.mark.parametrize('mutation', ['wrong_value', 'missing_property', 'missing_control',
     'wrong_url', 'entity_url', 'conflicting_selection', 'oversized'])
 def test_native_property_evidence_rejects_mismatches_and_keeps_text_claims_strict(mutation):
     url = 'https://example.com/results'
@@ -771,7 +737,6 @@ def test_native_property_evidence_rejects_mismatches_and_keeps_text_claims_stric
     observation = {'label':'Filter', 'semantic_role':'interface_control', 'source_id':0,
         'control_index':0, 'control_property':'checked'}
     if mutation == 'wrong_value': observation['value'] = 'true'
-    if mutation == 'wrong_quote': observation['quote'] = 'Invented control'
     if mutation == 'missing_property': observation['control_property'] = 'expanded'
     if mutation == 'missing_control': observation.pop('control_index')
     if mutation == 'conflicting_selection': observation['text_selection'] = {'source_id':0, 'start_line':0, 'end_line':0}
@@ -781,10 +746,12 @@ def test_native_property_evidence_rejects_mismatches_and_keeps_text_claims_stric
             'source_id':0, 'value':url + ('?invented=1' if mutation == 'wrong_url' else '')}
     assert evidence.retain(BrowserReport(goal_status='answered', next_action='report', observations=[observation])) == 0
     assert evidence.last_rejections and not evidence.observations
+    for name in ("control_index", "control_property"):
+        assert evidence.last_rejections[-1].get(name) == observation.get(name)
 
 
 def test_page_read_keeps_exact_data_for_one_step_and_only_capture_id_in_history():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _page_state_action_result
+    from tests.browser_sdk_comparison import _page_state_action_result
 
     state = {'source_id': 0, 'text_lines': [{'index': 10, 'text': 'Verified 37'}]}
     result = _page_state_action_result(state, lambda **fields: SimpleNamespace(**fields))
@@ -796,7 +763,7 @@ def test_page_read_keeps_exact_data_for_one_step_and_only_capture_id_in_history(
 
 
 def test_implicit_repair_feedback_does_not_repeat_a_select_catalog():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _page_state_action_result
+    from tests.browser_sdk_comparison import _page_state_action_result
     import json
 
     control = {"control_index": 0, "tag": "SELECT", "text": "A B C",
@@ -812,7 +779,7 @@ def test_implicit_repair_feedback_does_not_repeat_a_select_catalog():
 
 
 def test_interaction_stall_resets_for_same_url_state_and_new_findings():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _BrowserStepProgress
+    from tests.browser_sdk_comparison import _BrowserStepProgress
 
     guard = _BrowserStepProgress()
     page = {'url': 'https://example.test/details', 'text': '確認',
@@ -831,3 +798,383 @@ def test_interaction_stall_resets_for_same_url_state_and_new_findings():
     assert guard.stalled(page, action, 1)
     nested_scroll = [{'scroll': {'down': True, 'index': 2}}]
     assert all(not guard.stalled(page, nested_scroll, 1) for _ in range(4))
+
+
+@settings(deadline=None, max_examples=66)
+@given(st.sampled_from(["prose", "empty", "schema", "wrong", "cancel", "provider", "action", "fill", "press", "valid", "target"]),
+       st.booleans(), st.sampled_from(["前へ", "رسوم", "Στάση"]))
+def test_invalid_decision_correction_never_replays_an_action(case, persistent, label):
+    from nullion.plugins.browser_plugin.adaptive_browser import BrowserDecisionModel, _DecisionError
+    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserPageRead, BrowserControlSelection
+    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationControls, TargetUnavailable
+    from nullion.tools import tool_execution_cancellation_scope
+
+    calls = []
+    def provider(**options):
+        calls.append(options)
+        good = {"type": "tool_use", "name": "browser_control_action", "input": {"target": "a1", "method": "click"}}
+        if case == "provider":
+            raise ValueError("upstream error")
+        failures = {
+            "prose": [{"type": "text", "text": "a1 " + json.dumps(good)}], "empty": [], "wrong": [{**good, "name": "unavailable"}],
+            "schema": [{**good, "name": "inspect_browser_evidence", "input": {"start_line": -1}}],
+            "action": [{**good, "input": {"target": "a1", "method": "unsupported"}}],
+            "fill": [{**good, "input": {"target": "a1", "method": "fill"}}],
+            "press": [{**good, "input": {"target": "a1", "method": "press", "arguments": []}}],
+            "target": [{**good, "input": {"target": "a2", "method": "click"}}],
+        }
+        content = failures.get(case, [good]) if persistent or len(calls) == 1 else [good]
+        return {"content": content, "usage": {"input_tokens": 7, "output_tokens": 2}}
+
+    model = BrowserDecisionModel(SimpleNamespace(create=provider), BrowserReport, BrowserPageRead,
+                                 BrowserControlSelection, lambda *a, **kw: None)
+    controls = NavigationControls({"a1": "n-1"})
+    correction = case not in {"valid", "target", "cancel", "provider"}
+    with tool_execution_cancellation_scope(lambda: case == "cancel" and bool(calls)):
+        step = model.choose([{"role": "user", "content": label}], label, actions=controls)
+        if case in {"target", "provider", "cancel"}:
+            with pytest.raises({"target": TargetUnavailable, "provider": ValueError, "cancel": InterruptedError}[case]):
+                asyncio.run(step)
+        elif persistent and correction:
+            with pytest.raises(_DecisionError):
+                asyncio.run(step)
+        else:
+            _, action = asyncio.run(step)
+            assert action.target == "n-1" and action.method == "click"
+    assert len(calls) == model.performance["model_calls"] == 1 + int(correction)
+    if case != "provider":
+        assert model.performance["input_tokens"] == 7 * len(calls)
+    if correction:
+        assert calls[1]["tools"] == calls[0]["tools"] and calls[1]["messages"] == calls[0]["messages"]
+        assert model.performance["decision_repairs"] == 1
+        assert model.performance["decision_errors"] == 1 + int(persistent)
+
+
+@given(st.lists(st.text("時刻空席abc", min_size=1, max_size=6), min_size=1, max_size=12))
+def test_a_page_search_of_any_length_runs_and_names_the_terms_it_left_out(terms):
+    from nullion.plugins.browser_plugin.browser_use_adapter import MAX_PAGE_QUERIES, BrowserPageRead
+
+    page = {"url": "https://example.com", "title": "", "text_lines": ["空席 19:30"], "controls": []}
+    request = BrowserPageRead(queries=terms)
+    found = PageEvidence._batch_page_search(page, 0, 0, 0, request.queries)
+    unique = list(dict.fromkeys(terms))
+    assert [row["query"] for row in found["query_matches"]] == unique[:MAX_PAGE_QUERIES]
+    assert found.get("queries_not_searched", []) == unique[MAX_PAGE_QUERIES:]
+
+
+@pytest.mark.parametrize("role,value,explained", [("combobox", "東京", True), ("combobox", "", False), (None, "東京", False)])
+def test_text_in_a_choice_field_is_reported_as_not_chosen(role, value, explained):
+    from nullion.plugins.browser_plugin.adaptive_browser import _remaining_interaction
+
+    control = {"tag": "INPUT", "label": "到着", "value": value, "role": role}
+    evidence = SimpleNamespace(user_choice=None, pending_controls=[{"source_id": 0, "control_index": 0}],
+                               pages=[{"controls": [control]}])
+    row, = _remaining_interaction(evidence, {"actions": []}, None)["pending_controls"]
+    assert row["control_index"] == 0 and (row.get("typed") == value) == explained and ("next" in row) == explained
+
+
+def _decide(contents, *, image=None, fail_images=False):
+    from nullion.plugins.browser_plugin.adaptive_browser import BrowserDecisionModel
+    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserControlSelection, BrowserPageRead
+    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationControls
+
+    calls = []
+
+    def provider(**options):
+        calls.append({**options, "messages": list(options["messages"])})
+        if fail_images and '"image"' in json.dumps(options["messages"]):
+            raise RuntimeError("image input is not supported")
+        return {"content": contents[min(len(calls), len(contents)) - 1]}
+
+    model = BrowserDecisionModel(SimpleNamespace(create=provider), BrowserReport, BrowserPageRead,
+                                 BrowserControlSelection, lambda *a, **kw: None)
+    model.image = image
+    name, value = asyncio.run(model.choose([{"role": "user", "content": "予約"}], "予約",
+                                           actions=NavigationControls({"a1": "n1", "a2": "n2"})))
+    return model, calls, name, value
+
+
+def _call(target, method="click", **fields):
+    return {"type": "tool_use", "name": "browser_control_action", "input": {"target": target, "method": method, **fields}}
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ([_call("a1", "fill", arguments=["東京"]), _call("a2")], ["n1", "n2"]),
+    ([_call("a1"), _call("a1")], ["n1"]),
+    ([_call("a1"), {**_call("a2"), "name": "record_browser_evidence"}], ["n1"]),
+    ([_call("a1"), _call("a9"), _call("a2")], ["n1"]),
+    ([_call("a1", then=[{"target": "a2", "method": "hover"}]), _call("a2")], ["n1", "n2", "n2"]),
+])
+def test_separate_action_calls_become_ordered_steps(reply, expected):
+    _, calls, _, action = _decide([reply])
+    assert [action.target, *(step.target for step in action.then)] == expected and len(calls) == 1
+
+
+@pytest.mark.parametrize("key", ["input", "arguments", "parameters"])
+@pytest.mark.parametrize("wrap", ["{}", "```json\n{}\n```"])
+@pytest.mark.parametrize("encoded", [False, True])
+def test_one_decision_written_as_json_text_is_accepted(key, wrap, encoded):
+    value = _call("a2")["input"]
+    text = wrap.replace("{}", json.dumps({"name": "browser_control_action", key: json.dumps(value) if encoded else value}))
+    _, calls, name, action = _decide([[{"type": "text", "text": text}]])
+    assert name == "browser_control_action" and action.target == "n2" and len(calls) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "a2", "次は a2 を押します", '{"name":"browser_control_action","input":{"target":"a2","method":"click"}} a1',
+    '{"name":"browser_control_action","input":{"target":"a1","method":"click"}}{"name":"browser_control_action","input":{"target":"a2","method":"click"}}',
+    '{"name":"browser_control_action","input":{"target":"a1","method":"click","then":[{"target":"a2","method":"click"}]}}',
+    '{"name":"unoffered_tool","input":{}}', '{"target":"a1","method":"click"}', '{"name":"browser_control_action","input":{"target":"a1"',
+])
+def test_an_unclear_written_decision_is_asked_again_and_never_guessed(text):
+    model, calls, _, action = _decide([[{"type": "text", "text": text}], [_call("a2")]])
+    assert action.target == "n2" and len(calls) == 2 and model.performance["decision_repairs"] == 1
+
+
+def test_a_model_that_rejects_images_continues_from_the_page_text():
+    model, calls, _, action = _decide([[_call("a1")]], image="aW1n", fail_images=True)
+    assert action.target == "n1" and len(calls) == model.performance["model_calls"] == 2
+    assert '"image"' not in json.dumps(calls[1]["messages"]) and not model.images_accepted
+    assert "inspect_current_screenshot" not in {tool["name"] for tool in calls[1]["tools"]}
+    accepted, calls, _, _ = _decide([[_call("a1")]], image="aW1n")
+    assert accepted.images_accepted and len(calls) == 1
+
+
+@given(st.sampled_from(["click", "hover", "press", "fill"]), st.text(max_size=80))
+def test_navigation_action_keeps_only_arguments_used_for_dispatch(method, value):
+    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationControls
+
+    offered = NavigationControls({"a1": "n1"})
+    raw = {"target": "a1", "method": method}
+    action = offered.resolve({**raw, "arguments": [value]})
+    if method in {"press", "fill"}:
+        assert action.arguments == [value]
+        with pytest.raises(ValidationError):
+            offered.resolve(raw)
+    else:
+        assert action.arguments == [] and action == offered.resolve(raw)
+
+
+@given(st.lists(st.sampled_from(["a1", "a2", "a9"]), max_size=5))
+def test_follow_up_steps_stop_at_the_first_unlisted_control(targets):
+    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationControls
+
+    controls = NavigationControls({"a1": "n1", "a2": "n2"})
+    action = controls.resolve({"target": "a1", "method": "click",
+                               "then": [{"target": target, "method": "click"} for target in targets]})
+    known = targets[:targets.index("a9")] if "a9" in targets else targets
+    assert [step.target for step in action.then] == [{"a1": "n1", "a2": "n2"}[target] for target in known]
+
+
+@given(st.sampled_from(["same", "scrolled", "url", "popup", "dialog", "gone", "name", "checked", "record"]),
+       st.sampled_from(["日付", "Datum"]))
+def test_follow_up_requires_the_control_that_was_listed(change, label):
+    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationStep, follow_up_blocker
+
+    row = {"target": "n1", "kind": "checkbox", "name": label, "checked": "false", "record": ["r1", label], "foreground": True}
+    before = {"url": "https://example.test/", "popupIds": ["p1"], "scope": False, "actions": [row]}
+    updates = {"url": {"url": "https://example.test/next"}, "popup": {"popupIds": ["p1", "p2"]}, "dialog": {"scope": True},
+               "gone": {"actions": []}}.get(change, {})
+    fields = {"scrolled": {"foreground": False, "focused": True}, "name": {"name": label + "2"},
+              "checked": {"checked": "true"}, "record": {"record": ["r2", label]}}.get(change, {})
+    after = {**before, "actions": [{**row, **fields}], **updates}
+    expected = {"same": None, "scrolled": None, "url": "page_changed", "popup": "choices_opened",
+                "dialog": "choices_opened"}.get(change, "control_changed")
+    assert follow_up_blocker(before, after, NavigationStep(target="n1", method="click")) == expected
+
+
+@given(st.lists(st.tuples(st.booleans(), st.booleans()), max_size=41), st.booleans())
+@example([(False, True)]*220+[(True, False), (True, True)], True)
+@example([(True, False)]*221, False)
+def test_current_control_windows_retain_ids_and_prioritize_active_view(layout, scoped):
+    from nullion.plugins.browser_plugin.crawl4ai_navigation import navigation_windows
+
+    rows = [dict(target=str(i), local=x, foreground=y, name="選択") for i, (x, y) in enumerate(layout)]
+    batches = list(navigation_windows({"scope": scoped, "actions": rows}))
+    assert batches and all(len(block) <= 220 for block in batches)
+    ordered = sorted(rows, key=lambda row: (scoped and not row["local"], not row["foreground"]))
+    assert [item for block in batches for item in block] == ordered
+    assert [item["target"] for item in rows] == list(map(str, range(len(rows))))
+
+
+def run_browser_step(monkeypatch, arguments, *, supplied='user', read=None, context=None, searched=None):
+    """Settle the route in the shared runtime, then run the tool with that decision."""
+    from types import SimpleNamespace
+    from nullion.agent_turn.execution import _browser_invocation
+    from nullion.plugins.browser_plugin import browser_use_adapter as adapter, browser_use_worker as worker
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.tools import ToolResult
+
+    url, routes, tasks = 'https://source.test/予約', [], []
+    prior = ToolResult('read', 'browser_read_pages', 'failed' if supplied == 'failed read' else 'completed', {
+        'result_kind': 'browser_page_collection', 'pages': [],
+        'documents': [{'links': [{'url': url}]}] if supplied.endswith('read') else []})
+    results = [prior]
+    registry = None
+    if searched is not None:
+        # A search found the page. The request requires this tool, and may have opened the page since.
+        registry = SimpleNamespace(turn_tool_scope_decision=None)
+        monkeypatch.setattr('nullion.agent_turn.execution._scope_required_tool_names', lambda *_: ('browser_run_task',))
+        results = [ToolResult('search', 'web_search', 'completed', {
+            'result_kind': 'public_search_results', 'results': [{'url': url, 'title': '山の店'}]})]
+        if searched != 'unopened':
+            results.append(ToolResult('open', 'browser_read_pages', 'failed' if searched == 'failed' else 'completed', {
+                'result_kind': 'browser_page_collection', 'pages': [{'requested_url': url, 'page_url': url,
+                    'status': 'failed' if searched == 'failed' else 'completed'}],
+                **({'requires_user_choice': True} if searched == 'choice' else {})}))
+    request = f'空席 {url}' if supplied == 'user' else '空席'
+    context = {'current_user_request': request, 'requested_artifact_extensions': [], **(context or {})}
+    arguments = {'task': '1月5日 二名', 'url': url, **arguments}
+    arguments = _browser_invocation(
+        SimpleNamespace(state={'user_message': request}, results=results, registry=registry, user_message=request),
+        SimpleNamespace(name='browser_run_task', arguments=arguments), None, context, dict(arguments))
+
+    def step(kind, status='completed', output=None):
+        def run(invocation):
+            routes.append(kind)
+            return ToolResult(invocation.invocation_id, invocation.tool_name, status, dict(output or {}))
+        return run
+
+    def external(task, **_):
+        routes.append('worker')
+        tasks.append(task)
+        return {'artifact_paths': [], 'report_status': 'completed', 'goal_status': 'answered', 'observations': []}
+
+    monkeypatch.setattr(adapter, 'browser_use_python', lambda: '/test/python')
+    monkeypatch.setattr(worker, 'run_isolated_browser_task', external)
+    result = adapter.browser_task_handler(lambda: object(), BrowserPolicy(), native_controls=step('controls'),
+        read_preflight=step('read', *(read or ())))(
+        ToolInvocation('step', 'browser_run_task', 'operator', arguments, flow_context=context))
+    return routes, tasks, result
+
+
+INTERACT = {'execution_kind': 'adaptive_interaction', 'interaction_reason': '日付'}
+CONTROLS = {'execution_kind': 'native_controls'}
+
+
+@pytest.mark.parametrize('arguments,routes', [
+    # A plan for several actions reads the page and goes on to the worker.
+    ({**CONTROLS, 'max_steps': 20}, ['read', 'worker']),
+    ({**CONTROLS, 'max_steps': 2, 'ready_text': '日付'}, ['read', 'worker']),
+    ({**INTERACT, 'max_steps': 20}, ['read', 'worker']),
+    # One click and a quick read do not.
+    (CONTROLS, ['controls']),
+    ({**CONTROLS, 'max_steps': 1}, ['controls']),
+    ({}, ['read']),
+    ({'max_steps': 20}, ['read']),
+    ({'execution_kind': 'read', 'max_steps': 20}, ['read']),
+])
+def test_only_a_plan_for_several_actions_starts_the_worker(monkeypatch, arguments, routes):
+    ran, tasks, _ = run_browser_step(monkeypatch, arguments)
+    assert ran == routes
+    for task in tasks:
+        assert task.task == '1月5日 二名' and task.max_steps == arguments['max_steps'] and task.interaction_reason
+
+
+@pytest.mark.parametrize('mode', [CONTROLS, INTERACT])
+@pytest.mark.parametrize('supplied', ['user', 'completed read', 'failed read', 'nobody'])
+def test_the_worker_opens_only_an_address_the_user_or_a_read_supplied(monkeypatch, mode, supplied):
+    # Here the step's own read does not report opening the address.
+    ran, _, _ = run_browser_step(monkeypatch, {**mode, 'max_steps': 12}, supplied=supplied)
+    assert ran == (['read', 'worker'] if supplied in ('user', 'completed read') else ['read'])
+
+
+@pytest.mark.parametrize('mode', [CONTROLS, INTERACT])
+@pytest.mark.parametrize('asked,opened,starts', [
+    ('https://www.lartusi.com/', 'https://www.lartusi.com/', True),
+    # Ordinary moves within one site.
+    ('https://lartusi.com/', 'https://www.lartusi.com/', True),
+    ('https://www.lartusi.com/', 'https://lartusi.com/home', True),
+    ('http://lartusi.com/', 'https://www.lartusi.com/', True),
+    # Another site, another part of the domain, a weaker connection or another port.
+    ('https://lartusi.com/', 'https://parked.example/', False),
+    ('https://lartusi.com/', 'https://lartusi.com.example/', False),
+    ('https://lartusi.com/', 'https://login.lartusi.com/', False),
+    ('https://lartusi.com/', 'http://lartusi.com/', False),
+    ('https://lartusi.com/', 'https://lartusi.com:8443/', False),
+    ('https://lartusi.com/', None, False),
+])
+def test_an_address_the_model_picked_counts_once_its_own_read_opened_it(monkeypatch, mode, asked, opened, starts):
+    page = {'requested_url': asked, 'page_url': opened, 'status': 'completed'}
+    for status in ('completed', 'failed'):
+        ran, _, _ = run_browser_step(monkeypatch, {**mode, 'url': asked, 'max_steps': 20}, supplied='nobody',
+                                     read=('completed', {'pages': [{**page, 'status': status}]}))
+        assert ran == (['read', 'worker'] if starts and status == 'completed' else ['read'])
+    # A search was run and did not find this address, so nothing opens.
+    ran, _, result = run_browser_step(monkeypatch, {**mode, 'url': asked, 'max_steps': 20}, supplied='nobody',
+                                      searched='unopened', read=('completed', {'pages': [page]}))
+    assert ran == (['controls'] if mode is CONTROLS else []) and (ran or result.status != 'completed')
+
+
+def test_a_picked_address_without_a_plan_for_several_actions_only_reads(monkeypatch):
+    url = 'https://www.lartusi.com/'
+    page = {'requested_url': url, 'page_url': url, 'status': 'completed'}
+    for steps in ({}, {'max_steps': 1}):
+        ran, _, _ = run_browser_step(monkeypatch, {**INTERACT, 'url': url, **steps}, supplied='nobody',
+                                     read=('completed', {'pages': [page]}))
+        assert ran == ['read']
+
+
+@pytest.mark.parametrize('status,output', [
+    ('failed', {'reason': 'source_timeout'}), ('completed', {'requires_user_choice': True}),
+    ('failed', {'failure_reason': 'request_cancelled'}),
+    ('completed', {'pages': [{'requires_user_choice': True}]})])
+def test_a_failed_waiting_or_cancelled_read_returns_before_the_worker(monkeypatch, status, output):
+    ran, _, result = run_browser_step(monkeypatch, {**CONTROLS, 'max_steps': 9}, read=(status, output))
+    assert ran == ['read'] and result.status == status and result.output == output
+
+
+def test_a_resumed_page_keeps_its_own_controls(monkeypatch):
+    ran, _, _ = run_browser_step(monkeypatch, {**INTERACT, 'max_steps': 9},
+                                 context={'resumed_browser_page': 'https://source.test/予約'})
+    assert ran == ['controls']
+
+
+def test_a_plan_for_several_actions_cannot_leave_the_supplied_pages(monkeypatch):
+    ran, _, result = run_browser_step(monkeypatch, {**CONTROLS, 'max_steps': 9}, context={'_runtime_supplied_only': True})
+    assert not ran and result.output['reason'] == 'outside_supplied_sources'
+
+
+@pytest.mark.parametrize('arguments,opened,routes', [
+    # After a search, a page nobody opened shows its controls first.
+    ({}, 'unopened', ['controls']),
+    ({}, 'opened', ['controls']),
+    (INTERACT, 'unopened', ['controls']),
+    (INTERACT, 'choice', ['controls']),
+    ({'execution_kind': 'adaptive_interaction'}, 'opened', ['controls']),
+    # Once it was opened, or could not be, a named interaction reaches the tool's own page read.
+    (INTERACT, 'opened', ['read']),
+    (INTERACT, 'failed', ['read']),
+    ({'execution_kind': 'read'}, 'unopened', ['read']),
+    (CONTROLS, 'unopened', ['controls']),
+    # A plan for several actions does not stop at the controls.
+    ({**CONTROLS, 'max_steps': 9}, 'unopened', ['read', 'worker']),
+    ({**INTERACT, 'max_steps': 9}, 'unopened', ['read', 'worker']),
+])
+def test_the_runtime_settles_the_route_for_a_page_found_by_search(monkeypatch, arguments, opened, routes):
+    ran, _, _ = run_browser_step(monkeypatch, arguments, supplied='nobody', searched=opened)
+    assert ran == routes
+
+EMPTY = {'status': 'failed', 'failure_reason': 'source_empty', 'requested_url': 'https://source.test/予約'}
+
+
+def empty_read(**page):
+    return 'failed', {'pages': [{**EMPTY, **page}], 'strategy': {'continuation': {'guidance': 'repeat'}}}
+
+
+def test_an_empty_page_still_opens_in_the_hands_on_browser(monkeypatch):
+    ran, _, result = run_browser_step(monkeypatch, {**INTERACT, 'max_steps': 9}, read=empty_read())
+    assert ran == ['read', 'worker'] and result.status == 'completed'
+
+
+def test_an_empty_page_nobody_supplied_points_to_the_official_site_instead(monkeypatch):
+    ran, _, result = run_browser_step(monkeypatch, {**INTERACT, 'max_steps': 9}, supplied='nobody', read=empty_read())
+    assert ran == ['read']
+    assert 'official site' in result.output['strategy']['continuation']['guidance']
+
+
+@pytest.mark.parametrize('page', [{'failure_reason': 'source_authentication_required'}, {'failure_reason': 'source_error'},
+                                  {'requires_user_choice': True}, {'failure_reason': 'source_scope_missing'}])
+def test_a_block_or_a_question_is_not_an_empty_page(monkeypatch, page):
+    ran, _, _ = run_browser_step(monkeypatch, {**INTERACT, 'max_steps': 9}, read=empty_read(**page))
+    assert ran == ['read']

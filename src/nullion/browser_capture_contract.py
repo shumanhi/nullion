@@ -9,6 +9,158 @@ CAPTURE_TOOLS = frozenset({"browser_navigate", "browser_open", "browser_wait_for
 
 
 
+SNAPSHOT_ACTIONS = frozenset({"browser_click_id", "browser_type_id", "browser_select_combobox"})
+FORM_ACTIONS = SNAPSHOT_ACTIONS | {"browser_click_element", "browser_type_field"}
+PAGE_MUTATIONS = FORM_ACTIONS | {
+    "browser_open", "browser_navigate", "browser_click", "browser_type", "browser_run_js", "browser_close",
+}
+
+
+def _snapshot_contains(snapshot, target):
+    return (isinstance(snapshot, Mapping) and isinstance(snapshot.get("elements"), (tuple, list))
+            and any(isinstance(c, Mapping) and c.get("element_id") == target for c in snapshot["elements"]))
+
+
+def _control_inputs(arguments):
+    return {key: value for key, value in arguments.items() if key not in {"session_id", "element_id", "observe_after"}}
+
+
+def control_repair_ids(results, index, metadata):
+    """Link one unexecuted lookup to observed, same-tab recovery receipts.
+
+    A refreshed ID resolves a missing binding. A label-only selection instead
+    needs the exact selection receipt and a subsequent ready read. Neither
+    proves fulfillment of any requested fact or a different action.
+    """
+    failed = results[index]
+    info = failed.output if isinstance(failed.output, Mapping) else {}
+    validation = info.get("validation")
+    session = info.get("session_id")
+    if (failed.status != "failed" or not session or info.get("executed") is not False
+            or not isinstance(validation, Mapping) or validation.get("code") not in {
+                "element_not_found", "combobox_not_found", "ambiguous_combobox", "element_disabled",
+                "element_not_visible", "element_not_editable"}):
+        return ()
+    before = metadata.get(failed.invocation_id, {}).get("arguments") or {}
+    missing = before.get("element_id") if isinstance(before, Mapping) else None
+    selection = info.get("selection_id")
+    source = selected = None
+    for row in results[index + 1:]:
+        if row.tool_name not in PAGE_MUTATIONS and row.tool_name not in {
+                "browser_snapshot", "browser_extract_text", "browser_run_task"}:
+            continue
+        output = row.output if isinstance(row.output, Mapping) else {}
+        tab = output.get("session_id")
+        if tab and tab != session:
+            continue
+        args = metadata.get(row.invocation_id, {}).get("arguments") or {}
+        if row.tool_name == "browser_snapshot":
+            if output.get("navigated") or isinstance(args, Mapping) and args.get("url"):
+                return ()
+            if row.status == "completed" and tab == session:
+                source = row
+            continue
+        if row.tool_name == "browser_extract_text":
+            ready = output.get("observation_readiness")
+            if (selected and row.status == "completed" and tab == session
+                    and isinstance(ready, Mapping) and ready.get("verified") is True
+                    and isinstance(output.get("text"), str) and output["text"].strip()):
+                return selected, row.invocation_id
+            continue
+        receipt = output.get("result")
+        if (selected or tab != session or row.tool_name != failed.tool_name or row.status != "completed"
+                or not isinstance(receipt, Mapping) or not isinstance(args, Mapping)):
+            return ()
+        success = "clicked" if row.tool_name == "browser_click_id" else "verified"
+        if receipt.get(success) is not True:
+            return ()
+        if (not missing and row.tool_name == "browser_select_combobox" and isinstance(selection, str)
+                and selection and selection == output.get("selection_id")):
+            selected = row.invocation_id
+            continue
+        target = args.get("element_id")
+        if (not source or not missing or not target or receipt.get("element_id") != target
+                or not _snapshot_contains(source.output.get("snapshot"), target)
+                or _control_inputs(before) != _control_inputs(args)):
+            return ()
+        # Never use a new field to clear a failure for a different observed
+        # field, even if their labels and values coincide.
+        if missing != target:
+            if validation["code"] not in {"element_not_found", "combobox_not_found"}:
+                return ()
+            for old in results[:index]:
+                saved = old.output if isinstance(old.output, Mapping) else {}
+                if saved.get("session_id") == session and _snapshot_contains(saved.get("snapshot"), missing):
+                    return ()
+        return source.invocation_id, row.invocation_id
+    return ()
+
+
+NATIVE_CLICK_ROLES = frozenset({"button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "gridcell", "option"})
+
+
+def actionable_browser_control(control: Mapping) -> bool:
+    """Transparent selects are operable only when the browser paired a rendered selection."""
+    if control.get("disabled") is True:
+        return False
+    selected = control.get("selected_option_text")
+    return control.get("visible") is True or (
+        control.get("tag") == "select" and control.get("role") == "combobox"
+        and isinstance(selected, str) and bool(selected.strip())
+    )
+
+
+def closed_browser_session(result):
+    """Identify the exact tab session ended by a native close receipt."""
+    output = result.output
+    if (result.tool_name == "browser_close" and result.status == "completed" and isinstance(output, Mapping)
+            and output.get("scope") == "session" and output.get("closed_count") == 1):
+        return output.get("closed")
+    return None
+
+
+def native_control_tools(control: Mapping) -> dict[str, str]:
+    """Operations supported by one observed control, before filtering by the caller's registry."""
+    if not actionable_browser_control(control):
+        return {}
+    actions = {}
+    if control.get("label") or control.get("text") or control.get("placeholder"):
+        role = control.get("role")
+        if role in NATIVE_CLICK_ROLES:
+            actions["click"] = "browser_click_id"
+        if role == "combobox":
+            actions["select"] = "browser_select_combobox"
+    if control.get("visible") and control.get("editable"):
+        actions["type"] = "browser_type_id"
+    return actions
+
+
+def native_browser_control_priority(control: dict[str, object]) -> int:
+    role = control.get("role")
+    if not actionable_browser_control(control) or role in {"dialog", "grid", "group", "menu", "listbox", "row"}:
+        return 6
+    if not (control.get("label") or control.get("text") or control.get("placeholder")):
+        return 6
+    if control.get("in_interaction_group") is True:
+        return 0 if role in {"gridcell", "option"} else 1
+    # Background grids can have hundreds of cells. Keep the controls that
+    # open or switch interactions above those cells, below the active group.
+    if (
+        role == "combobox"
+        or control.get("expanded") in (True, "true")
+        or control.get("in_primary_form") is True
+        and (control.get("editable") is True or control.get("native_type") == "submit")
+    ):
+        return 2
+    if role in {"button", "link"} and (
+        control.get("aria_controls") or control.get("aria_haspopup") not in (None, "", "false")
+    ):
+        return 3
+    if role in {"gridcell", "option"}:
+        return 4
+    return 5
+
+
 def _capture_results(tool_results: object) -> tuple:
     from nullion.tools import ToolResult
 
@@ -44,6 +196,9 @@ def repaired_browser_results(tool_results: object) -> tuple:
                     repaired = True
                     break
                 prerequisites.discard(candidate.tool_name)
+        # Older standalone select receipts lack workflow recovery metadata.
+        if result.tool_name == "browser_select_combobox" and not output.get("recovery"):
+            repaired = bool(control_repair_ids(results, index, {}))
         if not repaired:
             unresolved.append(result)
     return tuple(unresolved)
@@ -253,3 +408,24 @@ def verified_capture_paths(tool_results: object, *, decision: object = None) -> 
     if not verified_capture_png(path, output, extent):
         return ()
     return (str(path),)
+
+def captured_supplied_page(expected, screenshot) -> bool:
+    """Check the capture's URL, including path, query and fragment, before it can become a file."""
+    from nullion.plugins.browser_plugin.browser_session import BrowserScreenshotResult
+
+    return isinstance(screenshot, BrowserScreenshotResult) and supplied_page_matches(expected, screenshot.page_url)
+
+
+def supplied_page_matches(expected, observed) -> bool:
+    """Compare the URL returned by the capture itself, without broadening its scope."""
+    from httpx import InvalidURL, URL
+    from nullion.search_coverage import public_source_url
+
+    if not public_source_url(expected) or not public_source_url(observed):
+        return False
+    try:
+        original, actual = URL(expected), URL(observed)
+        # Browsers add a slash to bare HTTP origins.
+        return original.copy_with(raw_path=original.raw_path) == actual.copy_with(raw_path=actual.raw_path)
+    except (InvalidURL, ValueError):
+        return False

@@ -2,6 +2,7 @@
 import asyncio
 from datetime import UTC, datetime
 import json
+import re
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -48,6 +49,7 @@ def test_source_audit_answer_keeps_selected_composite_evidence_and_is_not_replac
     from nullion.tools import register_search_plugin
     def search(query,limit):
         return [{'title':'Primary source','url':'https://example.test/primary','snippet':'Venue primary source information.'}]
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv('NULLION_PROVIDER_BINDINGS','search_plugin=brave_search_provider')
     monkeypatch.setenv('NULLION_BRAVE_SEARCH_API_KEY','local-fixture-key')
     monkeypatch.setattr('nullion.providers.resolve_plugin_provider_kwargs',lambda **kwargs:{'web_searcher':search})
@@ -70,7 +72,14 @@ def test_source_audit_answer_keeps_selected_composite_evidence_and_is_not_replac
             protocol=workflow_provider_reply(kwargs,completion=True)
             if protocol is not None:return protocol
             if retained:
-                context=json.dumps(kwargs['messages'],ensure_ascii=False);contexts.append(context)
+                context=json.dumps(kwargs['messages'],ensure_ascii=False)
+                offered=re.findall(r'continuation:[\w:-]+',context)
+                if 'PRIMARY-OBSERVATION-53' not in context and offered:
+                    # Without an earlier decision, the model gets only the list of prior reads and picks from it.
+                    assert 'observed_at' in context
+                    return call('request_tool_scope',{'capabilities':[],'evidence_policy':'retained',
+                        'retained_receipt_ids':list(dict.fromkeys(offered))})
+                contexts.append(context)
                 assert 'PRIMARY-OBSERVATION-53' in context and 'observed_at' in context, {
                     'records':[[ (r['tool_name'],r.get('response_requirements')) for r in t.get('tool_results',())]
                         for t in runtime.store.list_recent_conversation_events(cid,event_type='conversation.chat_turn',limit=3)],

@@ -149,7 +149,8 @@ def test_approved_symlink_unlink_reports_selected_entry_and_preserves_referent(t
     runtime.active_tool_registry = registry
     invocation = ToolInvocation('unlink', 'terminal_exec', 'web:review',
         {'command':shlex.join(['rm', '--', str(link)])})
-    blocked = ToolExecutor(store=runtime.store, registry=registry).invoke(invocation)
+    from tests.e2e.test_terminal_redirection_approval_contract import product_invoke
+    blocked = product_invoke(runtime, registry, invocation)
     assert blocked.output['reason'] == 'terminal_destructive_action_confirmation_required'
     # Approval identity continues using the canonical target; only observations
     # distinguish the unlinked directory entry from its referent.

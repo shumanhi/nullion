@@ -149,12 +149,14 @@ Path(sys.argv[2]).write_text(json.dumps({'report_status':'blocked','observations
         kwargs['env'].update(BOUNDARY_OBSERVED=str(observed),BOUNDARY_MODE=mode)
         return original([sys.executable,str(program),*argv[2:]],**kwargs)
     monkeypatch.setattr(worker.subprocess,'Popen',launch)
-    # Timeout is chosen at the external process boundary; real cleanup runs.
+    # The deadline passes as soon as the worker is running; real cleanup runs.
     if mode=='timeout':
-        wait=original.wait
-        def bounded_wait(process, timeout=None):
-            return wait(process,timeout=0.4 if timeout is not None and timeout>20 else timeout)
-        monkeypatch.setattr(original,'wait',bounded_wait)
+        import time
+        from types import SimpleNamespace
+        def monotonic():
+            started=observed.exists() and observed.stat().st_size>0
+            return time.monotonic()+(3600 if started else 0)
+        monkeypatch.setattr(worker,'time',SimpleNamespace(**{**vars(time),'monotonic':monotonic}))
     if mode=='success':
         worker.run_isolated_browser_task(BrowserTask(task='確認',url='https://example.com'),client=object(),principal_id='operator',policy=BrowserPolicy(),timeout=1,python=sys.executable)
     else:

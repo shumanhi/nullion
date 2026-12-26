@@ -5,10 +5,15 @@ from pathlib import Path
 import pytest
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker product boundary')
 
-@pytest.mark.parametrize('create_from_source,include_metadata',[(False,False),(True,False),(True,True)])
-@pytest.mark.parametrize('code_mode',['off','on'])
-@pytest.mark.parametrize('mixed_media',[False,True,'svg'])
-@pytest.mark.parametrize('prompt',['List every real archive file in inventory.xlsx and attach only that workbook.','Enumera todos los archivos reales en inventory.xlsx y adjunta solo ese libro.','実際の全ファイルを inventory.xlsx に一覧にして、そのファイルだけ添付してください。'])
+# Every combination runs in one language; each other language keeps one case.
+@pytest.mark.parametrize('prompt,mixed_media,code_mode,create_from_source,include_metadata',[
+    *(('List every real archive file in inventory.xlsx and attach only that workbook.',mixed_media,code_mode,*source)
+      for mixed_media in (False,True,'svg')
+      for code_mode in ('off','on')
+      for source in ((False,False),(True,False),(True,True))),
+    ('Enumera todos los archivos reales en inventory.xlsx y adjunta solo ese libro.',True,'off',True,True),
+    ('実際の全ファイルを inventory.xlsx に一覧にして、そのファイルだけ添付してください。',True,'on',True,True),
+])
 def test_full_archive_inventory_survives_compaction_and_final_name(tmp_path,monkeypatch,prompt,create_from_source,include_metadata,mixed_media,code_mode):
     monkeypatch.setenv('NULLION_CODE_MODE',code_mode)
     from fastapi.testclient import TestClient

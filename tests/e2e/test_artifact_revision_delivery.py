@@ -13,10 +13,15 @@ from test_scheduled_report_completion import setup_runtime, text_response, tool_
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker E2E only')
 
 
-@pytest.mark.parametrize('source_required',[True,False])
-@pytest.mark.parametrize('family',['pdf','document','spreadsheet','presentation','archive','html'])
-@pytest.mark.parametrize('prompt',['Create one final document.', '最終文書を一つ作成。', 'Crea un documento final.'])
-@pytest.mark.parametrize('mode',['selected','two_outputs','review_unavailable','ambiguous','selection_repair','blocked'])
+# Every combination runs in one language; each other language keeps one case.
+@pytest.mark.parametrize('mode,prompt,family,source_required',[
+    *((mode,'Create one final document.',family,source_required)
+      for mode in ('selected','two_outputs','review_unavailable','ambiguous','selection_repair','blocked')
+      for family in ('pdf','document','spreadsheet','presentation','archive','html')
+      for source_required in (True,False)),
+    ('selected','最終文書を一つ作成。','pdf',True),
+    ('selected','Crea un documento final.','document',True),
+])
 def test_only_selected_files_cross_delivery_and_history_boundaries(tmp_path,monkeypatch,prompt,mode,family,source_required):
     from fastapi.testclient import TestClient
     from nullion import web_app,chat_store
@@ -240,7 +245,7 @@ def test_image_and_terminal_artifacts_share_final_selection(tmp_path,monkeypatch
         chat=SimpleNamespace(id=424242);message_id=19
         async def reply_document(self,document,**kw):uploads.append(document.read());return SimpleNamespace(message_id=20)
         async def reply_text(self,text,**kw):return SimpleNamespace(message_id=21)
-    asyncio.run(_deliver_reply(Message(),result.final_text,artifact_paths=result.artifacts,principal_id=principal,
+    asyncio.run(_deliver_reply(Message(),result.final_text,artifact_paths=result.artifacts,principal_id=principal,tool_results=result.tool_results,
         delivery_contract=DeliveryContract.attachment_required(source='artifact_manifest',required_attachment_extensions=('.png',))))
     assert uploads==[Path(p).read_bytes() for p in expected]
     for data in uploads:

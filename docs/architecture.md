@@ -1,5 +1,458 @@
 # Runtime architecture
 
+## Read this first: one job per stage
+
+Read this section before changing the pipeline. It lists who decides what. The
+rest of this file explains the details. The matching rules for reviewers are in the
+[ownership table](../AGENTS.md#mandatory-decision-ownership-for-every-workflow).
+
+| Stage | Its one job | Main owner | It must not |
+| --- | --- | --- | --- |
+| 1. Planner | Say what the answer needs: outcomes, limits, preferences | The primary model's plan, normalized in `request_outcomes.py` | Turn a preference into a requirement |
+| 1b. Plan reading | Correct or leave out one detail of a new plan that cannot be read, and note it in the log | `plan_repair.py` | Drop a goal or a search over one detail, guess a value with two meanings, or repair an action, a file or a saved job |
+| 2. Tool selection | Choose the permitted tools for that plan | `turn_context_policy.py` | Add requirements or answer the request |
+| 3. Execution | Run the chosen calls and record receipts | `agent_turn/execution.py` | Judge whether the answer is complete |
+| 4. Capture | Keep observed values with their IDs and sources | `retained_work_context.py`, `source_context_projection.py`, `research_evidence_nodes.py` | Guess a missing value or join records by title |
+| 5. Review | Match evidence to claims, and name what is still missing | `page_answer.py`, `item_values.py`, `research_item_review.py`, `agent_turn/completion.py` | Look anything up |
+| 6. Recovery | Send only the missing work back, within the budget | `agent_turn/discovery.py` for research, `agent_turn/recovery.py` for other work | Repeat finished work or start a second search path |
+| 7. Writer | Write one answer from the reviewed evidence | `agent_turn/writer.py`, `page_answer.py` for lists and plain questions, `llama_research_writer.py` for the turns named below | Call a model, run a tool or reopen research |
+| 8. Presentation | Format and deliver that answer the same way in every client | `research_presentation.py`, `response_sanitizer.py`, `messaging_adapters.py` | Read sources, start lookups or decide what is complete |
+
+`agent_turn/provider.py` makes the model calls. The writer only prepares the input
+and reads the reply.
+
+**Rules that are easy to break**
+
+- **One owner per decision.** If two places decide the same thing, delete one.
+  Later stages use the earlier result.
+- **One search path.** Only discovery starts lookups, in the normal search step. A
+  helper that finds, judges and attaches its own links is a second path.
+- **No reading while the answer is written**, with one exception. The lookups finish
+  or stop first. Only the extra link per item, described below, may finish beside the
+  writer. It can fill an empty link and nothing else. It never changes which items
+  are listed, a fact or the wording, and it never becomes evidence.
+- **IDs become links before formatting.** Citation resolution turns source IDs into
+  `(kind, url, unopened)` records. The formatter sees only those records. An ID
+  without a public link takes its brackets and commas with it.
+- **A link's opened state is decided once**, by `_publication_source_urls`.
+
+**Browser tasks**
+
+- `_browser_invocation` in `agent_turn/execution.py` settles the route once, before
+  the tool runs. The model proposes a mode and a step count. More than one step on an
+  address that the user or a completed read supplied means the browser worker. A page
+  the user is resuming keeps its own tab and controls.
+- `browser_task_read_preflight` in `browser_reads.py` owns the page read before the
+  worker. It is skipped if this request already read that page, or if a requested
+  screenshot goes straight to capture. It never starts the worker or picks the route.
+- The worker starts in the same call, after that read completes, if several steps were
+  planned. A failed read, a question waiting for the user or a cancellation returns
+  first. A supplied page that opens without readable text is the one exception: the
+  worker still opens it. Without a plan for several steps, the page read is returned and the model
+  decides what comes next.
+- `browser_use_adapter.py` follows the settled route. It never reads the step count or
+  changes the mode to pick another. It still refuses addresses nobody supplied and
+  pages outside the supplied sources, which is an access check. It links a detail to a
+  result only when the report or the captured lines show it.
+- `adaptive_browser.py` carries out the steps and reports what the page shows. It never
+  books, signs in or decides whether the whole request is complete.
+
+**Known exceptions, to be removed**
+
+- `request_outcomes.py` normalizes the plan, and also reviews evidence and formats
+  citations. The citation formatting belongs in `research_presentation.py`.
+- `_days_stated_once` in `research_presentation.py` decides that two fields state the
+  same date. That is a review decision. It is still needed when a plan asks for a date
+  both as its period and as a plain field, so move it, do not just delete it.
+- `agent_turn/receipts.py` calls the model to rewrite an answer that contains raw tool
+  output, and `agent_turn/images.py` repeats a failed image step itself.
+
+**Extra links per item**
+
+- The plan names the site and the kind of page, both from the user's own request or saved
+  preference. No kind of item, page or site is written into the code. A plan without such
+  a link starts no work.
+- `agent_turn/link_lookup.py` chooses the searches and pages, and
+  `read_pages_beside_writer` in `agent_turn/execution.py` reads them. All items share one
+  batch of searches and one of pages. They start when the answer form is all the model can
+  use, in any phase, so they never delay the pages the answer needs. If the model answers
+  while it could still read, they start when its answer is reviewed. All drafts of one answer
+  share `LookupRecord`: nothing is searched or opened twice, and optional links hold the answer
+  back for at most `LATE_SECONDS` in all. An item whose lookup did not finish stays with the
+  normal search. The wait after the answer is written has one short limit.
+- The writer's `item_links` decides whether a lookup may start. An answer that also used an
+  account never sends its details to a search page.
+- `link_matches` in `research_item_review.py` decides whether a page belongs to an item.
+  The page must be on the named site. Its title must be the item's name with the planned
+  word, and repeat a detail or the year.
+- A link on no particular site stays with the normal search, which reads the page before
+  using it. A title and a few common words cannot tell two items with one name apart. With a
+  search tool, the normal search also looks for a link if no lookup ran beside the writer.
+- An item without a match says so.
+
+**Dates, links and complete answers**
+
+- For a list of items, the writer gives a date as an ISO value beside its quote. `_PageDays` in
+  `page_answer.py` confirms it only if the page shows that day: in the quote, in the quote's row,
+  in the nearest date above it or just below it, or as the page's own date. The date below does not count where the days of a
+  programme head their times (`under_day_heading`). If the quote itself
+  gives another day, that decides. A day without a year means the nearest one, unless the page's title or
+  address names other years. A weekday or a word such as "today" counts only within six days
+  of the day the page was read, and a day number beside it has to agree. A time counts only if
+  the quoted row shows that hour.
+  When the quote says more than the first start, such as the place, a closing time, further shows or
+  "every 30 minutes", `_schedule_note` keeps the writer's words beside the confirmed day, for a period
+  as for a single day. A start that the quote confirms is shown in both. On a list page the item's own link can also give the day in its
+  address, such as /2026/12/26/, if the quote confirms the start time. Another item's date may stand between the quote and its heading.
+  When the writer gives a first and a last day around the requested one, `runs` decides. The quote
+  has to show the last day, alone or with a dash after the first. "Open daily" proves no day. A page that
+  treats the requested day apart right beside it (`notice_nearby`), or was written for an earlier year, leaves it open.
+  Usual opening hours prove no holiday. The planner names the holiday (`special_day` in `date_window`), and `usual_hours`
+  leaves a detail open unless the quote names the holiday or its date, or lists free times for that day. "Christmas" also
+  matches Christmas Eve, and "year's" both days around New Year. The planner must answer it for every window, with null
+  for an ordinary day. A plan that still omits it is read, and then only the writer's rules apply. `_hours_shown_once` lets
+  several details with the same open hours show them once, beside their own place, with the name of the holiday. A line with any
+  other word, number or sign besides the item's own name stays, because it can be a closing notice.
+  The page's own publication or creation date confirms no event, even if the quote is that date.
+- The choices of a form prove nothing about opening hours or free places. For an opening-hours detail, `_menu_times` drops a fact
+  whose time the page writes only in a long, even run of times. If the quoted hours name their weekdays and leave the requested day out,
+  `hours_of_other_days` shows those hours instead of the writer's claim, and the item is no confirmed pick.
+- The planner names the answer's language once (`answer_language` of an outcome): that of the person's message, or the one that they or their saved settings ask for. It covers page answers only.
+  `language_rule` in `page_answer.py` hands that name to the writer, which never works it out from the pages. An answer in English gets no label translations.
+- A quote may leave out one entry of a list in the same line, if the next entry has the same form.
+  `shortened_lists` accepts nothing else that is missing without dots, and only the kept entry counts.
+- `research_page_dates.py` reads the dates that a page declares in its structured data: the
+  start of its one event, or its own publication date.
+- A followed link often adds a query, such as `?aff=search`, that the event's own address
+  leaves out. `followed_page_event` in `page_metadata.py` then finds the one named event at
+  the address without the query. The query can also pick another item, so the capture keeps
+  it as `followed_event`, apart from `structured_metadata`. `_available_observation` issues
+  no reference to it, and only `PageClock` reads it. It counts for an item of that name,
+  unless the page's title or address shows only other years.
+- Everything else stays unconfirmed. Never add word lists or rules for one kind of page. Save
+  more structured dates instead.
+- `article_publication_date` in `page_metadata.py` reads an opened article's own date, also
+  from blocks over the markup limit. The entity must name the opened page and no other, and
+  all values must agree. The capture keeps it as `article_published_at`, apart from
+  `structured_metadata`, which also holds other entities' dates. It is not page content,
+  `_available_observation` issues no reference to it, and `published_day` uses it only for a
+  publication field of that article. Near midnight the declared day and the reader's day can
+  differ, and then a displayed day stays unconfirmed. An age such as "2 hours ago" is
+  compared as an instant and gives the reader's day, except for a midnight stamp.
+- Opening hours are shown as the page writes them, with their quote. If the page writes one of the
+  asked days, or a run of days around it, right beside those hours but not in the quote, the hours
+  stay unconfirmed, because that is how closures are shown. No rule in code reads the word for it.
+- `_own_link` in `page_answer.py` decides which submitted link belongs to an item: its label,
+  page title or address has to name the item. Search pages are never an item's link. After every
+  decision about an item, `with_listed_provider_link` in `research_item_review.py` fills a
+  preferred link that is still empty, for display only, with the link that capture recorded for
+  the item's own entry, when it leads to a service named in the words that asked for that link.
+  A preferred link with one planned site, such as a trailer, belongs to the link lookup instead.
+  When the plan gives the site's own search address (`site_search`, checked by `_searches_site`),
+  the lookup asks it beside the search engine, and the first page that fits wins.
+- The reader is told that a listing's link was not opened only if no completed read in this
+  request opened that page.
+- The planner's `requested_details` ties each thing the user asked for to a field in the
+  same call. `_requested_detail_fields` adds a required field for one that the plan left
+  out, and only when its quote is in the request. It matches fields by ID or label.
+- The planner's `requested_kind` names the kind of item the user asked for, such as films
+  and not series. `_requested_kind_fields` keeps it only when its words are in the request.
+  A page that states another kind excludes the item (`contradiction_excludes`). A page that
+  states no kind leaves the item in the list. This is Nullion's own check, so it is never reported as an open detail.
+- The planner's `named_sources` lists two or more services or sites the user named.
+  `sources_without_items` in `research_item_review.py` compares them with the shown items,
+  and `render_research_items` names each one that no shown item came from. It speaks
+  only when every shown item of that list states a named source as a whole value or is on its
+  site. Any word of a source's name in any shown item keeps it silent about that source.
+- `named_sources_of` in `evidence_alignment.py` alone decides which named source a page is
+  from or about: by its address, else its title, else most rows of its list. Other page text
+  never counts. It never removes a page or a fact.
+  `_named_sources_in_turn` in `agent_turn/discovery.py` lets the named sources take turns in
+  the next reads, the one with the fewest pages read first. The writer is told to look for
+  picks from each named source.
+- A link that the user's saved preferences ask for is one field, even when the planner also
+  lists it in `saved_links`. `_saved_link_fields` moves the site and title word to the planned
+  field. Both must be in the request or in the saved text. When the plan names no site and
+  word, `link_lookup` does not start.
+- `link_lookup.py` looks for such a link for every item that has a year or a detail to compare,
+  such as the named service it was found on (`named_sources_of`). The site's own name proves
+  nothing, and two items with one name need the year. Searches on the site itself run side by side,
+  within one limit for the whole program (`_OWN_SEARCH_PLACES`). A heading in the site's own results counts without opening the page, when its
+  whole title passes `link_matches`. A search engine's result is always opened.
+- A `one_item` field is a single pick, such as the best one. `reviewed_selection` calls a
+  list complete only when exactly one item has it. It never removes the other items. The
+  newest submission owns the pick, so `_release_moved_picks` clears it from earlier items.
+- `reviewed_gaps` counts the shown items that lack a requested detail, for every kind of list, and `render_research_items`
+  says it in one line below them. The general judgment about an item, a `synthesis` as the plan's first field, is named only if no item has it. A compared item names its own open details instead (`with_open_details`).
+- `render_research_items` lays out every list, for all clients: a headline, then for each item
+  its name, a lead sentence, its details as labelled bullets and its own links on a last line.
+  A detail that the page does not settle stays in its row and says so. The lists of open details
+  leave out only what the built rows name for every item. Merged passages keep all their labels
+  and links. A source or a statement stands below the list only when all items share it. Clients turn this Markdown into their own
+  form: Slack bullets in `slack_app.py`, plain text on a terminal in `cli.py`. Piped command
+  line output stays Markdown.
+- An item's rows keep the order of the plan, so an open detail is not moved below confirmed ones.
+  What a page says about the requested kind (`requested_kind`) shows only if it says more than the kind itself, and has a label only while it is open.
+- `format_readable_date` in `preferences.py` writes dates in answers: "Sat, Dec 26" within half a year, otherwise
+  "Jun 4, 2019". A date format that the person chose stays, and answers in other languages keep numbers.
+  `build_preferences_prompt` gives the model the same rule for the dates it writes itself, also in tables. Data keeps YYYY-MM-DD. A date
+  that every item of a list gives alike stands above the list, once (`_shared_days`).
+- One action on several objects names them in `objects` and `not_done` of its receipt. `_format_action_receipt`
+  writes a headline and the names. Internal codes stay in the tool output for the model.
+- `present_cron_inventory` answers how many tasks there are and how many are on, then lists the names with their
+  schedule. `schedule_for_list` leaves out the reader's own time zone and a schedule that has no words.
+- The writer gives the headline, in `HEADLINE_FIELD`. It names the question and states no result.
+  `answer_headline` in `agent_turn/state.py` leaves it out of a job's message, which has its own
+  title. `usable_headline` refuses one with a web address or more than 90
+  characters. A list without a usable headline gets the plain one from `RESEARCH_LABELS`. A written
+  answer has one only if the writer gave it. The emoji in front follows the saved emoji setting.
+- `finish_chat_reply` in `chat_text.py` gives every finished chat reply the emoji of its kind, also a short one
+  without a headline. `run_platform_chat_request` calls it once for all clients, with the kind that `reply_kind`
+  reads from the turn's receipts. Texts that a client sends itself, such as after an approval, call it where they
+  are written. A reply that has an emoji already keeps it. Off adds none, Minimal marks only success, warnings and
+  errors (titles of reports and jobs keep theirs), Standard also marks known kinds such as mail or a scheduled job, and Expressive marks every reply.
+- `research_citation_catalog` offers the writer at most 16 opened pages. Pages the user named
+  and pages already cited come first, and the newest others fill the rest.
+- `_mark_unsourced_outcomes` records a citation that leads to no public source. The answer
+  and its evidence stay, and `research_outcomes_supported` does not call it complete.
+
+**When an answer stops improving**
+
+- `_second_round` in `agent_turn/discovery.py` is the only place that decides this. A list is
+  full when every requested item is found and no other required work is pending. A full list
+  gets at most one more round: a second look at the captured text, one planned lookup and
+  the rewrite. `second_round_step` records how far the round has got.
+- That round lasts at most `SECOND_ROUND_SECONDS`, kept in `research_budget.py`. When it ends,
+  the answer that was already checked is sent, with what isn't confirmed. A saved run keeps
+  the time it has used. Approving more research starts a new allowance. A read that is
+  already running can finish after the limit, but what it found is not added.
+- No round starts if every missing detail already has a partial answer from its page. The
+  item's saved wording without a confirmed value shows that, not the diagnostic counts.
+- A list that is still missing items isn't limited by this rule, only by the call limits.
+- `reusable_text_pages` in `browser_reads.py` knows a page by the address asked for and by the
+  address it landed on, so a redirect doesn't open the page again. A direct read of that
+  address, even a failed one, always wins.
+- A money amount or a rating counts for an item only if the page shows it with that item.
+  `Values` in `item_values.py` alone decides that, once per page, from where the names stand on it:
+  links, and the names of all submitted items. In a table with one column per item the column decides. The full name goes before a shorter one, so a
+  base model never lends its price to another version. On the item's own page the first price and the first
+  rating under its name are its own. Currencies are compared too. A price worked out from two quoted ones,
+  such as "$4 more", is allowed. What happens in doubt is said below.
+- The items can be places that offer the same thing, such as stores, airlines or booking sites. Then the price stands
+  beside the thing, not beside the place. The writer names that thing as the page writes it (`of` in `PageFact`), and `is_site_of`
+  tells from the site's address or title whether the page is that place's own. The same `Values` rules then apply to the
+  thing's name. The reader sees that name beside the first price, so a different model or a used one is never hidden.
+- The main text of a page writes a table without its columns. If the table itself gives the thing another price in its own
+  column, `denies` refuses the neighbor's price in the main text too. A quote can take a former price or a saving together
+  with the price beside them, if the saving taken from the former price is just that price (`former`).
+- `_ItemCheck.prove` in `page_answer.py` alone decides between three cases:
+  - Proven: the fact is shown.
+  - Unclear: the page gives it, but not whose it is, for example because a menu entry or the venue's link stands between
+    the name and the price. It becomes a partial fact (`unclear`), so it is shown with the mark for unconfirmed facts and
+    settles nothing. It never completes a list, meets a condition or triggers an alert.
+  - Refused: it isn't on the page, or the page gives it to something else (`Values.undecided`): another submitted item, a
+    table column, a link in the same part of the site as the items, or a link to another site. An item with a price of
+    its own on the page takes no other one. The item then names the detail as not confirmed (`refused`).
+    A proven time isn't named when only a price beside it was refused.
+  A fact with a price and a rating is refused if one of the two is.
+- An item whose time isn't proven stays in the list with that detail named, also when the list is already full.
+  A full list leaves out only a bare link without any fact, and an item whose own passage writes nothing but days
+  outside the requested period (`other_day`).
+- A bare amount with a lower price right beside it keeps the page's own words, such as "Was $150" (`_named_price`).
+
+**Agreed, not built yet**
+
+- **Overlapping reads.** Pages open when the first searches return, finished pages are
+  prepared while others load, and reading stops once the question is covered.
+- **Reusing a browser route** that worked before on the same site.
+
+`tests/test_architecture_rules.py` checks these rules in about two seconds and lists each
+exception by name. Remove an exception from that list when you fix it. Never add one
+without changing this section.
+
+## Detail files
+
+This file holds the core rules. The details live beside it:
+
+- [Browser](architecture-browser.md): sessions, page reads, controls and tracking
+- [Files](architecture-files.md): artifact and source completion
+- [Reports](architecture-reports.md): scheduled reports and their presentation
+- [Recovery](architecture-recovery.md): saved progress, retries and failure facts
+- [Code map](architecture-code-map.md): which file owns what
+
+## Research action selection
+
+Follow the [mandatory research handoffs](../AGENTS.md#mandatory-research-handoffs)
+for fresh and resumed turns. Planning defines requirements. Capture supplies
+records to the writer. The graph selects an authorized proposal once and returns
+actual receipts to capture. Keep attempted queries separate from missing results.
+Completion records fulfillment independently of partial delivery.
+
+For a fresh public read plan, the initial scope call supplies independent
+queries or public pages. Lists, single facts and source links all take this
+route. Extended research without a list keeps its own rounds. When the answer
+appears only after the user's own values are set on a site, the plan requires
+`browser_run_task` instead, and this route stays out. Discovery binds the planned tool call IDs and keeps
+ownership through source and detail batches. Browser-only queries use the
+configured engine order. A query goes to the next engine when its engine found nothing or
+too few of its opened results could be read: half or fewer for a list, none for a question without a list, or only one if no backup page is left. That repeated search and the plan's backup
+pages run beside the detail links already found while the read limit has room for both. An approval, denial or source restriction
+never grants permission to switch providers. Keep partial captures and finish
+with one answer from the available evidence. An unsuccessful receipt ends
+that attempt without establishing a fact or inviting another model plan.
+
+The same discovery transition routes the receipts of interactive, mixed and
+resumed work according to their existing permissions and outstanding actions.
+A retained plan alone does not prolong research.
+
+A single page keeps the reading tools open, because it can be a directory. If the
+model ends its turn there without having been offered the submission, the next
+step offers it (`_ended_before_submitting` in `agent_turn/reply.py`). Page
+controls use the same state. The offer stays open while the model inspects that
+evidence, and ending the turn again is then final. A click or a new read brings the
+reading tools back, because it can change the facts. It adds model calls only
+where the reply would otherwise be empty.
+
+Publication and follow-up tools share Pydantic schema definitions. Each round
+supplies the available IDs. Evidence resolution uses the admitted node and
+record offsets before aligning free text. Item review owns source selection
+and counts eligibility separately from completed and visible rows.
+
+For synthetic API fixtures, `tests.writer_rounds` snapshots the writer arguments
+and structured model response in memory before history reduction. Its replay
+uses a mock provider and compares the offered request and publication. For
+live recordings, `python -m tests.replay_research research-*.json` grades the
+saved reply and estimates the evidence available from retained history.
+Candidate positions refer to one round only. They are never retry identities.
+Shortened history cannot recover the original model decision.
+
+### Evidence and retry ownership
+
+The writer sees the executable lookup choices for the current scope. A browser
+read and a text search are different operations. A previous read does not
+imply that the planner has seen the remaining field IDs. The graph offers
+those IDs before spending more reads on unrelated links. A retry must
+preserve every supported sibling and its citation.
+
+Capture assigns observations to a specific page capture and control or text
+selection. The public packet can show a host and evidence ID while the
+receipt retains the exact destination. A larger sibling may be omitted from
+a bounded packet with its invocation ID available for inspection. Dates on
+different records cannot supply one another's year. A date range must own
+the cited calendar section or come from the cited page's calendar metadata.
+
+A listing can date its own linked records. When one listing already names
+enough records inside the requested window, discovery follows only the links
+captured in those records' own rows and sections. A request with a second
+outcome keeps every link. `dated_listing_records` only orders reads. It never confirms a date.
+
+For an open shortlist, the sort order of an event belongs on the field that
+holds its period, so the writer states and cites that date once. The renderer
+also shows a period and a plain date from the same cited cell as one line, unless
+the plain text says anything beyond the day.
+
+Every step of a chat uses the saved model. The first step can use a lighter
+reasoning effort. So does the closed form of an itemized answer, where
+long reasoning can otherwise use up the writing window.
+
+A read can lose its page to a redirect or reload. The read waits for the new
+document under one shared limit. It never repeats a failed script on the same
+document or requests the page again. A page counts as ready when a rendered region
+has content, so the hidden error text of a forwarding page never does. When a blank
+page forwards by script only at the end of the wait, the page it leads to gets half
+of that wait once more.
+
+Read-only public workers can share a browser through individually leased
+tabs. Interactive workers and profile maintenance require exclusive access.
+An independent batch of public text pages can open up to five tabs, and at most
+two for one site. A search engine's result link counts toward the site displayed
+with that result, or toward the engine if none is displayed.
+The number of results opened for a list of several picks counts sites the same way
+(`_itemized_search_result_read`).
+Retries reuse successful mail records by request scope, mailbox binding and
+message ID. The reused entry points to the original invocation and field.
+Completion decides outstanding reads. Presentation renders the reviewed
+report and must never replace it with an earlier failure or a search preview.
+
+## Handoffs between stages
+
+These are ownership boundaries. A simple reply can skip tools entirely.
+A complete review proceeds directly to writing. A partial review can send
+one missing field back for more work while keeping every supported field.
+A failed delivery retries delivery with the original artifact and receipt.
+No stage needs an extra model call solely to enforce this structure.
+
+The [mandatory ownership table](../AGENTS.md#mandatory-decision-ownership-for-every-workflow)
+defines the handoff for each stage. For a shortlist, the request contract
+distinguishes inclusion conditions, required details, and preferences.
+A reviewed item carries the applicable fields, supported facts, and missing
+details. Discovery, the writer, and presentation consume that review.
+A retry uses a plan revision and the original capture IDs. A changed
+display name cannot move a fact to another record. If the original proof
+is unavailable, preserve the supported siblings and leave the gap open.
+
+### Answers from whole pages
+
+`page_answer.py` owns the one writing call for a list or a plain question and the check of its reply.
+
+1. `PageEvidence` numbers the pages that were read, in reading order, and gives the writer their
+   text: up to 60,000 characters a page and 360,000 in all, with links. If they don't fit, every page
+   keeps its beginning and the pages that fit the question best get the rest. Search result pages come last. A cut page shows its beginning and the passages that the reader marked
+   as relevant. A page opened through two links is shown once. The oldest page comes first, so a later call repeats the same beginning
+   and can reuse the provider's cache. A page that was cut says so and names the place to inspect.
+2. `items_schema` is a small form: a name, links by page or link number, and facts. Each fact has
+   the planned field, the text for the reader, the page number and an exact quote. The writer
+   never handles evidence IDs.
+3. `answer_items` checks each fact on its own: the quote is on that page, a money amount belongs
+   to the item, a date is one the page shows. Words under the line of another submitted item belong to that
+   item (`under_another_name`), but only when the page clearly gives each of them a part of its own. So does the row
+   that starts with another item's name, if this item has a row of the same form (`in_another_row`). It then creates the native evidence reference
+   from the page and the offset of the quote. A fact that fails is left out or shown as not
+   confirmed, and the item keeps its other facts. Capture IDs, never names or addresses, identify pages.
+
+A plain question uses `prepare_prose`: the answer as Markdown with marks such as `[P3]`, and for each
+outcome the page and quote that prove it. If the text opens with a headline too, `_one_headline` keeps one, with the fuller wording.
+Unless suggestions are turned off, the form requires a question with options (`follow_up_field`, the same menu as below a list), also
+for a short or partial answer. An answer without one is still delivered, and `writer_follow_up` in the timing record says what became of it.
+A reply from pages read earlier in the conversation has no form, so its instructions ask for the menu (`_ask_for_next_questions`).
+Only these options are numbered then, so a number as a reply means one of them. The runtime turns the marks into source links. If a quote is
+not on its page, that outcome stays open. The answer is still delivered, with one line that says so. A price in the answer
+that no page shows is named. The writer names an open part in its answer
+and copies that sentence into `still_open`. If the answer lacks it, `_prose_reply` adds it. Only required outcomes count. `writer.prose_pages` turns this on. The older packet of excerpts and
+`llama_research_writer.py` remain for turns that read no page, scheduled reports, file deliveries,
+required actions, and answers bound to sections of given addresses.
+
+`request_outcomes` merges, selects and renders a list as before. Nothing in this step calls a
+model, reads category names or decides whether to look further.
+
+`reviewed_selection` owns ranking coverage per outcome and field. Discovery and
+acceptance must consume the same decision. Missing preferences may guide a
+bounded lookup and must never become new eligibility requirements.
+
+When every item is complete and only a wanted extra is missing, `_itemized_preference_node`
+in `agent_turn/discovery.py` decides once whether to look further. With a search tool it runs
+one search. With only the page reader it opens the pages behind captured links whose whole
+text is the item's title, one page per item, and only for a missing fact: a date the list
+is ordered by, or the requested kind. When too few items have a date to order the list,
+every item without one is looked for in that one batch. No model call chooses those pages, so a label that only mentions the item is never opened. If no unread page
+fits, the answer is sent as it is. On this route a missing wanted link gets no second round:
+`link_lookup` already looked for a link on a named site, and any other missing link is named
+as not confirmed. That lookup does not run for scheduled jobs, file deliveries, answers that
+read an account, requests limited to supplied pages or listed items, the ask-for-everything
+mode, or a request that reached its call limit. A missing wanted link stays unconfirmed there.
+
+A phrase lookup in a saved page is owned by `inspect_review_evidence` in
+`workflow_reasoning.py`. It prefers a place whose following text was not shown yet, then a
+place where the phrase stands alone on its line, which is usually the item's own entry.
+`other_match_offsets` lists the remaining places. Neighbouring windows may overlap. A
+lookup is shortened to the text around the name only when one earlier window in the same answer
+already holds the whole entry, so a line split over two windows is sent again in full.
+
+A receipt establishes what ran. A claim establishes what the source supports.
+An upload acknowledgement establishes what reached the destination. These
+are separate decisions. Changing one must not cause the others to run again
+unless their inputs also changed.
+
 ## One assistant across every client
 
 All clients use one execution pipeline and one presentation layer. A request
@@ -15,6 +468,14 @@ cancellation, task state and final outcome selection. A client cannot substitute
 its own strategy prompt, execution loop or fallback agent. Required execution
 policy belongs at the shared runtime boundary with typed evidence; advice in a
 tool description alone does not enforce it.
+
+`users.member_principal` is the one place that decides whose work a chat, a
+scheduled job or a background run is. Permissions belong to that person. A
+member's files stay in their own workspace, and everything else needs the
+admin's decision, which applies to that member only. Shared web access and the
+admin's own limits apply to everyone. An inactive or unknown identity has no
+access and never becomes the admin. `member_approvals` sends a member's request
+to the admin and returns the result to the member.
 
 Workspace history and durable-memory reads remain directly visible native tools,
 including when Code Mode is enabled. They are also available inside Code Mode
@@ -93,6 +554,13 @@ the outgoing message. If a source is outside reviewed file access, review its
 read permission before preparing the send approval. A legacy draft with files
 and no review digest requires a fresh draft.
 
+A terminal approval covers one exact command and its network setting, as shown on
+the card. `runtime.py` applies that setting before the review, and a different
+setting asks again. Cards and stored contexts hide secrets, so
+`reviewed_arguments.py` keeps a salted fingerprint of the full arguments. A
+continuation runs the original text or refuses. It never runs the masked copy, and
+an older masked approval without a fingerprint must be asked for again.
+
 Approval continuation uses the saved action or the exact suspended program.
 When a foreground graph pauses for an approval, the same runtime process can
 hold its request-owned browser tabs for the bounded approval wait. Approved
@@ -154,6 +622,22 @@ not load the interpreter or add a model call.
 Standard research defaults to 16 model calls and 48 research tool calls. The
 model can choose Extended for dependent source steps or independent live checks
 across required targets. Extended and Exhaustive scale the Standard call limits.
+An action that was only partly done keeps a completed receipt with `not_done` rows, and its
+goal is recorded as blocked with those rows, unless a later step finished them. A goal that
+is opened again for this carries the reason in `reopened_because`.
+One request also has a total, `QUESTION_LIMITS` in `research_budget.py`: 22 model
+calls, 700,000 model tokens and 300 seconds of model time, scaled by effort and by an
+approved extension. A request without research gets the same. Past any of them research ends.
+If something required is still open, Doctor shows the answer so far with Continue and Stop.
+Continue allows one more portion of the same size, counted from what was used so far
+(`research_continued_from_*`). It uses the saved results, and nothing runs until it is chosen. The next limit asks again. A request that ended
+because it went in circles gets no Continue. Scheduled jobs keep their own choices.
+Only the final answer is left, with no tools and at most two attempts. A file or action
+that is still required keeps its local tools within the writing limits. Time spent on pages and scheduled jobs are not counted.
+Model calls inside a browser tool (`count_browser_model_call`) are recorded as their own stage and appear in the
+reply's token total, but do not count toward this limit: the browser has its own limits. A second
+tool request in a row that adds no tool, goal change, status or evidence gets one correction,
+and then the request ends with an answer.
 Foreground research that reaches a call limit can pause when
 the primary agent has declared a required fact that is still pending and a
 source tool remains available. Doctor presents the retained findings and the
@@ -201,6 +685,16 @@ not claim full user-request completion. Pending required controls and rejected
 observations still prevent termination. The parent retains responsibility for
 coverage and any further source work; the child does not need another model turn
 just to issue a redundant `done` action.
+
+### Changing the model
+
+`live_model.py` owns the connection of a running Nullion. Settings and `/model` first check that the new
+provider's key or sign-in works for building a client (`cannot_use`, no model call). If not, nothing is saved and the
+old model stays. A choice is saved in both the encrypted credentials and the settings file, and the previous provider's
+key is kept under its own name (`keep_active_key`). The ChatGPT sign-in is never written to the settings file (`key_variables`). The messaging service compares its configuration before each message, and
+the web app compares the settings file before each question, job and settings view (`SavedModelWatch`, one file check when nothing changed).
+So a choice made in one place answers the next question everywhere, and nothing needs a restart. A running question, its tools and its
+helpers keep the connection it started with (`keep_model_while_running`).
 
 ## Primary-agent completion
 
@@ -274,6 +768,15 @@ Requested source-file delivery uses validated structured scope and current file
 descriptors, not an extra AI plan.
 Conditional alert matching remains the task's business logic; it is not a
 quality-review pass and continues to distinguish a negative check from failure.
+A check of public sources may send one proven match while another finding is open.
+A check of mail may do so only when every finding has its proof and some messages
+could not be read. The message then names what was not checked. An open finding is
+never sent as a match, and unread mail never ends as "nothing found".
+
+A scheduled job may do 128 lookups in a run, unless `NULLION_RESEARCH_TOOL_CALLS` is set.
+Once its lookups are used up, the next step is the answer, unless a file or an
+action is still required. That step sees the key lines of every mail the job read, can
+report up to 64 findings and names what was not read.
 
 Web terminal history saves carry a typed terminal-reply kind and runtime turn
 identity. Runtime import and browser persistence reconcile that one logical reply
@@ -336,9 +839,16 @@ amendment. A status question does not authorize changing a saved job. A short
 cancellation can use the recent verified job receipt; ambiguous candidates need
 clarification rather than a guessed deletion.
 
+A message that this relationship check finds separate starts fresh. Its request gets the person's own earlier messages as
+background, but none of Nullion's earlier answers and no picks by number (`_starts_a_new_request`).
+
 Unquoted, vague follow-ups do not amend the only running request by default.
 The shared admission graph uses its existing structured relationship decision
 to ask which request is meant, with numbered running/recent request choices.
+A bare continuation links to the last request without asking when nothing is
+running, one request fits, and its receipts prove it only read or changed
+nothing. A request that sent, booked, or may have changed anything still asks.
+The link adds context. It never repeats an action or counts as an approval.
 No cancellation token or publication gate is revoked until the user selects a
 validated target. Choices retain the original message, survive restart, expire,
 and cannot cross conversations, resets or explicit replies to another message.
@@ -382,256 +892,6 @@ the deadline. Snapshot/structured conditions re-arm against the previous check,
 while record-based monitors retain durable identity deduplication. Explicit and
 legacy one-shot jobs retain their first-match behavior. Expiration renewal and
 three-failure pauses remain independent of match delivery.
-
-## Browser state
-
-Shared CDP recovery matches native target identities, never URLs, and preserves
-task ownership across transport replacement. A missing original target requires
-explicit recovery instead of adopting another user's tab. Resolved local-browser
-connections cannot fall back to an unrelated environment CDP endpoint.
-Native controls and the Stagehand worker retain target ownership across browser
-operations. A worker attached to the managed browser borrows the session and
-its sign-in state. Cleanup releases task-owned targets and leaves unrelated
-tabs and the browser profile in place.
-
-The terminal preparation phase says "Preparing your response" for text and file
-results alike. A phase name inherited from artifact preparation does not prove
-that this request produced a file. Actual producer operations may still show
-file-specific progress from their registered metadata.
-
-Foreground progress uses one request-local fact collector in the shared chat
-pipeline. Only typed phase transitions, registered tool receipts and validated
-native batch counts update it. It never parses prompts/source prose, generates
-percentages, or claims that a completed read means the whole request is done.
-The collector builds the existing `UserMessage` contract and uses its shared
-presentation preferences. Web replaces its status area; messaging adapters edit
-one delayed, coalesced notice. Stop updates when the result is ready and remove
-the notice when delivery completes, keeping existing progress visible during uploads.
-Web's HTTP transport polls only the current request's in-memory snapshot; it
-does not resubmit work, load the dashboard or repeat execution. WebSocket
-progress and these snapshots receive the same shared content. Verbose
-tool logs remain optional. Fast replies need no extra notice, progress delivery
-cannot block final delivery, and cancellation/supersession closes the publisher.
-The initial working notice says: "Working on your request. Feel free to send
-other tasks — I can handle multiple at once." Later updates replace it with
-the current progress facts.
-The executing tool registry supplies lifecycle metadata before optional verbose
-activity suppression. Dynamically scoped history and runtime-owned inspection
-tools therefore update the same notice without exposing private results or
-depending on a client's base registry. This adds no inference calls.
-Native approval identifiers and approval-required state take precedence over a
-generic denied status when presenting a tool's waiting state. Planner cards obey
-their own saved setting; verbose controls activity details independently.
-Coalesced activity edits publish the latest state under the per-group delivery
-lock, retain a trailing update, and retire pending updates when the group ends.
-Long planner cards retain their complete canonical content and split only at the
-transport boundary. A request-local multipart ledger edits confirmed message
-handles, appends missing parts, and removes only confirmed task-owned surplus
-parts. An uncertain append is retained without automatic resend. Every operation
-checks that its publishing group remains open; terminal delivery is independent
-of status delivery and prevents further parts from being appended.
-Web transport failures and approval transitions retire only their owning turn,
-preserving progress and watchdogs for other concurrent requests.
-History lookup selects chat/reset event types before copying runtime payloads,
-preserving workspace and reset rules while excluding unrelated timing receipts.
-Retained inspection descriptors union overlapping ranges of the same unchanged
-owned source; fresh visible ranges are subtracted from carryover. Shorter
-subsequent reads cannot erase earlier coverage, and duplicate excerpts do not
-consume the budget needed for unique facts. Gaps and changed sources remain
-unverified and require their own reads.
-Retired-review cleanup discards verdicts but preserves validated source-window
-descriptors. Their content is always rebuilt from the current request-owned
-receipt and fingerprint; no old quality decision or copied fact is restored.
-Adaptive browser counters update the same notice with observed pages/findings
-without inventing a total or exposing captured source prose.
-The shared notice publisher checks request publication ownership before queued
-sends or edits, so revoked requests cannot publish stale updates. Approval waits
-remain distinct from denials in the lifecycle projection.
-Its delay starts when shared execution accepts the request, before memory and
-context preparation, so cold preparation does not postpone feedback. Telegram
-mirrors secondary chat history outside its event loop and bounds terminal-reply
-lookups to recent indexed turns. History mirroring cannot block typing refreshes
-or the completed answer; final network acknowledgements precede typing shutdown.
-Telegram typing refreshes retry transient failures; background refreshes reuse
-one connection pool for their active lifetime. Confirmed delivery stops typing
-before post-delivery persistence cleanup.
-The first Telegram typing signal starts before attachment processing and
-admission, while the separate progress notice retains its fast-turn delay.
-Publishing the terminal result releases active-turn ownership and dependency
-waiters before history cleanup finishes. Cancellation of one waiting successor
-cannot cancel its predecessor. Admission uses only genuinely active requests
-plus the current conversation family; older conversations remain recallable
-without becoming an indiscriminate clarification menu. The existing semantic
-decision receives bounded result/tool context and can filter plausible targets.
-Numbered replies to one current option group bind that group without another
-concurrent relationship inference.
-Explicit delivery of an existing source artifact uses its native descriptor
-format when the validated scope omits an extension. Only selected, completed
-source producers qualify; excluded formats and incidental research captures
-remain excluded. The same contract feeds Web downloads and messaging uploads.
-
-Public research uses one stopping rule across API search, browser-only reads,
-Code Mode and delegated tasks: resolve material requirements of the current
-request, then deliver. A positive shortlist does not require exhaustive source
-discovery. Optional background and media do not block delivery unless required
-by the current request or an applicable durable preference. An explicit complete
-inventory, comparison or broad negative conclusion retains its required coverage.
-This uses the existing primary model and typed source receipts, without another
-classifier call or a fixed page quota.
-
-That stopping guidance is backed by a request-owned research allowance shared
-across the primary LangGraph loop, Code Mode's native calls, common recovery,
-approval continuation, scheduled reports and Deep Agents. The primary's existing
-validated scope selects `research_effort` (`standard`, `extended`, `exhaustive`)
-and optional material `research_questions`; no prompt keyword classifier or
-additional ordinary-chat model call selects a policy. Standard defaults are 48
-native read units and 16 research model attempts. Extended and exhaustive
-allow twice and four times that work. Independently batched reads count their
-items before admission. Scope widening and retrying programs preserve spent
-work. Individual source and model attempts use their registered timeouts.
-After the final research answer pass, an unresolved required source tool that
-is closed by the research allowance stays incomplete. Delivery preserves the
-primary's authored findings and native limitation without retrying that tool.
-
-At exhaustion, both model visibility and the native boundary close external
-research. The primary retains exact source receipts, local inspection and
-requested production/actions, and composes findings with explicit unresolved
-facts. Writing has a separate 60-second/eight-call allowance; native local or
-action waits do not spend composition time, and completed productive writes
-renew only composition, never research. Artifact-capable model calls retain their
-registered generation timeout. A structured non-source tool selection keeps
-generation time out of the composition window.
-Artifact focusing alone never certifies that required source work is complete.
-Fixed-tool scheduled/delegated workflows expose the same scope control for
-declaring effort, while retaining exactly their existing tool permissions.
-Actual provider attempts and native calls are bounded, including a
-provider that ignores its timeout argument. Spent counters survive continuation
-without counting time waiting for the user's consent. `conversation.research_budget`
-records the phase, effort, reason, usage and limits without raw source payloads.
-
-Adapter-declared same-request snapshots reuse exact observations with origin
-invocation metadata. Writes, declared observation-changing navigation, and an
-explicit `research_refresh` invalidate snapshots; failures are never cached.
-Principal, adapter identity and declared context bindings isolate reuse. Code
-Mode supports `output_fields` JSON pointers into a final value and a bounded
-research projection (16,000 characters per typed source bundle, capped at
-48,000; other programs retain an 8,000-character ceiling), while exact native
-records and inspector-only windows stay
-available. The corresponding `NULLION_RESEARCH_*` environment settings tune the
-allowances without changing ordinary chat behavior.
-
-Native page batches enter the same discovery/observation ledger as individual
-reads. Successful page outcomes observe their containing pages; outbound links
-remain candidates, and failed reads prove no observation. The model checkpoint
-shares repeated invocation-id sets losslessly, keeping exact URLs and receipt
-identities while avoiding repeated large indexes. Code Mode model projections
-are bounded separately from artifact payloads; archival compaction retains the
-typed projection rather than reintroducing entire raw source collections.
-Original outputs and VM values remain intact and inspectable. Invalid local
-inspection pointers return request-owned keys and correction metadata, so a
-projection pointer error can be repaired without repeating external research.
-Scheduled report-writer errors record their typed cause and phase without
-source bodies or credentials. Writer timeouts retain the shared deadline and
-have a distinct user-facing cause. A delivered failure notice cannot become a
-retained partial report or a successful scheduled-run outcome; previously
-grounded partial findings and verified artifacts retain their existing receipts.
-Account-summary recovery uses all current-request sources and preserves their
-dated facts. It distinguishes reporting what a source says from certifying live
-account status, without imposing a new account-status audit on every summary.
-Presentation never selects a preferred source family from substring overlap
-with subjects, senders or event titles. A combined, paraphrased account answer
-remains authored content; raw-payload and copied-body protection apply separately.
-
-Release availability is shared by the Web update button and messaging notices.
-Active Telegram, Slack and Discord adapters check in the background, beginning
-30 seconds after startup. A SQLite cache and cross-process lease share one
-release lookup per hour; an installed HEAD change invalidates that cache. The
-target is the same released tag used by `/update`, never unreleased `main`
-commits or a downgrade from a development candidate. No chat turn waits for a
-release fetch or invokes a model to decide whether to show a notice.
-
-Each configured operator destination receives one notice per available release,
-with its native update command (`/nullion update` on Slack). Content uses the
-shared `UserMessage` contract. SQLite claims are committed before transport and
-survive checkpoints and restarts. Confirmed or uncertain deliveries are never
-replayed; only failures known to precede acceptance can retry. The adapters own
-escaping and native transport, while shared code owns availability and dedupe.
-Notices never install an update automatically.
-
-Ordinary turns expose registered public search and page-batch READ tools beside
-the existing cheap read defaults, including later turns with saved history.
-Their presence does not execute them, load connector inventories, or add a scope
-classifier. Account, outbound-network and approval boundaries still apply at
-invocation. Explicit independent search batches run at most two queries at once;
-dependent work waits for prerequisite evidence. Cancellation and deadlines stop
-new submissions while preserving completed findings and per-query failures.
-Model-context projections retain all returned source identities, exact URLs and
-prices while removing exact duplicate links and redundant fields. Full receipts
-remain in runtime storage. Completed reads use the existing shared progress
-contract; client adapters only render and transport it.
-
-Low-level browser tools keep session/page state and serialize operations on the
-same physical session. A tracker must carry trusted setup context and the
-verified physical session handle into repeated reads. Raw model aliases and a
-new task scope must not silently choose a different page. A browser restart can
-invalidate in-memory handles; source failure is distinct from a negative match.
-
-`browser_read_pages` executes a model-selected read plan in retained browser
-state. Independent URLs use at most two concurrent task-owned tabs, with
-navigation, observed readiness and structured extraction in one invocation.
-Explicitly related Playwright read tabs share their task's browser context,
-including cookies and storage, through Auto and recovery adapters. Unrelated
-tasks retain isolated contexts. Closing a read tab releases only that tab;
-the context closes after its last task/session lease is released, even when
-the parent has no open page or closes before its children.
-Text reads retain a bounded visible-link index with coverage alongside the text.
-The same index is used by ordinary `browser_extract_text`; links are source
-references rather than inferred real-world entities.
-Actual constituent reads receive registry-validated native receipts, so the
-runtime does not demand redundant navigation/extraction calls. A scope that
-selects the batch reader alone uses its observation as the required browser
-entry point. Explicitly selected navigation remains available for interactive
-work. These receipts
-cannot attest writes, come from adapter metadata rather than page payloads,
-and survive normal continuation and request-delivery metadata updates.
-
-The registered adaptive browser tool enforces a request-local native page read
-before starting its nested agent, even when the primary initially selects the
-adaptive tool. It returns that read as tool-step evidence so the primary can
-answer or decide which interaction remains. Current native observations of the
-same URL allow delegation; old conversation history cannot unlock it. Opaque
-request identity and objective digests prevent reuse across unrelated requests
-or amendments. An explicit typed source-capture delivery requirement can go
-directly to visual capture. A generated-image output requirement alone cannot
-promote research screenshots to the requested final image. Pending recovery consent and cancellation never unlock adaptive
-execution. This rule is shared tool execution policy for every client and adds
-no classifier or ordinary-chat model call.
-
-Repeated adaptive actions on unchanged page state hand off with the captured
-observations. A fresh post-action capture confirms the stall before the worker
-stops, and productive interactions keep running.
-
-Screenshot extent belongs to the existing structured tool-scope decision and
-survives scope expansion and Code Mode. Automatic captures use a viewport for
-websites and preserve complete local rendered documents. An explicit full-page
-selection carries a quote from the current user request as provenance; the quote
-does not itself prove intent. A screenshot argument cannot expand the selected
-extent. Native receipts retain requested and effective modes and any adjustment;
-completion checks the actual PNG against the selected capture contract.
-
-The optional Stagehand worker handles adaptive multi-step browsing after an
-exact structured scope selection. Auto or CDP mode uses the configured managed
-browser. Explicit Playwright or headless mode uses an isolated browser. The
-worker uses the configured model through a local bridge. Native tools handle
-straightforward page reads and form actions. Frequent live polling uses its
-prepared narrow read contract. See the [browser guide](../src/nullion/plugins/browser_plugin/README.md)
-for setup and ownership details.
-
-Model timing events retain reported token counts when the provider supplies
-them. Nested browser performance records retain model/capture time, call count,
-reported usage and the count of calls with reported usage. Missing usage is
-unknown rather than zero; these measurements do not imply a provider quota
-percentage or billing estimate.
 
 ## Ownership and durability
 
@@ -710,435 +970,7 @@ deliver files. Saved assistant prose remains reference material rather than
 independent verification of external facts. An exact read avoids repeating the
 discovery workflow; it does not suppress a recorded material-completion failure.
 
-## Artifact and source completion
-
-Separate captured records may share a display name, such as two departures from
-the same carrier. Presentation deduplication compares the verified title and
-details actually shown; a shared title or page is not a record identity. Exact
-duplicate cards remain rejected.
-
-A typed artifact format contract keeps supporting files out of the delivery
-selection. Competing revisions within one format still require an explicit final
-selection. Terminal creation scopes use the current workspace artifact directory;
-ordinary shell inspection keeps its configured working directory. Web downloads
-must resolve through permitted artifact roots, and a missing download must never
-be reported as an attachment success.
-
-Media repair feedback distinguishes a missing file from missing embedded raster
-data and exposes current-turn reusable image paths. A selected linked/plain
-report may accompany a separately selected, verified embedded report; an
-unselected older image-bearing draft cannot satisfy that obligation. Repair
-targets the existing output rather than recreating the entire package.
-
-Staged files retain provenance aliases to their original generated paths. Those
-aliases can select only known deliverables; several revisions sharing one source
-path remain ambiguous. A successfully downloaded source image may replace an
-earlier browser collection candidate without changing the required final format
-or attaching either source image to the chat.
-
-SVG embedding renders the actual self-contained artwork in an inert Chromium
-image document with external requests blocked. Content-addressed raster copies
-are written atomically; adjacent PNG files are not assumed to be equivalent.
-Conversion failure must not fabricate a generic image in place of the artwork.
-Self-contained SVG image data URIs (base64 or percent encoded UTF-8) use the same
-resource validation and native rendering as inline markup. Inline HTML SVG
-normalizes HTML character references for XML rendering and preserves local
-XLink references. Data documents remain strict XML. Failed media guards retain
-only structural counts in diagnostic summaries, never the private HTML body.
-PDF HTML can supply a complete inline SVG directly. The shared media guard
-recognizes actual drawing elements; empty, malformed, and definition-only SVGs
-do not satisfy the visual requirement. The typed media contract reaches the
-native tool invocation after scope changes. When that contract requires an
-embedded visual, the PDF adapter resolves the SVG's document CSS in an inert
-browser and embeds its actual pixels, preserving the original viewport and
-layout. External resources remain blocked. The final PDF must contain the
-embedded image; a successful conversion call alone is insufficient. Ordinary
-PDFs without this requirement retain their native vector rendering.
-Self-contained HTML preserves complete inline SVG artwork unchanged. Its writer
-and final file-evidence counter use the same structural drawing and resource
-checks; empty definitions and external image references do not qualify. Native
-HTML/PDF scope declarations retain these supported visual requirements even
-when no separate browser or image-generation tool is selected.
-The media guard consults the saved artifact's native media evidence when an
-inline illustration has no separate source-image path. A separate plain memo
-can accompany an illustrated poster without being forced to generate another
-image. PDF print measurement uses the paper's print viewport and media, and an
-automatically inserted illustration cannot collapse the following grid/flex
-content to zero width. Generated captions do not expose source asset filenames.
-PDF media preserves the complete image rather than cropping it to fill its box.
-Spreadsheet cells remain data even when a value is an image filename or URL.
-Embedding requires an explicit media field or image-path argument; listing files
-must not silently become an image-generation or media-repair workflow.
-Browser JavaScript inspections attach independently read local-document
-provenance. Inspecting a generated document does not count as new source
-research or make its own file stale. An arbitrary script return value cannot
-claim that provenance. PDF printing keeps headings with their following content.
-PDF pagination and styling follow the shared [layout guidelines](pdf-layout-guidelines.md).
-Ordinary reports flow across sheets; explicit page contracts retain deliberate
-boundaries. Long content may continue between pages without global shrinking,
-while compact related blocks and heading introductions remain together where
-practical. Exact page counts are verified against the rendered PDF, never met
-by dropping overflow content.
-
-Material-requirements planning also corrects an invalid structured response once,
-without tools or repeated file creation. Diagnostics record the failed schema
-check and attempt number. Prepared filenames and repaired versions do not
-invalidate an otherwise unchanged requirements contract; new evidence-tool
-families and changed request context still invalidate it. Large existing
-contracts receive a bounded response budget proportional to their row count.
-
-Chat delivery commits a bounded conversation checkpoint instead of waiting for a
-full runtime snapshot. It includes current thread metadata, recent receipts,
-idempotency keys, and active task-frame state. A late scoped writer can append its
-receipt and merge committed keys without rewinding a newer conversation head.
-The shared HTTP/WebSocket chat path and approval continuations hold the existing
-runtime-turn guard for their entire execution. Full dashboard status refreshes cannot replace that active
-store while tools or the model still use it. After the turn, normal refresh can
-observe other committed writers; conversation receipts and later tool timings
-remain durable. Checkpoint reloads for dashboard status run outside the ASGI
-event loop so a slow read cannot block chat completion or health responses.
-
-CommonMark lists written with repeated `1.` markers are rendered and saved with
-distinct visible ordinals. Numeric follow-ups resolve against those same saved
-choices; separate lists and code blocks retain their original meaning.
-
-A command that exits unsuccessfully does not make core execution unavailable.
-The agent can correct its command under the same permissions. Identical failing
-invocations still exhaust the failure budget, and that typed terminal state is
-preserved through outer recovery rather than starting the whole request again.
-
-Focused completion repairs have a bounded iteration budget. Browser cancellation
-propagates to the owning isolated worker and releases its resources before another
-request uses them. Linked clarifications may reuse an exact source declaration
-from selected user-request ancestors for read tools; background history cannot
-supply that authorization, and account writes retain their current-turn checks.
-Internal browser jobs carry structured conversation and invocation ownership ids
-so diagnostics and scoped cancellation do not depend on rewritten task prose.
-
-Recovery runs carry current-request receipts into the graph before validating
-completion. Conversation, principal, and request identity must match; another
-conversation or a different request cannot reuse those receipts as current proof.
-A retry retains completed invocation signatures and files while preserving the
-registry's original action authority and normal approval checks.
-
-A later inspection is a read receipt, not a new producer version. Its referenced
-path cannot invalidate the generating tool's image provenance. An actual rewrite
-still invalidates that proof. When packaging changes the delivery format, a
-separately requested, self-contained sibling can retain its original format only
-through a validated selection bound to that exact path and producer version.
-
-A recovery also receives bounded, request-owned tool receipts in its model
-context, after conversation/principal/request identity checks. Holding receipts
-only in graph state cannot inform inference. Scope inventories are excluded and
-serialized outputs stay inside the untrusted-evidence boundary. This recap grants
-no new tools or actions. Optional link capabilities do not become required work;
-link follow-up hints need an explicit boolean obligation before triggering a
-recovery. Existing structured required reads still run through normal fulfillment.
-
-## Code map
-
-| Area | Source |
-| --- | --- |
-| Chat and context | `src/nullion/chat_operator.py`, `turn_context_policy.py` |
-| Dispatch and amendments | `turn_dispatch_graph.py`, `messaging_turn_graph.py` |
-| Tool execution | `agent_orchestrator.py`, `tools.py`, `runtime.py` |
-| Presentation and files | `response_sanitizer.py`, `artifact_lifecycle.py` |
-| Messaging delivery | `messaging_adapters.py` and each platform's `*_app.py` |
-| Recurring work | `crons.py`, `cron_delivery.py`, `doctor_crons.py` |
-| Live observations | `live_tracking.py`, `live_tracking_tools.py` |
-| Browser | `plugins/browser_plugin/` |
-| Web controls and API | `web_app.py` |
-
-For contributor workflows and verification boundaries, use [Testing](e2e-testing.md)
-and the repository's `AGENTS.md`. Runbook commands should derive runtime paths
-from the active instance, not a contributor's personal checkout.
-
-Completion evidence accepts both textual and structured location fields. A valid
-place object from a source adapter must not invalidate the accompanying current
-data merely because it is not a display string. Empty, failed, and control-only
-place objects remain invalid. This validation uses output schema fields and adds
-no classifier or extra source lookup.
-
-A mixed delivery selection can retain completed documents, workbooks, and data
-exports while returning only linked HTML members for portable packaging. The
-producer receives separate linked and retained path lists and must reuse the
-finished outputs. The selector still verifies candidate file signatures and
-rejects unknown or changed paths. Native spreadsheet CSV and TSV variants remain
-plain data exports; they cannot satisfy or inherit a workbook's embedded-media
-requirement.
-
-Current validated output exclusions supersede an older task frame's matching
-attachment requirements during fulfillment. Optional tool continuation metadata
-may advertise further reads, but cannot reopen a resolved file-identity scope or
-a final action receipt after all explicit requirements are complete. Inspected
-text and delivered image previews remain answer evidence, while filename-only
-searches render compact inventories without attaching their inputs.
-
-Normal chat scope identifies recurring scheduling separately from live tracking.
-An executing cron blocks both scheduling and live-tracker control capabilities;
-that execution deny policy must not classify live-tracker tools as recurring
-scheduler actions in an ordinary chat.
-
-
-Failed CDP connections disconnect their own Playwright driver with a bounded
-cleanup deadline before using the existing raw-CDP fallback. Cancellation clears
-the same owned transport reference. Cleanup never closes the borrowed browser;
-a stalled disconnect must not block every later browser operation.
-
-
-Filename-only discovery preserves a composed answer that names a verified file.
-An internal `MEDIA:` pointer is not a composed filename answer. When source
-attachment delivery was not requested, that pointer cannot invent a new artifact
-requirement or leave an attachment-success receipt after the file is suppressed.
-Runtime-generated evidence previews fall back to the verified filename inventory;
-inspected source answers and explicitly requested existing-file delivery keep
-their separate contracts. These checks use tool schemas and protocol metadata,
-not user-language phrase matching.
-
-
-Connector scope metadata distinguishes source resolution from source selection.
-A verified source with `source_resolution_required=true` and
-`source_selection_required=false` still needs an exact read-tool scope; it is not
-permission to invent account choices from a supported-service catalogue. A
-terminal answer in that state triggers at most two LangGraph resolution nudges.
-Failure to resolve then returns a typed terminal failure and prevents another
-outer recovery loop. Genuine source-choice states retain their numbered options.
-No new classifier, provider probe, or inventory call enters ordinary chat.
-
-An existing workspace edit that needs a managed delivery copy retains its
-basename inside a unique private export directory. The original edited file is
-source state; only the named export is deliverable. Delegated external bundles
-share one export namespace and retain relative paths among selected files,
-without copying unselected parent contents. Exact native filename literals take
-precedence over partial filename tokens during alias selection. The common
-attachment protocol reads the complete path on its line, including spaces,
-Unicode and quoted paths; normal root and delivery-role checks still apply.
-Transport directive lines are excluded from filename preferences: an internal
-attachment path cannot select an output or displace another selected artifact.
-
-Web archive resets persist only the owned conversation's reset event and active
-frame change through bounded SQLite persistence, without waiting for a full
-runtime snapshot. The archive operation runs outside the Web event loop. Scoped
-checkpoint rows use their real collection tables, task frames use frame identity
-rather than branch identity, and late reset/frame writers respect reset times so
-they cannot remove a newer frame or reactivate an older one. History-retaining
-archives continue to expose saved chat evidence for a later fresh conversation.
-
-Weather and market reads return their full structured receipts to the primary
-producer. `direct_read_complete_request=true` is a read-scope hint, not proof
-that a current-value template answers a date, period, units, field or comparison
-question. The producer selects the relevant observations and applies the shared
-presentation policy; no independent reviewer or extra intent classifier is added.
-When no model is available, the native weather fallback preserves every dated
-daily forecast rather than silently selecting the first row as “today”. Weather
-geocoding uses structured locality/region fields for a compact place label while
-preserving the exact resolved coordinates and source provenance.
-
-Live notification delivery persists the exact notification audit event with a bounded
-SQLite upsert. Durable chat history and the live notice ledger own delivery receipts;
-a full runtime snapshot must not block `finish_notice`. If the secondary audit write
-is temporarily busy, the event remains in memory for the normal later checkpoint
-without turning an already delivered notification into a failed send.
-
-A typed artifact delivery contract uses the configured artifact model deadline,
-including the research-to-production handoff before a producer is visible.
-Keeping source access during generation must not silently revert to the shorter plain-chat deadline.
-Plain turns keep their existing deadline and do not gain a classifier or extra model
-call. Model timeout diagnostics record the deadline used at the failed invocation.
-
-Declared output formats supported by selected registered producers remain output
-requirements even when a research tool also emits that format as incidental
-source evidence. Optional producers stay optional; the runtime does not invent
-another mandatory action. Native model interruptions without a final file retain
-their cause in the shared artifact manifest, so Web and messaging delivery report
-the interruption rather than replacing it with a generic attachment failure.
-
-The existing search-plan model may declare `source_discovery_required=false`
-for a comparison of finite requested subjects or properties. Every required
-subject and fact still needs its own grounded completion coverage. This flag
-does not waive discovery for a comprehensive search or a broad negative
-conclusion, and older plans retain their conservative discovery requirement.
-
-`spreadsheet_create.rows_source` reads a complete local JSON table through the same
-workspace/approval boundary as other local file reads. It accepts a JSON array or
-explicit top-level rows/columns keys, rejects mixed inline/source tables, limits input
-to 16 MiB and 100,000 rows, and retains explicit row-count validation. Archive inventory
-references advertise this generic table input so a compact preview does not become
-an empty workbook or a partial reconstruction. Source JSON remains internal.
-
-Multi-sheet row counts have explicit scopes. Top-level `expected_rows` remains
-the total across every worksheet. Each `sheets[i].expected_rows` validates only
-that sheet's data rows, excluding headers and other sheets. A four-entity table
-can therefore coexist with summary and assumption rows. Mismatches report the
-scope, JSON pointer and actual worksheet counts before writing a file.
-
-Archive extraction reserves an empty destination atomically. An existing destination
-is preserved and a fresh permitted sibling is used, with its actual path returned
-in the tool receipt. If the permission boundary allows only the existing destination,
-the tool requests a new permitted destination instead of merging or overwriting.
-Follow-up transformations must use that extraction's inventory or actual directory;
-files from earlier requests cannot silently join its data set.
-
-Session stop persists only the cancelled conversation through a bounded scoped
-checkpoint and runs that persistence off the async event loop. A busy secondary
-write cannot reverse an effective cancellation. A stopped-session timestamp clears
-its persisted active frame without clearing a newer frame written by another turn.
-Full SQLite checkpoints encode payloads and compare existing rows before dirtying
-pages, limiting the time rollback-journal readers are excluded from the database.
-Restarted runtimes initialize their checkpoint fingerprint with the same canonical
-hash used by later saves. An unchanged local snapshot skips a full save even if
-another process has written to the database. This does not acknowledge that other
-snapshot: the next real local change must still merge it, and Telegram must still
-refresh before treating it as loaded. A forced save or missing checkpoint still
-writes. Building and merging a genuinely changed full snapshot remains proportional
-to retained state; scoped event saves remain the preferred hot-path operation.
-
-Web and Telegram background checkpoint requests use the same coordinator and
-coalesce per runtime. Current-turn conversation/head/ingress receipts are written
-incrementally, including commands without a chat head. Telegram completion no
-longer waits for a full snapshot; action and approval commits remain synchronous
-at their existing native boundaries. A runtime's own completed snapshot signature
-avoids an unnecessary full reload; another writer's unseen signature still needs
-refresh. Full snapshots remain proportional to retained state and are not a
-replacement for scoped foreground writes. A forced request arriving
-during a normal save forces the next pass; it does not force every later pass.
-Worker cleanup is bound to that worker's ownership token so a retiring worker
-cannot clear a newer worker's pending requests. Failure to start a worker clears
-its queue ownership so a later request can try again.
-
-Unset streaming and thinking-display settings are authoritative indexed values;
-they never fall back to copying full history. Recent artifact receipts are read
-from the bounded current conversation index. Initial context uses compact
-capability awareness for discovery/native read scopes, retaining profile, memory,
-consent rules and exact tool discovery contracts. Connected-source, scheduler and
-artifact scopes keep their richer context, loaded after structured selection.
-Registered read-only tools use their metadata for this decision, including the
-initial uncached scope; an installed native read does not force a full contract.
-
-Composite adapters may attest that an invocation executed only declared native
-reads. The registry binds that receipt to the invocation and accepts only its
-registered read operations. Generic action-receipt enrichment preserves native
-metadata and does not describe an attested read-only invocation as an action.
-Selected-parent observations retain those facts and their timestamps across
-successive follow-ups, while action contracts and permission grants are excluded.
-A substantive answer is not replaced merely because it does not repeat search
-snippets: the primary agent owns its response to the current question.
-
-Source-result compaction branches on adapter-owned collection declarations,
-including collections returned by composite tools. Large model views retain row
-order, record counts, declared identity/context columns and original JSON
-pointers. Clipped values and omitted columns are explicit; exact records remain
-in the request-owned receipts and are accessible through retained inspection.
-Provider call-id ambiguity prevents replacing history blocks, but does not deny
-inspection of exact request-owned invocation ids. Extraction, artwork, report
-content and source-verification logic continue using the original receipts.
-The model view also preserves native-read strategy and its declared adaptive
-continuation. A native preflight does not imply that the interactive controller
-ran; the primary can select that continuation when page evidence leaves an
-interactive requirement unresolved.
-
-Research recovery and comparisons remain primary-agent reasoning. Existing
-inference receives focused guidance after observed discovery or an external
-source failure, without a reviewer, extra classifier or execution cap. A failed
-provider is distinct from absent availability; alternative routes must respect
-the user's source restrictions and consent. A shared comparison instruction
-normalizes quantities, calls for explicit arithmetic and distinguishes identical
-specifications from functional alternatives. No calculation tool is required.
-
-`ToolSpec.independent_batch` declares the array argument and explicit independence
-flag for a read tool. The shared tool graph validates each adjacent model call
-against its schema and adapter preflight before combining matching arguments
-within the declared array limit. The effective model transcript retains the
-actual merged invocation/result; a runtime audit records the original call IDs.
-Current-tab reads, different sessions, dependent plans, approvals, writes and
-invalid/blocked read plans remain separate. Browser reads retain their native
-two-tab concurrency limit; search batches use the same generic contract.
-
-Text previews use the shared `LatestTextUpdateQueue` on Telegram, Slack and
-Discord. Model token callbacks never wait for transport edits: at most one edit
-is in flight and the newest draft replaces older queued drafts. Finalization
-discards obsolete queued previews, retains ownership of the in-flight send,
-and applies final formatting to the same message. Completed answers are sent
-immediately on Web and Telegram rather than replayed as artificial streaming.
-An unsuccessful final edit withdraws the draft before fallback
-delivery; a draft is also withdrawn when a decision or attachment owns the final
-response. Typed already-delivered metadata survives response unwrapping.
-
-Interactive actions attach observation listeners before sending the action in
-the selected tab. Network events record same-origin request and response facts.
-A visible readiness landmark establishes result, empty, or error state. The
-current capture and typed observation are returned together so a slow result
-can be inspected without replaying an action. Stagehand carries observations
-through the same tool and progress contracts.
-
-Native browser tools try one bounded reconnect to the configured browser after a
-verified connection failure. Observation/navigation operations may replay; clicks,
-submissions and other uncertain actions do not. Reconnect restores uniquely
-identified task pages and never guesses between duplicate URLs. If reconnection
-fails, typed `user_choice_required` state pauses the run instead of triggering
-completion retries. The common `UserMessage` contract presents numbered recovery
-choices. A user-selected headless session applies only to that task, preserves
-the configured browser and other tasks, and is passed to the isolated SDK worker.
-Public-page work need not be signed in; account-only work may still need the
-original session. This recovery adds no model decision to ordinary requests.
-
-Auto/CDP controllers select one managed endpoint: the normal CDP setting wins
-over the older SDK-only override. A controller attach/capacity failure returns a
-typed `alternate_tool` handoff to ordinary browser tools on that existing session.
-It cannot silently launch an independent browser, discard the login, or claim the
-request is complete. Native browser opening/reading resolves the control handoff;
-the primary producer still completes the user's goal. Shared-browser shutdown
-detaches the controller rather than killing the user's browser. The explicitly
-non-interactive Playwright mode can use workspace-owned independent SDK state,
-with a storage-state lease and the configured visibility, without borrowing another
-browser's login. The SDK restores cookies and origin storage from a private workspace
-snapshot across worker restarts. A fresh snapshot before shutdown preserves sign-out
-without merging deleted cookies back from older state. Browser scratch profiles and
-files remain temporary; managed Auto/CDP profiles remain owned by the existing browser.
-
-Scheduled execution leases include process ownership. On POSIX, a verified dead
-owner can be reclaimed before expiry; live owners remain protected. Legacy tokens
-and platforms without a safe liveness probe retain their bounded expiry grace.
-Startup reconciliation must preserve runs owned by another live process. An
-interrupted owned run from the past 24 hours produces one durable, retryable notice at its configured
-delivery destination, without waiting for the repeated-failure threshold. The
-notice explains the missing result and how to request another run. It honors
-notification opt-outs and does not replay actions automatically: effects completed
-before interruption may already exist. No new model call is needed for recovery.
-
-Connector metadata resolution verifies only that a quoted source reference occurs
-in the current or structurally linked user request. That quote alone does not
-establish selection of a specific account or permission to read it. Resolution
-receipts and bounded recovery instructions preserve the original request's
-source-choice and consent requirements. The agent can resolve an explicitly
-selected source from metadata, or return to typed connector discovery with
-`source_user_requested=false` to request the numbered source choice. This uses
-existing scope turns rather than a classifier on ordinary chat requests.
-
-Oversized scope results retain their typed source-selection, permission,
-scheduler and artifact contracts in chat history, Web history and startup
-maintenance. Optional connector catalogues are omitted from the compact
-receipt rather than replacing the whole scope with a JSON text preview.
-Source-choice options retain only compact provider labels and read-tool
-metadata. A truncated source quote cannot retain a verified-evidence claim.
-
-Tools tagged `required_scope_only` remain unavailable when merely listed as optional alternatives. An exact validated requirement activates them without a new classifier call. Plain chat retains its existing fast path. Presentation cleanup preserves multiline answer bodies and facts identified by declared source-record identities; mentioning a tool in a data table does not make that table a disposable status paragraph.
-
-Scheduled-delivery audit records and chat turns use exact bounded SQLite writes across Web and messaging. Busy writers retry captured receipts off the delivery path; they do not delay terminal job status behind a whole-runtime snapshot. Attribute evidence may serve as non-entity background context; interface controls still cannot be promoted to entities or background facts.
-
-Material fact requirements keep stable identities while accepting later completed source adapters with registered read/source-evidence metadata. This changes admissible proof, never invocation permissions or action requirements. Large source histories retain bounded declared identity paths without misrepresenting truncated content as complete source records.
-
-PDF text positions are measured at text-drawing operators. Extractor text buffers may flush after the graphics transform changes; using that later transform can falsely place valid text outside later pages and trigger needless regeneration. Font metadata still comes from native extraction; neither method claims pixel inspection.
-
-
-Raw CDP navigation correlates document-ready lifecycle events with the returned
-frame and loader identifiers. Queued events from older documents cannot finish
-a new navigation. Same-document navigation uses its own event, and provenance
-comes from the observed document URL, including redirects, rather than the
-requested argument. Protocol reference: [Chrome DevTools Page domain](https://chromedevtools.github.io/devtools-protocol/tot/Page/).
-
-
-### Compact tool contracts
+## Compact tool contracts
 
 A tool may opt selected scalar schema properties into discovery with `ToolSpec.discovery_parameters`. Both compact chat awareness and full capability context project those values from the registered input schema, including interval and duration bounds. Tool names alone do not establish unsupported limits. Discovery remains metadata-only and cached by registry revision; changing schema or discovery metadata invalidates the corresponding stable context. A missing user-selected lifetime requires clarification before tracker creation.
 
@@ -1160,7 +992,7 @@ selects temporal behavior. Only resolved observations commit the seen identities
 source errors and incomplete-scope decisions preserve the previous baseline.
 The existing per-observation and evaluator packet budgets remain enforced.
 
-### Chat layout and Telegram serialization
+## Chat layout and Telegram serialization
 
 Chat clients wrap prose to the viewport. Scheduled-report presentation must not
 insert fixed-column wraps, infer a heading from prose followed by prose, or add
@@ -1169,6 +1001,15 @@ paragraph, code, and artifact boundaries intact on repeated delivery passes.
 Generated scheduled-task headers are idempotent for Unicode and symbol-only job
 names as well as Latin names, including when a platform adapter wraps a report
 that the shared delivery workflow already formatted.
+
+The shared research formatter uses Mistune to serialize citation destinations
+and preserve descriptive link labels. When one result cites several pages of the
+same site, only one link is named after the site. Each other page keeps its own link,
+beside the fact it supports and named after that detail. Beside a summary or the kind of thing asked
+for, the link has the page's own title, because those labels say nothing about a page. The results page of any search engine that Nullion
+uses only led to the sources, so neither a list nor a written answer links it as one. In a written answer, sentences link each page once. A missing field that applies to every
+result is reported once. Fields missing from an individual result stay with
+that result. Platform renderers consume the same report.
 
 Telegram uses the shipped Mistune inline parser with an allowlisted HTML
 renderer. It supports emphasis across a single soft line break, nested emphasis,
@@ -1227,246 +1068,63 @@ it obtains a matching structured postal result before using its coordinates.
 An unresolved area is a location failure, rather than a silently substituted
 city forecast.
 
-### Shared workflow recovery state
+## Search coverage and stopping decisions
 
-Report-recovery evidence budgets reserve space for later source families and
-retain account record identities, check scopes, date bounds and result counts.
-Repeated identical hydrated reads do not crowd out later checks or receipts.
-Truncated content remains marked as truncated. The connector email adapter
-exposes page completeness and continuation tokens; only adapters with actual
-pagination support advertise that input in their tool schema.
+Search works with any search setting. A selected search API needs its key. Without one, and with
+the browser setting, searches are result pages opened by `browser_read_pages`. With one, they go
+through `web_search`, and each failure has one owner:
 
-Saved-task execution carries a typed `execute_saved_task` phase and the saved
-job identifier. Recurring enabled/disabled state does not determine whether an
-already-dispatched one-off run may execute. Local working files and checkpoint
-writes are distinct from registering or changing background work; every normal
-permission and approval boundary still applies.
+| What happens | Who handles it |
+| --- | --- |
+| The API refuses, stalls, sends something unreadable, finds nothing, or ignores a `site:` limit | `providers._search_with_free_engines` asks the free engines. After a refusal, a server error or a timeout, it does not ask that API again in the same request. The API gets half of the search's time. |
+| The free engines fail too | `discovery._browser_takeover` opens browser result pages, once |
+| The plan leaves out or misnames an optional detail, such as whether a list is open | Its searches still run, as many as the read limit allows (`_initial_public_discovery_queries`, `_public_discovery_outcomes`). Only a plan with its own assigned pages keeps to those |
+| A plan names only pages, and none of them can be read | `_search_after_dead_pages` starts the first search, for what the plan calls the open question. An address in a plan can be a guess. A page that the user named is never replaced |
+| No other step takes on the searches or pages of a new plan, such as when it also needs another tool, an action or a file | `_remaining_planned_read` runs them right after the plan, or notes the reason in `planned_reads_skipped`. What does not fit the first batch is noted there too. When they run as `browser_read_pages`, the pages they find are opened like those of any plan (`public_reads_stay_open`). Results of `web_search` are not. It never ends the research, and the model keeps every tool with its approvals. Pages saved from an earlier question join such a plan as `mixed` and never replace it |
+| A follow-up continues a question whose answer left something open | The new plan decides. A reading goal that it names again by ID stays required, any other stays as context (`_settle_carried_goals`). Open actions and files always stay required |
+| One browser engine refuses, finds nothing, or lists mostly home pages | `_settle_planned_reads` moves those searches to the next engine and opens the plan's `backup_public_pages` beside them |
+| Some results of a search cannot be read | The unread `backup_public_pages` open beside the item links. The next engine is asked beside them only for a search without enough readable results: for a list, one that lost at least half of the results its engine redirects to, and for a question without a list, one with no readable result, or with only one when no backup page is left. A redirect that stayed at its own address showed a check, so it is not a readable result (`_searches_with_unread_results`). When a replacement would open, results whose redirect was still blank open again first, once and with the same question, unless no result of that call opened (`_blank_results_read`) |
+| Every browser engine refuses, or none is left | The `backup_public_pages` that are still unread are opened, once |
+| No search answered, nothing else was found, and every part of the request needed the search | Research ends with `public_search_unavailable`, and the model step says so without another model call |
 
-Reusable-tool catalog receipts distinguish the current operation from the saved
-definition's execution history. Save and read metadata use `execution_verified`;
-only the actual run receipt uses `verified` for its validated execution result.
-A successful save therefore proves persistence without claiming the code works.
-Catalog searches include a typed `tools` collection, a returned-row `count`, and
-`has_more`, including an explicit zero-result search. These receipts remain
-citable independently for requested search, save, and run requirements; a save
-or read cannot substitute for a required execution.
+A key saved for a provider that is not selected is never used, because it can cost money.
 
-An execution-only internal file prerequisite (`constraint` with
-`delivery_required=false`) can cite its current runtime-bound working-file
-record when the producer is eligible and the record is explicitly internal.
-An explicit file creation action can use its current file record only when the
-matching positive producer receipt is also present and eligible, whether the
-file is selected for delivery or remains internal.
-This verifies the intermediate file without attaching or narrating it. It does
-not allow a generated artifact to establish external facts or user-facing
-constraints, and a superseded execution receipt alone cannot prove current
-working-file contents. An unbound artifact-record claim is rejected.
+The first search on each engine goes out alone, and the engine's other searches wait up to 6 seconds
+for it. After a 429 they are not sent. A refused search then goes to the engine that `untried_search_page` in
+`browser_config.py` picks, on the planned route and when the model opened the search itself.
 
-When source discovery only prepares accepted background work, the foreground
-material contract can be setup-only. That phase requires a real accepted
-execution receipt and action rows eligible only for the accepted setup tools
-and registered read-only preparation tools, with an accepted setup action required;
-configuration constraints and internal preparation remain independently checked.
-It does not demand search coverage of future matches. The request-bound cache
-retains this applicability decision, while any immediate source fact,
-comparison, researched file, or other action retains ordinary source coverage.
+A web chat plan that may search has to fill in `backup_public_pages` and `named_site_search_pages`, or
+state that they are empty. A plan without them is still accepted. Backup pages take only the reads that
+the engine's searches and the wanted items leave over (`_next_search_read`).
 
-Scheduled report recovery reserves a bounded identity/status inventory before
-allocating source excerpts. Large email bodies cannot consume the space needed
-to represent later calendar checks or action receipts. When compact details are
-insufficient, the report composer can use the shared typed evidence inspector
-once against retained outputs from that run; it cannot invoke tools, read
-files, gain permission, or access another request. One rejected inspection may
-be corrected, and repeated invalid requests fail explicitly. Source-data
-omissions are unknown rather than proof that a check did not run.
+`lists_home_pages` in `search_coverage.py` is the only judge of useless results: more than half of the
+links on every result page lead to a site's home page. It uses no words, so it works in any language. It
+only adds sources and never drops a result.
 
-Scheduler inventories expose an offset, stable inventory version, completeness
-flag and continuation offset. Model-context compaction keeps identities before
-long task instructions and preserves structured pagination. A sampled history
-page is marked as a sample and cannot advance its cursor past unseen jobs. A
-changed inventory invalidates an old continuation version instead of silently
-skipping or duplicating jobs.
+When the user names websites, the plan's `named_site_search_pages` open beside the engine searches.
+What such a page or a backup page lists is read together with the engine's results, in one call built by
+`_joined_reads`. It opens each address once and stays inside the question's read limit. The order is the
+named site's items, search results, backup pages' items, then the next search. Text after `#` counts as part of an address, except in an engine's own redirects.
+Two redirects that show the same result, or a redirect that shows the whole address of another link in the batch, probably lead to one page. The later one waits until the other pages have a place. It is never merged or dropped, because what a result shows is no identity.
 
-The cron create/update API accepts an explicit `schedule_timezone`. Valid IANA
-timezones are retained with the job and its next-run calculation; invalid names
-are rejected without changing the saved job. Omitting the field retains the
-existing local-default behavior. Disabled manual replay clones can therefore
-preserve the original schedule and timezone without activating recurrence.
+`_settle_planned_reads` is the only place that records a browser engine's HTTP 429.
+`browser_config.browser_search_page` then skips that engine for ten minutes, and each further refusal
+doubles the wait up to an hour. An answer ends it. Within a batch, `execute_page_batch` opens no
+further result page of an engine that just answered 429. If every remaining engine refused and the plan has no
+backup pages, the one that is free first is used, so one request never ends another's search. No
+other failure changes the order.
 
-Cancellation stops scheduled report repair and continuation. Completed receipts
-remain available for diagnostics, while cancellation is recorded separately from
-an incomplete report or source failure.
+An engine can also answer and ignore the query. `browser_search_hits` in
+`search_coverage.py` judges that only by the `site:` limits of the query itself: a result page
+with no result from the site it was limited to is dropped, and when an engine does that for two
+different sites in one batch, all its pages in that batch are. `research_ranking.requested_sites` reads
+those limits, and applies none when it cannot read them all with certainty. A page that lists no
+results counts as an answer, unless the same engine ignored the other searches of its batch.
 
-Tool workflows use `workflow_recovery.py` inside the existing agent graph. The
-controller records terminal tool facts, invocation signatures, unresolved
-failures, successful repair receipts, and a request-scoped recovery budget. Its
-identity includes the principal, conversation, and goal. Same-request recovery
-and approval continuation retain this state; an unrelated request cannot inherit
-its authority or evidence. Amendments still use the existing task/frame context.
+Items that a backup page lists are opened. When the backup pages opened without a search beside them, the
+links on those item pages are followed only if the plan asks for an item's official link.
 
-A failed call with a validated repair contract contributes a compact checkpoint
-to the next existing model round. It does not start a new classifier or require
-a second provider. At most two distinct recovery checkpoints are injected per
-request; repeated unchanged failures add none. The existing tool-failure,
-iteration, timeout, cancellation, and approval limits still apply. Discovery
-remains bounded by `RequestRecoveryContract`, including account consent and the
-original allowed actions. Completed action receipts remain the authority for
-avoiding duplicate writes.
-
-Progress is stored in bounded `workflow_checkpoints` SQLite rows, independently
-of whole-runtime snapshots. Stale revisions cannot replace newer progress.
-SQLite contention preserves the in-memory/continuation state and does not abort
-or repeat a completed action. These rows are progress evidence, not an automatic
-crash-replay queue. Ordinary text turns allocate no checkpoint and perform no
-checkpoint database access.
-
-Adapters can declare `ToolSpec.observation_setup_tools` and return structured
-`observation_setup` prerequisites. `observation_replay.py` validates those calls
-against the current registered schemas and permits only bounded, dedicated READ
-tools. Live workers replay them at worker startup, in a job-owned session, without
-changing matcher indices or baseline history. Browser item extraction records
-the actual rendered source URL so a different process or restarted worker can
-load a fresh page instead of borrowing a process-local creator tab. All steps
-share the job session; an identical navigation already completed in the same
-check is reused. New portable observations default to `source_refresh: navigate`:
-later checks reload the saved source in the same worker tab. Explicit
-`source_refresh: reuse` retains the loaded DOM for a verified self-updating source;
-existing saved choices are preserved. A verified missing page
-invalidates only the worker startup receipt and permits one reconstruction.
-Worker session namespaces derive from adapter-owned source recipes, with
-context-bound creator aliases excluded from recipe identity. Distinct recipes
-retain distinct pages; equivalent reads and explicit prerequisites share a
-source namespace. Prerequisite completion receipts include their actual target
-context, so a past navigation on another page cannot satisfy the current read.
-Terminal and paused jobs release only their own resources.
-
-Stored schedules optionally carry `execution_window` with an explicit `fixed`
-or `rolling` policy (`workflow_validity.py`). No dates are extracted from task
-prose. Fixed windows stop after their authorized end; rolling windows produce a
-fresh date range in the configured timezone on every run. Legacy schedules have
-no policy inferred for them. Ambiguous choices require normal numbered user
-clarification. The policy does not assert that a source published data or that
-an action was completed.
-
-A failed portable observation may use `observation_recovery.py` when its adapter
-explicitly declares editable `observation_repair_parameters`. It inspects only
-tool-declared, bounded READ prerequisites, asks the configured model for one
-schema-validated argument update, and executes one fresh read. Fields outside
-the adapter's repair contract, source projection, session binding, matcher,
-permissions, and condition remain unchanged. Browser item reads permit selector
-repair while retaining the original section heading, collection limit, and projection.
-Browser snapshots include bounded, observed region locators, headings, and link
-counts so repair decisions can refer to the actual rendered structure.
-Successful condition evaluation and the current job lease are both required
-before the replacement probe commits. Unknown results, denied access, invalid
-proposals, cancellation, and expiry never save the proposal. Ordinary polls do
-not invoke this repair model; unresolved checks retain the existing pause and
-notification policy.
-
-### Progress during completion recovery
-
-A partial producer may select exact `retry_tool_names` from its supplied tool
-catalog. The runtime validates that structured selection, focuses the resumed
-registry and retains completed reads/actions, page-chain evidence and the exact
-report identity. The partial file remains a fallback while execution continues.
-Its request/file digest prevents unchanged incomplete bytes from activating the
-file-exists completion shortcut after a later source read. A changed report gets
-the delegated content verdict before it can become complete. Failed recovery
-retains an unchanged valid partial file; it does not generate replacement copies.
-
-Consumed source results larger than 8,000 characters are eligible for archival
-previews before the aggregate 64,000-character tool-history target is reached.
-This is a model-context optimization, not a source, output, or execution limit.
-The newest source/inspection batch, media blocks, request amendments, action
-inputs, and original receipts remain intact. Repeated presentations of one
-cached receipt and repeated nonexecuted argument failures use typed references
-to the newest equivalent contract, retaining one complete visible copy.
-Ambiguous or repeated protocol ids keep their original evidence in full rather
-than guessing ownership or generating self-references. Different schema constraints, executed
-failures, approvals, and distinct action receipts are not merged. Exact original
-outputs remain inspectable; an omitted preview field never means source absence.
-Runtime recovery checkpoints replace only the previous runtime-owned checkpoint,
-validated by its position and digest; user messages are never matched by prose.
-No summarizing model call, connector read, or new tool-call quota is introduced.
-
-Interactive fast profiles retain their original configured workflow client.
-Tool receipts and typed artifact/presentation state promote the current request
-to that client. A structured `max_output_tokens` incomplete response can also
-promote and replay before any partial tool call executes. Promotion persists for
-the rest of the request, honors the original client budget, and never mutates a
-shared client. Ordinary completed chat stays on one fast-profile call. Model
-timing events record the selected profile and output cap. LangChain inherits the
-client budget unless a caller explicitly supplies an adapter override.
-
-Adapter-declared `ToolSpec.same_request_read_cache` permits reuse of an exact
-successful read snapshot in the same request. Any non-read attempt invalidates
-the cache. Native message-body reads opt in; browsers and live observations do
-not. Failures, changed arguments and separate requests cannot reuse snapshots.
-The existing calendar/search deduplication is also invalidated by writes and
-binds receipts to their own invocation arguments, preserving older evidence
-without mistaking it for a refreshed result.
-Tool timing records include an argument fingerprint without raw arguments.
-
-Evidence binding distinguishes workflow roles from independent subjects: an
-observed source may support its fact and the report describing it. Independent
-entities/comparison sides, separate actions, and separate requested files still
-require their own eligible evidence or validated record bindings.
-
-### Tool argument protocol recovery
-
-Model timing records retain completion status/reason and malformed-call counts;
-tool timing records retain decode category, offset, length and digest without
-logging raw argument bodies. Scoped tool visibility alone does not establish
-that an image provider is unconfigured, and setup hints cannot replace useful
-source findings or local-renderer results.
-
-The LangChain adapter preserves rejected calls in `AIMessage.invalid_tool_calls`
-instead of turning them into executable empty/default calls. Native tool nodes
-therefore cannot execute those fragments. A subsequent existing model round
-retains an explicit protocol-correction notice in its assistant history.
-
-Runtime coverage overrides preserve independently grounded findings instead of
-reconstructing an empty decision. After the existing protocol correction, an
-invalid completion matrix may retain a valid partial-findings certificate. It
-cannot certify completion, a conditional alert, a write or file delivery. Unknown,
-failed/denied citations support only explicit limitation rows; inspection-only or
-unknown citations cannot support publication. A limitation certificate never
-satisfies a material requirement or grants file delivery.
-Clarification and approval retain certified findings followed by numbered
-choices. Existing artifact selection, validation and delivery guards remain in
-force. A scheduled request with one required standalone HTML report can reuse
-one current output when the producer receipts and bytes establish equivalent
-copies. The delivery manifest binds the chosen file before transport and normal
-content validation still applies.
-
-### SQLite connection ownership and source failure facts
-
-Short-lived database operations use `sqlite_connections.sqlite_connection` (or
-an explicit equivalent owner). Its transaction context retains SQLite's commit
-and rollback behavior and closes the connection in `finally`, including early
-returns, setup failures and commit failures. A native SQLite transaction context
-alone does not close its handle. Approval claims, scheduler settings, memory,
-credential persistence, caches and workflow checkpoints must not depend on
-Python's garbage collector to release database descriptors. Persistent owners
-remain responsible for their own lifetime. Read-only URI connections construct
-the filename with `Path.resolve().as_uri()` before adding mode parameters, so
-literal `#`, `?`, `%` and Unicode path components retain their filesystem meaning.
-
-Conversation-analysis failures return a controlled HTTP 500 with the normal
-`ok`/`error` envelope. The endpoint logs the exception type and does not expose
-private storage or provider error text, or raise another exception while handling
-that failure.
-
-### Requirement-bound operational failure attribution
-
-Without an explicit causal binding, a useful eligible source read prevents an
-earlier failed attempt from being inferred as the reason for an unfinished
-comparison or missing state verification. Entirely failed source paths retain
-their typed failure explanation. Derived operational codes are recomputed from
-current receipts on continuation; intrinsic deadline/contract outcomes retain
-their owner. This changes neither fulfillment nor recovery budgets.
-
-### Search coverage and stopping decisions
+When two lists name one item, `_record_field_leads` gives every item a place before any gets a second one.
 
 `search_coverage.py` builds a bounded source ledger from adapter-owned `source_candidates` and native `browser_item_collection` records. Nonempty adapter-declared `source_record_collections` also supply observations, including structured detail reads without a text field. Declarations must resolve to records with their declared identities. Failed calls, empty records, navigation alone and compacted identity inventories do not supply content observations. A captured collection observes its document, not each linked target. It preserves exact query/fragment URLs, treats navigation separately from observed content, and stores the ledger in the goal-bound workflow checkpoint. Model-facing source context is rebuilt from full retained receipts after compaction; restored observations alone cannot authorize completion. Adapters may explicitly declare `canonical_source_url` without certifying any date or filter. Native media/download adapters declare `observed_url_fields` on source-record collections only for actual fetched resources. Screenshot crops declare the captured page URL from the native screenshot receipt; requested pages and linked asset URLs do not establish observation. Distinct deliverables bind distinct native artifact records, while their supporting source records may be shared. Reusing the same primary file across independent deliverables remains invalid.
 
@@ -1511,7 +1169,14 @@ A positive finite shortlist can use `source_discovery_required=false` when its
 requested records and properties are verified within the observed inventory.
 Finding several qualifying records does not alone create an obligation to search
 additional providers. Explicit provider coverage and broad absence conclusions
-retain their wider discovery requirements. Browser evidence presents an explicit
+retain their wider discovery requirements. The source reader sizes a broad
+candidate batch to the remaining shortlist count. The planner reserves full
+evidence review for captured candidates that have usable facts. Equivalent
+outcomes keep their individual evidence state and share one displayed entry
+when they refer to the same captured subject. Missing requested links appear
+as a short note on the resulting reply.
+
+Browser evidence presents an explicit
 `control_index` on each captured control; this index binds the stored capture and
 is separate from browser automation action indexes.
 
@@ -1556,196 +1221,7 @@ The orchestration graph and LangChain/Deep Agents adapter use the same reference
 
 Scheduler inventory tools declare `scheduler_inventory` metadata and a single-kind `inventory_scope`. Selecting an inventory read exposes the other registered inventory reads without loading their records or enabling mutations. A display label does not establish whether an existing task is a cron, live tracker or reminder; an empty result covers only the queried kind. Reading a live-tracker inventory also does not pin the conversation to live creation/mutation mode. Reminder reads are workspace-filtered, and reminder writes use the same workspace-access checks as scheduled tasks.
 
-### Conditional scheduled reports
-
-Cron expressions use the job's stored `schedule_timezone`; a New York schedule
-therefore keeps its local time across daylight-saving changes. A structured
-`execution_window` with `mode: daily`, `timezone`, `start_time`, `end_time`, and
-`weekdays` can additionally prevent early manual or delayed runs from performing
-work outside a permitted local interval. Weekdays are Monday=0 through Sunday=6;
-intervals include the start and exclude the end and do not wrap midnight. The
-scheduler remains enabled outside that interval, and no provider is called.
-
-Report recovery uses the existing composition call to evaluate explicit saved
-no-delivery conditions. A withheld result must quote the saved condition and cite
-current runtime or successful source evidence in a request-bound schema. It
-produces no placeholder artifact, no automatic research continuation, and no
-scheduled notification. Failed sources and uncertain conditions do not establish
-a no-delivery outcome: useful partial reports remain deliverable. Manual runs
-receive a brief explanation when a condition prevents a report. Recovery metadata
-stays internal and does not introduce another presentation layer.
-
-### Compact scheduled report presentation
-
-The same contract passes through delegated scheduled tasks and grouped report
-summaries. Transport adapters only render, escape, split and deliver the resulting
-message. Attachment cleanup preserves paragraph and list boundaries. Invalid
-presentation metadata falls back to usable public content without another model
-call or a new publication gate. Plain chat and legacy plain-text reports retain
-their existing paths. Artifact contents and completion decisions remain separate
-from presentation.
-
-Source-answer grouping retains explicit title and field selections across a
-cosmetic repair for the exact same evidence set. A grouped point's advertised
-schema requires title identities. Repair diagnostics list compatible captured
-roles and same-capture entity anchors; they never reclassify source records or
-join different snapshots. Partial recovery first keeps an independently valid
-quoted field group together before separating incompatible records. Specific
-selected source limitations remain visible without an additional generic assembly
-failure note; completion stays false when answer preparation failed.
-
-This is a presentation repair path, not independent factual verification or a
-guarantee that a model judgment is correct. Missing actions, source observations
-and files still require execution or a concrete limitation. Ordinary requests
-gain no extra classifier or model call.
-
-The browser adapter can report pending controls by captured source/control
-identity. A current enabled prerequisite keeps a partial browser step resumable,
-even if its report requested termination. Disabled, stale or unknown control
-references do not cause continuation. This signal permits neither purchases nor
-automatic UI mutations; the normal browser executor and permissions still apply.
-
-A browser step may instead return `next_action=user_input` with a typed missing,
-ambiguous or conflicting prerequisite. Its source id and exact quotation must
-match the current captured document/control, including the final page capture.
-The adapter then ends the SDK step and returns the existing shared numbered
-user-choice contract, preserving partial findings without starting another source
-search. Primary and browser agents share input-resolution guidance: use saved
-profile values first, verify the meaning of selected values and repair conflicting
-selections before interpreting results. This is not a vendor-specific address
-resolver or an additional classifier/reviewer, and a typed clarification does not
-grant permission to act.
-
-
-Native-tool report corrections do not require a browser source-selection
-verdict. The completion parser receives whether a source-answer selection
-actually exists; a null verdict is valid when it does not, while an explicit
-false verdict or an unverified actual selection still rejects the correction.
-Required outcome coverage, positive receipts, consent and artifact verification
-remain independent. Diagnostics distinguish that source-selection mismatch
-from other correction coverage errors.
-
-The shared report contract also carries optional root `extra_details` for report-wide
-explanations and methodology. The common renderer includes that expansion only in
-detailed mode, including the saved detailed preference for a `default` report.
-Required outcomes, amounts, dates, action exceptions and material uncertainty stay
-in the visible item fields. Common action totals appear once; the footer is not a
-second summary or verification narrative. Original generation, recovery, delegated
-reports and grouped summaries share this contract without another model call,
-prose classification, output truncation or changes to artifact contents.
-Synthesis-only scheduled helpers receive the same contract when their producer
-has typed report metadata. They may replace that report with a valid shared
-`report_message`; an unstructured or malformed editorial rewrite preserves the
-producer's existing answer. Group summaries retain report ownership after a
-cosmetic `content_fallback`, so a later summary does not discard the policy.
-
-`TurnResult.prepared_answer` retains the composed public answer across delivery
-boundaries. Its request, text, source and selected-file binding must still match
-before a transport preserves it. It is not a fulfillment or upload certificate.
-Fallback delivery cannot replace that answer with generic grading prose.
-
-`completion_pipeline.CompletionCheckpoint` binds a producer terminal decision to
-the original request, final answer, execution/approval state, tool receipts and
-selected file bytes. Common chat recovery, structured continuations and history
-fallback consume that same checkpoint. They cannot restart a published partial
-answer with a fresh budget. Changed requests, drafts, receipts, approval state or
-selected files invalidate it; transport annotations do not. Registered unfinished
-actions remain unfinished. The checkpoint controls ownership only: it grants
-neither fulfillment, permissions nor delivery acknowledgement. Scheduled report
-execution publishes its checkpoint after report composition, not at the earlier
-research-to-report handoff.
-
-Producer inspection calls in one model response share the existing 24,000
-character view budget. Unshown windows return `budget_exhausted` descriptors and
-remain available on subsequent responses. Fresh exact windows are preserved;
-the retained index does not repeat those same windows. Archived previews and
-rebuilt inspection windows share the model history budget. These limits affect
-the model view only, never original receipts, exact facts or tool-call counts.
-
-Scheduled report prompts delegate presentation policy and the report schema to
-the common `chat_text` contract. Only scheduled title ownership and execution
-context remain in the scheduler wrapper. Compact reports place provenance once
-in sources, routine shared outcomes once in shared details, and process/audit
-narration in optional expansion. Required decision facts, discrepancies and real
-coverage gaps remain visible; detailed reports keep optional expansion.
-
-Runtime persistence and scheduler sidecars share one OS file lock per canonical
-database path. Nested calls on the same thread reuse the outer ownership rather
-than opening another handle and waiting on themselves. Only the outer context
-releases that lock, including on exceptions. Separate threads and processes still
-acquire the OS lock; forked children cannot inherit the parent's reentrant
-ownership. This applies to full checkpoints, scoped writes and scheduler leases
-without changing their SQLite transaction or scheduling policies.
-Secondary chat and scheduled-delivery receipts share bounded foreground writes
-and a coalesced retry worker per database path. SQLite busy/locked errors defer
-these exact rows without replacing an already prepared response or replaying
-tools. The worker retains the originating store and rows across runtime reloads;
-primary actions, permissions and approvals keep their existing durable-commit
-requirements. Corruption and other permanent foreground storage errors still
-surface rather than being misclassified as contention.
-
-Loading or validating persisted conversation events builds the history indexes
-with execution observers suspended. Restoring a snapshot must never publish old
-diagnostics as new tool/model work, write them back through the current cron's
-sink, or replace their run identity. Live observation resumes after hydration,
-including when invalid history raises an exception. Scheduled sinks also reject
-events already owned by another job or run.
-
-A lease-based interruption is provisional health evidence. A later terminal
-receipt for that same execution replaces it, including an approval pause; it
-cannot overwrite a newer attempt's status. A task waiting for budget approval
-must not remain classified as interrupted after its pause is durably recorded.
-
-Activity rows use the shared run-activity renderer on every surface. Only
-allowlisted structured summaries, such as message/event counts and a deferred
-run receipt, supplement the tool name and status. Arbitrary tool output, raw
-errors, URLs, filenames, and internal repair instructions remain in execution
-evidence rather than being copied into activity cards or final reply traces.
-
-Native extracted inventories carry complete extension totals from the actual extracted
-entries, excluding skipped metadata and unsafe paths. The JSON source and compact
-source handle retain the same totals. Historical tool lookup preserves bounded
-source handles, record counts, and valid totals without expanding their private rows.
-These remain references to the selected past observation, not fresh action authority.
-A workspace search count must not substitute for an owned inventory
-when preparing a later export.
-Source handles take priority over expendable recent tool previews inside the
-existing bounded history budget, so later reads or writes cannot erase them.
-This work runs only for an explicit history lookup and adds no model call or
-filesystem scan to an ordinary chat turn.
-
-Scheduler inventory identity guidance survives both primary model projection and
-repair projection. Full names retain distinguishing suffixes; detailed row
-sampling must not shorten names or stand in for the complete typed page index.
-
-Web active and archived history share one restore renderer. Stored
-`runtime_turn_id` metadata restores the visible bubble's identity and completed
-turn registration. Reconnect and terminal delivery can therefore recognize the
-existing reply rather than creating a second bubble after reload.
-
-Browser execution, source observations and output delivery have separate
-outcomes. Failure or timeout can retain exact captured observations. Those
-observations can support a partial answer, while mandatory unobserved results
-remain pending. Browser cleanup tracks the target and its owner even when an
-action or connection fails.
-
-Read-handler timeouts and empty search result sets declare invocation-scoped
-failures. Recovery preserves the reader for other sources or queries, including
-its visible scope receipt. Tool-wide outages retain their retirement behavior;
-identical failed calls remain subject to existing bounded recovery.
-
-The shared final presentation boundary applies the same sensitive-value redaction
-before adapter delivery and durable chat storage. Redaction preserves Markdown
-link boundaries, following URL parameters, and quoted secret delimiters, and is
-idempotent across repeated delivery/history passes. No classifier or formatting
-model call is added to ordinary turns.
-
-Media settings changes refresh the registered media adapters as well as configuration metadata. Web settings saves and the shared Telegram/Slack/Discord service reload use the same refresh helper. Enabling generation exposes its tool without restarting; disabling removes it. The messaging service fingerprints media configuration and rebinds only when that configuration changes, preserving ordinary-turn and unrelated-setting fast paths. Existing file, consent and transport checks still apply.
-
-Missing-file failure content is shared by fulfillment, artifact finalization and platform delivery. When a producer returns a typed HTTP rejection, each boundary delegates to the same actionable explanation instead of replacing it with a generic attachment notice. The latest failed producer receipt takes precedence over an earlier corrected-plan rejection. This changes failure content only; attachment requirements, valid-byte selection and completion status remain enforced.
-
-
-### Source-to-output phase ownership
+## Source-to-output phase ownership
 
 Artifact creation follows the validated output formats, independent of language,
 clarification count, or chat surface. `ToolSpec.produced_artifact_extensions`
@@ -1767,7 +1243,7 @@ generic attachment notice. The same delivery selection and presentation boundary
 continues to serve Web and messaging surfaces.
 
 
-### Context compression integrity
+## Context compression integrity
 
 Compaction changes model-facing views; request-owned native source records,
 action receipts and artifact bytes remain unchanged. Source observations use
@@ -1786,6 +1262,86 @@ that conversation. An explicit workspace scope or saved-turn id still supports
 cross-conversation lookup. This uses the validated scope and linkage state,
 without interpreting phrases or adding a classifier to ordinary chat.
 
+An older result keeps a short outline of its values. Its own short text comes
+first, then names, dates and addresses. The full result stays available to inspect.
+
+Once reading has finished, the writer's packet leaves out handles that only reopen
+a page (`source_context_projection.READ_HANDLES`) and gives that space to page text.
+Citation IDs and notices about omitted pages stay. This is the packet for
+steps that still read and for the turns named above. Lists and plain questions get whole pages instead. There, a page
+that nearly repeats a newer one (`_near_repeats`) comes last but is never dropped for that reason.
+
+A front page often shows only names with a short label, such as a mark for new items.
+`listed_name_records` in `research_evidence_nodes.py` finds them, and `rank_list_records` puts the
+rows with the words of the request first. On such a page discovery opens the items before the menu.
+When the plan sorts by date, `dated_name_records` finds the items that show their own date or
+year. A date above or below a name belongs to it only when a clean start and end of the list show
+which side it is on. If both are possible, no date is used. These dates choose what to open. They
+are never a fact about an item.
+
+When newest items were asked for, `with_older_date` in `research_item_review.py` marks an item
+whose reviewed date is certainly more than a year old (`NEW_FOR_DAYS`). The item stays in the list.
+
+The shared research evidence packet uses LlamaIndex to split captured text into
+bounded passages. It uses sentence or token boundaries and can use document
+sections for retained Markdown files. It carries inspected passages in the same packet.
+Each passage keeps its original invocation, JSON pointer and character offset.
+The packet describes omissions explicitly. Discovery listings share an allowance
+once direct sources are available. If splitting fails, complete fields that fit
+remain visible and longer fields remain available through retained evidence
+inspection. A page made mostly of its own content links, such as a news front
+page, is shown as `linked_listing_records`: its link labels and the text between
+them in page order, each with an evidence ID, in place of sampled passages. If
+the page does not fit, the view counts what it left out. Local file and signed-in browser reads retain their native
+authorization and redaction. Artifact delivery and action explanations continue
+to use verified native receipts. Evidence preparation adds no provider calls
+or source access. Follow-up search results use the same local BM25 scorer to
+rank named searches within each provider query. Existing browser-read limits
+bound the selected destinations. An opened source is still required before
+publication uses a search result as evidence.
+
+Research publication uses the configured model to propose fields and citations
+from the shared evidence packet. LlamaIndex supplies passage splitting and
+parses structured text responses. The browser capture owns the observed source
+and tool receipt. The packet, model proposal, verifier, and renderer share one
+native evidence ID. The shared Mistune renderer uses an explicit grounded
+label or the source hostname and keeps the captured destination intact.
+Identical adjacent citations collapse within a line. A cited passage links to its
+own page and a cited listing record links to its target. A marker without a source is
+removed with its brackets, and so is a source name that stands alone behind a sentence.
+While an answer is built, "(not opened)" stands beside such a link. At the end of a chat
+turn `name_unopened_pages_once` replaces it with one sentence below the answer. In a list
+where an entry cites several pages, the sources stand on a line below each entry.
+Publication derives link
+status from native opened pages, typed discovery records, and captured links.
+For HTTP HTML, Parsel extracts anchors from the retained body without refetching.
+JSON Pointer resolves
+recorded fields, and local Tantivy token offsets map displayed quotes
+back to captured text when line breaks or spaces differ. The citation carries the original text and character
+offset. An independently opened page can establish item identity through a
+captured name in the exact fact sentence. LlamaIndex locates the sentence and
+the alignment helper maps the name to its original character span. User-assigned publisher
+pages provide evidence for their assigned subjects. Discovery listings can
+still provide item identity and context.
+
+Several items can sit in one section, card or line. Each item's name is part of its identity
+(`_research_display_subject`), wherever the name was quoted, so they are never merged and never
+share facts. A price or rating shown several times on an item's own opened page is accepted as a
+quote. Dates are not, because their place decides which day they mean. A page's saved event date
+answers only for the event it names, and never for a quote that shows another day.
+
+The writer gives facts only for the planned fields it can support, and a missing one stays open.
+Citation resolution is reused within a publication pass. Once required reads are complete,
+chat can publish supported facts immediately after an isolated citation failure.
+The shared
+renderer turns verified references into links. Follow-up discovery targets
+specific gaps and merges with verified fields from earlier work. Field
+diagnostics record submission and rejection counts by outcome and field ID,
+without logging source excerpts or generated prose.
+When every read in consecutive model rounds reuses previous captures, keep the
+original citation receipts available. Direct any further research to new
+relevant sources or use the reserved answer pass.
+
 Focused artifact packets contain bounded structured previews and explicit
 omission paths rather than cut JSON strings. They retain invocation identities;
 the common producer context exposes all retained records, including records
@@ -1801,7 +1357,32 @@ view is explicitly unavailable; shortened handles cannot become new tool input.
 These are model-view and recovery rules, not another grader or permission grant.
 Plain turns gain no model call, source fetch or broad database scan.
 
-### Request-owned Code Mode execution
+## Request-owned Code Mode execution
+
+`call_tools([...])` runs several independent lookups and returns one receipt per
+call, in the same order. Neighboring lookups in one model reply overlap the same
+way without Code Mode. At most two wait at once. A tool joins only when its spec
+declares `concurrent_read`, it is a read, and a standing permission of that person
+already covers the exact call. Otherwise it runs alone, so a group never opens a
+second approval card or spends a one-time permission twice. Admission, approvals
+and program results keep their order. Completed lookups are recorded before a
+failed or paused one, and are reused when the program resumes. After a restart a
+finished lookup may run again. Actions cannot join a group.
+
+Before a program starts, Monty's checker rejects a wrong `call_tool` style call or
+`receipt.output`, and no tool runs. Other findings never block a program, nor does
+any finding in a program that has its own `try`. A rejection uses one of the three
+corrections, like the runtime error it replaces.
+
+The sandbox itself stops an endless program after two seconds. The kill from
+outside also counts the program check and a busy computer, so it waits ten seconds
+longer. A worker lost before the first tool call is started again, at most twice.
+If it is still lost, or a program goes over its time or memory limit, and the
+request has changed nothing, Code Mode is withdrawn for this request. The model
+then calls the tools directly and can look into everything already read. Known
+difference: a Deep Agents task still ends at every such stop. After any completed or
+unconfirmed action, the run ends instead. The reply then lists what was done and
+what is uncertain, and never asks for details because of a technical failure.
 
 Research programs return selected findings, dates, regional scope, supporting
 passages, exact source URLs and unresolved questions together. The model view
@@ -1810,6 +1391,24 @@ full receipts remain available under their original invocation ids. Calendar
 adapters declare schedule record fields so bounded observations retain their
 times and exact identities without copying lengthy optional notes. Search
 snippets discover candidates; verified claims require underlying source evidence.
+
+Saved-turn search indexes the authorized result set in an in-memory SQLite FTS5
+table. BM25 ranks the matches and SQLite can return a relevant excerpt alongside
+the saved-turn ID. Exact reads still use the authorized stored turn and its
+character cursor. A display copy with the same conversation and turn ID does
+not displace the authoritative runtime record. The temporary index is discarded
+when the search completes.
+
+For direct web fetch, Trafilatura projects article text and metadata, Parsel
+keeps the visible page text, and Feedparser projects RSS or Atom entries from
+the response already captured by the HTTP client. The raw response and its
+observed address remain available for source evidence.
+
+Search provider responses and supported custom email envelopes use typed
+Pydantic projections. Gmail FULL responses and IMAP messages use Python's
+MIME body selection, so attached messages cannot replace the current message
+body. Attachment descriptors retain their source IDs for a separate read.
+
 
 The primary's structured scope decision also owns output and media format
 selection. Preparation does not run separate format/media model calls or scan
@@ -1990,6 +1589,8 @@ and [snapshot contract](https://pydantic.dev/docs/monty/concepts/snapshots/):
 | Native tool failure or approval | Stop or pause at the exact native call; retain a trusted continuation only when the feed ends safely | Apply the native repair/approval contract and preserve receipts |
 | Timeout or memory limit | Discard the heap, even if the worker still responds | End truthfully; retain completed action receipts |
 | Worker loss, mid-execution conversion failure or failed checkpoint restore | Mark the session unusable; no automatic replay or restore from the failed heap | Keep confirmed/unknown outcomes distinct; do not repeat writes |
+| Session journal busy | Retry the rolled-back transaction for up to 60 seconds per program; `/stop` ends the wait | The revision check prevents a second claim; no native call repeats |
+| Terminal stop after a page of this request was read | Close research and write the answer from retained receipts, naming what is unfinished | Never after a write with an unknown outcome or in a scheduled run; these keep the explicit stop message |
 
 Host helper exceptions use Monty's exception channel. An unknown external
 function becomes a correctable `NameError` naming the function, never a new host
@@ -1998,6 +1599,15 @@ than unsupported structured exception arguments.
 Resource failures while draining a failed feed also prevent checkpoint reuse.
 Only runtime-owned, compatible checkpoints may be restored; suspension state
 and native approval receipts remain authoritative across restarts.
+When older results are shortened and the normal view would hide what one of
+several opened mails is about, the read becomes one short row per mail
+(`_mail_key_lines`): sender, subject, date and up to three key numbers as exact
+text with their `evidence_ref`, or the first words of a mail without an amount.
+With very little room, only sender and amount remain. Numbers are ranked by
+format, never by words. The counts of a read that missed messages stay, and a
+program names its other results that were left out. References of drafts that
+nobody saw are taken back.
+
 Retained-evidence inspection is offered inside Code Mode when the current
 request has omitted native fields. It uses the existing inspector, ownership
 validation and shared 24,000-character view budget across the program's calls;
@@ -2049,7 +1659,7 @@ blocks stale program selections. No Node service is required. Stage changes and
 live acceptance are performed only after local verification and outside active
 user testing.
 
-### Native delegation preflight and saved local defaults
+## Native delegation preflight and saved local defaults
 
 `browser_run_task` owns its request-bound native read preflight, including when
 called first from Code Mode. It does not advertise a duplicate outer read
@@ -2091,7 +1701,11 @@ when a full link index would exceed the polling observation limit. Admission fai
 source-owned input schemas so the shared agent can repair that exact read before creating
 an alert. Missing confirmation in a complete relevant source is distinct from missing source
 data; admission and polling retain the same conditional evaluation and evidence checks.
-Terminal source validation failures use the shared outcome presenter across clients.
+Structured live conditions resolve the same RFC 6901 field paths as citations
+and use JSON Schema for comparisons. Change conditions compare the saved
+baseline and current source value. Terminal source validation failures use the
+shared outcome presenter across clients. One Parsel-backed asset reader supplies
+linked HTML references for artifact review and messaging delivery.
 
 Updater health verification runs independent Web and messaging bootstraps concurrently
 with the HTTP check. All enabled checks must pass. This also keeps the new release's
@@ -2121,3 +1735,31 @@ unmapped finished operation must not leave a count as the only active status.
 The context handling follows [Deep Agents offloading guidance](https://docs.langchain.com/oss/python/deepagents/context-engineering#offloading)
 and the [Monty host-value boundary](https://pydantic.dev/docs/monty/quickstart/python/#which-values-cross-the-boundary):
 retain original structured data for execution and retrieval; reduce only the model-facing view.
+
+## A steady start for every request of a question
+
+A provider reuses a request only up to the first difference: tool list, instructions,
+conversation. `request_start.py` therefore remembers for one question what was already
+sent. With OpenAI's Responses API and the ChatGPT sign-in:
+
+- The tool list keeps every tool this question already sent, and `allowed_tools` names
+  the ones that the step may call. A call outside the step is refused before it reaches
+  a tool. Scope, permission and approval checks are the same.
+- Instructions are compared paragraph by paragraph. Those that last through the question
+  come first, in a developer message, and those that change go to the end. So a paragraph
+  that differs in every step does not cost the others. A block of outside data stays in one
+  piece, with its boundaries and its warning. Some models put the top-level
+  `instructions` after the conversation and never reuse them.
+- The answer form joins the tool list like any tool. Only a step that can do nothing but
+  answer has its own short instructions and tools, and sends them plain.
+- An older result that was shortened once keeps its text while every result still has
+  at least 90% of the room it would get without this. Otherwise all of them are shortened
+  again. A complete view is worth more than a reused one.
+- The newest results that programs of the model returned keep their full size within half
+  the room for older results. The model would otherwise lose its own summary and build it again.
+
+A service that refuses a part gets the plain request, and the rest of that question stays
+plain, so a question repeats at most one request for this. A part that the service
+named is not tried again until Nullion restarts. `NULLION_STEADY_REQUEST_START=off` restores the plain requests.
+`steady_start` in the timing record names the parts that were sent, without content. If
+none was, it says why: `switched_off`, `not_for_this_step`, `refused` or `nothing_to_keep`.

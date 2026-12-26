@@ -31,6 +31,7 @@ def test_pdf_print_keeps_heading_with_next_block_and_preserves_all_text(tmp_path
     assert any(heading in page and 'DETAILS FOLLOW' in page for page in pages), pages
     visible = '\n'.join(pages)
     assert all(f'Record {index}' in visible for index in range(rows)), visible
-    delivery = prepare_reply_for_platform_delivery('Report attached.\nMEDIA:' + str(output), principal_id='operator')
+    delivery = prepare_reply_for_platform_delivery('Report attached.\nMEDIA:' + str(output), principal_id='operator',
+                                                   tool_results=[result])
     assert delivery.attachments == (output,)
     assert delivery.attachments[0].read_bytes().startswith(b'%PDF-')

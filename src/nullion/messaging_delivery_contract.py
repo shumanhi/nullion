@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from typing import Iterable
 
 
-ACTIVE_TASK_STATUS_PREFIXES = ("☐", "◑", "◒", "◐", "◓", "▤")
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +18,7 @@ class DeferredCronDispatch:
     task_group_id: str
     planner_status_text: str
     should_suppress_foreground_reply: bool = True
+    planner_card: dict[str, object] | None = None
 
 
 def foreground_reply_should_be_suppressed(tool_results: Iterable[object]) -> bool:
@@ -43,45 +43,29 @@ def apply_deferred_cron_dispatch_to_payload(
         payload["mini_agent_dispatch"] = True
         payload["task_group_id"] = dispatch.task_group_id
         payload["planner_status_text"] = dispatch.planner_status_text
+        if dispatch.planner_card is not None:
+            payload["planner_card"] = dispatch.planner_card
         payload["progress_status_text"] = dispatch.planner_status_text
         payload["planner_status_owned_by_background"] = True
     return payload
 
 
-def mark_background_owned_deferred_cron_output(output: dict[str, object]) -> dict[str, object]:
-    """Compatibility hook for old callers; new cron runs should not use it."""
-    output["foreground_reply_suppressed"] = True
-    return output
-
-
-def task_status_has_active_work(text: str) -> bool:
-    """Return true only for active checklist rows in the planner section."""
-    in_activity_section = False
-    for raw_line in str(text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        normalized_line = line.replace("*", "").strip()
-        normalized_label = normalized_line.casefold()
-        if normalized_label in {"activity", "activity live"}:
-            in_activity_section = True
-            continue
-        # Activity rows are historical tool evidence. They must not keep a
-        # platform typing indicator alive after the planner checklist is done.
-        if in_activity_section:
-            continue
-        if line.startswith(ACTIVE_TASK_STATUS_PREFIXES):
-            return True
-    return False
-
-
 def deferred_cron_dispatch_from_event(event: dict[str, object] | None) -> DeferredCronDispatch | None:
     """Return the foreground-owned status dispatch for a deferred cron turn."""
-    status = foreground_deferred_cron_planner_status_from_event(event)
-    if status is None:
+    if not isinstance(event, dict) or not isinstance(event.get("tool_results"), list):
         return None
-    group_id, text = status
-    return DeferredCronDispatch(task_group_id=group_id, planner_status_text=text)
+    for result in event["tool_results"]:
+        if not isinstance(result, dict) or result.get("tool_name") != "run_cron":
+            continue
+        output = result.get("output")
+        if status := _deferred_cron_status_from_output(output):
+            group_id, text = status
+            card = output.get("planner_card")
+            return DeferredCronDispatch(
+                task_group_id=group_id, planner_status_text=text,
+                planner_card=card if isinstance(card, dict) else None,
+            )
+    return None
 
 
 def deferred_cron_status_owned_by_background_from_event(event: dict[str, object] | None) -> bool:
@@ -110,19 +94,8 @@ def foreground_deferred_cron_planner_status_from_event(
     event: dict[str, object] | None,
 ) -> tuple[str, str] | None:
     """Return a visible running-status card for a deferred cron tool result."""
-    if not isinstance(event, dict):
-        return None
-    tool_results = event.get("tool_results")
-    if not isinstance(tool_results, list):
-        return None
-    for result in tool_results:
-        if not isinstance(result, dict) or result.get("tool_name") != "run_cron":
-            continue
-        output = result.get("output")
-        status = _deferred_cron_status_from_output(output)
-        if status is not None:
-            return status
-    return None
+    dispatch = deferred_cron_dispatch_from_event(event)
+    return (dispatch.task_group_id, dispatch.planner_status_text) if dispatch is not None else None
 
 
 def deferred_cron_dispatch_from_tool_results(tool_results: Iterable[object]) -> DeferredCronDispatch | None:

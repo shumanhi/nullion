@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import codecs
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from email.message import Message
 import hashlib
 import html
@@ -13,11 +14,19 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Iterable
+from typing import Annotated, Iterable
+
+from pydantic import BaseModel, ConfigDict, OnErrorOmit, StringConstraints, TypeAdapter
 from urllib.parse import quote
 from uuid import uuid4
 
 _MIN_HTML_ARTIFACT_BYTES = 64
+
+
+def file_digest(path: Path) -> str:
+    """Hash the current artifact bytes without buffering the whole file."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _selected_delivery_receipt(result, requirement_contract):
@@ -127,6 +136,121 @@ def history_artifact_reference_paths(tool_results) -> list[str]:
                     if isinstance(ref, dict) and ref.get("availability") == "available" and isinstance(ref.get("path"), str):
                         paths.append(ref["path"])
     return list(dict.fromkeys(paths))
+
+
+FOUND_FILES_KEY = "found_files_not_sent"
+
+
+def files_made_by_run(tool_results) -> set[str]:
+    """Files with a receipt from a tool of this request that writes files."""
+    from nullion.artifact_lifecycle import EXISTING_ARTIFACT_REFERENCE_TOOLS, artifact_candidate_versions, identity
+    from nullion.response_fulfillment_contract import artifact_paths_from_tool_results
+
+    rows = [row for row in tool_results or () if not isinstance(row, dict)
+            and row.tool_name not in EXISTING_ARTIFACT_REFERENCE_TOOLS and row.status == "completed"]
+    # What a command printed can be a list of old files.
+    rows = [replace(row, output={**row.output, "stdout": ""}) if row.tool_name == "terminal_exec" and isinstance(row.output, dict)
+            else row for row in rows]
+    written = [row.output.get("path") for row in rows
+               if row.tool_name in {"file_write", "file_patch"} and isinstance(row.output, dict)]
+    return {*artifact_candidate_versions(tool_results, include_existing_references=False),
+            *(identity(path) for path in [*artifact_paths_from_tool_results(rows), *written] if isinstance(path, str) and path)}
+
+
+def _files_looked_up(tool_results) -> set[str]:
+    """Files that this request found, listed, opened or named in a command."""
+    from nullion.artifact_lifecycle import identity
+    from nullion.response_fulfillment_contract import _TERMINAL_STDOUT_ATTACHMENT_PATH_RE, _pathlike_lines_from_text
+
+    paths = history_artifact_reference_paths(tool_results)
+    for row in tool_results or ():
+        output = row.output if isinstance(row.output, dict) else {}
+        if row.status != "completed":
+            continue
+        if row.tool_name == "file_read":
+            paths.append(output.get("path"))
+        elif row.tool_name == "file_search":
+            for match in output.get("matches") if isinstance(output.get("matches"), (list, tuple)) else ():
+                paths.append(match.get("path") if isinstance(match, dict) else match)
+        elif row.tool_name == "terminal_exec":
+            paths.extend(output.get("local_files") or ())
+            printed = str(output.get("stdout") or "")
+            paths.extend(path for path in _pathlike_lines_from_text(printed) if Path(path).is_absolute())
+            paths.extend(match.group("path").strip().rstrip(".,;:)]}")
+                         for match in _TERMINAL_STDOUT_ATTACHMENT_PATH_RE.finditer(printed))
+    return {identity(path) for path in paths if isinstance(path, str) and path.strip()}
+
+
+def source_delivery_requested(user_message: str, tool_results, source_scope_decision=None) -> bool:
+    """Whether the current plan proves, with the person's own words, that they want an existing file."""
+    scope = next((row.output for row in reversed(list(tool_results or ()))
+                  if row.tool_name == "request_tool_scope" and row.status == "completed" and isinstance(row.output, dict)), {})
+    if source_scope_decision is not None and getattr(source_scope_decision, "valid", True):
+        scope = {key: getattr(source_scope_decision, key, None)
+                 for key in ("source_artifact_delivery_requested", "source_artifact_request_evidence")}
+    quote = " ".join(str(scope.get("source_artifact_request_evidence") or "").split())
+    return bool(scope.get("source_artifact_delivery_requested") is True and quote
+                and quote in " ".join(str(user_message or "").split()))
+
+
+def hold_back_found_files(reply: str | None, artifacts, *, user_message: str, tool_results, source_scope_decision=None,
+                          started_utc: str | None = None) -> tuple[str | None, list[str], list[str]]:
+    """Keep files that this request only found from being sent. Returns the reply, the files and what was held back.
+
+    A file goes out by itself only when this request made it. An existing one needs the person's own request.
+    The decision is noted on the lookup's receipt, so every channel follows it.
+    """
+    from nullion.artifact_lifecycle import identity
+
+    artifacts = list(artifacts or ())
+    looked_up = _files_looked_up(tool_results)
+    if not looked_up:
+        return reply, artifacts, []
+    named = {identity(path) for path in [*media_candidate_paths_from_text(reply or ""), *artifacts]}
+    asked = source_delivery_requested(user_message, tool_results, source_scope_decision)
+    if asked and not named.intersection(looked_up):
+        held = set()
+    else:
+        held = looked_up - files_made_by_run(tool_results) - (named if asked else set())
+    uploads = nullion_data_home() / "uploads"
+    try:
+        started = datetime.fromisoformat(started_utc).timestamp() - 1 if started_utc else None
+    except ValueError:
+        started = None
+
+    def stays(path):
+        file = Path(path)
+        if path_is_within(file, uploads.resolve()):
+            return False
+        try:
+            stat = file.stat()
+        except OSError:
+            return True
+        # A command can make a file without a receipt of its own.
+        return started is None or max(stat.st_mtime, stat.st_ctime) < started
+
+    held = {path for path in held if stays(path)}
+    marked = [row for row in tool_results if isinstance(row.output, dict)
+              and row.tool_name in {"file_search", "file_read", "chat_history_search", "terminal_exec"}]
+    for row in marked:
+        row.output.pop(FOUND_FILES_KEY, None)
+    if not held:
+        return reply, artifacts, []
+    marked[-1].output[FOUND_FILES_KEY] = sorted(held)
+    if scope_declares_message_only(tool_results):
+        # This plan already rules out every file that the request didn't make.
+        return reply, [path for path in artifacts if identity(path) not in held], []
+    lines, dropped = [], []
+    for line in (reply or "").splitlines():
+        directive = parse_media_directive_line(line)
+        if directive is None or identity(str(directive.path)) not in held:
+            lines.append(line)
+            continue
+        dropped.append(identity(str(directive.path)))
+        if directive.path.name not in (reply or "").replace(line, ""):
+            lines.append(f"`{directive.path.name}`")
+    kept = [path for path in artifacts if identity(path) not in held]
+    return ("\n".join(lines).strip() if dropped else reply), kept, list(dict.fromkeys(dropped))
 
 
 def register_selected_existing_source_artifacts(*, reply: str, user_message: str, tool_results, artifact_roots,
@@ -382,6 +506,29 @@ def normalize_artifact_extensions(extensions: Iterable[str] | None) -> tuple[str
     return tuple(normalized)
 
 
+STRUCTURED_ARTIFACT_WRITERS = frozenset({
+    "document_create", "pdf_create", "pdf_edit", "presentation_create", "spreadsheet_create",
+})
+ARTIFACT_WRITERS = STRUCTURED_ARTIFACT_WRITERS | {"file_write", "render", "image_generate"}
+
+
+def required_task_extension(task) -> str | None:
+    """Normalize the typed task contract for production, verification and delivery."""
+    from nullion.attachment_format_graph import extension_for_artifact_kind
+
+    kind = (getattr(task, "metadata", None) or {}).get("required_artifact_kind")
+    kind = kind or getattr(getattr(task, "output", None), "artifact_kind", None)
+    if str(kind).lower().removeprefix(".") == "spreadsheet":
+        return None  # a family, not an extension
+    return next(iter(normalize_artifact_extensions([extension_for_artifact_kind(kind)])), None)
+
+
+def matching_task_artifacts(paths, task) -> list[str]:
+    required = required_task_extension(task)
+    return list(dict.fromkeys(str(path) for path in paths if path and str(path).strip()
+                              and (not required or artifact_format_extension(path) == required)))
+
+
 def is_unrequested_internal_sidecar_artifact(
     path: str | Path,
     *,
@@ -400,8 +547,6 @@ def is_unrequested_internal_sidecar_artifact(
         for token in re.split(r"[^a-z0-9]+", candidate.stem.lower())
         if token
     }
-    if suffix == ".json":
-        return bool(tokens & _INTERNAL_SIDECAR_ARTIFACT_TOKENS)
     if suffix in {".md", ".txt"}:
         return bool(tokens & _INTERNAL_SIDECAR_ARTIFACT_TOKENS)
     return False
@@ -487,6 +632,18 @@ def artifact_descriptors_for_paths(
     return descriptors
 
 
+def artifact_descriptors_for_roots(paths, roots, *, requested_extensions=None):
+    """Keep the first approved root for each file across overlapping workspaces."""
+    descriptors = {}
+    for root in dict.fromkeys(roots):
+        for descriptor in artifact_descriptors_for_paths(paths, artifact_root=root):
+            if requested_extensions is not None and is_unrequested_internal_sidecar_artifact(
+                    descriptor.path, requested_extensions=requested_extensions):
+                continue
+            descriptors.setdefault(descriptor.artifact_id, descriptor)
+    return list(descriptors.values())
+
+
 def artifact_output_descriptor(
     path: str | Path,
     *,
@@ -517,31 +674,45 @@ def artifact_output_descriptor(
     return descriptor
 
 
+class _ArtifactLocation(BaseModel):
+    model_config = ConfigDict(strict=True, from_attributes=True)
+    path: Annotated[str, StringConstraints(min_length=1)] | Path
+
+
+class _OutputDescriptor(BaseModel):
+    model_config = ConfigDict(strict=True)
+    role: str
+    path: Annotated[str, StringConstraints(min_length=1)]
+
+
+_OUTPUT_DESCRIPTORS = TypeAdapter(list[OnErrorOmit[_OutputDescriptor]])
+_LOCATIONS = TypeAdapter(list[OnErrorOmit[_ArtifactLocation | Path | str]])
+
+
+def artifact_locations(value: object) -> tuple[str, ...]:
+    """Decode stored locations without granting permission to deliver them."""
+    if isinstance(value, dict) and "path" not in value:
+        value = tuple(value.values())
+    rows = value if isinstance(value, (list, tuple, set, frozenset)) else (value,)
+    paths = (str(row.path if isinstance(row, _ArtifactLocation) else row).strip()
+             for row in _LOCATIONS.validate_python(list(rows), strict=True))
+    return tuple(dict.fromkeys(path for path in paths if path))
+
+
 def artifact_paths_from_output_descriptors(
     output: object,
     *,
     roles: Iterable[str] | None = None,
 ) -> list[str]:
-    if not isinstance(output, dict):
+    if not isinstance(output, dict) or not isinstance(output.get("artifact_descriptors"), (list, tuple)):
         return []
     role_set = set(roles or ARTIFACT_DELIVERY_ROLES)
-    paths: list[str] = []
-    descriptors = output.get("artifact_descriptors")
-    if isinstance(descriptors, (list, tuple)):
-        for descriptor in descriptors:
-            if not isinstance(descriptor, dict):
-                continue
-            role = descriptor.get("role")
-            if not isinstance(role, str) or role not in role_set:
-                continue
-            path = descriptor.get("path")
-            if isinstance(path, str) and path.strip():
-                paths.append(path)
-    return list(dict.fromkeys(paths))
+    descriptors = _OUTPUT_DESCRIPTORS.validate_python(list(output["artifact_descriptors"]), strict=True)
+    return list(dict.fromkeys(row.path for row in descriptors if row.role in role_set and row.path.strip()))
 
 
 def output_has_artifact_descriptors(output: object) -> bool:
-    return isinstance(output, dict) and isinstance(output.get("artifact_descriptors"), (list, tuple))
+    return isinstance(output, dict) and "artifact_descriptors" in output
 
 
 
@@ -591,6 +762,7 @@ def filter_source_artifact_paths(paths: Iterable[str], tool_results: Iterable[ob
     blocked: set[str] = set()
     deliverable: set[str] = set()
     excluded_extensions: set[str] = set()
+    held: set[str] = set()
     def identity(path: str) -> str:
         return str(Path(path).expanduser().resolve())
     for result in tool_results or ():
@@ -599,6 +771,8 @@ def filter_source_artifact_paths(paths: Iterable[str], tool_results: Iterable[ob
         status = result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
         if name == "request_tool_scope" and status == "completed" and isinstance(output, dict):
             excluded_extensions.update(normalize_artifact_extensions(output.get("excluded_artifact_extensions") or ()))
+        if isinstance(output, dict) and isinstance(output.get(FOUND_FILES_KEY), list):
+            held.update(identity(path) for path in output[FOUND_FILES_KEY])
         if name == "browser_run_task" and isinstance(output, dict) and output.get("result_kind") == "source_observations":
             audit = output.get("execution_audit")
             observed_paths = output.get("artifact_paths")
@@ -619,6 +793,7 @@ def filter_source_artifact_paths(paths: Iterable[str], tool_results: Iterable[ob
             elif role in {ARTIFACT_ROLE_SOURCE, ARTIFACT_ROLE_INTERMEDIATE}:
                 blocked.add(identity(descriptor["path"]))
     blocked.difference_update(deliverable)
+    blocked.update(held)
     from nullion.artifact_lifecycle import restored_delivery_paths
     restored = restored_delivery_paths(tool_results)
     return [path for path in paths if identity(path) not in blocked
@@ -1003,13 +1178,32 @@ def _media_directive_path_text(value: str) -> str:
 
 
 def literal_attachment_text(text: str) -> str:
-    """Render source-owned labels without turning them into attachments."""
-    for prefix in _ATTACHMENT_DIRECTIVE_PREFIXES:
+    """Render source-owned text without turning it into attachments."""
+    for prefix in (*_ATTACHMENT_DIRECTIVE_PREFIXES, "sandbox:"):
         text = text.replace(prefix, prefix[:-1] + "：")
-    for word in _ATTACHMENT_DIRECTIVE_WORDS:
-        if text.startswith(word + " "):
-            text = word + "：" + text[len(word) + 1:]
-    return text
+
+    def literal(line):
+        # A bare word before a path, or alone above one, is a directive too.
+        alone = line.strip().lstrip(_MEDIA_DIRECTIVE_STRIP_CHARS).strip()
+        while alone in _ATTACHMENT_DIRECTIVE_WORDS or parse_media_directive_line(line) is not None:
+            line = re.sub(rf"({'|'.join(_ATTACHMENT_DIRECTIVE_WORDS)})(?!：) ?", r"\1：", line, count=1)
+            alone = ""
+        return line
+
+    return "".join(map(literal, text.splitlines(keepends=True)))
+
+
+def without_new_attachments(before: str, after: str) -> str:
+    """What a clean-up step made of a text. It can join letters into an attachment line that nobody wrote."""
+    def named(text):
+        return {*media_candidate_paths_from_text(text), *re.findall(r"sandbox:[^\s)\]]*", text)}
+
+    known = named(before)
+    if named(after) <= known:
+        return after
+    lines = [line if named(line) <= known else literal_attachment_text(line) for line in after.splitlines(keepends=True)]
+    after = "".join(lines)
+    return after if named(after) <= known else literal_attachment_text(after)
 
 
 def parse_media_directive_line(raw_line: str) -> MediaDirective | None:
@@ -1047,6 +1241,12 @@ def parse_media_directive_line(raw_line: str) -> MediaDirective | None:
     if prefix and not prefix.lstrip("-*•> ").strip():
         prefix = ""
     attachment_path = line[media_index:].removeprefix(directive_prefix).strip()
+    # A Markdown wrapper is presentation, not part of the protocol path.
+    if prefix.endswith("](") and attachment_path.endswith(")"):
+        label = re.search(r"\[([^\[\]]+)\]\($", prefix)
+        if label:
+            prefix = prefix[:label.start()] + label[1]
+            attachment_path = attachment_path[:-1].rstrip()
     if not attachment_path:
         return None
     attachment_path = _media_directive_path_text(attachment_path)

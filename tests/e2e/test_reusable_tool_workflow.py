@@ -128,7 +128,7 @@ def test_chat_create_run_restart_and_reuse_with_new_arguments(tmp_path,monkeypat
             if aux is not None:return aux
             self.steps+=1
             if self.steps==1:return tool('request_tool_scope',{'capabilities':['local_tools']})
-            if self.steps==2:return tool('local_tool_search',{'query':'sum_values'})
+            if self.steps==2:return tool('local_tool_search',{'query':'values sum'})
             if self.steps==3:
                 found=last_output(kw,'local_tool_search')['tools'][0]
                 assert found['revision']==model.revision and found['execution_verified']

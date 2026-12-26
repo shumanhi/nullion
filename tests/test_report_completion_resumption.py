@@ -2,7 +2,8 @@ import pytest
 from tests.workflow_provider_protocol import workflow_provider_reply
 from datetime import UTC, datetime
 
-from nullion.agent_orchestrator import AgentOrchestrator, TurnResult, _tool_invocation_signature
+from nullion.agent_orchestrator import AgentOrchestrator, TurnResult
+from nullion.agent_turn.policy import _tool_invocation_signature
 from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
 from nullion.runtime import bootstrap_persistent_runtime
 from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult

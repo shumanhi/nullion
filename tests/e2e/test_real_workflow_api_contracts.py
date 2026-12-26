@@ -520,14 +520,14 @@ def test_cron_scheduler_generates_pdf_and_delivers_single_clean_attachment(
     assert delivery.media_directive_count == 1
     assert pdf_path.read_bytes().startswith(b"%PDF")
     assert len(PdfReader(str(pdf_path)).pages) == 1
-    for principal_id in ("telegram_chat", "user:slack-member", "user:discord-member"):
+    for principal_id in ("user:slack-member", "user:discord-member"):
+        # The path alone never brings the file to somebody else.
         platform_delivery = prepare_reply_for_platform_delivery(
             sent_text,
             principal_id=principal_id,
         )
-        assert platform_delivery.text == "**SCHEDULED TASK: CNN screenshot PDF**\n\nCNN screenshot PDF created successfully."
-        assert platform_delivery.attachments == (pdf_path,)
-        assert platform_delivery.unavailable_attachment_count == 0
+        assert platform_delivery.attachments == ()
+        assert platform_delivery.unavailable_attachment_count == 1
     stored = crons.get_cron(job.id)
     assert stored is not None
     assert stored.last_result == "ok"
@@ -1418,6 +1418,9 @@ def test_telegram_browser_detail_answer_does_not_trigger_terminal_revalidation(
         async def close_session(self, session_id: str) -> None:
             return None
 
+    # This made-up browser has no page to watch. tests/e2e/test_press_needs_a_confirmation.py uses real pages.
+    monkeypatch.setattr(BrowserTools, "_watched_press", lambda self, invocation, session_id, act, **_: act())
+    monkeypatch.setattr(BrowserTools, "_details_on_page", lambda self, *_: ())
     browser_tools = BrowserTools(
         backend=DeterministicBrowserBackend(),
         pool=BrowserSessionPool(),
@@ -1552,7 +1555,7 @@ def test_telegram_browser_detail_answer_does_not_trigger_terminal_revalidation(
     assert typed_assertion["result"]["url"] == anchored_target_url
 
 
-def test_agent_browser_turns_run_concurrently_with_isolated_task_sessions() -> None:
+def test_agent_browser_turns_run_concurrently_with_isolated_task_sessions(monkeypatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -1648,6 +1651,9 @@ def test_agent_browser_turns_run_concurrently_with_isolated_task_sessions() -> N
             }
 
     backend = BarrierBackend()
+    # This made-up browser has no page to watch. tests/e2e/test_press_needs_a_confirmation.py uses real pages.
+    monkeypatch.setattr(BrowserTools, "_watched_press", lambda self, invocation, session_id, act, **_: act())
+    monkeypatch.setattr(BrowserTools, "_details_on_page", lambda self, *_: ())
     browser_tools = BrowserTools(
         backend=backend,
         pool=BrowserSessionPool(),
@@ -2220,9 +2226,11 @@ def test_cron_delivery_contract_e2e_matrix_covers_text_file_both_silent_and_defa
     from nullion.tools import ToolResult
     from nullion.workspace_storage import workspace_storage_roots_for_principal
 
-    report = tmp_path / "nullion-artifact-cron-contract-report.json"
-    report.write_text('{"status":"ready"}', encoding="utf-8")
+    # JSON is internal state unless a job asks for it, so use a deliverable format.
     principal_id = "telegram:contract-chat"
+    report = workspace_storage_roots_for_principal(principal_id).artifacts / "nullion-artifact-cron-contract-report.csv"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("status\nready\n", encoding="utf-8")
     html_report = workspace_storage_roots_for_principal(principal_id).artifacts / "cron-contract-report.html"
     html_report.parent.mkdir(parents=True, exist_ok=True)
     html_report.write_text(
@@ -4114,6 +4122,7 @@ def test_planner_download_task_gets_local_inspection_scope_and_delivers_artifact
         from nullion.runtime import bootstrap_persistent_runtime
         from nullion.task_decomposer import DagPlan, DecomposedTask
         from nullion.task_queue import TaskPriority, TaskResult
+        from nullion.deep_agent_runner import _verify_task_files
         from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
         monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
@@ -4138,20 +4147,9 @@ def test_planner_download_task_gets_local_inspection_scope_and_delivers_artifact
                         output="Downloaded and inspected the local source artifact.",
                         context_out={"row_count": 3},
                     )
-                if config.task.title == "Verify artifact":
-                    return TaskResult(
-                        task_id=config.task.task_id,
-                        status="success",
-                        output="Verified the requested spreadsheet artifact.",
-                        context_out=config.context_in,
-                    )
-                if config.task.title == "Deliver receipt":
-                    return TaskResult(
-                        task_id=config.task.task_id,
-                        status="success",
-                        output="Spreadsheet delivery receipt is ready.",
-                        context_out=config.context_in,
-                    )
+                if config.task.title in {"Verify artifact", "Deliver receipt"}:
+                    # Only a real check of the file's contents allows its delivery.
+                    return _verify_task_files(config, context_in=config.context_in, tool_results=())
                 artifact = artifact_root_for_principal("telegram_chat") / "planner_download_scope.xlsx"
                 artifact.parent.mkdir(parents=True, exist_ok=True)
                 from openpyxl import Workbook
@@ -4169,6 +4167,8 @@ def test_planner_download_task_gets_local_inspection_scope_and_delivers_artifact
                         "Saved file:\n"
                         "`planner_download_scope.xlsx`"
                     ),
+                    # Files count only when reported as artifacts, never from prose.
+                    artifacts=[str(artifact)],
                 )
 
         monkeypatch.setattr(mini_agent_runner, "MiniAgentRunner", FakeMiniAgentRunner)
@@ -4263,7 +4263,8 @@ def test_planner_download_task_gets_local_inspection_scope_and_delivers_artifact
             "file_search",
             "archive_extract",
         }
-        assert runs[1]["context_in"] == {"row_count": 3}
+        source, = runs[1]["context_in"]["dependencies"]
+        assert source["status"] == "success" and source["context"] == {"row_count": 3}
         artifact_deliveries = [delivery for delivery in deliveries if delivery.get("is_artifact")]
         assert len(artifact_deliveries) == 1
         assert Path(str(artifact_deliveries[0]["text"])).name == "planner_download_scope.xlsx"
@@ -4276,7 +4277,6 @@ async def _run_planner_unfinished_source_scenario(
     monkeypatch,
 ) -> None:
     from nullion.agent_orchestrator import AgentOrchestrator
-    from nullion.artifacts import artifact_root_for_principal
     from nullion.mini_agent_runs import MiniAgentRunStatus
     import nullion.mini_agent_runner as mini_agent_runner
     from nullion.runtime import bootstrap_persistent_runtime
@@ -4287,39 +4287,17 @@ async def _run_planner_unfinished_source_scenario(
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("NULLION_MINI_AGENT_SUPERVISION_INTERVAL_SECONDS", "0.1")
     monkeypatch.setenv("NULLION_PLANNER_MINI_AGENT_TIMEOUT_SECONDS", "240")
-    monkeypatch.setenv("NULLION_PLANNER_DEPENDENCY_RECOVERY_ATTEMPTS", "1")
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
     deliveries: list[dict[str, object]] = []
-    runs: list[dict[str, object]] = []
+    runs: list[str] = []
 
     class FakeMiniAgentRunner:
         async def run(self, config, **_kwargs):  # noqa: ANN001, ANN003
-            runs.append({
-                "title": config.task.title,
-                "retry_count": config.task.retry_count,
-                "allowed_tools": tuple(config.task.allowed_tools),
-                "description": config.task.description,
-                "timeout_s": config.timeout_s,
-            })
-            if config.task.title == "Research source data":
-                return TaskResult(
-                    task_id=config.task.task_id,
-                    status="failure",
-                    error="Timed out after 180s without reaching a terminal state.",
-                )
-            artifact = artifact_root_for_principal("telegram_chat") / "nyc_promotional_recovered.pdf"
-            artifact.parent.mkdir(parents=True, exist_ok=True)
-            artifact.write_bytes(b"%PDF-1.4\n%planner recovery e2e\n")
-            return TaskResult(
-                task_id=config.task.task_id,
-                status="success",
-                output=(
-                    "Recovered and created the requested PDF.\n\n"
-                    "Saved file:\n"
-                    "`nyc_promotional_recovered.pdf`"
-                ),
-            )
+            runs.append(config.task.title)
+            assert config.task.title == "Research source data", "Never run a producer with failed prerequisites"
+            return TaskResult(task_id=config.task.task_id, status="failure",
+                error="Timed out after 180s without reaching a terminal state.")
 
     monkeypatch.setattr(mini_agent_runner, "MiniAgentRunner", FakeMiniAgentRunner)
 
@@ -4393,22 +4371,13 @@ async def _run_planner_unfinished_source_scenario(
         await orchestrator.shutdown_dispatcher()
 
     artifact_deliveries = [delivery for delivery in deliveries if delivery.get("is_artifact")]
-    # The recovery runner only writes a file; it never completes the failed
-    # research. File existence cannot certify the required source work.
     assert artifact_deliveries == []
     final_results = [str(delivery.get("text") or "") for delivery in deliveries
                      if not delivery.get("is_status")]
-    assert any("No report was published." in text for text in final_results)
-    assert all("Recovered and created" not in text for text in final_results)
-    assert [run["title"] for run in runs] == ["Research source data", "Create PDF"]
-    recovered_run = runs[-1]
-    assert recovered_run["retry_count"] == 1
-    assert set(recovered_run["allowed_tools"]) == {"pdf_create", "browser_navigate", "browser_extract_text"}
-    assert "Dependency recovery context" in str(recovered_run["description"])
-    assert recovered_run["timeout_s"] == 240
-    persisted_statuses = [run.status for run in runtime.store.list_mini_agent_runs()]
-    assert MiniAgentRunStatus.FAILED in persisted_statuses
-    assert MiniAgentRunStatus.COMPLETED in persisted_statuses
+    assert len(final_results) == 1 and "No report was published." in final_results[0]
+    assert runs == ["Research source data"]
+    persisted = runtime.store.list_mini_agent_runs()
+    assert {run.status for run in persisted} == {MiniAgentRunStatus.FAILED}
 
 
 def test_planner_research_scratch_html_is_not_delivered_as_attachment(

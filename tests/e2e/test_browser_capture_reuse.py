@@ -42,8 +42,10 @@ def test_followups_read_verified_capture_without_reentering_browser(tmp_path, mo
         def create(self, **kwargs):
             if "keys relationship, effect" in kwargs.get("system", ""):
                 continue_turn = linked and current in prompts
+                candidates = json.loads(kwargs["messages"][0]["content"][0]["text"])["active_requests"]
+                target = next((row["index"] for row in candidates if "browser_run_task" in row["completed_tools"]), None)
                 return text(json.dumps({"relationship": "follow_up" if continue_turn else "separate",
-                    "effect": "continue", "confidence": 1, "target_index": 0 if continue_turn else None,
+                    "effect": "continue" if continue_turn else None, "confidence": 1, "target_index": target if continue_turn else None,
                     "target_is_explicit": continue_turn}))
             protocol = workflow_provider_reply(kwargs, completion=False)
             if protocol is not None:
@@ -95,6 +97,10 @@ def test_followups_read_verified_capture_without_reentering_browser(tmp_path, mo
                                "truncated": False, "atomic_text_capture": True}]}
         else:
             output = capture(url, at, "$20")
+            output["observations"][0].update(source_id=0, control_index=3)
+            document = output["captured_documents"][0]
+            document["source_id"] = 0
+            output["captured_documents"].append({**document, "source_id": 1, "main_document_text": "Otra opción $999"})
             if capture_kind == "partial":
                 output.update(report_status="partial", execution_audit={"complete": True},
                               unknowns=["Horario de devolución no visible"])
@@ -137,5 +143,9 @@ def test_followups_read_verified_capture_without_reentering_browser(tmp_path, mo
         else:
             result, = [r for r in turn["tool_results"] if r["tool_name"] == "chat_history_search"]
             assert result["output"]["source_invocation_id"] == browser_calls[cid]
+            if capture_kind in {"adaptive", "partial"}:
+                assert result["output"]["page"]["source_id"] == 0
+                assert result["output"]["observations"][0]["control_index"] == 3
+                assert result["output"]["page"]["text"] == "$20\nOtra opción $35"
         assert not any(r["tool_name"] == "browser_run_task" for event in events[1:] for r in event["tool_results"])
     assert statistics.mean(times) < 1.5 and max(times) < 2, times

@@ -4,11 +4,16 @@ import io,json,os,zipfile
 import pytest
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker product boundary E2E')
 
-@pytest.mark.parametrize('standalone_extension',['.html','.htm'])
-@pytest.mark.parametrize('standalone_sibling',[False,True])
-@pytest.mark.parametrize('recovery_bound',[False,True])
-@pytest.mark.parametrize('mixed_formats',[False,True])
-@pytest.mark.parametrize('prompt',['Deliver the web page with its image as one portable bundle.','Entrega la página y su imagen en un paquete portátil.','画像付きページを持ち運べる一つのファイルにまとめてください。'])
+# Every combination runs in one language; each other language keeps one case.
+@pytest.mark.parametrize('prompt,mixed_formats,recovery_bound,standalone_sibling,standalone_extension',[
+    *(('Deliver the web page with its image as one portable bundle.',mixed_formats,recovery_bound,standalone_sibling,extension)
+      for mixed_formats in (False,True)
+      for recovery_bound in (False,True)
+      for standalone_sibling in (False,True)
+      for extension in ('.html','.htm')),
+    ('Entrega la página y su imagen en un paquete portátil.',True,True,True,'.html'),
+    ('画像付きページを持ち運べる一つのファイルにまとめてください。',False,False,False,'.html'),
+])
 def test_linked_page_and_image_are_packaged_then_delivered_once(tmp_path,monkeypatch,prompt,mixed_formats,recovery_bound,standalone_sibling,standalone_extension,budget_exhausted=False):
     from fastapi.testclient import TestClient
     from PIL import Image

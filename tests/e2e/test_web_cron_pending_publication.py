@@ -39,7 +39,7 @@ def test_verified_report_publication_requires_all_attachments(tmp_path, monkeypa
     assert publication.outbox.get("missing-attachment") is None
 
 
-@pytest.mark.parametrize("mode", ["unchanged", "changed", "routed_elsewhere", "committed_before_restart"])
+@pytest.mark.parametrize("mode", ["unchanged", "changed", "routed_elsewhere", "committed_before_restart", "json"])
 def test_locked_web_history_recovers_the_original_scheduled_report_after_restart(tmp_path, monkeypatch, mode):
     from anyio import fail_after
     from cron_scheduler_helpers import finish_scheduler
@@ -60,8 +60,11 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
         mode=PolicyMode.ALLOW, selector="*", created_by="fixture", created_at=datetime.now(UTC),
     ))
     conversation = "web:operator"
-    report = artifact_root_for_principal(conversation) / "verified.html"
+    suffix = ".json" if mode == "json" else ".html"
+    report = artifact_root_for_principal(conversation) / ("verified" + suffix)
     html = _responsive_html_with_delivery_guard("<!doctype html><html><body><h1>Valore 37</h1></body></html>")
+    if mode == "json":
+        html = '{"valore":37}'
     registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
     writes = []
     save = _build_file_write_handler(allowed_roots=(tmp_path,))
@@ -71,7 +74,7 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
         return save(invocation)
 
     registry.register(ToolSpec("file_write", "Salva", ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
-        False, 5, capability_tags=("local_files",), produced_artifact_extensions=(".html",),
+        False, 5, capability_tags=("local_files",), produced_artifact_extensions=(suffix,),
         input_schema={"type": "object"}), tracked_file_write)
 
     class Provider:
@@ -84,8 +87,8 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
             if self.calls == 1:
                 return tool_response("request_tool_scope", {
                     "capabilities": ["local_files"], "tool_names": ["file_write"],
-                    "required_tool_names": ["file_write"], "artifact_extensions": [".html"],
-                    "required_outcomes": [{"id": "file", "kind": "artifact", "description": "HTML report"}],
+                    "required_tool_names": ["file_write"], "artifact_extensions": [suffix],
+                    "required_outcomes": [{"id": "file", "kind": "artifact", "description": f"{suffix[1:].upper()} report"}],
                 })
             if self.calls == 2:
                 return tool_response("code_mode", {"tool_names": ["file_write"],
@@ -134,9 +137,9 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
     with sqlite3.connect(history_store._path) as blocker:
         with TestClient(first_app) as client:
             response = client.post("/api/crons", json={
-                "name": "Verifica giornaliera", "schedule": "0 6 * * *", "task": "Allega il rapporto HTML.",
+                "name": "Verifica giornaliera", "schedule": "0 6 * * *", "task": f"Allega il rapporto {suffix[1:].upper()}.",
                 "enabled": True, "delivery_channel": "web", "delivery_target": conversation,
-                "artifact_delivery_options": {"requires_attachment_delivery": True, "required_artifact_extensions": [".html"]},
+                "artifact_delivery_options": {"requires_attachment_delivery": True, "required_artifact_extensions": [suffix]},
             })
             assert response.status_code == 200, response.text
             job_id = response.json()["job"]["id"]
@@ -149,7 +152,8 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
             finish_scheduler(schedulers[-1])
             assert report.read_bytes() == html.encode()
             assert len(writes) == 1
-            assert crons.get_cron(job_id).last_result is None
+            # Only the scheduler lease is recorded until publication is acknowledged.
+            assert crons.get_cron(job_id).last_result == "running"
             if mode != "committed_before_restart":
                 assert not any(e.event_type in {"cron.delivery.saved", "cron.delivery.failed"}
                                and e.payload.get("cron_id") == job_id for e in runtime.store.list_events())
@@ -191,10 +195,10 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
             visible = rows(client)
             assert [m["text"] for m in visible if m["role"] == "user"] == ["Prima", "Dopo"]
             published = [m for m in visible if m["role"] == "bot"]
-            if mode in {"unchanged", "committed_before_restart"}:
+            if mode in {"unchanged", "committed_before_restart", "json"}:
                 message, = published
                 attachment, = message["artifacts"]
-                assert attachment["name"] == "verified.html"
+                assert attachment["name"] == report.name
                 assert client.get(attachment["url"]).content == html.encode()
                 assert crons.get_cron(job_id).last_result in {"ok", "partial_success"}
                 assert rows(client) == visible
@@ -255,14 +259,19 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
                 message, = published
                 assert "report file changed" in message["text"] and message["is_error"]
                 assert not message.get("artifacts")
-                assert crons.get_cron(job_id).last_result.startswith("error:")
+                job = crons.get_cron(job_id)
+                assert job.last_result.startswith("error:")
+                from nullion.tracker_status import tracker_statuses
+                facts = tracker_statuses(runtime.checkpoint_path, [job])[job_id]
+                assert facts["last_delivery_succeeded"] is True
+                assert facts["consecutive_failures"] == 0
             else:
                 assert not published
                 assert not client.get("/api/chat/history/web:other").json()["messages"]
             with sqlite3.connect(sidecar) as conn:
                 terminal, = conn.execute("SELECT payload FROM delivery_outbox").fetchone()
             assert json.loads(terminal)["status"] == (
-                "published" if mode in {"unchanged", "committed_before_restart"} else "failed_terminal"
+                "published" if mode in {"unchanged", "committed_before_restart", "json"} else "failed_terminal"
             )
             if mode == "committed_before_restart":
                 assert len(post_publication_locks) == 1
@@ -274,3 +283,60 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
                         (job_id,),
                     ).fetchone()
                 assert saved_receipts == (1,)
+
+
+@pytest.mark.parametrize("extension", [".json", ".csv"])
+def test_delegated_report_keeps_the_selected_download_version_in_history(tmp_path, monkeypatch, extension):
+    """Exercise the real outbox, Web delivery, SQLite history and both downloaded file versions."""
+    import asyncio
+    from nullion import config, crons, web_app
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifact_lifecycle import publication_file_digests
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.config import NullionSettings
+    from nullion.result_aggregator import ResultAggregator
+    from nullion.task_queue import TaskRegistry
+    from nullion.tools import ToolRegistry
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path / "workspaces"))
+    settings = NullionSettings(doctor_enabled=False)
+    monkeypatch.setattr(config, "load_settings", lambda *args, **kwargs: settings)
+    monkeypatch.setattr(web_app, "load_settings", lambda *args, **kwargs: settings)
+    monkeypatch.setattr(crons.CronScheduler, "start", lambda scheduler: None)
+    conversation = "web:operator"
+    report = artifact_root_for_principal(conversation) / ("承認" + extension)
+    report.parent.mkdir(exist_ok=True, parents=True)
+    data = b'{"value":37}' if extension == ".json" else b'value\n37\n'
+    report.write_bytes(data)
+    original = report.stat()
+    agent = AgentOrchestrator(model_client=object())
+    app = web_app.create_app(runtime, orchestrator=agent, registry=ToolRegistry())
+
+    def history(client):
+        response = client.get(f"/api/chat/history/{conversation}?sync_runtime=1")
+        assert response.status_code == 200, response.text
+        return [p for row in response.json()["messages"] for p in row.get("artifacts") or []]
+
+    with TestClient(app) as client:
+        service = ResultAggregator(deliver_fn=agent._deliver_fn, task_registry=TaskRegistry(),
+                                   outbox_path=tmp_path / "deliveries.db")
+        files = publication_file_digests([str(report)], ())
+        service._outbox.enqueue("prepared", {"conversation_id": conversation, "summary": "日報",
+            "artifact_digests": files, "artifacts": list(files), "delivered_artifacts": [],
+            "text_delivered": False, "work_complete": True, "status": "pending", "attempts": 0, "retry_at": 0})
+        asyncio.run(service.retry_pending_deliveries())
+        asyncio.run(service.retry_pending_deliveries())
+        payload, = history(client)
+        url = payload["url"]
+        assert url.startswith("/api/artifacts/verified-")
+        assert client.get(url).content == data
+        web_app._WEB_ARTIFACTS.clear()
+        os.utime(report, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+        assert history(client)[0]["url"] == url
+        assert client.get(url).content == data
+        report.write_bytes(data.replace(b"37", b"41"))
+        os.utime(report, ns=(original.st_atime_ns, original.st_mtime_ns))
+        changed, = history(client)
+        assert changed.get("missing") and "url" not in changed and "preview_url" not in changed
+        assert client.get(url).status_code in {404, 409, 410}

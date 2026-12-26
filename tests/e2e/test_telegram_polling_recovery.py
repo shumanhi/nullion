@@ -31,7 +31,7 @@ def test_repeated_polling_failures_rebuild_without_false_online_messages(tmp_pat
     async def send(*args):
         sent.append(args)
 
-    monkeypatch.setattr(telegram_entrypoint, '_send_operator_telegram_message', send)
+    monkeypatch.setattr(telegram_entrypoint, '_send_operator_telegram_delivery', send)
     monkeypatch.setattr(telegram_entrypoint.signal, 'signal', lambda *_: None)
     monkeypatch.setattr(telegram_entrypoint.time, 'sleep', delays.append)
     with pytest.raises(KeyboardInterrupt):

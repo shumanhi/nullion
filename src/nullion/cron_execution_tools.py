@@ -5,16 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import json
 import logging
+from threading import Lock
 import time
 from typing import Iterable
 
-from nullion.tools import ToolInvocation, ToolResult
+from nullion.admin_settings import SETTINGS_TOOLS
+from nullion.tools import ToolInvocation, ToolResult, project_tool_definitions, spec_tags
 
 logger = logging.getLogger(__name__)
 
+CRON_SCOPE_MIN_CONFIDENCE = 0.65
 CRON_EXECUTION_BLOCKED_CAPABILITY_TAGS = frozenset({"scheduler", "live_tracking"})
 CRON_EXECUTION_BLOCKED_TOOLS = frozenset(
     {
+        *SETTINGS_TOOLS,
         "create_cron",
         "delete_cron",
         "delete_reminder",
@@ -32,6 +36,58 @@ CRON_EXECUTION_STRUCTURED_READ_SIDE_EFFECTS = frozenset({"read"})
 CRON_EXECUTION_STRUCTURED_WRITE_SIDE_EFFECTS = frozenset({"account_write"})
 CRON_CONNECTOR_SCOPE_TIMEOUT_SECONDS = 5.0
 CRON_EXECUTION_CONTRACT_TIMEOUT_SECONDS = 30.0
+
+
+def scheduled_model_tool(tool):
+    """Present the producer's responsibilities without the foreground dispatch instructions."""
+    if tool.get('name') != 'request_tool_scope':
+        return tool
+    from copy import deepcopy
+    from nullion.workflow_recovery import SCHEDULED_DISPATCH_OUTCOME_KINDS
+
+    schema = deepcopy(tool.get('input_schema') or {})
+    properties = schema.get('properties', {})
+    if 'required_outcomes' not in properties:
+        return tool
+    for key in ('scheduler_selection_policy', 'scheduler_toggle_enabled', 'scheduler_target_scope', 'scheduler_action'):
+        properties.pop(key, None)
+    blocked = {'scheduler_read', 'scheduler_run', 'scheduler_mutate', 'live_tracking', 'settings'}
+    for key, excluded in (('capabilities', blocked), ('tool_names', CRON_EXECUTION_BLOCKED_TOOLS),
+                          ('required_tool_names', CRON_EXECUTION_BLOCKED_TOOLS)):
+        items = properties.get(key, {}).get('items', {})
+        if 'enum' in items:
+            items['enum'] = [name for name in items['enum'] if name not in excluded]
+            if not items['enum']:
+                items.pop('enum')
+                properties[key]['maxItems'] = 0
+    outcomes = properties['required_outcomes']
+    fields = outcomes.get('items', {}).get('properties', {})
+    fields.pop('cron_write', None)
+    kind = fields.get('kind', {})
+    if 'enum' in kind:
+        kind['enum'] = [name for name in kind['enum'] if name not in SCHEDULED_DISPATCH_OUTCOME_KINDS]
+    outcomes['description'] = (
+        'Declare the underlying findings as facts, requested files as artifacts and only separately '
+        'requested changes as actions. The scheduler already owns dispatch, schedule state and report '
+        'delivery. Exclude those from your outcomes. Reuse existing IDs when updating evidence.')
+    return {**tool, 'input_schema': schema, 'description': (
+        'You are producing the report inside a running scheduled task. Request missing capabilities '
+        'or update outcomes using completed reads. Return the report directly. The scheduler delivers it. '
+        'Include exact required tools for separately authorized changes, preserve approval requirements, '
+        'and verify those changes with native receipts. Use displayed evidence_ref IDs for facts. '
+        'Use empty capabilities for evidence updates alone.')}
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledDeliveryHistory:
+    """Current scheduler observation, separate from callable tools and source reads."""
+
+    run_id: str
+    job_id: str
+    conversation_id: str
+    local_date: str | None
+    timezone: str | None
+    absence_verified: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,12 +121,14 @@ class CronExecutionToolRegistry:
         checkpoint_journal=None,
         browser_session_id: str | None = None,
         source_scope_contract: dict[str, object] | None = None,
+        scheduled_delivery_history: ScheduledDeliveryHistory | None = None,
     ) -> None:
         self._delegate = delegate
         self._checkpoint_journal = checkpoint_journal
         self._browser_session_id = browser_session_id
         # Describes an already validated selection, never a permission grant.
         self.scheduled_source_scope = dict(source_scope_contract or {})
+        self.scheduled_delivery_history = scheduled_delivery_history
         self._allowed_tool_names = (
             frozenset(str(name).strip() for name in allowed_tool_names if str(name).strip())
             if allowed_tool_names is not None
@@ -88,13 +146,7 @@ class CronExecutionToolRegistry:
             if str(provider_id).strip()
         )
 
-    @staticmethod
-    def _spec_tags(spec: object) -> frozenset[str]:
-        return frozenset(
-            str(tag).strip().lower()
-            for tag in (getattr(spec, "capability_tags", ()) or ())
-            if str(tag).strip()
-        )
+    _spec_tags = staticmethod(spec_tags)
 
     @staticmethod
     def _connector_provider_id_from_invocation(invocation: ToolInvocation) -> str:
@@ -190,14 +242,14 @@ class CronExecutionToolRegistry:
             if self._is_listed_spec(spec)
         ]
 
-    def list_tool_definitions(self, *args, **kwargs) -> list[dict[str, object]]:
-        definitions = self._delegate.list_tool_definitions(*args, **kwargs)
-        allowed_names = {str(getattr(spec, "name", "") or "") for spec in self.list_specs()}
-        return [
-            definition
-            for definition in definitions
-            if str(definition.get("name") or "") in allowed_names
-        ]
+    def tool_definition_names(self) -> set[str]:
+        return {spec.name for spec in self.list_specs() if getattr(spec, "name", "")}
+
+    def list_tool_definitions(self, *args, include=None, **kwargs) -> list[dict[str, object]]:
+        names = self.tool_definition_names()
+        if include is not None:
+            names.intersection_update(include)
+        return project_tool_definitions(self._delegate, names, *args, **kwargs)
 
     def filesystem_allowed_roots(self):
         return self._delegate.filesystem_allowed_roots()
@@ -305,6 +357,30 @@ class CronExecutionToolRegistry:
 
     def __getattr__(self, name: str):
         return getattr(self._delegate, name)
+
+
+class CronSinglePageReadRegistry(CronExecutionToolRegistry):
+    """Expose one runtime-selected read during an alert continuation."""
+
+    def __init__(self, delegate, tool_name: str, arguments: dict[str, object]):
+        super().__init__(delegate, allowed_tool_names={tool_name}, allowed_structured_tool_names={tool_name},
+                         scheduled_delivery_history=getattr(delegate, "scheduled_delivery_history", None))
+        self._read = (tool_name, dict(arguments))
+        self.executed_invocation_id: str | None = None
+        self._lock = Lock()
+
+    def list_specs(self) -> list[object]:
+        with self._lock:
+            return [] if self.executed_invocation_id is not None else super().list_specs()
+
+    def invoke(self, invocation: ToolInvocation) -> ToolResult:
+        with self._lock:
+            if self.executed_invocation_id is not None or (invocation.tool_name, invocation.arguments) != self._read:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "denied",
+                    {"reason": "scheduled_read_different_or_already_executed", "executed": False},
+                    "The scheduled recovery only authorizes the selected source page.")
+            self.executed_invocation_id = invocation.invocation_id
+        return super().invoke(invocation)
 
 
 def _registry_has_connector_tools(registry) -> bool:
@@ -491,7 +567,7 @@ def _extract_structured_connector_scope_ids(text: str) -> tuple[set[str], set[st
     return provider_ids, app_ids
 
 
-def _extract_response_text(response: object) -> str:
+def extract_scope_response_text(response: object) -> str:
     if not isinstance(response, dict):
         return ""
     content = response.get("content")
@@ -540,7 +616,7 @@ def _parse_cron_connector_scope_decision(
             if provider_id in connected_provider_ids
         )
     )
-    allow = bool(requires_connector and provider_ids and confidence >= 0.65)
+    allow = bool(requires_connector and provider_ids and confidence >= CRON_SCOPE_MIN_CONFIDENCE)
     return CronConnectorScopeDecision(
         allow_connector_tools=allow,
         provider_ids=provider_ids if allow else (),
@@ -646,7 +722,7 @@ def build_cron_connector_scope_decision(
                     and isinstance(value.get("write_tool_names"), list)
                     and all(name in available_writes for name in value["write_tool_names"])
                     and isinstance(value.get("confidence"), (int, float))
-                    and (not value["allow_connector_tools"] or value["confidence"] >= 0.65)
+                    and (not value["allow_connector_tools"] or value["confidence"] >= CRON_SCOPE_MIN_CONFIDENCE)
                     and (not value["write_tool_names"] or (value["allow_connector_tools"] and any(
                         provider.get("provider_id") in value["provider_ids"] and provider.get("permission_mode") == "write"
                         for provider in provider_summaries)))
@@ -740,7 +816,7 @@ def build_cron_connector_scope_decision(
             return CronConnectorScopeDecision(failure_reason="incomplete_model_response")
     elapsed_ms = (time.perf_counter() - started) * 1000
     decision = _parse_cron_connector_scope_decision(
-        _extract_response_text(response),
+        extract_scope_response_text(response),
         connected_provider_ids=connected_provider_ids,
     )
     if not decision.valid:
@@ -753,7 +829,7 @@ def build_cron_connector_scope_decision(
         return CronConnectorScopeDecision(failure_reason="invalid_model_response")
     if resolve_execution_contract:
         try:
-            payload = json.loads(_extract_response_text(response))
+            payload = json.loads(extract_scope_response_text(response))
             selected = payload.get("write_tool_names", [])
             mode = payload.get("delivery_mode", "")
             chat_mode = payload.get("chat_delivery_mode")

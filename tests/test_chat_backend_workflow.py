@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from io import BytesIO
+
 import gzip
 import socket
 import zlib
@@ -115,7 +117,7 @@ def test_search_web_uses_fallbacks_filters_unsafe_urls_and_raises_when_blocked(m
     monkeypatch.setattr(chat_backend, "_ddg_html_search", lambda query, limit: [])
     monkeypatch.setattr(
         chat_backend,
-        "_bing_html_search",
+        "_bing_feed_search",
         lambda query, limit: [
             {"title": "Unsafe", "url": "http://127.0.0.1", "snippet": ""},
             {"title": "Safe", "url": "https://example.com", "snippet": "ok"},
@@ -129,9 +131,75 @@ def test_search_web_uses_fallbacks_filters_unsafe_urls_and_raises_when_blocked(m
 
     assert chat_backend.search_web("query", limit=5) == [{"title": "Safe", "url": "https://example.com", "snippet": "ok"}]
 
-    monkeypatch.setattr(chat_backend, "_bing_html_search", lambda query, limit: [])
+    monkeypatch.setattr(chat_backend, "_bing_feed_search", lambda query, limit: [])
     with pytest.raises(RuntimeError, match="no usable results"):
         chat_backend.search_web("query", limit=5)
+
+
+@pytest.mark.parametrize("backend,body", [
+    ("_ddg_html_search", """
+      <aside>Navigation</aside>
+      <div class='result'>
+        <a href='https://duckduckgo.com/y.js?ad_domain=example.org' class='result__a'>広告</a>
+      </div>
+      <div class='result'>
+        <a href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Frail%3Fa%3D1%26b%3D2'
+           class='result__a'><b>鉄道</b> 運行</a>
+        <div class='result__snippet'>今朝から再開</div>
+      </div>
+    """),
+    ("_bing_feed_search", """
+      <rss version="2.0"><channel>
+        <item><title>Navigation</title><link>https://www.bing.com/search?q=1</link></item>
+        <item><title>鉄道 運行</title><link>https://example.com/rail?a=1&amp;b=2</link>
+        <description><![CDATA[<b>今朝から再開</b>]]></description></item>
+      </channel></rss>
+    """),
+])
+def test_search_projects_only_provider_result_records(monkeypatch, backend, body) -> None:
+    from nullion import chat_backend
+
+    class Response(BytesIO):
+        headers = {}
+
+    monkeypatch.setattr(chat_backend.urllib.request, "urlopen", lambda *args, **kwargs: Response(body.encode()))
+    assert getattr(chat_backend, backend)("鉄道", 1) == [
+        {"title": "鉄道 運行", "url": "https://example.com/rail?a=1&b=2", "snippet": "今朝から再開"},
+    ]
+
+
+@pytest.mark.parametrize("first", [
+    [{"title": "Unsafe", "url": "http://localhost/a", "snippet": "内容"}],
+    [{"title": "Only a title", "url": "https://example.test/results", "snippet": ""}],
+])
+def test_search_continues_past_unusable_first_results(monkeypatch, first):
+    from nullion import chat_backend
+    from urllib.parse import parse_qs, urlsplit
+
+    def fetch(request, **kwargs):
+        assert parse_qs(urlsplit(request.full_url).query) == {"format": ["rss"], "q": ["機種 & 比較"]}
+        return ResponseDouble(b"""<rss version="2.0"><channel>
+        <item><title>Navigation</title><link>https://www.bing.com/images/search?q=x</link></item>
+        <item><title>Unsafe</title><link>http://localhost/a</link><description>Local</description></item>
+        <item><title>Camera</title><link>https://example.test/model</link><description>Specs</description></item>
+        </channel></rss>""")
+
+    monkeypatch.setattr(chat_backend, "_ddg_html_search", lambda *args: first)
+    monkeypatch.setattr(chat_backend.urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(chat_backend.socket, "getaddrinfo", lambda *args, **kwargs: [
+        (socket.AF_INET, 0, 0, "", ("8.8.8.8", 443))])
+    assert chat_backend.search_web("機種 & 比較", 1) == [
+        {"title": "Camera", "url": "https://example.test/model", "snippet": "Specs"}]
+
+
+def test_search_keeps_safe_candidates_without_snippets_if_other_engine_is_empty(monkeypatch):
+    from nullion import chat_backend
+
+    candidates = [{"title": "Article", "url": "https://example.test/item", "snippet": ""}]
+    monkeypatch.setattr(chat_backend, "_ddg_html_search", lambda *args: candidates)
+    monkeypatch.setattr(chat_backend.urllib.request, "urlopen", lambda *args, **kwargs: ResponseDouble(b"<html>empty</html>"))
+    monkeypatch.setattr(chat_backend, "_validate_fetch_url", lambda url: url)
+    assert chat_backend.search_web("資料", 1) == candidates
 
 
 def test_generate_chat_reply_dispatches_orchestrator_and_handles_approval_errors(monkeypatch) -> None:
@@ -248,3 +316,102 @@ def test_generate_chat_reply_uses_dispatch_fast_path(monkeypatch) -> None:
         )
         == "Working on 2 task(s)."
     )
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_search_failure_records_both_engine_outcomes_after_payment_error(monkeypatch, batch):
+    from urllib.error import HTTPError
+    from nullion import chat_backend, providers
+    from nullion.tools import ToolInvocation, _build_web_search_handler
+
+    def paid(*args):
+        raise HTTPError('https://search.test/', 402, 'Payment Required', {}, None)
+
+    def fail(*args):
+        raise TimeoutError('private details')
+
+    monkeypatch.setattr(providers, '_brave_web_search', paid)
+    monkeypatch.setattr(chat_backend, '_ddg_html_search', fail)
+    monkeypatch.setattr(chat_backend, '_bing_feed_search', lambda *args: [])
+    bound = providers.resolve_plugin_provider_kwargs(plugin_name='search_plugin', provider_name='brave_search_provider')
+    args = {'queries': ['東京', '大阪'], 'independent_queries': True} if batch else {'query': '東京'}
+    result = _build_web_search_handler(bound['web_searcher'])(ToolInvocation('id', 'web_search', 'p', args))
+    assert result.status == 'failed'
+    for row in result.output.get('query_outcomes', [result.output]):
+        assert row['status_code'] == 402
+        assert row['search_attempts'] == {'duckduckgo': 'timeout', 'bing': 'empty'}
+    from nullion.public_search_batch import query_diagnostics
+    failures = query_diagnostics(result.output)
+    assert len(failures) == (2 if batch else 1)
+    assert all(row['search_attempts'] == {'duckduckgo': 'timeout', 'bing': 'empty'} for row in failures)
+    assert '東京' not in str(failures) and 'private details' not in str(result)
+
+
+def test_builtin_search_respects_site_operator_before_reading_candidates(monkeypatch):
+    from nullion import chat_backend
+
+    def lead(host, snippet='本文'):
+        return {'title': '案内', 'url': f'https://{host}', 'snippet': snippet}
+
+    unrelated = [lead('unrelated.test'), lead('notexample.test'), lead('cdn.example.test.evil.test/catalog', ''),
+                 lead('example.test/other')]
+    expected = lead('support.example.test/catalog/12')
+    checked = []
+    monkeypatch.setattr(chat_backend, '_validate_fetch_url', checked.append)
+    monkeypatch.setattr(chat_backend, '_ddg_html_search', lambda *_: unrelated)
+    monkeypatch.setattr(chat_backend, '_bing_feed_search', lambda *_: [*unrelated, expected])
+    assert chat_backend.search_web('site:example.test/catalog 製品', 1) == [expected]
+    assert checked == [expected['url']]
+    assert chat_backend.search_web('"site:example.test" 製品', 1) == unrelated[:1]
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_payment_error_with_completed_public_engines_does_not_disable_changed_query(monkeypatch, batch):
+    from urllib.error import HTTPError
+    from nullion import chat_backend, providers
+    from nullion.public_search_batch import empty_search_queries, search_provider_requires_action
+    from nullion.tools import ToolInvocation, _build_web_search_handler
+
+    def paid(*args):
+        raise HTTPError("https://search.test/", 402, "Payment Required", {}, None)
+
+    monkeypatch.setattr(providers, "_brave_web_search", paid)
+    monkeypatch.setattr(chat_backend, "_ddg_html_search", lambda *_: [])
+    monkeypatch.setattr(chat_backend, "_bing_feed_search", lambda *_: [
+        {"url": "https://example.org/fiches", "title": "Fiche", "snippet": "Format papier A4"}])
+    monkeypatch.setattr("nullion.chat_backend._validate_fetch_url", lambda *_: None)
+    handler = _build_web_search_handler(providers.resolve_plugin_provider_kwargs(
+        plugin_name="search_plugin", provider_name="brave_search_provider")["web_searcher"])
+    queries = ["site:exemple.test 東京", "site:exemple.test 大阪"]
+    args = {"queries": queries, "independent_queries": True} if batch else {"query": queries[0]}
+    first = handler(ToolInvocation("a", "web_search", "p", args))
+    assert first.output["failure_scope"] == "invocation"
+    assert empty_search_queries(first) == tuple(queries if batch else queries[:1])
+    assert not search_provider_requires_action([first])
+    for row in first.output.get("query_outcomes", [first.output]):
+        assert row["status_code"] == 402
+        assert row["search_attempts"] == {"duckduckgo": "empty", "bing": "no_safe_links"}
+    second = handler(ToolInvocation("b", "web_search", "p", {"query": "format papier"}))
+    assert second.status == "completed"
+    assert second.output["results"][0]["title"] == "Fiche"
+
+
+def test_payment_mixed_failures_follow_latest_engine_evidence():
+    from urllib.error import HTTPError
+    from nullion.chat_backend import SearchUnavailable
+    from nullion.public_search_batch import empty_search_queries, search_provider_requires_action
+    from nullion.tools import ToolInvocation, _build_web_search_handler
+
+    def unavailable(query, limit):
+        attempts = {"a": "timeout", "b": "empty" if query == "東京" else "error"}
+        raise HTTPError("https://search.test/", 402, "", {}, None) from SearchUnavailable(attempts)
+
+    handler = _build_web_search_handler(unavailable)
+    hard = handler(ToolInvocation("a", "web_search", "p", {"query": "大阪"}))
+    assert search_provider_requires_action([hard])
+    mixed = handler(ToolInvocation("b", "web_search", "p", {
+        "queries": ["東京", "大阪"], "independent_queries": True}))
+    assert mixed.output["failure_scope"] == "invocation"
+    assert not empty_search_queries(mixed)
+    assert not search_provider_requires_action([hard, mixed])
+    assert search_provider_requires_action([mixed, hard])

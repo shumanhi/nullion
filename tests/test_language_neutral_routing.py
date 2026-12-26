@@ -35,10 +35,12 @@ from nullion.turn_context_policy import TurnToolScopeDecision
 
 
 class StructuredDispatchModel:
-    def __init__(self, *, relationship: str, effect: str = "continue", confidence: float = 0.9) -> None:
+    def __init__(self, *, relationship: str, effect: str = "continue", confidence: float = 0.9,
+                 target_is_explicit: bool = False) -> None:
         self.relationship = relationship
         self.effect = effect
         self.confidence = confidence
+        self.target_is_explicit = target_is_explicit
         self.calls = []
 
     def create(self, **kwargs):
@@ -52,6 +54,8 @@ class StructuredDispatchModel:
                             "relationship": self.relationship,
                             "effect": self.effect,
                             "confidence": self.confidence,
+                            "target_index": 0 if self.relationship == "follow_up" else None,
+                            "target_is_explicit": self.target_is_explicit,
                         }
                     ),
                 }
@@ -477,7 +481,7 @@ def test_chat_ambiguity_fallback_does_not_continue_from_prior_url_reply():
 
 
 def test_chat_ambiguity_classifier_uses_structured_model_output_for_follow_up():
-    model = StructuredDispatchModel(relationship="follow_up")
+    model = StructuredDispatchModel(relationship="follow_up", target_is_explicit=True)
     thread = [
         {
             "user": "https://example.com を .pdf で保存",
@@ -500,7 +504,7 @@ def test_chat_ambiguity_classifier_uses_structured_model_output_for_follow_up():
 
 
 def test_chat_ambiguity_classifier_uses_recent_completed_turn_without_keyword_gate():
-    model = StructuredDispatchModel(relationship="follow_up")
+    model = StructuredDispatchModel(relationship="follow_up", target_is_explicit=True)
     thread = [
         {
             "user": "¿Hay tren de Nueva York a San Francisco?",
@@ -535,6 +539,8 @@ def test_chat_ambiguity_classifier_uses_previous_assistant_context_for_bare_repl
     classifier, reason = _chat_ambiguity_classifier(
         thread,
         model_client=model,
+        reply_context_text=thread[-1]["user"],
+        previous_assistant_message=thread[-1]["assistant"],
         structured_followup_evidence=True,
         allow_plain_compact_classification=True,
     )

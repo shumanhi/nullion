@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from nullion.artifacts import file_digest
 from nullion.response_fulfillment_contract import artifact_paths_from_tool_results
 from nullion.tools import ToolResult, ToolSideEffectClass
 
@@ -16,7 +17,7 @@ def bundled_html_replacements(paths, *, html_transform=None) -> dict[str, set[st
     from zipfile import BadZipFile, ZipFile
 
     from nullion.artifacts import artifact_format_extension
-    from nullion.messaging_adapters import _LinkedHtmlAssetParser
+    from nullion.html_source_reads import linked_asset_references
     from urllib.parse import unquote, urlsplit
     import re
 
@@ -37,11 +38,9 @@ def bundled_html_replacements(paths, *, html_transform=None) -> dict[str, set[st
         # are indirect dependencies, so keep the loose copy when present.
         if css_dependency.search(content):
             return False
-        parser = _LinkedHtmlAssetParser()
-        parser.feed(content)
         remaining = 5 * 1024 * 1024
         root = path.resolve().parent
-        for reference in dict.fromkeys(parser.references):
+        for reference in dict.fromkeys(linked_asset_references(content)):
             address = urlsplit(reference)
             if address.scheme in {"http", "https", "data"} or reference.startswith("#"):
                 continue
@@ -292,23 +291,14 @@ def svg_data_image_document(source: str, *, require_drawing: bool = True) -> str
 
 def html_svg_media_summary(content: str) -> dict[str, int]:
     """Return content-free media diagnostics and the shared SVG evidence count."""
-    from html.parser import HTMLParser
+    from parsel import Selector
 
-    class Sources(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.sources = []
+    from nullion.html_source_reads import image_sources
 
-        def handle_starttag(self, tag, attrs):
-            if tag == "img":
-                self.sources.append(dict(attrs).get("src") or "")
-
-    parser = Sources()
     try:
-        parser.feed(content)
+        sources = image_sources(Selector(text=content, type="html"))
     except (ValueError, IndexError):
-        parser.sources = []
-    sources = parser.sources
+        sources = []
     data_svg = [source for source in sources if source.casefold().startswith("data:image/svg+xml")]
     fragments = inline_svg_fragments(content)
     return {
@@ -330,15 +320,16 @@ def self_contained_html_svg_count(content: str) -> int:
 
 def _workbook_structure_evidence(package) -> dict[str, object]:
     """Inspect bounded OOXML and follow actual worksheet drawing relations."""
-    import posixpath
     from xml.etree import ElementTree as ET
+    from lxml.etree import XMLSyntaxError
+    from openpyxl.packaging.relationship import get_dependents, get_rels_path
     main = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
     relation = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
     chart_tag = '{http://schemas.openxmlformats.org/drawingml/2006/chart}chart'
     remaining = 4 * 1024 * 1024
     complete = True
     cache = {}
-    def document(name):
+    def document(name, *, read_dependents=False):
         nonlocal remaining, complete
         if name in cache:
             return cache[name]
@@ -348,22 +339,18 @@ def _workbook_structure_evidence(package) -> dict[str, object]:
                 complete = False
                 return None
             remaining -= item.file_size
-            root = ET.fromstring(package.read(item))
+            root = get_dependents(package, name) if read_dependents else ET.fromstring(package.read(item))
             cache[name] = root
             return root
-        except (KeyError, OSError, ValueError, ET.ParseError):
+        except (KeyError, OSError, ValueError, ET.ParseError, XMLSyntaxError):
             complete = False
             return None
     def relationships(source):
-        name = posixpath.join(posixpath.dirname(source), '_rels', posixpath.basename(source) + '.rels')
+        name = get_rels_path(source)
         if name not in package.namelist():
             return {}
-        root = document(name)
-        if root is None:
-            return {}
-        return {row.get('Id'): (posixpath.normpath(posixpath.join(posixpath.dirname(source), row.get('Target', ''))).lstrip('/')
-                if not row.get('Target', '').startswith('/') else row.get('Target', '').lstrip('/'))
-                for row in root if row.get('TargetMode') != 'External' and row.get('Id') and row.get('Target')}
+        return {row.Id: row.Target for row in document(name, read_dependents=True) or ()
+                if row.TargetMode != 'External' and row.Id and row.Target}
     workbook = document('xl/workbook.xml')
     if workbook is None:
         return {'workbook_inspection_complete': False}
@@ -585,16 +572,13 @@ def artifact_structure_evidence(path: Path) -> dict[str, object]:
     if path.suffix.lower() == ".zip":
         # Inspect portable HTML in place; never extract archive paths.
         import posixpath
-        from html.parser import HTMLParser
         from urllib.parse import urlparse, unquote
         from zipfile import ZipFile, BadZipFile
-        class References(HTMLParser):
-            def __init__(self):
-                super().__init__()
-                self.images = []
-            def handle_starttag(self, tag, attrs):
-                if tag == "img":
-                    self.images.append(dict(attrs).get("src") or "")
+
+        from parsel import Selector
+
+        from nullion.html_source_reads import image_sources, page_asset_sources
+
         try:
             with ZipFile(path) as archive:
                 members = [row for row in archive.infolist() if not row.is_dir()]
@@ -609,10 +593,10 @@ def artifact_structure_evidence(path: Path) -> dict[str, object]:
                             or len(documents) >= 12):
                         return {"inspection_complete": False, "reason": "archive_html_limit"}
                     remaining -= member.file_size
-                    parser = References()
-                    parser.feed(archive.read(member).decode("utf-8", errors="replace"))
+                    content = archive.read(member).decode("utf-8", errors="replace")
                     assets, unsafe = [], []
-                    for reference in parser.images:
+                    document = Selector(text=content, type="html")
+                    for reference in (*image_sources(document), *page_asset_sources(document)):
                         parsed = urlparse(reference)
                         if parsed.scheme in {"data", "http", "https"}:
                             continue
@@ -631,32 +615,22 @@ def artifact_structure_evidence(path: Path) -> dict[str, object]:
             return {"inspection_complete": False, "reason": "unreadable_archive"}
     if path.suffix.lower() not in {".html", ".htm"}:
         return {}
-    from html.parser import HTMLParser
     import base64
     import io
     from urllib.parse import unquote_to_bytes
     from PIL import Image
+    from parsel import Selector
+
     from nullion.artifact_validation import MAX_TEXT_ARTIFACT_BYTES
-
-    class Assets(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.sources = []
-            self.svg_count = 0
-
-        def handle_starttag(self, tag, attrs):
-            if tag == "svg":
-                self.svg_count += 1
-            if tag == "img":
-                self.sources.append(dict(attrs).get("src") or "")
+    from nullion.html_source_reads import image_sources, page_asset_sources
 
     try:
         if path.stat().st_size > MAX_TEXT_ARTIFACT_BYTES:
             return {"inspection_complete": False, "reason": "size_limit"}
-        parser = Assets()
-        parser.feed(path.read_text(encoding="utf-8", errors="replace"))
+        document = Selector(text=path.read_text(encoding="utf-8", errors="replace"), type="html")
+        sources = image_sources(document)
         decoded = invalid = linked = svg_images = 0
-        for source in parser.sources:
+        for source in sources:
             if not source.lower().startswith("data:image/"):
                 linked += 1
                 continue
@@ -672,25 +646,38 @@ def artifact_structure_evidence(path: Path) -> dict[str, object]:
                 decoded += 1
             except Exception:
                 invalid += 1
-        local_assets = []
         from urllib.parse import urlparse, unquote
-        for source in parser.sources:
-            parsed = urlparse(source)
-            if parsed.scheme not in {"", "file"} or parsed.netloc not in {"", "localhost"} or not parsed.path:
-                continue
-            relative = Path(unquote(parsed.path))
-            candidate = (path.parent / relative).resolve()
-            contained = not parsed.scheme and not relative.is_absolute() and candidate.is_relative_to(path.parent.resolve())
-            local_assets.append({"reference": source, "available_in_artifact_directory":
-                contained and candidate.is_file(), "portable_reference": contained})
-        return {"inspection_complete": True, "image_count": len(parser.sources),
+
+        def local_references(references):
+            rows = []
+            for source in references:
+                parsed = urlparse(source)
+                if parsed.scheme not in {"", "file"} or parsed.netloc not in {"", "localhost"} or not parsed.path:
+                    continue
+                relative = Path(unquote(parsed.path))
+                candidate = (path.parent / relative).resolve()
+                contained = (not parsed.scheme and not relative.is_absolute()
+                             and candidate.is_relative_to(path.parent.resolve()))
+                rows.append({"reference": source, "available_in_artifact_directory":
+                    contained and candidate.is_file(), "portable_reference": contained})
+            return rows
+
+        local_assets = local_references(sources)
+        page_assets = local_references(page_asset_sources(document))
+        return {"inspection_complete": True, "image_count": len(sources),
                 "linked_local_image_assets": local_assets[:20],
                 "linked_local_image_assets_complete": len(local_assets) <= 20,
+                **({"linked_local_page_assets": page_assets[:20],
+                    "linked_local_page_assets_complete": len(page_assets) <= 20} if page_assets else {}),
                 "decoded_embedded_raster_image_count": decoded, "invalid_embedded_image_count": invalid,
-                "linked_image_count": linked, "inline_svg_count": parser.svg_count,
+                "linked_image_count": linked, "inline_svg_count": len(document.css("svg")),
                 "svg_image_count": svg_images}
     except (OSError, ValueError):
         return {"inspection_complete": False, "reason": "unreadable_html"}
+
+
+def has_linked_local_assets(facts) -> bool:
+    return bool(facts.get("linked_local_image_assets") or facts.get("linked_local_page_assets"))
 
 
 def verified_html_delivery_variant(path: str | Path) -> str | None:
@@ -706,12 +693,15 @@ def verified_html_delivery_variant(path: str | Path) -> str | None:
                for doc in facts.get("portable_html_documents", ())):
             return "linked"
         return None
-    assets = facts.get("linked_local_image_assets") or ()
+    images = facts.get("linked_local_image_assets") or ()
+    page_assets = facts.get("linked_local_page_assets") or ()
+    assets = (*images, *page_assets)
     linked_count = facts.get("linked_image_count")
-    if (assets and facts.get("linked_local_image_assets_complete") and linked_count == len(assets)
+    if (assets and facts.get("linked_local_image_assets_complete") and facts.get("linked_local_page_assets_complete", True)
+            and linked_count == len(images)
             and all(asset.get("portable_reference") and asset.get("available_in_artifact_directory") for asset in assets)):
         return "linked"
-    if linked_count == 0 and not facts.get("invalid_embedded_image_count"):
+    if linked_count == 0 and not page_assets and not facts.get("invalid_embedded_image_count"):
         if (facts.get("decoded_embedded_raster_image_count") or facts.get("inline_svg_count")
                 or facts.get("svg_image_count")):
             return "embedded"
@@ -762,10 +752,7 @@ def artifact_review_records(paths, results, *, registry, allowed_roots, include_
             before = path.stat()
             if not path.is_file() or before.st_size <= 0:
                 continue
-            digest = hashlib.sha256()
-            with path.open('rb') as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                    digest.update(chunk)
+            digest = file_digest(path)
             after = path.stat()
             if (before.st_size,before.st_mtime_ns) != (after.st_size,after.st_mtime_ns):
                 continue
@@ -775,8 +762,8 @@ def artifact_review_records(paths, results, *, registry, allowed_roots, include_
         record_id = f'{parent.invocation_id}:artifact:{identity}'
         binding = {'record_kind':'artifact', 'parent_invocation_id':parent.invocation_id,
             'filename':path.name,'extension':path.suffix.lower(), 'size_bytes':after.st_size,
-            'sha256':digest.hexdigest()}
+            'sha256':digest}
         records.append(ToolResult(record_id,parent.tool_name,'completed',{
             'result_kind':'artifact_receipt','artifact_path':str(path), 'artifact_record_binding':binding}))
-        fingerprints[record_id] = json.dumps({'path':str(path),'sha256':digest.hexdigest()},sort_keys=True)
+        fingerprints[record_id] = json.dumps({'path':str(path),'sha256':digest},sort_keys=True)
     return records,fingerprints

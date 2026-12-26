@@ -4,13 +4,109 @@ from __future__ import annotations
 import json
 import hashlib
 import unicodedata
+from collections import Counter
 from collections.abc import Mapping
+from functools import lru_cache
 
 
-def with_source_observation_refs(result, output):
+def browser_preflight_interrupted(output):
+    """A pending choice or cancellation cannot invite further interaction."""
+    return (output.get("requires_user_choice") or output.get("terminal_user_action_required")
+            or output.get("failure_reason") == "request_cancelled" or any(
+                isinstance(page, Mapping) and (
+                    page.get("requires_user_choice") or page.get("failure_reason") == "request_cancelled"
+                ) for page in output.get("pages") or ()))
+
+
+def native_browser_continuation(output):
+    """The native read producer owns the interaction contract, including failed preflights."""
+    if not isinstance(output, dict) or output.get("completion_scope") != "tool_step":
+        return None
+    strategy = output.get("strategy")
+    if not isinstance(strategy, dict) or strategy.get("kind") != "native_read_preflight":
+        return None
+    continuation = strategy.get("continuation")
+    return continuation if isinstance(continuation, dict) and not browser_preflight_interrupted(output) else None
+
+
+def pending_worker_controls(output):
+    """A released worker can request fresh interaction, never reuse its old IDs."""
+    if (not isinstance(output, Mapping) or output.get('result_kind') != 'source_observations'
+            or output.get('report_status') != 'partial' or browser_preflight_interrupted(output)
+            or not worker_tab_closed(output)):
+        return False
+    handoff = output.get('continuation')
+    return bool(isinstance(handoff, Mapping) and handoff.get('kind') == 'alternative_source'
+                and handoff.get('pending_controls') and 'browser_run_task' in (handoff.get('tool_names') or ()))
+
+
+# A third failed visit ends the search for another site. Each visit can take a minute.
+MAX_FAILED_VISITS = 3
+POSSIBLY_SUBMITTED = 'possibly_submitted'
+
+
+def _site_name(url):
+    """The host alone. The rest of an address can hold a token, and no address decides whether a visit counts."""
+    from urllib.parse import urlsplit
+
+    try:
+        return urlsplit(str(url or '')).hostname or 'the site'
+    except ValueError:
+        return 'the site'
+
+
+def failed_sites(results):
+    """Each failed site visit of this request as (host, failure), unless a later visit brought a result.
+
+    A visit that may have submitted something always stays, whatever it or a later one found.
+    """
+    from nullion.request_outcomes import _reused_observation
+
+    sites = []
+    for result in results:
+        output = result.output
+        if result.tool_name != 'browser_run_task' or not isinstance(output, Mapping) or _reused_observation(result):
+            continue
+        handoff = output.get('continuation')
+        reason = handoff.get('reason') if isinstance(handoff, Mapping) else None
+        if reason == POSSIBLY_SUBMITTED or reason == 'source_failed' and output.get('report_status') == 'blocked':
+            sites.append((_site_name(handoff.get('failed_source_url')),
+                          reason if reason == POSSIBLY_SUBMITTED else handoff.get('failure')))
+        elif output.get('report_status') in {'completed', 'partial'}:
+            sites = [site for site in sites if site[1] == POSSIBLY_SUBMITTED]
+    return tuple(sites)
+
+
+def failed_sites_text(sites):
+    """Say what was tried and what happened. The page's own labels are not an answer."""
+    ends = {'access_refused': 'but it refused the visit.', 'site_error': 'but it showed an error instead of results.',
+            POSSIBLY_SUBMITTED: 'but it showed an error after something may already have been submitted. '
+                                'Please check there before you try again.'}
+    return ' '.join(f"I tried {host}, {ends.get(failure, ends['site_error'])}" for host, failure in dict.fromkeys(sites))
+
+
+def failed_browser_preflight(result):
+    """The native page read ran, but the delegated interaction never started."""
+    if result.tool_name != "browser_run_task" or result.status != "failed":
+        return None
+    output = result.output
+    continuation = native_browser_continuation(output)
+    if (continuation and output.get("executed") is False
+            and output.get("execution_scope") == "delegated_interaction"):
+        return continuation
+    return None
+
+
+def source_execution_blocked(output):
+    """A transport success cannot turn a skipped or blocked read into evidence."""
+    return isinstance(output, Mapping) and (output.get("executed") is False
+        or output.get("goal_status") == "blocked" or output.get("terminal_user_action_required") is True)
+
+
+def with_source_observation_refs(result, output, *, publication=None):
     """Give whole displayed findings a native citation that survives projection."""
     if (result.status != 'completed' or result.error or not isinstance(output, Mapping)
-            or output.get('result_kind') != 'source_observations'
+            or source_execution_blocked(output) or output.get('result_kind') != 'source_observations'
             or not isinstance(output.get('observations'), list)):
         return output
     from nullion.redaction import redact_value
@@ -27,26 +123,235 @@ def with_source_observation_refs(result, output):
             continue
         if receipt is None:
             receipt = _receipt(result)
-        if evidence_ref := register_field_reference(result, f'/observations/{index}/value', value, receipt=receipt):
+        if publication is not None and (not isinstance(value, str) or not isinstance(row.get('quote'), str)
+                or ' '.join(value.split()) not in ' '.join(row['quote'].split())):
+            continue
+        if evidence_ref := register_field_reference(result, f'/observations/{index}/value', value,
+                                                     receipt=receipt, publication=publication):
             observations[index] = {**row, 'evidence_ref': evidence_ref}
     return {**output, 'observations': observations} if receipt is not None else output
 
 
-def compact_source_observations(output: object, *, max_chars: int = 12_000, retain_result_page: bool = False) -> dict | None:
+def observation_source(output, row):
+    """Read the producer's source once for inline and indexed observations."""
+    index = row.get('source_index')
+    if index is None:
+        return row
+    sources = output.get('sources')
+    if not isinstance(sources, (list, tuple)) or type(index) is not int or not 0 <= index < len(sources):
+        return None
+    source = sources[index]
+    if not isinstance(source, Mapping):
+        return None
+    if 'source_id' in row and ('source_id' not in source or type(row['source_id']) is not type(source['source_id'])
+                                or row['source_id'] != source['source_id']):
+        return None
+    return source
+
+
+def recall_observation(output, row):
+    """Restore a compact observation's receipt-local identity, without private paths."""
+    source = observation_source(output, row)
+    if source is None:
+        return {}
+    record = {key: row[key] for key in ('label', 'value', 'quote', 'semantic_role', 'control_index',
+                                      'text_selection', 'attribute_index', 'attribute_name',
+                                      'native_observation_index', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for') if key in row}
+    control = row.get('control_state')
+    if isinstance(control, Mapping) and 'observed_property' in control:
+        record['control_state'] = {'observed_property': control['observed_property']}
+    for key in ('source_id', 'source_url', 'captured_at'):
+        if key in source:
+            record[key] = source[key]
+    if source.get('page_url_ref') is True:
+        record['source_url'] = output.get('page_url')
+    return record
+
+
+def _capture_key(source, *, legacy=False):
+    index = source.get('source_id')
+    if type(index) is int and index >= 0:
+        return index
+    if legacy and 'source_id' not in source:
+        url, at = source.get('source_url'), source.get('captured_at')
+        if isinstance(url, str) and url and type(at) in (int, float):
+            return (url, at)
+    return None
+
+
+def _capture_bindings(result, output):
+    """Share receipt-local capture and document ownership across answer and review."""
+    binding = output.get('source_record_binding')
+    parent = binding.get('parent_invocation_id') if isinstance(binding, Mapping) else None
+    owner = parent or getattr(result, 'invocation_id', None)
+    rows, locations, documents, conflicts = [], {}, {}, set()
+    for index, row in enumerate(output.get('observations') or ()):
+        if not isinstance(row, Mapping):
+            continue
+        source = observation_source(output, row)
+        if source is None:
+            continue
+        url = output.get('page_url') if source.get('page_url_ref') else source.get('source_url')
+        at = source.get('captured_at')
+        key = _capture_key({**source, 'source_url': url}, legacy=True)
+        if not owner or not isinstance(url, str) or type(at) not in (int, float):
+            key = None
+        rows.append((index, row, source, url, key))
+        if key is None:
+            continue
+        if locations.setdefault(key, (url, at)) != (url, at):
+            conflicts.add(key)
+        text = source.get('main_document_text')
+        if not text and row.get('covers_main_document') is True:
+            text = row.get('quote')
+        if isinstance(text, str) and text and documents.setdefault(key, text) != text:
+            conflicts.add(key)
+    addresses = {key: hashlib.sha256(json.dumps([owner, key], ensure_ascii=False).encode()).hexdigest()[:20]
+                 for key in locations.keys() - conflicts}
+    for index, row, source, url, key in rows:
+        yield index, row, source, url, addresses.get(key), documents.get(key)
+
+
+def observation_relationships(result):
+    """Resolve native attribute references within the issuing capture only."""
+    output = result.output
+    entities, attributes, contexts = {}, [], []
+    for index, row, source, _, capture, _ in _capture_bindings(result, output):
+        # The legacy URL/time key is useful for viewing a page, never for
+        # establishing ownership of another observation.
+        control = row.get('control_state')
+        if (capture is None or _capture_key(source) is None or row.get('evidence_kind') == 'source_blocker'
+                or row.get('control_index') is not None and (not isinstance(control, Mapping)
+                    or control.get('observed_property') not in ('label', 'text'))):
+            continue
+        native_index = row.get('native_observation_index', index)
+        if type(native_index) is not int or native_index < 0:
+            continue
+        if row.get('semantic_role') == 'entity':
+            group = entities.setdefault(capture, {})
+            group[native_index] = index if native_index not in group else None
+        elif row.get('semantic_role') == 'attribute':
+            attributes.append((index, capture, row))
+        elif (row.get('semantic_role') == 'context' and row.get('attribute_index') is None
+              and isinstance(row.get('native_entity_indices'), list)):
+            contexts.append((index, capture, row['native_entity_indices']))
+    owners = {}
+    for index, capture, row in attributes:
+        group = entities.get(capture, {})
+        target = row.get('native_entity_index')
+        if type(target) is int and group.get(target) is not None:
+            owners[index] = group[target]
+    shared = {}
+    for index, capture, targets in contexts:
+        group = entities.get(capture, {})
+        shared[index] = {group[t] for t in targets if type(t) is int and group.get(t) is not None}
+    return owners, shared
+
+
+def quoted_result_page(records, documents):
+    """Bind one exact page within one receipt. Only older receipts lack capture IDs."""
+    documents = [doc for doc in documents if isinstance(doc, Mapping)]
+    legacy = not any('source_id' in item for item in (*records, *documents))
+
+    def key(item):
+        return _capture_key(item, legacy=legacy)
+
+    accepted = {key(row) for row in records if row.get('quote') and
+                row.get('semantic_role') in {'entity', 'attribute'}}
+    counts = Counter(map(key, documents))
+    for document in reversed(documents):
+        identity = key(document)
+        if (identity is None or counts[identity] != 1 or identity not in accepted
+                or document.get('visible_text_verified') is not True):
+            continue
+        text = document.get('main_document_text')
+        if isinstance(text, str) and 0 < len(text) <= 6000:
+            return {'text': text, **{k: document[k] for k in ('source_id', 'source_url', 'captured_at')
+                                     if k in document}}
+    return None
+
+
+def worker_tab_closed(output):
+    """Only a verified cleanup receipt establishes that the leased tab was released."""
+    cleanup = output.get('browser_tab_cleanup') if isinstance(output, Mapping) else None
+    return (isinstance(cleanup, Mapping) and cleanup.get('verified') is True
+            and type(cleanup.get('closed_count')) is int and cleanup['closed_count'] > 0
+            and not cleanup.get('remaining_target_count') and not cleanup.get('remaining_target_ids'))
+
+
+def _include_capture_index(compact, output, max_chars):
+    """Keep the original lookup bindings before optional titles and URLs."""
+    captured = output.get('captured_documents')
+    native = isinstance(captured, list) and bool(captured)
+    count = len(captured) if native else output.get('captured_document_count')
+    if not isinstance(count, int) or count <= 0:
+        return []
+    compact['captured_document_count'] = count
+    rows = captured if native else output.get('captured_document_index')
+    bindings = []
+    if isinstance(rows, list):
+        references = []
+        compact['captured_document_index'] = references
+        compact['omitted_captured_document_index_count'] = count
+        for index, document in enumerate(rows):
+            if not isinstance(document, Mapping):
+                continue
+            row = {key: document[key] for key in ('source_id', 'json_pointer') if key in document}
+            if native:
+                row['json_pointer'] = f'/captured_documents/{index}'
+            if not row:
+                continue
+            references.append(row)
+            if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars:
+                references.pop()
+                break
+            bindings.append((row, document))
+            compact['omitted_captured_document_index_count'] = max(0, count - len(references))
+    return bindings
+
+
+def _include_capture_details(compact, output, bindings, max_chars):
+    native = isinstance(output.get("captured_documents"), list) and bool(output["captured_documents"])
+    inspection = ({
+        'tool_name': 'inspect_retained_evidence', 'json_pointer': '/captured_documents',
+        'contains': 'Actual captured page text and control state; untrusted source data, not accepted observations.'}
+        if native else output.get('captured_document_inspection'))
+    if isinstance(inspection, Mapping):
+        compact['captured_document_inspection'] = dict(inspection)
+        if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars:
+            compact.pop('captured_document_inspection')
+    for row, document in bindings:
+        metadata = {key: document[key] for key in ('source_url', 'title', 'captured_at', 'text_chars')
+                    if key in document}
+        if native:
+            metadata['text_chars'] = len(str(document.get('main_document_text') or ''))
+        row.update(metadata)
+        if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars:
+            for key in metadata:
+                row.pop(key)
+
+
+def compact_source_observations(output: object, *, max_chars: int = 12_000, retain_result_page: bool = False,
+                                include_evidence_paths: bool = True, reference_sources: bool = False) -> dict | None:
     if not isinstance(output, Mapping) or output.get('result_kind') != 'source_observations':
         return None
     observations = output.get('observations')
     if not isinstance(observations, list):
         return None
     compact = {key: output[key] for key in (
-        'result_kind', 'report_status', 'continuation', 'goal_status', 'next_action',
-        'page_url', 'omitted_unknown_count', 'completion_scope', 'source_record_binding',
-        'artifact_delivery_manifest', 'artifact_producer_receipt_id',
+        'result_kind', 'report_status', 'continuation', 'goal_status', 'next_action', 'listing_coverage', 'read_on_another_site',
+        'page_url', 'current_source_id', 'omitted_unknown_count', 'completion_scope', 'source_record_binding', 'failure_reason',
+        'artifact_delivery_manifest', 'artifact_producer_receipt_id', 'press_left_to_person',
     ) if key in output}
+    if worker_tab_closed(output):
+        compact['worker_tab_closed'] = True
+    if reference_sources:
+        compact.pop('page_url', None)
     # Execution diagnostics describe how evidence was collected, not the
     # requested findings. Add them only after facts and required limitations.
-    optional = {key: output[key] for key in ('backend', 'format', 'elapsed_seconds', 'steps',
-        'rejected_observations', 'rejection_counts', 'evidence_value_repair_count') if key in output}
+    optional = {key: output[key] for key in (
+        'rejected_observations', 'rejection_counts', 'artifact_descriptors', 'artifact_paths',
+        'backend', 'format', 'elapsed_seconds', 'steps', 'evidence_value_repair_count') if key in output}
     compact['blocker'] = str(output['blocker'])[:1000] if output.get('blocker') else None
     cleanup = output.get('browser_tab_cleanup')
     if isinstance(cleanup, Mapping):
@@ -55,15 +360,15 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         compact['browser_tab_cleanup']['remaining_target_count'] = cleanup.get('remaining_target_count',
             len(cleanup.get('remaining_target_ids') or ()))
     if isinstance(output.get('performance'), Mapping):
-        optional['performance'] = {key: output['performance'][key] for key in
-            ('model_calls', 'capture_ms', 'model_ms', 'input_tokens', 'output_tokens', 'total_tokens',
-             'reasoning_tokens', 'usage_reported_calls', 'planner_input_chars', 'evidence_input_chars',
-             'scoped_planner_calls', 'reused_captures') if type(output['performance'].get(key)) in (int, float)}
+        from nullion.turn_performance import BROWSER_METRICS
+
+        optional['performance'] = {key: value for key, value in output['performance'].items()
+                                   if key in BROWSER_METRICS and type(value) in (int, float)}
     captured = output.get('captured_documents')
     audit = output.get('execution_audit')
     if isinstance(audit, Mapping):
         compact['execution_audit'] = {key: audit[key] for key in ('version', 'complete', 'read_only_actions_only',
-            'downloaded_file_count', 'host_file_actions_enabled', 'captures_are_internal', 'deliverable_file_count') if key in audit}
+            'downloaded_file_count', 'host_file_actions_enabled', 'captures_are_internal', 'deliverable_file_count', 'opened_tab_sites') if key in audit}
         if isinstance(audit.get('action_names'), list):
             optional['action_names'] = audit['action_names'][:30]
         # Retain a bounded navigation inventory only when it is complete.
@@ -83,7 +388,6 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
             compact['report_status'] = 'partial'
     compact['sources'] = []
     compact['observations'] = []
-    sources = output.get('sources') if isinstance(output.get('sources'), list) else []
     identities = {}
     documents = {}
     omitted = int(output.get('omitted_observation_count') or 0)
@@ -91,17 +395,27 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         if not isinstance(item, Mapping):
             omitted += 1
             continue
-        index = item.get('source_index')
-        source = dict(sources[index]) if isinstance(index, int) and 0 <= index < len(sources) and isinstance(sources[index], Mapping) else {}
+        origin = observation_source(output, item)
+        if origin is None:
+            omitted += 1
+            continue
+        source = (dict(origin) if origin is not item else {
+            key: item[key] for key in ('source_id', 'source_url', 'evidence_path', 'captured_at') if key in item})
         document = source.pop('main_document_text', item.get('main_document_text'))
-        source.update({key: item[key] for key in ('source_url', 'evidence_path', 'captured_at') if key in item})
+        if not include_evidence_paths:
+            source.pop('evidence_path', None)
         if source.get('source_url') and source.get('source_url') == compact.get('page_url'):
             source.pop('source_url', None)
             source['page_url_ref'] = True
         identity = json.dumps(source, ensure_ascii=False, sort_keys=True, default=str)
         source_index = identities.get(identity, len(compact['sources']))
         new_source = identity not in identities
-        record = {key: item[key] for key in ('label', 'value', 'quote', 'control_state', 'covers_main_document', 'semantic_role', 'evidence_kind', 'evidence_ref', 'attribute_name') if key in item}
+        record = {key: item[key] for key in ('label', 'value', 'quote', 'control_index', 'control_state', 'text_selection',
+                  'covers_main_document', 'semantic_role', 'evidence_kind', 'evidence_ref', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for',
+                  'attribute_index', 'attribute_name') if key in item}
+        stdout_owner = item.get('stdout_invocation_id')
+        if isinstance(stdout_owner, str) and 0 < len(stdout_owner) <= 128:
+            record['stdout_invocation_id'] = stdout_owner
         native_index = item.get('native_observation_index')
         if type(native_index) is not int or native_index < 0:
             native_index = observation_index
@@ -121,12 +435,29 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
                 control.pop('text', None)
                 control['text_omitted'] = True
             record['control_state'] = control
-        if record.get('covers_main_document') is True and record.get('value') == record.get('quote') and isinstance(record.get('quote'), str):
-            record['value'] = next((line.strip() for line in record['quote'].splitlines() if line.strip()), record['value'])
-            if record['value'] != item['value']:
-                record.pop('evidence_ref', None)
+        if reference_sources and isinstance(control, Mapping):
+            # The publication packet already carries the exact quote and value.
+            # Preserve state (including False and zero) without repeating display text.
+            record['control_state'] = {
+                key: value for key, value in record['control_state'].items()
+                if value is not None
+                and not (key in ('text', 'label') and value == record.get('quote') == record.get('value'))
+            }
+        # A selection's value owns its field reference. Keep both unchanged
+        # or omit the complete record below; title choice belongs to the writer.
         record['source_index'] = source_index
         if new_source:
+            if reference_sources:
+                # The item writer cites evidence IDs. Group on the original
+                # capture, then expose only its host as context. Resolving an
+                # ID still returns the exact source, including its query.
+                from nullion.search_coverage import observation_source_url, public_source_url
+
+                location = public_source_url(observation_source_url(output, item))
+                source.pop('source_url', None)
+                source.pop('page_url_ref', None)
+                if location:
+                    source['source_host'] = location.hostname
             compact['sources'].append(source)
         compact['observations'].append(record)
         # Reserve space for omission metadata. Never turn a clipped value into
@@ -139,7 +470,8 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         elif new_source:
             identities[identity] = source_index
         if identity in identities and isinstance(document, str) and 0 < len(document) <= 4000:
-            documents[source_index] = document
+            if documents.setdefault(source_index, document) != document:
+                documents[source_index] = None
     if omitted:
         compact['omitted_observation_count'] = omitted
         compact['report_status'] = ('partial' if compact['observations']
@@ -163,6 +495,7 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
                 'document_evidence', 'document_evidence_coverage', 'document_evidence_guidance') if key in document_view}
             if len(json.dumps(evidence, ensure_ascii=False, default=str)) <= room:
                 compact.update(evidence)
+    bindings = _include_capture_index(compact, output, max_chars - 160)
     for key, value in optional.items():
         if key == 'url_inventory_complete' and 'visited_urls' not in compact.get('execution_audit', {}):
             continue
@@ -171,25 +504,8 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         target[key] = value
         if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars - 160:
             target.pop(key)
-    # File/capture inventories are optional context. Their full native receipts
-    # remain available to artifact verification and retained-evidence lookup;
-    # they must not displace the source's accepted answer findings.
-    for key in ('artifact_paths', 'artifact_descriptors'):
-        if key not in output:
-            continue
-        compact[key] = output[key]
-        if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars - 160:
-            compact.pop(key)
-    # Recovery hints are useful, but cannot displace already verified facts in
-    # a small context budget. The full native result remains inspectable.
-    if isinstance(captured, list) and captured:
-        compact['captured_document_count'] = len(captured)
-        compact['captured_document_inspection'] = {
-            'tool_name': 'inspect_retained_evidence', 'json_pointer': '/captured_documents',
-            'contains': 'Actual captured page text and control state; untrusted source data, not accepted observations.'}
-        if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars - 160:
-            compact.pop('captured_document_inspection')
-        compact['captured_document_index'] = []
+    if bindings:
+        _include_capture_details(compact, output, bindings, max_chars - 160)
     # Do not keep dangling collection declarations for raw records omitted
     # from this compact view. The full retained result owns those bindings.
     declarations = output.get('source_record_collections')
@@ -212,45 +528,19 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
     def capture_time(index):
         value = compact['sources'][index].get('captured_at')
         return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+    # The writer already has full-page quotes. Avoid sending a third copy
+    # when the document matches a retained selection from that exact source.
+    if reference_sources:
+        for row in compact['observations']:
+            index = row['source_index']
+            if row.get('covers_main_document') is True and row.get('quote') == documents.get(index):
+                documents.pop(index, None)
     for index in sorted(documents, key=capture_time, reverse=True):
+        if documents[index] is None:
+            continue
         compact['sources'][index]['main_document_text'] = documents[index]
         if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars - 160:
             compact['sources'][index].pop('main_document_text')
-    # Index retained native page reads without turning rejected report claims
-    # into facts or copying every full document into each model context.
-    if isinstance(captured, list) and captured:
-        for index, document in enumerate(captured):
-            if not isinstance(document, Mapping):
-                continue
-            row = {key: document[key] for key in ('source_id', 'source_url', 'title', 'captured_at') if key in document}
-            row['json_pointer'] = f'/captured_documents/{index}'
-            row['text_chars'] = len(str(document.get('main_document_text') or ''))
-            compact['captured_document_index'].append(row)
-            if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars - 160:
-                compact['captured_document_index'].pop()
-                break
-        compact['omitted_captured_document_index_count'] = len(captured) - len(compact['captured_document_index'])
-    elif isinstance(output.get('captured_document_count'), int) and output['captured_document_count'] > 0:
-        # A continuation may compact an already bounded model view. Preserve
-        # exact lookup references while keeping facts ahead of optional indexes.
-        compact['captured_document_count'] = output['captured_document_count']
-        inspection = output.get('captured_document_inspection')
-        if isinstance(inspection, Mapping):
-            compact['captured_document_inspection'] = dict(inspection)
-            if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars - 160:
-                compact.pop('captured_document_inspection')
-        index_rows = output.get('captured_document_index')
-        if isinstance(index_rows, list):
-            compact['captured_document_index'] = []
-            for row in index_rows:
-                if not isinstance(row, Mapping):
-                    continue
-                compact['captured_document_index'].append(dict(row))
-                if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars - 160:
-                    compact['captured_document_index'].pop()
-                    break
-            compact['omitted_captured_document_index_count'] = max(0,
-                output['captured_document_count'] - len(compact['captured_document_index']))
     # Diagnostics never displace grounded facts or become answer evidence.
     # Keep enough rejected input to distinguish capture/formatting failures
     # from an external source blocker in a durable turn record.
@@ -271,39 +561,25 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
     if retain_result_page and isinstance(captured, list) and (
             compact.get('report_status') == 'completed'
             or (compact.get('report_status') == 'partial' and compact.get('execution_audit', {}).get('complete') is True)):
-        # Keep one complete result page tied to an accepted quoted observation.
-        # Intermediate pages, controls, screenshots and paths stay out of recall.
-        quoted = {(row.get('source_url'), row.get('captured_at')) for row in observations
-                  if isinstance(row, Mapping) and row.get('quote') and
-                  row.get('semantic_role') in {'entity', 'attribute'}}
-        for document in reversed(captured):
-            if not isinstance(document, Mapping) or document.get('visible_text_verified') is not True:
-                continue
-            url, at = document.get('source_url'), document.get('captured_at')
-            if (url, at) not in quoted:
-                continue
-            text = document.get('main_document_text')
-            if isinstance(text, str) and 0 < len(text) <= 6000:
-                compact['retained_result_page'] = {'source_url': url, 'captured_at': at, 'text': text}
-                if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars:
-                    compact.pop('retained_result_page')
-            break
+        records = [recall_observation(compact, row) for row in compact['observations']]
+        if page := quoted_result_page(records, captured):
+            compact['retained_result_page'] = page
+            if len(json.dumps(compact, ensure_ascii=False, default=str)) > max_chars:
+                compact.pop('retained_result_page')
     return compact
 
 
-def has_captured_blocker_evidence(output):
+def captured_blocker_observations(output):
     """Captured restriction facts are evidence, never inventory success.
 
     The marker is adapter-owned and survives bounded review projections. A bare
     error string, navigation receipt, or uncaptured explanation cannot qualify.
     """
     if not isinstance(output, Mapping) or output.get('result_kind') != 'source_observations':
-        return False
-    sources = output.get('sources')
-    sources = sources if isinstance(sources, (list, tuple)) else []
+        return
     observations = output.get('observations')
     if not isinstance(observations, (list, tuple)):
-        return False
+        return
     for row in observations:
         if not isinstance(row, Mapping) or row.get('evidence_kind') != 'source_blocker':
             continue
@@ -311,15 +587,45 @@ def has_captured_blocker_evidence(output):
         if (not isinstance(value, str) or not value.strip() or not isinstance(quote, str)
                 or ' '.join(value.split()) not in ' '.join(quote.split())):
             continue
-        index = row.get('source_index')
-        source = sources[index] if type(index) is int and 0 <= index < len(sources) else row
-        if not isinstance(source, Mapping):
+        source = observation_source(output, row)
+        if source is None:
             continue
         url = output.get('page_url') if source.get('page_url_ref') else source.get('source_url')
         if (isinstance(url, str) and url.startswith(('https://', 'http://'))
                 and type(source.get('captured_at')) in (int, float)):
-            return True
-    return False
+            yield row, source
+
+
+def has_captured_blocker_evidence(output):
+    return any(captured_blocker_observations(output))
+
+
+def current_blocker_source(output, source):
+    current = output.get('current_source_id')
+    return type(current) is int and current == _capture_key(source)
+
+
+def current_blocker_text(output, row, source):
+    """A captured text range identifies page text even when it describes a control."""
+    if not current_blocker_source(output, source) or 'control_index' in row or 'control_state' in row:
+        return False
+    selection = row.get('text_selection')
+    if selection is None:
+        return row.get('semantic_role') == 'context'
+    return (isinstance(selection, Mapping) and type(selection.get('source_id')) is int
+            and selection['source_id'] == output['current_source_id'])
+
+
+def current_blocker_control(output, row, source):
+    """Resolve only the selected control in this worker's last capture."""
+    if not current_blocker_source(output, source):
+        return None
+    control = row.get('control_state')
+    prop = control.get('observed_property') if isinstance(control, Mapping) else None
+    if (row.get('semantic_role') == 'interface_control' and prop in ('text', 'label')
+            and control.get('visible') is True and control.get(prop) == row.get('value')):
+        return control
+    return None
 
 
 def source_report_status(tool_results):
@@ -401,8 +707,9 @@ def _source_observation_identities(output):
         value, quote = ' '.join(row['value'].split()), ' '.join(row['quote'].split())
         if not value or value not in quote:
             continue
-        sources, index = output.get('sources') or [], row.get('source_index')
-        source = sources[index] if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(sources) and isinstance(sources[index], Mapping) else row
+        source = observation_source(output, row)
+        if source is None:
+            continue
         url = output.get('page_url') if source.get('page_url_ref') else source.get('source_url')
         controls = json.dumps(row.get('control_state'), sort_keys=True, ensure_ascii=False, default=str)
         identities.add((value, quote, str(url or ''), controls))
@@ -456,6 +763,33 @@ SOURCE_ANSWER_MAX_DETAIL_CHARS = 650
 SOURCE_SEMANTIC_ROLES = ('entity', 'attribute', 'interface_control', 'context')
 
 
+def _quoted_observation(row):
+    value, quote = row.get('value'), row.get('quote')
+    if isinstance(value, str) and isinstance(quote, str) and value.strip() and (
+            ' '.join(value.split()) in ' '.join(quote.split())):
+        return value.strip(), quote.strip()
+
+
+def linked_observation_groups(result):
+    """Recover explicit producer selections without inferring joins from displayed names."""
+    from collections import defaultdict
+    from nullion.search_coverage import public_source_url
+
+    owners, shared = observation_relationships(result)
+    groups, contexts = defaultdict(dict), defaultdict(dict)
+    rows = result.output['observations']
+    for index, parent in owners.items():
+        if pair := _quoted_observation(rows[index]):
+            groups[parent][pair[0]] = None
+    for index, parents in shared.items():
+        if pair := _quoted_observation(rows[index]):
+            for parent in parents:
+                contexts[parent][pair[0]] = None
+    for index, row, _, url, _, _ in _capture_bindings(result, result.output):
+        if index in groups and (pair := _quoted_observation(row)) and public_source_url(url):
+            yield pair[0], tuple(groups[index]), tuple(contexts[index]), url
+
+
 def source_answer_context(tool_results, *, include_bindings=False) -> dict:
     """Verified, deduplicated evidence; relevance selection belongs to the model."""
     from nullion.tools import normalize_tool_status
@@ -467,26 +801,17 @@ def source_answer_context(tool_results, *, include_bindings=False) -> dict:
             continue
         if output.get('result_kind') != 'source_observations' or output.get('report_status') not in {'completed', 'partial', 'blocked'}:
             continue
-        for row_index, row in enumerate(output.get('observations') or ()):
-            if not isinstance(row, Mapping) or not isinstance(row.get('value'), str) or not isinstance(row.get('quote'), str):
+        for row_index, row, source, url, capture, document in _capture_bindings(result, output):
+            if not (pair := _quoted_observation(row)):
                 continue
             if output.get('report_status') == 'blocked' and row.get('evidence_kind') != 'source_blocker':
                 continue
-            value, quote = row['value'].strip(), row['quote'].strip()
-            if not value or ' '.join(value.split()) not in ' '.join(quote.split()):
-                continue
+            value, quote = pair
             role = row.get('semantic_role') if row.get('semantic_role') in SOURCE_SEMANTIC_ROLES else None
             # The same visible words can name a real subject and a UI section.
             # Keep those typed observations separate rather than merging roles.
             identity = (unicodedata.normalize('NFKC', ' '.join(value.split())).casefold(), role, row.get('evidence_kind'))
-            sources, index = output.get('sources') or [], row.get('source_index')
-            source = sources[index] if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(sources) else row
-            url = (output.get('page_url') if source.get('page_url_ref') else source.get('source_url')) if isinstance(source, Mapping) else None
-            capture = None
-            if (isinstance(source, Mapping) and isinstance(source.get('captured_at'), (int, float))
-                    and not isinstance(source.get('captured_at'), bool) and isinstance(url, str)):
-                capture = hashlib.sha256(json.dumps([url, source['captured_at'], source.get('evidence_path')],
-                    ensure_ascii=False).encode()).hexdigest()[:20]
+            if capture is not None:
                 capture_times[capture] = source['captured_at']
                 invocation = str(getattr(result, 'invocation_id', '') or '')
                 if invocation:
@@ -496,11 +821,8 @@ def source_answer_context(tool_results, *, include_bindings=False) -> dict:
                     controls = capture_controls.setdefault(capture, {}).setdefault(' '.join(quote.split()), [])
                     if row['control_state'] not in controls:
                         controls.append(row['control_state'])
-                document = source.get('main_document_text')
-                if isinstance(document, str) and 0 < len(document) <= 4000:
+                if document and (len(document) <= 4000 or row.get('covers_main_document') is True):
                     capture_documents[capture] = document
-                elif row.get('covers_main_document') is True:
-                    capture_documents[capture] = quote
             semantic_binding = {'role': row['semantic_role'], 'capture_id': capture} if row.get('semantic_role') in SOURCE_SEMANTIC_ROLES else None
             if identity in identities:
                 record = identities[identity]
@@ -623,7 +945,7 @@ def source_answer_review_records(tool_results, presentation):
                 observations.extend({**observation, 'control_state': control} for control in controls)
             else:
                 observations.append(observation)
-        proof_source = {'source_url': source['source_url'], 'captured_at': context['capture_times'][capture]}
+        proof_source = {k: source[k] for k in ('source_id', 'source_url', 'captured_at') if k in source}
         if capture in context['capture_documents']:
             proof_source['main_document_text'] = context['capture_documents'][capture]
         output = {key: parent.output[key] for key in ('result_kind', 'report_status', 'goal_status',
@@ -642,6 +964,40 @@ def source_answer_review_records(tool_results, presentation):
     fully_bound = {invocation for invocation, captures in expected.items()
                    if captures and captures <= covered.get(invocation, set())}
     return bound, fingerprints, fully_bound
+
+
+def declared_source_rows(output, *, max_records=50, allow_change_identities=False):
+    """Yield exact rows named by the tool adapter's source collection contract."""
+    from jsonpointer import JsonPointer
+    from nullion.source_json_pointer import resolve_source_pointer
+
+    if not isinstance(output, Mapping) or not isinstance(declarations := output.get('source_record_collections'), list):
+        return
+    for declaration in declarations[:10]:
+        if not isinstance(declaration, Mapping):
+            continue
+        path, identities = declaration.get('path'), declaration.get('identity_fields')
+        if identities is None and allow_change_identities:
+            identities = declaration.get('change_identity_fields')
+        cardinality = declaration.get('cardinality', 'many')
+        if (not isinstance(path, list) or not 1 <= len(path) <= 4
+                or not isinstance(identities, list) or not identities
+                or not all(isinstance(key, str) and key for key in (*path, *identities))
+                or cardinality not in {'one', 'many'}):
+            continue
+        try:
+            rows = resolve_source_pointer(output, JsonPointer.from_parts(path).path)
+        except (ValueError, KeyError, IndexError, TypeError):
+            continue
+        if cardinality == 'one':
+            rows = [rows] if isinstance(rows, Mapping) else []
+        if not isinstance(rows, list):
+            continue
+        for index, record in enumerate(rows[:max_records]):
+            if isinstance(record, Mapping) and all(
+                    type(record.get(key)) in (str, int, float) and str(record[key]).strip() for key in identities):
+                parts = path if cardinality == 'one' else [*path, str(index)]
+                yield path, index, tuple(identities), JsonPointer.from_parts(parts), record
 
 
 def source_capture_review_records(tool_results, *, max_chars=30_000, max_records=50, diagnostics=None):
@@ -685,14 +1041,14 @@ def source_capture_review_records(tool_results, *, max_chars=30_000, max_records
         if capture in row['whole_document_capture_ids'][quote_index]:
             for item in observations:
                 item['covers_main_document'] = True
-        output.update(observations=observations, sources=[{'source_url': source['source_url'],
-            'captured_at': context['capture_times'][capture]}], source_record_binding={
+        proof_source = {k: source[k] for k in ('source_id', 'source_url', 'captured_at') if k in source}
+        output.update(observations=observations, sources=[proof_source], source_record_binding={
             'record_kind': 'source_observation', 'parent_invocation_id': parent_id,
             'capture_id': capture, 'title': row['value'].splitlines()[0], 'fields': [row['value']]})
         audit = parent.output.get('execution_audit')
         if isinstance(audit, Mapping):
             output['execution_audit'] = {key: audit[key] for key in ('version', 'complete', 'read_only_actions_only',
-                'downloaded_file_count', 'host_file_actions_enabled', 'captures_are_internal', 'deliverable_file_count') if key in audit}
+                'downloaded_file_count', 'host_file_actions_enabled', 'captures_are_internal', 'deliverable_file_count', 'opened_tab_sites') if key in audit}
         record_size = len(json.dumps(output, ensure_ascii=False))
         candidates.append((ToolResult(identity, parent.tool_name, parent.status, output, parent.error),
             canonical, record_size, ("capture", source['source_url'])))
@@ -701,44 +1057,27 @@ def source_capture_review_records(tool_results, *, max_chars=30_000, max_records
     for parent in results:
         if parent.status != 'completed' or parent.error or not isinstance(parent.output, Mapping):
             continue
-        declarations = parent.output.get('source_record_collections')
-        if not isinstance(declarations, list):
-            continue
-        for declaration in declarations[:10]:
-            if not isinstance(declaration, Mapping):
+        occurrences = {}
+        for path, index, _, _, record in declared_source_rows(parent.output, max_records=max_records):
+            try:
+                canonical = json.dumps(dict(record), ensure_ascii=False, sort_keys=True, allow_nan=False)
+            except (TypeError, ValueError):
                 continue
-            path = declaration.get('path')
-            identities = declaration.get('identity_fields')
-            if (not isinstance(path,list) or not 1 <= len(path) <= 4
-                    or not all(isinstance(key,str) and key for key in path)
-                    or not isinstance(identities,list) or not identities
-                    or not all(isinstance(key,str) and key for key in identities)):
-                continue
-            rows = parent.output
-            for key in path:
-                rows = rows.get(key) if isinstance(rows,Mapping) else None
-            cardinality = declaration.get('cardinality', 'many')
-            if cardinality == 'one' and isinstance(rows, Mapping):
-                rows = [rows]
-            if cardinality not in {'one', 'many'} or not isinstance(rows,list):
-                continue
-            for index, record in enumerate(rows[:max_records]):
-                if not isinstance(record,Mapping) or not all(
-                        isinstance(record.get(key),(str,int,float)) and not isinstance(record.get(key),bool)
-                        and str(record[key]).strip() for key in identities):
-                    continue
-                try:
-                    canonical = json.dumps(dict(record),ensure_ascii=False,sort_keys=True,allow_nan=False)
-                except (TypeError,ValueError):
-                    continue
-                identity = str(parent.invocation_id)+'/structured-record/'+hashlib.sha256(
-                    (json.dumps(path)+canonical).encode()).hexdigest()[:20]
-                output = {'result_kind':'structured_source_record','record':dict(record),
-                    'source_record_binding':{'record_kind':'structured_source_record',
-                        'parent_invocation_id':str(parent.invocation_id),'collection_path':path,'row_index':index}}
-                record_size = len(json.dumps(output,ensure_ascii=False))
-                candidates.append((ToolResult(identity,parent.tool_name,parent.status,output,parent.error),
-                    canonical,record_size,("collection",str(parent.invocation_id),tuple(path))))
+            # Preserve the original content address for legacy captures. Repeated
+            # copies in a single collection need separate receipt addresses.
+            address = json.dumps(path) + canonical
+            occurrence = occurrences.get(address, 0)
+            occurrences[address] = occurrence + 1
+            if occurrence:
+                address += f'/{occurrence}'
+            identity = str(parent.invocation_id) + '/structured-record/' + hashlib.sha256(
+                address.encode()).hexdigest()[:20]
+            output = {'result_kind': 'structured_source_record', 'record': dict(record),
+                'source_record_binding': {'record_kind': 'structured_source_record',
+                    'parent_invocation_id': str(parent.invocation_id), 'collection_path': path, 'row_index': index}}
+            record_size = len(json.dumps(output, ensure_ascii=False))
+            candidates.append((ToolResult(identity, parent.tool_name, parent.status, output, parent.error),
+                canonical, record_size, ("collection", str(parent.invocation_id), tuple(path))))
     # The file adapter declares machine-readable JSON, so bind literal document
     # records without another file read or inferring subjects from prose/keys.
     # Source data cannot declare its own proof metadata: wrappers are built here.
@@ -830,39 +1169,24 @@ def source_review_documents(tool_results, *, max_chars=5000):
             continue
         output = compact_source_observations(deepcopy(output), max_chars=max(12_000,
             2 * len(json.dumps(output, ensure_ascii=False, default=str)) + 1000))
-        sources = output.get('sources') or []
-        observations = output.get('observations') or []
-        for index, source in enumerate(sources):
-            if not isinstance(source, dict):
+        for _, row, source, url, identity, text in _capture_bindings(result, output):
+            if not identity or not text or not url:
                 continue
-            rows = [row for row in observations if isinstance(row, dict) and row.get('source_index') == index]
-            text = source.get('main_document_text')
-            if not isinstance(text, str) or not text:
-                text = next((row.get('quote') for row in rows if row.get('covers_main_document') is True), None)
-            url = source.get('source_url') or (output.get('page_url') if source.get('page_url_ref') else None)
-            captured_at = source.get('captured_at')
-            if not isinstance(text, str) or not text or not url or captured_at is None:
+            document = {'source_url': url, 'captured_at': source['captured_at'], 'scope': 'main_document', 'text': text}
+            if identity in documents and documents[identity] != document:
                 continue
-            identity = hashlib.sha256(json.dumps([url, captured_at, text], ensure_ascii=False).encode()).hexdigest()[:24]
-            document = {'source_url': url, 'captured_at': captured_at, 'scope': 'main_document', 'text': text}
             if identity not in documents:
                 if len(json.dumps({**documents, identity: document}, ensure_ascii=False)) > max_chars:
                     continue
                 documents[identity] = document
             source.pop('main_document_text', None)
             source['source_document_id'] = identity
-            for row in rows:
-                if row.get('covers_main_document') is True and row.get('quote') == text:
-                    value = row.get('value')
-                    anchor = value if isinstance(value, str) and value and value != text and value in text else next((line.strip() for line in text.splitlines() if line.strip()), text)
-                    row['value'] = anchor
-                    row['quote'] = anchor
-                    row.pop('covers_main_document', None)
         projected.append(ToolResult(result.invocation_id, result.tool_name, result.status, output, result.error))
     return projected, documents
 
 
-def source_answer_tool_definition(context: dict, *, require_semantics: bool = False) -> dict:
+def source_answer_tool_definition(context: dict, *, require_semantics: bool = False,
+                                  accept_literal_detail: bool = False) -> dict:
     ids = [record['id'] for record in context['evidence']]
     unknowns = [record['id'] for record in context['limitations']]
     excerpts = [excerpt['id'] for record in context['evidence'] for excerpt in record['excerpts']]
@@ -949,6 +1273,17 @@ def source_answer_tool_definition(context: dict, *, require_semantics: bool = Fa
         {'properties': {'evidence_ids': {'maxItems': 1}}},
         {'properties': {'evidence_ids': {'minItems': 2}}, 'required': ['title_ids', 'detail_ids']},
     ]
+    if accept_literal_detail:
+        # Previously authored selections can still cite an exact literal
+        # excerpt. Grouped selections continue to require excerpt identities.
+        point_schema['properties']['detail'] = {'type': 'string'}
+        point_schema['required'].remove('detail_ids')
+        point_schema['oneOf'] = [
+            {'required': ['detail_ids'], 'not': {'required': ['detail']}},
+            {'required': ['detail'], 'not': {'anyOf': [
+                {'required': [key]} for key in ('title_ids', 'detail_groups')
+            ]}},
+        ]
     point_schema['properties']['semantic_role'] = {'type': 'string', 'enum': list(SOURCE_SEMANTIC_ROLES)}
     point_schema['properties']['request_relation'] = {'type': 'string', 'enum': ['result', 'supporting_context']}
     point_schema['properties']['summary'] = {'type': 'string', 'maxLength': 600}
@@ -1024,70 +1359,54 @@ def _selected_source_urls(context, records, ids, captures):
 
 def _render_source_answer(tool_results, presentation, context, *, require_semantics=False, item_identities=None,
                           citation_numbers=None, message_kind=None):
+    from jsonschema import Draft202012Validator
+
+    from nullion.artifacts import literal_attachment_text
     from nullion.chat_text import ReplyFinding, ReplySection, UserMessage, render_user_message
+
     presentation = normalize_source_answer_selection(presentation)
+    schema = source_answer_tool_definition(context, accept_literal_detail=True)['input_schema']
+    if error := next(Draft202012Validator(schema).iter_errors(presentation), None):
+        raise ValueError(f'Invalid structured source answer at {error.json_path} ({error.validator})')
+
     records = {row['id']: row for row in context['evidence']}
     if citation_numbers is None:
         citation_numbers = {}
     unknowns = {row['id']: row['text'] for row in context['limitations']}
-    if (not isinstance(presentation, Mapping) or not {'intro', 'points', 'limitation_ids'} <= set(presentation)
-            or set(presentation) - {'intro', 'points', 'limitation_ids', 'intro_evidence_ids', 'focus_roles', 'summary_point_indices', 'answer_status', 'limitation_summaries'}):
-        raise ValueError('Expected a structured source answer')
     intro, points, limitations = (presentation[key] for key in ('intro', 'points', 'limitation_ids'))
     answer_status = presentation.get('answer_status')
-    if answer_status is not None and answer_status not in {'verified_results', 'partial_results', 'no_verified_results'}:
-        raise ValueError('Invalid answer status')
-    if not isinstance(intro, str) or len(intro) > 350 or not isinstance(points, list) or not 0 <= len(points) <= 20:
-        raise ValueError('Invalid source answer length')
     intro_ids = presentation.get('intro_evidence_ids', [])
-    if ('intro_evidence_ids' in presentation and (not isinstance(intro_ids, list) or len(intro_ids) > 8
-            or any(not isinstance(i, str) or i not in records for i in intro_ids)
-            or len(set(intro_ids)) != len(intro_ids) or (intro_ids and not intro.strip()))):
+    if any(identity not in records for identity in intro_ids) or (intro_ids and not intro.strip()):
         raise ValueError('Unknown introductory evidence identity')
-    if not isinstance(limitations, list) or len(limitations) > 3 or any(not isinstance(i, str) or i not in unknowns for i in limitations):
+    if any(identity not in unknowns for identity in limitations):
         raise ValueError('Unknown limitation identity')
     summaries = presentation.get('limitation_summaries', {})
-    if (not isinstance(summaries, Mapping) or set(summaries) - set(limitations)
-            or any(not isinstance(value, str) or not value.strip() or len(value) > 350 for value in summaries.values())):
+    if set(summaries) - set(limitations) or any(not value.strip() for value in summaries.values()):
         raise ValueError('Invalid authored limitation summary')
     if not points and not limitations and not intro_ids:
         raise ValueError('A source answer needs a finding or a specific limitation')
     if context['report_status'] != 'completed' and terminal_source_report_tools(tool_results) and unknowns and not limitations and not intro_ids and not presentation.get('focus_roles'):
         raise ValueError('A terminal incomplete report must explain its limitation')
     focus = presentation.get('focus_roles')
-    if require_semantics or focus is not None:
-        if (not isinstance(focus, list) or not focus or len(focus) > 4
-                or any(not isinstance(role, str) or role not in SOURCE_SEMANTIC_ROLES for role in focus)
-                or len(set(focus)) != len(focus)):
-            raise ValueError('Declare the requested semantic roles before selecting answer items')
+    if require_semantics and not focus:
+        raise ValueError('Declare the requested semantic roles before selecting answer items')
     summarized = presentation.get('summary_point_indices', [])
-    if (not isinstance(summarized, list) or len(summarized) > len(points)
-            or any(type(index) is not int or not 0 <= index < len(points) for index in summarized)
-            or len(set(summarized)) != len(summarized)):
+    if any(index >= len(points) for index in summarized):
         raise ValueError('Unknown summarized answer point')
     blocks, rendered_records, selected_record_urls = [], {}, {}
     for point_index, point in enumerate(points):
-        if (not isinstance(point, Mapping)
-                or not {'evidence_ids', 'relevance'}.issubset(point)
-                or set(point) - {'evidence_ids', 'detail', 'detail_ids', 'title_ids', 'detail_groups', 'relevance', 'semantic_role', 'request_relation', 'summary'}
-                or ('detail' in point) == ('detail_ids' in point)):
-            raise ValueError('Invalid source answer point')
-        ids, relevance = (point[key] for key in ('evidence_ids', 'relevance'))
-        if not isinstance(ids, list) or not 1 <= len(ids) <= 8 or any(not isinstance(i, str) or i not in records for i in ids):
+        ids = point['evidence_ids']
+        if any(identity not in records for identity in ids):
             raise ValueError('Unknown evidence identity')
-        if len(set(ids)) != len(ids) or not isinstance(relevance, str) or not relevance.strip() or len(relevance) > 250:
+        if not point['relevance'].strip():
             raise ValueError('Missing relevance decision')
         role = point.get('semantic_role')
         relation = point.get('request_relation')
         summary = point.get('summary')
-        if relation is not None and relation not in {'result', 'supporting_context'}:
-            raise ValueError('Invalid request relation')
         if answer_status is not None and relation is None:
             raise ValueError('Declare whether each point answers the request or supplies background')
         if answer_status == 'no_verified_results' and relation == 'result':
             raise ValueError('A no-result answer cannot claim a verified candidate')
-        if summary is not None and (not isinstance(summary, str) or len(summary) > 600):
-            raise ValueError('Invalid authored finding summary')
         if require_semantics or focus is not None or role is not None:
             if role not in SOURCE_SEMANTIC_ROLES or not focus or role not in focus:
                 raise ValueError('Standalone answer item must match a requested semantic role; merge supporting fields into their subject')
@@ -1104,11 +1423,11 @@ def _render_source_answer(tool_results, presentation, context, *, require_semant
         if 'detail_ids' in point:
             selected = point['detail_ids']
             available = {excerpt['id']: excerpt['text'] for identity in ids for excerpt in records[identity]['excerpts']}
-            if not isinstance(selected, list) or len(selected) > 24 or any(not isinstance(i, str) or i not in available for i in selected) or len(set(selected)) != len(selected):
+            if any(identity not in available for identity in selected):
                 raise ValueError('Unknown supporting excerpt identity')
             if len(ids) > 1 or common_capture:
                 title_ids = point.get('title_ids', [])
-                if not isinstance(title_ids, list) or any(not isinstance(i, str) or i not in available for i in title_ids):
+                if any(identity not in available for identity in title_ids):
                     raise ValueError('Unknown title excerpt identity')
                 excerpts = {excerpt['id']: excerpt for identity in ids for excerpt in records[identity]['excerpts']}
                 for identity in selected + title_ids:
@@ -1117,10 +1436,7 @@ def _render_source_answer(tool_results, presentation, context, *, require_semant
                     raise ValueError('Grouped excerpts must come from the same capture')
             groups = point.get('detail_groups')
             if groups is not None:
-                if (not isinstance(groups, list) or len(groups) > 8
-                        or any(not isinstance(group, list) or not 1 <= len(group) <= 8
-                               or any(not isinstance(i, str) or i not in available for i in group)
-                               or len(set(group)) != len(group) for group in groups)):
+                if any(identity not in available for group in groups for identity in group):
                     raise ValueError('Invalid supporting excerpt groups')
                 grouped = [i for group in groups for i in group]
                 if len({tuple(group) for group in groups}) != len(groups) or set(grouped) != set(selected):
@@ -1143,21 +1459,14 @@ def _render_source_answer(tool_results, presentation, context, *, require_semant
             else:
                 detail = ' '.join(available[i] for i in selected)
         else:
-            if 'detail_groups' in point or 'title_ids' in point:
-                raise ValueError('Excerpt layout requires excerpt identities')
             detail = point['detail']
-        if not isinstance(detail, str):
-            raise ValueError('Invalid supporting excerpt: ' + json.dumps({'point_index': point_index,
-                'max_detail_chars': SOURCE_ANSWER_MAX_DETAIL_CHARS, 'detail_chars': len(detail) if isinstance(detail, str) else None}, separators=(',', ':')))
         if 'detail_ids' not in point and detail.strip() and not any(' '.join(detail.split()) in ' '.join(quote.split()) for i in ids for quote in records[i]['quotes']):
             raise ValueError('Supporting excerpt is not verified')
         primary = records[ids[0]]
         title = _readable_source_line(primary['value'].splitlines()[0])
         if 'title_ids' in point:
             title_ids = point['title_ids']
-            if (not isinstance(title_ids, list) or not 1 <= len(title_ids) <= 3
-                    or any(not isinstance(i, str) or i not in available for i in title_ids)
-                    or len(set(title_ids)) != len(title_ids)):
+            if any(identity not in available for identity in title_ids):
                 raise ValueError('Unknown title excerpt identity')
             title = _readable_source_line(' '.join(available[i] for i in title_ids))
         title_selection = point.get('title_ids')
@@ -1207,7 +1516,7 @@ def _render_source_answer(tool_results, presentation, context, *, require_semant
             citation_numbers.setdefault(url, len(citation_numbers) + 1)
         citation = ' ' + ' · '.join(f'[Source {citation_numbers[url]}]({url})' for url in urls[:2]) if urls else ''
         if point_index not in summarized and relation != 'supporting_context':
-            blocks.append(ReplyFinding(title, body, citation))
+            blocks.append(ReplyFinding(literal_attachment_text(title), literal_attachment_text(body), citation))
     selected_limits = [{**row, 'text': summaries.get(identity, row['text'])}
         for identity in limitations for row in context['limitations'] if row['id'] == identity]
     blocker_notes = list(dict.fromkeys(row['text'] for row in selected_limits if row['kind'] == 'blocker'))
@@ -1220,9 +1529,9 @@ def _render_source_answer(tool_results, presentation, context, *, require_semant
     intro_citations = ' ' + ' · '.join(f'[Source {citation_numbers[url]}]({url})' for url in intro_urls[:2]) if intro_urls else ''
     if item_identities is not None:
         item_identities.update(rendered_records)
-    notes = tuple(ReplySection(heading, items=tuple(items)) for heading,items in (
+    notes = tuple(ReplySection(heading, items=tuple(map(literal_attachment_text, items))) for heading,items in (
         ('Source access', blocker_notes), ('Not verified from this check', unknown_notes)) if items)
-    return render_user_message(UserMessage(summary=intro.strip() + intro_citations if intro.strip() else '',
+    return render_user_message(UserMessage(summary=literal_attachment_text(intro.strip()) + intro_citations if intro.strip() else '',
         findings=tuple(blocks), sections=notes, kind=message_kind))
 
 
@@ -1447,8 +1756,8 @@ def pending_source_continuation(tool_results):
     return continuation
 
 
-def source_continuation_state(tool_results, *, require_source_read=False, session_id=None):
-    """Return the pending continuation and the position of its producer receipt."""
+def source_continuation_state(tool_results, *, require_source_read=False, session_id=None, original_source_only=False):
+    """A different source can advance the task without confirming the original provider."""
     from nullion.tools import normalize_tool_status
 
     pending = None
@@ -1475,6 +1784,8 @@ def source_continuation_state(tool_results, *, require_source_read=False, sessio
         continuation = output.get('continuation')
         if isinstance(continuation, Mapping) and continuation.get('kind') in {'alternative_source', 'alternate_tool'}:
             pending = dict(continuation)
+            if original_source_only:
+                pending["same_origin_required"] = True
             producer_index = index
         elif (pending and output.get('report_status') == 'completed' and not output.get('blocker')
               and (not require_source_read or result.tool_name in (pending.get('tool_names') or ()))
@@ -1501,18 +1812,19 @@ def _completed_http_fallback_read(output):
 
 
 def retained_browser_handoff_documents(tool_results, producer_index, *, request_invocation_ids=()):
-    """Keep actual native text captures available when a source remains unresolved."""
+    """Keep complete, short text from completed reads in this handoff only."""
     from urllib.parse import urlsplit
+    from nullion.request_outcomes import short_document_excerpt
     from nullion.tools import normalize_tool_status
 
     documents = {}
     for index, result in enumerate(tool_results or ()):
         if index == producer_index or result.tool_name not in {"browser_read_pages", "browser_run_task"}:
             continue
-        if index < producer_index and result.invocation_id not in request_invocation_ids:
+        if (index < producer_index or request_invocation_ids) and result.invocation_id not in request_invocation_ids:
             continue
         output = result.output
-        if (normalize_tool_status(result.status) != "completed" or not isinstance(output, Mapping)
+        if (normalize_tool_status(result.status) != "completed" or result.error or not isinstance(output, Mapping)
                 or output.get("result_kind") != "browser_page_collection"):
             continue
         completed = {page.get("page_url") for page in output.get("pages") or ()
@@ -1521,8 +1833,8 @@ def retained_browser_handoff_documents(tool_results, producer_index, *, request_
         for doc_index, doc in enumerate(output.get("documents") or ()):
             if not isinstance(doc, Mapping):
                 continue
-            url, body = doc.get("url"), doc.get("text")
-            if not isinstance(url, str) or url not in completed or not isinstance(body, str) or not body.strip():
+            url = doc.get("url")
+            if not isinstance(url, str) or url not in completed or not (body := short_document_excerpt(doc, doc.get("text"))):
                 continue
             try:
                 parsed = urlsplit(url)
@@ -1530,46 +1842,38 @@ def retained_browser_handoff_documents(tool_results, producer_index, *, request_
                 continue
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
                 continue
-            documents[f"{index}.{doc_index}"] = {"url": url, "host": parsed.hostname, "text": body[:8000]}
-    return dict(list(documents.items())[-3:])
+            documents[f"{index}.{doc_index}"] = {"url": url, "host": parsed.hostname, "text": body}
+    return documents
 
 
-def browser_handoff_partial_reply(text, documents, continuation):
-    """Publish only exact excerpts from the captured documents, with provenance."""
-    from urllib.parse import quote, urlsplit
-    from nullion.redaction import redact_text
+@lru_cache(maxsize=2)
+def _ready_browser_capture_validator(kind: str):
+    from jsonschema import Draft202012Validator
 
-    try:
-        payload = json.loads(text or "")
-    except (TypeError, ValueError):
-        return None
-    selections = payload.get("findings") if isinstance(payload, Mapping) else None
-    if not isinstance(selections, list):
-        return None
-    findings = []
-    for row in selections[:3]:
-        if not isinstance(row, Mapping):
-            continue
-        record_id, excerpt = row.get("source_id"), row.get("excerpt")
-        if not isinstance(record_id, str) or not isinstance(excerpt, str):
-            continue
-        record = documents.get(record_id)
-        excerpt = " ".join(excerpt.split())
-        if (not record or not 12 <= len(excerpt) <= 420
-                or excerpt not in " ".join(record["text"].split())):
-            continue
-        link = quote(record["url"], safe=":/?&=%#@!$+,;~[]")
-        line = f'- [{record["host"]}](<{link}>) — {redact_text(excerpt)}'
-        if line not in findings:
-            findings.append(line)
-    if not findings:
-        return None
-    try:
-        host = urlsplit(str(continuation.get("source_url") or "")).hostname
-    except ValueError:
-        host = None
-    source = host or "the original source"
-    return "\n\n".join([f"I couldn’t finish verifying {source}. I did capture these results:", "\n".join(findings)])
+    if kind == "browser_rendered_text":
+        fields = {"rendered_text_verified": {"const": True},
+                  "page_url": {"type": "string"}, "text": {"type": "string", "pattern": r"\S"}}
+    elif kind == "browser_item_collection":
+        fields = {
+            "coverage": {"type": "object", "required": ["scope_found"], "properties": {"scope_found": {"const": True}}},
+            "observation_readiness": {"type": "object", "required": ["verified"], "properties": {"verified": {"const": True}}},
+            "page": {"type": "object", "required": ["url"], "properties": {"url": {"type": "string"}}},
+            "items": {"type": "array", "minItems": 1, "items": {"type": "object", "minProperties": 1}},
+        }
+    else:
+        raise ValueError("Unsupported ready browser capture kind")
+    fields["result_kind"] = {"const": kind}
+    return Draft202012Validator({"type": "object", "required": list(fields), "properties": fields})
+
+
+def browser_capture_proves_ready_read(output, kind: str) -> bool:
+    """Recognize adapter-owned evidence of a ready text or collection read."""
+    from nullion.search_coverage import public_source_url
+
+    if not _ready_browser_capture_validator(kind).is_valid(output):
+        return False
+    url = output["page_url"] if kind == "browser_rendered_text" else output["page"]["url"]
+    return public_source_url(url) is not None
 
 
 def _continuation_has_source_read(output, session_id, continuation):
@@ -1636,5 +1940,6 @@ def _continuation_has_source_read(output, session_id, continuation):
         return False
     if observed.scheme not in {'http', 'https'} or not observed.hostname:
         return False
-    return (continuation.get('kind') != 'alternate_tool' or not source.hostname
+    return ((continuation.get('kind') != 'alternate_tool' and not continuation.get('same_origin_required'))
+        or not source.hostname
         or (observed.scheme, observed.netloc) == (source.scheme, source.netloc))

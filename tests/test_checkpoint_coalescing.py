@@ -7,7 +7,7 @@ import pytest
 
 from nullion.audit import make_audit_record
 from nullion.runtime import bootstrap_persistent_runtime
-from nullion.runtime_persistence import build_runtime_store_payload, runtime_store_payload_fingerprint
+from nullion.runtime_persistence import build_runtime_store_payload, runtime_checkpoint_fingerprint
 
 
 @pytest.mark.parametrize('filename', ['runtime.db', 'runtime.json'])
@@ -18,7 +18,8 @@ def test_reopened_runtime_uses_the_checkpoint_hash_and_does_not_rewrite(tmp_path
     first.store.add_audit_record(make_audit_record('fixture.initial', 'fixture'))
     first.checkpoint()
     reopened = bootstrap_persistent_runtime(path)
-    assert reopened.last_checkpoint_fingerprint == runtime_store_payload_fingerprint(build_runtime_store_payload(reopened.store))
+    assert reopened.last_checkpoint_fingerprint == runtime_checkpoint_fingerprint(
+        reopened.store, build_runtime_store_payload(reopened.store, history=filename.endswith('.json')))
     def unexpected(*a, **k): raise AssertionError('Unchanged reopened runtime wrote a full checkpoint')
     monkeypatch.setattr(module, 'checkpoint_runtime_store', unexpected)
     assert reopened.checkpoint() == path

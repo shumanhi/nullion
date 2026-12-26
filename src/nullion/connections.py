@@ -11,7 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from nullion.users import load_user_registry, resolve_messaging_user
+from nullion.users import (
+    NO_ACCESS_WORKSPACE_ID, load_user_registry, member_principal, parse_messaging_chat, users_for_member_principal, workspace_id_for_user,
+)
 
 def _nullion_home() -> Path:
     configured = str(os.environ.get("NULLION_HOME") or "").strip()
@@ -69,9 +71,13 @@ class ProviderConnection:
     notes: str = ""
     credential_scope: str = "workspace"
     permission_mode: str = "read"
+    # Header that carries the key as is. Unset sends "Authorization: Bearer <key>".
+    auth_header: str | None = None
+    # Fixed, non-secret headers the service needs on every request.
+    request_headers: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        record = {
             "connection_id": self.connection_id,
             "workspace_id": self.workspace_id,
             "provider_id": self.provider_id,
@@ -83,6 +89,11 @@ class ProviderConnection:
             "credential_scope": self.credential_scope,
             "permission_mode": self.permission_mode,
         }
+        if self.auth_header:
+            record["auth_header"] = self.auth_header
+        if self.request_headers:
+            record["request_headers"] = dict(self.request_headers)
+        return record
 
 
 @dataclass(slots=True)
@@ -117,6 +128,53 @@ def _clean_permission_mode(value: object) -> str:
     return "read"
 
 
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_TRANSPORT_HEADERS = frozenset({
+    "connection", "content-length", "content-type", "cookie", "host", "keep-alive", "te", "trailer",
+    "transfer-encoding", "upgrade",
+})
+
+
+def clean_auth_header(value: object) -> str | None:
+    name = normalize_connection_text(value).rstrip(":").strip()
+    if not name:
+        return None
+    if not _HEADER_NAME.fullmatch(name) or name.lower() in _TRANSPORT_HEADERS:
+        raise ValueError(f"{name} cannot be used as the key header.")
+    return name
+
+
+def clean_request_headers(value: object) -> dict[str, str] | None:
+    """Accept a mapping, or the Settings form's one "Name: value" per line."""
+    if not value:
+        return None
+    if isinstance(value, dict):
+        pairs = list(value.items())
+    else:
+        pairs = []
+        for line in filter(str.strip, str(value).splitlines()):
+            name, separator, text = line.partition(":")
+            if not separator:
+                raise ValueError("Write each extra header as Name: value.")
+            pairs.append((name, text))
+    headers: dict[str, str] = {}
+    for raw_name, raw_text in pairs:
+        name, text = normalize_connection_text(raw_name), normalize_connection_text(raw_text)
+        if not _HEADER_NAME.fullmatch(name) or name.lower() in _TRANSPORT_HEADERS | {"authorization"}:
+            raise ValueError(f"{name or 'An empty name'} cannot be used as an extra header.")
+        if not text or not text.isascii():
+            raise ValueError(f"The extra header {name} needs a plain text value.")
+        headers[name] = text
+    return headers or None
+
+
+def _saved_header_setting(clean, value: object):
+    try:
+        return clean(value)
+    except ValueError:
+        return None
+
+
 def _coerce_connection(raw: object) -> ProviderConnection | None:
     if not isinstance(raw, dict):
         return None
@@ -136,6 +194,8 @@ def _coerce_connection(raw: object) -> ProviderConnection | None:
         notes=str(raw.get("notes") or "").strip(),
         credential_scope=_clean_credential_scope(raw.get("credential_scope")),
         permission_mode=_clean_permission_mode(raw.get("permission_mode")),
+        auth_header=_saved_header_setting(clean_auth_header, raw.get("auth_header")),
+        request_headers=_saved_header_setting(clean_request_headers, raw.get("request_headers")),
     )
 
 
@@ -408,21 +468,19 @@ def save_connection_registry(
 
 
 def workspace_id_for_principal(principal_id: str | None) -> str:
-    text = str(principal_id or "").strip()
+    # A background run belongs to the chat that started it.
+    text = str(principal_id or "").strip().split(":background:", 1)[0]
     if text.startswith("workspace:"):
         return text.removeprefix("workspace:") or _ADMIN_WORKSPACE_ID
     if text.startswith("user:"):
-        user_id = text.removeprefix("user:")
-        registry = load_user_registry()
-        for user in registry.users:
-            if user.user_id == user_id:
-                return user.workspace_id or _ADMIN_WORKSPACE_ID
-    if ":" in text:
-        channel, identity = text.split(":", 1)
-        if channel in {"telegram", "slack", "discord"} and identity:
-            user = resolve_messaging_user(channel, identity, None)
-            return user.workspace_id or _ADMIN_WORKSPACE_ID
-    return _ADMIN_WORKSPACE_ID
+        if text == "user:admin":
+            return _ADMIN_WORKSPACE_ID
+    member = member_principal(text)
+    if member is None:
+        return _ADMIN_WORKSPACE_ID
+    # Someone inactive or unknown never falls back to the admin's workspace.
+    users = users_for_member_principal(member)
+    return workspace_id_for_user(users[0]) if users else NO_ACCESS_WORKSPACE_ID
 
 
 def principal_has_admin_access(principal_id: str | None) -> bool:
@@ -442,8 +500,9 @@ def principal_has_admin_access(principal_id: str | None) -> bool:
         user_id = text.removeprefix("user:").strip()
         return any(user.active and user.user_id == user_id and user.role == "admin" for user in registry.users)
     if ":" in text:
-        channel, identity = text.split(":", 1)
-        if channel in {"telegram", "slack", "discord"} and identity:
+        chat = parse_messaging_chat(text)
+        if chat is not None:
+            channel, identity = chat.channel, chat.person
             for user in registry.users:
                 if not user.active or user.role != "admin":
                     continue
@@ -470,6 +529,8 @@ def connection_for_workspace(
 ) -> ProviderConnection | None:
     normalized_workspace = _clean_id(workspace_id, default="")
     normalized_provider = _clean_id(provider_id, default="")
+    if normalized_workspace == NO_ACCESS_WORKSPACE_ID:
+        return None
     registry = load_connection_registry(path=path)
     shared: ProviderConnection | None = None
     for connection in registry.connections:
@@ -552,15 +613,20 @@ def format_workspace_connections_for_prompt(
     *,
     principal_id: str | None = None,
     include_external_connectors: bool = True,
+    owner_details_allowed: bool = True,
 ) -> str:
     registry = load_connection_registry()
     active = [connection for connection in registry.connections if connection.active]
     if principal_id is not None:
         workspace_id = workspace_id_for_principal(principal_id)
+        # Same rule as connection_for_workspace: the admin's own connections are
+        # only for the admin; other people see the ones explicitly shared.
         active = [
             connection
             for connection in active
-            if connection.workspace_id in {workspace_id, _ADMIN_WORKSPACE_ID}
+            if (connection.workspace_id == workspace_id
+                and (owner_details_allowed or workspace_id != _ADMIN_WORKSPACE_ID))
+            or (connection.workspace_id == _ADMIN_WORKSPACE_ID and connection.credential_scope == "shared")
         ]
     if not include_external_connectors:
         active = [
@@ -625,6 +691,8 @@ def infer_email_plugin_provider(*, principal_id: str | None = None, path: Path |
 
 
 __all__ = [
+    "clean_auth_header",
+    "clean_request_headers",
     "ConnectionRegistry",
     "ProviderConnection",
     "connection_for_principal",
@@ -640,3 +708,8 @@ __all__ = [
     "save_connection_registry",
     "workspace_id_for_principal",
 ]
+
+
+def env_key_from_reference(value: object, *, default: str = "ACCOUNT") -> str:
+    text = re.sub(r"[^A-Z0-9_]+", "_", normalize_connection_text(value).upper()).strip("_")
+    return text or default

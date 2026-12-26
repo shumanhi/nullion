@@ -7,6 +7,9 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, settings, strategies as st
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from test_scheduled_report_completion import setup_runtime, text_response, tool_response
 from test_source_and_status_delivery_contracts import source_presentation_response
 
@@ -158,3 +161,12 @@ def test_plain_chat_does_not_enter_recovery_or_add_provider_calls(tmp_path, monk
     record_property('average_seconds', sum(elapsed)/len(elapsed))
     record_property('max_seconds', max(elapsed))
     assert sum(elapsed)/len(elapsed) < 2 and max(elapsed) < 3, elapsed
+
+
+@settings(deadline=None, max_examples=8)
+@given(st.sampled_from(["before_tools", "after_tool", "invalid_schema", "persistent"]),
+       st.text(alphabet="漢字éñoΔβ", min_size=1, max_size=12))
+def test_recovery_does_not_replay_reads(phase, label):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        test_chat_retains_profile_and_completed_tools_after_model_failure(
+            Path(directory), patch, lambda *_: None, f"保存した住所で最安値を調べて。{label}", phase)

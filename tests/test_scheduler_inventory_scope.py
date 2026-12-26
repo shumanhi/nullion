@@ -69,9 +69,7 @@ def test_related_reminder_inventory_and_actions_preserve_workspace_boundaries(tm
 @pytest.mark.parametrize("name", ["記録", "Registro", "Record"])
 def test_scheduler_inventory_projections_preserve_page_index_and_scope(name):
     from nullion.scheduler_context_compaction import compact_list_crons_output_for_context
-    from nullion.agent_orchestrator import (
-        _compact_tool_output_for_model_context, _compact_tool_output_for_repair,
-    )
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context, _compact_tool_output_for_repair
     scope = {"scheduler_kind": "cron", "coverage": "single_kind_only"}
     rows = [{"id": str(i), "name": f"{name} {i}", "selection_index": i + 1,
              "enabled": False, "schedule_description": "09:00"} for i in range(69)]

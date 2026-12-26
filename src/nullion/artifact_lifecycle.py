@@ -55,7 +55,14 @@ def delivery_manifest(results):
     return tuple(dict.fromkeys(selected)) if found else None
 
 
-_EXISTING_ARTIFACT_REFERENCE_TOOLS = frozenset({"file_read", "file_search", "chat_history_search"})
+def reply_presents_files(results, paths):
+    """Whether the reply gave each of these files its own words, so no file list has to replace it."""
+    wanted = {identity(path) for path in paths}
+    latest = next(reversed(list(_manifests(results))), {})
+    return latest.get("reply_presents_files") is True and wanted == {identity(path) for path in latest["selected_paths"]}
+
+
+EXISTING_ARTIFACT_REFERENCE_TOOLS = frozenset({"file_read", "file_search", "chat_history_search"})
 
 
 def invalid_candidate_identities(results):
@@ -99,7 +106,7 @@ def artifact_candidate_versions(results, *, include_existing_references=True):
         descriptors = output.get("artifact_descriptors")
         if isinstance(descriptors, (list, tuple)):
             tool = result.get("tool_name") if isinstance(result, Mapping) else getattr(result, "tool_name", None)
-            paths = [(row.get("path"), tool in _EXISTING_ARTIFACT_REFERENCE_TOOLS
+            paths = [(row.get("path"), tool in EXISTING_ARTIFACT_REFERENCE_TOOLS
                       and row.get("origin") == "existing_workspace_artifact")
                      for row in descriptors if isinstance(row, Mapping) and row.get("role") == "deliverable"]
         else:
@@ -118,21 +125,83 @@ def artifact_candidate_versions(results, *, include_existing_references=True):
     return versions
 
 
-def _current_manifest_decisions(results):
+def _current_manifest_selection(results):
+    """Resolve independent scopes by path and producer revision, including their content seals."""
     current = artifact_candidate_versions(results)
     decisions = {}
+    seals = {}
     for manifest in _manifests(results):
         covered = {identity(path) for path in manifest.get("candidate_paths", manifest["selected_paths"]) if isinstance(path, str)}
         allowed = {identity(path) for path in manifest["selected_paths"] if isinstance(path, str)}
         snapshot = manifest.get("candidate_versions")
+        digests = manifest.get("verified_digests")
+        sealed = ({identity(p): value for p, value in digests.items() if isinstance(p, str)}
+                  if isinstance(digests, Mapping) else {})
         for path in covered | allowed:
             if (isinstance(snapshot, Mapping) and path in snapshot
                     and current.get(path) != snapshot[path]):
                 # A newer producer requires a fresh choice and content review.
                 decisions.pop(path, None)
+                seals.pop(path, None)
             else:
                 decisions[path] = path in allowed
-    return decisions
+                if path not in allowed:
+                    seals.pop(path, None)
+                elif sealed:
+                    # Missing proof in this sealed scope cannot be borrowed from a sibling.
+                    seals[path] = sealed.get(path)
+    # An approval pause can precede a writer's final selection. Retain
+    # the producer's original bytes across it, even for unsealed manifests.
+    # A later, independently selected version owns its own receipt.
+    for result in results:
+        metadata = (result.get("response_requirements") if isinstance(result, Mapping)
+                    else getattr(result, "response_requirements", None)) or {}
+        if not (verified := metadata.get("_scheduled_producer_bytes")):
+            continue
+        versions = artifact_candidate_versions((result,), include_existing_references=False)
+        for path, digest in verified.items():
+            key = identity(path)
+            if key in versions and current.get(key) == versions[key]:
+                seals[key] = digest if seals.get(key, digest) == digest else None
+    return decisions, seals
+
+
+def _current_manifest_decisions(results):
+    return _current_manifest_selection(results)[0]
+
+
+def keep_selected_files(results, saved_rows):
+    """Keep each producer's own selected files in a shortened copy of the turn.
+
+    Only files the turn chose come back, so internal files a shortened row left
+    out stay out.
+    """
+    from nullion.redaction import redact_value
+
+    chosen = {identity(path) for row in _manifests(results) for path in row.get("selected_paths") or ()}
+    for original, saved in zip(results, saved_rows, strict=True):
+        output, kept = _output(original), saved.get("output")
+        if not chosen or not isinstance(kept, dict):
+            continue
+        lost = (set(artifact_candidate_versions([original])) & chosen) - set(artifact_candidate_versions([saved]))
+        if not lost:
+            continue
+        if isinstance(output.get("artifact_descriptors"), (list, tuple)):
+            key, values = "artifact_descriptors", [row for row in output["artifact_descriptors"]
+                if isinstance(row, Mapping) and row.get("role") == "deliverable" and identity(row.get("path")) in lost]
+        else:
+            many = output.get("artifact_paths")
+            key, values = "artifact_paths", [path for path in dict.fromkeys(
+                [output.get("artifact_path"), *(many if isinstance(many, (list, tuple)) else ())])
+                if isinstance(path, str) and identity(path) in lost]
+        present = kept.get(key)
+        saved["output"] = {**kept, key: [*(present if isinstance(present, (list, tuple)) else ()), *redact_value(values)]}
+    return saved_rows
+
+
+def manifest_decides(results) -> bool:
+    """Whether a recorded choice still covers any current file version."""
+    return bool(_current_manifest_decisions(tuple(results or ())))
 
 
 def restored_delivery_paths(results):
@@ -176,6 +245,7 @@ def reviewed_delivery_extensions(results):
 
 
 def filter_delivery_paths(paths, results):
+    results = tuple(results or ())
     paths = list(dict.fromkeys(str(p) for p in paths if str(p or "").strip()))
     invalid = invalid_candidate_identities(results)
     paths = [p for p in paths if identity(p) not in invalid]
@@ -207,11 +277,12 @@ def manifest_delivery_paths(paths, results):
     return tuple(path for path in selected if identity(path) in eligible and current.get(identity(path)) is True)
 
 
-def equivalent_html_report(paths, results, preferred, *, registry, allowed_roots, role):
+def equivalent_html_report(paths, results, preferred, *, registry, allowed_roots):
     """Choose one current native output when a single HTML report has identical copies."""
     from nullion.artifact_evidence import artifact_review_records, verified_html_delivery_variant
     from nullion.artifact_validation import MAX_TEXT_ARTIFACT_BYTES
     from nullion.artifacts import artifact_format_extension
+    from nullion.scheduled_artifact_contract import STANDALONE_HTML_VARIANTS
 
     results = tuple(results)
     if delivery_manifest(results) is not None:
@@ -239,16 +310,15 @@ def equivalent_html_report(paths, results, preferred, *, registry, allowed_roots
         return None
     chosen = next((candidates[identity(path)] for path in preferred if identity(path) in candidates),
                   next(reversed(candidates.values())))
-    variants = {"embedded"} if role == "embedded_html" else {"embedded", "self_contained"}
     try:
-        if verified_html_delivery_variant(chosen) in variants and signatures() == before:
+        if verified_html_delivery_variant(chosen) in STANDALONE_HTML_VARIANTS and signatures() == before:
             return chosen
     except OSError:
         pass
     return None
 
 
-def select_delivery_paths(paths, results, reply, *, required_extensions=()):
+def select_delivery_paths(paths, results, reply, *, required_extensions=(), allow_partial=False):
     """Return (selected, ambiguous). Preserve explicit multi-file deliveries."""
     from nullion.artifacts import parse_media_directive_line, artifact_format_extension
     candidates = filter_delivery_paths(paths, results)
@@ -300,13 +370,28 @@ def select_delivery_paths(paths, results, reply, *, required_extensions=()):
         if (set(by_format) == formats and len(by_format) == len(candidates)
                 and all(identity(path) in produced for path in candidates)):
             return candidates, False
+    if allow_partial and len(formats) > 1 and len(candidates) > 1:
+        produced = artifact_candidate_versions(results, include_existing_references=False)
+        by_format = {}
+        for path in candidates:
+            by_format.setdefault(artifact_format_extension(path), []).append(path)
+        # Each singleton format has an independent, unambiguous native file.
+        # Leave competing versions for a later selection.
+        verified = [group[0] for fmt, group in by_format.items() if fmt in formats and len(group) == 1
+                    and identity(group[0]) in produced]
+        if verified:
+            return verified, False
     return ([], True) if len(candidates) > 1 else (candidates, False)
 
 
 
 def record_delivery_manifest(results, selected_paths, *, review_status=None, candidate_paths=None, failure_message=None,
-                             review_error=None, selection_diagnostic=None, restored_format_paths=None, required_extensions=None):
-    """Persist a scoped final decision; sibling tasks keep their own outputs."""
+                             review_error=None, selection_diagnostic=None, restored_format_paths=None, required_extensions=None,
+                             verified_digests=None, failure_is_reply=False, reply_presents_files=None):
+    """Persist a scoped final decision; sibling tasks keep their own outputs.
+
+    `failure_is_reply` marks a failure message that already is the whole answer, so nothing is put above it.
+    """
     from nullion.artifacts import artifact_paths_from_output_descriptors, output_has_artifact_descriptors
     results = list(results or ())
     # Stored conversation receipts can be reconstructed with transport-local
@@ -349,6 +434,21 @@ def record_delivery_manifest(results, selected_paths, *, review_status=None, can
                 "candidate_versions": artifact_candidate_versions(results),
                 "candidate_paths": list(dict.fromkeys(covered)), "review_status": status,
                 "failure_message": failure_message or (prior.get("failure_message") if not selected_paths else None)}
+            recorded = output["artifact_delivery_manifest"]["failure_message"]
+            # Recording a notice again does not turn it into an answer.
+            output["artifact_delivery_manifest"]["failure_is_reply"] = bool(recorded) and bool(
+                prior.get("failure_is_reply") if recorded == prior.get("failure_message") else failure_is_reply)
+            presents = reply_presents_files
+            if presents is None and set(prior.get("selected_paths", ())) == set(selected_paths):
+                presents = prior.get("reply_presents_files")
+            if presents:
+                output["artifact_delivery_manifest"]["reply_presents_files"] = True
+            digests = verified_digests
+            if digests is None and set(prior.get("selected_paths", ())) == set(selected_paths):
+                digests = prior.get("verified_digests")
+            if digests:
+                output["artifact_delivery_manifest"]["verified_digests"] = {
+                    path: digest for path, digest in digests.items() if identity(path) in selected_ids}
             required = required_extensions
             if required is None and set(prior.get("selected_paths", ())) == set(selected_paths):
                 required = prior.get("required_artifact_extensions")
@@ -419,6 +519,44 @@ def adopt_requested_filename_aliases(results, aliases):
         list(active.values())[-1][1].output["artifact_delivery_manifest"] = adopted
 
 
+def partial_artifact_delivery(results):
+    """Keep the shared partial caption for the current native selection."""
+    selected = delivery_manifest(results)
+    if not selected:
+        return False
+    manifests = list(_manifests(results))
+    return bool(manifests and manifests[-1].get("review_status") == "partial"
+                and manifest_delivery_paths(selected, results))
+
+
+
+def publication_file_digests(paths, results):
+    """Seal only existing, selected outputs. Never substitute new bytes for reviewed ones."""
+    from nullion.artifacts import file_digest
+
+    results = tuple(results or ())
+    selected = delivery_manifest(results)
+    decisions, seals = _current_manifest_selection(results)
+    allowed = ({identity(p) for p in filter_delivery_paths(selected, results)
+                if decisions.get(identity(p)) is True} if selected is not None else None)
+    digests = {}
+    for raw in paths:
+        if not isinstance(raw, (str, Path)):
+            continue
+        try:
+            file = Path(raw).resolve(strict=True)
+            key = identity(file)
+            if allowed is not None and key not in allowed:
+                continue
+            if file.is_file() and file.stat().st_size:
+                digest = file_digest(file)
+                if key not in seals or seals[key] == digest:
+                    digests[str(file)] = digest
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return digests
+
+
 def artifact_review_unavailable(results) -> bool:
     """Read diagnostic state without selecting public content."""
     selected = delivery_manifest(results)
@@ -432,6 +570,13 @@ def artifact_review_unavailable(results) -> bool:
     if any(statuses.get(identity(p)) == "unavailable" for p in selected):
         return True
     return False
+
+
+def terminal_failure_is_reply(results):
+    """Whether the recorded failure message already is the whole answer."""
+    manifest = next((row for row in reversed(list(_manifests(results)))
+                     if isinstance(row.get("failure_message"), str) and row["failure_message"].strip()), {})
+    return manifest.get("failure_is_reply") is True
 
 
 def artifact_terminal_failure_reply(results, *, user_message=None):
@@ -528,8 +673,9 @@ def artifact_read_reference_recovery(invocation, results, *, registry=None):
         return None
     if registry is not None:
         roots = getattr(registry, 'filesystem_allowed_roots', None)
-        from nullion.tools import _principal_workspace_file_roots
-        allowed = [*(roots() if callable(roots) else ()), *_principal_workspace_file_roots(invocation.principal_id)]
+        from nullion.tools import _filesystem_roots_for_principal, _principal_workspace_file_roots
+        allowed = [*_filesystem_roots_for_principal(invocation.principal_id, roots() if callable(roots) else ()),
+                   *_principal_workspace_file_roots(invocation.principal_id)]
         if any(Path(normpath(requested)).is_relative_to(Path(normpath(str(root)))) for root in allowed):
             return None
     from nullion.tools import ToolResult
@@ -554,7 +700,7 @@ def artifact_deletion_recovery(invocation, results, *, registry):
         return None
     from nullion.tools import ToolResult, _terminal_delete_targets_for_invocation, _terminal_execution_cwd_from_registry
     targets = _terminal_delete_targets_for_invocation(invocation,
-        execution_cwd=_terminal_execution_cwd_from_registry(registry))
+        execution_cwd=_terminal_execution_cwd_from_registry(registry, invocation.principal_id))
     if not targets:
         return None
     message = (

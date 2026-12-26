@@ -5,8 +5,13 @@ import sys
 import os
 import threading
 
+from hypothesis import settings
 import pytest
 
+
+# The first example also pays for imports, and a busy machine slows every one. Speed has its own tests.
+settings.register_profile("nullion", deadline=None)
+settings.load_profile("nullion")
 
 APP_ROOT = pathlib.Path(
     os.environ.get(
@@ -31,6 +36,12 @@ def _isolate_nullion_data_dir(monkeypatch, tmp_path):
     # monkeypatch and must not disable capabilities in subsequent tests.
     original_environment = dict(os.environ)
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "nullion-data"))
+    # Many workflow tests read the saved timings as evidence. New installs have them off,
+    # see tests/test_detailed_logging_setting.py.
+    monkeypatch.setenv("NULLION_LATENCY_TRACE_ENABLED", "true")
+    # Migration tests must not download a browser. Tests of an update from an
+    # old release remove this again.
+    monkeypatch.setenv("NULLION_UPDATE_PREPARED", "1")
     yield
     monkeypatch.undo()
     os.environ.clear()
@@ -43,6 +54,20 @@ def isolate_test_preferences(tmp_path, monkeypatch, _isolate_nullion_data_dir):
     # Consent/settings tests must never change the next test's policy.
     # Isolate units as well as product E2E, even after an earlier import.
     monkeypatch.setattr(preferences, "_PREFS_PATH", tmp_path / "preferences.json")
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_browser_policy(monkeypatch, _isolate_nullion_data_dir):
+    # The app reads its browser safety settings once per process. Without this,
+    # the first browser test decides which sites every later test can open.
+    browser_policy = sys.modules.get("nullion.plugins.browser_plugin.browser_policy")
+    if browser_policy is not None:
+        monkeypatch.setattr(browser_policy, "_default_policy", None)
+    # A search engine that refused one test's request must not be skipped in the next.
+    browser_config = sys.modules.get("nullion.plugins.browser_plugin.browser_config")
+    if browser_config is not None:
+        monkeypatch.setattr(browser_config, "_refused_until", {})
     yield
 
 
@@ -98,10 +123,10 @@ def _close_test_playwright_drivers(monkeypatch, _isolate_nullion_data_dir):
         yield
         return
     try:
+        from playwright._impl.transport import PipeTransport
+    except ModuleNotFoundError:
+        # Older Playwright builds used the underscored module name.
         from playwright._impl._transport import PipeTransport
-    except ImportError:
-        yield
-        return
     import functools
     import signal
     import time

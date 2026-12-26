@@ -1,0 +1,2563 @@
+"""Plan remaining research from item-level gaps and previously observed destinations."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from typing import Any, Collection, Iterable, Literal, Mapping, NotRequired, TypedDict
+from urllib.parse import urlparse
+from uuid import uuid4
+
+from more_itertools import roundrobin
+from langgraph.graph import END, START, StateGraph
+from nullion.agent_turn.destinations import (
+    _backup_pages,
+    _named_site_pages,
+    _calendar_destinations,
+    _remaining_planned_read,
+    _current_completed_receipts,
+    _current_read_targets,
+    _eligible_item_counts,
+    _shortlist_shortfalls,
+    _empty_destination_batch,
+    _uncaptured_destination_batch,
+    _itemized_search_call,
+    _itemized_search_result_read,
+    _new_gap_destinations,
+    _planned_empty_comparison_source_read,
+    _planned_initial_public_search,
+    _remaining_page_reads,
+    _plans_new_public_reads,
+    _planned_explicit_read_batches,
+    _public_destination_batch,
+    _public_destination_batches,
+    _public_search_plan_queries,
+    _publication_scope,
+    _selected_public_destination_checks,
+    _unattempted_public_listing_links,
+)
+from nullion.agent_turn.policy import _public_read_request, _tool_registry_names, _unavailable_public_page
+from nullion.agent_turn.state import _AgentTurnGraphState, _ItemizedSearchGap, preference_attempted, preference_plan_id
+from nullion.research_budget import ROUND_LOOKED_UP, ROUND_PLANNED, ResearchBudget
+from nullion.research_item_review import RankingCoverage, names_link_target
+from nullion.research_ranking import search_query_key
+from nullion.search_coverage import (
+    BROWSER_LISTING_TOOLS,
+    BROWSER_PAGE_READERS,
+    browser_page_collection,
+)
+from nullion.tools import ToolResult, ToolSideEffectClass
+
+
+def _itemized_research_advanced(before, after, outcomes, *, accept_new_leads=True):
+    """Continue discovery when a pending requirement gained evidence."""
+    if not before:
+        return bool(after)
+    previous = {item.identity: item for item in before
+                if item.outcome_id in outcomes and item.review.same_targets(outcomes[item.outcome_id]["itemized"])}
+    for item in after:
+        outcome = outcomes[item.outcome_id]
+        if not outcome["required"] or outcome["status"] != "pending":
+            continue
+        prior = previous.get(item.identity)
+        if item.eligible and (prior is None or not prior.eligible):
+            return True
+        if (
+            accept_new_leads
+            and prior is None
+            and not item.unverified_discovery_lead
+            and not item.presentation.source_is_supporting
+            and item.field_status(outcome["itemized"]).qualifying_fields
+        ):
+            return True
+        if prior is not None:
+            plan = outcome["itemized"]
+            missing = prior.field_status(plan).unanswered_fields
+            if any(field["id"] in item.field_status(plan).confirmed_fields for field in missing):
+                return True
+    return False
+
+
+def _unresolved_itemized_fields(items, outcomes):
+    """Yield missing required fields on retained, in-scope research items."""
+    from nullion.research_item_review import _itemized_field_qualifies
+
+    # Prioritize eligibility across the whole batch. Earlier items can
+    # otherwise consume every lookup slot with secondary details.
+    groups = {}
+    for item in items:
+        outcome = outcomes[item.outcome_id]
+        if outcome["required"] and outcome["status"] == "pending":
+            # Only the outcome with assigned sources is constrained. Other
+            # items can use a scoped search even when the request includes URLs.
+            plan = outcome["itemized"]
+            if plan.get("item_sources") or plan.get("one_item_per_explicit_url"):
+                continue
+            missing = item.field_status(plan).unanswered_fields
+            for field in missing:
+                priority = (not _itemized_field_qualifies(field), field["kind"] != "fact")
+                groups.setdefault(priority, {}).setdefault(item.identity, []).append((item, outcome, field))
+    for priority in sorted(groups):
+        yield from roundrobin(*groups[priority].values())
+
+
+def _field_query(subject, label):
+    return f"{json.dumps(subject, ensure_ascii=False)} {label}"
+
+
+def _pending_field_queries(gaps, history):
+    """Offer focused searches keyed by live requirements, never by page title or URL."""
+    previous = {search_query_key(query) for query in history}
+    proposals = {}
+    for gap in gaps:
+        if gap.get("subject") and gap.get("evidence_needed"):
+            query = _field_query(gap["subject"], gap["evidence_needed"])
+            if len(query) <= 500 and search_query_key(query) not in previous:
+                proposals[gap["gap_id"]] = query
+    return proposals
+
+
+def _missing_itemized_evidence_queries(items, outcomes, considered, *, facts_only=False):
+    # The dispatch owner applies capacity and deduplicates final provider arguments.
+    gaps = []
+    for item, outcome, field in _unresolved_itemized_fields(items, outcomes):
+        if outcome["itemized"].get("allow_alternative_items"):
+            continue
+        if facts_only and field["kind"] != "fact" or not facts_only and field.get("presentation") == "synthesis":
+            continue
+        gap_id = item.search_gap_id(field["id"])
+        if gap_id not in considered:
+            gaps.append({"gap_id": gap_id, "subject": item.presentation.title, "evidence_needed": field["label"]})
+    return [{"query": query, "gap_id": key} for key, query in _pending_field_queries(gaps, ()).items()]
+
+
+def _item_details_ready(projection, plans, *, requested_pages_read, continuing, listing_available=False):
+    """A listing can supply multiple items, but cannot stand in for another requested page."""
+    if continuing:
+        return True
+    if not requested_pages_read and any(plan.get("one_item_per_explicit_url") for plan in plans):
+        return False
+    if (
+        listing_available
+        or projection.get("projected_table_records")
+        or projection.get("projected_section_records")
+    ):
+        return True
+    pages = projection.get("projected_document_count", 0)
+    if pages != 1:
+        return pages > 1
+
+    # A single page can be the complete assignment. A discovery page
+    # on its own must still offer the tools to read the linked items.
+    return bool(
+        requested_pages_read
+        and plans
+        and all(
+            plan.get("one_item_per_explicit_url")
+            or (
+                not plan.get("allow_alternative_items")
+                and plan.get("fields")
+                and all(f.get("presentation") == "item_identity" for f in plan["fields"])
+            )
+            for plan in plans
+        )
+    )
+
+
+def _itemized_lookup_route(
+    scope, *, explicit_targets, browser_available, stalled, results=()
+) -> Literal["browser", "search"] | None:
+    """Choose one permitted lookup for the publication graph, independent of discovery helpers."""
+    tools = scope.get("selected_tool_names") or ()
+    source_scope = scope.get("public_source_scope")
+    if (
+        "browser_read_pages" not in tools
+        or source_scope == "supplied_only"
+        or (explicit_targets and source_scope != "listed_items")
+    ):
+        return None
+    from nullion.public_search_batch import search_provider_requires_action
+
+    if "web_search" in tools and not scope.get("browser_only") and not search_provider_requires_action(results):
+        return "search"
+    if browser_available and not stalled:
+        return "browser"
+    return None
+
+
+def _captured_item_gap_links(results, lookup_sources, unopened_links, *, gaps=()):
+    """Keep discovery links separate from evidence and scoped to the pending item."""
+    from collections import defaultdict
+    from pathlib import PurePosixPath
+
+    from nullion.evidence_alignment import title_span
+    from nullion.request_outcomes import (
+        _captured_browser_listing_source,
+        _listing_link_records,
+    )
+    from nullion.search_coverage import observed_source_urls
+
+    origins = {source for _, source in lookup_sources}
+    unopened_links = _new_gap_destinations(unopened_links, origins, results=results)
+    sites = {urlparse(url)[:2] for url in origins}
+    headings = defaultdict(dict)
+    links_by_source = defaultdict(dict)
+    for result in reversed(_current_completed_receipts(results)):
+        if not browser_page_collection(result):
+            continue
+        observed = set(observed_source_urls(result.output, tool_name=result.tool_name))
+        for pointer, row in _listing_link_records(result):
+            url = row["url"]
+            if not isinstance(url, str) or url not in unopened_links or not pointer.startswith("/documents/"):
+                continue
+            source = _captured_browser_listing_source(result, pointer, url, observed=observed)
+            if not source or (site := urlparse(source)[:2]) not in sites:
+                continue
+            target = urlparse(url)
+            label = " ".join(str(row.get("text") or "").split())[:120]
+            if not label or target[:2] != site:
+                continue
+            if source in origins:
+                links_by_source[source].setdefault(url, label)
+            if row.get("listing_heading_link"):
+                headings[site].setdefault(url, label)
+
+    # A sibling directory may have the direct URL missing from an announcement.
+    # Keep these suggestions keyed by item even when several share one listing.
+    direct = {}
+    for gap in gaps:
+        source = gap.get("source_url")
+        if source in origins and gap.get("subject"):
+            key = gap["gap_id"]
+            texts = (gap["subject"], *(row["value"] for row in gap.get("captured_details", ())))
+            direct[key] = {
+                url: label
+                for url, label in headings[urlparse(source)[:2]].items()
+                if any(title_span(label, text, identifier=True) for text in texts)
+            }
+    ranked = {}
+    for source, links in links_by_source.items():
+        base = PurePosixPath(urlparse(source).path)
+        by_child = sorted(links, key=lambda url: not PurePosixPath(urlparse(url).path).is_relative_to(base))
+        ranked[source] = {url: links[url] for url in by_child[:6]}
+    return ranked, direct
+
+
+def _alternative_destinations(indexed, retained_sources, unopened, named, outcome):
+    """Balance the existing navigation window across pages. Links do not establish item ownership."""
+    pools = [[link for link in links if link.label and link.url in unopened and link.url not in named]
+             for origin, links in indexed.items() if origin not in retained_sources]
+    # Show distinct navigation targets first. References sharing a
+    # destination remain independent leads, never merged evidence.
+    first, repeated = [], []
+    destinations, references = set(), set()
+    for link in roundrobin(*pools):
+        if link.evidence_ref in references:
+            continue
+        references.add(link.evidence_ref)
+        (repeated if link.url in destinations else first).append(link)
+        destinations.add(link.url)
+        if len(first) == 4:
+            break
+    return [{"url": link.url, "label": link.label, "outcome": outcome, "evidence_ref": link.evidence_ref}
+            for link in (first + repeated)[:4]]
+
+
+def _lookup_link_candidates(gaps, origins, captured, direct, indexed, unopened):
+    """Round-robin across gaps. Shared destinations are leads, not proof of ownership."""
+    pools = []
+    for gap in gaps:
+        key = gap["gap_id"]
+        for origin in origins[key]:
+            candidates = {**direct.get(key, {}), **captured.get(origin, {})}
+            for link in indexed.get(origin, ()):
+                if link.url in unopened:
+                    candidates.setdefault(link.url, link.label)
+            pools.append([(url, label, key) for url, label in list(candidates.items())[:6]])
+
+    links = {}
+    for url, label, key in roundrobin(*pools):
+        ids = links.setdefault(url, {"url": url, "label": label, "gap_ids": []})["gap_ids"]
+        if key not in ids:
+            ids.append(key)
+            if url in direct.get(key, {}):
+                links[url].setdefault("subject_hint_ids", []).append(key)
+    return links
+
+
+def _missing_itemized_search_plan(
+    items, outcomes, considered=(), *, listed_items=False
+) -> tuple[_ItemizedSearchGap, ...]:
+    """Offer a named lookup and a distinct search for other eligible items."""
+    from nullion.research_item_review import _itemized_field_qualifies, open_lookup_id
+
+    named, discovery_focus = {}, {}
+    seen = set(considered)
+    items = tuple(item.for_plan(plan) for item in items
+                  if (plan := outcomes.get(item.outcome_id, {}).get("itemized"))
+                  and (not item.review.plan or item.review.same_targets(plan)))
+    shortfalls = _shortlist_shortfalls(outcomes, items)
+    for item, outcome, field in _unresolved_itemized_fields(items, outcomes):
+        reference = item.gap_reference(field["id"])
+        gap_id = reference["gap_id"]
+        requirement = {
+            "outcome": item.outcome_id,
+            "field": field["id"],
+            "evidence_needed": field["label"],
+            **({"qualifies_item": True} if _itemized_field_qualifies(field) else {}),
+            **({"date_window": field["date_window"]} if field.get("date_window") else {}),
+        }
+        status = item.review.status
+        if gap_id not in seen and field["id"] not in status.outside_window_fields:
+            named[gap_id] = {
+                **requirement,
+                **({"slot": item.slot} if item.slot is not None else {}),
+                "kind": field["kind"],
+                **reference,
+                "subject": item.presentation.title,
+                "source_url": item.presentation.source_url,
+                "captured_details": [
+                    {"label": known.label, "value": known.value[:140]}
+                    for known in item.presentation.fields
+                    if known.kind == "fact" and known.value
+                ][:3],
+            }
+        if field["kind"] == "fact" and _itemized_field_qualifies(field):
+            discovery_focus.setdefault(item.outcome_id, field)
+    if listed_items:
+        return tuple(named.values())
+    discovery = []
+    for outcome_id, outcome in outcomes.items():
+        plan = outcome.get("itemized") or {}
+        if not outcome["required"] or outcome["status"] != "pending" or not plan:
+            continue
+        if subjects := plan.get("requested_subjects"):
+            from nullion.research_item_review import field_applies_to, lookup_id, plan_slot_identity
+
+            present = {item.slot for item in items if item.outcome_id == outcome_id}
+            for slot, subject in enumerate(subjects):
+                name = subject["name"]
+                if slot in present:
+                    continue
+                fields = [
+                    field
+                    for field in plan["fields"]
+                    if field.get("required", True) and field_applies_to(field, name)
+                ]
+                if not fields:
+                    continue
+                field = next((field for field in fields if _itemized_field_qualifies(field)), fields[0])
+                gap_id = lookup_id(plan_slot_identity(outcome_id, plan, slot), field["id"])
+                if gap_id not in seen:
+                    discovery.append(
+                        {
+                            "outcome": outcome_id,
+                            "field": field["id"],
+                            "kind": field["kind"],
+                            "evidence_needed": field["label"],
+                            "gap_id": gap_id,
+                            "subject": name,
+                            "slot": slot,
+                            "captured_details": [],
+                            **({"qualifies_item": True} if _itemized_field_qualifies(field) else {}),
+                            **({"date_window": field["date_window"]} if field.get("date_window") else {}),
+                        }
+                    )
+            continue
+        if not (remaining_items := shortfalls[outcome_id]):
+            continue
+        gap_id = open_lookup_id((outcome_id, "shortlist-count"), plan, plan.get("minimum", 1) - remaining_items)
+        if gap_id in seen:
+            continue
+        field = discovery_focus.get(outcome_id) or next(
+            (field for field in plan["fields"] if _itemized_field_qualifies(field)), None
+        )
+        dates = [f["date_window"] for f in plan["fields"] if _itemized_field_qualifies(f) and f.get("date_window")]
+        window = (field or {}).get("date_window") or (dates[0] if len(dates) == 1 else None)
+        discovery.append(
+            {
+                "outcome": outcome_id,
+                "field": field["id"] if field else "",
+                "evidence_needed": field["label"] if field else outcome.get("description", ""),
+                "gap_id": gap_id,
+                "subject": None,
+                "captured_details": [],
+                "remaining_items": remaining_items,
+                **({"qualifies_item": True} if field and _itemized_field_qualifies(field) else {}),
+                **({"date_window": window} if window else {}),
+            }
+        )
+    return (*named.values(), *discovery)
+
+
+def _itemized_gap_tool(
+    publication_tool, gaps, *, review_captured_alternatives=False, browser_only=False
+):
+    from nullion.llama_research_writer import lookup_submission_schema
+
+    if browser_only:
+        description = "Select unopened links or finish with retained findings."
+    else:
+        description = (
+            "Publish findings from captured candidates or propose searches for remaining gaps."
+            if review_captured_alternatives
+            else "Select captured destinations or propose source searches for the supplied evidence gaps."
+        )
+    return {
+        "name": publication_tool["name"],
+        "description": description,
+        "input_schema": lookup_submission_schema(
+            publication_tool["input_schema"]["properties"], gaps, review=review_captured_alternatives,
+            browser_only=browser_only,
+        ),
+    }
+
+
+def _itemized_lookup_capacity(budget, route):
+    # A direct browser read uses one call. Search also needs its destination read.
+    tools = {"browser_read_pages"} if route == "browser" else {"web_search", "browser_read_pages"}
+    reserved = budget.required_sources - budget.attempted_sources - tools
+    available = budget.limits()["native_calls"] - budget.native_calls - len(reserved)
+    return max(0, available // len(tools))
+
+
+def _item_queries(results):
+    from nullion.request_outcomes import _reused_observation
+
+    return dict.fromkeys(
+        query
+        for row in results
+        if row.tool_name == "web_search" and isinstance(row.output, Mapping)
+        and row.status in {"completed", "failed"} and not _reused_observation(row)
+        for query in row.output.get("queries") or (row.output.get("query"),)
+        if isinstance(query, str)
+    )
+
+
+def _lookup_query_history(results):
+    """Share browser and API search history with discovery without blocking retries."""
+    from nullion.search_coverage import observed_source_urls
+    from nullion.source_context_projection import discovery_heading
+
+    queries = _item_queries(results)
+    for row in _current_completed_receipts(results):
+        if not browser_page_collection(row):
+            continue
+        observed = observed_source_urls(row.output, tool_name=row.tool_name)
+        for doc in row.output.get("documents") or ():
+            if (isinstance(doc, Mapping) and isinstance(doc.get("url"), str) and doc["url"] in observed
+                    and not doc.get("reused_from") and not doc.get("error")
+                    and (query := discovery_heading(doc, doc.get("document_title")))):
+                queries.setdefault(query, None)
+    return list(queries)
+
+
+def _attempted_item_queries(results):
+    return {search_query_key(q) for q in _item_queries(results)}
+
+
+def _planned_evidence_gap_search(
+    searches, presented_gaps, live_gaps, attempted, spec, capacity, request, *, listed_items=False, initial=False
+):
+    """Select one batch and return exactly the targets that survive dispatch."""
+    from nullion.research_ranking import dated_search_query, discovery_query
+
+    if spec is None or capacity < 1:
+        return None
+    limits = (spec.input_schema or {}).get("properties", {}).get("queries", {})
+    if isinstance(limits.get("maxItems"), int):
+        capacity = min(capacity, limits["maxItems"])
+    if spec.independent_batch != ("queries", "independent_queries"):
+        capacity = min(capacity, 1)
+    if capacity < 1:
+        return None
+    presented_ids = {row["gap_id"] for row in presented_gaps}
+    live = {row["gap_id"]: row for row in live_gaps if row["gap_id"] in presented_ids}
+    selected, dispatched = {}, []
+    seen = set(attempted)
+    for row in searches:
+        gap_id = row.get("gap_id")
+        gap = live.get(gap_id)
+        if gap is None and not (initial and gap_id is None):
+            continue
+        subject = gap["subject"] if gap else row.get("subject") or None
+        fact = (subject, gap["evidence_needed"]) if subject and gap and gap.get("kind") == "fact" else None
+        raw = row["query"].strip()
+        window = gap.get("date_window") if gap and not subject else None
+        dated = dated_search_query(raw, window) if window else raw
+        query = discovery_query(dated, request, listed_items=listed_items, named_fact=fact)
+        query_key = search_query_key(query)
+        if not raw or not query or len(query) > 500 or query_key in seen:
+            continue
+        # Adding the plan date cannot make an already attempted proposal new.
+        if dated != raw and search_query_key(discovery_query(raw, request, listed_items=listed_items, named_fact=fact)) in seen:
+            continue
+        # Independent discovery queries can share one count shortfall.
+        if gap and subject and gap in dispatched:
+            continue
+        selected[query] = gap_id if gap and subject else subject
+        if gap:
+            # Preserve query order. Several independent queries may be
+            # working towards the same count shortfall.
+            dispatched.append(gap)
+        seen.add(query_key)
+        if len(selected) == capacity:
+            break
+    if len(selected) == 2 and not any(selected.values()) and not listed_items:
+        from nullion.research_ranking import independent_query_pair
+
+        # Both proposals already have provider scope. Only widen the second
+        # if that final query is distinct from prior attempts and this batch.
+        first, second = independent_query_pair(list(selected), request)
+        if search_query_key(second) not in seen:
+            selected = dict.fromkeys((first, second))
+    if queries := _public_search_plan_queries(list(selected), spec, max_queries=capacity):
+        # An unassigned initial search has no authority to auto-open
+        # arbitrary results. The writer must first choose its destinations.
+        targets = {q: name for q, name in selected.items() if name or not initial}
+        return {"selected": _itemized_search_call(queries, targets), "dispatched": tuple(dispatched)}
+    return None
+
+
+def _second_round(items, outcomes, budget, gaps=None):
+    """Whether every requested item is found, and whether that answer is final.
+
+    One round may improve a full list: a second look at the captured text, one
+    planned lookup and the rewrite. Details the writer already read and marked
+    partial do not start it, because the same pages say no more.
+    """
+    if gaps is None:
+        gaps = _missing_itemized_search_plan(items, outcomes)
+    complete = bool(
+        any(item.eligible for item in items)
+        and all(row.get("itemized") for row in outcomes.values() if row["required"] and row["status"] == "pending")
+        and not _shortlist_shortfalls(outcomes, items, open_only=False)
+        # A gap without a source is a requested item that nothing answers yet.
+        and all(gap.get("source_url") for gap in gaps)
+    )
+    if not complete:
+        return False, False
+    # A partial answer keeps its wording but has no confirmed value.
+    partial = {
+        item.search_gap_id(spec["id"])
+        for item in items
+        for spec, shown in zip(item.review.plan["fields"], item.presentation.fields, strict=True)
+        if shown.statement and shown.value is None and not shown.date_unconfirmed
+    }
+    return True, budget.second_round_step >= ROUND_LOOKED_UP or bool(gaps) and all(gap["gap_id"] in partial for gap in gaps)
+
+
+@dataclass(frozen=True)
+class _ItemizedPublicationDecision:
+    gaps: tuple[_ItemizedSearchGap, ...]
+    presented_gaps: tuple[_ItemizedSearchGap, ...]
+    progressed: bool
+    reviewing_candidates: bool
+    can_replan: bool
+    turn: Mapping
+    lookup_route: Literal["browser", "search"] | None = "search"
+
+
+@dataclass(frozen=True)
+class _ItemizedContinuation:
+    turn: Mapping
+    reviewing_candidates: bool
+    lookup_route: Literal["browser", "search"] | None
+    has_iteration: bool
+    ranking_reviews: tuple[RankingCoverage, ...] = ()
+    # Item identity, title and field of each link lookup that finished.
+    links_looked_up: frozenset = frozenset()
+
+
+class _ItemizedPublicationState(TypedDict):
+    submission: Mapping
+    unopened_links: set
+    listing_candidates: NotRequired[Iterable[Mapping]]
+    outcomes: Mapping
+    registry: Any
+    budget: ResearchBudget
+    results: Iterable
+    scope: Mapping
+    verified_items: Iterable
+    default_items: Iterable
+    search_options: dict
+    selected: tuple | None
+    dispatched: tuple[_ItemizedSearchGap, ...]
+    exhausted: NotRequired[bool]
+    stalled_gaps: NotRequired[tuple[str, ...]]
+    continuation: NotRequired[_ItemizedContinuation]
+    preferred_attempted: NotRequired[bool]
+    alternate_read_selected: NotRequired[bool]
+    publication: NotRequired[_ItemizedPublicationDecision]
+    replan: NotRequired[bool]
+    search_only: NotRequired[bool]
+    list_complete: NotRequired[bool]
+    settled: NotRequired[bool]
+    planned: NotRequired[bool]
+
+
+def _prepare_itemized_publication(state: _ItemizedPublicationState):
+    """Compute one snapshot of progress and missing evidence for all outgoing routes."""
+    from nullion.completion_pipeline import remaining_execution_calls
+    from nullion.public_search_batch import search_provider_requires_action
+    from nullion.source_context_projection import empty_atomic_text_capture
+
+    context = state["continuation"]
+    turn = context.turn
+    items, results = state["verified_items"], state["results"]
+    presented = turn.get("itemized_search_plan") or ()
+    considered = turn.get("itemized_considered_search_gaps") or ()
+    gaps = _missing_itemized_search_plan(
+        items,
+        state["outcomes"],
+        listed_items=state["scope"].get("public_source_scope") == "listed_items",
+    )
+    last = results[-1] if results else None
+    documents = (
+        last.output.get("documents")
+        if last and last.tool_name in BROWSER_PAGE_READERS and isinstance(last.output, Mapping)
+        else None
+    )
+    checked = not considered and (
+        _empty_destination_batch(last)
+        or bool(documents)
+        and (turn.get("public_destination_recovery_attempted") or all(map(empty_atomic_text_capture, documents)))
+    )
+    targets = turn.get("itemized_fact_search_targets") or {}
+    retained = turn.get("retained_itemized_results") or ()
+    surplus = (
+        bool(targets)
+        and all(subject is None for subject in targets.values())
+        and any(item.eligible for item in retained)
+    )
+    progressed = _itemized_research_advanced(retained, items, state["outcomes"], accept_new_leads=not surplus)
+    first = not turn.get("itemized_follow_up_started")
+    # Reviewing a captured list is not a lookup. Only a follow-up read
+    # that failed to improve any pending outcome can exhaust the search.
+    unattempted_subject = any(
+        gap.get("subject")
+        and gap["gap_id"] not in considered
+        and not gap.get("source_url")
+        and state["outcomes"][gap["outcome"]]["itemized"].get("requested_subjects")
+        for gap in gaps
+    )
+    blocked = search_provider_requires_action(results)
+    # Spending the remaining hits from the initial search did not dispatch
+    # a new lookup. Its count gap can still use an independent source once.
+    unused_lookup = (
+        (turn.get("itemized_alternate_read_attempted")
+         or context.lookup_route == "browser" and turn.get("itemized_fact_read_ids"))
+        and not presented
+        and not considered
+        and not targets
+        and any(gap["subject"] is None for gap in gaps)
+    )
+    # A review can expose a new capture without resolving any field.
+    # Offer lookup-only planning once for that unchanged set of requirements.
+    # An undispatched query can still resolve a stalled count.
+    stalled = ()
+    exhausted = False
+    if retained and gaps and not progressed and not unattempted_subject:
+        ids = tuple(gap["gap_id"] for gap in gaps)
+        repeated = set(ids).issubset(turn.get("itemized_stalled_gaps", ()))
+        looked_up = not unused_lookup and bool(targets or turn.get("itemized_fact_read_ids"))
+        if repeated or looked_up or turn.get("itemized_fact_read_ids") or context.reviewing_candidates and presented:
+            stalled = ids
+            # A browser batch may expose new fields for the same outcome.
+            # Do not retire a sibling that was never in its lookup plan.
+            attempted = set(considered)
+            attempted.update(g["gap_id"] for g in turn.get("itemized_dispatched_gaps", ()))
+            # Count shortfalls still follow the existing no-progress rule.
+            # A remaining count does not justify retrying a failed field.
+            eligible = _eligible_item_counts(items)
+            exhausted = repeated or (looked_up and all(
+                gap["gap_id"] in attempted if gap["subject"] is not None else gap["outcome"] in eligible
+                for gap in gaps
+            ))
+    useful = bool(
+        progressed or checked or unattempted_subject or not surplus and (first or presented or unused_lookup)
+    )
+    # A successful read retires its planning packet. The writer can still
+    # propose an independent query against a live requirement by outcome ID.
+    # Deduplication and binding belong to the selector, not the progress check.
+    allow = not blocked and context.lookup_route == "search" and (
+        useful or bool(gaps and state["submission"].get("search_queries"))
+    )
+    # Retain missing fields for direct proposals and review. A fixed set of
+    # documents alone does not ask the browser to discover other sources.
+    from nullion.tool_repair_contract import recent_native_steps
+
+    receipt, _ = next(recent_native_steps(results), (None, None))
+    fixed_read = (context.lookup_route == "browser" and receipt and browser_page_collection(receipt)
+                  and state["scope"].get("public_source_scope") != "listed_items"
+                  and not any(plan.get("allow_alternative_items") or plan.get("requested_subjects")
+                              for gap in gaps if (plan := state["outcomes"][gap["outcome"]].get("itemized"))))
+    complete, settled = _second_round(items, state["outcomes"], state.get("budget"), gaps)
+    planned = complete and state["budget"].second_round_step >= ROUND_PLANNED
+    can_replan = (
+        useful
+        and not (settled or planned)
+        and not fixed_read
+        and context.has_iteration
+        and remaining_execution_calls(turn) not in (0, 1)
+        and not (blocked and context.lookup_route == "search")
+    )
+    return {
+        "publication": _ItemizedPublicationDecision(
+            gaps, presented, progressed, context.reviewing_candidates, can_replan, turn, context.lookup_route
+        ),
+        "exhausted": exhausted,
+        "list_complete": complete,
+        "settled": settled,
+        "planned": planned,
+        "stalled_gaps": stalled,
+        "preferred_attempted": preference_attempted(turn, state["outcomes"]),
+        "default_items": items if first else (),
+        "search_options": {
+            **state["search_options"],
+            "allow_search": allow,
+            "gaps": gaps,
+            "presented_gaps": presented,
+            "considered_gaps": considered,
+            "targeted_only": bool(presented) or ("itemized_search_plan" in turn and not allow),
+        },
+    }
+
+
+def _named_unopened_pages(targets, results, unopened):
+    """Each item with the unread page behind a captured link whose whole text is its title.
+
+    No model checks these links, so a label that only mentions the item is never opened.
+    A page belongs to one item. The title only chooses what to read, never whose fact it is.
+    """
+    from nullion.evidence_alignment import title_key
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.request_outcomes import _listing_link_records
+
+    pages, owners = {}, {}
+    for result in results:
+        for _, row in _listing_link_records(result) if browser_page_collection(result) else ():
+            if (url := row["url"]) in unopened and BrowserPolicy().is_allowed(url):
+                pages.setdefault(title_key(str(row.get("text") or "")), url)
+    for item, field in targets:
+        title = title_key(item.presentation.title)
+        url = pages.get(title) if title and field["kind"] == "fact" else None
+        if url and owners.setdefault(url, item) is item:
+            yield item, field, url
+
+
+def _itemized_preference_node(state: _ItemizedPublicationState):
+    if (state["selected"] or state.get("settled") or state.get("planned") or state.get("preferred_attempted")
+            or "continuation" not in state):
+        return {}
+    context = state["continuation"]
+    if not context.lookup_route:
+        return {}
+    items, outcomes = state["verified_items"], state["outcomes"]
+    request = state["search_options"]["request"]
+    from itertools import islice
+    from nullion.plugins.browser_plugin.browser_reads import MAX_PAGE_READ_BATCH
+
+    decision = state["publication"]
+    capacity = _itemized_lookup_capacity(state["budget"], context.lookup_route)
+    from nullion.completion_pipeline import remaining_execution_calls
+
+    # Completing the last required fact retires its gap. That is exactly
+    # when a separately requested preference gets its own single attempt.
+    if (
+        not context.has_iteration
+        or decision.gaps
+        or not capacity
+        or remaining_execution_calls(context.turn) in (0, 1)
+    ):
+        return {}
+    targets = _preferred_item_details(items, outcomes, context.ranking_reviews,
+                                      looked_up=context.links_looked_up, own_pages=context.lookup_route == "browser")
+    if context.lookup_route == "browser":
+        # The writer already chose among the captured links, and link_lookup finds those on a
+        # named site. Only a fact can still be on an item's own unread page.
+        completed = _current_completed_receipts(state["results"])
+        unopened = _new_gap_destinations(state["unopened_links"], _current_read_targets(completed), results=completed)
+        found = tuple(_named_unopened_pages(targets, completed, unopened))
+        # The pages are known, so no model call has to choose them.
+        read = _public_destination_batch(dict.fromkeys(row[2] for row in found), state["registry"], state["budget"],
+                                         max_pages=MAX_PAGE_READ_BATCH, results=state["results"])
+        requested = {page["url"] for page in read["input"]["pages"]} if read else ()
+        targets = [(item, field) for item, field, url in found if url in requested]
+    gaps = tuple(
+        {
+            "outcome": item.outcome_id,
+            "field": field["id"],
+            "kind": field["kind"],
+            "evidence_needed": field["label"],
+            "subject": item.presentation.title,
+            "gap_id": item.search_gap_id(field["id"]),
+            **({"slot": item.slot} if item.slot is not None else {}),
+            "source_url": item.presentation.source_url,
+            "captured_details": [],
+        }
+        for item, field in targets
+    )
+    if not gaps:
+        return {}
+    follow_up = {"publication": replace(decision, gaps=gaps), "preferred_attempted": True}
+    if context.lookup_route == "browser":
+        return {**follow_up, "selected": (read, {}), "dispatched": gaps}
+
+    # Retain the same targets for an authorized browser if the API refuses
+    # the request. A preferred lookup never changes item eligibility.
+    registry = state["registry"]
+    names = {"web_search", "browser_read_pages"}
+    if not names <= set(state["scope"].get("selected_tool_names", ())) or not names <= _tool_registry_names(
+        registry
+    ):
+        return {}
+    reader = registry.get_spec("browser_read_pages")
+    if (
+        reader.side_effect_class is not ToolSideEffectClass.READ
+        or reader.requires_approval
+        or reader.independent_batch != ("pages", "independent_pages")
+    ):
+        return {}
+    searches = ({"query": f"{g['subject']} {g['evidence_needed']}", "gap_id": g["gap_id"]} for g in gaps)
+    search = _planned_evidence_gap_search(
+        searches,
+        gaps,
+        gaps,
+        _attempted_item_queries(state["results"]),
+        registry.get_spec("web_search"),
+        capacity,
+        request,
+    )
+    return {**follow_up, **search} if search else {}
+
+
+def _select_itemized_action(state: _ItemizedPublicationState):
+    """Select once. Explicit proposals precede inferred links and recovery reads."""
+    from nullion.plugins.browser_plugin.browser_reads import MAX_PAGE_READ_BATCH
+
+    if state.get("settled"):
+        return {"selected": None}
+    decision = state.get("publication")
+    submission = state["submission"]
+    # An unchanged count cannot distinguish a new destination from a repeat.
+    # Only dispatch explicitly proposed links still in the unopened set.
+    outcomes, registry, budget = state["outcomes"], state["registry"], state["budget"]
+    items = tuple(state["verified_items"] or state.get("default_items", ()))
+    unopened = state["unopened_links"]
+    if unopened:
+        unopened = _new_gap_destinations(unopened, _current_read_targets(state["results"]), results=state["results"])
+    stalled_read = decision and state.get("exhausted") and decision.turn.get("itemized_fact_read_ids")
+    if unopened and stalled_read:
+        # After stalled review only a captured, still unattempted lead can
+        # justify another read. A proposed URL alone is insufficient.
+        unopened = set(unopened).intersection(_unattempted_public_listing_links(state["results"], {}))
+    calendars = (tuple(_calendar_destinations(items, outcomes, unopened, state["results"]))
+                 if unopened and not state.get("exhausted") else ())
+    selected = _selected_public_destination_checks(submission, unopened, outcomes, registry, budget,
+                                                   calendars=calendars, results=state["results"])
+    if not selected:
+        options = state.get("search_options", {"allow_search": False})
+        if stalled_read and options.get("presented_gaps"):
+            # Filter stalled targets only after a read. An empty search or review alone
+            # consumes no lookup. The publication node can still read pending hits.
+            attempted = set(decision.turn.get("itemized_considered_search_gaps", ()))
+            attempted.update(g["gap_id"] for g in decision.turn.get("itemized_dispatched_gaps", ()))
+            available = tuple(g for g in options.get("gaps", ()) if g["gap_id"] not in attempted)
+            options = {**options, "gaps": available, "allow_search": bool(available and options["allow_search"])}
+        search = _plan_itemized_gap_search(
+            submission, outcomes, registry, state["results"], state.get("scope", {}),
+            default_items=state.get("default_items", ()),
+            verified_items=state["verified_items"],
+            capacity=_itemized_lookup_capacity(budget, "search"),
+            **options,
+        )
+        if search:
+            # Consume hits for the same shortfall before paying for another
+            # query. Empty results and new requirements still allow a search.
+            if decision and search["dispatched"]:
+                turn = decision.turn
+                pending = {g["gap_id"] for g in turn.get("itemized_dispatched_gaps", ()) if g["subject"] is None}
+                if pending == {g["gap_id"] for g in search["dispatched"]}:
+                    if read := _remaining_shortlist_read(
+                        turn, state["results"], turn.get("workflow_checkpoint"), items, outcomes, pending_only=True
+                    ):
+                        return {"selected": (read, {}), "dispatched": (), "alternate_read_selected": True}
+            return search
+    if not selected and unopened and not state.get("exhausted"):
+        # The publication already resolved the writer's evidence IDs.
+        # Plan only from the retained record and current unopened targets.
+        destinations = dict.fromkeys(calendars)
+        destinations.update(dict.fromkeys(
+            url
+            for item in items
+            if (outcome := outcomes[item.outcome_id])["required"]
+            and outcome["status"] == "pending"
+            and not item.for_plan(outcome["itemized"]).complete
+            for url in item.linked_destinations
+            if url in unopened
+        ))
+        # The capture inventory already carries native identity, rank and link role.
+        # Only an open count shortfall can consume unattributed listing leads.
+        if (not items and decision and not decision.turn.get("itemized_follow_up_started")
+                and "browser_read_pages" in (state["scope"].get("selected_tool_names") or ())
+                and state["scope"].get("public_source_scope") != "supplied_only"
+                and (open_slots := _shortlist_shortfalls(outcomes, items).total())):
+            destinations.update(_listing_destinations(
+                (row for row in state.get("listing_candidates", ()) if row["url"] in unopened),
+                (dict(outcomes[key], id=key) for key in _shortlist_shortfalls(outcomes, items)),
+                slots=_shortlist_shortfalls(outcomes, items),
+            ))
+            slots = open_slots
+        else:
+            slots = _shortlist_shortfalls(outcomes, items, open_only=False).total() if destinations else 0
+        if destinations:
+            selected = _public_destination_batch(
+                destinations, registry, budget, max_pages=min(MAX_PAGE_READ_BATCH, max(2, slots)), results=state["results"]
+            )
+    return {"selected": (selected, {}) if selected else None, "unopened_links": unopened}
+
+
+def _remaining_shortlist_read(turn, results, workflow, items, outcomes, *, subjects=(), pending_only=False):
+    """Only a count shortfall can justify opening additional unrelated hits."""
+    if workflow is None or preference_attempted(turn, outcomes):
+        return None
+    # A consumed search suggestion cannot justify a second search, but
+    # the results of the first one still need their one scheduled read.
+    targets = turn.get("itemized_fact_search_targets") or {}
+    pending = bool(
+        turn.get("itemized_fact_search_id") and targets and all(subject is None for subject in targets.values())
+    )
+    shortfalls = _shortlist_shortfalls(outcomes, items)
+    if pending_only:
+        dispatched = turn.get("itemized_dispatched_gaps") or ()
+        if not pending or len(dispatched) != len(targets):
+            return None
+        by_query = {query: gap["outcome"] for query, gap in zip(targets, dispatched, strict=True)
+                    if gap["outcome"] in shortfalls}
+        if not by_query:
+            return None
+        turn = {**turn, "itemized_fact_search_targets": {query: None for query in by_query}}
+        shortfalls = {key: shortfalls[key] for key in by_query.values()}
+    remaining = len(subjects) or sum(shortfalls.values())
+    if remaining > 0:
+        if pending and not subjects:
+            return _planned_itemized_fact_read(turn, _itemized_search_batch(turn, results), workflow, page_limit=remaining)
+        if turn.get("itemized_alternate_read_attempted"):
+            return None
+        receipts = _current_completed_receipts(results)
+        # After a failed destination, prefer the earlier broad search over
+        # more hits from the same narrow query. The existing unopened-URL
+        # selector and one alternate batch limit still apply.
+        pages = next(
+            (row.output.get("pages") or () for row in reversed(receipts) if browser_page_collection(row)), ()
+        )
+        failed = any(map(_unavailable_public_page, pages))
+        searches = receipts if failed else reversed(receipts)
+        # Fill a count gap from the independent search hits before generic
+        # navigation links on the most recent page. Preserve order within each.
+        for search in sorted(searches, key=lambda row: row.tool_name != "web_search"):
+            if read := _itemized_search_result_read(
+                turn, search, None, workflow, page_limit=remaining, subjects=subjects
+            ):
+                return read
+    return None
+
+
+def _itemized_publication_node(state: _ItemizedPublicationState):
+
+    if (decision := state.get("publication")) is None or state["selected"] or state.get("settled"):
+        return {}
+    # An exhausted replan must still consume unread results of the current search.
+    completed = tuple(_current_completed_receipts(state["results"]))
+    completed_pages = tuple(filter(browser_page_collection, completed))
+    workflow = decision.turn.get("workflow_checkpoint")
+    read = (
+        _planned_empty_comparison_source_read(
+            decision.turn, completed_pages[-1:], workflow, publication_items=state["verified_items"]
+        )
+        if completed_pages and not state.get("exhausted")
+        else None
+    )
+    # A browser-only route cannot execute a text search. Give the planner one
+    # opportunity to select a destination for the reviewed IDs before spending
+    # the remaining reads on unrelated links from the previous page.
+    replan = _publication_route(state) == "replan"
+    if read is None and replan and decision.lookup_route == "browser":
+        return {"replan": True}
+    if read is None and (state.get("exhausted") or any(row.tool_name in BROWSER_LISTING_TOOLS for row in completed)):
+        read = _remaining_shortlist_read(
+            decision.turn,
+            state["results"],
+            workflow,
+            state["verified_items"],
+            state["outcomes"],
+            pending_only=state.get("exhausted", False),
+        )
+    if read is not None:
+        return {"selected": (read, {}), "dispatched": (), "alternate_read_selected": True}
+    return {"replan": True} if replan else {}
+
+
+def _publication_route(state: _ItemizedPublicationState) -> Literal["replan", "stop"]:
+    decision = state.get("publication")
+    if (
+        state.get("exhausted")
+        or not decision
+        or state["selected"] is not None
+        or not decision.gaps
+        or not decision.can_replan
+        or not decision.lookup_route
+        or not _itemized_lookup_capacity(state["budget"], decision.lookup_route)
+    ):
+        return "stop"
+    # Reconsider only changed requirements or an unused source. A previous
+    # read ID is evidence of an attempt, never an independent lead.
+    presented = {gap["gap_id"] for gap in decision.presented_gaps}
+    new_evidence_gap = (decision.progressed or decision.lookup_route == "browser") and any(
+        gap["gap_id"] not in presented for gap in decision.gaps
+    )
+    # The selector has already tried the actionable links. Unrelated
+    # inventory cannot justify another plan for the same requirement IDs.
+    if not presented or new_evidence_gap:
+        return "replan"
+    if decision.lookup_route == "search" and decision.reviewing_candidates and any(
+        gap["subject"] is None and gap["gap_id"] in presented for gap in decision.gaps
+    ):
+        return "replan"
+    return "stop"
+
+
+def _itemized_replan_node(state: _ItemizedPublicationState):
+    decision = state["publication"]
+    if decision.lookup_route == "browser":
+        return {"replan": True, "search_only": True}
+    # A targeted read was just reviewed by the writer. If it contributed
+    # nothing and only named details remain, plan against those gaps alone.
+    if (
+        decision.turn.get("itemized_fact_read_ids")
+        and not decision.progressed
+        and decision.gaps
+        and all(gap["subject"] is not None for gap in decision.gaps)
+    ):
+        return {"replan": True, "search_only": True}
+    if decision.reviewing_candidates and decision.presented_gaps:
+        return {"replan": True, "search_only": True}
+    # Bad IDs cannot be repaired by asking for the same answer again.
+    # A different item or a fresh inclusion constraint can still use
+    # other captured records. Don't suppress that work across outcomes.
+    named = [gap for gap in decision.gaps if gap["subject"] is not None]
+    prior = {
+        item.search_gap_id(field): reason
+        for item in decision.turn.get("retained_itemized_results", ())
+        for field, reason in item.evidence_issues
+    }
+    covered = {gap.get("outcome") for gap in named}
+    lookup = all(gap.get("outcome") in covered and gap.get("outcome") for gap in decision.gaps) and all(
+        gap.get("previous_evidence_issue")
+        and (
+            not gap.get("qualifies_item")
+            or not decision.progressed
+            and prior.get(gap["gap_id"]) == gap["previous_evidence_issue"]
+        )
+        for gap in named
+    )
+    return {"replan": True, "search_only": lookup}
+
+
+@dataclass(frozen=True, slots=True)
+class _ItemizedSearchBatch:
+    matched: bool = False
+    completed: ToolResult | None = None
+    denied: frozenset[int | None] = frozenset()
+    empty: bool = False
+
+    @property
+    def settled(self):
+        return self.completed is not None or self.empty
+
+
+def _itemized_search_batch(turn, receipts):
+    """Assign a search response to its dispatch once for all continuations."""
+    from nullion.public_search_batch import blocked_search_indexes, empty_search_queries
+    from nullion.request_outcomes import _reused_observation
+
+    search_id = turn.get("itemized_fact_search_id")
+    if not search_id:
+        return _ItemizedSearchBatch()
+    metadata = turn.get("invocation_metadata") or {}
+    matches = [row for row in receipts if row.tool_name == "web_search"
+               and metadata.get(row.invocation_id, {}).get("tool_use_id") == search_id]
+    completed = next((row for row in _current_completed_receipts(matches)
+                      if isinstance(row.output, Mapping) and row.output.get("result_kind") == "public_search_results"), None)
+    empty = any(empty_search_queries(row) for row in matches if not _reused_observation(row))
+    return _ItemizedSearchBatch(bool(matches), completed, blocked_search_indexes(matches), empty)
+
+
+def _pending_lookup_gaps(gaps, dispatched):
+    """Retain every untouched field and keep open counts until reviewed."""
+    return tuple(gap for gap in gaps if gap["subject"] is None or gap["gap_id"] not in dispatched)
+
+
+def _blocked_lookup_plan(turn, denied):
+    """Restore denied lookup targets only for a permitted browser decision."""
+    if not denied:
+        return ()
+    scope = _publication_scope(turn["tool_results"], registry=turn.get("tool_registry"))
+    if (
+        "browser_read_pages" not in scope.get("selected_tool_names", ())
+        or scope.get("public_source_scope") == "supplied_only"
+        or scope.get("evidence_policy") == "retained"
+    ):
+        return ()
+    attempted = turn.get("itemized_dispatched_gaps") or ()
+    refused = (gap for index, gap in enumerate(attempted) if None in denied or index in denied)
+    pending = turn.get("itemized_search_plan") or ()
+    return tuple({g["gap_id"]: g for g in (*refused, *pending)}.values())
+
+
+def _itemized_page_transition(turn, receipts, workflow):
+    """Pass remaining targets through one authorized replacement or back to review."""
+    from nullion.request_outcomes import _reused_observation
+
+    waiting = turn.get("itemized_review_after_read") and turn.get("itemized_search_plan")
+    ids = turn.get("itemized_fact_read_ids") or ()
+    metadata = turn.get("invocation_metadata") or {}
+    pages = [
+        row for row in receipts if browser_page_collection(row)
+        and (not waiting or metadata.get(row.invocation_id, {}).get("tool_use_id") in ids)
+        and not _reused_observation(row)
+    ]
+    if pages and (alternate := _planned_empty_comparison_source_read(turn, pages, workflow)):
+        return {"pending_tool_batch": [alternate], "itemized_alternate_read_attempted": True,
+                "itemized_fact_read_ids": (alternate["id"],), "itemized_review_after_read": bool(waiting)}
+    if waiting and (_current_completed_receipts(pages) or any(map(_uncaptured_destination_batch, pages))):
+        return {"itemized_lookup_requested": True}
+    return {}
+
+
+def _settle_lookup(turn, *, read_id, denied: Collection[int | None] = (), settled_search=False,
+                   recovery_workflow=None) -> _AgentTurnGraphState:
+    """Apply the observed search outcome to pending requirement IDs."""
+    updates: _AgentTurnGraphState = {}
+    # A selected read suspends one known lookup until review. Mixed
+    # receipts cannot say which other queries had no useful hits.
+    attempted = turn.get("itemized_dispatched_gaps") or ()
+    if read_id:
+        ids = {gap["gap_id"] for gap in attempted}
+        if len(ids) == 1:
+            updates["itemized_search_plan"] = tuple(
+                gap for gap in turn.get("itemized_search_plan") or () if gap["gap_id"] not in ids
+            )
+    # An empty or already-read search still leaves undispatched targets.
+    # Passing pages to review consumes the offer for this step instead.
+    if settled_search and not read_id and not denied and turn.get("itemized_search_plan"):
+        updates["itemized_lookup_requested"] = True
+    if denied and (restored := _blocked_lookup_plan({**turn, **updates}, denied)):
+        # Keep any partial success. Only an authorized denial with no
+        # scheduled read may select one alternate from prior captures.
+        if not read_id and recovery_workflow is not None:
+            subjects = tuple(dict.fromkeys(
+                gap["subject"] for index, gap in enumerate(attempted)
+                if (None in denied or index in denied) and gap.get("subject")
+            ))
+            if alternate := _remaining_shortlist_read(
+                turn, turn["tool_results"], recovery_workflow, turn.get("retained_itemized_results") or (),
+                recovery_workflow.outcomes, subjects=subjects,
+            ):
+                updates["pending_tool_batch"] = [alternate]
+                updates["itemized_alternate_read_attempted"] = True
+                read_id = alternate["id"]
+        updates.update(
+            itemized_search_plan=restored,
+            itemized_lookup_requested=not read_id,
+            itemized_dispatched_gaps=tuple(
+                gap for i, gap in enumerate(attempted) if read_id and None not in denied and i not in denied
+            ),
+            itemized_fact_search_id=None,
+            itemized_fact_search_targets={},
+            itemized_fact_read_ids=(),
+            completion_recovery_pending=True,
+        )
+    if read_id:
+        updates.update(itemized_fact_read_ids=(read_id,), itemized_review_after_read=True)
+    return updates
+
+
+def _bind_planned_reads(updates, receipts, batch, *, supplied=False):
+    """Own acquisition by granted scope and call ID. Only publication evaluates coverage."""
+    scope = _publication_scope(receipts)
+    if (_plans_new_public_reads(scope)
+            and set(scope.get("selected_tool_names") or ()) <= {"browser_read_pages", "web_search"}
+            and not scope.get("learned_browser_skill")
+            and not supplied):
+        updates["public_read_batch"] = ("sources", tuple(call["id"] for call in batch))
+        updates["public_item_pages"] = ()
+        updates["public_reads_stay_open"] = False
+        # Only runtime-generated searches can be moved between engines.
+        if not (scope.get("initial_public_pages") or scope.get("public_source_scope")):
+            from nullion.plugins.browser_plugin.browser_config import configured_search_term
+
+            updates["public_search_pages"] = tuple(
+                page["url"] for call in batch for page in call.get("input", {}).get("pages", ())
+                if configured_search_term(page["url"])
+            )
+    return {**updates, "pending_tool_batch": batch}
+
+
+def _nothing_found(turn, receipts, workflow, searches):
+    """Whether no search answered, no other evidence exists, and every part of the request needed the search."""
+    from nullion.search_coverage import searches_unanswered
+
+    def leads(row):
+        """A failed search can still carry links it could not describe."""
+        output = row.output if isinstance(row.output, Mapping) else {}
+        return any(part.get(key) for part in (output, *(output.get("query_outcomes") or ())) if isinstance(part, Mapping)
+                   for key in ("results", "candidates"))
+
+    results = turn.get("tool_results") or receipts
+    required = [row for row in workflow.outcomes.values() if row["required"]] if workflow else []
+    return bool(
+        (searches or (_publication_scope(results) or {}).get("initial_public_search"))
+        and (len(required) < 2 or len({bool(row.get("itemized")) for row in required}) == 1)
+        and all(row.tool_name == "request_tool_scope" or browser_page_collection(row)
+                or row.status == "failed" and not leads(row)
+                for row in results)
+        and searches_unanswered([row.output for row in results if browser_page_collection(row)]))
+
+
+def _browser_takeover(turn, receipts):
+    """Open result pages for the first searches when the search tool could not run them at all."""
+    from nullion.plugins.browser_plugin.browser_config import browser_search_page, search_engines_refusing
+    from nullion.public_search_batch import empty_search_queries
+    from nullion.research_budget import current_budget
+
+    phase, ids = turn.get("public_read_batch") or (None, ())
+    metadata = turn.get("invocation_metadata") or {}
+    if (phase != "sources" or not (budget := current_budget()) or len(receipts) != 1 or len(ids) != 1
+            or (row := receipts[0]).tool_name != "web_search" or row.status != "failed" or empty_search_queries(row)
+            or metadata.get(row.invocation_id, {}).get("tool_use_id") != ids[0]
+            or "browser_read_pages" not in ((scope := _publication_scope(turn["tool_results"]) or {}).get(
+                "selected_tool_names") or ())):
+        return None
+    pages = tuple(page for query in _item_queries([row]) if (page := browser_search_page(query)))
+    if not pages or search_engines_refusing():
+        pages = _backup_pages(scope, turn["tool_results"]) or pages
+    return _public_destination_batch(pages, turn["tool_registry"], budget, max_pages=len(pages)) if pages else None
+
+
+def _left_redirect(page):
+    """An engine's redirect that led to a readable result."""
+    return page.get("status") == "completed" and page.get("page_url") != page.get("requested_url")
+
+
+def _searches_with_unread_results(turn, receipts, workflow):
+    """This round's searches with a captured redirect that could not be read, and those of them that need another engine.
+
+    A list draws its items from several results, so a search needs more readable results than unreadable
+    ones. For a question without a list one is enough while a backup page of the plan opens beside it.
+    Without one a second is needed, because the only page can be a consent or sign-in wall.
+    An engine that sends its results through its own redirects is judged by those. Its other links can be
+    maps or sign-in pages. A redirect that never left its own address showed a check, not the result.
+    A result that was opened again counts once, together with the other results of its search.
+    """
+    from nullion.search_coverage import browser_search_hits, requested_addresses
+
+    found = {(asked.get(hit["source_page_url"]), hit["url"])
+             for row in _current_completed_receipts(turn.get("tool_results", ())) if browser_page_collection(row)
+             for asked in (requested_addresses(row.output),)
+             for hit in browser_search_hits(row.output) if hit.get("search_redirect")}
+    found = {(search, url) for search, url in found if search in (turn.get("public_search_pages") or ())}
+    current = {url for _, url in found}
+    pages = [page for row in {row.invocation_id: row for row in (*turn.get("tool_results", ()), *receipts)}.values()
+             if browser_page_collection(row) for page in row.output.get("pages") or ()
+             if isinstance(page, Mapping) and page.get("requested_url") in current]
+    read = {page.get("requested_url") for page in pages if _left_redirect(page)}
+    failed = {page.get("requested_url") for page in pages if page.get("status") == "failed"
+              and page.get("failure_reason") in {"source_scope_missing", "source_empty"}} - read
+    if not failed:
+        return set(), set()
+    opened, lost = Counter(), Counter()
+    for search, url in found:
+        opened[search] += url in read
+        lost[search] += url in failed
+    unread = {search for search in lost if lost[search]}
+    listed = workflow is not None and any(row["required"] and row.get("itemized") for row in workflow.outcomes.values())
+    results = turn.get("tool_results", ())
+    alone = not _backup_pages(_publication_scope(results) or {}, results)
+    return unread, {search for search in unread if opened[search] <= (lost[search] if listed else int(alone))}
+
+
+def _blank_results_read(turn, receipts):
+    """Open the results again whose redirect was still blank when it was read, once and with the same question."""
+    from nullion.research_budget import current_budget
+    from nullion.search_coverage import browser_search_hits
+
+    results = turn.get("tool_results", ())
+    # An engine whose redirects all stay blank is not worth another round.
+    batches = [row.output.get("pages") or () for row in receipts if browser_page_collection(row)]
+    blank = {page.get("requested_url") for pages in batches if any(map(_left_redirect, pages))
+             for page in pages if page.get("failure_reason") == "source_empty"
+             and page.get("page_url") == page.get("requested_url")}
+    if not blank or not (budget := current_budget()):
+        return None
+    redirects = {hit["url"] for row in _current_completed_receipts(results) if browser_page_collection(row)
+                 for hit in browser_search_hits(row.output) if hit.get("search_redirect")}
+    tries = Counter(page.get("requested_url") for row in results if browser_page_collection(row)
+                    for page in row.output.get("pages") or ())
+    asked = {page["url"]: page for row in receipts
+             for page in ((turn.get("invocation_metadata") or {}).get(row.invocation_id, {}).get("arguments") or {}).get("pages") or ()
+             if isinstance(page, Mapping) and page.get("url")}
+    urls = [url for url in asked if url in blank & redirects and tries[url] == 1]
+    read = _public_destination_batch(urls, turn["tool_registry"], budget, max_pages=len(urls), results=results) if urls else None
+    if read:
+        read["input"]["pages"] = [dict(asked[page["url"]]) for page in read["input"]["pages"]]
+    return read
+
+
+def _captured_candidates(receipts):
+    """Opened pages have their own native identity, independent of referring cards."""
+    from nullion.request_outcomes import _excerpt_id, _receipt
+    from nullion.source_context_projection import native_document_title_field, native_unique_primary_heading
+
+    for result in receipts:
+        if not isinstance(result.output, Mapping):
+            continue
+        receipt = None
+        docs = result.output.get("documents")
+        if not isinstance(docs, (list, tuple)):
+            continue
+        for i, doc in enumerate(docs):
+            if not isinstance(doc, Mapping) or doc.get("publisher_collection"):
+                continue
+            if key := native_document_title_field(doc, for_items=True):
+                receipt = receipt or _receipt(result)
+                yield _excerpt_id(receipt, f"/documents/{i}/{key}", None, doc[key]), (doc[key], ())
+            if (heading := native_unique_primary_heading(doc)) and heading != doc.get(key):
+                receipt = receipt or _receipt(result)
+                yield _excerpt_id(receipt, f"/documents/{i}/primary_heading", None, heading), (heading, ())
+
+
+def _note_engine_answers(receipts):
+    """Remember which engines answered or refused, whoever opened their pages."""
+    from nullion.plugins.browser_plugin.browser_config import note_search_answer, note_search_refusal
+    from nullion.search_coverage import browser_search_hits
+
+    for row in _current_completed_receipts(receipts):
+        for url in {hit["source_page_url"] for hit in browser_search_hits(row.output, include_directories=False)}:
+            note_search_answer(url)
+    # An engine that answered one page and refused another is refusing.
+    for row in receipts:
+        for page in (row.output.get("pages") or ()) if browser_page_collection(row) else ():
+            if page.get("status_code") == 429:
+                note_search_refusal(page.get("requested_url") or "")
+
+
+def _refused_search_read(turn, receipts):
+    """Move a search the model opened by itself to another engine. The model still reviews the answer."""
+    from urllib.parse import urlsplit
+
+    from nullion.agent_turn.destinations import _explicit_read_targets, _requested_pages
+    from nullion.plugins.browser_plugin.browser_config import untried_search_page, web_search_term
+    from nullion.request_outcomes import _reused_observation
+    from nullion.research_budget import current_budget
+
+    rows = [row for row in receipts if browser_page_collection(row) and not _reused_observation(row)]
+    _note_engine_answers(rows)
+    results = turn.get("tool_results", ())
+    scope = _publication_scope(results) or {}
+    if (not (budget := current_budget()) or "web" not in (scope.get("capabilities") or ())
+            or scope.get("public_source_scope") or not _plans_new_public_reads(scope)):
+        return None
+    searches = {url: page.get("status") for row in rows for page in row.output.get("pages") or ()
+                if isinstance(url := page.get("requested_url"), str) and web_search_term(url)}
+    # A search page the user supplied is itself the source, however it is spelled.
+    def asked(url):
+        return urlsplit(url).netloc.removeprefix("www."), urlsplit(url).path, web_search_term(url)
+
+    supplied = set(map(asked, _explicit_read_targets(_public_read_request(turn))))
+    if not searches or set(searches.values()) != {"failed"} or any(asked(url) in supplied for url in searches):
+        return None
+    tried = _requested_pages(results).union(searches)
+    pages = tuple(dict.fromkeys(page for url in searches
+                                if (page := untried_search_page(web_search_term(url), tried)))) or _backup_pages(scope, results)
+    return _public_destination_batch(pages, turn["tool_registry"], budget, max_pages=len(pages)) if pages else None
+
+
+def _unanswered_beside_an_answer(searches, receipts):
+    """Searches that found nothing in a batch where the engine failed one of them and answered another."""
+    from nullion.search_coverage import browser_search_hits, requested_addresses
+
+    outputs = [row.output for row in receipts if browser_page_collection(row)]
+    failed = {page.get("requested_url") for output in outputs for page in output.get("pages") or ()
+              if isinstance(page, Mapping) and page.get("status") == "failed"}
+    answered = {requested_addresses(output).get(hit["source_page_url"]) for output in outputs
+                for hit in browser_search_hits(output, include_directories=False)}
+    return tuple(url for url in searches if url not in answered) if (
+        failed.intersection(searches) and answered.intersection(searches)) else ()
+
+
+def _next_search_read(turn, searches, receipts, needed=0, *, first=None):
+    """A result page is a lead. A failed destination batch still belongs to the
+    query that produced it. Never offer it to the planner for retries.
+
+    The plan's backup pages and the next engine open together. ``first="engine"`` opens backup pages only when
+    no engine is left. ``first="backup"`` opens them alone, for results that could not be read of answered searches."""
+    from nullion.plugins.browser_plugin.browser_config import (
+        browser_search_page, configured_search_term, search_engines_refusing,
+    )
+    from nullion.research_budget import current_budget
+
+    if (not (searches or first == "backup") or not (budget := current_budget())
+            or not all(browser_page_collection(row) and row.status in {"completed", "failed"} for row in receipts)):
+        return None
+    pages = tuple(dict.fromkeys(page for url in searches if (query := configured_search_term(url))
+                                and (page := browser_search_page(query, after=url))))
+    # The plan's own pages need no engine, so they never wait for the next one to fail too.
+    results = turn.get("tool_results", ())
+    backup = _backup_pages(_publication_scope(results) or {}, results)
+    if backup and not (pages and first == "engine"):
+        if pages and first is None and not search_engines_refusing():
+            # The items these searches find still have to be opened, so backups take only spare reads.
+            backup = backup[:max(0, _remaining_page_reads(budget, "browser_read_pages") - len(pages) - needed)]
+            pages = (*backup, *pages)
+        else:
+            pages = backup
+    return _public_destination_batch(pages, turn["tool_registry"], budget, max_pages=len(pages)) if pages else None
+
+
+def _listed_rows(named, receipts):
+    """Lists the plan named itself, without the other pages of their batch.
+
+    The documents keep their places, because evidence is addressed by them.
+    """
+    named, rows = set(named), []
+    for row in _current_completed_receipts(receipts) if named else ():
+        pages = [page for page in row.output.get("pages") or () if page.get("requested_url") in named]
+        shown = named.union(page.get("page_url") for page in pages)
+        documents = [doc if isinstance(doc, dict) and doc.get("url") in shown else {}
+                     for doc in row.output.get("documents") or ()]
+        if any(documents):
+            rows.append(replace(row, output={**row.output, "pages": pages, "documents": documents}))
+    return rows
+
+
+def _joined_reads(receipts, *reads):
+    """The same pages in as few calls as possible, each opened once.
+
+    Each read was planned against the whole read limit. Past it, a call opens nothing at all.
+    """
+    from itertools import islice
+    from more_itertools import chunked
+    from nullion.agent_turn.destinations import _destination_key, _remaining_page_reads, _search_redirects
+    from nullion.plugins.browser_plugin.browser_reads import MAX_PAGE_READ_BATCH
+    from nullion.research_budget import current_budget
+
+    pages, opened = {}, [page for read in reads for page in read["input"]["pages"]]
+    redirects = _search_redirects([page["url"] for page in opened], receipts)
+    for page in opened:
+        pages.setdefault(_destination_key(page["url"], redirects), page)
+    allowed = islice(pages.values(), max(0, _remaining_page_reads(current_budget(), "browser_read_pages")))
+    return [{**read, "input": {**read["input"], "pages": group}}
+            for read, group in zip(reads, chunked(allowed, MAX_PAGE_READ_BATCH))]
+
+
+def _read_addresses_of(receipts):
+    return {page.get("requested_url") for row in receipts if browser_page_collection(row)
+            for page in row.output.get("pages") or ()}
+
+
+def _read_addresses(*reads):
+    return {page["url"] for read in reads for page in read["input"]["pages"]}
+
+
+def _bind_source_reads(updates, reads):
+    from nullion.plugins.browser_plugin.browser_config import configured_search_term
+
+    updates.update(pending_tool_batch=reads, public_read_batch=("sources", tuple(read["id"] for read in reads)),
+                   public_search_pages=tuple(page["url"] for read in reads for page in read["input"]["pages"]
+                                             if configured_search_term(page["url"])))
+
+
+def _repeats_saved_details(text, request, *, profile, memory):
+    """Whether a text has a private number of the user that the request does not have.
+
+    Every number of the profile counts, such as a house number. Memory also holds dates and counts that belong in a
+    search, so only its long numbers count, such as a phone or an account."""
+    import re
+    from unicodedata import normalize
+
+    def numbers(value):
+        value = normalize("NFKC", value) if isinstance(value, str) else ""
+        # Spaces, dashes and signs inside a long number are only its layout.
+        joined = re.sub(r"(?<=\d)[\s().\-/\u2010-\u2015\u2212]+(?=\d)", "", value)
+        return {*re.findall(r"\d+", value), *re.findall(r"\d+", joined)}
+
+    def long(value):
+        # A written day and time are not one long number.
+        plain = re.sub(r"\d{4}-\d\d-\d\d|\d{1,2}[:/.]\d\d(?:[:/.]\d{2,4})?(?!\d)", " ", value or "")
+        return {number for number in numbers(plain) if len(number) > 6}
+
+    asked = numbers(request)
+    mentioned = numbers(text) - asked
+    private = numbers(profile) | long(memory)
+    # A long number also counts when only one of the two carries a country code.
+    return any(number in private or len(number) > 6 and any(
+        len(other) > 6 and (number in other or other in number) for other in private) for number in mentioned)
+
+
+def _search_after_dead_pages(turn, scope, workflow, budget):
+    """The first search of a plan that named only pages, when none of them could be read. An address in a plan can be a guess.
+
+    A page the user named is not replaced, and a plan that already searched keeps its own next steps.
+    """
+    from urllib.parse import urlsplit
+
+    from nullion.agent_turn.destinations import (
+        _explicit_read_targets, _initial_public_discovery_queries, _public_discovery_outcomes, _requested_pages,
+    )
+    from nullion.plugins.browser_plugin.browser_config import browser_search_page, configured_search_term
+    from nullion.redaction import redact_text
+    from nullion.search_coverage import observed_source_urls
+
+    results, request = turn.get("tool_results", ()), _public_read_request(turn)
+    if (workflow is None or scope.get("initial_public_search") or not scope.get("initial_public_pages")
+            or scope.get("public_source_scope") == "supplied_only" or scope.get("learned_browser_skill")
+            or scope.get("listing_snapshot") or _explicit_read_targets(request)
+            or not _public_discovery_outcomes(scope, workflow.outcomes)
+            or any(observed_source_urls(row.output) for row in _current_completed_receipts(results))):
+        return None
+    goals = [row["description"][:300] for row in workflow.outcomes.values() if row["required"] and row["status"] == "pending"]
+    # What the plan calls the open question is all there is to search for. Contact details never leave with it.
+    flow = turn.get("tool_flow_context") or {}
+    queries = _initial_public_discovery_queries(
+        [goal for goal in goals if redact_text(goal) == goal and "@" not in goal
+         and not _repeats_saved_details(
+             goal, request, profile=flow.get("user_profile_context"), memory=flow.get("known_user_context"))][:3], workflow.outcomes, request=request) or ()
+    # The plan can have named a result page itself. Its engine did not answer, so the next one is asked.
+    tried = [url for url in _requested_pages(results) if url and configured_search_term(url)]
+    if {configured_search_term(url) for url in tried}.intersection(queries):
+        return None
+    failed, pages = {urlsplit(url).netloc for url in tried}, []
+    for query in queries:
+        page = browser_search_page(query)
+        while page and urlsplit(page).netloc in failed:
+            page = browser_search_page(query, after=page)
+        pages.extend(filter(None, [page]))
+    return _public_destination_batch(pages, turn["tool_registry"], budget, max_pages=len(pages)) if pages else None
+
+
+def _settle_planned_reads(turn, receipts, workflow, updates, denied):
+    """One owner from dispatch to publication, including failed or partial reads."""
+    from nullion.research_budget import current_budget
+    from nullion.plugins.browser_plugin.browser_config import configured_search_term
+    from nullion.search_coverage import lists_home_pages, observed_source_urls
+
+    phase, ids = turn["public_read_batch"]
+    metadata = turn.get("invocation_metadata") or {}
+    if not ids or {metadata.get(row.invocation_id, {}).get("tool_use_id") for row in receipts} != set(ids):
+        return
+    budget = current_budget()
+    completed = _current_completed_receipts(receipts)
+    _note_engine_answers(receipts)
+    searches = turn.get("public_search_pages") or ()
+    found = dict(turn.get("public_candidates", {}))
+    if completed:
+        found.update(_captured_candidates(completed))
+        updates["public_candidates"] = found
+    needed = _shortlist_shortfalls(workflow.outcomes, turn.get("retained_itemized_results", ())).total() if workflow else 0
+    if not denied and not updates.get("pending_tool_batch"):
+        observed = any(observed_source_urls(row.output) for row in completed)
+        scope = _publication_scope(turn.get("tool_results", ())) or {}
+        opened = _read_addresses_of(completed)
+        unread = ()
+        again = _blank_results_read(turn, receipts) if searches and phase == "details" else None
+
+        def replace_unread(search, *reads):
+            """Results that were still blank open again before any other source replaces them."""
+            if again is None:
+                _bind_source_reads(updates, _joined_reads(completed, search, *reads))
+                return
+            batch = _joined_reads(turn.get("tool_results", ()), again, *reads)
+            updates.update(pending_tool_batch=batch, public_search_pages=turn["public_search_pages"],
+                           public_read_batch=("details", tuple(read["id"] for read in batch)))
+
+        # The plan's backup pages were opened without a search beside them.
+        asked = _read_addresses_of(receipts)
+        backups_only = (phase == "sources" and not asked.isdisjoint(_backup_pages(scope, ()))
+                        and not any(map(configured_search_term, asked)))
+        # A second read that failed completely still belongs to the results its first batch could read.
+        retried = not asked.isdisjoint(_read_addresses_of(
+            row for row in turn.get("tool_results", ()) if row.invocation_id not in {read.invocation_id for read in receipts}))
+        if searches and phase == "details" and (observed or retried):
+            unread, missed = _searches_with_unread_results(turn, receipts, workflow)
+            # Unreadable results call for no other source when a listing
+            # in the same batch already covers the request.
+            if unread and workflow is not None and _dated_listing_coverage(completed, workflow, _shortlist_shortfalls(
+                    workflow.outcomes, turn.get("retained_itemized_results", ())))[0]:
+                unread = missed = ()
+            searches = tuple(url for url in searches if url in missed)
+        if phase in {"sources", "details"} and completed:
+            named, backup = _named_site_pages(scope), _backup_pages(scope, ())
+            listed, others = ([] if phase != "sources" or not (rows := _listed_rows(pages, completed))
+                              else _planned_details(turn, rows, workflow, scope, selected=found) or []
+                              for pages in (named, backup))
+            # A page opened from an item link is not a list to follow again.
+            items = frozenset(turn.get("public_item_pages") or ())
+            linked = _planned_details(turn, rows, workflow, scope, listing_only=True, selected=found) or [] if (
+                # Pages that an earlier answer found were opened beside these searches. Their own links still count.
+                phase == "sources" and searches
+                and (rows := _listed_rows(opened.difference(searches, named, backup, items), completed))) else []
+            rows = _listed_rows(opened - items, completed) if items & opened else completed
+            reads = _planned_details(turn, rows, workflow, scope, listing_only=phase == "details", selected=found) or []
+            # What a named or backup page lists are results, so their links still count once.
+            if linked:
+                updates["public_item_pages"] = tuple(sorted(items | _read_addresses(*linked) - _read_addresses(*reads)))
+            if backups_only and reads and not any(
+                    field.get("kind") == "source_link" and field.get("link_authority") == "publisher"
+                    for outcome in workflow.outcomes.values() for field in (outcome.get("itemized") or {}).get("fields", ())):
+                # Their items are the last step, unless an item's own official link is wanted too.
+                updates["public_item_pages"] = tuple(sorted(items | _read_addresses(*reads)))
+            # What a named website lists never ends a search that no engine answered yet.
+            # Useless results are kept, and the next sources are read beside them.
+            unanswered = (listed or linked or others) and not reads or reads and phase == "sources" and lists_home_pages(
+                [row.output for row in completed])
+            if unanswered and (search := _next_search_read(turn, searches, receipts, needed)):
+                updates["public_candidates"] = found
+                _bind_source_reads(updates, _joined_reads(completed, *listed, *linked, *reads, *others, search))
+                return
+            # Nor does one search's answer stand in for another that its engine refused.
+            # That one goes before the found pages, so a full read limit cannot drop it. One found page keeps its place.
+            missed = _unanswered_beside_an_answer(searches, receipts) if phase == "sources" and budget and not unanswered else ()
+            missed = missed[:max(0, _remaining_page_reads(budget, "browser_read_pages") - bool(reads or linked))]
+            if missed and (search := _next_search_read(turn, missed, receipts, needed, first="engine")):
+                updates["public_candidates"] = found
+                _bind_source_reads(updates, _joined_reads(completed, *listed, search, *linked, *reads, *others))
+                return
+            # The plan's backup pages stand in for results that could not be read, and the next engine is asked
+            # for a search that lost at least half of them. Neither needs the links just found, so
+            # both run together when every link still fits, and one page that they find.
+            if (unread and (search := _next_search_read(turn, searches, receipts, needed, first=None if searches else "backup"))
+                    and _remaining_page_reads(budget, "browser_read_pages") > len(_read_addresses(again or search, *reads))):
+                updates["public_item_pages"] = tuple(sorted(items | _read_addresses(*reads)))
+                updates["public_candidates"] = found
+                replace_unread(search, *reads)
+                return
+            if reads := _joined_reads(completed, *listed, *linked, *reads, *others) if listed or linked or others else reads:
+                updates["public_candidates"] = found
+                updates.update(pending_tool_batch=reads, public_search_pages=searches,
+                               public_read_batch=("linked" if phase == "details" else "details",
+                                                  tuple(read["id"] for read in reads)))
+                return
+        search = _next_search_read(turn, searches, receipts, needed,
+                                   first="backup" if unread and not (searches or completed) else None)
+        if phase in {"sources", "details"} and again is None and (spared := _items_of_other_lists(turn, receipts, workflow, scope, found)):
+            # They join the next search, or they are the last step.
+            updates["public_candidates"] = found
+            updates["public_item_pages"] = tuple(sorted({*(turn.get("public_item_pages") or ()),
+                                                         *(updates.get("public_item_pages") or ()), *_read_addresses(*spared)}))
+            batch = _joined_reads(turn.get("tool_results", ()), *((search,) if search else ()), *spared)
+            if search:
+                _bind_source_reads(updates, batch)
+            else:
+                updates.update(pending_tool_batch=batch, public_search_pages=(),
+                               public_read_batch=("linked", tuple(read["id"] for read in batch)))
+            return
+        if search:
+            replace_unread(search)
+            return
+        if budget and not completed and (search := _search_after_dead_pages(turn, scope, workflow, budget)):
+            _bind_source_reads(updates, [search])
+            return
+    if batch := updates.get("pending_tool_batch"):
+        updates["public_read_batch"] = ("details", tuple(call["id"] for call in batch))
+    elif budget:
+        # Finish gathering, never mark missing facts verified.
+        updates["public_search_pages"] = ()
+        if turn.get("public_reads_stay_open"):
+            return
+        budget.finish_research("public_search_unavailable" if _nothing_found(turn, receipts, workflow, searches)
+                               else "planned_reads_complete")
+
+
+def _items_of_other_lists(turn, receipts, workflow, scope, selected):
+    """When a site opened none of its item pages, the items of the other lists already read, without that site.
+
+    An item page is one that a list read before linked to, never a page of the plan or of a search engine. An engine
+    that refused on the same host says nothing about the pages of its lists.
+    """
+    from nullion.plugins.browser_plugin.browser_config import configured_search_term
+
+    results = [row for row in turn.get("tool_results", ()) if browser_page_collection(row)]
+    current = {row.invocation_id for row in receipts}
+    planned = {*_named_site_pages(scope), *_backup_pages(scope, ())}
+    linked = {link.get("url") for row in results for doc in row.output.get("documents") or () if isinstance(doc, dict)
+              for link in doc.get("links") or () if isinstance(link, dict)}
+    items = [(row.invocation_id in current, page.get("status") == "completed", urlparse(url).netloc)
+             for row in results for page in row.output.get("pages") or ()
+             if (url := page.get("requested_url")) in linked and url not in planned and not configured_search_term(url)]
+    latest = [opened for now, opened, _ in items if now]
+    if not latest or any(latest):
+        return []
+    closed = frozenset(host for _, _, host in items) - {host for _, opened, host in items if opened}
+    earlier = [row for row in results if row.invocation_id not in current]
+    lists = {url for url in _read_addresses_of(earlier) if url and not configured_search_term(url)}
+    rows = _listed_rows(lists.difference(turn.get("public_item_pages") or ()), earlier)
+    return _planned_details(turn, rows, workflow, scope, selected=selected, closed=closed) or [] if rows else []
+
+
+def _planned_details(turn, receipts, workflow, scope, *, listing_only=False, selected=None, closed=frozenset()):
+    """Follow search results and, at most once, their captured item links. Links to ``closed`` hosts stay out."""
+    from nullion.research_budget import current_budget
+
+    if (workflow is None or scope.get("public_source_scope") == "supplied_only"
+            or not (turn.get("public_reads_stay_open") or "browser_read_pages" in (scope.get("selected_tool_names") or ()))
+            or not (budget := current_budget())):
+        return None
+    slots = _shortlist_shortfalls(workflow.outcomes, turn.get("retained_itemized_results", ()))
+    # One pick can require multiple independently verified publisher links.
+    # The native batch and remaining research capacity still bound this read.
+    targets = sum(count * max(1, sum(
+        field.get("kind") == "source_link" and field.get("link_authority") == "publisher"
+        and field.get("required", True) for field in workflow.outcomes[key]["itemized"]["fields"]
+    )) for key, count in slots.items())
+    plans = [dict(workflow.outcomes[key], id=key) for key in slots]
+    fields = [field for plan in plans for field in plan["itemized"]["fields"] if field.get("required", True)]
+    if not listing_only:
+        for receipt in receipts:
+            if read := _itemized_search_result_read(turn, receipt, None, workflow, page_goal=targets or None):
+                return [_focus_read(read, plans) if plans else _focus_on_search(read, receipt)]
+    elif not fields:
+        return None
+    # Search navigation and suggested questions are not publisher leads.
+    from nullion.search_coverage import public_search_term
+
+    if not slots or any(public_search_term(page.get("requested_url"))
+                        for receipt in receipts for page in receipt.output.get("pages", ())):
+        return None
+    candidates = []
+    _unattempted_public_listing_links(turn["tool_results"], turn.get("invocation_metadata") or {},
+                                      listing_candidates=candidates)
+    # Never mix links found in previous searches into a different listing.
+    owners = {receipt.invocation_id: {f"/documents/{i}/" for i, doc in enumerate(receipt.output.get("documents") or ())
+                                      if not doc} for receipt in receipts}
+    candidates = [row for row in candidates if row["invocation_id"] in owners and urlparse(row["url"]).netloc not in closed
+                  and not any(row["json_pointer"].startswith(other) for other in owners[row["invocation_id"]])]
+    if closed:
+        from nullion.evidence_alignment import title_key
+
+        # This is the last step, so a label that several links of the list share, such as a button, takes no place.
+        shared = {}
+        for row in candidates:
+            shared.setdefault((row["source_page_url"], title_key(row.get("title") or "")), set()).add(row["url"])
+        candidates = [row for row in candidates if row.get("heading")
+                      or len(shared[row["source_page_url"], title_key(row.get("title") or "")]) == 1]
+    if len(slots) == 1:
+        from nullion.evidence_alignment import title_key
+
+        # When one listing already names enough records in the window, only
+        # those records' own links can add missing facts. Other links cannot,
+        # however well their wording matches a field label. A request with a
+        # second outcome keeps every link. Another filter can rule out some of
+        # the dated records, so it needs twice as many before links are dropped.
+        covered, own_links, names = _dated_listing_coverage(receipts, workflow, slots)
+        if covered:
+            # Another page of the batch can link to one of the same records.
+            candidates = [row for row in candidates if (row["invocation_id"], row["json_pointer"]) in own_links
+                          or any(f" {name} " in f" {title_key(label)} " for label in (
+                              row["title"], row["record_title"], row["subject"]) if isinstance(label, str) for name in names)]
+            if not candidates:
+                return None
+    # A list of names can link each item without marking it as content.
+    lists = tuple(_name_lists(receipts, plans))
+    listed = {(row.invocation_id, f"/documents/{number}/links/{index}/url") for row, number, _, records in lists
+              for _, _, index in records}
+    candidates = [{**row, "content_link": True, "heading": True}
+                  if (row["invocation_id"], row["json_pointer"]) in listed else row for row in candidates]
+    from nullion.source_context_projection import native_document_title_field
+
+    titles = [doc[key] for receipt in receipts for doc in receipt.output.get("documents", ())
+              if isinstance(doc, dict) and (key := native_document_title_field(doc, for_items=True))]
+    assignments, leads = {}, {}
+    links = _listing_destinations(candidates, plans, observed_titles=titles, assignments=assignments,
+                                  slots=slots, leads=leads)
+    links = _best_listed_first(links, plans, lists)
+    if listing_only and not any(window.get("match") != "opening_hours"
+                                for field in fields if (window := field.get("date_window"))):
+        links = _names_of_other_sites_first(links, candidates, turn["tool_results"])
+    links = _named_sources_in_turn(links, plans, turn["tool_results"])
+    if listing_only and not assignments and not any(
+            field.get("date_window") or field.get("kind") == "source_link" for field in fields):
+        return None
+    # Reserve a primary destination for each slot lacking a specific field
+    # match. A generic lead must not consume another record's matched slot.
+    unassigned = slots.total() - len({ref for ref, _ in assignments})
+    reads = _public_destination_batches(links, turn["tool_registry"], budget,
+                                        max_pages=max(targets, unassigned + len(set(assignments.values()))),
+                                        results=turn["tool_results"])
+    # One fetch may serve multiple native records. Carry their separate field
+    # assignments as retrieval hints, never as proof from the destination.
+    labels = {(plan["id"], field["id"]): field.get("label") for plan in plans
+              for field in plan["itemized"]["fields"] if field.get("id")}
+    titles_by_id = {row["record_ref"]: row["subject"] for row in candidates
+                    if row.get("record_ref") and row.get("subject")}
+    for read in reads:
+        for page in read["input"]["pages"]:
+            url = page["url"]
+            hints = {}
+            for ref in dict.fromkeys(leads.get(url, ())):
+                keys = tuple(key for (owner, key), dest in assignments.items() if owner == ref and dest == url)
+                title = titles_by_id.get(ref, "")
+                if selected is not None:
+                    prior = selected.get(ref, (title, ()))[1]
+                    selected[ref] = (title, tuple(dict.fromkeys((*prior, *keys))))
+                if title and keys:
+                    hints[title] = None
+                    hints.update(dict.fromkeys(labels[key] for key in keys if labels.get(key)))
+            if hints:
+                links[url] = " ".join(hints)
+        _focus_read(read, plans, links)
+    return reads
+
+
+def _name_lists(receipts, plans=()):
+    """Each page of these reads that lists its items by little more than a name, its best records first."""
+    from datetime import date
+
+    from nullion.research_evidence_nodes import dated_name_records, listed_name_records
+    from nullion.research_ranking import in_date_order, rank_list_records
+    from nullion.search_coverage import public_search_term
+
+    order = next((field["order_by_date"] for plan in plans for field in plan["itemized"]["fields"]
+                  if field.get("order_by_date") and not field.get("date_window")), None)
+    focus, _ = _read_focus(plans)
+    today = date.today()
+    for row in receipts:
+        for number, document in enumerate(row.output.get("documents") or ()) if browser_page_collection(row) else ():
+            if not isinstance(document, dict) or public_search_term(document.get("url") or ""):
+                continue
+            if order and (dated := dated_name_records(document, today=today)):
+                records = in_date_order(dated, order, today=today, when=lambda record: record[3])
+                yield row, number, document, tuple(record[:3] for record in records)
+            elif records := listed_name_records(document):
+                yield row, number, document, rank_list_records(document, records, focus)
+
+
+def _best_listed_first(links, plans, lists):
+    """On a page that lists items by name, open its items before its other links, the best match first.
+
+    Links of other pages keep their places, and so does a link that is labelled like a wanted field.
+    ``lists`` is what ``_name_lists`` found.
+    """
+    from nullion.evidence_alignment import title_key
+
+    wanted = {title_key(field.get("label") or "") for plan in plans for field in plan["itemized"]["fields"]} - {""}
+    best, rest = [], set()
+    for _, _, document, records in lists:
+        rows = document["links"]
+        best += [rows[index].get("url") for _, _, index in records]
+        rest.update(link.get("url") for link in rows if isinstance(link, dict)
+                    and title_key(str(link.get("text") or "")) not in wanted)
+    best = [url for url in dict.fromkeys(best) if url in links]
+    rest.difference_update(best)
+    ranked = iter(best)
+    chosen = set(best)
+    ordered = [next(ranked) if url in chosen else url for url in links if url not in rest]
+    return {url: links[url] for url in (*ordered, *(url for url in links if url in rest))}
+
+
+def _names_of_other_sites_first(links, candidates, results):
+    """Open the items that a page of another site names too before a list's other names, such as its reviewers.
+
+    This only orders the next pages. Without such an item, every link keeps its place.
+    """
+    from nullion.evidence_alignment import title_key
+    from nullion.search_coverage import public_search_term
+
+    texts = {}
+    for row in _current_completed_receipts(results):
+        for document in (row.output.get("documents") or ()) if browser_page_collection(row) else ():
+            if isinstance(document, dict) and not public_search_term(url := document.get("url") or ""):
+                texts.setdefault(urlparse(url).netloc, []).append(" ".join(title_key(str(document.get("text") or "")).split()))
+    known = set()
+    for row in candidates:
+        name = " ".join(title_key(row.get("record_title") or row.get("title") or "").split())
+        if name and (row.get("heading") or row.get("record_title")) and row["url"] in links and any(
+                f" {name} " in f" {text} " for site, pages in texts.items()
+                if site != urlparse(row.get("source_page_url") or "").netloc for text in pages):
+            known.add(row["url"])
+    return {url: links[url] for url in sorted(links, key=lambda url: url not in known)}
+
+
+def _named_sources_in_turn(links, plans, results):
+    """Let the services or sites the user named take turns, the one with the fewest pages read first.
+
+    This only orders the next pages. Each source keeps the order its own links already had,
+    and links of no named source come last.
+    """
+    from nullion.evidence_alignment import named_sources_of
+    from nullion.search_coverage import public_search_term
+
+    sources = [source for plan in plans for source in plan["itemized"].get("named_sources") or ()]
+    if not links or not sources:
+        return links
+    queues, others, read = {source["name"]: {} for source in sources}, {}, Counter()
+    for url, title in links.items():
+        owners = named_sources_of(sources, url, title or "")
+        for queue in [queues[name] for name in owners] or [others]:
+            queue[url] = title
+    for row in _current_completed_receipts(results):
+        for document in (row.output.get("documents") or ()) if browser_page_collection(row) else ():
+            if isinstance(document, dict) and not public_search_term(url := document.get("url") or ""):
+                read.update(named_sources_of(sources, url, document.get("document_title") or ""))
+    order = sorted(queues, key=lambda name: read[name])
+    return {url: links[url] for url in (*roundrobin(*(queues[name] for name in order)), *others)}
+
+
+def _listing_coverage_need(workflow, slots):
+    """How many records one listing must date inside which windows to cover the open outcome."""
+    if len(slots) != 1:
+        return None
+    fields = [field for key in slots for field in workflow.outcomes[key]["itemized"]["fields"]
+              if field.get("required", True)]
+    windows = [field["date_window"] for field in fields if field.get("date_window")]
+    filtered = any(field.get("qualifies_item") and not field.get("date_window") for field in fields)
+    return {"windows": windows, "records": slots.total() * (2 if filtered else 1)} if windows else None
+
+
+def _search_batch_coverage_need(state, results, call_id, pages):
+    """Only pages found by a search can stand in for each other.
+
+    A page opened for one record's missing fact is always waited for.
+    """
+    from nullion.agent_turn.destinations import _completed_web_search_records
+    from nullion.search_coverage import browser_page_collection, public_search_term
+
+    phase, ids = state.get("public_read_batch") or (None, ())
+    outcomes = getattr(state.get("workflow_checkpoint"), "outcomes", None)
+    if phase != "details" or call_id not in ids or not outcomes:
+        return None
+    need = _listing_coverage_need(state["workflow_checkpoint"], _shortlist_shortfalls(
+        outcomes, state.get("retained_itemized_results", ())))
+    if not need:
+        return None
+    # An earlier request's search says nothing about how this batch was chosen.
+    results = [result for result in results if not any((result.response_requirements or {}).get(marker)
+               for marker in ("_retained_observation", "_native_reused_observation"))]
+    found = {row.get(key) for row in _completed_web_search_records(results) for key in ("url", "canonical_url")}
+    for result in results:
+        for document in (result.output.get("documents") or ()) if browser_page_collection(result) else ():
+            if isinstance(document, dict) and public_search_term(document.get("url")):
+                found.update(link.get("url") for link in document.get("links") or () if isinstance(link, dict))
+    return need if all(isinstance(page, dict) and page.get("url") in found for page in pages) else None
+
+
+def _dated_listing_coverage(receipts, workflow, slots):
+    """Whether one listing dates enough records for one outcome, with those records' links and names."""
+    from nullion.evidence_alignment import title_key
+    from nullion.research_evidence_nodes import dated_record_links
+
+    own_links, names, covered = set(), set(), False
+    need = _listing_coverage_need(workflow, slots)
+    for receipt in receipts if need else ():
+        for index, doc in enumerate(receipt.output.get("documents", ())):
+            if isinstance(doc, dict):
+                records, links = dated_record_links(doc, need["windows"])
+                covered = covered or len(records) >= need["records"]
+                names.update(key for name in records if (key := title_key(name)))
+                own_links.update((receipt.invocation_id, f"/documents/{index}/links/{link}/url") for link in links)
+    return covered, own_links, names
+
+
+def _read_focus(plans):
+    fields = [field for plan in plans for field in plan["itemized"]["fields"] if field.get("required", True)]
+    windows = [field["date_window"] for field in fields if field.get("date_window")]
+    terms = [*(window.get(key) for window in windows for key in ("start", "end")),
+             *(field.get("label") for field in fields), *(plan.get("description") for plan in plans)]
+    return " ".join(dict.fromkeys(term for term in terms if term)), windows
+
+
+def _focus_read(read, plans, titles=None):
+    """Supply the existing local passage selector, never change a destination or public query."""
+    if read and plans:
+        focus, _ = _read_focus(plans)
+        for page in read["input"]["pages"]:
+            title = (titles or {}).get(page["url"]) or ""
+            if query := f"{title[:120]} {focus}".strip()[:300]:
+                page["research_query"] = query
+    return read
+
+
+def _focus_on_search(read, receipt):
+    """A plain question has no item fields. The search that found a page says which passages to keep."""
+    from nullion.search_coverage import search_result_groups
+
+    queries, records = search_result_groups(receipt)
+    found = {}
+    for row in records:
+        found.setdefault(row.get("canonical_url") or row.get("url"), queries[row["query_index"]]
+                         if isinstance(row.get("query_index"), int) else None)
+    for page in read["input"]["pages"]:
+        if query := (found.get(page["url"]) or "").strip()[:300]:
+            page["research_query"] = query
+    return read
+
+
+def _shows_wanted_day(row, windows):
+    """Whether a link's start, words or whole address, with its query, name a day that the plan asks about."""
+    import re
+    from datetime import date
+    from urllib.parse import unquote_plus
+
+    texts = [stamp.get("value") or "" for stamp in row.get("timestamps") or () if stamp.get("property") == "startDate"]
+    texts += [row.get("title") or "", row.get("snippet") or "", unquote_plus(row["url"])]
+    for year, _, month, day in re.findall(r"(?<!\d)(\d{4})([-/._]?)(\d\d?)\2(\d\d?)(?!\d)", " ".join(texts)):
+        try:
+            shown = date(int(year), int(month), int(day)).isoformat()
+        except ValueError:
+            continue
+        if any((window.get("start") or shown) <= shown <= (window.get("end") or shown) for window in windows):
+            return True
+    return False
+
+
+def _views_beside_items(rows, windows=()):
+    """Links of a list that lead to the same list with other filters, or once more to an item it already names.
+
+    Their words can match an open detail better than an item's name does, but only the item's page can settle it.
+    A link with a record or heading of its own is never one of them, and neither is any link of a page without a list.
+    A view of the asked day is what a question about a schedule needs, so such a question sets nothing aside.
+    """
+    if any(window.get("match") != "opening_hours" for window in windows):
+        return []
+    from nullion.search_coverage import page_address
+
+    def address(url):
+        return page_address(url)[:2]
+
+    items = {}
+    for row in rows:
+        origin = row.get("source_page_url")
+        if origin and row.get("heading") and address(row["url"]) != address(origin):
+            items.setdefault(origin, set()).add(address(row["url"]))
+    return [row for row in rows if len(own := items.get(row.get("source_page_url"), ())) > 1
+            and not (row.get("heading") or row.get("record_title") or row.get("record_ref"))
+            and address(row["url"]) in own | {address(row["source_page_url"])} and not _shows_wanted_day(row, windows)]
+
+
+def _listing_destinations(candidates, outstanding=(), *, observed_titles=(), assignments=None, slots=None, leads=None):
+    """Only publisher links lack provider rank. Use the outstanding plan as context."""
+    from nullion.research_ranking import rank_listing_links, required_publishers
+
+    rows = sorted((row for row in candidates if row.get("content_link") and not row.get("provider_query")),
+                  key=lambda row: not row.get("heading"))
+    plans = tuple(outstanding)
+    focus, windows = _read_focus(plans)
+    publishers = required_publishers(plan["itemized"] for plan in plans)
+    requirements = {(plan.get("id", n), field["id"]): field for n, plan in enumerate(plans)
+                    for field in plan["itemized"]["fields"] if field.get("required", True) and field.get("id")}
+    # They stay in reach, behind everything else.
+    views = _views_beside_items(rows, windows)
+    aside = {id(row) for row in views}
+    ranked = rank_listing_links([row for row in rows if id(row) not in aside], focus, windows, publishers=publishers,
+                                observed_titles=observed_titles, requirements=requirements)
+    links = {}
+    for row in _record_field_leads(ranked, requirements, slots, assignments):
+        if leads is not None and isinstance(ref := row.get("record_ref"), str):
+            leads.setdefault(row["url"], []).append(ref)
+        links.setdefault(row["url"], row.get("record_title") or row.get("title"))
+    for row in (*ranked, *views):
+        if row["url"] not in links:
+            if leads is not None and isinstance(ref := row.get("record_ref"), str):
+                leads[row["url"]] = [ref]
+            links[row["url"]] = row.get("record_title") or row.get("title")
+    return links
+
+
+def _record_field_leads(ranked, requirements, slots, assignments):
+    """Allocate navigation leads only. Publication still requires separate evidence per field."""
+    if not requirements:
+        return
+    from urllib.parse import urlsplit
+    from nullion.evidence_alignment import title_key
+
+    records = {}
+    for i, row in enumerate(ranked):
+        ref = row.get("record_ref") or (row.get("invocation_id"), row.get("json_pointer", i))
+        records.setdefault(ref, []).append(row)
+    # Two lists can name one item through links that differ only at their end.
+    # Every item gets a place before any gets a second one. A label that one
+    # list gives to several places, such as "Read more", names no item.
+    items, places = {}, {}
+    for ref, group in records.items():
+        title = title_key(next((row["record_title"] for row in group if row.get("record_title")),
+                               group[0].get("title")) or "")
+        shown_in = group[0].get("invocation_id"), *str(group[0].get("json_pointer")).split("/")[:3]
+        url = urlsplit(group[0]["url"])
+        parts = tuple(url.path.strip("/").split("/"))
+        items[ref] = title, shown_in, (url.netloc, parts[:-1] if len(parts) > 2 else (*parts, url.query))
+        places.setdefault((title, shown_in), set()).add(ref)
+    first_lists = {}
+    for ref, (title, shown_in, place) in items.items():
+        if title and len(places[title, shown_in]) == 1 and first_lists.setdefault((title, place), shown_in) != shown_in:
+            records[ref] = records.pop(ref)
+    by_outcome = {}
+    for key, field in requirements.items():
+        by_outcome.setdefault(key[0], []).append(key)
+    available = dict.fromkeys(records)
+    queues = []
+    from itertools import islice, repeat
+
+    turns = (repeat(key, slots[key] if slots is not None else len(records))
+             for key in by_outcome)
+    for outcome in roundrobin(*turns):
+        if not available:
+            break
+        keys = by_outcome[outcome]
+        # Keep rank for a single request. For distinct outcomes prefer a matching
+        # record over an unrelated one before reserving its slot.
+        ref = next(iter(available))
+        if len(by_outcome) > 1:
+            ref = max(available, key=lambda r: max(
+                row.get("field_hints", {}).get(key, (False, 0)) for row in records[r] for key in keys))
+        group = records[ref]
+        title = next((row["record_title"] for row in group if row.get("record_title")), None)
+        queue = {}
+        for key in sorted(keys, key=lambda k: (
+                requirements[k].get("kind") != "source_link", not requirements[k].get("qualifies_item"))):
+            if requirements[key].get("presentation") in {"item_identity", "synthesis"}:
+                continue
+            def score(row):
+                return row.get("field_hints", {}).get(key, (False, 0))
+            lead = max(group, key=score)
+            if any(score(lead)):
+                queue.setdefault(lead["url"], dict(lead, record_title=title))
+                if assignments is not None:
+                    assignments[ref, key] = lead["url"]
+        if not queue and len(by_outcome) > 1:
+            # Leave the record for another outcome. Unassigned leads retain
+            # their original relative rank in the remainder of the inventory.
+            continue
+        del available[ref]
+        queues.append(queue.values() if queue else group[:1])
+    # Fill unmatched slots from distinct records before any surplus link.
+    remaining = (sum(slots.values()) if slots is not None else len(records)) - len(queues)
+    queues.extend(records[ref][:1] for ref in islice(available, remaining))
+    yield from roundrobin(*queues)
+
+
+def _research_transition(
+    turn: Mapping, recovery_workflow=None, receipts=None, *, linked_read=None,
+    decision: _ItemizedPublicationState | None = None,
+    browser_calls: Iterable[Mapping] = (),
+) -> _AgentTurnGraphState:
+    """One transition owns planned reads, their receipts and reviewed follow-ups."""
+    updates: _AgentTurnGraphState = {}
+    if browser_calls:
+        # The direct browser batch has call IDs but no assignment to
+        # individual gaps. Only subsequent review can retire those gaps.
+        calls = tuple(dict.fromkeys(
+            block["id"] for block in browser_calls
+            if isinstance(block, Mapping) and block.get("type") == "tool_use"
+            and block.get("name") == "browser_read_pages" and not block.get("input_error")
+            and isinstance(block.get("id"), str) and block["id"]
+            and isinstance(block.get("input"), Mapping) and block["input"].get("pages")
+        ))
+        if calls:
+            updates.update(itemized_dispatched_gaps=(), itemized_follow_up_started=True, itemized_fact_read_ids=calls)
+        return updates
+    if decision is None:
+        if not receipts:
+            return updates
+        read_id = None
+        if turn.get("public_read_batch"):
+            updates["public_read_batch"] = None
+        from nullion.agent_turn.listings import _planned_native_listing
+
+        if turn.get("retained_public_scope_repair") == "requested":
+            updates["retained_public_scope_repair"] = "attempted"
+        if linked_read:
+            from nullion.agent_turn.destinations import _note_first_batch
+
+            _note_first_batch(turn, receipts, [linked_read])
+            return {**updates, "pending_tool_batch": [linked_read]}
+        from nullion.request_outcomes import _reused_observation
+
+        # Prior evidence belongs to the answer, not the current dispatch batch.
+        current = [row for row in receipts if not _reused_observation(row)]
+        if len(current) == 1 and current[0].tool_name == "request_tool_scope":
+            explicit = _planned_explicit_read_batches(turn, current, recovery_workflow)
+            if explicit is None:
+                from nullion.research_budget import current_budget
+
+                from nullion.agent_turn.destinations import _note_first_batch
+
+                _note_first_batch(turn, current, ())
+                if budget := current_budget():
+                    budget.finish_research("public_query_missing")
+                return updates
+            if explicit:
+                from nullion.agent_turn.destinations import _explicit_read_targets, _note_first_batch
+
+                _note_first_batch(turn, current, explicit)
+                return _bind_planned_reads(updates, current, explicit,
+                                           supplied=bool(_explicit_read_targets(_public_read_request(turn))))
+            if listing := _planned_native_listing(turn, current, recovery_workflow):
+                from nullion.agent_turn.destinations import _note_first_batch
+
+                _note_first_batch(turn, current, [listing])
+                return {**updates, "pending_tool_batch": [listing]}
+        if initial := _planned_initial_public_search(turn, current, recovery_workflow):
+            from nullion.agent_turn.destinations import _note_first_batch
+
+            read, targets = initial
+            _note_first_batch(turn, current, [read])
+            if targets:
+                updates.update(itemized_fact_search_id=read["id"], itemized_fact_search_targets=targets)
+                return _bind_planned_reads(updates, current, [read])
+            return {**updates, "pending_tool_batch": [read]}
+        if read := _remaining_planned_read(turn, current, recovery_workflow):
+            # A page that came with the plan still counts.
+            arrived = dict(_captured_candidates(_current_completed_receipts(current)))
+            if arrived:
+                updates["public_candidates"] = {**turn.get("public_candidates", {}), **arrived}
+            if read["name"] == "browser_read_pages" and recovery_workflow is not None:
+                # What the searches find is opened like that of any other plan. Only then does the model go on.
+                _bind_source_reads(updates, [read])
+                return {**updates, "public_item_pages": (), "public_reads_stay_open": True}
+            return {**updates, "pending_tool_batch": [read]}
+        if read := _browser_takeover(turn, receipts):
+            updates.update(itemized_fact_search_id=None, itemized_fact_search_targets={})
+            return _bind_planned_reads(updates, turn["tool_results"], [read])
+        if not turn.get("public_read_batch") and (read := _refused_search_read(turn, current)):
+            if ids := turn.get("itemized_fact_read_ids"):
+                updates["itemized_fact_read_ids"] = (*ids, read["id"])
+            # A page beside the refused search still counts.
+            arrived = dict(_captured_candidates(_current_completed_receipts(current)))
+            return {**updates, "pending_tool_batch": [read],
+                    **({"public_candidates": {**turn.get("public_candidates", {}), **arrived}} if arrived else {})}
+        search = _itemized_search_batch(turn, receipts)
+        denied = search.denied if recovery_workflow is not None else ()
+        settled_search = search.settled
+        if read := _planned_itemized_fact_read(turn, search, recovery_workflow):
+            read_id = read["id"]
+            updates["pending_tool_batch"] = [read]
+        updates.update(_settle_lookup(turn, read_id=read_id, denied=denied, settled_search=settled_search,
+                                      recovery_workflow=recovery_workflow))
+        if receipts and not updates.get("pending_tool_batch") and not denied and not settled_search:
+            updates.update(_itemized_page_transition(turn, receipts, recovery_workflow))
+        if turn.get("public_read_batch"):
+            _settle_planned_reads(turn, receipts, recovery_workflow, updates, denied)
+        elif recovery_workflow is not None:
+            # Provider and native calls can return the same structured receipts.
+            arrived = dict(_captured_candidates(_current_completed_receipts(current)))
+            if arrived:
+                updates["public_candidates"] = {**turn.get("public_candidates", {}), **arrived}
+        if (search and search.matched and not denied and not updates.get("pending_tool_batch")
+                and recovery_workflow is not None and turn.get("itemized_fact_search_terminal_if_empty")
+                and turn.get("retained_itemized_results")):
+            from nullion.agent_turn.completion import _finish_itemized_research
+            from nullion.research_budget import current_budget
+
+            if budget := current_budget():
+                updates.update(_finish_itemized_research(
+                    {**turn, "workflow_checkpoint": recovery_workflow}, budget.source_completed))
+        return updates
+
+    review = decision["publication"]
+    gaps = review.gaps
+    outcomes = decision["outcomes"]
+    preferred = decision.get("preferred_attempted", False)
+    updates["itemized_preference_plan"] = preference_plan_id(outcomes) if preferred else None
+    if decision.get("replan"):
+        # A lookup-only plan consumes this review, not a tool attempt.
+        stalled = () if review.progressed else turn.get("itemized_stalled_gaps", ())
+        updates.update(
+            itemized_stalled_gaps=decision.get("stalled_gaps") or stalled,
+            # Review consumed the preceding dispatch. A lookup offer has no
+            # new read ID. Its captured receipts remain in tool_results.
+            itemized_fact_read_ids=(),
+            itemized_review_after_read=False,
+            itemized_fact_search_targets={},
+            itemized_fact_search_id=None,
+            itemized_dispatched_gaps=(),
+            itemized_search_plan=gaps,
+            itemized_lookup_requested=True,
+            completion_recovery_pending=True,
+        )
+        return updates
+
+    follow_up, targets = decision["selected"]
+    reading = follow_up["name"] == "browser_read_pages"
+    dispatched = decision["dispatched"]
+    remaining = _pending_lookup_gaps(gaps, {gap["gap_id"] for gap in dispatched})
+    if review.presented_gaps or dispatched:
+        updates["itemized_search_plan"] = gaps if reading else remaining
+    considered = decision["search_options"]["considered_gaps"]
+    attempted = (gap["gap_id"] for gap in dispatched)
+    if decision.get("alternate_read_selected"):
+        updates["itemized_alternate_read_attempted"] = True
+    updates.update(
+        itemized_follow_up_started=True,
+        itemized_dispatched_gaps=dispatched,
+        itemized_stalled_gaps=decision["stalled_gaps"],
+        itemized_considered_search_gaps=tuple(dict.fromkeys((*considered, *attempted))),
+        itemized_fact_search_targets=targets,
+        itemized_fact_search_id=follow_up["id"] if targets else None,
+        itemized_fact_read_ids=(follow_up["id"],) if reading else (),
+        # Review a selected browser destination before authorizing more raw
+        # reads. Search suggestions can accompany review in the same response.
+        itemized_review_after_read=reading and review.lookup_route == "search" and bool(review.presented_gaps or dispatched),
+        itemized_fact_search_terminal_if_empty=preferred or (
+            bool(dispatched) and not remaining
+            and any(outcomes[gap["outcome"]]["itemized"].get("allow_alternative_items") for gap in dispatched)
+            and all(not row["required"] or row["status"] == "verified" or row.get("itemized")
+                    for row in outcomes.values())
+        ),
+    )
+    return updates
+
+
+@lru_cache(maxsize=1)
+def _itemized_follow_up_graph():
+    graph = StateGraph(_ItemizedPublicationState)
+    graph.add_node("prepare", _prepare_itemized_publication)
+    graph.add_node("select", _select_itemized_action)
+    graph.add_node("preferences", _itemized_preference_node)
+    graph.add_node("publication", _itemized_publication_node)
+    graph.add_conditional_edges(START, lambda state: "prepare" if state.get("continuation") else "select",
+                                ["prepare", "select"])
+    graph.add_edge("prepare", "select")
+    graph.add_edge("select", "publication")
+    graph.add_edge("preferences", END)
+    graph.add_node("plan_lookup", _itemized_replan_node)
+    graph.add_conditional_edges(
+        "publication", lambda state: "plan_lookup" if state.get("replan") else "preferences",
+        ["plan_lookup", "preferences"],
+    )
+    graph.add_edge("plan_lookup", END)
+    return graph.compile()
+
+
+def _decide_itemized_follow_up(
+    submission,
+    unopened_links,
+    outcomes,
+    registry,
+    budget,
+    results,
+    scope,
+    *,
+    default_items=(),
+    listing_candidates=(),
+    verified_items=(),
+    publication=None,
+    continuation=None,
+    **search_options,
+):
+    state: _ItemizedPublicationState = {
+        "submission": submission,
+        "unopened_links": unopened_links,
+        "listing_candidates": listing_candidates,
+        "outcomes": outcomes,
+        "registry": registry,
+        "budget": budget,
+        "results": results,
+        "scope": scope,
+        "default_items": default_items,
+        "verified_items": verified_items,
+        "search_options": search_options,
+        "dispatched": (),
+        "selected": None,
+    }
+    if publication is not None:
+        state["publication"] = publication
+    if continuation is not None:
+        state["continuation"] = continuation
+    return _itemized_follow_up_graph().invoke(state)
+
+
+def _bind_itemized_searches(searches, gaps, outcomes):
+    """Bind the first writer's structured fields to the same IDs used for later lookups."""
+    from nullion.evidence_alignment import title_key
+
+    for row in searches:
+        if "gap_id" in row:
+            # A client may choose a gap ID only after it has been shown.
+            continue
+        field = row.get("field")
+        subject = title_key(row.get("subject") or "")
+        if not subject and not (field or row.get("outcome")):
+            # A free-form query does not itself select a typed outcome.
+            continue
+        candidates = []
+        for gap in gaps:
+            if row.get("outcome", gap["outcome"]) != gap["outcome"]:
+                continue
+            if gap["subject"] is None:
+                if subject:
+                    continue
+                # A count shortfall is one gap for the entire outcome, not
+                # one search per column or only for the first qualifying field.
+                fields = outcomes[gap["outcome"]]["itemized"]["fields"]
+                if field and not any(f["id"] == field and f.get("required", True) for f in fields):
+                    continue
+            elif (field and gap["field"] != field) or title_key(gap["subject"]) != subject:
+                continue
+            candidates.append(gap)
+        if not field and subject and len(candidates) > 1 and len({g["outcome"] for g in candidates}) == 1:
+            # A subject-level lookup can supply the sole synthesis in a
+            # record. Leave independently structured facts outstanding.
+            plan = outcomes.get(candidates[0]["outcome"], {}).get("itemized", {})
+            synthesis = {f["id"] for f in plan.get("fields", ()) if f.get("presentation") == "synthesis"}
+            candidates = [gap for gap in candidates if gap["field"] in synthesis]
+        if len(candidates) == 1:
+            yield {"query": row["query"], "gap_id": candidates[0]["gap_id"]}
+
+
+def _plan_itemized_gap_search(
+    submission,
+    outcomes,
+    registry,
+    results,
+    scope,
+    *,
+    allow_search,
+    capacity,
+    default_items=(),
+    verified_items=(),
+    targeted_only=False,
+    presented_gaps=(),
+    considered_gaps=(),
+    request="",
+    gaps=None,
+):
+    if (
+        not allow_search
+        or not capacity
+        or "web_search" not in scope.get("selected_tool_names", ())
+        or "web_search" not in _tool_registry_names(registry)
+        or not any(row["required"] and row["status"] == "pending" for row in outcomes.values())
+    ):
+        return None
+    searches = submission.get("search_queries", ())
+    listed_items = scope.get("public_source_scope") == "listed_items"
+    if listed_items and not presented_gaps:
+        searches = [row for row in searches if row.get("subject") and row.get("field") and row.get("outcome")]
+    attempted = _attempted_item_queries(results)
+    spec = registry.get_spec("web_search")
+    if gaps is None:
+        gaps = _missing_itemized_search_plan(verified_items, outcomes, considered_gaps, listed_items=listed_items)
+    if presented_gaps:
+        return _planned_evidence_gap_search(
+            searches, presented_gaps, gaps, attempted, spec, capacity, request, listed_items=listed_items
+        )
+    can_read = "browser_read_pages" in scope.get(
+        "selected_tool_names", ()
+    ) and "browser_read_pages" in _tool_registry_names(registry)
+    candidates = tuple(gap for gap in gaps if gap["subject"] is not None or can_read and not targeted_only)
+    has_link_preferences = any(
+        not row["required"]
+        and row["status"] == "pending"
+        and row.get("itemized")
+        and all(field["kind"] == "source_link" for field in row["itemized"]["fields"])
+        for row in outcomes.values()
+    )
+    # Without a field, a proposal may be for the optional link instead of
+    # the missing fact. Prefer a fact lookup from the plan in that case.
+    explicit = (row for row in searches if not has_link_preferences or row.get("field") or row.get("outcome"))
+    bound = list(_bind_itemized_searches(explicit, candidates, outcomes))
+    groups = [bound]
+    if not targeted_only and not listed_items and (default_items or has_link_preferences):
+        considered = set(considered_gaps)
+        if has_link_preferences:
+            groups.append(
+                _missing_itemized_evidence_queries(
+                    verified_items if searches else default_items, outcomes, considered, facts_only=True
+                )
+            )
+        groups.append(_missing_itemized_evidence_queries(default_items, outcomes, considered))
+    for group in groups:
+        if selected := _planned_evidence_gap_search(
+            group, candidates, candidates, attempted, spec, capacity, request, listed_items=listed_items
+        ):
+            return selected
+
+    # Before a fixed record exists, a subject proposal can start the first
+    # lookup. It cannot claim a gap, override assigned sources or add items.
+    if (
+        not targeted_only
+        and not listed_items
+        and (not verified_items or default_items)
+        and not any(gap["subject"] is not None for gap in candidates)
+        and not any(
+            row.get("itemized", {}).get("allow_alternative_items")
+            for row in outcomes.values()
+            if row["required"] and row["status"] == "pending"
+        )
+    ):
+        # A fixed follow-up can have no rows yet. Retain the writer's
+        # declared target without inventing a gap ID. Only named targets
+        # can initiate the ordinary follow-up read.
+        pending = {
+            key: {field["id"] for field in plan["fields"] if field.get("required", True)}
+            for key, outcome in outcomes.items()
+            if outcome["required"] and outcome["status"] == "pending"
+            and (plan := outcome.get("itemized"))
+            and not (plan.get("item_sources") or plan.get("one_item_per_explicit_url")
+                     or plan.get("requested_subjects"))
+        }
+        proposed = []
+        for row in searches:
+            if "gap_id" in row:
+                continue
+            if "outcome" in row or "field" in row:
+                if verified_items:
+                    continue
+                targets = [key for key, fields in pending.items()
+                           if row.get("outcome", key) == key and fields
+                           and ("field" not in row or row["field"] in fields)]
+                if len(targets) != 1:
+                    continue
+            proposed.append(row)
+        named = [row for row in proposed if row.get("subject")]
+        return _planned_evidence_gap_search(
+            named or proposed, (), (), attempted, spec, capacity, request, initial=True
+        )
+    return None
+
+
+def _preferred_link(field, *, looked_up=False):
+    # A link on a named site was already looked up beside the writer, see link_lookup.
+    return (not (looked_up and names_link_target(field)) and field.get("kind") == "source_link" and not field.get("required", True)
+            and field.get("link_authority") == "publisher" and field.get("lookup_preference"))
+
+
+def _preferred_item_details(items, outcomes, rankings, *, looked_up=(), own_pages=False):
+    # The review owns list-level coverage and chooses distinct date targets.
+    for review in rankings:
+        if outcomes[review.outcome]["required"]:
+            for item in review.undated if own_pages else review.targets:
+                yield item, review.field
+
+    for item in items:
+        outcome = outcomes[item.outcome_id]
+        if not item.eligible or not outcome["required"]:
+            continue
+        if outcome["itemized"].get("allow_alternative_items") and outcome["status"] != "verified":
+            # Optional link lookup must not extend an incomplete shortlist.
+            continue
+        for field in item.field_status(outcome["itemized"]).missing_fields:
+            if _preferred_link(field, looked_up=(item.identity, item.presentation.title, field["id"]) in looked_up) or own_pages and field.get("requested_kind"):
+                yield item, field
+
+
+def _planned_itemized_fact_read(state, search, workflow, *, page_limit=None):
+    """Open fresh shortlist candidates or named evidence in the same native batch path."""
+    result = search.completed
+    if result is None:
+        return None
+    targets = state.get("itemized_fact_search_targets") or {}
+    return _itemized_search_result_read(state, result, targets, workflow, page_limit=page_limit)

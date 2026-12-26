@@ -168,7 +168,7 @@ def test_designed_pdf_preserves_image_edges_and_exposes_actual_rendered_pixels(t
     from PIL import Image, ImageDraw
     from playwright.sync_api import sync_playwright
     from nullion.tools import ToolInvocation, _build_pdf_create_handler
-    from nullion.agent_orchestrator import _tool_result_visual_reference_blocks
+    from nullion.agent_turn.reports import _tool_result_visual_reference_blocks
     with sync_playwright() as p:
         monkeypatch.setenv("NULLION_CHROMIUM_EXECUTABLE", p.chromium.executable_path)
     image = Image.new("RGB", (600, 90), "white")

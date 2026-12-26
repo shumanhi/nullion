@@ -98,12 +98,16 @@ def test_real_tool_boundary_never_turns_a_tool_grant_into_foreign_reminder_acces
     from nullion.reminders import ReminderRecord
     from nullion.approvals import create_permission_grant
     monkeypatch.setenv('NULLION_HOME',str(tmp_path/'home'));monkeypatch.setenv('NULLION_ENV_FILE',str(tmp_path/'none.env'))
+    from nullion import users
+    people=tmp_path/'users.json';monkeypatch.setattr(users,'_USERS_PATH',people)
+    people.write_text(json.dumps({'multi_user_enabled':True,'users':[{'user_id':name,'display_name':name,'role':'member',
+        'workspace_id':name,'telegram_chat_id':chat} for name,chat in [('alpha','201'),('beta','202')]]}))
     runtime=bootstrap_persistent_runtime(tmp_path/'runtime.db');registry=ToolRegistry()
     register_reminder_tools(registry,runtime)
     other=ReminderRecord('foreign','workspace:beta','Private',datetime.now(UTC)+timedelta(days=1))
     own=ReminderRecord('own','workspace:alpha','Visible',datetime.now(UTC)+timedelta(days=1))
     runtime.store.add_reminder(other);runtime.store.add_reminder(own)
-    runtime.store.add_permission_grant(create_permission_grant(approval_id='tool-consent',principal_id='workspace:alpha',
+    runtime.store.add_permission_grant(create_permission_grant(approval_id='tool-consent',principal_id='user:alpha',
         permission='tool:'+action,granted_by='fixture',granted_at=datetime.now(UTC)))
     read=invoke_tool_with_boundary_policy(runtime.store,ToolInvocation('read','list_reminders','workspace:alpha',{}),registry=registry)
     assert read.status=='completed' and [r['task_id'] for r in read.output['reminders']]==['own']

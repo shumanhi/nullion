@@ -19,7 +19,7 @@ def test_large_results_and_numeric_choice_keep_findings_without_research_replay(
     from nullion.tools import ToolRegistry,ToolSpec,ToolResult,ToolRiskLevel,ToolSideEffectClass
     from nullion.web_app import create_app
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate,text,call
-    from tests.workflow_provider_protocol import workflow_provider_reply, is_tool_scope_request
+    from tests.workflow_provider_protocol import workflow_provider_reply, is_tool_scope_request, turn_relationship_reply
     runtime=isolate(tmp_path,monkeypatch);monkeypatch.setenv('NULLION_CODE_MODE','on')
     monkeypatch.setenv('NULLION_CHAT_STARTUP_WARMUP','0')
     if overflow:monkeypatch.setenv('NULLION_CODE_MODE_MAX_TRANSFER_BYTES','64000')
@@ -57,6 +57,7 @@ def test_large_results_and_numeric_choice_keep_findings_without_research_replay(
                     'requested_tool_names':['fixture_source_read'],'required_tool_names':['fixture_source_read'],'confidence':1}))
             protocol=workflow_provider_reply(kw,completion=True)
             if protocol is not None:return protocol
+            if relation := turn_relationship_reply(kw,'separate'):return relation
             if not kw.get('tools'):return text('{}')
             try:return self.respond(kw)
             except Exception as e:self.errors.append(repr(e));raise

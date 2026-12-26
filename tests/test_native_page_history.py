@@ -10,16 +10,24 @@ def test_native_page_history_keeps_facts_and_whole_links_with_explicit_omissions
     from nullion.web_app import _compact_web_tool_output_for_context
     from nullion.startup_maintenance import _compact_tool_output
     url='https://source.example/item?opaque='+('A37'*60)+'&variant=blue'
+    metadata = [{'label': '批評家による評価', 'value': '91 out of 100 from 24 reviews'}]
     output={'result_kind':'browser_page_collection','completed_pages':1,'requested_pages':1,
         'strategy':{'kind':'native_compound_browser_read','adaptive_browser_started':False},
+        'browser_read_driver': 'stagehand',
         'documents':[{'url':'https://source.example/list','text':label+' 988\n'+'extra '*9000,
+            'document_title': label, 'primary_heading': label + ' 988',
+            'structured_metadata': metadata,
             'links':[{'url':url,'text':label},*[{'url':'https://source.example/item/'+str(i)+'?opaque='+'Q'*120,'text':'Item '+str(i)} for i in range(200)]]}],
         'source_record_collections':[{'path':['documents'],'identity_fields':['url'],'context_fields':['text','links']}]}
     before=deepcopy(output)
     compactors={'chat':_compact_tool_output_for_context,'web':_compact_web_tool_output_for_context,'startup':_compact_tool_output}
     compact=compactors[surface]('browser_read_pages',output)
     assert compact['strategy']==output['strategy']
+    assert compact['browser_read_driver'] == 'stagehand'
     doc=compact['documents'][0]
+    assert doc['structured_metadata'] == metadata
+    assert 'structured_metadata' not in doc['history_projection']['omitted_fields']
+    assert doc['document_title'] == label and doc['primary_heading'] == label + ' 988'
     assert label+' 988' in doc['text'] and doc['links'][0]=={'url':url,'text':label}
     assert doc['history_projection']['text_truncated'] is True
     assert doc['history_projection']['omitted_link_count']==201-len(doc['links'])>0
@@ -32,6 +40,24 @@ def test_native_page_history_keeps_facts_and_whole_links_with_explicit_omissions
 def test_native_history_projection_does_not_drop_mixed_structured_rows():
     from nullion.source_context_projection import compact_native_page_history
     assert compact_native_page_history({'result_kind':'browser_page_collection','items':[{'id':'opaque'}]},max_chars=100) is None
+
+
+def test_projected_browser_listing_preserves_exact_links_when_text_is_sampled():
+    from nullion.source_context_projection import browser_listing_records, compact_native_page_history
+
+    url = 'https://source.example/rooms'
+    link = {'url': url + '/east', 'text': '部屋 東', 'listing_model_item': True, 'listing_content_link': True}
+    author = {'url': url + '/author', 'text': '著者', 'listing_content_link': True, 'listing_heading_link': True}
+    extraction = {'status': 'completed', 'matched_links': 1, 'elapsed_ms': 21}
+    document = {'url': url, 'text': '案内 ' * 4000 + '部屋 東\n著者', 'atomic_text_capture': True,
+                'links': [link, author], 'listing_extraction': extraction}
+    data = {'result_kind': 'browser_page_collection', 'documents': [document],
+            'browser_listing_extractions': [extraction],
+            'source_record_collections': [{'path': ['documents'], 'identity_fields': ['url']}]}
+    compact = compact_native_page_history(data, max_chars=3000)
+    assert compact['browser_listing_extractions'] == [extraction]
+    assert compact['documents'][0]['links'][0] == link
+    assert browser_listing_records(compact['documents'][0]) == ((0, link['url'], '部屋 東', ('部屋 東',)),)
 
 
 def test_partial_native_page_history_preserves_failure_and_exact_url():
@@ -149,3 +175,45 @@ def test_browser_continuation_preserves_exact_action_url_across_bounded_context(
     for view in (history, code_mode["observations"][0]["output"]):
         assert view["completion_scope"] == "tool_step"
         assert view["strategy"]["continuation"]["native_step"] == action
+
+
+
+def test_large_single_listing_item_history_keeps_exact_live_page_and_record_indexes():
+    from nullion.source_context_projection import compact_native_page_history
+
+    home = 'https://example.test/'
+    items = [{'title': f'Update {i}', 'url': f'{home}story/{i}', 'source_page_url': home, 'source_index': i,
+              'compact_text': 'Additional content ' * 800} for i in range(20)]
+    output = {'result_kind': 'browser_page_collection', 'pages': [{'page_url': home, 'requested_url': home,
+        'read_kind': 'items', 'status': 'completed', 'atomic_item_capture': True, 'listing_candidate_capture': True}],
+        'items': items, 'documents': [], 'details': [], 'source_record_collections': [
+            {'path': ['items'], 'identity_fields': ['source_page_url', 'source_index']}]}
+    compact = compact_native_page_history(output, max_chars=1100)
+    assert compact['pages'] == [{**output['pages'][0], 'item_count': len(compact['items'])}]
+    assert 3 <= len(compact['items']) < len(items)
+    for row, original in zip(compact['items'], items):
+        assert row == {key: original[key] for key in ('title', 'url', 'source_page_url', 'source_index')}
+    assert compact['history_projection']['complete'] is False
+    output['verified_pages'] = [{'source_url': home, 'observed_records': []}]
+    assert compact_native_page_history(output, max_chars=1100) is None
+    del output['verified_pages']
+    output['pages'][0]['listing_candidate_capture'] = False
+    assert compact_native_page_history(output, max_chars=1100) is None
+
+
+def test_projected_native_listing_preserves_heading_links_when_stagehand_returns_no_items():
+    from nullion.source_context_projection import browser_listing_records, compact_native_page_history
+
+    url = 'https://source.example/programa'
+    link = {'url': url + '/sala', 'text': 'Sala del este',
+            'listing_content_link': True, 'listing_heading_link': True}
+    document = {'url': url, 'text': link['text'] + '\n' + 'Información ' * 4000,
+                'atomic_text_capture': True, 'links': [link],
+                'listing_extraction': {'status': 'completed', 'matched_links': 0, 'captured_details': 0}}
+    data = {'result_kind': 'browser_page_collection', 'documents': [document],
+            'source_record_collections': [{'path': ['documents'], 'identity_fields': ['url']}]}
+
+    compact = compact_native_page_history(data, max_chars=3000)
+    [projected] = compact['documents']
+    assert projected['links'] == [link]
+    assert browser_listing_records(projected) == ((0, link['url'], link['text'], (link['text'],)),)

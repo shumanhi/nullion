@@ -18,6 +18,26 @@ def test_history_equal_matches_prioritize_latest_observation():
     assert [row['turn_id'] for row in selected]==['new','old']
 
 
+def test_history_exact_iso_date_ranks_before_newer_records_for_the_same_subject():
+    requested = turn('requested', text='青葉 予約', reply='青葉の予約日は2026-11-16です。18:00')
+    later = turn('later', when='2026-12-01T10:00:00Z', text='青葉 予約',
+                 reply='青葉 予約 2026-11-30 17:00')
+    unrelated = turn('unrelated', when='2026-12-02T10:00:00Z', text='白梅',
+                     reply='白梅 2026-11-16 19:00')
+    selected, _ = history._ranked_history_events([requested, later, unrelated],
+        query='青葉 予約 2026-11-16', limit=1, fallback_to_recent_on_no_match=False)
+    assert [row['turn_id'] for row in selected] == ['requested']
+
+
+def test_exact_date_does_not_outrank_the_subject_on_common_overlap_alone():
+    target = turn('target', text='Transit report', reply='Transit report 2026-11-30')
+    common = [turn(str(i), text='Budget report', reply='Budget report 2026-11-16')
+              for i in range(12)]
+    selected, _ = history._ranked_history_events([target, *common],
+        query='Transit report 2026-11-16', limit=1, fallback_to_recent_on_no_match=False)
+    assert [row['turn_id'] for row in selected] == ['target']
+
+
 def test_context_does_not_cross_conversation_or_branch():
     anchor=turn('anchor', text='Cedar reference')
     foreign=turn('foreign','web:other',when='2026-10-01T09:59:00Z',text='Unrelated',reply='PRIVATE OTHER TOPIC')
@@ -40,6 +60,14 @@ def test_reset_filters_encrypted_history_fallback_and_does_not_reopen_old_events
 def test_identical_history_dedup_keeps_latest_equivalent_record():
     result=history._dedupe_history_events([turn('same'),turn('same',when='2026-10-02T10:00:00Z')],scan_limit=None)
     assert len(result)==1 and result[0]['created_at']=='2026-10-02T10:00:00Z'
+
+
+def test_runtime_turn_id_supersedes_its_mirror_with_different_display_text():
+    original = turn('runtime-id', text='青葉の注文', reply='Receipt REF-317.')
+    mirror = {**original, 'source': 'chat_history', 'assistant_reply': 'Receipt [REF-317].'}
+    unrelated = {**mirror, 'conversation_id': 'web:other'}
+    selected = history._dedupe_history_events([original, mirror, unrelated], scan_limit=None)
+    assert selected == [original, unrelated]
 
 
 def test_different_turns_with_identical_text_remain_distinct():

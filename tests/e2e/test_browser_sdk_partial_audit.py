@@ -1,17 +1,17 @@
-"""Retain verified Stagehand evidence when the report remains incomplete."""
+"""Retain verified browser evidence when the report remains incomplete."""
 from tests.workflow_provider_protocol import workflow_provider_reply
 import os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker browser boundary E2E")
 
-@pytest.mark.parametrize("interrupt", [False,True])
+@pytest.mark.parametrize("interrupt,progress", [(True, False), (False, False), (False, True)])
 @pytest.mark.parametrize("prompt", ["Read the price and retain the captured findings.", "価格を読み取って記録してください。", "Lee el precio y conserva lo observado."])
-def test_completed_sdk_history_is_auditable_after_step_limit(tmp_path, monkeypatch, prompt,interrupt):
+def test_completed_sdk_history_is_auditable_after_step_limit(tmp_path, monkeypatch, prompt, interrupt, progress):
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    pytest.importorskip('stagehand')
+    pytest.importorskip('crawl4ai')
     worker = sys.executable
     for key, value in {"NULLION_HOME":str(tmp_path), "NULLION_BROWSER_BLOCK_PRIVATE":"false", "NULLION_BROWSER_HEADLESS":"true", "NULLION_BROWSER_USE_SANDBOX":"false", "ANONYMIZED_TELEMETRY":"false"}.items(): monkeypatch.setenv(key, value)
     monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
@@ -45,6 +45,9 @@ def test_completed_sdk_history_is_auditable_after_step_limit(tmp_path, monkeypat
             if self.calls == 1:
                 observations.insert(0, {"label": "Item price", "value": "$37", "quote": "Total $37",
                     "source_url": url, "semantic_role": "attribute"})
+            elif progress and self.calls == 2:
+                observations.insert(0, {"label": "商品", "value": "Verified item", "quote": "Verified item",
+                    "source_url": url, "semantic_role": "entity"})
             return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": str(self.calls),
                 "name": "record_browser_evidence", "input": {"goal_status": "partial", "next_action": "report",
                     "observations": observations, "unknowns": ["An additional field was not displayed"]}}]}
@@ -57,10 +60,14 @@ def test_completed_sdk_history_is_auditable_after_step_limit(tmp_path, monkeypat
             assert result["execution_audit"]["url_inventory_complete"] is False,result
             assert result["report_status"] in {"blocked","partial"},result
             return
-        assert model.calls == 3 and result["report_status"] == "partial",result
+        # A repeated invalid submission without a new finding ends early.
+        # Progress earns the last report-only attempt without navigating again.
+        expected = 3 if progress else 2
+        assert model.calls == expected and result["report_status"] == "partial", result
+        assert any(row["value"] == "Verified item" for row in result["observations"]) == progress, result
         assert any(row["value"]=="$37" for row in result["observations"]),result
         assert all(row["value"]!="$99" for row in result["observations"]),result
-        assert result["rejection_counts"]["quote_not_captured"] == 3,result
+        assert result["rejection_counts"]["quote_not_captured"] == expected, result
         assert result["execution_audit"]["complete"] is False,result
         assert result["execution_audit"]["read_only_actions_only"] is True,result
         assert url in result["execution_audit"]["visited_urls"]

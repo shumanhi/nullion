@@ -48,7 +48,7 @@ def test_unavailable_or_unauthorized_images_do_not_start_capture(tmp_path, monke
 def test_generated_image_preview_is_bound_to_exact_current_bytes(tmp_path):
     from hashlib import sha256
     from PIL import Image
-    from nullion.agent_orchestrator import _tool_result_visual_reference_blocks
+    from nullion.agent_turn.reports import _tool_result_visual_reference_blocks
     from nullion.tools import ToolResult
     path = tmp_path / "designed.png"
     Image.new("RGB", (40, 40), "green").save(path)

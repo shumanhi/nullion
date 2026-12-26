@@ -62,7 +62,7 @@ def test_model_tools_cannot_author_or_replace_guard(monkeypatch, options_for):
     from nullion import crons
 
     job = SimpleNamespace(id="abcd1234", workspace_id="workspace_admin", artifact_delivery_options={})
-    monkeypatch.setattr(crons, "get_cron", lambda _: job)
+    monkeypatch.setattr(crons, "get_cron", lambda _, **kwargs: job)
     options = {"alert_delivery_mode": "verified_matches_only", OPTION: options_for()}
     create = ToolInvocation("create", "create_cron", "web:operator", {
         "name": "監視", "task": "優先枠を確認", "schedule": "0 0 * * *", "artifact_delivery_options": options,

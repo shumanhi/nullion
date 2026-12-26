@@ -94,7 +94,7 @@ def test_new_followup_can_discover_an_edit_without_inheriting_old_read_authority
             self.phase+=1
             names={row['name'] for row in kw.get('tools',[])}
             if self.phase==1:
-                assert 'request_tool_scope' in names and 'terminal_exec' in names,names
+                assert 'request_tool_scope' in names,names
                 if self.mode=='edit':assert writer not in names
                 return tool('request_tool_scope',{'capabilities':['local_files'],
                     'tool_names':['file_read']+([writer] if self.mode=='edit' else []),

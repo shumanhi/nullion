@@ -167,8 +167,8 @@ EXPECT
 
 assert_installed_entrypoints() {
   local expected_key_storage="${1:-local}"
-  test -x "$HOME/.nullion/stagehand-venv/bin/python"
-    "$HOME/.nullion/stagehand-venv/bin/python" -c "import stagehand; import playwright"
+  test -x "$HOME/.nullion/venv/bin/python"
+    "$HOME/.nullion/venv/bin/python" -c "import crawl4ai; import playwright"
     test -x "$HOME/.nullion/venv/bin/nullion"
   test -x "$HOME/.nullion/venv/bin/nullion-web"
   test -x "$HOME/.nullion/venv/bin/nullion-tray"
@@ -253,7 +253,6 @@ assert_update_rollback_smoke() {
   local output_file="${WORK_DIR}/nullion-update-rollback.out"
   local healthy_commit
   local after_commit
-  local update_status
 
   rm -rf "$src/.git" "$origin"
   git -C "$src" init >/dev/null
@@ -274,23 +273,24 @@ assert_update_rollback_smoke() {
   git -C "$src" push origin main >/dev/null
   git -C "$src" reset --hard "$healthy_commit" >/dev/null
 
-  set +e
-  NULLION_SRC_DIR="$src" \
-  NULLION_INSTALL_DIR="$HOME/.nullion" \
-  NULLION_ENV_FILE="$HOME/.nullion/.env" \
-  NULLION_CHECKPOINT="$HOME/.nullion/runtime.db" \
-    "$HOME/.nullion/venv/bin/nullion" update --hash >"$output_file" 2>&1
-  update_status=$?
-  set -e
+  if ! NULLION_SRC_DIR="$src" \
+    NULLION_INSTALL_DIR="$HOME/.nullion" \
+    NULLION_ENV_FILE="$HOME/.nullion/.env" \
+    NULLION_CHECKPOINT="$HOME/.nullion/runtime.db" \
+    "$HOME/.nullion/venv/bin/python" - >"$output_file" 2>&1 <<'PYTHON'
+import asyncio
+from dataclasses import asdict
+from pprint import pprint
 
-  if [[ "$update_status" -eq 0 ]]; then
+from nullion.updater import run_update
+
+result = asyncio.run(run_update(update_channel="hash"))
+pprint(asdict(result))
+raise SystemExit(0 if not result.success and result.rolled_back else 1)
+PYTHON
+  then
     cat "$output_file"
-    echo "Update rollback smoke unexpectedly succeeded." >&2
-    exit 1
-  fi
-  if ! grep -Eq "Rolled back to previous version automatically|Rollback successful" "$output_file"; then
-    cat "$output_file"
-    echo "Update rollback smoke did not report automatic rollback." >&2
+    echo "Update rollback smoke did not return a failed update with a successful rollback." >&2
     exit 1
   fi
 

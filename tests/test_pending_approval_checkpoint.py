@@ -140,10 +140,9 @@ def test_research_decision_preserves_resume_token_and_diagnostics_against_stale_
             assert other_surface.store.get_suspended_turn(approval_id) is None
         else:
             approve_request_with_mode(runtime, approval_id, mode='limit_2x', source='web UI')
-            with pytest.raises(ValueError, match='different decision'):
-                approve_request_with_mode(other_surface, approval_id, mode='limit_5x', source='Telegram')
-            assert other_surface.store.get_suspended_turn(approval_id).resume_token['approved_multiplier'] == 2
-            assert approve_request_with_mode(other_surface, approval_id, mode='limit_2x', source='Telegram').mode == 'limit_2x'
+            for old_button in ('limit_2x', 'limit_5x'):
+                assert approve_request_with_mode(other_surface, approval_id, mode=old_button, source='Telegram').mode == 'limit_1x'
+            assert other_surface.store.get_suspended_turn(approval_id).resume_token['approved_multiplier'] == 1
             with pytest.raises(ValueError, match='different decision'):
                 other_surface.deny_approval_request(approval_id)
 
@@ -164,7 +163,7 @@ def test_research_decision_preserves_resume_token_and_diagnostics_against_stale_
     else:
         previous, _, principal = restore_research_budget_approval(reopened, turn, ToolRegistry())
         assert principal == 'web:selected'
-        assert turn.resume_token['approved_multiplier'] == 2 and turn.resume_token['max_iterations'] == 4
+        assert turn.resume_token['approved_multiplier'] == 1 and turn.resume_token['max_iterations'] == 4
         assert 'research_approved_seconds' not in previous.work_usage
         assert previous.work_usage['research_native_calls'] == 3 and previous.work_usage['research_model_calls'] == 7
 

@@ -70,6 +70,77 @@ def test_execution_outcome_marks_connector_reauth_as_user_action() -> None:
     assert outcome.execution_succeeded is False
 
 
+
+@pytest.mark.parametrize(('delivery_status', 'approval_required', 'expected_status'), [
+    ('sent', False, ExecutionStatus.PARTIALLY_SUCCEEDED),
+    ('saved', False, ExecutionStatus.PARTIALLY_SUCCEEDED),
+    ('failed', False, ExecutionStatus.NEEDS_USER_ACTION),
+    ('unknown', False, ExecutionStatus.NEEDS_USER_ACTION),
+    ('sent', True, ExecutionStatus.NEEDS_USER_ACTION),
+])
+def test_partial_reconnect_requires_confirmed_delivery_and_respects_approval(
+        delivery_status, approval_required, expected_status):
+    result = ToolResult('blocked', 'email_read', 'failed',
+                        {'connection_state': 'pending_or_failed', 'connector_app_id': 'provider detail'})
+    reason = 'An account connection is unavailable.'
+    next_action = 'Reconnect the account to complete the remaining checks.'
+
+    outcome = build_execution_outcome(
+        tool_results=[result], user_visible_message='La reunión empieza a las 19:00.',
+        delivery_status=delivery_status, fulfillment_satisfied=False, partial_fulfillment=True,
+        partial_reconnect_action=next_action, reason=reason, suspended_for_approval=approval_required,
+    )
+
+    assert outcome.status is expected_status
+    if expected_status is ExecutionStatus.PARTIALLY_SUCCEEDED:
+        assert outcome.delivery_succeeded and outcome.failure_reason == reason
+        assert outcome.next_action == next_action
+
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_partial_reconnect_keeps_a_separate_required_action(reverse):
+    reconnect = ToolResult('blocked', 'email_read', 'failed', {'connection_state': 'pending_or_failed'})
+    dependency = ToolResult('install', 'document_read', 'failed', {'reason': 'missing_dependency', 'package': 'fixture'})
+    results = [reconnect, dependency]
+    if reverse:
+        results.reverse()
+
+    outcome = build_execution_outcome(
+        tool_results=results, user_visible_message='La reunión empieza a las 19:00.',
+        delivery_status='saved', fulfillment_satisfied=False, partial_fulfillment=True,
+        partial_reconnect_action='Reconnect the account to complete the remaining checks.',
+    )
+
+    assert outcome.status is ExecutionStatus.NEEDS_USER_ACTION
+    assert outcome.failure_reason == 'missing dependency: fixture'
+    assert outcome.next_action == 'Install or approve the missing dependency, then retry the task.'
+    assert outcome.delivery_succeeded
+
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_partial_report_preserves_independent_account_action_without_reconnect_hint(reverse):
+    reconnect = ToolResult('blocked', 'email_read', 'failed', {'connection_state': 'pending_or_failed'})
+    choose_folder = ToolResult('select', 'email_read', 'completed', {
+        'terminal_user_action_required': True,
+        'reason': 'select_account_resource',
+        'result_text': 'Choose the folder to check.',
+    })
+    results = [choose_folder, reconnect]
+    if reverse:
+        results.reverse()
+
+    outcome = build_execution_outcome(
+        tool_results=results, user_visible_message='La reunión empieza a las 19:00.',
+        delivery_status='saved', fulfillment_satisfied=False, partial_fulfillment=True,
+    )
+
+    assert outcome.status is ExecutionStatus.NEEDS_USER_ACTION
+    assert outcome.failure_reason == 'Choose the folder to check.'
+    assert outcome.delivery_succeeded
+
+
 def test_execution_outcome_marks_terminal_user_action_result_as_user_action() -> None:
     result = ToolResult(
         "tool-1",
@@ -158,3 +229,44 @@ def test_execution_outcome_marks_deferred_as_visible_background_start() -> None:
     assert outcome.status is ExecutionStatus.PARTIALLY_SUCCEEDED
     assert outcome.delivery_succeeded is False
     assert outcome.next_action == "Wait for the background run to deliver its terminal result."
+
+
+def _failed_program(operations, **extra):
+    from nullion.tools import ToolResult
+
+    return ToolResult("program", "code_mode", "failed", {"reason": "code_mode_python_error", "operations": operations, **extra},
+                      "NameError")
+
+
+_READ = {"invocation_id": "w", "tool_name": "weather_forecast", "operation_kind": "read", "status": "completed"}
+
+
+@pytest.mark.parametrize("operations", [[], [_READ]])
+@pytest.mark.parametrize("text", ["12 °C et sec.", "晴れ、12度。"])
+def test_a_corrected_program_does_not_make_a_finished_job_partly_done(operations, text):
+    from nullion.cron_scheduler_state import execution_result_label
+    from nullion.tools import ToolResult
+
+    results = [ToolResult("w", "weather_forecast", "completed", {}), _failed_program(operations),
+               ToolResult("again", "code_mode", "completed", {"operations": []})]
+    outcome = build_execution_outcome(user_visible_message=text, tool_results=results, delivery_status="sent")
+    assert outcome.status is ExecutionStatus.SUCCEEDED
+    assert execution_result_label({"execution_outcome": outcome.to_dict()}) == "ok"
+
+
+@pytest.mark.parametrize("program,options", [
+    (_failed_program([{**_READ, "status": "failed"}]), {}),
+    (_failed_program([{**_READ, "operation_kind": "write"}]), {}),
+    (_failed_program([], execution_state="unknown"), {}),
+    *((_failed_program([], reason=reason), {}) for reason in (
+        "code_mode_unknown_write_outcome", "code_mode_resource_limit", "code_mode_worker_lost", "code_mode_host_failure",
+        "code_mode_call_limit", "code_mode_deadline", "code_mode_tool_unavailable", "code_mode_scope_denied", None)),
+    (_failed_program([], uncertain_write=True), {}),
+    (_failed_program(None), {}),
+    (_failed_program([_READ]), {"fulfillment_satisfied": False}),
+    (_failed_program([_READ]), {"partial_fulfillment": True}),
+    (_failed_program([_READ]), {"missing_requirements": ("calendar",)}),
+])
+def test_a_program_that_left_something_open_still_counts(program, options):
+    outcome = build_execution_outcome(user_visible_message="完了", tool_results=[program], delivery_status="sent", **options)
+    assert outcome.status is not ExecutionStatus.SUCCEEDED

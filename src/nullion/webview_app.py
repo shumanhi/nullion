@@ -245,7 +245,7 @@ def _restart_all_services_for_loading_screen() -> dict[str, object]:
             {"service": result.service, "ok": result.ok, "message": result.message}
             for result in results
         ]
-        ok_count = sum(1 for result in results if result.ok)
+        ok_count = sum(1 for result in results if result.ok and result.service != "browser")
         if ok_count:
             return {
                 "ok": True,

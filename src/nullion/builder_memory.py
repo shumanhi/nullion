@@ -31,7 +31,7 @@ import logging
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, Iterable, Mapping, TypedDict
@@ -39,7 +39,14 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 
+from nullion.model_json import parse_model_json
 from nullion.memory import (
+    place_fact,
+    text_replaced_by,
+    user_time_zone,
+    STATED_SOURCE,
+    USER_OWNED_SOURCES,
+    USER_WRITTEN_SOURCES,
     UserMemoryEntry,
     UserMemoryKind,
     _SECRET_OR_TOKEN_RE,
@@ -53,18 +60,23 @@ logger = logging.getLogger(__name__)
 COMPACTION_THRESHOLD = 20
 RECENT_WINDOW_ENTRIES = 5
 MAX_MEMORY_ENTRIES_PER_OWNER = 50
-DEFAULT_MEMORY_LONG_TERM_LIMIT = 25
-DEFAULT_MEMORY_MID_TERM_LIMIT = 15
-DEFAULT_MEMORY_SHORT_TERM_LIMIT = 10
-MAX_CONFIGURED_MEMORY_LIMIT = 50
+DEFAULT_MEMORY_LONG_TERM_LIMIT = 100
+DEFAULT_MEMORY_MID_TERM_LIMIT = 100
+DEFAULT_MEMORY_SHORT_TERM_LIMIT = 100
+# Only matching facts are sent with a question, so keeping more costs nothing extra.
+MAX_CONFIGURED_MEMORY_LIMIT = 200
 MEMORY_RECALL_SCORE_INCREMENT = 1.0
 MAX_MEMORY_USE_SCORE = 100.0
-MAX_MEMORY_CONTEXT_CHARS = 1400
+MAX_MEMORY_CONTEXT_CHARS = 6000
+MAX_SEARCH_WORDS_CHARS = 120
+MAX_TURN_FACTS = 4
+# Room for four long facts in any script. A cut-off reply would save none of them.
+MAX_SAVING_REPLY_TOKENS = 2000
+# The user said it, wrote it in the app, or a tool really opened the page.
+_GROUNDED_SOURCES = frozenset({STATED_SOURCE, "builder_memory:worked_page", "app_edit"})
 MAX_TURN_TEXT_CHARS = 900
-MAX_MEMORY_VALUE_CHARS = 160
+MAX_MEMORY_VALUE_CHARS = 240
 MIN_MEMORY_CONFIDENCE = 0.62
-PROMOTE_TO_MID_TERM_SCORE = 3.0
-PROMOTE_TO_LONG_TERM_SCORE = 7.0
 MAX_VOLATILE_DIGIT_RUN = 9
 MIN_VOLATILE_HEX_TOKEN = 8
 
@@ -203,6 +215,7 @@ class _BuilderMemoryState(TypedDict, total=False):
     assistant_reply: str | None
     tool_results: list[Any]
     existing: list[UserMemoryEntry]
+    baseline: tuple[UserMemoryEntry, ...] | None
     should_call_model: bool
     raw_json: str
     result: BuilderMemoryResult
@@ -226,8 +239,8 @@ Rules:
 _TURN_MEMORY_SYSTEM_PROMPT = """\
 You are the Builder memory manager for Nullion.
 
-Manage memory for exactly one workspace. You will receive:
-- the current workspace memory entries
+Decide what one completed turn adds to a workspace's memory. You will receive:
+- the facts already saved
 - one completed user/assistant turn
 - compact structured tool-result metadata
 
@@ -239,6 +252,9 @@ Return ONLY valid JSON:
       "value": "concise fact, preference, or environment detail",
       "kind": "fact",
       "content_type": "durable_memory",
+      "applies_to": "later_requests",
+      "source_quote": "exact words from the user message, when the user stated it",
+      "search_words": "related words someone might use to ask about it",
       "confidence": 0.84
     }
   ]
@@ -246,13 +262,21 @@ Return ONLY valid JSON:
 
 Rules:
 - Keep only user facts, preferences, and temporary context that will help future turns in this workspace.
-- Preserve important existing memory unless it is superseded, redundant, or too specific.
-- Prefer fewer entries. Follow the supplied per-category limits.
-- Use kind "preference" for long-term memory, "environment_fact" for mid-term memory, and "fact" for short-term memory.
-- Existing memory includes use_count, use_score, and last_used_at; preserve repeatedly recalled memory unless it is superseded.
-- Each value must be 160 characters or less.
+- Return only facts that are new or changed, at most 4. Facts you do not return stay saved exactly as they are.
+- When the user's words make a saved fact outdated, return the new fact as durable_memory with the exact key and kind of
+  the outdated one and a source_quote, however different the wording is. Never return a saved fact that did not change.
+- When a page or place worked for the user's request and would help next time, save it with content_type
+  "worked_page" and "page_url" set to the exact URL from the tool results.
+- Use kind "preference" only for how the user wants things done, including consent and safety. Use "fact" for things about
+  the user, such as where they live or work, and "environment_fact" for their setup. How long it stays does not change the kind.
+- A saved fact with kept_until ends on that day. When the user corrects it for the same period, use temporary_memory with
+  the same key. Otherwise use durable_memory.
+- search_words: 3 to 8 single words in the user's language with a similar meaning or the same topic, not already in the value.
+- Each value must be 240 characters or less.
 - Use kind "preference", "fact", or "environment_fact".
 - Use durable_memory for lasting preferences, including consent and safety preferences.
+- Set applies_to to "this_request" for how to handle the current request only, such as a limit on what to send, change,
+  book or delete while doing it. A lasting preference needs the user to state it for later requests too.
 - Use temporary_memory for context stated by the user that has future value for a limited period.
   Use kind fact when useful for up to a week, such as a selected document, an upcoming deadline, or a decision for this week.
   Use kind environment_fact when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
@@ -260,7 +284,7 @@ Rules:
   Do not use temporary_memory for a one-off answer, unselected option, or tool or assistant output.
 - Set content_type to "task_observation" for transient task status, one-off command outputs, generated artifact/report findings, delivery/output quality, raw logs, or conversation history.
 - Set content_type to "secret_or_token" for secrets or tokens.
-- Only durable_memory and temporary_memory entries will be stored.
+- Only durable_memory, temporary_memory and worked_page entries will be stored.
 - Do not save product bug reports or regression guardrails about how tools should format, retry, attach, filter, search, route, or display results. Those are task_observation unless the user states a personal style, safety, or consent preference.
 - Do not add facts not supported by the provided turn or existing memory.
 - Do not rely on English trigger words; judge memory only from the full turn evidence.
@@ -276,20 +300,31 @@ Return ONLY valid JSON:
     {
       "key": "stable_snake_case_key",
       "value": "concise durable fact or preference",
-      "kind": "preference",
+      "kind": "fact",
       "content_type": "durable_memory",
+      "applies_to": "later_requests",
+      "source_quote": "exact words from the user message",
+      "search_words": "related words someone might use to ask about it",
       "confidence": 0.91
     }
   ]
 }
 
 Rules:
-- Use only the current turn evidence. Do not preserve or rewrite old memory here.
+- Use only the current turn evidence. saved_facts are the facts already saved. When the user's words make one of them
+  outdated, return the new fact as durable_memory with the exact key and kind of the outdated one, however different the
+  wording is. Never return a saved fact that did not change.
+- search_words: 3 to 8 single words in the user's language with a similar meaning or the same topic, not already in the value.
 - Include durable preferences and time-limited context the user states that should help later turns.
 - Explicit user requests about future assistant style, such as response tone, emoji use, formatting,
   structure, length, urgency markers, or scan-friendly layout, are durable preferences.
-- Use kind "preference" for long-term user preferences, "environment_fact" for mid-term workspace/environment context, and "fact" for short-term context.
+- Use kind "preference" only for how the user wants things done, including consent and safety. Use "fact" for things about
+  the user, such as where they live or work, and "environment_fact" for their setup. How long it stays does not change the kind.
+- A saved fact with kept_until ends on that day. When the user corrects it for the same period, use temporary_memory with
+  the same key. Otherwise use durable_memory.
 - Use durable_memory for lasting preferences, including consent and safety preferences.
+- Set applies_to to "this_request" for how to handle the current request only, such as a limit on what to send, change,
+  book or delete while doing it. A lasting preference needs the user to state it for later requests too.
 - Use temporary_memory for context stated by the user that has future value for a limited period.
   Use kind fact when useful for up to a week, such as a selected document, an upcoming deadline, or a decision for this week.
   Use kind environment_fact when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
@@ -312,7 +347,7 @@ def manage_turn_memory(
     assistant_reply: str | None,
     tool_results: list[Any] | tuple[Any, ...] | None = None,
 ) -> BuilderMemoryResult:
-    """Let Builder rewrite one workspace's memory after a completed turn."""
+    """Save what one completed turn adds. Facts the model does not return stay saved."""
     try:
         final_state = _compiled_builder_memory_graph().invoke(
             {
@@ -332,6 +367,16 @@ def manage_turn_memory(
         return BuilderMemoryResult(skipped="failed")
 
 
+def memory_write_baseline(store, owner):
+    """Take an owner-only snapshot before queueing. Never put hidden entries in a prompt."""
+    entries = getattr(store, "list_user_memory_entries", None)
+    if not callable(entries):
+        return None
+    # RuntimeStore replaces memory records on mutation. Keep references to
+    # the observed versions without duplicating every value in the queue.
+    return tuple(entry for entry in entries() if entry.owner == owner)
+
+
 def capture_turn_memory_claims(
     runtime,
     model_client,
@@ -339,12 +384,18 @@ def capture_turn_memory_claims(
     owner: str,
     user_message: str,
     assistant_reply: str | None,
+    baseline: tuple[UserMemoryEntry, ...] | None = None,
+    admitted_at: datetime | None = None,
 ) -> BuilderMemoryResult:
     """Capture explicit memory claims from the current turn only."""
     try:
         store = getattr(runtime, "store", None)
         if store is None or model_client is None or not str(owner or "").strip():
             return BuilderMemoryResult(skipped="missing_context")
+        admitted_at = admitted_at or datetime.now(UTC)
+        existing = baseline if baseline is not None else memory_write_baseline(store, owner)
+        if existing is None:
+            existing = _entries_for_owner(store, owner)
         user_content = json.dumps(
             {
                 "workspace_owner": owner,
@@ -352,12 +403,13 @@ def capture_turn_memory_claims(
                     "user_message": _trim_text(user_message or "", MAX_TURN_TEXT_CHARS),
                     "assistant_reply": _trim_text(assistant_reply or "", MAX_TURN_TEXT_CHARS),
                 },
+                "saved_facts": _memory_payload(existing, query=str(user_message or "")),
                 "limits": {
-                    "max_entries": 4,
+                    "max_entries": MAX_TURN_FACTS,
                     "max_value_chars": MAX_MEMORY_VALUE_CHARS,
                 },
             },
-            ensure_ascii=True,
+            ensure_ascii=False,
             sort_keys=True,
         )
         response = model_client.create(
@@ -366,59 +418,33 @@ def capture_turn_memory_claims(
                 {"role": "user", "content": [{"type": "text", "text": user_content}]},
             ],
             tools=[],
-            max_tokens=500,
+            max_tokens=MAX_SAVING_REPLY_TOKENS,
         )
         policy = MemoryPolicy(long_term_limit=4, mid_term_limit=4, short_term_limit=4)
         parsed_entries = _parse_turn_memory_entries(_extract_text(response), policy=policy, user_message=user_message)[:4]
         if not parsed_entries:
             return BuilderMemoryResult(skipped="empty")
-        existing = _entries_for_owner(store, owner)
-        now = datetime.now(UTC)
+        store = _memory_edit_store(runtime, existing)
+        written = 0
         for item in parsed_entries:
-            store.add_user_memory_entry(
-                _replacement_memory_entry(owner=owner, item=item, existing=existing, now=now)
-            )
-        _checkpoint_runtime(runtime)
-        return BuilderMemoryResult(written=len(parsed_entries))
+            entry, obsolete = _replacement_memory_entry(owner=owner, item=item, existing=existing, now=admitted_at)
+            # Saying it again confirms it, so its date is refreshed.
+            if entry != store.get_user_memory_entry(entry.entry_id):
+                for copy in obsolete:
+                    _remove_memory_entry(store, copy.entry_id)
+                store.add_user_memory_entry(entry)
+                written += 1
+        if written:
+            return _commit_memory_edit(runtime, existing, store, BuilderMemoryResult(written=written), ordered=True)
+        return BuilderMemoryResult()
     except Exception as exc:
         logger.debug("builder_memory: explicit turn memory capture failed: %s", exc)
         return BuilderMemoryResult(skipped="failed")
 
 
-def capture_turn_memory_claims_verified(
-    runtime,
-    model_client,
-    *,
-    owner: str,
-    user_message: str,
-    assistant_reply: str | None,
-) -> BuilderMemoryResult:
-    """Capture durable turn memory, then fall back to the full memory graph if empty.
-
-    The first pass is a narrow structured extraction. If that pass returns no
-    durable entry, the full Builder memory graph gets one off-path chance to
-    reconcile the turn against existing memory before we give up.
-    """
-    result = capture_turn_memory_claims(
-        runtime,
-        model_client,
-        owner=owner,
-        user_message=user_message,
-        assistant_reply=assistant_reply,
-    )
-    if result.written or result.skipped != "empty":
-        return result
-    managed = manage_turn_memory(
-        runtime,
-        model_client,
-        owner=owner,
-        user_message=user_message,
-        assistant_reply=assistant_reply,
-        tool_results=[],
-    )
-    if managed.written or managed.skipped is None:
-        return managed
-    return result
+def _shown_in_prompts(entry: UserMemoryEntry, now: datetime) -> bool:
+    return not entry.calendar_provider and not memory_has_expired(entry, now) and (
+        entry.expires_at is not None or is_durable_memory_entry(entry))
 
 
 def record_turn_memory_capture_event(
@@ -459,6 +485,13 @@ def record_turn_memory_capture_event(
         event["error"] = str(error)
     try:
         store.add_conversation_event(event)
+        from nullion.runtime import PersistentRuntime
+        if (isinstance(runtime, PersistentRuntime)
+                and runtime.checkpoint_path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}):
+            from nullion.runtime_receipts import checkpoint_runtime_receipts
+
+            checkpoint_runtime_receipts(runtime, conversation_events=(event,))
+            return
         checkpoint = getattr(runtime, "checkpoint", None)
         if callable(checkpoint):
             checkpoint()
@@ -474,7 +507,7 @@ def _memory_precheck_node(state: _BuilderMemoryState) -> dict[str, object]:
     if store is None or model_client is None or not owner:
         return {"should_call_model": False, "result": BuilderMemoryResult(skipped="missing_context")}
     existing = _entries_for_owner(store, owner)
-    return {"existing": existing, "should_call_model": True}
+    return {"existing": existing, "baseline": memory_write_baseline(store, owner), "should_call_model": True}
 
 
 def _memory_route_after_precheck(state: _BuilderMemoryState) -> str:
@@ -483,25 +516,21 @@ def _memory_route_after_precheck(state: _BuilderMemoryState) -> str:
 
 def _memory_model_node(state: _BuilderMemoryState) -> dict[str, object]:
     existing = list(state.get("existing") or [])
-    policy = memory_policy_from_env()
     user_content = json.dumps(
         {
             "workspace_owner": state.get("owner") or "",
             "limits": {
-                "max_entries": policy.total_limit,
-                "long_term_memory": policy.long_term_limit,
-                "mid_term_memory": policy.mid_term_limit,
-                "short_term_memory": policy.short_term_limit,
+                "max_entries": MAX_TURN_FACTS,
                 "max_value_chars": MAX_MEMORY_VALUE_CHARS,
             },
-            "existing_memory": _memory_payload(existing, policy=policy),
+            "existing_memory": _memory_payload(existing, query=str(state.get("user_message") or "")),
             "turn": {
                 "user_message": _trim_text(state.get("user_message") or "", MAX_TURN_TEXT_CHARS),
                 "assistant_reply": _trim_text(state.get("assistant_reply") or "", MAX_TURN_TEXT_CHARS),
                 "tool_results": _tool_result_payload(state.get("tool_results") or []),
             },
         },
-        ensure_ascii=True,
+        ensure_ascii=False,
         sort_keys=True,
     )
     try:
@@ -511,7 +540,7 @@ def _memory_model_node(state: _BuilderMemoryState) -> dict[str, object]:
                 {"role": "user", "content": [{"type": "text", "text": user_content}]},
             ],
             tools=[],
-            max_tokens=900,
+            max_tokens=MAX_SAVING_REPLY_TOKENS,
         )
     except Exception as exc:
         logger.debug("builder_memory: model call failed: %s", exc)
@@ -521,38 +550,150 @@ def _memory_model_node(state: _BuilderMemoryState) -> dict[str, object]:
 
 def _memory_write_node(state: _BuilderMemoryState) -> dict[str, object]:
     runtime = state["runtime"]
-    store = runtime.store
     owner = str(state.get("owner") or "").strip()
     existing = list(state.get("existing") or [])
+    store = _memory_edit_store(runtime, existing)
     policy = memory_policy_from_env()
     parsed_entries = _parse_turn_memory_entries(
         state.get("raw_json") or "", policy=policy, user_message=state.get("user_message") or "",
-    )
-    if existing and not parsed_entries:
-        if smart_cleanup_enabled():
-            result = smart_cleanup_owner_memory(store, owner, policy=policy)
-            if result.removed:
-                _checkpoint_runtime(runtime)
-                return {"result": result}
-        return {"result": BuilderMemoryResult(skipped="empty_rewrite")}
+        page_urls=_opened_page_urls(state.get("tool_results") or []),
+    )[:MAX_TURN_FACTS]
+    # The user asked to save these in this same turn. That text stands.
+    requested = _keys_saved_on_request(state.get("tool_results") or [])
+    parsed_entries = [item for item in parsed_entries if _normalize_memory_key(str(item["key"])) not in requested]
+    if not parsed_entries:
+        return {"result": BuilderMemoryResult(skipped="empty")}
     now = datetime.now(UTC)
-    replacement_entries = [
-        _replacement_memory_entry(owner=owner, item=item, existing=existing, now=now)
-        for item in parsed_entries[:policy.total_limit]
-    ]
-    protected = {entry.entry_id: entry for entry in _entries_for_owner(store, owner)
-                 if entry.source == "explicit_memory_tool" and entry.kind is UserMemoryKind.PREFERENCE}
-    replacement_entries = [entry for entry in replacement_entries if entry.entry_id not in protected]
-    replacement_entries.extend(protected.values())
-    durable_rewrite = any(not item.get("temporary") for item in parsed_entries)
-    removed = _replace_owner_memory(store, owner, replacement_entries) if durable_rewrite else 0
-    for entry in replacement_entries:
+    saved = {entry.entry_id: entry for entry in _entries_for_owner(store, owner)}
+    written, full, cleaned = 0, False, 0
+    for item in parsed_entries:
+        entry, obsolete = _replacement_memory_entry(owner=owner, item=item, existing=existing, now=now)
+        current = saved.get(entry.entry_id)
+        if current is not None and _same_fact(current, entry) and not obsolete:
+            continue
+        if current is None and _memory_kind_is_full(saved.values(), entry.kind, policy=policy, now=now):
+            # Saving never removes another fact unless the user turned on cleanup.
+            if smart_cleanup_enabled():
+                cleaned += smart_cleanup_owner_memory(store, owner, policy=policy).removed
+                saved = {row.entry_id: row for row in _entries_for_owner(store, owner)}
+            if _memory_kind_is_full(saved.values(), entry.kind, policy=policy, now=now):
+                full = True
+                continue
+        for copy in obsolete:
+            _remove_memory_entry(store, copy.entry_id)
+            saved.pop(copy.entry_id, None)
         store.add_user_memory_entry(entry)
-    cleanup_removed = 0
-    if smart_cleanup_enabled() and _owner_memory_exceeds_limit(store, owner, policy=policy):
-        cleanup_removed = smart_cleanup_owner_memory(store, owner, policy=policy).removed
-    _checkpoint_runtime(runtime)
-    return {"result": BuilderMemoryResult(written=len(replacement_entries), removed=removed + cleanup_removed)}
+        saved[entry.entry_id] = entry
+        written += 1
+    if not written and not cleaned:
+        return {"result": BuilderMemoryResult(skipped="memory_full" if full else "unchanged")}
+    result = BuilderMemoryResult(written=written, removed=cleaned)
+    return {"result": _commit_memory_edit(runtime, state.get("baseline"), store, result)}
+
+
+def _keys_saved_on_request(tool_results: list[Any]) -> frozenset[str]:
+    outputs = (getattr(result, "output", None) for result in tool_results
+               if getattr(result, "tool_name", "") == "memory_save")
+    return frozenset(str(output.get("key")) for output in outputs
+                     if isinstance(output, Mapping) and output.get("persisted") is True)
+
+
+def _same_fact(current: UserMemoryEntry, entry: UserMemoryEntry) -> bool:
+    return (current.value, current.kind, current.expires_at is None) == (entry.value, entry.kind, entry.expires_at is None)
+
+
+def _memory_kind_is_full(entries, kind: UserMemoryKind, *, policy: MemoryPolicy, now: datetime) -> bool:
+    return sum(effective_memory_kind(entry, now) is kind for entry in entries) >= policy.limit_for_kind(kind)
+
+
+def _opened_page_urls(tool_results: list[Any]) -> frozenset[str]:
+    """Pages a completed read really opened and whose exact address is safe to save."""
+    from nullion.tools import normalize_tool_status
+
+    pages: set[str] = set()
+    for result in tool_results:
+        name, output = getattr(result, "tool_name", ""), getattr(result, "output", None)
+        if (normalize_tool_status(getattr(result, "status", None)) != "completed" or getattr(result, "error", None)
+                or not isinstance(output, Mapping)):
+            continue
+        if name == "web_fetch":
+            found = []
+            if not _refused_by_the_site(output):
+                found = [output.get("final_url") or output.get("url")]
+        elif name.startswith("browser_"):
+            # Links listed on a page were seen, not opened, so nested links are not read.
+            rows = [output, *(row for row in output.get("pages") or () if isinstance(row, Mapping))]
+            found = [row.get("page_url") or row.get("url") for row in rows
+                     if not _refused_by_the_site(row) and not row.get("error") and row.get("ok") is not False and row.get("executed") is not False]
+        else:
+            continue
+        for url in found:
+            if isinstance(url, str) and _page_can_be_saved(url):
+                pages.add(url)
+    return frozenset(pages)
+
+
+def _refused_by_the_site(row: Mapping) -> bool:
+    return any(isinstance(row.get(name), int) and row[name] >= 400 for name in ("status_code", "http_status"))
+
+
+_PRIVATE_PARAMETER_PARTS = frozenset({
+    "sid", "sess", "session", "sessionid", "jsessionid", "phpsessid", "token", "auth", "key", "apikey", "code", "sig",
+    "signature", "ticket", "nonce", "otp", "password", "pwd", "secret", "jwt", "email", "mail", "phone", "tel",
+    "user", "username", "userid", "uid", "account", "customer", "member", "invite"})
+_LOCAL_HOST_ENDINGS = (".localhost", ".local", ".internal", ".intranet", ".lan", ".home", ".corp", ".home.arpa")
+
+
+def _looks_like_a_token(value: str) -> bool:
+    """Long and random. An 11-character video id or a page name is not."""
+    return any(len(part) > 40 or len(part) >= 16 and any(char.isdigit() for char in part)
+               and any(char.isalpha() for char in part) for part in re.split(r"[-_.~+ ]", value)) or (
+        len(value) > 40 and not _reads_like_words(value))
+
+
+def _is_private_value(value: str) -> bool:
+    digits = sum(char.isdigit() for char in value)
+    phone = digits >= 7 and re.fullmatch(r"\+[\d\s().-]+|[\d\s().-]*[\s().-][\d\s().-]*|\d{10,15}", value.strip())
+    # An address or parameters inside a value can carry anything, so they are not looked through.
+    return "@" in value or bool(phone) or _looks_like_a_token(value) or any(mark in value for mark in ("://", "?", "=", "%"))
+
+
+def _public_host(host: str) -> bool:
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." in host and not host.endswith(_LOCAL_HOST_ENDINGS)
+
+
+def _page_can_be_saved(url: str) -> bool:
+    """Whether the exact address holds nothing private. A trimmed address can lead elsewhere, so it is all or nothing."""
+    from urllib.parse import parse_qsl, unquote, urlsplit
+    from nullion.search_coverage import public_source_url, source_authentication_url
+
+    try:
+        parts = urlsplit(url)
+        if (len(url) > 500 or parts.scheme not in {"http", "https"} or not parts.hostname
+                or not _public_host(parts.hostname.rstrip(".").casefold()) or parts.username or parts.password
+                or ";" in parts.path or source_authentication_url(url) or public_source_url(url) is None):
+            return False
+        for name, value in parse_qsl(parts.query, keep_blank_values=True):
+            # authToken and user_id are read the same way.
+            words = re.findall(r"[a-z]+", re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).casefold())
+            if _PRIVATE_PARAMETER_PARTS.intersection(words) or _is_private_value(value) or _looks_like_a_token(name):
+                return False
+        segments = [unquote(segment) for segment in parts.path.split("/")]
+        return not any("@" in part and not part.startswith("@") or _looks_like_a_token(part) for part in segments) and (
+            not _is_private_value(unquote(parts.fragment)))
+    except ValueError:
+        return False
+
+
+def _reads_like_words(segment: str) -> bool:
+    """A long page name such as best-barbers-in-queens-2026 is not a token."""
+    parts = [part for part in re.split(r"[-_.~+ ]", segment) if part]
+    return len(parts) > 1 and max(map(len, parts)) < 25
 
 
 @lru_cache(maxsize=1)
@@ -568,44 +709,22 @@ def _compiled_builder_memory_graph():
     return graph.compile()
 
 
-def compact_memory(runtime, model_client) -> int:
-    """Compact user memory entries via LLM distillation.
-
-    Args:
-        runtime:      A PersistentRuntime whose store has a list_user_memory_entries method.
-        model_client: A model client with a .create(messages, tools, max_tokens) method.
-
-    Returns:
-        Number of entries written back (0 if compaction was skipped or failed).
-    """
-    try:
-        return _compact_memory_inner(runtime, model_client)
-    except Exception as exc:
-        logger.warning("builder_memory: compaction failed silently: %s", exc)
+def compact_memory(runtime, model_client, *, owner: str) -> int:
+    """Explicit maintenance of one workspace. Ordinary turns already manage their own memory."""
+    if not owner:
         return 0
-
-
-def _compact_memory_inner(runtime, model_client) -> int:
-    store = runtime.store
-    all_entries = store.list_user_memory_entries()
-
-    entries_by_owner: dict[str, list[UserMemoryEntry]] = defaultdict(list)
-    for entry in all_entries:
-        entries_by_owner[entry.owner].append(entry)
-
-    written = 0
-    for owner, owner_entries in entries_by_owner.items():
-        owner_entries = [entry for entry in _entries_for_owner(store, owner) if entry.expires_at is None]
-        if len(owner_entries) < COMPACTION_THRESHOLD:
-            logger.debug(
-                "builder_memory: skipping compaction for %s — %d entries < threshold %d",
-                owner,
-                len(owner_entries),
-                COMPACTION_THRESHOLD,
-            )
-            continue
-        written += _compact_memory_entries(store, owner, owner_entries, model_client)
-    return written
+    try:
+        entries = [row for row in _entries_for_owner(runtime.store, owner) if row.expires_at is None]
+        if len(entries) < COMPACTION_THRESHOLD:
+            return 0
+        store = _memory_edit_store(runtime, entries)
+        written = _compact_memory_entries(store, owner, entries, model_client)
+        if not written:
+            return 0
+        return _commit_memory_edit(runtime, entries, store, BuilderMemoryResult(written=written), atomic=True).written
+    except Exception:
+        logger.warning("Memory compaction could not be committed", exc_info=True)
+        return 0
 
 
 def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry], model_client) -> int:
@@ -614,7 +733,7 @@ def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry
     sorted_entries = sorted(all_entries, key=_memory_survival_sort_key, reverse=True)
     recent_entries = sorted_entries[:RECENT_WINDOW_ENTRIES]
     candidate_entries = [entry for entry in sorted_entries[RECENT_WINDOW_ENTRIES:]
-                         if not (entry.source == "explicit_memory_tool" and entry.kind is UserMemoryKind.PREFERENCE)]
+                         if entry.source not in USER_OWNED_SOURCES]
 
     if not candidate_entries:
         return 0
@@ -629,25 +748,14 @@ def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry
         + json.dumps(payload, indent=2)
     )
 
-    try:
-        response = model_client.create(
-            messages=[
-                {"role": "user", "content": [{"type": "text", "text": user_content}]},
-            ],
-            tools=[],
-            max_tokens=1024,
-            system=_COMPACTION_SYSTEM_PROMPT,
-        )
-    except TypeError:
-        # Fallback: some model clients don't accept a system kwarg
-        response = model_client.create(
-            messages=[
-                {"role": "system", "content": [{"type": "text", "text": _COMPACTION_SYSTEM_PROMPT}]},
-                {"role": "user", "content": [{"type": "text", "text": user_content}]},
-            ],
-            tools=[],
-            max_tokens=1024,
-        )
+    response = model_client.create(
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": _COMPACTION_SYSTEM_PROMPT}]},
+            {"role": "user", "content": [{"type": "text", "text": user_content}]},
+        ],
+        tools=[],
+        max_tokens=1024,
+    )
 
     raw_text = _extract_text(response)
     compacted = _parse_compacted_entries(raw_text)
@@ -655,9 +763,9 @@ def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry
         logger.warning("builder_memory: LLM returned no compacted entries — skipping write-back")
         return 0
 
-    # Write compacted entries FIRST, then remove old ones.
-    # This ordering is crash-safe: if the process dies mid-compaction we end up
-    # with duplicates (recoverable) rather than data loss.
+    # SQLite stages all replacements and removals, committing them together.
+    if not all(str(item.get("value") or "").strip() for item in compacted):
+        return 0
     now = datetime.now(UTC)
     written = 0
     for item in compacted:
@@ -674,18 +782,11 @@ def _compact_memory_entries(store, owner: str, all_entries: list[UserMemoryEntry
             created_at=now,
             updated_at=now,
         )
-        try:
-            store.add_user_memory_entry(entry)
-            written += 1
-        except Exception as exc:
-            logger.warning("builder_memory: failed to write compacted entry %r: %s", item.get("key"), exc)
+        store.add_user_memory_entry(entry)
+        written += 1
 
-    # Only remove originals after all compacted replacements are safely written.
     for entry in candidate_entries:
-        try:
-            _remove_memory_entry(store, entry.entry_id)
-        except Exception as exc:
-            logger.warning("builder_memory: failed to remove old entry %s: %s", entry.entry_id, exc)
+        _remove_memory_entry(store, entry.entry_id)
 
     logger.info(
         "builder_memory: compacted %d entries → %d (kept %d recent raw)",
@@ -707,38 +808,7 @@ def _extract_text(response: dict) -> str:
 
 
 def _parse_compacted_entries(raw: str) -> list[dict]:
-    """Extract a JSON array from the LLM response, tolerating markdown fences."""
-    if not raw:
-        return []
-    # Strip optional markdown code fences
-    text = raw
-    if "```" in text:
-        lines = text.splitlines()
-        inner = []
-        inside = False
-        for line in lines:
-            if line.strip().startswith("```"):
-                inside = not inside
-                continue
-            if inside:
-                inner.append(line)
-        text = "\n".join(inner).strip()
-
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        # Try to extract a [...] block
-        start = text.find("[")
-        end = text.rfind("]")
-        if start == -1 or end == -1:
-            return []
-        try:
-            parsed = json.loads(text[start : end + 1])
-        except (json.JSONDecodeError, ValueError):
-            return []
-
-    if not isinstance(parsed, list):
-        return []
+    parsed = parse_model_json(raw, container=list) or []
     return [item for item in parsed if isinstance(item, dict)]
 
 
@@ -816,27 +886,16 @@ def smart_cleanup_owner_memory(
                 target = max(0, limit - 1)
         keep_ids = {
             entry.entry_id
-            for entry in sorted(candidates, key=_memory_survival_sort_key, reverse=True)[:target]
+            for entry in sorted(candidates, key=_memory_recency_sort_key, reverse=True)[:target]
         }
         keep_ids.update(entry.entry_id for entry in candidates
-                        if entry.source == "explicit_memory_tool" and entry.kind is UserMemoryKind.PREFERENCE)
+                        if entry.source in USER_OWNED_SOURCES)
         for entry in candidates:
             if entry.entry_id in keep_ids:
                 continue
             if _remove_memory_entry(store, entry.entry_id):
                 removed += 1
     return BuilderMemoryResult(removed=removed, skipped=None if removed else "nothing_to_clean")
-
-
-def _owner_memory_exceeds_limit(store, owner: str, *, policy: MemoryPolicy) -> bool:
-    entries = _entries_for_owner(store, owner)
-    now = datetime.now(UTC)
-    for kind in (UserMemoryKind.PREFERENCE, UserMemoryKind.ENVIRONMENT_FACT, UserMemoryKind.FACT):
-        limit = policy.limit_for_kind(kind)
-        count = sum(1 for entry in entries if effective_memory_kind(entry, now) is kind)
-        if count > limit:
-            return True
-    return False
 
 
 def memory_policy_from_env(environ: Mapping[str, str] | None = None) -> MemoryPolicy:
@@ -879,32 +938,28 @@ def _memory_limit_from_env(
     return max(0, min(value, MAX_CONFIGURED_MEMORY_LIMIT))
 
 
-def _memory_payload(entries: list[UserMemoryEntry], *, policy: MemoryPolicy | None = None) -> list[dict[str, str]]:
-    policy = policy or memory_policy_from_env()
-    durable_entries = [entry for entry in entries if entry.expires_at is None]
-    payload = [
-        {
-            "key": entry.key,
-            "value": _trim_text(entry.value, MAX_MEMORY_VALUE_CHARS),
-            "kind": entry.kind.value,
-            "use_count": str(int(getattr(entry, "use_count", 0) or 0)),
-            "use_score": f"{float(getattr(entry, 'use_score', 0.0) or 0.0):.2f}",
-            "last_used_at": _dt_for_payload(getattr(entry, "last_used_at", None)),
-        }
-        for entry in select_memory_entries_for_prompt(durable_entries, policy=policy, limit_multiplier=2)
-    ]
-    text = json.dumps(payload, ensure_ascii=True, sort_keys=True)
-    if len(text) <= MAX_MEMORY_CONTEXT_CHARS:
-        return payload
-    trimmed: list[dict[str, str]] = []
+def _memory_payload(entries: list[UserMemoryEntry], *, query: str = "") -> list[dict[str, str]]:
+    """Show saved facts so the model can reuse a key. Facts that match the turn come first."""
+    from nullion.memory_recall import matching_facts
+
+    now = datetime.now(UTC)
+    durable = [entry for entry in entries if _shown_in_prompts(entry, now)
+               and (entry.expires_at is None or entry.source in USER_WRITTEN_SOURCES)]
+    first = matching_facts(durable, query, limit=20)
+    chosen = {entry.entry_id for entry in first}
+    ordered = [*first, *sorted((entry for entry in durable if entry.entry_id not in chosen),
+                               key=_memory_recency_sort_key, reverse=True)]
+    payload: list[dict[str, str]] = []
     budget = MAX_MEMORY_CONTEXT_CHARS
-    for item in payload:
-        approx = len(json.dumps(item, ensure_ascii=True, sort_keys=True))
-        if trimmed and budget - approx <= 0:
+    for entry in ordered:
+        item = {"key": entry.key, "value": _trim_text(entry.value, MAX_MEMORY_VALUE_CHARS), "kind": entry.kind.value}
+        if entry.expires_at is not None:
+            item["kept_until"] = entry.expires_at.astimezone(user_time_zone()).date().isoformat()
+        budget -= len(json.dumps(item, ensure_ascii=False))
+        if payload and budget < 0:
             break
-        trimmed.append(item)
-        budget -= approx
-    return trimmed
+        payload.append(item)
+    return payload
 
 
 def select_memory_entries_for_prompt(
@@ -962,7 +1017,7 @@ def _memory_query_scores(entries: list[UserMemoryEntry], query: str | None) -> d
 def is_durable_memory_entry(entry: UserMemoryEntry) -> bool:
     if entry.expires_at is not None:
         return False
-    if entry.source == "explicit_memory_tool" and entry.kind is UserMemoryKind.PREFERENCE:
+    if entry.source in _GROUNDED_SOURCES or entry.source in USER_OWNED_SOURCES:
         return True
     return _is_structurally_durable_memory(
         str(getattr(entry, "key", "") or ""),
@@ -1013,21 +1068,13 @@ def reinforce_memory_entries(store, entries: list[UserMemoryEntry]) -> int:
     for entry in entries:
         if entry.expires_at is not None:
             continue
-        next_score = min(
-            MAX_MEMORY_USE_SCORE,
-            float(getattr(entry, "use_score", 0.0) or 0.0) + MEMORY_RECALL_SCORE_INCREMENT,
-        )
-        reinforced = UserMemoryEntry(
-            entry_id=entry.entry_id,
-            owner=entry.owner,
-            kind=_promoted_memory_kind(entry.kind, next_score),
-            key=entry.key,
-            value=entry.value,
-            source=entry.source,
-            created_at=entry.created_at,
-            updated_at=entry.updated_at,
+        # Use does not change what kind of fact this is, so it cannot join the
+        # always included preferences just by being looked up often.
+        reinforced = replace(
+            entry,
             use_count=int(getattr(entry, "use_count", 0) or 0) + 1,
-            use_score=next_score,
+            use_score=min(MAX_MEMORY_USE_SCORE,
+                          float(getattr(entry, "use_score", 0.0) or 0.0) + MEMORY_RECALL_SCORE_INCREMENT),
             last_used_at=now,
         )
         try:
@@ -1042,6 +1089,12 @@ def reinforce_memory_entries(store, entries: list[UserMemoryEntry]) -> int:
     return written
 
 
+def _memory_recency_sort_key(entry: UserMemoryEntry) -> tuple[datetime, float, str]:
+    dates = [value if value.tzinfo else value.replace(tzinfo=UTC)  # Older rows can lack a time zone.
+             for value in (entry.last_used_at, entry.updated_at, entry.created_at) if value]
+    return max(dates, default=datetime.min.replace(tzinfo=UTC)), float(entry.use_score or 0.0), entry.entry_id
+
+
 def _memory_survival_sort_key(entry: UserMemoryEntry) -> tuple[float, datetime, datetime, str]:
     score = float(getattr(entry, "use_score", 0.0) or 0.0)
     def utc(value):
@@ -1051,15 +1104,6 @@ def _memory_survival_sort_key(entry: UserMemoryEntry) -> tuple[float, datetime, 
     last_used = utc(getattr(entry, "last_used_at", None))
     updated = utc(entry.updated_at or entry.created_at)
     return (score, last_used, updated, entry.entry_id)
-
-
-def _promoted_memory_kind(kind: UserMemoryKind, score: float) -> UserMemoryKind:
-    kind_value = _memory_kind_value(kind)
-    if kind_value == UserMemoryKind.FACT.value and score >= PROMOTE_TO_MID_TERM_SCORE:
-        return UserMemoryKind.ENVIRONMENT_FACT
-    if kind_value == UserMemoryKind.ENVIRONMENT_FACT.value and score >= PROMOTE_TO_LONG_TERM_SCORE:
-        return UserMemoryKind.PREFERENCE
-    return kind
 
 
 def _tool_result_payload(tool_results: list[Any]) -> list[dict[str, str]]:
@@ -1087,9 +1131,10 @@ def _tool_result_payload(tool_results: list[Any]) -> list[dict[str, str]]:
 
 def _parse_turn_memory_entries(
     raw: str, *, policy: MemoryPolicy | None = None, user_message: str = "",
+    page_urls: frozenset[str] = frozenset(),
 ) -> list[dict[str, object]]:
     policy = policy or memory_policy_from_env()
-    data = _parse_json_object(raw)
+    data = parse_model_json(raw, container=dict) or {}
     entries = data.get("entries") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         return []
@@ -1114,6 +1159,10 @@ def _parse_turn_memory_entries(
         except ValueError:
             kind = UserMemoryKind.FACT
         content_type = str(item.get("content_type") or "").strip().lower()
+        # A page that worked for this request is saved because it helps later ones.
+        if str(item.get("applies_to") or "").strip().lower() == "this_request" and content_type != "worked_page":
+            continue
+        grounded = ""
         if content_type == "temporary_memory":
             quote = " ".join(str(item.get("source_quote") or "").split())
             if (
@@ -1122,13 +1171,36 @@ def _parse_turn_memory_entries(
                 or _SECRET_OR_TOKEN_RE.search(f"{key} {quote}")
             ):
                 continue
-        elif content_type not in {"", "durable_memory"} or not _is_structurally_durable_memory(key, value):
+        elif content_type == "worked_page":
+            page_url = str(item.get("page_url") or "").strip()
+            if page_url not in page_urls or _SECRET_OR_TOKEN_RE.search(f"{key} {value} {page_url}"):
+                continue
+            grounded = "builder_memory:worked_page"
+            label = " ".join(word for word in value.split() if "://" not in word).strip(" :")
+            value = f"{label}: {page_url}"
+        elif content_type not in {"", "durable_memory"}:
             continue
+        else:
+            quote = " ".join(str(item.get("source_quote") or "").split())
+            said = (len(quote) >= 8 and quote in " ".join(user_message.split())
+                    and not _SECRET_OR_TOKEN_RE.search(f"{key} {value} {quote}")
+                    and _is_structurally_durable_memory(key, quote, stated=True))
+            stated = said and _value_comes_from_quote(value, quote)
+            if stated and _is_structurally_durable_memory(key, value, stated=True):
+                grounded = STATED_SOURCE
+            elif not _is_structurally_durable_memory(key, value):
+                continue
         if per_kind_seen[kind] >= policy.limit_for_kind(kind):
             continue
         entry = {"key": key, "value": value, "kind": kind}
         if content_type == "temporary_memory":
             entry["temporary"] = True
+        if grounded:
+            entry["source"] = grounded
+        if content_type == "temporary_memory" or content_type in {"", "durable_memory"} and said:
+            entry["quote"] = quote
+        if search_words := _clean_search_words(item.get("search_words"), value):
+            entry["search_words"] = search_words
         normalized.append(entry)
         seen_keys.add(key)
         per_kind_seen[kind] += 1
@@ -1137,7 +1209,37 @@ def _parse_turn_memory_entries(
     return normalized
 
 
-def _is_structurally_durable_memory(key: str, value: str) -> bool:
+def _value_comes_from_quote(value: str, quote: str) -> bool:
+    """Most words of the value must be the user's own."""
+    from nullion.recall_text import search_tokens
+
+    words = set(search_tokens(value))
+    return bool(words) and len(words & set(search_tokens(quote))) >= len(words) * 0.6
+
+
+def _shares_a_word(value: str, quote: str) -> bool:
+    from nullion.recall_text import search_tokens
+
+    return any(len(word) > 3 or not word.isascii() for word in set(search_tokens(value)) & set(search_tokens(quote)))
+
+
+def _clean_search_words(raw: object, value: str) -> str:
+    from nullion.recall_text import search_tokens
+
+    text = " ".join(str(word) for word in raw) if isinstance(raw, (list, tuple)) else str(raw or "")
+    if _SECRET_OR_TOKEN_RE.search(text):
+        return ""
+    known, kept, size = set(search_tokens(value)), [], 0
+    for word in dict.fromkeys(text.replace(",", " ").split()):
+        size += len(word) + 1
+        if size > MAX_SEARCH_WORDS_CHARS:
+            break
+        if word.casefold() not in known:
+            kept.append(word)
+    return " ".join(kept)
+
+
+def _is_structurally_durable_memory(key: str, value: str, *, stated: bool = False) -> bool:
     """Reject model-proposed memory that is shaped like runtime state.
 
     This is a post-model structured-output validator. It does not route or
@@ -1147,6 +1249,9 @@ def _is_structurally_durable_memory(key: str, value: str) -> bool:
     key_parts = [part for part in _normalize_memory_key(key).split("_") if part]
     if key_parts and key_parts[-1] == "id":
         return False
+    if stated:
+        # The user's own words are evidence. Only machine-shaped values are refused below.
+        return not (_has_runtime_shaped_token(value) or _has_cron_expression(value) or _has_iso_datetime(value))
     if any(part in _VOLATILE_MEMORY_KEY_PARTS for part in key_parts):
         return False
     value_parts = [part for part in _normalize_memory_key(value).split("_") if part]
@@ -1193,36 +1298,6 @@ def _has_email_address(value: str) -> bool:
     return bool(_EMAIL_ADDRESS_RE.search(value))
 
 
-def _parse_json_object(raw: str) -> dict[str, object]:
-    text = raw.strip()
-    if not text:
-        return {}
-    if "```" in text:
-        lines = text.splitlines()
-        inside = False
-        kept: list[str] = []
-        for line in lines:
-            if line.strip().startswith("```"):
-                inside = not inside
-                continue
-            if inside:
-                kept.append(line)
-        if kept:
-            text = "\n".join(kept).strip()
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end == -1:
-            return {}
-        try:
-            parsed = json.loads(text[start : end + 1])
-        except (json.JSONDecodeError, ValueError):
-            return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def _normalize_memory_key(value: str) -> str:
     from nullion.memory import _slug_key
 
@@ -1240,57 +1315,55 @@ def _trim_text(value: str, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "..."
 
 
-def _created_at_for_key(entries: list[UserMemoryEntry], key: str, fallback: datetime) -> datetime:
-    for entry in entries:
-        if entry.key == key and entry.created_at is not None:
-            return entry.created_at
-    return fallback
-
-
 def _replacement_memory_entry(
     *,
     owner: str,
     item: dict[str, object],
     existing: list[UserMemoryEntry],
     now: datetime,
-) -> UserMemoryEntry:
+) -> tuple[UserMemoryEntry, tuple[UserMemoryEntry, ...]]:
+    """Return the entry to save, and older copies of the same fact to remove with it."""
     key = _normalize_memory_key(str(item["key"]))
     kind = item["kind"]
     temporary = item.get("temporary") is True
-    key_scope = f"{owner}:temporary" if temporary else owner
-    entry_id = f"{key_scope}:{key}"
-    previous = next((entry for entry in existing if entry.entry_id == entry_id), None)
-    if previous and previous.kind is UserMemoryKind.PREFERENCE:
-        if previous.source == "explicit_memory_tool" or kind is not UserMemoryKind.PREFERENCE:
-            return previous
-    return UserMemoryEntry(
+    quote = str(item.get("quote") or "")
+    place = place_fact(existing, owner=owner, key=key, kind=kind, temporary=temporary, own_words=bool(quote))
+    entry_id, previous = place.entry_id, place.previous
+    if place.protected:
+        return previous, ()
+    source = "builder_memory:temporary" if temporary else str(item.get("source") or "builder_memory:durable")
+    expires_at = temporary_memory_expiry(kind, now) if temporary else None
+    if previous and (previous.source in USER_OWNED_SOURCES or previous.kind is UserMemoryKind.PREFERENCE) and quote:
+        if not _shares_a_word(str(item["value"]), quote):
+            item = {**item, "value": quote}
+        source = STATED_SOURCE
+        if previous.kind is UserMemoryKind.PREFERENCE:
+            # It stays in every question, whatever kind the correction came as.
+            kind = UserMemoryKind.PREFERENCE
+        if temporary and previous.source in USER_WRITTEN_SOURCES:
+            # Same period: the user's end date stays, and so does the user's ownership of it.
+            source, expires_at, temporary = previous.source, previous.expires_at, False
+    if previous and previous.value != item["value"] and not temporary:
+        # The question that found the old fact must find the new one.
+        item = {**item, "search_words": _clean_search_words(
+            f"{item.get('search_words') or ''} {previous.search_words} {previous.value}", str(item["value"]))}
+    entry = UserMemoryEntry(
         entry_id=entry_id,
         owner=owner,
         kind=kind,
         key=key,
         value=str(item["value"]),
-        source="builder_memory:temporary" if temporary else "builder_memory:durable",
-        expires_at=temporary_memory_expiry(kind, now) if temporary else None,
+        source=source,
+        search_words=str(item.get("search_words") or getattr(previous, "search_words", "") or ""),
+        replaced_value="" if temporary else text_replaced_by(str(item["value"]), previous, *place.obsolete),
+        expires_at=expires_at,
         created_at=previous.created_at if previous and previous.created_at is not None else now,
         updated_at=now,
         use_count=int(getattr(previous, "use_count", 0) or 0) if previous else 0,
         use_score=float(getattr(previous, "use_score", 0.0) or 0.0) if previous else 0.0,
         last_used_at=getattr(previous, "last_used_at", None) if previous else None,
     )
-
-
-def _replace_owner_memory(store, owner: str, replacements: list[UserMemoryEntry]) -> int:
-    replacement_ids = {entry.entry_id for entry in replacements}
-    existing = _entries_for_owner(store, owner)
-    removed = 0
-    for entry in existing:
-        if entry.entry_id in replacement_ids or entry.expires_at is not None:
-            continue
-        if _memory_kind_value(entry.kind) == UserMemoryKind.PREFERENCE.value:
-            continue
-        if _remove_memory_entry(store, entry.entry_id):
-            removed += 1
-    return removed
+    return entry, place.obsolete
 
 
 def _remove_memory_entry(store, entry_id: str) -> bool:
@@ -1305,13 +1378,35 @@ def _remove_memory_entry(store, entry_id: str) -> bool:
     return False
 
 
-def _checkpoint_runtime(runtime) -> None:
+def _memory_edit_store(runtime, existing):
+    from nullion.runtime import PersistentRuntime
+    from nullion.runtime_persistence import _is_sqlite_runtime_path
+    from nullion.runtime_store import RuntimeStore
+
+    if not isinstance(runtime, PersistentRuntime) or not _is_sqlite_runtime_path(runtime.checkpoint_path):
+        return runtime.store
+    staged = RuntimeStore()
+    for entry in existing:
+        staged._user_memory_collection_for_kind(entry.kind)[entry.entry_id] = entry
+    return staged
+
+
+def _commit_memory_edit(runtime, existing, store, result, *, ordered=False, atomic=False) -> BuilderMemoryResult:
+    if store is not runtime.store:
+        from nullion.runtime_persistence import commit_builder_memory
+
+        with runtime._checkpoint_lock:
+            written, removed = commit_builder_memory(
+                runtime.store, runtime.checkpoint_path, existing or [], store, ordered=ordered, atomic=atomic)
+        return BuilderMemoryResult(written=written, removed=removed)
     checkpoint = getattr(runtime, "checkpoint", None)
     if callable(checkpoint):
         try:
             checkpoint()
         except Exception:
             logger.debug("builder_memory: checkpoint failed", exc_info=True)
+            return BuilderMemoryResult(skipped="failed")
+    return result
 
 
 __all__ = [

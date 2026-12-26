@@ -1,5 +1,5 @@
 """Search-to-full-read-to-visible-answer through the real Web route/store."""
-from tests.workflow_provider_protocol import workflow_provider_reply
+from tests.workflow_provider_protocol import scope_request_if_hidden, workflow_provider_reply
 from datetime import UTC,datetime
 import json
 import os
@@ -24,6 +24,11 @@ def test_saved_reply_tail_and_citations_can_be_read_after_search_excerpt(tmp_pat
     body='Cedar report\n'+('First section. '*160)+'\nFinal section: Cedar uses house music. Source: https://example.org/cedar'
     runtime.store.add_conversation_event({'conversation_id':'web:old','workspace_id':'workspace_admin','turn_id':'cedar-source',
         'event_type':'conversation.chat_turn','created_at':datetime.now(UTC).isoformat(),'user_message':'Cedar report','assistant_reply':body})
+    runtime.store.add_conversation_event({
+        'conversation_id': 'web:foreign', 'workspace_id': 'workspace_foreign', 'turn_id': 'foreign-source',
+        'event_type': 'conversation.chat_turn', 'created_at': datetime.now(UTC).isoformat(),
+        'user_message': 'house music', 'assistant_reply': 'house music: foreign private report',
+    })
     class Provider:
         step=0
         def create(self,**kw):
@@ -35,12 +40,15 @@ def test_saved_reply_tail_and_citations_can_be_read_after_search_excerpt(tmp_pat
             if 'select_attachment_format' in names:return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'format','name':'select_attachment_format','input':{'extension':None,'confidence':1}}]}
             if 'relationship' in system:return text(json.dumps({'relationship':'separate','effect':'continue','confidence':1,'target_index':None,'target_is_explicit':False}))
             if not names:return text('{}')
+            if (selection := scope_request_if_hidden(kw,'conversation_history','chat_history_search')) is not None:
+                assert self.step==0
+                return selection
             self.step+=1
-            assert 'chat_history_search' in names
-            if self.step==1:return tool({'query':'Cedar report','limit':1})
+            if self.step==1:return tool({'query':'house music','limit':1})
             history=json.dumps(kw['messages'],ensure_ascii=False)
             if self.step==2:
                 assert 'assistant_reply_truncated' in history and 'cedar-source' in history
+                assert 'foreign-source' not in history and 'foreign private report' not in history
                 return tool({'read_turn_id':'cedar-source','start_char':0,'max_chars':6000})
             assert self.step==3 and 'conversation_history_read' in history
             assert 'Final section: Cedar uses house music.' in history and 'https://example.org/cedar' in history
@@ -57,4 +65,7 @@ def test_saved_reply_tail_and_citations_can_be_read_after_search_excerpt(tmp_pat
     rows=runtime.store.list_recent_conversation_events('web:read',event_type='conversation.chat_turn',limit=1)
     results=[r for r in rows[0]['tool_results'] if r['tool_name']=='chat_history_search']
     assert len(results)==2 and results[-1]['output']['result_kind']=='conversation_history_read'
+    match = results[0]['output']['matches'][0]
+    assert match['turn_id'] == 'cedar-source' and match['assistant_reply_truncated']
+    assert 'house music' in match['relevant_reply_excerpt']
     assert results[-1]['output']['matches'][0]['assistant_reply']==body

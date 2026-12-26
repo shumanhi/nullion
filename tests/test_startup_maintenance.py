@@ -248,7 +248,7 @@ def test_scheduler_context_compaction_preserves_matched_cron_for_followup() -> N
 
 
 def test_agent_model_context_never_exposes_partial_cron_message() -> None:
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
 
     long_message = "Here are your scheduled tasks: " + "task details " * 100
     output = _compact_tool_output_for_model_context(
@@ -276,7 +276,7 @@ def test_agent_model_context_never_exposes_partial_cron_message() -> None:
 
 
 def test_agent_model_context_preserves_deep_browser_product_evidence() -> None:
-    from nullion.agent_orchestrator import _compact_tool_output_for_model_context
+    from nullion.agent_turn.context import _compact_tool_output_for_model_context
 
     product_evidence = (
         "Dermaharmony 5% Sulfur and 2% Salicylic Acid Liquid Castile Soap. "

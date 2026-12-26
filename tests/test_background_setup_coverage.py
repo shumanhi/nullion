@@ -1,6 +1,6 @@
 from dataclasses import replace
 import pytest
-from nullion.agent_orchestrator import _CompletionRequirementContractRow as Row
+from nullion.agent_turn.policy import _CompletionRequirementContractRow as Row
 from nullion.tools import ToolResult
 from nullion.workflow_reasoning import accepted_setup_only_contract
 

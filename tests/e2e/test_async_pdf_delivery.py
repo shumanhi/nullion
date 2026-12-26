@@ -25,5 +25,5 @@ async def test_pdf_creation_on_async_host_preserves_text_and_links(tmp_path, con
     assert 'October 28' in visible and 'November 1' in visible and 'USD 398' in visible
     assert '**' not in visible and '# ' not in visible and '| ---' not in visible
     assert link in [a.get_object().get('/A', {}).get('/URI') for p in reader.pages for a in p.get('/Annots', [])]
-    delivery = prepare_reply_for_platform_delivery('Report attached.\nMEDIA:'+str(path), principal_id='operator')
+    delivery = prepare_reply_for_platform_delivery('Report attached.\nMEDIA:'+str(path), principal_id='operator', tool_results=[result])
     assert path in delivery.attachments and delivery.attachments[0].read_bytes() == path.read_bytes()

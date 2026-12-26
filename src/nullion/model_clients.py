@@ -4,18 +4,30 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+from contextvars import ContextVar
+from uuid import NAMESPACE_URL, uuid5
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import tempfile
 import threading
 import time as _time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, ClassVar, Iterator
 
+from tenacity import Retrying, retry_if_exception, stop_after_attempt
+
+from nullion import request_start
+from nullion.credential_store import (
+    MODEL_SETUP_ERRORS, chatgpt_account_id as _extract_chatgpt_account_id, openai_key_error,
+)
+from nullion.health_probes import ModelHealthSource, observe_model_call
 from nullion.http_transport import SharedHttpClient, http_pool_limits
+from nullion.turn_performance import measure_model_usage
 
 try:  # pragma: no cover - import guard
     from openai import OpenAI
@@ -68,21 +80,6 @@ def _extract_jwt_claim(token: str, claim: str) -> str | None:
         padding = (4 - len(payload_b64) % 4) % 4
         payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * padding))
         return payload.get(claim)
-    except Exception:
-        return None
-
-
-def _extract_chatgpt_account_id(token: str) -> str | None:
-    """Extract chatgpt_account_id from a Codex OAuth JWT."""
-    try:
-        parts = token.split(".")
-        if len(parts) < 2:
-            return None
-        payload_b64 = parts[1]
-        padding = (4 - len(payload_b64) % 4) % 4
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * padding))
-        auth_info = payload.get("https://api.openai.com/auth", {})
-        return auth_info.get("chatgpt_account_id")
     except Exception:
         return None
 
@@ -226,17 +223,23 @@ def _codex_tokens_are_usable(tokens: CodexTokenRefresh | None, *, expected_accou
     return expected_account_id is None or account_id == expected_account_id
 
 
-def _shared_codex_token_sources() -> tuple[CodexTokenRefresh, ...]:
-    sources: list[CodexTokenRefresh] = []
-    for candidate in (_load_codex_auth_json_tokens(), _load_persisted_codex_tokens()):
-        if candidate is not None:
-            sources.append(candidate)
-    return tuple(sources)
+def _shared_codex_token_sources(*, own_refresh: bool) -> tuple[CodexTokenRefresh, ...]:
+    """Nullion's saved sign-in, or the Codex app's while Nullion has none of its own.
+
+    Refresh tokens are single-use. Renewing the app's would sign the app out, so
+    only its current access token is ever used, and never its refresh token.
+    """
+    if saved := _load_persisted_codex_tokens():
+        return (saved,)
+    app = None if own_refresh else _load_codex_auth_json_tokens()
+    return (CodexTokenRefresh(app.access_token),) if app is not None and app.access_token else ()
 
 
-def _latest_usable_shared_codex_tokens(current_access_token: str) -> CodexTokenRefresh | None:
+def _latest_usable_shared_codex_tokens(
+    current_access_token: str, *, own_refresh: bool,
+) -> CodexTokenRefresh | None:
     expected_account_id = _extract_chatgpt_account_id(current_access_token) or None
-    for candidate in _shared_codex_token_sources():
+    for candidate in _shared_codex_token_sources(own_refresh=own_refresh):
         if (
             candidate.access_token != current_access_token
             and _codex_tokens_are_usable(candidate, expected_account_id=expected_account_id)
@@ -336,17 +339,18 @@ def _refresh_codex_oauth_with_recovery(
 
     Refresh tokens are commonly single-use.  The inter-process guard plus the
     shared-state reread prevents web, Telegram, and scheduler workers from
-    racing the same token.  External Codex auth and encrypted Nullion storage
-    remain fallback sources, so a stale environment variable cannot pin the
-    runtime to an already-consumed credential.
+    racing the same token.  Encrypted Nullion storage remains a fallback source,
+    so a stale environment variable cannot pin the runtime to an
+    already-consumed credential.
     """
+    own_refresh = any(isinstance(token, str) and token.strip() for token in refresh_tokens)
     expected_account_id = _extract_chatgpt_account_id(current_access_token) or None
     with _codex_refresh_guard():
-        shared = _latest_usable_shared_codex_tokens(current_access_token)
+        shared = _latest_usable_shared_codex_tokens(current_access_token, own_refresh=own_refresh)
         if shared is not None:
             return shared
 
-        shared_sources = _shared_codex_token_sources()
+        shared_sources = _shared_codex_token_sources(own_refresh=own_refresh)
         candidates = tuple(
             dict.fromkeys(
                 token.strip()
@@ -366,7 +370,7 @@ def _refresh_codex_oauth_with_recovery(
                 # A peer may have completed the one-time rotation immediately
                 # before this request was rejected.  Re-read shared state before
                 # trying another candidate or surfacing the failure.
-                shared = _latest_usable_shared_codex_tokens(current_access_token)
+                shared = _latest_usable_shared_codex_tokens(current_access_token, own_refresh=own_refresh)
                 if shared is not None:
                     return shared
                 continue
@@ -383,13 +387,62 @@ def _refresh_codex_oauth_with_recovery(
         raise ModelClientConfigurationError("Codex OAuth has no refresh token available.")
 
 
-def _persist_codex_access_token(access_token: str) -> None:
-    """Backward-compatible wrapper for older tests/extensions."""
-    _persist_codex_oauth_tokens(access_token)
-
-
 class ModelClientConfigurationError(RuntimeError):
     """Raised when model client configuration cannot be resolved."""
+
+
+class CodexSignInError(ModelClientConfigurationError):
+    """The saved Codex sign-in was refused or cannot be used."""
+
+
+class ModelUsageLimitError(ModelClientConfigurationError):
+    """The ChatGPT plan's allowance is used up. Another call before the reset fails too."""
+
+    def __init__(self, resets_at: float | None = None):
+        self.resets_at = resets_at
+        error: dict[str, Any] = {"type": "usage_limit_reached"}
+        if resets_at is not None:
+            error.update(resets_at=int(resets_at), resets_in_seconds=max(0, int(resets_at - _time.time())))
+        super().__init__(f"Codex Responses request failed with HTTP 429: {json.dumps({'error': error})}")
+
+
+def _codex_usage_limit(detail: str) -> ModelUsageLimitError | None:
+    """Read the provider's error schema. A short rate limit is not a used-up plan."""
+    try:
+        error = json.loads(detail)["error"]
+        if error["type"] != "usage_limit_reached":
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    now = _time.time()
+    for key, start in (("resets_at", 0.0), ("resets_in_seconds", now)):
+        value = error.get(key)
+        # A year is far beyond any plan window. Never show a past date or one from a malformed value.
+        if type(value) in (int, float) and now <= start + value <= now + 366 * 86_400:
+            return ModelUsageLimitError(start + value)
+    return ModelUsageLimitError()
+
+
+def usage_limit_notice(resets_at: float | None) -> str:
+    if resets_at is None:
+        return "Your ChatGPT plan's limit is used up, and OpenAI didn't say when it resets."
+    from nullion.preferences import format_user_datetime
+
+    when = format_user_datetime(datetime.fromtimestamp(resets_at, UTC))
+    return f"Your ChatGPT plan's limit is used up. Nullion can answer again on {when}."
+
+
+def model_failure_notice(exc: BaseException | None) -> str | None:
+    """The sentence for a failure that only the person or time can fix."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, ModelUsageLimitError):
+            return usage_limit_notice(exc.resets_at)
+        if isinstance(exc, CodexSignInError):
+            return MODEL_SETUP_ERRORS["codex_sign_in_failed"]
+        seen.add(id(exc))
+        exc = exc.__cause__
+    return None
 
 
 class ModelClientTimeoutError(ModelClientConfigurationError):
@@ -424,6 +477,10 @@ def _json_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, default=str))
 
 
+# Set after the endpoint's first refusal, so later calls don't pay for a refused request again.
+_codex_refuses_token_limit = False
+
+
 def _codex_max_output_tokens_unsupported(detail: str) -> bool:
     lowered = (detail or "").lower()
     return "unsupported parameter" in lowered and "max_output_tokens" in lowered
@@ -451,11 +508,16 @@ def _httpx_transient_exception_types() -> tuple[type[BaseException], ...]:
     return tuple(dict.fromkeys(exceptions))
 
 
+_STREAM_LINE = re.compile(r"[^\r\n]+(?:\r\n|\r|\n)?|\r\n|\r|\n")
+
+
 def _deadline_response_lines(response: object, deadline: float) -> Iterator[str]:
     """Check the streaming budget before buffering a complete provider line.
 
     A peer can keep an HTTP read alive by sending chunks without a newline.
     Checking only iter_lines would never observe those chunks or the deadline.
+    Only CR and LF end a line. str.splitlines would also cut an event at the
+    other separators that page text can hold, such as U+2028, and lose it.
     """
     def check_budget() -> None:
         if _time.monotonic() >= deadline:
@@ -473,7 +535,7 @@ def _deadline_response_lines(response: object, deadline: float) -> Iterator[str]
     for chunk in iter_text():
         check_budget()
         pending += chunk
-        lines = pending.splitlines(keepends=True)
+        lines = _STREAM_LINE.findall(pending)
         pending = ""
         for index, line in enumerate(lines):
             # Retain an unfinished line and a trailing CR until its next chunk.
@@ -497,75 +559,246 @@ def _chat_completions_input_budget_chars() -> int:
 
 
 def _trim_text_to_budget(text: str, max_chars: int) -> str:
-    if max_chars <= 0:
-        return ""
-    if len(text) <= max_chars:
+    """Fit the serialized value, including escapes, into the transport limit."""
+    from bisect import bisect_right
+    if _json_size(text) - 2 <= max_chars:
         return text
-    if max_chars <= len(_TRIMMED_TEXT_MARKER) + 20:
-        return text[:max_chars]
-    head_chars = max_chars // 2
-    tail_chars = max_chars - head_chars - len(_TRIMMED_TEXT_MARKER)
-    return f"{text[:head_chars].rstrip()}{_TRIMMED_TEXT_MARKER}{text[-tail_chars:].lstrip()}"
+    marker = _TRIMMED_TEXT_MARKER if max_chars >= _json_size(_TRIMMED_TEXT_MARKER) else ""
+
+    def window(length):
+        half = length // 2
+        return text[:length - half] + marker + (text[-half:] if half else "")
+
+    count = bisect_right(range(min(len(text), max_chars) + 1), max_chars,
+                         key=lambda n: _json_size(window(n)) - 2) - 1
+    return window(max(0, count))
 
 
-def _trim_serialized_message_text(message: dict[str, Any], max_text_chars: int) -> dict[str, Any]:
-    trimmed = dict(message)
-    content = trimmed.get("content")
+def select_history_rows(rows, *, max_chars, strategy="last"):
+    """LangChain selects complete rows. Never deserialize or edit the retained originals."""
+    if not rows or max_chars <= 0:
+        return []
+    if _json_size(rows) <= max_chars:
+        return rows
+    from langchain_core.messages import HumanMessage, trim_messages
+
+    # A row can be an entire tool exchange, including parallel results.
+    # Count its serialized cost once, including the JSON array separator.
+    weights = [_json_size(row) + 2 for row in rows]
+    markers = [HumanMessage(content="", id=str(i)) for i in range(len(rows))]
+    chosen = trim_messages(markers, strategy=strategy, max_tokens=max_chars,
+                           token_counter=lambda batch: sum(weights[int(m.id)] for m in batch))
+    return [rows[int(marker.id)] for marker in chosen]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _PromptBinding:
+    owner: str
+    profile: dict | None
+    completed_history: tuple[dict, ...] | None
+    request_start: Any = None
+
+
+_prompt_context: ContextVar[_PromptBinding | None] = ContextVar("nullion_prompt", default=None)
+_profile_secret = os.urandom(32)
+
+
+@contextmanager
+def model_prompt_context(principal, *, workspace=None, profile=None, completed_history=None, request_start=None):
+    """Scope run-local diagnostics and history. The routing key contains only owner identity."""
+    from nullion.runtime_home import nullion_runtime_home
+    from nullion.users import prompt_owner
+
+    parent = _prompt_context.get()
+    owner = json.dumps([str(nullion_runtime_home()), str(workspace or ""), prompt_owner(principal),
+                        parent.owner if parent else ""], ensure_ascii=True) if principal else ""
+    token = _prompt_context.set(_PromptBinding(owner, profile, completed_history, request_start) if owner else None)
+    try:
+        yield
+    finally:
+        _prompt_context.reset(token)
+
+
+def _prompt_profile(provider, model, system, tools, *, account=None):
+    """Measure the provider projection. Only usage returned by the provider proves a cache hit."""
+    bound = _prompt_context.get()
+    if bound is None:
+        return None
+    owner, profile = bound.owner, bound.profile
+    if profile is not None:
+        def digest(data):
+            return hashlib.blake2s(data, key=_profile_secret, digest_size=12).hexdigest()
+
+        instructions = (system or "").encode("utf-8", errors="replace")
+        schema = json.dumps(tools, ensure_ascii=False, separators=(",", ":"), default=str).encode(
+            "utf-8", errors="replace")
+        profile.update(provider=provider, model=model, system_bytes=len(instructions),
+                       system_head=digest(instructions[:4096]), system_digest=digest(instructions),
+                       tool_bytes=len(schema), tool_digest=digest(schema))
+    if account is not None:
+        # This is a routing hint. The provider still matches exact input prefixes.
+        return str(uuid5(NAMESPACE_URL, json.dumps([owner, provider, model, account])))
+
+
+TOOL_NOT_IN_STEP = "tool_not_available_in_this_step"
+# Parts of a steady request that a model's service refused, so later steps don't try them again.
+_refused_start: dict[tuple[str, str], frozenset[str]] = {}
+
+
+class _SteadyStartRefused(Exception):
+    """The service named a part of the steady start. Ask again without it."""
+
+
+class _SteadyRequest:
+    """Arrange one Responses request so that its start stays the same during a question.
+
+    Every part is optional. After a refusal the step is asked again with the plain request.
+    """
+
+    def __init__(self, provider: str, model: str, rules: list[str], items: list[dict[str, Any]],
+                 tools: list[dict[str, Any]], *, plain_rules: str) -> None:
+        bound = _prompt_context.get()
+        start = bound.request_start if bound is not None else None
+        self._key, self._items, self._tools, self._plain_rules = (provider, model), items, tools, plain_rules
+        self._start, self._refused, self._repeated = start, set(), False
+        self.offered = {tool["name"] for tool in tools}
+        self.parts, self._listed, self._first, self._last, self._restricted = set(), tools, [], [], False
+        self.unused = ("switched_off" if not request_start.enabled() else "not_for_this_step" if start is None
+                       else "refused" if start.plain else None)
+        if self.unused is None:
+            self._listed, self._first, self._last = start.arrange(tools, rules)
+            known = _refused_start.get(self._key, frozenset())
+            if tools and "tools" not in known:
+                self.parts.add("tools")
+            self._restricted = "tools" in self.parts and len(self._listed) != len(tools)
+            if self._first and "rules" not in known:
+                self.parts.add("rules")
+            if not self.parts:
+                self.unused = "refused" if known else "nothing_to_keep"
+
+    def fields(self) -> dict[str, Any]:
+        listed = self._listed if "tools" in self.parts else self._tools
+        items = list(self._items)
+        fields: dict[str, Any] = {}
+        if "rules" in self.parts:
+            items.insert(0, {"role": "developer", "content": "\n\n".join(self._first)})
+            if self._last:
+                # Some models read top-level instructions before the conversation, others after it.
+                items.append({"role": "developer", "content": "Also for this step:\n\n" + "\n\n".join(self._last)})
+        elif self._plain_rules:
+            fields["instructions"] = self._plain_rules
+        fields["input"] = items
+        if listed:
+            fields["tools"] = listed
+            fields["tool_choice"] = "auto" if not self._restricted or listed is self._tools else {
+                "type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": tool["name"]} for tool in self._tools]}
+        return fields
+
+    def leave_out(self, message: str, *, named_only: bool = False) -> bool:
+        """Go back to the plain request after a refusal. False when this one was plain already."""
+        lowered = message.lower()
+        changed = {*(("tools",) if self._restricted else ()), *(self.parts & {"rules"})} if self.parts else set()
+        named = {part for part, words in (("tools", ("allowed_tools", "tool_choice")),
+                                          ("rules", ("instructions", "developer")))
+                 if part in changed and any(word in lowered for word in words)}
+        if not changed or named_only and not named:
+            return False
+        self._refused, self._repeated, self.parts, self.unused = named, True, set(), "refused"
+        logger.warning("Model %s refused a steady request start (%s); asking again with the plain request",
+                    self._key[1], ", ".join(sorted(named)) or "no part named")
+        return True
+
+    def accepted(self) -> None:
+        """Remember a refusal only once the plain request worked.
+
+        The rest of the question stays plain, so a question repeats at most one request for this.
+        Later questions leave out only a part that the service named: another refusal, such as
+        a too long conversation, can also go away with the shorter plain request.
+        """
+        if self._repeated:
+            self._start.plain = True
+        if self._refused:
+            _refused_start[self._key] = _refused_start.get(self._key, frozenset()) | self._refused
+
+    def mark_calls(self, blocks: list[dict[str, Any]]) -> None:
+        """The provider enforces the restriction. Never run a tool that this step left out."""
+        listed = {tool["name"] for tool in self._listed}
+        for block in blocks:
+            if block.get("type") == "tool_use" and block.get("name") in listed - self.offered:
+                block["input_error"] = {"code": TOOL_NOT_IN_STEP}
+
+
+def _profile_start(steady: _SteadyRequest) -> None:
+    """Record which parts were sent, or why none was, without any content."""
+    bound = _prompt_context.get()
+    if bound is not None and bound.profile is not None:
+        bound.profile["steady_start"] = steady.unused or sorted(steady.parts)
+
+
+def _profile_payload(payload):
+    """SDK adapters own final serialization. Report only an estimate there."""
+    bound = _prompt_context.get()
+    if bound and bound.profile is not None:
+        bound.profile["estimated_payload_bytes"] = len(json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8", errors="replace"))
+
+
+def _starts_exchange(row, previous):
+    if row.get("role") != "user":
+        return False
+    content = row.get("content")
     if isinstance(content, str):
-        trimmed["content"] = _trim_text_to_budget(content, max_text_chars)
-        return trimmed
-    if not isinstance(content, list):
-        return trimmed
-    content_parts: list[Any] = []
-    for part in content:
-        if not isinstance(part, dict):
-            content_parts.append(part)
-            continue
-        block = dict(part)
-        if isinstance(block.get("text"), str):
-            block["text"] = _trim_text_to_budget(block["text"], max_text_chars)
-        if isinstance(block.get("content"), str):
-            block["content"] = _trim_text_to_budget(block["content"], max_text_chars)
-        content_parts.append(block)
-    trimmed["content"] = content_parts
-    return trimmed
+        return True
+    # A typed user turn after a completed assistant response starts a new
+    # exchange. Never separate tool receipts, captured evidence or follow-up
+    # instructions from the action that requested them.
+    if not isinstance(content, list) or not content or previous.get("role") != "assistant":
+        return False
+    if previous.get("tool_calls") or previous.get("function_call"):
+        return False
+    response = previous.get("content")
+    if isinstance(response, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in response):
+        return False
+    return bool(response) and all(isinstance(b, dict) and b.get("type") in
+                                  {"text", "image", "image_url", "document", "input_text", "input_image"}
+                                  for b in content)
 
 
-def _trim_serialized_messages_for_budget(messages: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+def _model_history(messages, *, max_chars=_DEFAULT_CHAT_COMPLETIONS_INPUT_BUDGET_CHARS,
+                   hard_text_limit=False, serialize=list):
+    """Trim complete older exchanges only. Repairs and continuations belong to the live request."""
+    messages = serialize(messages)
     if max_chars <= 0 or _json_size(messages) <= max_chars:
         return messages
-
-    system_messages = [message for message in messages if message.get("role") == "system"]
-    conversation_messages = [message for message in messages if message.get("role") != "system"]
-
-    system_budget = min(80_000, max(200, max_chars // 4))
-    system_budget = min(system_budget, max(0, max_chars // 2))
-    if system_messages:
-        per_system_message = max(500, system_budget // len(system_messages))
-        system_messages = [_trim_serialized_message_text(message, per_system_message) for message in system_messages]
-        while _json_size(system_messages) > system_budget and per_system_message > 250:
-            per_system_message //= 2
-            system_messages = [_trim_serialized_message_text(message, per_system_message) for message in system_messages]
-
-    remaining_budget = max(1_000, max_chars - _json_size(system_messages) - 2)
-    kept_reversed: list[dict[str, Any]] = []
-    for message in reversed(conversation_messages):
-        message_size = _json_size(message)
-        if message_size <= remaining_budget:
-            kept_reversed.append(message)
-            remaining_budget -= message_size
-            continue
-        if remaining_budget > 300:
-            kept_reversed.append(_trim_serialized_message_text(message, remaining_budget - 100))
-        break
-
-    result = [*system_messages, *reversed(kept_reversed)]
-    while _json_size(result) > max_chars and len(result) > len(system_messages) + 1:
-        result.pop(len(system_messages))
-    if _json_size(result) > max_chars:
-        per_message = max(200, (max_chars // max(1, len(result))) - 200)
-        result = [_trim_serialized_message_text(message, per_message) for message in result]
-    return result
+    system = [row for row in messages if row.get("role") in ("system", "developer")]
+    history = [row for row in messages if row.get("role") not in ("system", "developer")]
+    bound = _prompt_context.get()
+    completed = bound.completed_history if bound else None
+    if completed is not None:
+        # The provider projection may expand a tool block into several rows.
+        # Never apply an old offset to a focused or rebuilt prompt.
+        previous = serialize(completed)
+        cut = len(previous) if len(previous) < len(history) and history[:len(previous)] == previous else 0
+        history, current = history[:cut], history[cut:]
+    groups = []
+    for row in history:
+        if not groups or _starts_exchange(row, groups[-1][-1]):
+            groups.append([])
+        groups[-1].append(row)
+    if completed is None:
+        current = groups.pop() if groups else []
+    if (hard_text_limit and _json_size(system + current) > max_chars and len(current) == 1
+            and current[0].get("role") == "user"
+            and all(isinstance(m.get("content"), str) for m in system + current)):
+        # Preserve the explicit text-only Chat Completions transport setting.
+        rows = system + current
+        space = max(0, max_chars - _json_size([{**m, "content": ""} for m in rows]))
+        share = space // len(rows)
+        return [{**m, "content": _trim_text_to_budget(m["content"], share)} for m in rows]
+    older = select_history_rows(groups, max_chars=max_chars - _json_size(system + current))
+    return [*system, *(row for group in older for row in group), *current]
 
 
 def _coerce_tool_input(value: Any) -> dict[str, Any]:
@@ -587,27 +820,102 @@ def _chat_reasoning_kwargs(provider: str | None, model: str, effort: str | None)
     model_key = model.strip().lower()
 
     if provider_key in {"openrouter", "openrouter-key"}:
-        return {}
+        # OpenRouter normalizes this object for each upstream model.
+        return {"extra_body": {"reasoning": {"effort": effort}}}
+    if provider_key == "xai" and model_key.startswith(("grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7")):
+        # grok-4.3 documents medium as its highest level.
+        return {"reasoning_effort": "medium" if effort == "high" and model_key.startswith("grok-4.3") else effort}
     if provider_key in {"openai", "gemini", "ollama"}:
         return {"reasoning_effort": effort}
-    if provider_key == "groq" and model_key in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+    if provider_key == "groq" and model_key in {
+        "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "meta-models/muse-spark-open",
+    }:
         return {"reasoning_effort": effort}
     if provider_key == "together" and (
         model_key.startswith("openai/gpt-oss-")
-        or model_key == "deepseek-ai/deepseek-v4-pro"
+        or model_key in {"deepseek-ai/deepseek-v4-pro", "zai-org/glm-5.3"}
     ):
         return {"reasoning_effort": effort}
-    if provider_key == "deepseek" and model_key in {"deepseek-v4-flash", "deepseek-v4-pro"}:
+    if provider_key == "deepseek" and model_key in {
+        "deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro",
+    }:
         return {"reasoning_effort": effort}
     if provider_key == "mistral" and model_key in {"mistral-small-latest", "mistral-medium-3-5"}:
         return {"reasoning_effort": effort}
     return {}
 
 
-def _anthropic_thinking_kwargs(effort: str | None, max_tokens: int) -> dict[str, Any]:
+# Reasoning is billed against the output cap on hosted models. A cap sized for
+# the visible answer alone can be used up before any answer is written.
+_REASONING_OUTPUT_FLOOR = 4096
+_HOSTED_REASONING_PROVIDERS = frozenset({
+    "openai", "openrouter", "openrouter-key", "gemini", "groq", "deepseek", "xai", "together",
+})
+_COMPLETION_TOKEN_PROVIDERS = frozenset({"openai", "xai", "groq"})
+
+
+def _output_token_limit(provider: str | None, limit: Any) -> int | None:
+    if not isinstance(limit, int) or limit <= 0:
+        return None
+    if (provider or "").strip().lower() in _HOSTED_REASONING_PROVIDERS:
+        return max(limit, _REASONING_OUTPUT_FLOOR)
+    return limit
+
+
+def _provider_error_fields(exc: BaseException) -> tuple[str, str, str]:
+    """Return the parameter, code and message of a structured provider error."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, list) and body:
+        body = body[0]
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    body = body if isinstance(body, dict) else {}
+    return (str(body.get("param") or ""), str(body.get("code") or ""),
+            str(body.get("message") or body.get("detail") or exc))
+
+
+def _rejected_parameter(exc: BaseException, sent: Any) -> str | None:
+    """Name the parameter that a provider refused as unsupported, if it was sent.
+
+    A value that is only out of range is a real error and is never hidden.
+    """
+    if getattr(exc, "status_code", None) not in {400, 422}:
+        return None
+    param, code, message = _provider_error_fields(exc)
+    lowered = message.lower()
+    # Prompt reuse only saves money, so any refusal that names it is enough to leave it out.
+    if "cache_control" in sent and (param.startswith("cache_control") or "cache_control" in lowered):
+        return "cache_control"
+    unsupported = code in {"unsupported_parameter", "unsupported_value", "unknown_parameter"} or any(
+        marker in lowered for marker in (
+            "unsupported", "not supported", "not support", "unknown parameter", "unknown name",
+            "unrecognized", "extra inputs are not permitted", "extra_forbidden", "must be passed back"))
+    if not unsupported:
+        return None
+    param = param.split(".", 1)[0]
+    if param:
+        return param if param in sent else None
+    # The refused name comes first. A suggested replacement follows it.
+    named = [(position, -len(name), name) for name in sent if (position := lowered.find(name)) >= 0]
+    return min(named)[2] if named else None
+
+
+_LEGACY_THINKING_MODELS = (
+    "claude-3", "haiku-4-5", "sonnet-4-5", "opus-4-5", "opus-4-1", "opus-4-0", "opus-4-2025",
+    "sonnet-4-0", "sonnet-4-2025",
+)
+
+
+def _anthropic_uses_legacy_thinking(model: str) -> bool:
+    return any(name in model.strip().lower() for name in _LEGACY_THINKING_MODELS)
+
+
+def _anthropic_thinking_kwargs(effort: str | None, max_tokens: int, model: str = "") -> dict[str, Any]:
     effort = _normalize_reasoning_effort(effort)
     if effort is None:
         return {}
+    if not _anthropic_uses_legacy_thinking(model):
+        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
     budget = {"low": 1024, "medium": 2048, "high": 3072}[effort]
     if max_tokens <= budget:
         budget = max(1024, max_tokens - 512)
@@ -656,8 +964,13 @@ def _tool_use_block(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
                 "input": {}, "input_error": exc.diagnostic}
 
 
+def _joined_text(parts: Any) -> str:
+    return "".join(str(part.get("text") or "") for part in parts or ()
+                   if isinstance(part, dict) and part.get("type") == "text")
+
+
 @dataclass(slots=True)
-class OpenAIChatCompletionsModelClient:
+class OpenAIChatCompletionsModelClient(ModelHealthSource):
     """OpenAI chat-completions adapter that speaks the internal orchestrator protocol."""
 
     client: Any
@@ -665,6 +978,8 @@ class OpenAIChatCompletionsModelClient:
     provider: str | None = None
     max_tokens: int | None = None
     reasoning_effort: str | None = None
+    # Parameters each model refused, shared by every clone of this connection.
+    _refused: dict[str, frozenset[str]] = field(default_factory=dict, repr=False, compare=False)
 
     @staticmethod
     def _serialize_text_content(content: Any) -> str:
@@ -739,6 +1054,7 @@ class OpenAIChatCompletionsModelClient:
             if role == "assistant":
                 tool_calls: list[dict[str, Any]] = []
                 text_parts: list[str] = []
+                native_reasoning: list[str] = []
                 if isinstance(content, list):
                     for block in content:
                         if not isinstance(block, dict):
@@ -748,6 +1064,10 @@ class OpenAIChatCompletionsModelClient:
                             text = block.get("text")
                             if isinstance(text, str):
                                 text_parts.append(text)
+                        elif block_type == "thinking" and block.get("provider_field") == "reasoning_content":
+                            text = block.get("text")
+                            if isinstance(text, str):
+                                native_reasoning.append(text)
                         elif block_type == "tool_use":
                             tool_name = block.get("name")
                             tool_use_id = block.get("id")
@@ -762,6 +1082,8 @@ class OpenAIChatCompletionsModelClient:
                                         "name": tool_name,
                                         "arguments": json.dumps(tool_input or {}, ensure_ascii=False, default=str),
                                     },
+                                    **({"extra_content": block["extra_content"]}
+                                       if isinstance(block.get("extra_content"), dict) else {}),
                                 }
                             )
                 else:
@@ -775,6 +1097,8 @@ class OpenAIChatCompletionsModelClient:
                     assistant_message["content"] = ""
                 if tool_calls:
                     assistant_message["tool_calls"] = tool_calls
+                    if native_reasoning:
+                        assistant_message["reasoning_content"] = "".join(native_reasoning)
                 serialized.append(assistant_message)
                 continue
             if role == "tool":
@@ -820,14 +1144,17 @@ class OpenAIChatCompletionsModelClient:
         message = getattr(choice, "message", None)
         finish_reason = getattr(choice, "finish_reason", None)
         tool_calls = getattr(message, "tool_calls", None) or []
-        thinking_text = (
-            getattr(message, "reasoning_content", None)
-            or getattr(message, "reasoning", None)
-            or getattr(message, "thinking", None)
-        )
+        native_reasoning = getattr(message, "reasoning_content", None)
+        text = getattr(message, "content", None)
+        # A thinking Mistral model answers with a list of parts instead of a text.
+        parts = [part for part in text if isinstance(part, dict)] if isinstance(text, list) else []
+        thinking_text = native_reasoning if isinstance(native_reasoning, str) else (
+            getattr(message, "reasoning", None) or getattr(message, "thinking", None)
+            or "".join(_joined_text(part.get("thinking")) for part in parts if part.get("type") == "thinking"))
         thinking_blocks = (
-            [{"type": "thinking", "text": str(thinking_text)}]
-            if isinstance(thinking_text, str) and thinking_text.strip()
+            [{"type": "thinking", "text": thinking_text,
+              **({"provider_field": "reasoning_content"} if isinstance(native_reasoning, str) else {})}]
+            if isinstance(thinking_text, str) and (thinking_text.strip() or (tool_calls and isinstance(native_reasoning, str)))
             else []
         )
         if tool_calls:
@@ -841,14 +1168,165 @@ class OpenAIChatCompletionsModelClient:
                 arguments = getattr(function, "arguments", "{}")
                 if not isinstance(name, str) or not isinstance(call_id, str):
                     continue
-                blocks.append(_tool_use_block(call_id, name, arguments))
+                tool_block = _tool_use_block(call_id, name, arguments)
+                # Gemini signs its calls here and requires the signature back.
+                extra_content = getattr(tool_call, "extra_content", None)
+                if isinstance(extra_content, dict) and extra_content:
+                    tool_block["extra_content"] = extra_content
+                blocks.append(tool_block)
             if blocks:
                 return "tool_use", blocks
-        text = getattr(message, "content", None)
-        text_value = "" if text is None else str(text)
+        text_value = _joined_text(parts) if isinstance(text, list) else "" if text is None else str(text)
         text_blocks = [{"type": "text", "text": text_value}] if text_value else []
         return "end_turn", [*thinking_blocks, *text_blocks]
 
+    def _provider_messages(self, rows: list[dict[str, Any]], *, has_tools: bool) -> list[dict[str, Any]]:
+        """Apply the history rules that only one provider has."""
+        provider = (self.provider or "").strip().lower()
+        gemini = provider == "gemini"
+        # Gemini 3 and later refuse a call from another model unless it is marked.
+        mark_unsigned = gemini and not self.model.strip().lower().removeprefix("models/").startswith("gemini-2")
+        projected = []
+        for row in rows:
+            if row.get("role") == "assistant":
+                row = dict(row)
+                if row.get("tool_calls"):
+                    calls = [dict(call) for call in row["tool_calls"]]
+                    if not gemini:
+                        for call in calls:
+                            call.pop("extra_content", None)
+                    elif mark_unsigned and "extra_content" not in calls[0]:
+                        calls[0]["extra_content"] = {
+                            "google": {"thought_signature": "skip_thought_signature_validator"}}
+                    row["tool_calls"] = calls
+                if provider == "deepseek" and has_tools:
+                    # DeepSeek needs this field on every earlier reply once tools are offered.
+                    row.setdefault("reasoning_content", "")
+            projected.append(row)
+        return projected
+
+    def _send(self, call: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+        """Send once, and adapt only when the provider refuses an optional parameter."""
+        def adapt(request: dict[str, Any], name: str) -> dict[str, Any] | None:
+            request = dict(request)
+            if name == "reasoning_content":
+                request.pop("reasoning_effort", None)
+                return {**request, "extra_body": {"thinking": {"type": "disabled"}}}
+            if name not in request:
+                return None
+            value = request.pop(name)
+            swap = {"max_tokens": "max_completion_tokens", "max_completion_tokens": "max_tokens"}.get(name)
+            if swap and swap not in refused:
+                request[swap] = value
+            return request
+
+        optional = {"max_tokens", "max_completion_tokens", "max_output_tokens", "reasoning_effort",
+                    "reasoning", "extra_body", "tool_choice", "parallel_tool_calls", "prompt_cache_key"}
+        known = self._refused.get(self.model, frozenset())
+        refused: set[str] = set(known)
+        for name in sorted(known):
+            kwargs = adapt(kwargs, name) or kwargs
+        while True:
+            try:
+                response = call(**kwargs)
+            except Exception as exc:
+                sent = optional.intersection(kwargs)
+                if "reasoning" in (kwargs.get("extra_body") or {}):
+                    sent.add("reasoning")
+                if any("reasoning_content" in row for row in kwargs.get("messages") or ()):
+                    sent.add("reasoning_content")
+                name = _rejected_parameter(exc, sent)
+                if name == "reasoning" and "reasoning" not in kwargs:
+                    name = "extra_body"
+                if name is None or name in refused:
+                    raise
+                refused.add(name)
+                adapted = adapt(kwargs, name)
+                if adapted is None:
+                    raise
+                logger.info("Provider refused optional parameter %s for model %s; retrying without it",
+                            name, self.model)
+                kwargs = adapted
+                continue
+            learned = frozenset(refused - {"reasoning_content"})
+            if learned != known:
+                self._refused[self.model] = learned
+            return response
+
+    def _create_response(self, client: Any, *, rows: list[dict[str, Any]], tools: list[dict[str, Any]],
+                         limit: int | None) -> dict[str, Any]:
+        """Call OpenAI's Responses API.
+
+        Chat Completions refuses function tools together with reasoning on
+        current GPT models. Responses accepts both.
+        """
+        rules = list(filter(None, (
+            self._serialize_text_content(row.get("content")).strip()
+            for row in rows if row.get("role") in {"system", "developer"})))
+        converted = CodexResponsesModelClient._to_tools(tools)
+        steady = _SteadyRequest(self.provider or "openai", self.model, rules, CodexResponsesModelClient._to_input(
+            [row for row in rows if row.get("role") not in {"system", "developer"}]), converted,
+            plain_rules="\n\n".join(rules))
+        kwargs: dict[str, Any] = {"model": self.model, "store": False, **steady.fields()}
+        if limit:
+            kwargs["max_output_tokens"] = limit
+        if effort := _normalize_reasoning_effort(self.reasoning_effort):
+            kwargs["reasoning"] = {"effort": effort}
+        if converted:
+            kwargs["parallel_tool_calls"] = True
+        key = _prompt_profile(self.provider, self.model, "\n\n".join(rules), kwargs.get("tools") or [], account=[
+            getattr(self.client, "organization", None), getattr(self.client, "project", None)])
+        if key:
+            kwargs["prompt_cache_key"] = key
+        _profile_payload(kwargs)
+
+        def refused(exc: BaseException, **options: Any) -> bool:
+            return (getattr(exc, "status_code", None) in {400, 422}
+                    and steady.leave_out(_provider_error_fields(exc)[2] + " " + _provider_error_fields(exc)[0], **options))
+
+        def rebuilt() -> dict[str, Any]:
+            request = {**{name: value for name, value in kwargs.items()
+                          if name not in {"instructions", "input", "tools", "tool_choice"}}, **steady.fields()}
+            _profile_payload(request)
+            return request
+
+        def call(**request: Any) -> Any:
+            try:
+                return client.responses.create(**request)
+            except Exception as exc:
+                if refused(exc, named_only=True):
+                    raise _SteadyStartRefused() from exc
+                raise
+
+        while True:
+            try:
+                response = self._send(call, kwargs)
+                break
+            except _SteadyStartRefused:
+                kwargs = rebuilt()
+            except Exception as exc:
+                if not refused(exc):
+                    raise
+                kwargs = rebuilt()
+        steady.accepted()
+        _profile_start(steady)
+        data = response if isinstance(response, dict) else response.model_dump(mode="json")
+        result = CodexResponsesModelClient._parse(data)
+        steady.mark_calls(result["content"])
+        completion = result["completion"]
+        if completion.get("status") in {"failed", "cancelled"}:
+            raise ModelClientResponseError(str(completion.get("error_code") or completion["status"]))
+        if completion.get("status") == "incomplete":
+            for block in result["content"]:
+                if block.get("type") == "tool_use":
+                    block.setdefault("input_error", {"code": "incomplete_response",
+                        "completion_reason": completion.get("reason")})
+        if usage := completion.get("usage"):
+            result["usage"] = usage
+        return result
+
+    @observe_model_call
+    @measure_model_usage
     def create(
         self,
         *,
@@ -861,7 +1339,9 @@ class OpenAIChatCompletionsModelClient:
     ):
         if text_delta_callback is not None:
             logger.debug("streaming_unavailable provider=openai_chat_completions model=%s", self.model)
-        final_max_tokens = self.max_tokens if max_tokens is None else max_tokens
+        final_max_tokens = _output_token_limit(self.provider, self.max_tokens if max_tokens is None else max_tokens)
+        client = self.client.with_options(timeout=timeout) if timeout and hasattr(self.client, "with_options") else self.client
+        direct = getattr(getattr(self.client, "base_url", None), "host", None) == "api.openai.com"
         # Only attach `tools` / `tool_choice` when we actually have tools.
         # OpenRouter's provider routing treats `tool_choice="auto"` as a
         # required-feature signal — sending it with an empty tool list makes
@@ -872,40 +1352,60 @@ class OpenAIChatCompletionsModelClient:
         messages_list = list(messages)
         if system:
             messages_list.insert(0, {"role": "system", "content": system})
-        serialized_messages = self._serialize_messages(messages_list)
-        serialized_messages = _trim_serialized_messages_for_budget(
-            serialized_messages,
-            _chat_completions_input_budget_chars(),
-        )
+        if direct and (self.provider or "").strip().lower() == "openai":
+            return self._create_response(client, rows=_model_history(messages_list,
+                max_chars=_chat_completions_input_budget_chars()), tools=list(tools), limit=final_max_tokens)
+        serialized_messages = _model_history(messages_list, serialize=self._serialize_messages,
+            max_chars=_chat_completions_input_budget_chars(), hard_text_limit=True)
+        serialized_tools = self._serialize_tool_definitions(list(tools))
+        serialized_messages = self._provider_messages(serialized_messages, has_tools=bool(serialized_tools))
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": serialized_messages,
         }
-        if isinstance(final_max_tokens, int) and final_max_tokens > 0:
-            kwargs["max_tokens"] = final_max_tokens
+        if final_max_tokens:
+            kwargs["max_completion_tokens" if (self.provider or "").strip().lower() in _COMPLETION_TOKEN_PROVIDERS
+                   else "max_tokens"] = final_max_tokens
         kwargs.update(_chat_reasoning_kwargs(self.provider, self.model, self.reasoning_effort))
-        serialized_tools = self._serialize_tool_definitions(list(tools))
         if serialized_tools:
             kwargs["tools"] = serialized_tools
             kwargs["tool_choice"] = "auto"
-        client = self.client.with_options(timeout=timeout) if timeout and hasattr(self.client, "with_options") else self.client
-        response = client.chat.completions.create(**kwargs)
+        key = _prompt_profile(self.provider or "chat_completions", self.model,
+            "\n".join(str(m["content"]) for m in serialized_messages if m["role"] == "system"),
+            serialized_tools, account=[getattr(self.client, "organization", None), getattr(self.client, "project", None)]
+            if direct else None)
+        if key:
+            kwargs["prompt_cache_key"] = key
+        _profile_payload(kwargs)
+        response = self._send(client.chat.completions.create, kwargs)
         choice = response.choices[0]
         stop_reason, content = self._content_blocks_from_choice(choice)
         result = {"stop_reason": stop_reason, "content": content}
+        if usage := getattr(response, "usage", None):
+            details = getattr(usage, "prompt_tokens_details", None)
+            result["usage"] = {
+                "input_tokens": getattr(usage, "prompt_tokens", None),
+                "output_tokens": getattr(usage, "completion_tokens", None),
+                "total_tokens": getattr(usage, "total_tokens", None),
+                "cached_input_tokens": getattr(details, "cached_tokens", None),
+            }
         if getattr(choice, "finish_reason", None) == "length":
             result["completion"] = {"status": "incomplete", "reason": "max_output_tokens"}
         return result
 
 
 @dataclass(slots=True)
-class AnthropicMessagesModelClient:
+class AnthropicMessagesModelClient(ModelHealthSource):
     """Anthropic Messages API adapter that speaks the internal orchestrator protocol."""
+
+    provider: ClassVar[str] = "anthropic"
 
     client: Any
     model: str
     max_tokens: int | None = None
     reasoning_effort: str | None = None
+    # Models that refused text reuse, shared by every clone of this connection.
+    _without_reuse: set[str] = field(default_factory=set, repr=False, compare=False)
 
     @staticmethod
     def _text_from_content(content: Any) -> str:
@@ -934,6 +1434,15 @@ class AnthropicMessagesModelClient:
                 continue
             if role not in {"user", "assistant"}:
                 continue
+            if isinstance(content, list):
+                # Reasoning is stored without its signature, and Anthropic only
+                # accepts signed blocks. Omitting them all is allowed.
+                content = [
+                    {key: block[key] for key in ("type", "id", "name", "input", "cache_control") if key in block}
+                    if isinstance(block, dict) and block.get("type") == "tool_use" else block
+                    for block in content
+                    if not (isinstance(block, dict) and block.get("type") in {"thinking", "redacted_thinking"})
+                ]
             serialized.append({"role": role, "content": content if isinstance(content, list) else AnthropicMessagesModelClient._text_from_content(content)})
         system = "\n\n".join(system_parts) if system_parts else None
         return system, serialized
@@ -985,8 +1494,23 @@ class AnthropicMessagesModelClient:
         }
         if getattr(response, "stop_reason", None) == "max_tokens":
             result["completion"] = {"status": "incomplete", "reason": "max_output_tokens"}
+        if usage := getattr(response, "usage", None):
+            # The provider reports fresh input, reads and writes separately.
+            # An absent counter does not establish a zero cache hit count.
+            counts = {target: count for target, attr in (
+                ("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
+                ("cached_input_tokens", "cache_read_input_tokens"),
+                ("cache_write_tokens", "cache_creation_input_tokens"),
+            ) if type(count := getattr(usage, attr, None)) is int and count >= 0}
+            if "input_tokens" in counts:
+                counts["input_tokens"] += counts.get("cached_input_tokens", 0) + counts.get("cache_write_tokens", 0)
+                if "output_tokens" in counts:
+                    counts["total_tokens"] = counts["input_tokens"] + counts["output_tokens"]
+            result["usage"] = counts
         return result
 
+    @observe_model_call
+    @measure_model_usage
     def create(
         self,
         *,
@@ -999,33 +1523,59 @@ class AnthropicMessagesModelClient:
     ):
         if text_delta_callback is not None:
             logger.debug("streaming_unavailable provider=anthropic_messages model=%s", self.model)
-        extracted_system, serialized_messages = self._serialize_messages(list(messages))
-        system_text = system or extracted_system
+        extracted_system, serialized_messages = self._serialize_messages(_model_history(messages))
+        system_text = "\n\n".join(dict.fromkeys(text for text in (system, extracted_system) if text))
         final_max_tokens = self.max_tokens if max_tokens is None else max_tokens
         effective_max_tokens = 4096 if not isinstance(final_max_tokens, int) else max(final_max_tokens, 0)
+        if effective_max_tokens and not _anthropic_uses_legacy_thinking(self.model):
+            effective_max_tokens = max(effective_max_tokens, _REASONING_OUTPUT_FLOOR)
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": serialized_messages,
             "max_tokens": effective_max_tokens,
         }
-        kwargs.update(_anthropic_thinking_kwargs(self.reasoning_effort, effective_max_tokens))
+        kwargs.update(_anthropic_thinking_kwargs(self.reasoning_effort, effective_max_tokens, self.model))
         if system_text:
             kwargs["system"] = system_text
         serialized_tools = self._serialize_tool_definitions(list(tools))
         if serialized_tools:
             kwargs["tools"] = serialized_tools
+            # Tool work sends the same growing history again. Claude only reuses it when asked.
+            # A call without tools is usually the last one, and storing it costs extra.
+            # extra_body also works with SDK versions that don't know the field yet.
+            if self.model not in self._without_reuse:
+                kwargs["extra_body"] = {"cache_control": {"type": "ephemeral"}}
         client = self.client.with_options(timeout=timeout) if timeout and hasattr(self.client, "with_options") else self.client
-        return self._parse_response(client.messages.create(**kwargs))
+        _prompt_profile(self.provider, self.model, system_text, serialized_tools)
+        _profile_payload(kwargs)
+        while True:
+            try:
+                response = client.messages.create(**kwargs)
+                break
+            except Exception as exc:
+                reasoning = {"thinking", "output_config"}.intersection(kwargs)
+                optional = reasoning | set(kwargs.get("extra_body") or ())
+                refused = _rejected_parameter(exc, optional | ({"effort"} if reasoning else set()))
+                if refused is None:
+                    raise
+                dropped = {"extra_body"} if refused == "cache_control" else reasoning
+                if refused == "cache_control":
+                    self._without_reuse.add(self.model)
+                logger.info("Anthropic refused %s for model %s; retrying without it", refused, self.model)
+                kwargs = {key: value for key, value in kwargs.items() if key not in dropped}
+        return self._parse_response(response)
 
 
 
 @dataclass(slots=True)
-class CodexResponsesModelClient:
+class CodexResponsesModelClient(ModelHealthSource):
     """Model client for ChatGPT Codex OAuth.
 
     Calls chatgpt.com/backend-api/codex/responses using a Codex OAuth JWT.
     Uses ChatGPT Plus/Pro quota instead of OpenAI API billing credits.
     """
+
+    provider: ClassVar[str] = "codex"
 
     api_key: str          # Codex OAuth JWT
     account_id: str       # chatgpt_account_id from the JWT
@@ -1058,13 +1608,13 @@ class CodexResponsesModelClient:
                 self.api_key,
                 (refresh_token,) if refresh_token else (),
             )
-        except ModelClientConfigurationError:
+        except ModelClientConfigurationError as exc:
             if not refresh_token:
                 return False
-            raise
+            raise CodexSignInError(str(exc)) from exc
         account_id = _extract_chatgpt_account_id(refreshed.access_token)
         if not account_id:
-            raise ModelClientConfigurationError(
+            raise CodexSignInError(
                 "Codex OAuth refresh returned an access token without a ChatGPT account claim. "
                 "Re-run `nullion-auth` to sign in again."
             )
@@ -1193,7 +1743,9 @@ class CodexResponsesModelClient:
                 "strict": False,
                 "parameters": schema,
             })
-        return out
+        # Registry iteration order can change across requests. Keep the
+        # provider's tool prefix deterministic without modifying any schema.
+        return sorted(out, key=lambda tool: tool["name"])
 
     @staticmethod
     def _parse(data: dict[str, Any]) -> dict[str, Any]:
@@ -1243,11 +1795,21 @@ class CodexResponsesModelClient:
         if isinstance(usage, dict):
             metadata["usage"] = {key: usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")
                                  if isinstance(usage.get(key), int)}
+            input_details = usage.get("input_tokens_details")
+            if isinstance(input_details, dict):
+                # Provider cache writes are included in input, never add them to the total.
+                for source, target in (("cached_tokens", "cached_input_tokens"),
+                                       ("cache_write_tokens", "cache_write_tokens")):
+                    count = input_details.get(source)
+                    if type(count) is int and count >= 0:
+                        metadata["usage"][target] = count
             output_details = usage.get("output_tokens_details")
             if isinstance(output_details, dict) and isinstance(output_details.get("reasoning_tokens"), int):
                 metadata["usage"]["reasoning_tokens"] = output_details["reasoning_tokens"]
         return metadata
 
+    @observe_model_call
+    @measure_model_usage
     def create(
         self,
         *,
@@ -1263,7 +1825,7 @@ class CodexResponsesModelClient:
             raise ModelClientConfigurationError("httpx package is not installed")
 
         # Extract system message → instructions; pass the rest as input
-        messages_list = list(messages)
+        messages_list = _model_history(messages)
         instructions_parts: list[str] = []
         if system:
             instructions_parts.append(system)
@@ -1281,26 +1843,24 @@ class CodexResponsesModelClient:
                     instructions_parts.append(str(c or ""))
             else:
                 non_system.append(msg)
-        instructions = " ".join(instructions_parts).strip() or "You are a helpful assistant."
+        rules = [text for part in instructions_parts if (text := part.strip())] or ["You are a helpful assistant."]
+        converted_tools = self._to_tools(list(tools))
+        steady = _SteadyRequest(self.provider, self.model, rules, self._to_input(non_system), converted_tools,
+                                plain_rules=" ".join(instructions_parts).strip() or "You are a helpful assistant.")
 
+        global _codex_refuses_token_limit
         body: dict[str, Any] = {
             "model": self.model,
-            "instructions": instructions,
             "store": False,
             "stream": True,
-            "input": self._to_input(non_system),
             "tool_choice": "auto",
             "parallel_tool_calls": True,
         }
-        if isinstance(final_max_tokens, int) and final_max_tokens > 0:
+        if isinstance(final_max_tokens, int) and final_max_tokens > 0 and not _codex_refuses_token_limit:
             body["max_output_tokens"] = final_max_tokens
         effort = _normalize_reasoning_effort(self.reasoning_effort)
         if effort:
             body["reasoning"] = {"effort": effort}
-        converted_tools = self._to_tools(list(tools))
-        if converted_tools:
-            body["tools"] = converted_tools
-
         # The default HTTP timeout also bounds the whole call, including retries.
         # A read timeout alone restarts after each incoming chunk.
         timeout_budget = float(timeout) if timeout and timeout > 0 else 120.0
@@ -1312,7 +1872,10 @@ class CodexResponsesModelClient:
                 raise ModelClientTimeoutError("Codex Responses request exceeded timeout budget.")
             return remaining
 
+        received_output = False
+
         def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal received_output
             for attempt in range(2):
                 text_parts: list[str] = []
                 thinking_parts: list[str] = []
@@ -1324,7 +1887,18 @@ class CodexResponsesModelClient:
                 fn_calls: dict[int, dict[str, Any]] = {}
                 client = self._http.get(lambda: _httpx.Client(timeout=remaining_budget(), limits=http_pool_limits()))
                 request_started = _time.monotonic()
-                with client.stream("POST", self._ENDPOINT, json=payload, headers=self._headers(), timeout=remaining_budget()) as resp:
+                headers = self._headers()
+                key = _prompt_profile(self.provider, self.model, " ".join(rules), payload.get("tools") or [],
+                                      account=headers["ChatGPT-Account-Id"])
+                if key:
+                    headers["session-id"] = key
+                    payload = {**payload, "prompt_cache_key": key}
+                with client.stream("POST", self._ENDPOINT, json=payload, headers=headers, timeout=remaining_budget()) as resp:
+                    bound = _prompt_context.get()
+                    if bound and bound.profile is not None:
+                        length = getattr(getattr(resp, "request", None), "headers", {}).get("content-length")
+                        if isinstance(length, str) and length.isdecimal():
+                            bound.profile["payload_bytes"] = int(length)
                     if resp.status_code >= 400:
                         detail = resp.read().decode("utf-8", errors="replace")
                         detail = " ".join(detail.split())
@@ -1336,11 +1910,16 @@ class CodexResponsesModelClient:
                         ):
                             logger.info("Recovered Codex OAuth credentials after an authentication error; retrying request once")
                             continue
+                        if resp.status_code == 429 and (used_up := _codex_usage_limit(detail)):
+                            raise used_up
                         if len(detail) > 500:
                             detail = detail[:497].rstrip() + "..."
-                        raise ModelClientConfigurationError(
+                        error_type = CodexSignInError if resp.status_code == 401 else ModelClientConfigurationError
+                        error = error_type(
                             f"Codex Responses request failed with HTTP {resp.status_code}: {detail or resp.reason_phrase}"
                         )
+                        error.status_code = resp.status_code
+                        raise error
                     resp.raise_for_status()
                     for raw_line in _deadline_response_lines(resp, request_deadline):
                         line = raw_line.strip() if isinstance(raw_line, str) else raw_line.decode().strip()
@@ -1374,6 +1953,7 @@ class CodexResponsesModelClient:
                         if etype == "response.output_text.delta":
                             delta = ev.get("delta", "")
                             text_parts.append(delta)
+                            received_output |= bool(delta)
                             if text_delta_callback is not None and delta:
                                 try:
                                     text_delta_callback(delta)
@@ -1388,6 +1968,7 @@ class CodexResponsesModelClient:
                         elif etype == "response.output_item.added":
                             item = ev.get("item", {})
                             if item.get("type") == "function_call":
+                                received_output = True
                                 idx = ev.get("output_index", len(fn_calls))
                                 fn_calls[idx] = {
                                     "id": item.get("call_id") or item.get("id", ""),
@@ -1407,13 +1988,19 @@ class CodexResponsesModelClient:
                         elif etype == "response.output_item.done":
                             item = ev.get("item", {})
                             if item.get("type") == "function_call":
+                                received_output = True
                                 call_id = item.get("call_id") or item.get("id", "")
                                 args_str = item.get("arguments", "{}")
                                 tool_blocks.append(_tool_use_block(call_id, item.get("name", ""), args_str))
                 if completion.get("status") in {"failed", "cancelled"}:
                     code = str(completion.get("error_code") or completion["status"])
-                    retryable = code in {"failed", "server_error", "temporarily_unavailable", "overloaded_error"}
-                    if retryable and attempt == 0 and not text_parts and not tool_blocks and not fn_calls:
+                    if code == "usage_limit_reached":
+                        raise ModelUsageLimitError()
+                    retryable = (
+                        code in {"failed", "server_error", "temporarily_unavailable", "overloaded_error"}
+                        and not received_output and not terminal_content
+                    )
+                    if retryable and attempt == 0:
                         logger.warning("Model stream failed before output; retrying once (code=%s)", code)
                         continue
                     raise ModelClientResponseError(code, retryable=retryable)
@@ -1465,26 +2052,49 @@ class CodexResponsesModelClient:
                 **({"time_to_first_output_ms": first_output_ms} if first_output_ms is not None else {}),
             }
 
-        try:
+        transient = _httpx_transient_exception_types()
+
+        def retry_before_output(exc):
+            return (isinstance(exc, transient) and not received_output
+                    and _time.monotonic() < request_deadline)
+
+        def send(request):
             try:
-                return _invoke(body)
-            except _httpx_transient_exception_types() as exc:
-                logger.warning(
-                    "Codex Responses request hit a transient transport error; retrying once: %s",
-                    exc,
-                )
-                try:
-                    return _invoke(body)
-                except _httpx_transient_exception_types() as retry_exc:
-                    raise ModelClientConfigurationError(
-                        "Codex Responses request failed while waiting for model response."
-                    ) from retry_exc
-        except ModelClientConfigurationError as exc:
-            if "max_output_tokens" in body and _codex_max_output_tokens_unsupported(str(exc)):
-                retry_body = dict(body)
-                retry_body.pop("max_output_tokens", None)
-                return _invoke(retry_body)
-            raise
+                return Retrying(
+                    reraise=True,
+                    retry=retry_if_exception(retry_before_output),
+                    stop=stop_after_attempt(2),
+                    before_sleep=lambda _: logger.warning(
+                        "Codex Responses transport failed before output; retrying once"),
+                )(_invoke, request)
+            except transient as exc:
+                # Tenacity will not start another attempt after the deadline.
+                # Keep an exhausted deadline distinct from a transport failure.
+                remaining_budget()
+                raise ModelClientConfigurationError(
+                    "Codex Responses request failed while waiting for model response."
+                ) from exc
+
+        # Every pass leaves out something optional that was refused, so this ends.
+        while True:
+            try:
+                result = send({**body, **steady.fields()})
+                break
+            except (ModelClientConfigurationError, ModelClientResponseError) as exc:
+                if received_output:
+                    # Part of the answer already went out. A repeat would send it twice.
+                    raise
+                if "max_output_tokens" in body and _codex_max_output_tokens_unsupported(str(exc)):
+                    _codex_refuses_token_limit = True
+                    logger.warning("Codex Responses refuses max_output_tokens; leaving it out from now on")
+                    body.pop("max_output_tokens")
+                elif not ((getattr(exc, "status_code", None) in {400, 422}
+                           or str(getattr(exc, "code", "")).startswith("invalid")) and steady.leave_out(str(exc))):
+                    raise
+        steady.accepted()
+        _profile_start(steady)
+        steady.mark_calls(result["content"])
+        return result
 
 
 def build_model_client_from_settings(
@@ -1506,8 +2116,7 @@ def build_model_client_from_settings(
         raw_codex_token = api_key.strip() if isinstance(api_key, str) and api_key.strip() else ""
         # OPENAI_API_KEY / NULLION_OPENAI_API_KEY may hold a platform API key
         # even when the selected provider is Codex. A platform key is not a
-        # Codex OAuth token, so do not treat it as one and leave room for the
-        # caller to fall back to the platform OpenAI client.
+        # Codex OAuth token. Never substitute one provider for the other.
         codex_token = "" if raw_codex_token.startswith("sk-") else raw_codex_token
         refresh_token = getattr(model_cfg, "codex_refresh_token", None) if model_cfg is not None else None
         refresh_token = refresh_token.strip() if isinstance(refresh_token, str) else ""
@@ -1634,6 +2243,18 @@ def build_model_client_from_settings(
         if OpenAI is None:  # pragma: no cover
             raise ModelClientConfigurationError("openai package is not installed")
         base_url = getattr(model_cfg, "openai_base_url", None)
+        base_url = base_url.strip() if isinstance(base_url, str) and base_url.strip() else None
+        key_error = openai_key_error(provider, api_key, base_url)
+        if key_error:
+            raise ModelClientConfigurationError(key_error)
+        if base_url is None and provider == "custom":
+            raise ModelClientConfigurationError(
+                "The custom provider has no endpoint configured. Fill in the Base URL "
+                "under Settings → Model."
+            )
+        if base_url is None and provider == "openai":
+            # The SDK would otherwise read an endpoint left in OPENAI_BASE_URL.
+            base_url = "https://api.openai.com/v1"
         model_name = (getattr(model_cfg, "openai_model", None) or "").strip()
         if not model_name:
             raise ModelClientConfigurationError(
@@ -1644,7 +2265,7 @@ def build_model_client_from_settings(
             )
         client = OpenAI(
             api_key=api_key,
-            base_url=base_url.strip() if isinstance(base_url, str) and base_url.strip() else None,
+            base_url=base_url,
         )
         return OpenAIChatCompletionsModelClient(
             client=client,
@@ -1685,6 +2306,10 @@ def clone_model_client_with_model(client: object, model_name: str) -> object:
 
 
 __all__ = [
+    "CodexSignInError",
+    "ModelUsageLimitError",
+    "model_failure_notice",
+    "usage_limit_notice",
     "ModelClientConfigurationError",
     "AnthropicMessagesModelClient",
     "OpenAIChatCompletionsModelClient",

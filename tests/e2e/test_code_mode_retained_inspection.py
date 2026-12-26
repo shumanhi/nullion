@@ -108,7 +108,9 @@ def test_invalid_projection_pointer_is_repaired_locally_without_research_restart
                 wire=json.dumps(kwargs['messages'])
                 assert 'available_keys' in wire and 'correct_arguments' in wire
                 code="call_tool('inspect_retained_evidence', {'requests':[{'invocation_id':saved['invocation_id'],'json_pointer':'/items/0','offset':0,'length':1000}]})['output']"
-                if implicit_window:code=code.replace(",'offset':0,'length':1000",'')
+                if implicit_window:
+                    code = code.replace(",'offset':0,'length':1000",'').replace("}]}", "},"
+                        "{'invocation_id':saved['invocation_id'],'json_pointer':'/items/99'}]}")
                 names=['inspect_retained_evidence']
             else:
                 assert self.phase==5,'Local inspection correction must not restart source research'
@@ -133,6 +135,11 @@ def test_invalid_projection_pointer_is_repaired_locally_without_research_restart
     inspections=[r for r in turn['tool_results'] if r['tool_name']=='inspect_retained_evidence']
     assert [r['status'] for r in inspections]==['failed','completed']
     assert inspections[0]['output']['request_errors'][0]['available_keys']==['items','body']
+    if implicit_window:
+        window, = inspections[1]["output"]["windows"]
+        assert "Verified option 37" in window["content"]
+        error, = inspections[1]["output"]["request_errors"]
+        assert error["valid_prefix"] == "/items" and error["array_length"] == 1
 
 
 def test_source_facts_after_scope_change_remain_exact_without_rereading(tmp_path, monkeypatch):
@@ -177,7 +184,9 @@ def test_source_facts_after_scope_change_remain_exact_without_rereading(tmp_path
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol is not None:
                 return protocol
-            if not kwargs.get('tools'):
+            # After the evidence update the writer can be text-only. It
+            # must still see the exact quotes from the original two reads.
+            if not kwargs.get('tools') and self.phase != 3:
                 return text('{}')
             self.phase += 1
             if self.phase in {1, 3}:

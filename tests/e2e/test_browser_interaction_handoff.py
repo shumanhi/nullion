@@ -200,10 +200,12 @@ def test_telegram_showtimes_followup_opens_controls_and_reads_seats(tmp_path, mo
     monkeypatch.setattr(Bot, "send_chat_action", typing)
     bot = Bot(token)
 
-    async def send(number, text):
+    async def send(number, text, *, reply_to=None):
         message = {"message_id": number, "date": int(datetime.now(UTC).timestamp()), "text": text,
                    "chat": {"id": 202, "type": "private"},
                    "from": {"id": 202, "is_bot": False, "first_name": "Fixture"}}
+        if reply_to is not None:
+            message["reply_to_message"] = reply_to
         update = Update.de_json({"update_id": number, "message": message}, bot)
         start = time.monotonic()
         await service.on_message(update, SimpleNamespace(bot=None))
@@ -213,14 +215,19 @@ def test_telegram_showtimes_followup_opens_controls_and_reads_seats(tmp_path, mo
         elapsed_reads = []
         for index, prompt in enumerate(("¿A qué horas dan la película?", "上映時刻は？", "متى تبدأ العروض؟"), 1):
             model.phase = 0
+            if index > 1:
+                await send(index * 2 - 2, "/new")
             before = len(replies)
-            elapsed_reads.append(await send(index, prompt))
+            elapsed_reads.append(await send(index * 2 - 1, prompt))
             assert any("18:30" in text and "19:40" in text for text in replies[before:]), replies
         assert visits == ["/showtimes"] * 3 and not selections
 
         model.interactive = True
         model.phase = 0
-        elapsed_interaction = await send(4, "1 y 2, las dos.")
+        numbered_reply = {"message_id": 900 + len(replies), "date": int(datetime.now(UTC).timestamp()),
+                          "text": replies[-1], "chat": {"id": 202, "type": "private"},
+                          "from": {"id": 123456, "is_bot": True, "first_name": "Nullion"}}
+        elapsed_interaction = await send(6, "1 y 2, las dos.", reply_to=numbered_reply)
         if model.error is not None:
             raise model.error
         turns = runtime.store.list_recent_conversation_events("telegram:202", event_type="conversation.chat_turn")

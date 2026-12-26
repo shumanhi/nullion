@@ -16,6 +16,15 @@ pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Doc
 @pytest.mark.parametrize('explicit_preference',[True,False])
 @pytest.mark.parametrize('backend',['auto','cdp'])
 def test_chat_reopens_same_browser_profile_after_each_close(tmp_path,monkeypatch,record_property,surface,explicit_preference,backend):
+    _reopen_after_each_close(tmp_path,monkeypatch,record_property,surface,explicit_preference,backend)
+
+
+@pytest.mark.parametrize('backend',['auto','cdp'])
+def test_a_browser_that_needs_seven_seconds_to_start_still_answers(tmp_path,monkeypatch,record_property,backend):
+    _reopen_after_each_close(tmp_path,monkeypatch,record_property,'web',True,backend,start_delay=7)
+
+
+def _reopen_after_each_close(tmp_path,monkeypatch,record_property,surface,explicit_preference,backend,start_delay=0):
     from fastapi.testclient import TestClient
     from playwright.sync_api import sync_playwright
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -51,12 +60,17 @@ def test_chat_reopens_same_browser_profile_after_each_close(tmp_path,monkeypatch
     wrapper=tmp_path/'Brave'
     wrapper.write_text('#!/usr/local/bin/python\nimport json,os,sys\n'
         +f'with open({str(launches)!r},"a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
+        +f'import time;time.sleep({start_delay})\n'
         +f'os.execv({executable!r},[{executable!r},"--headless","--no-sandbox",*sys.argv[1:]])\n')
     wrapper.chmod(0o700)
     if not explicit_preference:
-        from nullion.plugins.browser_plugin.backends import auto_backend
-        chrome=tmp_path/'Chrome';chrome.write_text(wrapper.read_text());chrome.chmod(0o700)
-        monkeypatch.setattr(auto_backend,'_CHROME_CANDIDATES',{'Linux':[str(chrome),str(wrapper)]})
+        # Public reads execute in a child process. Both callers must see
+        # the same installed executables, independent of candidate order.
+        for name in ('google-chrome', 'brave-browser'):
+            executable_path = tmp_path / name
+            executable_path.write_text(wrapper.read_text())
+            executable_path.chmod(0o700)
+        monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
     for key,value in {'NULLION_HOME':str(tmp_path/'home'),'NULLION_CODE_MODE':'on','NULLION_BROWSER_BACKEND':backend,
             'NULLION_BROWSER_CDP_URL':endpoint,'NULLION_BROWSER_PREFERRED':'brave','NULLION_BROWSER_PATH':str(wrapper),
             'NULLION_BROWSER_USER_DATA_DIR':str(profile),'NULLION_BROWSER_BLOCK_PRIVATE':'false'}.items():monkeypatch.setenv(key,value)
@@ -125,7 +139,7 @@ def test_chat_reopens_same_browser_profile_after_each_close(tmp_path,monkeypatch
         assert all(f'--remote-debugging-port={port}' in args and f'--user-data-dir={profile}' in args for args in arguments)
         assert not any('--headless' in args for args in arguments)
         assert len(cookies)>=3 and all('saved-login=37' in cookie for cookie in cookies),cookies
-        assert sum(samples)/len(samples)<8 and max(samples)<12,samples
+        assert sum(samples)/len(samples)<8+start_delay and max(samples)<12+start_delay,samples
         record_property('mean_reopen_seconds',sum(samples)/len(samples))
     finally:
         asyncio.run(close_browser());source.shutdown();source.server_close()

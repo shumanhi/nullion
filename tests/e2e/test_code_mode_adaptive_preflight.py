@@ -76,7 +76,8 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
             finally:browser.close()
         return {'result_kind':'source_observations','report_status':'completed','goal_status':'answered',
             'observations':[{'label':'Flight','value':finding,'quote':finding,'source_url':result_url}],
-            'page_url':result_url,'artifact_paths':[]}
+            'page_url':result_url,'artifact_paths':[],
+            'browser_tab_cleanup':{'verified':True,'closed_count':1}}
     monkeypatch.setattr(browser_use_adapter,'browser_use_python',lambda:sys.executable)
     monkeypatch.setattr(browser_use_worker,'run_isolated_browser_task',worker)
     class Model:
@@ -119,7 +120,7 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
                     assert response.status_code==200,response.text
                     visible=response.json()['text']
                 else:
-                    message_number[0]+=1;sent=[]
+                    message_number[0]+=2;sent=[]
                     class Message:
                         text=prompt+' '+url;message_id=message_number[0];reply_to_message=None
                         chat=SimpleNamespace(id=123,send_action=lambda **kw:asyncio.sleep(0))
@@ -135,7 +136,15 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
                             record(value)
                             return SimpleNamespace(message_id=message_number[0]+100, edit_text=edit_text,
                                 delete=lambda: asyncio.sleep(0))
-                    asyncio.run(service.on_message(SimpleNamespace(update_id=message_number[0],message=Message()),SimpleNamespace(bot=None)))
+                    async def send_case():
+                        if n:
+                            reset = Message()
+                            reset.text, reset.message_id = '/new', message_number[0] - 1
+                            await service.on_message(SimpleNamespace(update_id=reset.message_id, message=reset),
+                                                     SimpleNamespace(bot=None))
+                        await service.on_message(SimpleNamespace(update_id=message_number[0], message=Message()),
+                                                 SimpleNamespace(bot=None))
+                    asyncio.run(send_case())
                     assert sent
                     visible=sent[-1]
                 samples.append(time.monotonic()-started)
@@ -151,7 +160,14 @@ def test_explicit_interaction_submits_form_after_preflight_in_one_program(tmp_pa
                 assert native[1]['output']['goal_status']=='answered'
                 assert all(r['status']=='completed' for r in results),results
                 assert not any(r['tool_name'] in {'browser_navigate','browser_extract_text','browser_read_pages'} for r in results),results
-                assert len([r for r in results if r['tool_name']=='code_mode'])==1
+                program, = [r for r in results if r['tool_name']=='code_mode']
+                preflight, = [step for step in program['output']['operations']
+                              if step['tool_name'] == 'browser_run_task' and 'native_step' in step]
+                assert preflight['operation_kind'] == 'read'
+                assert preflight['interaction_performed'] is False
+                performed, = [step for step in program['output']['operations']
+                               if step['tool_name'] == 'browser_run_task' and step.get('worker_tab_closed')]
+                assert performed['invocation_id'] == native[1]['invocation_id']
                 assert model.phase==3
         assert len(workers)==len(submitted)==3
         assert all(q=={'origin':['EWR'],'destination':['LAX'],'date':['2031-04-08']} for q in submitted)
@@ -247,6 +263,123 @@ def test_public_listing_readiness_opens_the_observed_detail_without_a_worker(tmp
         assert all('observed_text' not in page for page in first['documents'])
         assert by_name['browser_read_pages']['status'] == 'completed'
         assert [path for path in reads if path != '/favicon.ico'] == ['/catalog', '/detail'] and not workers
+    finally:
+        registry.run_cleanup_hooks()
+        site.shutdown()
+        site.server_close()
+
+
+@pytest.mark.parametrize("vm,blank", [(False, False), (True, False), (True, True), (False, True)])
+def test_source_modes_match_dispatch_in_chat(tmp_path, monkeypatch, vm, blank):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.plugins.browser_plugin import register_browser_tools
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.preferences import save_preferences
+    from nullion.tools import ToolRegistry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, call, text
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    save_preferences({'outbound_request_mode': 'allow_all'})
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on' if vm else 'off')
+    monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'playwright')
+    monkeypatch.setenv('NULLION_BROWSER_HEADLESS', 'true')
+    monkeypatch.setenv('NULLION_BROWSER_BLOCK_PRIVATE', 'false')
+    accesses = []
+
+    class Source(BaseHTTPRequestHandler):
+        def do_GET(self):
+            accesses.append(self.path)
+            body = ('<html><body><main></main><script>setTimeout(() => '
+                    'document.querySelector("main").innerHTML="<p>Horario: 18:25</p>", 320)'
+                    '</script></body></html>').encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    site = ThreadingHTTPServer(('127.0.0.1', 0), Source)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{site.server_port}/"
+    task = {'url': url, 'task': 'Horario', 'execution_kind': 'read'}
+
+    class Model:
+        phase = 0
+
+        def create(self, **kwargs):
+            if (protocol := workflow_provider_reply(kwargs, completion=True)) is not None:
+                return protocol
+            if not kwargs.get('tools'):
+                return text('{}')
+            self.phase += 1
+            if blank and self.phase == 1:
+                return call('request_tool_scope', {'capabilities': ['web'],
+                    'tool_names': ['browser_read_pages', 'browser_navigate'],
+                    'required_tool_names': ['browser_read_pages', 'browser_navigate']})
+            if blank and not vm and self.phase <= 11:
+                # Replay the production sequence of eight separate decisions.
+                # Opening a page must release only the stale read signature.
+                if self.phase == 10:
+                    return call('browser_navigate', {'url': url})
+                step = call('browser_read_pages', {'pages': [{'read_kind': 'text'}]})
+                step['content'][0]['id'] = 'read-' + str(self.phase)
+                return step
+            if blank and self.phase == 2:
+                # A single program can handle three failures before returning
+                # to the model. Exercise the last safe fallback in this program.
+                return call('code_mode', {'tool_names': ['browser_read_pages', 'browser_navigate'], 'code':
+                    "args = {'pages': [{'read_kind': 'text'}]}\n"
+                    "for i in range(3):\n"
+                    "    result = call_tool('browser_read_pages', args, on_error='return')\n"
+                    f"call_tool('browser_navigate', {{'url':{url!r}}})\n"
+                    "call_tool('browser_read_pages', args)['output']['documents'][0]['text']"})
+            if self.phase == 1:
+                return call('request_tool_scope', {'capabilities': ['web'], 'tool_names': ['browser_run_task'],
+                    'required_tool_names': ['browser_run_task'], 'public_source_scope': 'supplied_only'})
+            if self.phase == 2:
+                tools = {row['name']: row for row in kwargs['tools']}
+                if vm:
+                    assert 'adaptive_interaction' not in tools['code_mode']['description']
+                    return call('code_mode', {'tool_names': ['browser_run_task'], 'code':
+                        "spec = describe_tool('browser_run_task')\n"
+                        "assert spec['input_schema']['properties']['execution_kind']['enum'] == ['read']\n"
+                        f"call_tool('browser_run_task', {task!r})['output']['documents'][0]['text']"})
+                assert tools['browser_run_task']['input_schema']['properties']['execution_kind']['enum'] == ['read']
+                return call('browser_run_task', task)
+            assert '18:25' in str(kwargs['messages'])
+            return text(f"Horario: 18:25. [Fuente]({url})")
+
+    registry = ToolRegistry()
+    register_browser_tools(registry, policy=BrowserPolicy(), model_client_getter=lambda: pytest.fail("worker"))
+    cid = 'web:scoped-reader'
+    try:
+        with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as client:
+            response = client.post('/api/chat', json={'text': 'Solo el horario de esta página ' + url,
+                                                       'conversation_id': cid})
+        assert response.status_code == 200
+        assert '18:25' in response.json()['text'], response.json()['text']
+        turn, = [row for row in runtime.store.list_conversation_events(cid)
+                 if row['event_type'] == 'conversation.chat_turn']
+        scope, = [r for r in turn['tool_results'] if r['tool_name'] == 'request_tool_scope']
+        if blank:
+            pages = [r for r in turn['tool_results'] if r['tool_name'] == 'browser_read_pages']
+            misses = [r for r in pages if r['output'].get('reason') == 'source_not_ready']
+            assert len(misses) == 2
+            assert len(pages) == (4 if vm else 9)
+            assert all(r['output'].get('reason') == 'repeated_read_skipped' for r in pages[2:-1])
+            assert pages[-1]['status'] == 'completed' and pages[-1]['output']['completed_pages'] == 1
+            assert accesses.count('/') == 1
+            return
+        assert scope['output']['public_source_scope'] == 'supplied_only'
+        read, = [r for r in turn['tool_results'] if r['tool_name'] == 'browser_run_task']
+        assert read['status'] == 'completed' and read['output']['completed_pages'] == 1
+        assert not read['output']['strategy']['adaptive_browser_started']
+        assert accesses.count('/') == 1
     finally:
         registry.run_cleanup_hooks()
         site.shutdown()

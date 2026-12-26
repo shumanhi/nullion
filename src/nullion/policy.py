@@ -1,6 +1,6 @@
 """Policy and access-request decision primitives for Project Nullion."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from fnmatch import fnmatch
@@ -82,6 +82,7 @@ class SentinelPolicy:
 
 OPERATOR_PERMISSION_PRINCIPAL = "global:operator"
 GLOBAL_PERMISSION_PRINCIPAL = OPERATOR_PERMISSION_PRINCIPAL
+_SHARED_PERMISSION_PRINCIPALS = frozenset({GLOBAL_PERMISSION_PRINCIPAL, "operator", "workspace:workspace_admin"})
 TOOL_PERMISSION_SCOPE_GLOBAL = "global"
 TOOL_PERMISSION_SCOPE_WORKSPACE = "workspace"
 
@@ -91,22 +92,54 @@ def is_end_user_principal(principal_id: str | None) -> bool:
 
 
 def permission_scope_principal(principal_id: str | None = None) -> str:
-    """Return the global permission owner for a principal.
+    """Return who owns the remembered permissions of a principal.
 
-    Tool invocations still keep their original principal and workspace metadata
-    for audit, resume, and notification routing. Grants and remembered boundary
-    decisions are global so an approval from one workspace follows the operator
-    across web, Telegram, Slack, Discord, delegated workers, and future adapters.
+    The admin's permissions follow them across web, Telegram, Slack, Discord,
+    scheduled jobs and background work. Each member has their own, so nothing
+    the admin allowed for themselves or for someone else applies to them.
     """
-    return OPERATOR_PERMISSION_PRINCIPAL
+    from nullion.users import member_principal
+
+    return member_principal(principal_id) or OPERATOR_PERMISSION_PRINCIPAL
+
+
+def boundary_permission_principal(principal_id: str | None, boundary_kind: BoundaryKind | None) -> str:
+    """Web access is one shared policy; files and accounts belong to a person."""
+    if boundary_kind is BoundaryKind.OUTBOUND_NETWORK:
+        return GLOBAL_PERMISSION_PRINCIPAL
+    return permission_scope_principal(principal_id)
+
+
+def permission_owner_candidates(
+    principal_id: str | None, *, boundary_kind: BoundaryKind | None = None,
+) -> frozenset[str]:
+    """Return every stored owner whose permissions a principal may use."""
+    text = str(principal_id or "").strip()
+    owner = boundary_permission_principal(principal_id, boundary_kind)
+    shared = _SHARED_PERMISSION_PRINCIPALS if owner == GLOBAL_PERMISSION_PRINCIPAL else frozenset()
+    return frozenset({text, owner} - {""}) | shared
+
+
+def boundary_rules_for_principal(rules, principal_id: str | None, boundary_kind: BoundaryKind):
+    """Yield the remembered rules that apply to a principal, under its own owner.
+
+    A limit the admin set for everyone still limits members; only the admin's
+    allowances stay with the admin.
+    """
+    owner = boundary_permission_principal(principal_id, boundary_kind)
+    candidates = permission_owner_candidates(principal_id, boundary_kind=boundary_kind)
+    for rule in rules:
+        if rule.kind is not boundary_kind:
+            continue
+        shared = rule.principal_id in _SHARED_PERMISSION_PRINCIPALS
+        if rule.principal_id in candidates or shared and rule.mode is not PolicyMode.ALLOW:
+            yield replace(rule, principal_id=owner) if shared else rule
 
 
 def tool_permission_scope_for_name(tool_name: str | None) -> str:
     """Return the default grant scope for a tool name.
 
-    Tool approval memory is global by default. Workspace isolation is enforced
-    by filesystem roots and provider connection resolution, not by hiding tool
-    approvals from other sessions or platforms.
+    The admin's tool approvals apply in all their sessions and platforms.
     """
     return TOOL_PERMISSION_SCOPE_GLOBAL
 
@@ -120,6 +153,9 @@ def permission_grant_principal(
     boundary_kind: BoundaryKind | str | None = None,
 ) -> str:
     """Return the principal that should own remembered permission state."""
+    owner = permission_scope_principal(principal_id)
+    if owner != GLOBAL_PERMISSION_PRINCIPAL:
+        return owner
     normalized_scope = str(permission_scope or "").strip().lower()
     if not normalized_scope:
         candidate_tool = tool_name
@@ -208,29 +244,6 @@ def normalize_outbound_network_selector(target: str) -> str:
     parsed = urlparse(target if "://" in target else f"https://{target}")
     host = (parsed.hostname or target).lower().strip(".")
     return _policy_domain_for_host(host)
-
-
-def _selector_matches(rule: BoundaryPolicyRule, request: BoundaryPolicyRequest) -> bool:
-    if rule.selector == "*":
-        return True
-    if request.boundary.kind is BoundaryKind.OUTBOUND_NETWORK:
-        return normalize_outbound_network_selector(rule.selector) == normalize_outbound_network_selector(
-            request.boundary.target
-        )
-    target = request.boundary.target
-    if rule.selector == target:
-        return True
-    if request.boundary.kind is BoundaryKind.ACCOUNT_ACCESS and rule.selector.endswith(":*"):
-        base_selector = rule.selector[:-2]
-        if target == base_selector or target.startswith(f"{base_selector}:"):
-            return True
-    if fnmatch(target, rule.selector):
-        return True
-    if rule.selector.endswith("/*") and target == rule.selector[:-2]:
-        return True
-    if _selector_matches_www_family(selector=rule.selector, target=target):
-        return True
-    return False
 
 
 def _selector_specificity(rule: BoundaryPolicyRule, request: BoundaryPolicyRequest) -> int:

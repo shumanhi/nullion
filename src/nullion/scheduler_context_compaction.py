@@ -58,13 +58,13 @@ def _cron_row_matches_reference(row: Mapping[str, object], reference_text: str) 
 
 def _dedupe_cron_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     deduped: list[dict[str, object]] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[str] = set()
     for row in rows:
-        cron_id, name = _cron_row_identity(row)
-        key = (cron_id.casefold(), name.casefold())
-        if key in seen:
-            continue
-        seen.add(key)
+        cron_id, _ = _cron_row_identity(row)
+        if cron_id:
+            if cron_id in seen:
+                continue
+            seen.add(cron_id)
         deduped.append(row)
     return deduped
 
@@ -101,7 +101,7 @@ def compact_list_crons_output_for_context(
                 "executed", "terminal_user_action_required", "connection_state", "failure_scope", "source_urls"):
         if key in output:
             compact[key] = output[key]
-    for key in ("offset", "limit", "matched_count", "inventory_version", "has_more", "next_offset", "inventory_scope", "creator_attribution"):
+    for key in ("offset", "limit", "matched_count", "enabled_count", "disabled_count", "inventory_version", "has_more", "next_offset", "inventory_scope", "creator_attribution", "recent_changes", "search_match"):
         if key in output:
             compact[key] = output[key]
     if isinstance(output.get("query"), str):

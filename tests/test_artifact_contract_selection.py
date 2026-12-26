@@ -35,13 +35,35 @@ def test_only_identical_native_standalone_html_is_equivalent(tmp_path, case):
         receipts.pop()
     if case == "already_reviewed":
         record_delivery_manifest(receipts, [str(first)], candidate_paths=paths)
-    assert equivalent_html_report(paths, receipts, [], registry=registry, allowed_roots=[tmp_path],
-        role="file") == (str(final) if case == "identical" else None)
+    assert equivalent_html_report(paths, receipts, [], registry=registry, allowed_roots=[tmp_path]
+        ) == (str(final) if case == "identical" else None)
     if case == "identical":
-        assert equivalent_html_report(paths, receipts, [str(first)], registry=registry, allowed_roots=[tmp_path],
-            role="file") == str(first)
-        assert equivalent_html_report(paths, receipts, [], registry=registry, allowed_roots=[tmp_path],
-            role="embedded_html") is None
+        assert equivalent_html_report(paths, receipts, [str(first)], registry=registry, allowed_roots=[tmp_path]
+            ) == str(first)
+
+
+@pytest.mark.parametrize("words", ["Traffic 42", "アクセス 42"])
+def test_an_embedded_entry_takes_a_page_without_pictures_but_prefers_one_with_them(tmp_path, words):
+    from nullion.scheduled_artifact_contract import match_deliverables
+    from nullion.tools import ToolResult
+
+    plain, chart, linked = (tmp_path / name for name in ("a-plain.html", "b-chart.html", "c-linked.html"))
+    plain.write_text(f"<html><body><p>{words}</p></body></html>", encoding="utf-8")
+    chart.write_text(f'<html><body><p>{words}</p><svg width="9" height="9"><rect width="5" height="5"/></svg></body></html>',
+                     encoding="utf-8")
+    linked.write_text(f'<html><body><p>{words}</p><img src="figure.png"></body></html>', encoding="utf-8")
+    receipts = [ToolResult(path.name, "file_write", "completed", {"artifact_paths": [str(path)]})
+                for path in (plain, chart, linked)]
+    embedded = {"role": "embedded_html", "extension": ".html", "required": True}
+
+    def matched(*paths, slots=(embedded,)):
+        missing, found = match_deliverables(slots, [str(path) for path in paths], receipts, None)
+        return len(missing), {path.rsplit("/", 1)[-1] for path in found}
+
+    assert matched(plain) == (0, {plain.name})
+    assert matched(plain, chart) == (0, {chart.name})
+    assert matched(linked) == (1, set())  # Its picture would be missing on the other device.
+    assert matched(plain, chart, slots=(embedded, {**embedded, "role": "file"})) == (0, {plain.name, chart.name})
 
 
 def test_single_html_report_uses_the_saved_roles_before_the_legacy_report_contract():
@@ -214,7 +236,7 @@ def test_artifact_creation_can_retry_without_deletion_but_never_bypasses_approva
 
 
 def test_source_step_handoff_is_bounded_and_excludes_non_source_state_and_credentials():
-    from nullion.agent_orchestrator import _prior_source_step_context
+    from nullion.agent_turn.execution import _prior_source_step_context
     from nullion.tools import ToolResult
     source=ToolResult('source','any_external_adapter','completed',{
         'result_kind':'source_observations','report_status':'blocked','goal_status':'blocked',
@@ -230,7 +252,7 @@ def test_source_step_handoff_is_bounded_and_excludes_non_source_state_and_creden
 
 
 def test_source_handoff_retains_public_search_candidates_as_discovery_only():
-    from nullion.agent_orchestrator import _prior_source_step_context
+    from nullion.agent_turn.execution import _prior_source_step_context
     from nullion.tools import ToolInvocation,_build_web_search_handler
     handler=_build_web_search_handler(lambda query,limit:[{'url':'https://example.org/park','title':'公園',
         'snippet':'A public park source with travel details.'}])
@@ -243,7 +265,7 @@ def test_source_handoff_retains_public_search_candidates_as_discovery_only():
 
 @pytest.mark.parametrize("url",["https://[", "https://[invalid]", "http:///missing-host", "https://example.org:invalid/", "https://user:pass@example.org/"])
 def test_malformed_external_source_urls_cannot_crash_or_leak_into_handoff(url):
-    from nullion.agent_orchestrator import _prior_source_step_context
+    from nullion.agent_turn.execution import _prior_source_step_context
     from nullion.tools import ToolResult
     source=ToolResult("source","external","completed",{"result_kind":"source_observations",
         "page_url":url,"observations":{},"unknowns":{},"sources":[{"url":"https://example.org/valid"}]})
@@ -255,7 +277,7 @@ def test_malformed_external_source_urls_cannot_crash_or_leak_into_handoff(url):
 
 
 def test_repair_scope_does_not_exclude_a_previously_produced_sibling(tmp_path):
-    from nullion.agent_orchestrator import _required_attachment_extensions_from_turn_state
+    from nullion.agent_turn.artifacts import _required_attachment_extensions_from_turn_state
     from nullion.tools import ToolResult
 
     output = tmp_path / "report.pdf"
@@ -290,7 +312,8 @@ def test_prepared_zip_counts_only_for_its_exact_linked_report(tmp_path):
 
 
 def test_typed_html_variant_repair_can_finish_after_research_budget():
-    from nullion.agent_orchestrator import _FocusedRecoveryToolRegistry, _artifact_packaging_recovery_active
+    from nullion.agent_turn.recovery import _FocusedRecoveryToolRegistry
+    from nullion.agent_turn.selection import _artifact_packaging_recovery_active
     from nullion.tools import ToolRegistry
 
     registry = _FocusedRecoveryToolRegistry(ToolRegistry(), {"request_tool_scope", "file_patch", "archive_create"})
@@ -305,3 +328,23 @@ def test_typed_html_variant_repair_can_finish_after_research_budget():
     assert _artifact_packaging_recovery_active(state)
     assert not _artifact_packaging_recovery_active({**state, "iterations": 23})
     assert not _artifact_packaging_recovery_active({**state, "artifact_missing_html_variants": []})
+
+
+@pytest.mark.parametrize(("role", "extension", "name", "content", "kept"), [
+    ("source_image", "", "chart.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>", False),
+    ("source_image", ".svg", "chart.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>", False),
+    ("file", ".csv", "table.csv", "a,b\n1,2\n", True),
+    ("source_image", "", "notes.txt", "メモ", False),
+    ("linked_html", ".html", "page.html", "<html><body><p>42</p></body></html>", True),
+    ("linked_html", ".html", "page.html", "<html><body><img src='gone.png'></body></html>", False),
+])
+def test_a_finished_file_is_kept_when_the_plan_named_another_kind(tmp_path, role, extension, name, content, kept):
+    from nullion.cron_delivery import _partial_report_plan
+    from nullion.tools import ToolResult
+
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    receipts = [ToolResult("write", "file_write", "completed", {"artifact_paths": [str(path)]})]
+    slots = [{"role": role, "extension": extension, "required": True}]
+    formats = (extension,) if extension else ()
+    assert _partial_report_plan(formats, slots, [str(path)], receipts, None) == ((str(path),) if kept else (), ())

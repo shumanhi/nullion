@@ -1,12 +1,91 @@
 """In-memory runtime store for Project Nullion."""
 
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import logging
 from pathlib import Path
 from typing import Any
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import Lock, RLock
+
+logger = logging.getLogger(__name__)
+
+_SUSPENSIONS = RLock()
+# Turns add conversation events while a save indexes rows of another process.
+_CONVERSATION_INDEX = RLock()
+
+_REQUEST_RECORDS = ContextVar("request_runtime_records", default=None)
+
+
+@contextmanager
+def observe_runtime_records(store):
+    """Collect the current request's events without rescanning shared history."""
+    token = _REQUEST_RECORDS.set((store, [], []))
+    try:
+        yield
+    finally:
+        _REQUEST_RECORDS.reset(token)
+
+
+def request_runtime_records(store):
+    current = _REQUEST_RECORDS.get()
+    if current is None or current[0] is not store:
+        return (), ()
+    return current[1], current[2]
+
+
+_RECORD_SAVER = ContextVar("runtime_record_saver", default=None)
+
+
+class _RecordSaver:
+    """Pass on each audit record at once, together with the events recorded just before it."""
+
+    def __init__(self, current_store, save):
+        self._current_store, self._save, self._lock, self._events = current_store, save, Lock(), []
+
+    def add_event(self, store, event):
+        # A change that is still being committed works on a temporary store. Its own
+        # transaction writes those records, or drops them together with the change.
+        if store is self._current_store():
+            with self._lock:
+                self._events.append(event)
+
+    def add_audit_record(self, store, record):
+        if store is self._current_store():
+            self.flush((record,))
+
+    def flush(self, records=()):
+        with self._lock:
+            events, self._events = tuple(self._events), []
+        if not events and not records:
+            return
+        try:
+            self._save(events, records)
+        except Exception:
+            # The step itself may have finished. Its result matters more than this copy of its record.
+            logger.warning("Could not save the records of a running task", exc_info=True)
+
+
+@contextmanager
+def save_records_at_once(current_store, save):
+    """Save the records this execution adds to the current store while it still runs.
+
+    A chat saves its own records when it ends. A scheduled task runs for minutes, and a
+    restart in between would lose the only trace of the actions it already took. An action
+    is normally on record before it runs. While the database is busy its record is queued
+    and the action goes on, so only a stop within that short time loses it.
+    """
+    saver = _RecordSaver(current_store, save)
+    token = _RECORD_SAVER.set(saver)
+    try:
+        yield
+    finally:
+        _RECORD_SAVER.reset(token)
+        saver.flush()
+
 
 _CONVERSATION_EVENT_OBSERVER = ContextVar("conversation_event_observer", default=None)
 
@@ -71,6 +150,7 @@ _CONVERSATION_SESSION_SETTING_FIELDS = frozenset({
     "activity_trace_enabled",
     "chat_streaming_enabled",
     "thinking_display_enabled",
+    "performance_display_enabled",
 })
 
 
@@ -175,6 +255,11 @@ class RuntimeStore:
     reminders: dict[str, ReminderRecord] = field(default_factory=dict)
     suspended_turns: dict[str, SuspendedTurn] = field(default_factory=dict)
     approval_resume_claims: set[str] = field(default_factory=set, repr=False)
+    # Allowed requests that run in this process now. Never saved.
+    approval_resumes_running: dict[str, object] = field(default_factory=dict, repr=False)
+    approval_resumes_ended: set[str] = field(default_factory=set, repr=False)
+    # Cards of a request that is being changed in this process now. Never saved.
+    approvals_being_changed: dict[str, object] = field(default_factory=dict, repr=False)
     doctor_signals: list[SignalRoute] = field(default_factory=list)
     sentinel_signals: list[SignalRoute] = field(default_factory=list)
     sentinel_escalations: list[SentinelEscalationArtifact] = field(default_factory=list)
@@ -195,6 +280,10 @@ class RuntimeStore:
     _dirty_memory_entry_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _memory_reinforcement_only_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _memory_checkpoint_path: Path | None = field(default=None, init=False, repr=False)
+    # Up to where the history lists are known to be saved, see `runtime_persistence.SavedHistory`.
+    _saved_history: Any = field(default=None, init=False, repr=False)
+    # A save could not read what other processes saved. The next one has to.
+    _merge_owed: bool = field(default=False, init=False, repr=False)
     _code_mode_sessions: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
     skill_execution_plans: dict[str, SkillExecutionPlan] = field(default_factory=dict)
     cancelled_mission_ids: set[str] = field(default_factory=set)
@@ -234,6 +323,28 @@ class RuntimeStore:
         self._conversation_session_settings = session_settings
         self._latest_conversation_events = latest
 
+    def index_saved_conversation_events(self, rows: Iterable[dict[str, Any]]) -> None:
+        """Index rows that another process saved. An old one never counts as the latest."""
+        added: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            if isinstance(row.get("conversation_id"), str):
+                added.setdefault(row["conversation_id"], []).append(row)
+        for conversation_id, saved in added.items():
+            with _CONVERSATION_INDEX:
+                ordered = sorted([*self._conversation_events_by_conversation.get(conversation_id, ()), *saved],
+                                 key=lambda event: str(event.get("created_at") or ""))
+                latest: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+                settings: dict[str, Any] = {}
+                for position, event in enumerate(ordered, 1):
+                    latest[(conversation_id, event.get("event_type"))] = (position, event)
+                    if event.get("event_type") == "conversation.session_settings":
+                        settings.update({key: event.get(key) for key in _CONVERSATION_SESSION_SETTING_FIELDS if key in event})
+                # Readers take no lock, so they only ever see finished values.
+                self._conversation_events_by_conversation[conversation_id] = ordered
+                self._latest_conversation_events.update(latest)
+                if settings:
+                    self._conversation_session_settings[conversation_id] = settings
+
     def set_conversation_events(self, events: list[dict[str, Any]]) -> None:
         self.conversation_events = events
         self._rebuild_conversation_event_index()
@@ -246,12 +357,22 @@ class RuntimeStore:
 
     def add_event(self, event: Event) -> None:
         self.events.append(event)
+        current = _REQUEST_RECORDS.get()
+        if current is not None and current[0] is self:
+            current[1].append(event)
+        if (saver := _RECORD_SAVER.get()) is not None:
+            saver.add_event(self, event)
 
     def list_events(self) -> list[Event]:
         return list(self.events)
 
     def add_audit_record(self, record: AuditRecord) -> None:
         self.audit_records.append(record)
+        current = _REQUEST_RECORDS.get()
+        if current is not None and current[0] is self:
+            current[2].append(record)
+        if (saver := _RECORD_SAVER.get()) is not None:
+            saver.add_audit_record(self, record)
 
     def list_audit_records(self) -> list[AuditRecord]:
         return list(self.audit_records)
@@ -285,16 +406,23 @@ class RuntimeStore:
         return self.reminders.pop(task_id, None) is not None
 
     def add_suspended_turn(self, suspended_turn: SuspendedTurn) -> None:
-        self.suspended_turns[suspended_turn.approval_id] = suspended_turn
+        with _SUSPENSIONS:
+            self.suspended_turns[suspended_turn.approval_id] = suspended_turn
 
     def get_suspended_turn(self, approval_id: str) -> SuspendedTurn | None:
-        return self.suspended_turns.get(approval_id)
+        with _SUSPENSIONS:
+            return self.suspended_turns.get(approval_id)
 
-    def remove_suspended_turn(self, approval_id: str) -> None:
-        self.suspended_turns.pop(approval_id, None)
+    def remove_suspended_turn(self, approval_id: str, *, expected: SuspendedTurn | None = None) -> None:
+        # A synchronous caller can receive the admission receipt after the
+        # worker has already asked the next question under the same key.
+        with _SUSPENSIONS:
+            if expected is None or self.suspended_turns.get(approval_id) == expected:
+                self.suspended_turns.pop(approval_id, None)
 
     def list_suspended_turns(self) -> list[SuspendedTurn]:
-        return list(self.suspended_turns.values())
+        with _SUSPENSIONS:
+            return list(self.suspended_turns.values())
 
     def add_doctor_signal(self, route: SignalRoute) -> None:
         self.doctor_signals.append(route)
@@ -354,7 +482,19 @@ class RuntimeStore:
         return list(self.sentinel_escalations)
 
     def add_approval_request(self, approval: ApprovalRequest) -> None:
-        self.approval_requests[approval.approval_id] = approval
+        with _SUSPENSIONS:
+            self.approval_requests[approval.approval_id] = approval
+
+    def restore_missing_approval(self, approval_id: str, saved: "RuntimeStore") -> ApprovalRequest | None:
+        """Install one continuation before publishing its review, unless a live decision won."""
+        with _SUSPENSIONS:
+            if (current := self.get_approval_request(approval_id)) is not None:
+                return current
+            if (review := saved.get_approval_request(approval_id)) is not None:
+                if (turn := saved.get_suspended_turn(approval_id)) is not None:
+                    self.suspended_turns.setdefault(approval_id, turn)
+                self.add_approval_request(review)
+            return review
 
     def get_approval_request(self, approval_id: str) -> ApprovalRequest | None:
         return self.approval_requests.get(approval_id)
@@ -528,17 +668,18 @@ class RuntimeStore:
 
     def add_conversation_event(self, event: dict[str, Any]) -> None:
         normalized = _normalize_conversation_event_record(event)
-        self.conversation_events.append(normalized)
-        conversation_id = normalized.get("conversation_id")
-        if isinstance(conversation_id, str):
-            self._conversation_events_by_conversation.setdefault(conversation_id, []).append(normalized)
-            self._latest_conversation_events[(conversation_id, normalized["event_type"])] = (
-                len(self._conversation_events_by_conversation[conversation_id]), normalized)
-            if normalized.get("event_type") == "conversation.session_settings":
-                settings = self._conversation_session_settings.setdefault(conversation_id, {})
-                for key in _CONVERSATION_SESSION_SETTING_FIELDS:
-                    if key in normalized:
-                        settings[key] = normalized.get(key)
+        with _CONVERSATION_INDEX:
+            self.conversation_events.append(normalized)
+            conversation_id = normalized.get("conversation_id")
+            if isinstance(conversation_id, str):
+                self._conversation_events_by_conversation.setdefault(conversation_id, []).append(normalized)
+                self._latest_conversation_events[(conversation_id, normalized["event_type"])] = (
+                    len(self._conversation_events_by_conversation[conversation_id]), normalized)
+                if normalized.get("event_type") == "conversation.session_settings":
+                    settings = self._conversation_session_settings.setdefault(conversation_id, {})
+                    for key in _CONVERSATION_SESSION_SETTING_FIELDS:
+                        if key in normalized:
+                            settings[key] = normalized.get(key)
         observer = _CONVERSATION_EVENT_OBSERVER.get()
         if observer is not None:
             try:
@@ -571,6 +712,14 @@ class RuntimeStore:
         selected_types = frozenset(event_types) if event_types is not None else None
         return [deepcopy(event) for event in events
                 if selected_types is None or event.get('event_type') in selected_types]
+
+    def read_conversation_events(self, event_types: tuple[str, ...]) -> list[dict[str, Any]]:
+        """Every saved event of these types for a caller that only reads them.
+
+        The rows are new, but what they hold still belongs to the store. Copying years of saved
+        tool results took longer than searching them.
+        """
+        return [dict(event) for event in tuple(self.conversation_events) if event.get("event_type") in event_types]
 
     def list_recent_conversation_events(
         self,

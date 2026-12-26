@@ -229,17 +229,19 @@ async def test_long_cards_keep_all_tasks_native_receipts_and_independent_final(t
 @pytest.mark.parametrize('platform',['telegram','discord'])
 async def test_final_does_not_wait_for_status_ack_or_allow_later_appends(tmp_path,monkeypatch,platform):
     from nullion.task_queue import TaskRecord,TaskPriority,TaskStatus
-    from nullion.task_status_format import format_task_status_summary
+    from nullion.task_status_format import build_task_status_card
     wire=Wire(platform)
     tasks=[TaskRecord(f't{i}','group',f'{platform}:77','telegram:77',f'{i:02d} 確認',
         '比較',TaskStatus.RUNNING,TaskPriority.NORMAL,[],[]) for i in range(20)]
     async with adapter_owner(tmp_path,monkeypatch,platform,wire) as (deliver,store):
         async def update():
-            return await deliver(f'{platform}:77',format_task_status_summary(tasks,planner_summary='Parallel Mission',
-                subject='比較 '+('🧭'*175)),
+            card=build_task_status_card(tasks,planner_summary='Parallel Mission',subject='比較 '+('🧭'*175))
+            return await deliver(f'{platform}:77','legacy text ignored',planner_card=card,
                 is_status=True,group_id='group',status_kind='task_summary')
         assert await update()
         assert len(wire.messages)==2
+        assert '19 確認' in '\n'.join(wire.messages.values())
+        assert 'legacy text ignored' not in '\n'.join(wire.messages.values())
         if platform=='telegram':
             from nullion.run_activity import format_tool_activity_line
             from nullion.tools import ToolResult

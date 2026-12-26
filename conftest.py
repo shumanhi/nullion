@@ -17,4 +17,4 @@ if SRC_ROOT.exists():
     sys.path.insert(0, str(SRC_ROOT))
     sys.path.insert(0, str(APP_ROOT))
 
-pytest_plugins = ['scripts.pytest_test_timings']
+pytest_plugins = ['scripts.pytest_test_timings', 'scripts.set_aside_tests']

@@ -53,7 +53,6 @@ def test_cosmetic_repair_restores_only_unambiguous_prior_title_for_exact_evidenc
 
 
 def test_partial_recovery_keeps_valid_group_whole_and_specific_limitations():
-    from nullion.agent_orchestrator import _preserved_source_answer_on_failure
     results, plan = grouped_source_fixture()
     recovered = recover_selected_source_excerpts(results, plan)
     assert recovered['point_count'] == 2 and recovered['limitation_count'] == 2
@@ -64,12 +63,10 @@ def test_partial_recovery_keeps_valid_group_whole_and_specific_limitations():
     plan['points'][1].update(request_relation='result', semantic_role='context',
         summary='Trail SUV: $137 with unlimited miles.')
     plan['limitation_summaries'] = {row['id']: row['text'] for row in source_answer_context(results)['limitations']}
-    reply, metadata = _preserved_source_answer_on_failure({'tool_results': results,
-        'source_answer_repair_context': {'previous_selection': plan},
-        'source_answer_failure_kind': 'invalid_selection'}, None)
-    assert 'safely combined or verified' not in reply
-    assert all(value in reply for value in results[0].output['unknowns'])
-    assert metadata['fulfillment_satisfied'] is False
+    grouped = recover_selected_source_excerpts(results, plan, authored_only=True)
+    assert grouped['limitation_count'] == 2 and grouped['point_count'] == 2
+    assert 'Trail SUV' in grouped['text'] and '$137' in grouped['text']
+    assert all(value in grouped['text'] for value in results[0].output['unknowns'])
 
 
 def test_recovery_never_silently_joins_different_snapshots():
@@ -103,9 +100,9 @@ def test_citation_numbers_are_stable_across_grouped_findings_intro_and_recovery(
 
 
 def test_source_answer_review_uses_shared_presentation_policy():
-    from nullion.agent_orchestrator import _completion_review_request_context
+    from nullion.agent_turn.reports import _completion_review_request_context
     from nullion.chat_text import REPORT_REVIEW_GUIDANCE
-    policy = _completion_review_request_context({'source_answer_checkpoint': {'presentation': {}}})['report_presentation_contract']
+    policy = _completion_review_request_context({'response_presentation': {'report_presentation':'structured'}})['report_presentation_contract']
     assert policy['review_guidance'] == REPORT_REVIEW_GUIDANCE
     assert 'shared limitation may appear once' in policy['review_guidance']
 

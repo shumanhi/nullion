@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import pytest
+from hypothesis import example, given, settings, strategies as st
 from nullion.tools import _build_spreadsheet_create_handler,ToolInvocation
 
 @pytest.mark.parametrize('format',['xlsx','csv','tsv'])
@@ -93,3 +94,44 @@ def test_table_column_selection_and_explicit_image_bindings_are_independent(tmp_
     with zipfile.ZipFile(args['output_path']) as package:
         images=[name for name in package.namelist() if name.startswith('xl/media/')]
         assert len(images)==(1 if mode=='explicit_image_binding' else 0)
+
+
+@settings(max_examples=10, deadline=None)
+@given(st.sampled_from(["=1+2", "=SUM(1,2)", "=例", "==", "=日付(5)"]), st.booleans())
+@example("=SUM(1,2)", False)
+def test_imported_formula_looking_values_stay_literal(value, mapping):
+    from tempfile import TemporaryDirectory
+    import openpyxl
+
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path, output = root / "table.json", root / "items.xlsx"
+        path.write_text(json.dumps([{"記録": value}] if mapping else [[value]]))
+        args = {"output_path": str(output), "rows_source": {"path": str(path)}}
+        if not mapping:
+            args["columns"] = ["記録"]
+        result = _build_spreadsheet_create_handler(root, include_principal_workspace=False)(
+            ToolInvocation("read", "spreadsheet_create", "fixture:user", args)
+        )
+        assert result.status == "completed", result.error
+        book = openpyxl.load_workbook(output, read_only=True)
+        try:
+            cells = [cell for row in book.active for cell in row if cell.value == value]
+            assert len(cells) == 1 and cells[0].data_type == "s"
+        finally:
+            book.close()
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.integers(-25, 25), st.integers(0, 30))
+def test_preview_uses_only_formula_cells_and_accepts_constants(left, right):
+    import openpyxl
+    from nullion.tools import _spreadsheet_formula_cached_values
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append([left, right])
+    sheet.append([f"=SUM({left},{right})", "=SUM(A1:B1)", "=SUM(1,2)"])
+    sheet["C2"].data_type = "s"
+    assert _spreadsheet_formula_cached_values(sheet) == {"A2": left + right, "B2": left + right}
+    book.close()

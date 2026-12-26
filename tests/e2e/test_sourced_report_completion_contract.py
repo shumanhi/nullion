@@ -173,7 +173,9 @@ def test_real_browser_report_recovers_missing_comparisons_and_pdf_arguments(tmp_
                 ]
                 body = '# Direct route comparison\n\n## Requested windows\n\n| Window | Cost |\n| --- | --- |\n'
                 body += ''.join(f'| **{window}** | USD {cost} |\n' for window, cost in zip(windows, costs))
-                body += '\n' + '\n\n'.join(r['output']['text'] for r in matching)
+                # An older read is shown whole, or as an outline of its values.
+                body += '\n' + '\n\n'.join(
+                    r['output'].get('values_by_json_pointer', {}).get('/text') or r['output']['text'] for r in matching)
                 body += f'\n\n*Cheapest:* {windows[1]} — USD 180\n\n[Open source]({source_link})'
                 calls = [('pdf_create', {'output_path': str(pdf), 'text_pages': [body], 'title': 'Comparison'})]
             elif self.step == 9:

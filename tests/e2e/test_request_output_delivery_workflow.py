@@ -86,8 +86,9 @@ def test_configuration_answer_survives_incidental_old_file_paths(tmp_path, monke
     assert all(path.is_file() for path in root.glob('old-document-*.pdf'))
 
 
+@pytest.mark.parametrize('detached', [False, True])
 @pytest.mark.parametrize('subject', ['Field report', '現地調査'])
-def test_real_approval_callback_edits_one_email_review(tmp_path, monkeypatch, subject):
+def test_real_approval_callback_edits_one_email_review(tmp_path, monkeypatch, subject, detached):
     from nullion import telegram_app
     from nullion.approvals import create_approval_request
     from nullion.config import NullionSettings, TelegramSettings
@@ -104,7 +105,16 @@ def test_real_approval_callback_edits_one_email_review(tmp_path, monkeypatch, su
     class Message:
         chat = SimpleNamespace(id=123)
         message_id = 1
-        async def edit_text(self, text, **kw): edits.append(text)
+        document = SimpleNamespace(file_name='preview.html') if detached else None
+        caption = None
+        async def edit_text(self, text, **kw):
+            if detached:
+                from telegram.error import BadRequest
+                raise BadRequest('There is no text in the message to edit')
+            edits.append(text)
+        async def edit_caption(self, text, **kw):
+            assert kw.get('reply_markup') is None
+            edits.append(text)
         async def reply_text(self, text, **kw): edits.append(text)
     class Query:
         message = Message()
@@ -115,8 +125,10 @@ def test_real_approval_callback_edits_one_email_review(tmp_path, monkeypatch, su
     service = telegram_app.ChatOperatorService(runtime,'123456:abcdefghijklmnopqrstuvwxyz','123',settings)
     asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=Query()),None))
     visible = '\n'.join(edits)
-    assert visible.count('Email draft:') == 1, visible
-    assert visible.count(subject) == 1 and visible.count('reader@example.test') == 1, visible
+    expected_copies = 0 if detached else 1
+    assert visible.count('Email draft:') == expected_copies, visible
+    assert visible.count(subject) == expected_copies and visible.count('reader@example.test') == expected_copies, visible
+    assert 'Approved' in visible
     assert str(runtime.store.get_approval_request(approval.approval_id).status).lower().endswith('approved')
 
 
@@ -137,3 +149,87 @@ def test_live_stage_configuration_answer_has_no_incidental_attachments():
     assert not reply.get('artifacts') and 'MEDIA:' not in reply.get('text',''), reply
     assert event and event.get('response_fulfilled') is True
     assert elapsed < 90000
+
+
+@pytest.mark.parametrize('extension', ['zip', 'csv'])
+def test_code_mode_publishes_native_artifact_evidence_through_web(tmp_path, monkeypatch, extension):
+    import io
+    import zipfile
+
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.tools import build_default_tool_registry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    monkeypatch.setenv('NULLION_FILE_ACCESS_ENABLED', 'true')
+    conversation = 'web:archive-receipt'
+    root = artifact_root_for_principal(conversation)
+    root.mkdir(parents=True, exist_ok=True)
+    contents = 'Region,Value\nNorth,12\nSouth,19\nTotal,31\n'
+    source = root / 'source.csv'
+    source.write_text(contents)
+    path = root / f'combined.{extension}'
+    name = 'archive_create' if extension == 'zip' else 'file_write'
+    args = ({'source_paths': [str(source)], 'output_path': str(path)}
+            if extension == 'zip' else {'path': str(path), 'content': contents})
+
+    class Model:
+        phase = 0
+
+        def create(self, **kw):
+            protocol = workflow_provider_reply(kw, completion=True)
+            if protocol is not None:
+                return protocol
+            if not kw.get('tools'):
+                return text('{}')
+            self.phase += 1
+            if self.phase == 1:
+                return call('request_tool_scope', {'capabilities': ['local_files'], 'tool_names': [name],
+                    'required_tool_names': [name], 'artifact_extensions': [f'.{extension}'],
+                    'required_outcomes': [{'id': 'file', 'kind': 'artifact', 'description': '完成ファイル'}]})
+            if self.phase == 2:
+                return call('code_mode', {'tool_names': [name], 'code': f"call_tool({name!r}, {args!r})['output']['artifact_path']"})
+            if self.phase == 3:
+                wrapper = next(json.JSONDecoder().raw_decode(block['content'][0]['text'])[0]
+                    for message in kw['messages'] if isinstance(message.get('content'), list)
+                    for block in message['content']
+                    if block.get('type') == 'tool_result' and block.get('tool_use_id') == 'code_mode-id')
+                index = next(i for i, row in enumerate(wrapper['output']['native_artifact_receipts'])
+                             if row['artifact']['path'] == str(path))
+                update = call('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'file', 'status': 'verified', 'evidence': [
+                        {'invocation_id': wrapper['invocation_id'],
+                         'json_pointer': (f'/native_artifact_receipts/{index}/artifact/path' if extension == 'zip' else '/value'), 'value': str(path)}]},
+                ]})
+                update['content'][0]['id'] = 'confirm-file'
+                return update
+            assert self.phase == 4, 'The verified file should need no repair round'
+            return text(f'完成ファイルです。\nMEDIA:{path}')
+
+    model = Model()
+    registry = build_default_tool_registry(workspace_root=tmp_path, allowed_roots=[tmp_path])
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+        response = client.post('/api/chat', json={
+            'conversation_id': conversation, 'text': f'内容を確認し、完成した combined.{extension} のみを添付してください。'})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        artifact, = body['artifacts']
+        result = client.get(artifact['url'])
+        assert result.status_code == 200
+        if extension == 'zip':
+            with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
+                assert archive.namelist() == ['source.csv']
+                assert archive.read('source.csv').decode() == contents
+        else:
+            assert result.content.decode() == contents
+
+    terminal = [event for event in runtime.store.list_conversation_events(conversation)
+                if event.get('event_type') == 'conversation.chat_turn'][-1]
+    results = terminal['tool_results']
+    assert sum(row['tool_name'] == name and row['status'] == 'completed' for row in results) == 1
+    assert not any(row.get('output', {}).get('outcome_validation_errors') for row in results)
+    assert terminal['response_fulfilled'] is True

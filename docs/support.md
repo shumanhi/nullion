@@ -27,9 +27,8 @@ What they tell you:
 - `/approvals` shows work paused for your decision.
 - `/tools` shows what is actually registered in this runtime.
 - `/plugins` shows enabled plugins and setup hints.
-- `/verbose` shows whether activity details are `on` or `off`. Planner cards
-  remain enabled for planned work in the current runtime. The old planner-feed
-  environment toggles are not active visibility controls in this build.
+- `/verbose` shows whether activity details are `on` or `off`. Planner cards have
+  their own switch under **Settings → Execution → Planner cards**.
   `/thinking` shows whether provider reasoning summaries are shown separately.
 
 ## Common problems
@@ -94,6 +93,29 @@ Thinking level is also available in the web UI under Settings -> Model -> Chat
 model. Supported values are `low`, `medium`, and `high`; providers or models
 without explicit reasoning controls ignore the setting.
 
+If you use your ChatGPT account, choose **Codex (OAuth)** as the provider:
+
+- **Nullion asks you to sign in again:** use **Re-authenticate** in Settings →
+  Model, or run `nullion-auth --reauth codex`.
+- **Your plan's limit is used up:** wait for the reset time, if one is shown, or
+  choose another provider.
+- **The OpenAI key is reported as invalid:** with the `openai` provider, enter an
+  API key that starts with `sk-`. The ChatGPT sign-in works only with
+  **Codex (OAuth)**.
+
+### An answer stopped early
+
+A question has a limit for model calls, tokens and model time. At the limit,
+Nullion answers with what it found and asks whether to continue or stop. Choose
+`1` to continue with one more portion, or `2` to stop. A narrower question often
+needs no second portion. See
+[Limits for one question](configuration.md#limits-for-one-question).
+
+### Nullion remembers something wrong
+
+Correct it in chat, or edit the entry in the app's memory list. You can also delete it
+there or with `/memory delete`. See [Memory](configuration.md#memory).
+
 ### Telegram ignores messages
 
 Check:
@@ -116,6 +138,12 @@ Check:
 - The sender is authorized in Settings -> Users or `~/.nullion/users.json`.
 - Discord has Message Content Intent enabled.
 - Slack Socket Mode has an app-level token with `connections:write`.
+- The Slack bot has `chat:write`, `im:history`, `files:read` and `files:write`,
+  and the app receives the `message.im` event.
+- The Discord bot can view the channel, send messages and attach files.
+
+If a command is refused in a channel, use it in your private chat with Nullion.
+See [Shared channels](configuration.md#shared-channels).
 
 ### A task is stuck
 
@@ -127,12 +155,13 @@ Run:
 /doctor
 ```
 
-Most stuck work is waiting for one of three things: an approval decision, a new
-boundary grant, or a health action.
+Most stuck work is waiting for one of four things: an approval decision, a new
+boundary grant, a health action, or your choice between Continue and Stop.
+A member's request can also be waiting for the admin.
 
 If the delegated plan itself is unclear, turn on Verbose in Settings, then
-repeat the request. Verbose now means activity details on or off; planner-card
-cards remain enabled independently of Verbose in the current runtime.
+repeat the request. Verbose turns activity details on or off. Planner cards have
+their own switch under **Settings → Execution**.
 
 If you want to force an explicit step-by-step plan for one request, use:
 
@@ -222,7 +251,7 @@ already running with remote debugging enabled. The default CDP endpoint is
 
 Use `playwright` for a clean headless Chromium session. To reuse an existing
 sign-in, open the configured managed browser from Nullion and sign in there.
-Its tabs share the managed session. The optional Stagehand worker uses that
+Its tabs share the managed session. The adaptive browser worker uses that
 session in Auto or CDP mode. See the [browser guide](../src/nullion/plugins/browser_plugin/README.md)
 for setup and troubleshooting.
 
@@ -234,7 +263,7 @@ start Brave, Chrome, or Edge with remote debugging on port 9222.
 
 Nullion now prefers API-backed search only when the configured provider has
 usable credentials. Without a Brave, Google Custom Search, or Perplexity key,
-public web research falls back to browser navigation, page extraction instead of registering a direct fetch/search tool that may fail.
+public web research falls back to browser navigation and page extraction instead of registering a direct fetch/search tool that may fail.
 
 Check:
 
@@ -272,6 +301,9 @@ Email and calendar are preview capabilities. They require all of:
   workspace that made the request, unless an admin intentionally shared a
   supported credential across workspaces
 
+For Google Calendar, connect a connector under Settings → Users → Connections.
+The local Google Workspace provider covers Gmail only.
+
 Skill packs alone do not grant account access.
 
 ## Updates and rollback
@@ -295,8 +327,16 @@ Or from chat:
 /update
 ```
 
-Nullion snapshots the install, runs health checks, and rolls back if checks
-fail. Runtime state backups can be listed and restored with:
+Nullion snapshots the install, saves a copy of `runtime.db`, runs health checks,
+and rolls back if checks fail. After an update from v0.12.0 or earlier, Chromium
+may still be downloading. If web pages don't open after a few minutes, install it
+yourself. On macOS and Linux with the standard installation, run:
+
+```bash
+~/.nullion/venv/bin/python -m playwright install chromium
+```
+
+On Windows, run the installer again. Runtime state backups can be listed and restored with:
 
 ```text
 /backups
@@ -354,9 +394,10 @@ restart can invalidate a prepared tab even though its tracker record survives.
 
 ### Doctor reported repeated empty checks
 
-For recurring match-only jobs, Doctor defaults to one notice after 12
-consecutive successful no-match runs, or a separate notice for repeated failed
-runs. It does not claim these are the same state. Configure monitoring and the
+Doctor treats checks without a match and failed checks separately. An alert-only
+job that can't finish a check gets a notice at the first failure, other jobs after
+three failed runs in a row. A notice after 12 successful checks without a match is
+sent only if you turn it on for that job. Configure monitoring and the
 streak threshold per cron. No daily tracker-summary schedule is required.
 
 ### A follow-up seems to start unrelated work

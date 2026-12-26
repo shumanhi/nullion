@@ -4,16 +4,19 @@ from __future__ import annotations
 
 from nullion.sqlite_connections import sqlite_connection
 
+import base64
 import json
 import os
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from nullion.secure_storage import load_or_create_fernet_key
+from nullion.secure_storage import database_key_storage, load_or_create_fernet_key
 
 
 DEFAULT_NULLION_HOME = Path.home() / ".nullion"
@@ -60,30 +63,12 @@ def _credentials_key_path(db_path: Path) -> Path:
     return DEFAULT_CREDENTIALS_KEY_PATH
 
 
-def _credential_key_storage(db_path: Path) -> str | None:
-    raw = os.environ.get("NULLION_KEY_STORAGE")
-    if raw:
-        return raw
-    if db_path.parent != DEFAULT_NULLION_HOME:
-        return None
-    env_path = DEFAULT_NULLION_HOME / ".env"
-    try:
-        for line in env_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or "=" not in stripped:
-                continue
-            key, value = stripped.split("=", 1)
-            if key.strip() == "NULLION_KEY_STORAGE":
-                return value.strip().strip('"').strip("'")
-    except OSError:
-        return None
-    return None
 
 
 def _cipher_for(db_path: Path) -> Fernet:
     key = load_or_create_fernet_key(
         _credentials_key_path(db_path),
-        storage=_credential_key_storage(db_path),
+        storage=database_key_storage(db_path, DEFAULT_NULLION_HOME),
         keychain_service=KEYCHAIN_SERVICE,
         keychain_account=KEYCHAIN_ACCOUNT,
     )
@@ -129,6 +114,97 @@ def _merge_credentials(
 
 def _normalized_provider(value: object) -> str:
     return str(value or "").strip().lower()
+
+
+MODEL_SETUP_ERRORS = {
+    "openai_key_invalid": (
+        "The saved OpenAI API key isn't valid: OpenAI keys start with \"sk-\". "
+        "Enter a valid key under Settings → Model. To use your ChatGPT sign-in instead, "
+        "choose Codex as the provider."
+    ),
+    "codex_sign_in_failed": (
+        "Nullion couldn't use your Codex sign-in. Sign in again with Re-authenticate under "
+        "Settings → Model, or run `nullion-auth --reauth codex`. To use an OpenAI API key instead, "
+        "choose OpenAI as the provider under Settings → Model."
+    ),
+}
+
+
+def _token_part(token: object, index: int) -> Any:
+    try:
+        part = str(token).strip().split(".")[index]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except Exception:
+        return None
+
+
+def chatgpt_account_id(token: object) -> str | None:
+    """Return the ChatGPT account named inside a Codex sign-in token, if it is one."""
+    try:
+        return _token_part(token, 1)["https://api.openai.com/auth"]["chatgpt_account_id"] or None
+    except Exception:
+        return None
+
+
+def _is_signed_token(key: str) -> bool:
+    """OpenAI also issues short-lived access tokens (workload identity) that work in place of a key."""
+    header = _token_part(key, 0)
+    return key.count(".") == 2 and isinstance(header, dict) and isinstance(header.get("alg"), str)
+
+
+def resolved_model_provider(provider: str | None, api_key: object) -> str | None:
+    """Recognize older installs that saved a ChatGPT sign-in under ``openai``.
+
+    Only the token itself proves that sign-in. Any other key stays with the
+    provider the user chose, even when a Codex sign-in is also saved.
+    """
+    if _normalized_provider(provider) == "openai" and chatgpt_account_id(api_key):
+        return "codex"
+    return provider
+
+
+def openai_key_error(provider: object, api_key: object, base_url: object = None) -> str | None:
+    """Explain a key that OpenAI's own service cannot accept. Other endpoints set their own format."""
+    key = str(api_key or "").strip()
+    if _normalized_provider(provider) != "openai" or not key or key.startswith("sk-") or (
+            _is_signed_token(key) and not chatgpt_account_id(key)):
+        return None
+    endpoint = str(base_url or "").strip()
+    try:
+        host = urlsplit(endpoint).hostname
+    except ValueError:
+        host = None
+    if endpoint and host != "api.openai.com":
+        return None
+    return MODEL_SETUP_ERRORS["openai_key_invalid"]
+
+
+def model_setup_failure(model: object) -> str | None:
+    """Name why the chosen provider produced no model client, as a key of MODEL_SETUP_ERRORS."""
+    provider = getattr(model, "provider", None)
+    if openai_key_error(provider, getattr(model, "openai_api_key", None), getattr(model, "openai_base_url", None)):
+        return "openai_key_invalid"
+    if _normalized_provider(provider) == "codex" and str(getattr(model, "openai_model", None) or "").strip():
+        return "codex_sign_in_failed"
+    return None
+
+
+def model_setup_error(model: object) -> str | None:
+    return MODEL_SETUP_ERRORS.get(model_setup_failure(model) or "")
+
+
+def stored_provider_base_url(credentials: Mapping[str, Any], provider: object) -> str | None:
+    return stored_provider_value(credentials, provider, "base_urls", "base_url")
+
+
+def stored_provider_value(credentials, provider, collection, legacy):
+    """Only the active provider owns legacy single-provider settings."""
+    name = _normalized_provider(provider)
+    values = credentials.get(collection)
+    value = values.get(name) if name and isinstance(values, Mapping) else None
+    if not isinstance(value, str) or not value.strip():
+        value = credentials.get(legacy) if name == _normalized_provider(credentials.get("provider")) else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _normalize_credential_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -196,43 +272,88 @@ def _source_credentials_preserved(source: dict[str, Any], loaded: dict[str, Any]
     return True
 
 
+def _store_payload(conn, cipher, creds):
+    payload = cipher.encrypt(json.dumps(creds, sort_keys=True).encode()).decode("ascii")
+    conn.execute("INSERT OR REPLACE INTO encrypted_credentials (credential_id, payload, updated_at) VALUES (?, ?, ?)",
+                 (_ROW_ID, payload, datetime.now(UTC).isoformat()))
+
+
+def _decode_payload(cipher, row):
+    data = json.loads(cipher.decrypt(str(row[0]).encode("ascii")))
+    if not isinstance(data, dict):
+        raise ValueError("Invalid credential payload")
+    return data
+
+
+def _merge_encrypted_row(target: Path, merge) -> dict[str, Any]:
+    """Read and merge under one SQLite writer lock. Never replace an unreadable row."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cipher = _cipher_for(target)
+    with sqlite_connection(str(target), timeout=10) as conn:
+        conn.executescript(_DDL)
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT payload FROM encrypted_credentials WHERE credential_id = ?", (_ROW_ID,)).fetchone()
+        current = _decode_payload(cipher, row) if row is not None else {}
+        updated = merge(current)
+        _store_payload(conn, cipher, updated)
+    return updated
+
+
+def update_credentials(path: Path, change) -> None:
+    target = path.with_name("runtime.db")
+    if path.exists():
+        migrate_credentials_json_to_db(path, db_path=target)
+
+    def apply(current):
+        change(current)
+        return current
+
+    _merge_encrypted_row(target, apply)
+
+
 def save_encrypted_credentials(creds: dict[str, Any], *, db_path: str | Path | None = None) -> Path:
     target = Path(db_path).expanduser() if db_path is not None else _credentials_db_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(creds, sort_keys=True).encode("utf-8")
-    encrypted = _cipher_for(target).encrypt(payload).decode("ascii")
+    cipher = _cipher_for(target)
     with sqlite_connection(str(target), timeout=10) as conn:
         conn.executescript(_DDL)
-        conn.execute(
-            """INSERT OR REPLACE INTO encrypted_credentials
-               (credential_id, payload, updated_at)
-               VALUES (?, ?, ?)""",
-            (_ROW_ID, encrypted, datetime.now(UTC).isoformat()),
-        )
+        _store_payload(conn, cipher, creds)
     return target
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class EncryptedCredentialRow:
+    """An immutable SQLite snapshot. Compare before opening the key store."""
+
+    path: Path
+    payload: str
+
+    def decrypt(self) -> dict[str, Any] | None:
+        try:
+            return _decode_payload(_cipher_for(self.path), (self.payload,))
+        except (InvalidToken, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return None
+
+
+def encrypted_credential_row(db_path: Path) -> EncryptedCredentialRow | None:
+    if not db_path.exists():
+        return None
+    try:
+        with sqlite_connection(
+            db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10,
+        ) as conn:
+            row = conn.execute(
+                "SELECT payload FROM encrypted_credentials WHERE credential_id = ?", (_ROW_ID,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    return EncryptedCredentialRow(db_path, row[0]) if row else None
 
 
 def load_encrypted_credentials(*, db_path: str | Path | None = None) -> dict[str, Any] | None:
     target = Path(db_path).expanduser() if db_path is not None else _credentials_db_path()
-    if not target.exists():
-        return None
-    try:
-        with sqlite_connection(str(target), timeout=10) as conn:
-            conn.executescript(_DDL)
-            row = conn.execute(
-                "SELECT payload FROM encrypted_credentials WHERE credential_id = ?",
-                (_ROW_ID,),
-            ).fetchone()
-    except sqlite3.Error:
-        return None
-    if row is None:
-        return None
-    try:
-        decrypted = _cipher_for(target).decrypt(str(row[0]).encode("ascii"))
-        data = json.loads(decrypted.decode("utf-8"))
-    except (InvalidToken, json.JSONDecodeError, UnicodeDecodeError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    row = encrypted_credential_row(target)
+    return row.decrypt() if row is not None else None
 
 
 def credentials_from_env(env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -288,10 +409,8 @@ def migrate_env_credentials_to_db(
     incoming = credentials_from_env(env)
     if not incoming:
         return load_encrypted_credentials(db_path=db_path)
-    existing = load_encrypted_credentials(db_path=db_path) or {}
-    merged = _merge_credentials(existing, incoming, overwrite=overwrite)
-    save_encrypted_credentials(merged, db_path=db_path)
-    return merged
+    target = Path(db_path).expanduser() if db_path is not None else _credentials_db_path()
+    return _merge_encrypted_row(target, lambda current: _merge_credentials(current, incoming, overwrite=overwrite))
 
 
 def migrate_credentials_json_to_db(json_path: str | Path, *, db_path: str | Path | None = None) -> dict[str, Any] | None:
@@ -305,11 +424,9 @@ def migrate_credentials_json_to_db(json_path: str | Path, *, db_path: str | Path
     if not isinstance(data, dict) or not data:
         return load_encrypted_credentials(db_path=db_path)
     source_data = _normalize_credential_payload(data)
-    data = source_data
-    existing = load_encrypted_credentials(db_path=db_path)
-    if existing:
-        data = _normalize_credential_payload(_merge_credentials(data, existing, overwrite=True))
-    save_encrypted_credentials(data, db_path=db_path)
+    target = Path(db_path).expanduser() if db_path is not None else _credentials_db_path()
+    data = _merge_encrypted_row(target, lambda current: _normalize_credential_payload(
+        _merge_credentials(source_data, current, overwrite=True)))
     loaded = load_encrypted_credentials(db_path=db_path)
     if not _source_credentials_preserved(source_data, loaded):
         return loaded

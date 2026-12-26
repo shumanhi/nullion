@@ -135,7 +135,7 @@ For Google-related work, keep these choices separate:
 - Enable `search_plugin` when Nulliøn should search or fetch public web pages.
 - Enable `browser_plugin` when Nulliøn should open pages or capture screenshots.
 - Enable `email_plugin` and bind it to `google_workspace_provider` when Gmail account access is needed.
-- Enable `calendar_plugin` and bind it to `google_workspace_provider` when Google Calendar access is needed.
+- Connect a connector under **Settings → Users → Connections** when Google Calendar access is needed.
 
 This avoids a vague “Google integration” switch that accidentally grants more
 power than the user expected.

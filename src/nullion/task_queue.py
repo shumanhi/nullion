@@ -15,6 +15,7 @@ import logging
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
+from functools import cached_property
 from typing import Literal
 from uuid import uuid4
 
@@ -55,6 +56,22 @@ class TaskResult:
     context_out: object = None                            # published to context bus
     resume_token: dict[str, object] = field(default_factory=dict)
     report_presentation: dict[str, object] = field(default_factory=dict)
+    artifact_digests: dict[str, str] | None = None
+    rejected_artifacts: list[str] = field(default_factory=list)
+    completed_action_receipt: str | None = None
+
+
+def terminal_partial_result(result: TaskResult | None) -> bool:
+    """A producer stopped with useful work and explicitly reports a shortfall."""
+    return (getattr(result, "status", None) == "partial"
+            and not getattr(result, "resume_token", None)
+            and (getattr(result, "report_presentation", None) or {}).get("fulfillment_satisfied") is False)
+
+
+def task_result_status(result: TaskResult) -> TaskStatus:
+    if result.status == "partial" and not terminal_partial_result(result):
+        return TaskStatus.WAITING_INPUT
+    return {"success": TaskStatus.COMPLETE, "cancelled": TaskStatus.CANCELLED}.get(result.status, TaskStatus.FAILED)
 
 
 @dataclass
@@ -88,6 +105,73 @@ class TaskRecord:
 
     def is_runnable(self) -> bool:
         return self.status in {TaskStatus.QUEUED, TaskStatus.PENDING}
+
+
+class TaskDependencies:
+    """One graph per task-group snapshot. Edges point from a prerequisite to its consumers."""
+
+    def __init__(self, tasks, *, publication=False):
+        import networkx as nx
+
+        self.tasks = {task.task_id: task for task in tasks}
+        self.graph = nx.DiGraph()
+        self.graph.add_nodes_from(self.tasks)
+        for key, task in self.tasks.items():
+            parents = list(task.dependencies or ())
+            if publication:
+                parents.extend((task.metadata or {}).get("publication_dependency_ids") or ())
+            self.graph.add_edges_from((parent, key) for parent in parents)
+
+    def ancestors(self, task_id: str) -> set[str]:
+        import networkx as nx
+
+        return nx.ancestors(self.graph, task_id)
+
+    def incomplete(self, task_id: str) -> list[str]:
+        return [parent for parent in self.graph.predecessors(task_id)
+                if parent not in self.tasks or self.tasks[parent].status != TaskStatus.COMPLETE]
+
+    def unlocked(self) -> list[TaskRecord]:
+        """The same admission test applies when saving a recoverable group."""
+        return [task for task in self.tasks.values() if task.status == TaskStatus.BLOCKED
+                and not self.incomplete(task.task_id) and task.task_id not in self.invalid]
+
+
+    @cached_property
+    def invalid(self) -> set[str]:
+        """Missing or cyclic prerequisites cannot be fixed by waiting for a worker."""
+        import networkx as nx
+
+        bad = self.graph.nodes - self.tasks.keys()
+        if self.graph.number_of_edges():
+            bad.update(nx.nodes_with_selfloops(self.graph))
+            for component in nx.strongly_connected_components(self.graph):
+                if len(component) > 1:
+                    bad.update(component)
+        return bad
+
+    def failed_roots(self, task_id: str) -> list[str]:
+        """A running or completed step owns its inputs. Only walk past blocked intermediates."""
+        import networkx as nx
+
+        if task_id in self.invalid:
+            return [task_id]
+        graph = nx.subgraph_view(self.graph, filter_edge=lambda _, child: child == task_id
+            or self.tasks[child].status in {TaskStatus.BLOCKED, TaskStatus.PENDING})
+        return [key for _, key in nx.bfs_edges(graph, task_id, reverse=True)
+                if key in self.invalid or self.tasks[key].status in {TaskStatus.FAILED, TaskStatus.CANCELLED}]
+
+    def cancelled(self, task_id: str) -> bool:
+        return any(self.tasks[key].status == TaskStatus.CANCELLED
+                   for key in self.ancestors(task_id) if key in self.tasks)
+
+    def ready(self, task_id: str, *, blocked_ids=frozenset()) -> bool:
+        """A selected output cannot bypass missing, cyclic or failed prerequisites."""
+        required = self.ancestors(task_id)
+        return (task_id not in self.invalid and required.isdisjoint(blocked_ids)
+                and required.isdisjoint(self.invalid)
+                and all((dep := self.tasks.get(key)) is not None and dep.status == TaskStatus.COMPLETE
+                        and dep.result is not None and dep.result.status == "success" for key in required))
 
 
 @dataclass
@@ -137,12 +221,23 @@ class TaskRegistry:
             for task in group.tasks:
                 self._tasks[task.task_id] = task
 
-    async def update_task(self, task_id: str, **kwargs) -> TaskRecord | None:
+    async def claim_paused_task(self, task_id: str, **updates) -> TaskRecord | None:
+        """Consume a suspension once, even when two surfaces resume it together."""
+        return await self.update_task(task_id, expected_status=TaskStatus.WAITING_INPUT,
+            status=TaskStatus.QUEUED, completed_at=None, result=None, **updates)
+
+    async def update_task(self, task_id: str, *, expected_status: TaskStatus | None = None,
+                          expected_result: TaskResult | None = None, **kwargs) -> TaskRecord | None:
         """Update fields on an existing task. Returns the updated record."""
         async with self._lock:
             task = self._tasks.get(task_id)
-            if task is None:
+            if (task is None or (expected_status is not None and task.status is not expected_status)
+                    or (expected_result is not None and task.result is not expected_result)):
                 return None
+            # A coroutine completing after cancellation cannot publish a new
+            # outcome or make a dependent runnable.
+            if task.status is TaskStatus.CANCELLED and kwargs.get("status", task.status) is not TaskStatus.CANCELLED:
+                return task
             valid_kwargs = {k: v for k, v in kwargs.items() if hasattr(task, k)}
             updated = replace(task, **valid_kwargs)
             self._tasks[task_id] = updated
@@ -184,18 +279,7 @@ class TaskRegistry:
         allow tasks to run before their real dependency finishes or even
         exists, which can cause data corruption or incorrect results.
         """
-        group_tasks = {t.task_id: t for t in self.list_by_group(group_id)}
-        ready = []
-        for task in group_tasks.values():
-            if task.status != TaskStatus.BLOCKED:
-                continue
-            deps_done = all(
-                dep_id in group_tasks and group_tasks[dep_id].status == TaskStatus.COMPLETE
-                for dep_id in task.dependencies
-            )
-            if deps_done:
-                ready.append(task)
-        return ready
+        return TaskDependencies(self.list_by_group(group_id)).unlocked()
 
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
@@ -209,7 +293,12 @@ class TaskRegistry:
                 return False
             task.status = TaskStatus.CANCELLED
             task.completed_at = datetime.now(timezone.utc)
-            task.result = TaskResult(task_id=task.task_id, status="cancelled", error="Cancelled by user.")
+            # Cancelling a later permission request cannot undo a completed action.
+            completed = task.result.completed_action_receipt if task.result else None
+            task.result = TaskResult(
+                task.task_id, "partial" if completed else "cancelled", output=completed, error="Cancelled by user.",
+                report_presentation={"fulfillment_satisfied": False, "approved_action_receipt": True} if completed else {},
+            )
             logger.debug("TaskRegistry: cancelled task %s", task_id)
             return True
 

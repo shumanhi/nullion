@@ -60,7 +60,7 @@ def test_recovery_deduplicates_the_same_fact_from_different_captured_sources():
 
 @pytest.mark.parametrize('protected',['approval','cancelled'])
 def test_recovered_selections_do_not_bypass_consent_or_cancellation(protected):
-    from nullion.agent_orchestrator import _complete_agent_turn
+    from nullion.agent_turn.completion import _complete_agent_turn
     from nullion.tools import ToolRegistry
     results,plan=selected_sources()
     state={'tool_results':results,'source_answer_repair_context':{'previous_selection':plan},
@@ -73,7 +73,7 @@ def test_recovered_selections_do_not_bypass_consent_or_cancellation(protected):
 
 
 def test_partial_recovery_does_not_publish_literal_inventory_without_an_authored_answer():
-    from nullion.agent_orchestrator import _preserved_source_answer_on_failure
+    from nullion.agent_turn.completion import _preserved_source_answer_on_failure
     results,plan=selected_sources()
     state={'tool_results':results,'source_answer_repair_context':{'previous_selection':plan},
         'source_answer_semantically_rejected':True}
@@ -98,16 +98,15 @@ def test_recovery_preserves_selected_limitations_without_adding_unselected_unkno
 
 
 def test_artifact_failure_keeps_text_and_scheduled_output_ownership():
-    from nullion.agent_orchestrator import _preserved_source_answer_on_failure
-    results,plan=selected_sources()
-    row = source_answer_context(results)['evidence'][0]
-    plan['points'] = [{'evidence_ids': [row['id']], 'detail_ids': [], 'semantic_role': 'attribute',
-        'request_relation': 'result', 'summary': 'Subject 0: 170 cm', 'relevance': 'Requested height'}]
-    state={'tool_results':results,'source_answer_repair_context':{'previous_selection':plan},
-        'source_answer_failure_kind':'model_timeout',
+    from nullion.agent_turn.completion import _preserved_source_answer_on_failure
+    from nullion.execution_outcome import prepare_answer
+    results, _ = selected_sources()
+    request = '資料を作成'
+    state={'user_message':request,'tool_results':results,
+        'completion_prepared_answer':prepare_answer(request, 'Subject 0: 170 cm', results),
         'completion_requirement_contract_cache':{'requested_artifact_extensions':['.pdf']}}
     reply,metadata=_preserved_source_answer_on_failure(state,'Timeout')
-    assert 'Subject 0: 170 cm' in reply and 'The requested file is not ready' in reply
+    assert 'Subject 0: 170 cm' in reply and 'The requested file could not be attached' in reply
     assert metadata['fulfillment_satisfied'] is False
     assert _preserved_source_answer_on_failure({**state,
         'tool_flow_context':{'scheduled_task_run':True}},'Timeout') is None
@@ -120,7 +119,7 @@ def test_invalid_authored_join_is_not_split_into_a_new_fragment_dump():
 
 
 def test_model_timeout_copy_is_distinct_from_an_actual_turn_deadline():
-    from nullion.agent_orchestrator import _CompletionReviewDecision
+    from nullion.agent_turn.state import _CompletionReviewDecision
     from nullion.review_publication import render_incomplete_review
     reply=render_incomplete_review(_CompletionReviewDecision('blocked',runtime_failure_code='model_response_timeout'))
     assert reply=='The model timed out while preparing the response.'

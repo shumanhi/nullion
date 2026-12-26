@@ -134,12 +134,15 @@ def test_recovery_waits_for_numeric_choice_and_keeps_other_tasks_configured(tmp_
             assert len(attempts) == 1 and not visits
             cid='telegram:123' if scheduled else 'web:public'
             if scheduled:
+                from nullion.messaging_adapters import list_platform_delivery_receipts
                 parent=runtime.store.list_recent_conversation_events(cid,event_type='conversation.chat_turn')[-1]
+                receipt, = [r for r in list_platform_delivery_receipts() if r['message_id']=='1' and r['target_id']=='123']
+                assert parent['turn_id'] == receipt['request_id']
                 settings=NullionSettings(telegram=TelegramSettings(bot_token='123456:synthetic',operator_chat_id='123',chat_enabled=True))
                 response=run_platform_chat_request(runtime,PlatformChatRequest(platform='telegram',chat_id='123',
                     conversation_id=cid,text='2',settings=settings,model_client=model,
                     agent_orchestrator=AgentOrchestrator(model_client=model),append_activity_trace=False,
-                    reply_context={'platform':'telegram','reply_to_text':parent['assistant_reply'],'reply_to_from_bot':True,'reply_to_message_id':'1'}))
+                    reply_context={'platform':'telegram','reply_to_text':'…','reply_to_from_bot':True,'reply_to_message_id':'1'}))
                 assert '37' in response.text,response
                 assert send(job,'telegram','123',response.text)
             else:

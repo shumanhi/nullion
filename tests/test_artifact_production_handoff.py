@@ -3,22 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion.agent_orchestrator import (
-    _artifact_tool_delivery_nudge_for_missing_requirements,
-    _maybe_widen_scope_for_missing_artifacts,
-)
+from nullion.agent_turn.recovery import (_artifact_tool_delivery_nudge_for_missing_requirements, _maybe_widen_scope_for_missing_artifacts)
 from nullion.recovery_contract import RequestRecoveryContract
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
-
-
-def test_review_recovery_keeps_execution_ownership_without_replanning(monkeypatch):
-    from nullion import agent_orchestrator as agent
-    monkeypatch.setattr(agent, '_extract_completion_requirement_contract',
-        lambda *a, **kw: pytest.fail('An intermediate repair must not replan presentation'))
-    assert not agent._partial_source_report_delivery_ready({
-        'completion_review_count': 1, 'source_answer_checkpoint': {'tool_result_count': 1},
-        'runtime_store': object(), 'orchestrator': object()}, [])
 
 
 def registry(extension, prompt):
@@ -129,20 +117,14 @@ def test_registered_connector_writer_cannot_gain_account_authority_via_output_fo
     assert scoped.artifact_production_tools(('.pdf',)) == ('p9',)
 
 
-@pytest.mark.parametrize('kind', ['action', 'deliverable'])
-def test_partial_source_is_not_a_terminal_text_answer_for_an_unfinished_outcome(monkeypatch, kind):
-    from nullion import agent_orchestrator as agent
+def test_partial_source_keeps_the_required_production_tool():
     scoped = registry('.pdf', '資料を処理')
     source = ToolResult('source', 'r7', 'completed', {'result_kind':'source_observations',
         'report_status':'partial','observations':[{'value':'37','quote':'Cedar 37'}]})
-    row = agent._CompletionRequirementContractRow('r1', 'Selected outcome', kind, ('p9',))
-    def plan(state, **kwargs):
-        state['completion_requirement_contract_cache'] = {'rows':(row,),
-            'requested_artifact_extensions':['.pdf'] if kind == 'deliverable' else []}
-        return (row,)
-    monkeypatch.setattr(agent, '_extract_completion_requirement_contract', plan)
-    state = {'runtime_store':object(),'orchestrator':object(),'tool_registry':scoped,'tool_results':[source]}
-    assert not agent._partial_source_report_delivery_ready(state, [source])
+    from nullion.agent_turn.artifacts import _required_delivery_tools
+    scope = ToolResult('plan', 'request_tool_scope', 'completed', {'required_tool_names': ['p9']})
+    assert 'p9' in _required_delivery_tools({'tool_registry': scoped}, [scope, source], [])
+
 
 
 def test_failed_dedicated_producer_can_handoff_once_to_existing_executor():

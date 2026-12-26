@@ -21,7 +21,8 @@ def test_telegram_capture_preserves_real_browser_session_and_finishes_without_re
     from nullion.messaging_adapters import prepare_reply_for_platform_delivery
     from nullion.plugins.browser_plugin import register_browser_tools
     from nullion.plugins.browser_plugin.backends import auto_backend
-    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.runtime import PersistentRuntime, bootstrap_persistent_runtime
+    from nullion.runtime_persistence import load_runtime_store
     from nullion.telegram_app import _deliver_reply
     from nullion.telegram_turn_graph import plan_telegram_post_run_delivery
     from nullion.tools import ToolRegistry, ToolInvocation
@@ -172,11 +173,24 @@ def test_telegram_capture_preserves_real_browser_session_and_finishes_without_re
     backends = []
     events = []
     navigation_sessions = set()
+    monkeypatch.delenv("NULLION_CHAT_FORCE_CHECKPOINT_ON_EVERY_TURN", raising=False)
+    original_checkpoint = PersistentRuntime.checkpoint
+    foreground_saves = []
+
+    def slow_snapshot(self, **kwargs):
+        if self is active and threading.current_thread() is foreground:
+            foreground_saves.append(kwargs)
+            time.sleep(1.5)
+        return original_checkpoint(self, **kwargs)
+
+    active, foreground = None, threading.current_thread()
+    monkeypatch.setattr(PersistentRuntime, "checkpoint", slow_snapshot)
     try:
         for index, prompt in enumerate([f"Send a screenshot of {url}", f"このページの画像を添付してください {url}", f"Captura esta página y adjúntala: {url}"]):
             chat_id = str(100001 + index) if scope_mode.startswith("followup") else "100001"
             model.phase = 0
             runtime = bootstrap_persistent_runtime(tmp_path / f"runtime-{index}.db")
+            active = runtime
             registry = ToolRegistry()
             register_browser_tools(registry)
             backends.append(registry._handlers["browser_navigate"].__self__._backend)
@@ -227,6 +241,23 @@ def test_telegram_capture_preserves_real_browser_session_and_finishes_without_re
             assert image.getpixel((image.width // 2, image.height // 2)) == ((128, 64, 192) if scope_mode.startswith("followup") else (19, 106, 189))
             elapsed.append(time.monotonic() - started)
             events.extend(runtime.store.list_conversation_events(f"telegram:{chat_id}"))
+            if scope_mode in {"preclassified", "preclassified_open_url"}:
+                restored = load_runtime_store(runtime.checkpoint_path)
+                saved, = restored.list_recent_conversation_events(f"telegram:{chat_id}",
+                    event_type="conversation.chat_turn", limit=1)
+                direct, = [row for row in saved["tool_results"] if row["tool_name"] == "browser_screenshot"]
+                live, = [row for row in events[-1::-1] if row.get("turn_id") == saved["turn_id"]
+                         and row.get("event_type") == "conversation.chat_turn"]
+                assert [r["invocation_id"] for r in saved["tool_results"]] == [
+                    r["invocation_id"] for r in live["tool_results"]]
+                assert direct["output"]["artifact_path"] in saved["assistant_reply"]
+                assert saved["artifact_paths"] == [str(delivery.attachments[0])]
+                latency, = restored.list_recent_conversation_events(f"telegram:{chat_id}",
+                    event_type="conversation.latency_timing", limit=1)
+                assert latency["outcome"] == "direct_structured_browser_tool"
+                assert latency["artifact_count"] == 1 and latency["tool_count"] == 2
+            active = None
+        assert not foreground_saves, foreground_saves
         if scope_mode.startswith("followup"):
             assert model.agent_calls <= (30 if scope_mode in {"followup_orchestrated", "followup_navigation"} else 12 if scope_mode == "followup_focus" else 9)
         else:

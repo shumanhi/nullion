@@ -16,15 +16,13 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any
 
-from langgraph.graph import END, START, StateGraph
 
 from nullion.entrypoint_guard import run_user_facing_entrypoint
 from nullion.runtime_persistence import list_runtime_store_backups, restore_runtime_store_backup
-from nullion.service_control import MANAGED_SERVICES, restart_managed_service, service_names
+from nullion import service_control
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -35,14 +33,6 @@ DEFAULT_ENV_FILE = NULLION_HOME / ".env"
 DEFAULT_CHECKPOINT = NULLION_HOME / "runtime.db"
 DEFAULT_LOG_DIR = NULLION_HOME / "logs"
 DEFAULT_CONFIG_BACKUP_DIR = NULLION_HOME / "config-backups"
-
-SERVICE_LABELS: dict[str, tuple[str, ...]] = {
-    service.name: service.launchd_labels for service in MANAGED_SERVICES
-}
-
-SERVICE_COMMAND_HINTS: dict[str, str] = {
-    service.name: service.command_hint or service.name for service in MANAGED_SERVICES
-}
 
 CONFIG_BACKUP_FILES = (
     ".env",
@@ -115,10 +105,6 @@ def web_health(*, host: str = DEFAULT_HOST, port: int = DEFAULT_WEB_PORT) -> dic
     }
 
 
-def _launchctl_available() -> bool:
-    return sys.platform == "darwin" and shutil.which("launchctl") is not None
-
-
 def _run(args: list[str], *, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, capture_output=True, text=True, check=False, timeout=timeout)
 
@@ -149,43 +135,32 @@ def _process_running(command_hint: str) -> bool:
 
 
 def service_status(name: str) -> ServiceStatus:
-    labels = SERVICE_LABELS.get(name)
-    if not labels:
-        raise ValueError(f"Unknown service: {name}")
-    command_hint = SERVICE_COMMAND_HINTS.get(name, name)
-    process_running = _process_running(command_hint)
-    launch_agents_dir = Path.home() / "Library" / "LaunchAgents"
-
-    if _launchctl_available():
-        for label in labels:
-            plist = launch_agents_dir / f"{label}.plist"
+    service = service_control.service_for_name(name)
+    command_hint = service.command_hint or name
+    if service_control.launchd_available():
+        installed = None
+        for label in service.launchd_labels:
+            plist = service_control.launchd_plist_for_label(label)
             if not plist.exists():
                 continue
-            listed = _run(["launchctl", "list", label])
-            printed = _run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], timeout=10)
-            last_exit_code, runs = _parse_launchctl_print((printed.stdout or "") + "\n" + (printed.stderr or ""))
-            if listed.returncode == 0:
-                return ServiceStatus(
-                    name=name,
-                    label=label,
-                    state="loaded",
-                    detail=f"Loaded via {label}",
-                    running=True,
-                    restartable=True,
-                    last_exit_code=last_exit_code,
-                    runs=runs,
-                )
-            return ServiceStatus(
-                name=name,
-                label=label,
-                state="installed",
-                detail=f"Installed but not loaded ({label})",
-                running=process_running,
-                restartable=True,
-                last_exit_code=last_exit_code,
-                runs=runs,
+            try:
+                service_control._check_launchd_owner(plist, label)
+            except RuntimeError:
+                continue
+            printed = service_control._launchd_print(label)
+            last_exit_code, runs = _parse_launchctl_print(printed.stdout or "")
+            running = service_control.launchd_job_running(printed)
+            installed = ServiceStatus(
+                name=name, label=label, state="running" if running else "installed",
+                detail=f"Running via {label}" if running else f"Installed but not running ({label})",
+                running=running, restartable=service_control.service_enabled(service),
+                last_exit_code=last_exit_code, runs=runs,
             )
-
+            if running:
+                return installed
+        if installed:
+            return installed
+    process_running = sys.platform != "darwin" and _process_running(command_hint)
     return ServiceStatus(
         name=name,
         label=None,
@@ -200,10 +175,6 @@ def all_service_statuses() -> list[dict[str, Any]]:
     return [service_status(name).to_dict() for name in ("web", "telegram", "slack", "discord", "tray", "recovery")]
 
 
-def restart_service(name: str) -> str:
-    return restart_managed_service(name)
-
-
 def begin_gateway_restart_notice() -> None:
     try:
         from nullion.gateway_notifications import begin_gateway_restart
@@ -213,65 +184,12 @@ def begin_gateway_restart_notice() -> None:
         pass
 
 
-class _RestartServicesState(TypedDict, total=False):
-    names: list[str]
-    index: int
-    results: list[dict[str, str]]
-
-
-def _restart_services_expand_node(state: _RestartServicesState) -> dict[str, object]:
-    names = list(state.get("names") or [])
-    if names == ["all"]:
-        names = service_names()
-    return {"names": names, "index": 0, "results": []}
-
-
-def _restart_services_route_expanded(state: _RestartServicesState) -> str:
-    return "notice" if state.get("names") else END
-
-
-def _restart_services_notice_node(state: _RestartServicesState) -> dict[str, object]:
-    begin_gateway_restart_notice()
-    return {}
-
-
-def _restart_services_route_next(state: _RestartServicesState) -> str:
-    return "restart_one" if int(state.get("index") or 0) < len(state.get("names") or []) else END
-
-
-def _restart_services_restart_one_node(state: _RestartServicesState) -> dict[str, object]:
-    names = list(state.get("names") or [])
-    index = int(state.get("index") or 0)
-    results = list(state.get("results") or [])
-    if index >= len(names):
-        return {"index": index, "results": results}
-    name = names[index]
-    try:
-        results.append({"service": name, "ok": "true", "message": restart_service(name)})
-    except Exception as exc:
-        results.append({"service": name, "ok": "false", "message": str(exc)})
-    return {"index": index + 1, "results": results}
-
-
-@lru_cache(maxsize=1)
-def _compiled_restart_services_graph():
-    graph = StateGraph(_RestartServicesState)
-    graph.add_node("expand", _restart_services_expand_node)
-    graph.add_node("notice", _restart_services_notice_node)
-    graph.add_node("restart_one", _restart_services_restart_one_node)
-    graph.add_edge(START, "expand")
-    graph.add_conditional_edges("expand", _restart_services_route_expanded, {"notice": "notice", END: END})
-    graph.add_conditional_edges("notice", _restart_services_route_next, {"restart_one": "restart_one", END: END})
-    graph.add_conditional_edges("restart_one", _restart_services_route_next, {"restart_one": "restart_one", END: END})
-    return graph.compile()
-
-
 def restart_services(names: list[str]) -> list[dict[str, str]]:
-    final_state = _compiled_restart_services_graph().invoke(
-        {"names": list(names or [])},
-        config={"configurable": {"thread_id": "recovery-restart-services"}},
-    )
-    return list(final_state.get("results") or [])
+    if not names:
+        return []
+    begin_gateway_restart_notice()
+    results = service_control.restart_managed_services(None if names == ["all"] else names)
+    return [{"service": row.service, "ok": str(row.ok).lower(), "message": row.message} for row in results]
 
 
 def runtime_backups(checkpoint: Path = DEFAULT_CHECKPOINT) -> list[dict[str, Any]]:
@@ -489,7 +407,7 @@ def create_recovery_app(*, checkpoint: Path = DEFAULT_CHECKPOINT, web_port: int 
     except ImportError as exc:
         raise RuntimeError("fastapi is required for recovery HTTP mode.") from exc
 
-    app = FastAPI(title="Nullion Recovery")
+    app = FastAPI(title="Nullion Recovery", telemetry={"logs": False})
 
     @app.get("/health")
     async def health():

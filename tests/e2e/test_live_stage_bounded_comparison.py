@@ -35,7 +35,11 @@ def test_live_scoped_recommendation_resolves_real_contenders_without_exhaustive_
     reads=[row for result in turn.get('tool_results',[]) if result.get('status')=='completed'
         and result.get('tool_name')=='browser_read_pages'
         for row in result.get('output',{}).get('pages',[]) if row.get('status')=='completed']
-    selected={row.get('page_url') for row in reads if row.get('read_kind')=='detail'}
+    selected={row.get('page_url') for row in reads if row.get('read_kind') in {'detail', 'text'}}
+    native_details = [result['output'] for result in turn.get('tool_results', [])
+        if result.get('status') == 'completed' and result.get('tool_name') == 'browser_extract_detail'
+        and result.get('output', {}).get('origin') == 'runtime_owned_dom_extractor']
+    selected.update(result.get('page_url') for result in native_details)
     assert {origin+'/sample/1',origin+'/sample/2'}<=selected,reads
     discovered={item.get('url') for result in turn.get('tool_results',[])
         if result.get('status')=='completed' and result.get('tool_name') in {'browser_read_pages','browser_extract_items'}
@@ -50,7 +54,7 @@ def test_live_scoped_recommendation_resolves_real_contenders_without_exhaustive_
                 discovered.update(link['url'] for link in record.get('links',[]) if link.get('url'))
     assert discovered and (selected & discovered) < discovered, 'A bounded comparison must not read the entire catalog'
     assert elapsed < 90000, f'Bounded comparison exceeded 90 seconds: {elapsed/1000:.1f}s'
-    evidence=__import__('json').dumps([r['output'] for r in turn.get('tool_results',[])
-        if r.get('status')=='completed' and r.get('tool_name')=='browser_read_pages'],ensure_ascii=False)
+    evidence=__import__('json').dumps([*native_details, *(r['output'] for r in turn.get('tool_results',[])
+        if r.get('status')=='completed' and r.get('tool_name')=='browser_read_pages')],ensure_ascii=False)
     assert all(value in evidence for value in ('$7.00','$75.00','$0.07','$0.75'))
     assert not errors and not response['artifacts']

@@ -1,16 +1,13 @@
 from dataclasses import dataclass
 import json
 from types import SimpleNamespace
-import zipfile
 
 from nullion.deep_agent_profiles import deep_agent_profile_names_for_task
 from nullion.deep_agent_runner import (
-    _artifact_verification_failure_for_task,
-    _artifact_verification_success_output_for_task,
+    _verify_task_files,
     _artifact_content_obligations_from_context,
     _browser_item_records_from_context,
     _context_out_for_task,
-    _structured_row_count_contract_from_context,
     _task_requires_user_file_delivery,
 )
 from nullion.tools import ToolResult
@@ -99,7 +96,8 @@ def test_artifact_verifier_accepts_typed_context_when_no_observation_tools(tmp_p
     artifact_root = tmp_path / "artifacts"
     artifact_root.mkdir()
     workbook = artifact_root / "current-run.xlsx"
-    workbook.write_bytes(b"workbook")
+    from openpyxl import Workbook
+    Workbook().save(workbook)
     monkeypatch.setattr("nullion.deep_agent_runner.artifact_root_for_principal", lambda principal_id: artifact_root)
     task = SimpleNamespace(
         principal_id="principal",
@@ -107,30 +105,25 @@ def test_artifact_verifier_accepts_typed_context_when_no_observation_tools(tmp_p
         metadata={"artifact_role": "verify", "requires_artifact_delivery": True, "required_artifact_kind": "xlsx"},
     )
 
-    failure = _artifact_verification_failure_for_task(
+    result = _verify_task_files(
         SimpleNamespace(task=task),
         context_in={"artifact_paths": [str(workbook)]},
         output_text="Verified.",
         tool_results=[],
-        deliverable_artifacts=[],
     )
-
-    assert failure is None
-
-    success_text = _artifact_verification_success_output_for_task(
-        SimpleNamespace(task=task),
-        context_in={"artifact_paths": [str(workbook)]},
-    )
-
+    assert result.status == "success"
+    assert list(result.artifact_digests) == [str(workbook.resolve())]
+    success_text = result.output
     assert success_text == "Verified current-run artifact: current-run.xlsx"
 
 
 def test_artifact_verifier_rejects_blank_spreadsheet_when_structured_context_has_records(tmp_path, monkeypatch):
+    from openpyxl import Workbook
+
     artifact_root = tmp_path / "artifacts"
     artifact_root.mkdir()
     workbook = artifact_root / "current-run.xlsx"
-    with zipfile.ZipFile(workbook, "w") as package:
-        package.writestr("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row r='1'/></sheetData></worksheet>")
+    Workbook().save(workbook)
     monkeypatch.setattr("nullion.deep_agent_runner.artifact_root_for_principal", lambda principal_id: artifact_root)
     task = SimpleNamespace(
         principal_id="principal",
@@ -138,7 +131,7 @@ def test_artifact_verifier_rejects_blank_spreadsheet_when_structured_context_has
         metadata={"artifact_role": "verify", "requires_artifact_delivery": True, "required_artifact_kind": "xlsx"},
     )
 
-    failure = _artifact_verification_failure_for_task(
+    result = _verify_task_files(
         SimpleNamespace(task=task),
         context_in={
             "artifact_paths": [str(workbook)],
@@ -153,11 +146,50 @@ def test_artifact_verifier_rejects_blank_spreadsheet_when_structured_context_has
         },
         output_text="Verified.",
         tool_results=[],
-        deliverable_artifacts=[],
     )
+    failure = result.error
 
     assert failure is not None
     assert "structured records" in failure
+
+
+def test_artifact_content_summary_reads_delivered_office_and_html_content(tmp_path):
+    from docx import Document
+    from openpyxl import Workbook
+    from pptx import Presentation
+    from pptx.util import Inches
+    from nullion.deep_agent_runner import _artifact_content_summary_for_path
+
+    sheet_path = tmp_path / "集計.xlsx"
+    workbook = Workbook()
+    workbook.active.append(["項目", "値"])
+    workbook.active.append(["対象", 0])
+    workbook.active.append([None, None])
+    workbook.save(sheet_path)
+    assert _artifact_content_summary_for_path(sheet_path)["data_rows"] == 1
+
+    document_path = tmp_path / "報告.docx"
+    document = Document()
+    document.add_table(rows=1, cols=1).cell(0, 0).text = "表の内容"
+    document.save(document_path)
+    assert _artifact_content_summary_for_path(document_path)["text_chars"] == len("表の内容")
+
+    slides_path = tmp_path / "説明.pptx"
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    slide.shapes.add_table(1, 1, 0, 0, Inches(2), Inches(1)).table.cell(0, 0).text = "図表の内容"
+    presentation.save(slides_path)
+    summary = _artifact_content_summary_for_path(slides_path)
+    assert summary["slides"] == 1 and summary["text_chars"] == len("図表の内容")
+
+    html_path = tmp_path / "確認.html"
+    html_path.write_text(
+        '<html><head><title>管理用</title></head><body><p>表示本文</p>'
+        '<script>const x = "<img src=hidden.png>";</script><img src="shown.png"></body></html>',
+        encoding="utf-8",
+    )
+    summary = _artifact_content_summary_for_path(html_path)
+    assert summary["text_chars"] == len("表示本文") and summary["media_refs"] == 1
 
 
 def test_structured_handoff_reads_markdown_tables_without_domain_fields():
@@ -214,13 +246,14 @@ def test_structured_handoff_prefers_direct_table_rows_and_enriches_from_sidecar(
         "workspace_files": [{"path": str(sidecar)}],
     }
 
-    records = _browser_item_records_from_context(context)
+    records = _browser_item_records_from_context(context, roots=(tmp_path,))
 
     assert [record["title"] for record in records] == ["Alpha", "Beta"]
     assert [record["url"] for record in records] == ["https://example.test/a", "https://example.test/b"]
     assert records[0]["image_url"] == "https://example.test/assets/a.png"
     assert records[0]["extra_fields"]["Rating Value"] == "ready"
-    assert _structured_row_count_contract_from_context(context) == 2
+    from nullion.structured_handoff import expected_rows
+    assert expected_rows(context) == 2
 
 
 def test_structured_handoff_prefers_larger_file_records_over_shallow_context_summary(tmp_path):
@@ -252,7 +285,7 @@ def test_structured_handoff_prefers_larger_file_records_over_shallow_context_sum
         "workspace_files": [{"path": str(sidecar)}],
     }
 
-    records = _browser_item_records_from_context(context)
+    records = _browser_item_records_from_context(context, roots=(tmp_path,))
 
     assert [record["title"] for record in records] == ["Asset 001", "Asset 002", "Asset 003"]
     assert all(record["image_url"].startswith("https://example.test/media/") for record in records)
@@ -285,7 +318,8 @@ def test_artifact_verifier_requires_observed_path_when_observation_tools_availab
     artifact_root = tmp_path / "artifacts"
     artifact_root.mkdir()
     workbook = artifact_root / "current-run.xlsx"
-    workbook.write_bytes(b"workbook")
+    from openpyxl import Workbook
+    Workbook().save(workbook)
     monkeypatch.setattr("nullion.deep_agent_runner.artifact_root_for_principal", lambda principal_id: artifact_root)
     task = SimpleNamespace(
         principal_id="principal",
@@ -293,13 +327,13 @@ def test_artifact_verifier_requires_observed_path_when_observation_tools_availab
         metadata={"artifact_role": "verify", "requires_artifact_delivery": True, "required_artifact_kind": "xlsx"},
     )
 
-    failure = _artifact_verification_failure_for_task(
+    result = _verify_task_files(
         SimpleNamespace(task=task),
         context_in={"artifact_paths": [str(workbook)]},
         output_text="Verified.",
         tool_results=[],
-        deliverable_artifacts=[],
     )
+    failure = result.error
 
     assert failure is not None
     assert "observed no current-run artifact path" in failure

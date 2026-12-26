@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import re
 from pathlib import Path
 from typing import Any
+import unicodedata
 
 from nullion.agent_turn_limits import (
-    AGENT_TURN_LIMIT_EXTENSION_MULTIPLIERS,
+    CONTINUE_CHOICES,
     AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
     is_agent_turn_limit_extension_request,
 )
 from nullion.approvals import TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND
+from nullion.redaction import REDACTION
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,11 +83,27 @@ _CALENDAR_APPROVAL_TITLES: dict[str, tuple[str, str]] = {
     "calendar_delete": ("📅", "Delete this calendar event?"),
     "calendar_respond": ("📅", "Respond to this calendar invite?"),
 }
+CALENDAR_APPROVAL_CHOICES = ("Allow once", "Always allow", "Deny")
+_CALENDAR_ALWAYS_SCOPE: dict[str, str] = {
+    "calendar_create": "adding any event",
+    "calendar_update": "changing any event",
+    "calendar_delete": "deleting any event",
+    "calendar_respond": "answering any invitation",
+}
 _CALENDAR_APPROVAL_COPY: dict[str, str] = {
-    "calendar_create": "Review the event below. Approve once to add it to your calendar, or deny to stop.",
-    "calendar_update": "Review the event changes below. Approve once to update your calendar, or deny to stop.",
-    "calendar_delete": "Review the event below. Approve once to delete it from your calendar, or deny to stop.",
-    "calendar_respond": "Review the calendar response below. Approve once to send it, or deny to stop.",
+    tool: (f"Allow once covers only the action below. Always allow covers {scope}, in every chat and "
+           "scheduled job, until you revoke it.")
+    for tool, scope in _CALENDAR_ALWAYS_SCOPE.items()
+}
+_CALENDAR_ACTIONS: dict[str, str] = {
+    "calendar_create": "Add this event",
+    "calendar_update": "Change this event",
+    "calendar_delete": "Delete this event",
+}
+_CALENDAR_RESPONSES: dict[str, str] = {
+    "accepted": "Accept this invitation",
+    "declined": "Decline this invitation",
+    "tentative": "Reply maybe to this invitation",
 }
 
 
@@ -114,11 +132,30 @@ def _string(value: object) -> str:
     return str(value or "").strip()
 
 
+# A card has to fit one chat message. The rest of a longer answer comes with Stop.
+PROGRESS_CARD_CHARS = 2400
+
+
+def _with_warnings(text: str, research: dict) -> str:
+    """Something may already have been submitted. A shortened text still has to say so."""
+    return "\n\n".join(filter(None, (text, *(row for row in research.get("warnings") or () if row not in text))))
+
+
 def research_progress_text(research: dict) -> str:
+    if isinstance(answer := research.get("answer"), str) and answer.strip():
+        return _with_warnings(answer.strip(), research)
     findings = research.get("findings")
     if not isinstance(findings, (list, tuple)):
-        return ""
-    return "\n".join(f"• {' '.join(fact.split())}" for fact in findings if isinstance(fact, str) and fact.strip())[:1800]
+        findings = ()
+    return _with_warnings("\n".join(
+        f"• {' '.join(fact.split())}" for fact in findings if isinstance(fact, str) and fact.strip())[:1800], research)
+
+
+def _shortened(text: str, limit: int = 160) -> str:
+    """Cut at a word, and show that something was cut."""
+    if len(text) <= limit:
+        return text
+    return (text[:limit].rsplit(" ", 1)[0] if " " in text[limit // 2:limit] else text[:limit]).rstrip() + "…"
 
 
 def _context(approval: Any) -> dict[str, object]:
@@ -228,7 +265,7 @@ def format_approval_detail_markdown(detail: str) -> str:
     text = _string(detail)
     if not text:
         return "Request details were not provided."
-    if text.startswith(("Email draft:", "Calendar event:", "Destructive terminal action:")):
+    if text.startswith(("Email draft:", "Calendar event:", "Destructive terminal action:", "Terminal command:")):
         return text
     for key in ("URL", "Path", "Target", "Command", "Query", "Resource", "Operation"):
         match = re.search(rf"(?P<prefix>.*?)(?: · )?{key}:\s*(?P<value>.+)$", text, flags=re.IGNORECASE)
@@ -315,7 +352,84 @@ def _format_calendar_datetime(value: object, *, source_timezone: str = '') -> st
     return format_user_datetime(parsed, naive_is_local=True)
 
 
+def calendar_approval_message(approval: Any, *, reply_here: bool) -> str:
+    """The full card for chats without buttons. A number is enough to decide."""
+    display = approval_display_from_request(approval)
+    command = f"/approve {approval.approval_id}"
+    how = (f"Reply with a number here, or use {command} followed by the number." if reply_here
+           else f"To decide, use {command} followed by the number, for example {command} 1")
+    return "\n".join((display.title, display.copy, "", display.detail, "",
+                      *(f"{number}. {choice}" for number, choice in enumerate(display.choices, 1)), "", how))
+
+
+def _calendar_event_time(value: object) -> tuple[str, str]:
+    if not isinstance(value, dict):
+        return "", ""
+    return _string(value.get("dateTime") or value.get("date")), _string(value.get("timeZone"))
+
+
+def _calendar_when(start: str, end: str, zone: str) -> str:
+    # An all-day end date is exclusive. Name the last day the event covers.
+    if start and end and "T" not in start and "T" not in end:
+        try:
+            last = date.fromisoformat(end) - timedelta(days=1)
+            end = "" if last <= date.fromisoformat(start) else last.isoformat()
+        except ValueError:
+            pass
+    first = _format_calendar_datetime(start, source_timezone=zone)
+    final = _format_calendar_datetime(end, source_timezone=zone)
+    when = f"{first} to {final}" if first and final else first or final
+    return f"{when} (event timezone: {zone})" if when and zone else when
+
+
+def _calendar_target_review_detail(context: dict[str, object], target: dict[str, object]) -> str:
+    """Name the event as it is now, then the exact change being requested."""
+    tool_name = _string(context.get("tool_name"))
+    arguments = context.get("tool_arguments")
+    arguments = arguments if isinstance(arguments, dict) else {}
+    start, zone = _calendar_event_time(target.get("start"))
+    end, _ = _calendar_event_time(target.get("end"))
+    organizer = target.get("organizer")
+    organizer = organizer if isinstance(organizer, dict) else {}
+    owner = "You" if organizer.get("self") is True else _string(organizer.get("displayName") or organizer.get("email"))
+    action = (_CALENDAR_RESPONSES.get(_string(arguments.get("response_status")), "Reply to this invitation")
+              if tool_name == "calendar_respond" else _CALENDAR_ACTIONS.get(tool_name, "Change this event"))
+    lines = [
+        "Calendar event:",
+        f"> Action: {action}",
+        f"> Title: {_string(target.get('summary')) or 'Untitled event'}",
+        f"> When: {_calendar_when(start, end, zone) or 'Not provided by the calendar'}",
+        f"> Organizer: {owner or 'Not provided by the calendar'}",
+    ]
+    if location := _string(target.get("location")):
+        lines.append(f"> Where: {location}")
+    if (calendar_id := _string(arguments.get("calendar_id"))) and calendar_id != "primary":
+        lines.append(f"> Calendar: {calendar_id}")
+    if target.get("recurrence") == "series":
+        lines.append("> Repeats: Yes. This affects the whole series.")
+    elif target.get("recurrence") == "occurrence":
+        lines.append("> Repeats: Yes. This affects only this occurrence.")
+    if tool_name == "calendar_update":
+        new_zone = _string(arguments.get("time_zone"))
+        changes = []
+        if "summary" in arguments and _string(arguments.get("summary")):
+            changes.append(f"Title: {_string(arguments['summary'])}")
+        if new_start := _string(arguments.get("start")):
+            changes.append(f"Start: {_format_calendar_datetime(new_start, source_timezone=new_zone)}")
+        if new_end := _string(arguments.get("end")):
+            changes.append(f"End: {_format_calendar_datetime(new_end, source_timezone=new_zone)}")
+        for key, label in (("location", "Where"), ("description", "Notes")):
+            if key in arguments:
+                changes.append(f"{label}: {' '.join(_string(arguments[key]).split()) or '(removed)'}")
+        lines.append("> Changes:")
+        lines.extend(f"> - {change}" for change in changes or ("None provided",))
+    return "\n".join(lines)
+
+
 def _calendar_event_review_detail(context: dict[str, object]) -> str | None:
+    target = context.get("approval_target")
+    if isinstance(target, dict) and target.get("type") == "calendar_event":
+        return _calendar_target_review_detail(context, target)
     arguments = context.get("tool_arguments")
     if not isinstance(arguments, dict):
         return None
@@ -328,7 +442,10 @@ def _calendar_event_review_detail(context: dict[str, object]) -> str | None:
     calendar_id = _string(arguments.get("calendar_id") or arguments.get("calendar"))
     description = _string(arguments.get("description"))
 
+    creating = _string(context.get("tool_name")) == "calendar_create"
     lines = ["Calendar event:"]
+    if creating:
+        lines.append(f"> Action: {_CALENDAR_ACTIONS['calendar_create']}")
     if title:
         lines.append(f"> Title: {title}")
     if start and end:
@@ -341,6 +458,12 @@ def _calendar_event_review_detail(context: dict[str, object]) -> str | None:
         if time_zone:
             when = f"{when} (event timezone: {time_zone})"
         lines.append(f"> When: {when}")
+    if creating:
+        lines.append("> Organizer: You")
+        guests = arguments.get("attendees")
+        guests = [guests] if isinstance(guests, str) else guests if isinstance(guests, (list, tuple)) else ()
+        if names := ", ".join(filter(None, map(_string, guests))):
+            lines.append(f"> Guests: {names}")
     if location:
         lines.append(f"> Where: {location}")
     if calendar_id:
@@ -357,6 +480,99 @@ def _destructive_target_path(target: object) -> str:
         value = target.get("target") or target.get("path")
         return _string(value)
     return _string(target)
+
+
+_SECRET_NAME = (r"[A-Za-z0-9_-]{0,64}(?:token|secret|password|passwd|_pwd|api[_-]?key|access[_-]?key|private[_-]?key|"
+                r"credentials?)[A-Za-z0-9_]{0,64}")
+# Hide only one plain word. A path, phrase, substitution or operator can decide what runs, so it stays visible.
+_COMMAND_ASSIGNMENT = re.compile(
+    rf"""(?<![A-Za-z0-9_-])((?:--?)?({_SECRET_NAME})=)(['"]?)[A-Za-z0-9_+=.~-]+\3""", re.IGNORECASE)
+_COMMAND_LOGINS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"""(\b[a-z][a-z0-9+.-]{0,20}://[^\s/?#:@'"`$();|&<>\\]*:)[A-Za-z0-9_+=.~%!*-]+(?=@)""",
+    r"""(\bcurl\b[^\n;|&]{0,500}?\s(?:-u|--user)[ =]?['"]?[^\s:'"`$]+:)[A-Za-z0-9_+=.~%-]+""",
+))
+
+
+def _visible_command_pieces(line: str, limit: int = 700) -> list[str]:
+    """Escape what a reader can't see: control, invisible and direction characters, and unusual spaces.
+
+    Message splitting can break a very long code span, so return shorter pieces.
+    """
+    pieces, current, size = [], [], 0
+    for char in line:
+        shown = char if char in " \t" or unicodedata.category(char)[0] not in "CZ" else f"\\u{ord(char):04x}"
+        if size + len(shown) > limit:
+            pieces.append(current)
+            current, size = [], 0
+        current.append(shown)
+        size += len(shown)
+    pieces.append(current)
+    # Formatters can drop a space at either end of a span, and it can be part of a path.
+    for index, piece in enumerate(pieces):
+        if index and piece[0] == " ":
+            piece[0] = "\\u0020"
+        if piece[-1] == " ":
+            piece[-1] = "\\u0020"
+    return ["".join(piece) for piece in pieces]
+
+
+def _terminal_command_lines(command: str) -> list[str]:
+    """Show the command for review. Hide simple secrets, and say so whenever something is hidden."""
+    # A value that the command uses again could itself be what runs.
+    reused = set(re.findall(r"\$\{?#?(\w+)", command))
+    any_reused = re.search(r"\beval\b|\$\{!", command) is not None
+
+    def assignment(match):
+        used = any_reused or match.group(2) in reused
+        return match.group(0) if used else match.group(1) + REDACTION
+
+    shown = _COMMAND_ASSIGNMENT.sub(assignment, command)
+    for pattern in _COMMAND_LOGINS:
+        shown = pattern.sub(lambda match: match.group(1) + REDACTION, shown)
+    lines = []
+    if REDACTION in shown:
+        # Saved arguments are already masked, and that masking can cover more than a password.
+        lines.append("Part of this command is hidden because it looks like a password or key. "
+                     "The hidden part can still affect what runs.")
+    # A real backtick would end the code span. A quote in its place would
+    # make a command substitution look like plain text.
+    shown = shown.replace("`", "\u02cb")
+    # Chat formatters keep a code span literal only within one line. Without
+    # that, they can drop or change part of a command that has several lines.
+    # Only a newline separates shell commands, so show other separators as text.
+    for line in shown.split("\n"):
+        if not line.strip(" \t"):
+            lines.append("")
+            continue
+        lines.extend(f"{'(same line) ' if index else ''}`{piece}`"
+                     for index, piece in enumerate(_visible_command_pieces(line)))
+    return lines
+
+
+def _terminal_network_line(context: dict[str, object]) -> str:
+    """Name the network setting that the approved command runs with."""
+    arguments = context.get("tool_arguments")
+    arguments = arguments if isinstance(arguments, dict) else {}
+    mode = _string(arguments.get("network_mode"))
+    if mode == "approved_only":
+        targets = arguments.get("approved_targets")
+        sites = [_string(value) for value in targets if _string(value)] if isinstance(targets, (list, tuple)) else []
+        if "*" in sites:
+            return "Network: all web domains"
+        return f"Network: only {', '.join(sites)}" if sites else "Network: off"
+    labels = {"none": "off", "localhost_only": "this computer only", "full": "unrestricted"}
+    return f"Network: {labels[mode]}" if mode in labels else ""
+
+
+def _terminal_command_review_detail(context: dict[str, object]) -> str:
+    arguments = context.get("tool_arguments")
+    command = _string(arguments.get("command")) if isinstance(arguments, dict) else ""
+    if not command:
+        return ""
+    lines = ["Terminal command:", "", *_terminal_command_lines(command)]
+    if network := _terminal_network_line(context):
+        lines.extend(["", network])
+    return "\n".join(lines)
 
 
 def _terminal_destructive_review_detail(context: dict[str, object]) -> str:
@@ -382,8 +598,9 @@ def _terminal_destructive_review_detail(context: dict[str, object]) -> str:
     exact_lines = [line for line in exact_lines if line]
     lines = ["Destructive terminal action:"]
     if command:
-        safe_command = command.replace("`", "'")
-        lines.extend(["", "Command:", f"`{safe_command}`"])
+        lines.extend(["", "Command:", *_terminal_command_lines(command)])
+        if network := _terminal_network_line(context):
+            lines.append(network)
     if scopes:
         if exact_lines:
             lines.extend(["", f"Files to delete ({len(exact_lines)}):"])
@@ -393,6 +610,8 @@ def _terminal_destructive_review_detail(context: dict[str, object]) -> str:
             lines.append(f"- {_destructive_target_path(scope)}")
             if selection := _string(scope.get("selection")):
                 lines.append(f"  Selection: {selection}")
+        if len(scopes) > 40:
+            lines.append(f"- ...and {len(scopes) - 40} more search scopes.")
         lines.append("The exact matches have not been enumerated. A search scope is not an exact deletion target.")
     else:
         if total:
@@ -471,24 +690,30 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
     if is_agent_turn_limit_extension_request(approval):
         if isinstance(research := context.get('research_budget'), dict):
             from nullion.chat_text import UserMessage, render_user_message
+            from nullion.research_budget import QUESTION_LIMIT
             limits = research['limits']
             remaining = research.get('remaining') or ()
             findings = research_progress_text(research)
-            progress = f"Findings so far\n{findings}" if findings else "There are no verified findings to share yet."
-            descriptions = '\n'.join(f"• {str(item)[:160]}" for item in remaining[:3])
+            if len(findings) > PROGRESS_CARD_CHARS:
+                findings = findings[:PROGRESS_CARD_CHARS].rsplit("\n", 1)[0].rstrip() + "\n…\nStop shows the full text."
+                findings = _with_warnings(findings, research)
+            progress = f"Done so far\n{findings}" if findings else "There are no verified findings to share yet."
+            descriptions = '\n'.join(f"• {_shortened(str(item))}" for item in remaining[:3])
             if len(remaining) > 3:
                 descriptions += f"\n• {len(remaining) - 3} more"
-            multipliers = AGENT_TURN_LIMIT_EXTENSION_MULTIPLIERS
-            allowance = (f"The current limits are {limits['model_calls']} model calls and "
-                         f"{limits['native_calls']} research tool calls.")
+            whole_request = research.get('reason') == QUESTION_LIMIT
+            allowance = "" if whole_request else (
+                f"The current limits are {limits['model_calls']} model calls and "
+                f"{limits['native_calls']} research tool calls.")
             return ApprovalDisplay(label=AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
-                title="Doctor paused research",
-                copy="Nullion reached a call limit with work left to do. Continue from saved progress or stop and keep "
-                     "the findings so far. Each multiplier raises both call limits for this request. "
-                     "Calls already used count toward the new limits.",
+                title="Doctor paused this request" if whole_request else "Doctor paused research",
+                copy=("This request reached its limit with work left to do. " if whole_request else
+                      "Nullion reached a call limit with work left to do. ")
+                     + "Continue allows one more portion of the same size, from the saved progress. "
+                     "Nothing more runs until you choose.",
                 detail=render_user_message(UserMessage(paragraphs=tuple(part for part in (
                     progress, f"Remaining work\n{descriptions}" if descriptions else "", allowance) if part))),
-                choices=tuple(f"Continue at {multiplier}×" for multiplier in multipliers) + ("Stop with current results",))
+                choices=CONTINUE_CHOICES)
         if context.get('execution_scope') == 'scheduled_run':
             from nullion.chat_text import UserMessage, render_user_message
             name = _string(context.get('scheduled_task_name')) or 'Scheduled task'
@@ -525,12 +750,16 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
         detail = "\n".join(detail_parts).strip() or "The current agent turn budget was reached."
         if extension_text:
             detail = f"{detail}{extension_text}"
+        copy = "Doctor saw this run hit its current limit before finishing. Continue allows one more portion of the same size. Nothing more runs until you choose."
+        if progress := _string(context.get('tool_limit_evidence')):
+            copy = f"{progress}\n\n{copy}"
         return ApprovalDisplay(
             label=AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
             detail=detail,
-            title="🩺 Doctor recommends more tool budget",
-            copy="Doctor saw this run hit its current limit before finishing. Choose how much more budget to grant for this same request.",
+            title="🩺 Doctor paused this request",
+            copy=copy,
             is_web_request=source_label == "Source: Web",
+            choices=CONTINUE_CHOICES,
         )
     label = approval_label_for_tool(tool_name)
     if tool_name == "delete_live_tracker":
@@ -606,8 +835,9 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
                 request_kind=request_kind,
                 side_effect=side_effect,
             ),
-            copy=_CALENDAR_APPROVAL_COPY.get(tool_name, "Review the calendar action below. Approve once to continue, or deny to stop."),
+            copy=_CALENDAR_APPROVAL_COPY[tool_name],
             is_web_request=False,
+            choices=CALENDAR_APPROVAL_CHOICES if action == "use_tool" else (),
         )
 
     is_boundary = request_kind == "boundary_policy" or action == "allow_boundary"
@@ -625,7 +855,8 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
         else:
             detail = "Boundary request" + (f" · Target: {target}" if target else "")
     else:
-        detail = _metadata_detail(context) or _string(context.get("resource") or resource or getattr(approval, "reason", ""))
+        detail = (tool_name == "terminal_exec" and _terminal_command_review_detail(context)) or _metadata_detail(
+            context) or _string(context.get("resource") or resource or getattr(approval, "reason", ""))
         is_web = tool_name in _WEB_ACCESS_TOOLS
 
     title = approval_title_for(

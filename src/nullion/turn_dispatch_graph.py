@@ -9,16 +9,17 @@ from enum import Enum
 from functools import lru_cache
 import json
 import logging
-import math
 import os
 import threading
 import time
-from typing import TypedDict
+from typing import Literal, TypedDict
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from nullion.model_json import parse_model_json, structured_tool_payload
 from .conversation_runtime import ConversationTurnDisposition
 from .turn_relationship_evidence import has_structured_turn_relationship_evidence
 
@@ -49,6 +50,12 @@ class TurnDispatchDecision:
     clarification_targets: tuple[tuple[str, str], ...] = ()
     clarification_effect: ConversationTurnDisposition = ConversationTurnDisposition.CONTINUE
     resolved_message: str | None = None
+    # The model chose "continue" without naming the request. Only a caller
+    # that has checked the finished request may use this instead of asking.
+    unnamed_continuation: bool = False
+    # What the model itself answered when the target stayed open. No effect means it named none.
+    model_effect: str | None = None
+    model_confidence: float | None = None
 
     @property
     def should_wait(self) -> bool:
@@ -62,8 +69,48 @@ class _StructuredTurnDisposition:
     target_active_turn_index: int | None = None
     target_is_explicit: bool = False
     needs_clarification: bool = False
+    unnamed_continuation: bool = False
     clarification_effect: ConversationTurnDisposition = ConversationTurnDisposition.CONTINUE
     plausible_target_indexes: tuple[int, ...] | None = None
+    model_effect: str | None = None
+    model_confidence: float | None = None
+
+
+class SelectTurnRelationship(BaseModel):
+    """Record the relationship between the current request and earlier work."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    relationship: Literal["follow_up", "separate", "ambiguous"]
+    effect: Literal["continue", "revise", "interrupt", "background_follow_up"] | None = None
+    confidence: float = Field(ge=0, le=1)
+    target_index: int | None = None
+    target_is_explicit: bool = False
+    background_reference: str | None = None
+    plausible_target_indexes: list[int] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _omit_repeated_separate_effect(cls, data: object) -> object:
+        """A separate request has no action on an earlier turn."""
+        if (
+            isinstance(data, dict)
+            and data.get("relationship") == data.get("effect") == "separate"
+            and data.get("target_index") is None
+            and data.get("target_is_explicit", False) is False
+            and data.get("background_reference") is None
+            and data.get("plausible_target_indexes") in (None, [])
+        ):
+            return {**data, "effect": None}
+        return data
+
+
+@lru_cache(maxsize=1)
+def _turn_relationship_tool():
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    definition = convert_to_openai_tool(SelectTurnRelationship)["function"]
+    return {"name": definition["name"], "description": definition["description"],
+            "input_schema": definition["parameters"]}
 
 
 class _TurnDispatchState(TypedDict, total=False):
@@ -71,16 +118,20 @@ class _TurnDispatchState(TypedDict, total=False):
     active_turn_ids: tuple[str, ...]
     active_turn_texts: tuple[str, ...]
     active_turn_followup_evidence: bool
+    incoming_followup_evidence: bool
     model_client: object | None
     disposition: ConversationTurnDisposition
     disposition_reason: str
     target_active_turn_index: int | None
     needs_clarification: bool
+    unnamed_continuation: bool
     clarification_effect: ConversationTurnDisposition
     target_context_selected: bool
     decision: TurnDispatchDecision
     candidate_contexts: tuple[dict, ...]
     plausible_target_indexes: tuple[int, ...] | None
+    model_effect: str | None
+    model_confidence: float | None
 
 
 def _normalize_node(state: _TurnDispatchState) -> dict[str, object]:
@@ -95,6 +146,7 @@ def _normalize_node(state: _TurnDispatchState) -> dict[str, object]:
     return {
         "active_turn_ids": active_turn_ids,
         "active_turn_texts": active_turn_texts,
+        "incoming_followup_evidence": bool(state.get("active_turn_followup_evidence", True)),
         "active_turn_followup_evidence": bool(state.get("active_turn_followup_evidence", True))
         or active_turn_structured_evidence,
     }
@@ -110,24 +162,6 @@ def _text_from_model_response(response: object) -> str:
     return "".join(parts).strip()
 
 
-def _parse_json_object(text: str) -> dict[str, object] | None:
-    stripped = str(text or "").strip()
-    if not stripped:
-        return None
-    try:
-        payload = json.loads(stripped)
-    except Exception:
-        start = stripped.find("{")
-        end = stripped.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            payload = json.loads(stripped[start : end + 1])
-        except Exception:
-            return None
-    return payload if isinstance(payload, dict) else None
-
-
 def _trim_active_request_text(text: str, *, limit: int = 700) -> str:
     compact = " ".join(str(text or "").split())
     if len(compact) <= limit:
@@ -141,6 +175,7 @@ def _model_turn_disposition(
     current_text: str,
     active_turn_texts: tuple[str, ...],
     active_turn_followup_evidence: bool,
+    incoming_followup_evidence: bool = True,
     target_context_selected: bool = False,
     candidate_contexts: tuple[dict, ...] = (),
 ) -> _StructuredTurnDisposition | None:
@@ -156,11 +191,13 @@ def _model_turn_disposition(
     ]
     system = (
         "Classify whether the current user message should link to one active or recent request "
-        "or run as a separate request. Return only JSON with keys relationship, effect, confidence, "
-        "target_index, target_is_explicit, and plausible_target_indexes. "
-        "relationship must be one of: follow_up, separate, ambiguous. effect must be one of: continue, revise, interrupt. "
-        "For follow_up, target_index must be the index of exactly one active_requests item. "
-        "For separate, target_index must be null. "
+        "or run as a separate request. Call SelectTurnRelationship with keys relationship, effect, confidence, "
+        "target_index, target_is_explicit, background_reference, and plausible_target_indexes. "
+        "relationship must be one of: follow_up, separate, ambiguous. "
+        "Use different values for relationship and effect. For an independent request set relationship=separate, "
+        "effect=null and target_index=null. For linked work set relationship=follow_up with the index of exactly "
+        "one active_requests item in target_index. Put the action only in effect: continue, revise, interrupt, "
+        "or background_follow_up. For example, changing a specific request uses relationship=follow_up and effect=revise. "
         "target_is_explicit must be true only when the current_message itself semantically identifies, "
         "modifies, or requests work on a specific active_requests item. Set target_is_explicit false for "
         "generic agreement, acknowledgement, permission, or continuation messages that could refer to "
@@ -175,7 +212,17 @@ def _model_turn_disposition(
         "to a recently completed request. Never guess a target for a revision or cancellation. "
         "Use continue when the active request should still produce its own result, revise when the current "
         "message changes the active request's requested output or parameters, and interrupt when the active "
-        "request should be replaced. "
+        "request should be replaced. Use background_follow_up for a new result that uses the earlier request or "
+        "answer as reference. The new result has its own goal and should not carry over unfinished requirements. "
+        "For background_follow_up, copy the exact words in current_message "
+        "that depend on the earlier result into background_reference. Shared topic, location or tool use alone "
+        "does not establish dependence. When the current request makes sense on its own and does not use the "
+        "earlier work, choose separate and omit background_reference. "
+        "For example, asking for alternatives after checking one option is a new result; answering a clarification "
+        "or supplying a missing detail for that same option is continuation. "
+        "A question about earlier work, its progress or a pending approval asks for a new answer: use "
+        "background_follow_up. Use continue only when the message asks to go on with the work itself or supplies "
+        "something it was waiting for. "
         "Use semantic understanding across languages. Do not split the current user message into multiple tasks."
     )
     if target_context_selected:
@@ -186,35 +233,48 @@ def _model_turn_disposition(
             "active_requests": active_payload,
             "current_message": current_text,
             "allowed_relationships": ["follow_up", "separate", "ambiguous"],
-            "allowed_effects": ["continue", "revise", "interrupt"],
+            "allowed_effects": ["continue", "revise", "interrupt", "background_follow_up"],
             "allowed_target_indexes": [item["index"] for item in active_payload],
             "target_context_selected": target_context_selected,
         },
         ensure_ascii=False,
         sort_keys=True,
     )
+    tool = _turn_relationship_tool()
     response = create(
         messages=[{"role": "user", "content": [{"type": "text", "text": user}]}],
-        tools=[],
+        tools=[tool],
         # The budget includes reasoning as well as the typed JSON decision.
         # 120 tokens can truncate an otherwise valid semantic relationship.
         max_tokens=512,
         system=system,
     )
-    payload = _parse_json_object(_text_from_model_response(response))
-    if payload is None:
-        return None
-    relationship = str(payload.get("relationship") or "").strip().lower()
-    raw_effect = payload.get("effect")
-    clarification_effect = (ConversationTurnDisposition(raw_effect)
-        if isinstance(raw_effect, str) and raw_effect in {"continue", "revise", "interrupt"}
-        else ConversationTurnDisposition.CONTINUE)
     try:
-        confidence = float(payload.get("confidence", 0))
-    except Exception:
-        confidence = 0.0
-    if not math.isfinite(confidence):
-        confidence = 0.0
+        payload = structured_tool_payload(response, tool["name"])
+        if payload is None:
+            raw = _text_from_model_response(response)
+            payload = parse_model_json(raw, container=dict)
+            if payload is None and raw and response.get("stop_reason") == "end_turn":
+                # A provider may emit a tool call as undecodable text. Retry
+                # the original decision once as JSON, never execute that text.
+                retry = create(
+                    messages=[{"role": "user", "content": [{"type": "text", "text": user}]}],
+                    tools=[],
+                    max_tokens=512,
+                    system=system + "\nReturn only a JSON object for the decision. No tool calls. Schema: "
+                    + json.dumps(tool["input_schema"], separators=(",", ":")),
+                )
+                payload = json.loads(_text_from_model_response(retry))
+            if isinstance(payload, dict):
+                # Older text responses include a display hint, never a routing decision.
+                payload.pop("work_ack_recommended", None)
+        decision = SelectTurnRelationship.model_validate(payload)
+        payload = decision.model_dump()
+    except ValueError:
+        return None
+    relationship = payload["relationship"]
+    clarification_effect = ConversationTurnDisposition(payload["effect"] or "continue")
+    confidence = payload["confidence"]
     plausible = payload.get("plausible_target_indexes")
     if (isinstance(plausible, list) and all(type(i) is int and 0 <= i < len(active_payload) for i in plausible)):
         plausible = tuple(dict.fromkeys(plausible))
@@ -223,19 +283,38 @@ def _model_turn_disposition(
     if relationship == "ambiguous" or (relationship == "follow_up" and confidence < 0.55):
         return _StructuredTurnDisposition(ConversationTurnDisposition.INDEPENDENT,
             "ambiguous_dispatch_target", needs_clarification=True, clarification_effect=clarification_effect,
-            plausible_target_indexes=plausible)
+            unnamed_continuation=confidence >= 0.55 and payload["effect"] == "continue",
+            plausible_target_indexes=plausible, model_effect=payload["effect"], model_confidence=confidence)
     if confidence < 0.55:
         return None
     explicit_field = payload.get("target_is_explicit")
     target_is_explicit = explicit_field is True
     if relationship == "follow_up":
+        # Echoing the entire new request supplies no independent background anchor.
+        # Never reinterpret an edit, cancellation or an explicitly selected context.
+        if (
+            payload.get("effect") == "background_follow_up"
+            and not target_is_explicit
+            and not target_context_selected
+            and "target_is_explicit" in decision.model_fields_set
+            and decision.target_index in range(len(active_payload))
+            and decision.plausible_target_indexes in (None, [])
+            and not incoming_followup_evidence
+            and not has_structured_turn_relationship_evidence(current_text)
+            and payload.get("background_reference") == current_text
+        ):
+            return _StructuredTurnDisposition(
+                ConversationTurnDisposition.INDEPENDENT, "model_structured_unanchored_background_request"
+            )
         # An active request is itself typed runtime evidence. A validated
         # semantic target can link ordinary follow-ups without requiring a
         # URL, filename, or attachment in either message. Ambiguous assent
         # still needs a stronger runtime anchor.
         if not target_is_explicit and not (target_context_selected and active_turn_followup_evidence):
             return _StructuredTurnDisposition(ConversationTurnDisposition.INDEPENDENT,
-                "ambiguous_dispatch_target", needs_clarification=True, clarification_effect=clarification_effect)
+                "ambiguous_dispatch_target", needs_clarification=True, clarification_effect=clarification_effect,
+                unnamed_continuation=payload["effect"] == "continue",
+                model_effect=payload["effect"], model_confidence=confidence)
         target_index = payload.get("target_index")
         if target_index is None and len(active_turn_texts) == 1 and active_turn_followup_evidence:
             target_index = 0
@@ -245,7 +324,7 @@ def _model_turn_disposition(
         if target_index not in allowed_target_indexes:
             return None
         effect = str(payload.get("effect") or "continue").strip().lower()
-        if effect not in {"continue", "revise", "interrupt"}:
+        if effect not in {"continue", "revise", "interrupt", "background_follow_up"}:
             return None
         if effect == "revise":
             return _StructuredTurnDisposition(
@@ -258,6 +337,17 @@ def _model_turn_disposition(
             return _StructuredTurnDisposition(
                 ConversationTurnDisposition.INTERRUPT,
                 "model_structured_interrupt",
+                target_index,
+                target_is_explicit,
+            )
+        if effect == "background_follow_up":
+            reference = payload.get("background_reference")
+            if not isinstance(reference, str) or not reference.strip() or reference not in current_text:
+                return _StructuredTurnDisposition(ConversationTurnDisposition.INDEPENDENT,
+                                                   "model_structured_unanchored_background_request")
+            return _StructuredTurnDisposition(
+                ConversationTurnDisposition.BACKGROUND_FOLLOW_UP,
+                "model_structured_background_follow_up",
                 target_index,
                 target_is_explicit,
             )
@@ -288,6 +378,7 @@ def _classify_node(state: _TurnDispatchState) -> dict[str, object]:
                 model_client=state.get("model_client"),
                 current_text=str(state.get("text") or ""),
                 active_turn_texts=tuple(state.get("active_turn_texts", ())),
+                incoming_followup_evidence=bool(state.get("incoming_followup_evidence", True)),
                 active_turn_followup_evidence=bool(state.get("active_turn_followup_evidence", True)),
                 target_context_selected=bool(state.get("target_context_selected", False)),
                 candidate_contexts=tuple(state.get("candidate_contexts", ())),
@@ -310,8 +401,11 @@ def _classify_node(state: _TurnDispatchState) -> dict[str, object]:
         "target_active_turn_index": target_active_turn_index,
         "needs_clarification": bool(active_turn_ids and state.get("model_client") is not None
             and (model_decision is None or model_decision.needs_clarification)),
+        "unnamed_continuation": bool(model_decision and model_decision.unnamed_continuation),
         "clarification_effect": model_decision.clarification_effect if model_decision else ConversationTurnDisposition.CONTINUE,
         "plausible_target_indexes": model_decision.plausible_target_indexes if model_decision else None,
+        "model_effect": model_decision.model_effect if model_decision else None,
+        "model_confidence": model_decision.model_confidence if model_decision else None,
     }
 
 
@@ -331,7 +425,9 @@ def _dispatch_node(state: _TurnDispatchState) -> dict[str, object]:
         return {"decision": TurnDispatchDecision(
             policy=TurnDispatchPolicy.PARALLEL, reason="ambiguous_dispatch_target",
             clarification_targets=targets,
-            clarification_effect=state.get("clarification_effect", ConversationTurnDisposition.CONTINUE))}
+            unnamed_continuation=bool(state.get("unnamed_continuation")),
+            clarification_effect=state.get("clarification_effect", ConversationTurnDisposition.CONTINUE),
+            model_effect=state.get("model_effect"), model_confidence=state.get("model_confidence"))}
     if active_turn_ids and disposition in {
         ConversationTurnDisposition.CONTINUE,
         ConversationTurnDisposition.REVISE,

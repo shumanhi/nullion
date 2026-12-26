@@ -100,6 +100,9 @@ def create(f, *, now=None, **overrides):
     [
         ("equals", 23, 23, "matched"),
         ("equals", False, 0, "no_match"),
+        ("equals", 23, 23.0, "no_match"),
+        ("in", [0, True], False, "no_match"),
+        ("not_in", [], False, "matched"),
         ("not_equals", 23, 23, "no_match"),
         ("greater_than", 20, 23, "matched"),
         ("less_than", 20, 23, "no_match"),
@@ -114,8 +117,23 @@ def create(f, *, now=None, **overrides):
 def test_structured_comparisons_are_typed(op, value, reading, expected):
     result = evaluate_structured(matcher(op, value), [{"reading": reading}], None)
     assert result.status == expected
-    if expected == "matched" and reading is not None:
+    if expected == "matched" and reading is not None and not isinstance(reading, bool):
         assert str(reading) in result.summary
+
+
+@pytest.mark.parametrize("pointer,expected", [
+    ("/temp~1室/~0値/0", "matched"),
+    ("/temp~1室/~0値/1", "no_match"),
+    ("/temp~1室/~0値/2", "unknown"),
+    ("/temp~1室/~0値/-", "unknown"),
+    ("/temp~1室/~0値/0/0", "unknown"),
+    ("/temp~1室/~2値/0", "unknown"),
+])
+def test_structured_tracker_reads_exact_fields_from_a_source(pointer, expected):
+    condition = matcher("equals", "空き")
+    condition["conditions"][0]["pointer"] = pointer
+    reading = {"temp/室": {"~値": ["空き", None]}}
+    assert evaluate_structured(condition, [reading], None).status == expected
 
 
 def test_missing_field_is_unknown_and_changed_records_initial_baseline():
@@ -1488,7 +1506,7 @@ def test_expiry_delivery_survives_an_offline_service_past_five_minutes(fixture):
 
 
 def test_expired_resume_returns_actionable_menu_instead_of_invalid_plan(fixture):
-    from nullion.live_tracking_tools import register_live_tracker_tools, clarification_reply
+    from nullion.live_tracking_tools import register_live_tracker_tools, pending_tracking_clarification
     f = fixture
     register_live_tracker_tools(f.registry)
     f.registry.live_tracker_store_path = f.store.path
@@ -1499,11 +1517,11 @@ def test_expired_resume_returns_actionable_menu_instead_of_invalid_plan(fixture)
     assert result.status == 'failed'
     assert result.output['reason'] == 'live_tracking_needs_details'
     assert result.output['extension_choice_id']
-    assert '1. Continue' in clarification_reply([result])
+    assert '1. Continue' in pending_tracking_clarification([result])["clarification"]
     success = f.registry.invoke(ToolInvocation('renew2','resume_live_tracker','web:alpha',{'id':job['id'],'duration_seconds':60}))
     assert success.status == 'completed', success
     assert success.output['action_receipt']['action'] == 'extended'
-    assert clarification_reply([result,success]) is None
+    assert pending_tracking_clarification([result,success]) is None
 
 
 def test_expired_tracker_without_expiry_alert_can_offer_numbered_renewal(fixture):
@@ -1608,7 +1626,7 @@ def test_tracker_item_preparation_uses_verified_scoped_collection_or_landmark(
 
 
 def test_success_resets_only_matching_browser_precondition_failure_streak():
-    from nullion.agent_orchestrator import _reset_repaired_precondition_streaks
+    from nullion.agent_turn.policy import _reset_repaired_precondition_streaks
     def key(tool,session,**other):return json.dumps({'tool_name':tool,'session_id':session,**other})
     repaired=key('browser_extract_items','one',repair_kind='repair_precondition')
     other=key('browser_extract_items','two',repair_kind='repair_precondition')
@@ -1949,7 +1967,7 @@ def test_session_bound_source_without_replay_recipe_is_rejected_before_creation(
 
 
 def test_tracker_prepared_probe_ref_restores_same_request_native_binding(fixture):
-    from nullion.agent_orchestrator import _restore_live_observation_preparations
+    from nullion.agent_turn.resources import _restore_live_observation_preparations
     from nullion.live_tracking_tools import register_live_tracker_tools
 
     f = fixture

@@ -144,7 +144,7 @@ def test_shared_image_input_uses_bytes_over_transport_mime(tmp_path, monkeypatch
 
 
 def test_uncaptioned_quote_identity_survives_request_context_snapshot():
-    from nullion.agent_orchestrator import _completion_review_request_context
+    from nullion.agent_turn.reports import _completion_review_request_context
     quote = {"platform": "telegram", "reply_to_message_id": 41, "reply_to_from_bot": False,
         "reply_to_has_attachment": True}
     result = _completion_review_request_context({"tool_flow_context": {"request_context": {"quoted_message": quote}}})

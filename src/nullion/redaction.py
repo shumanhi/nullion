@@ -71,6 +71,50 @@ def redact_text(text: str) -> str:
     return redacted
 
 
+def whole_secrets(text):
+    """Return a function that moves a cut out of every secret of this text: (start, end) of a piece without a part of one.
+
+    A piece alone can lack the marker that gives a secret away, so the secrets are found in the whole text.
+    """
+    from bisect import bisect_right
+
+    spans = []
+    for start, end in sorted(match.span() for pattern in (*_TOKEN_PATTERNS, _HEADER_PATTERN, _ASSIGNMENT_PATTERN)
+                             for match in pattern.finditer(text)):
+        if spans and start < spans[-1][1]:
+            spans[-1] = spans[-1][0], max(end, spans[-1][1])
+        else:
+            spans.append((start, end))
+
+    def around(at):
+        index = bisect_right(spans, (at, -1)) - 1
+        return spans[index] if index >= 0 and spans[index][0] < at < spans[index][1] else (at, at)
+
+    def piece(start, end):
+        start = around(start)[1]
+        return start, max(start, around(end)[0])
+
+    return piece
+
+
+def unchanged_text_blocks(text):
+    """Yield safe native line runs with offsets before redaction."""
+    from difflib import SequenceMatcher
+    from itertools import accumulate
+
+    safe = redact_text(text)
+    if safe == text:
+        yield 0, text
+        return
+    # Never expose a partial line that contained a secret. Issue offsets
+    # against the native message, not the shorter redacted copy.
+    original = text.splitlines(keepends=True)
+    starts = list(accumulate(map(len, original), initial=0))
+    for start, _, size in SequenceMatcher(None, original, safe.splitlines(keepends=True)).get_matching_blocks():
+        if size:
+            yield starts[start], text[starts[start]:starts[start + size]]
+
+
 def redact_value(value: Any) -> Any:
     """Recursively redact strings inside common JSON-like containers."""
     if isinstance(value, str):
@@ -90,4 +134,3 @@ def redact_value(value: Any) -> Any:
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
         return [redact_value(item) for item in value]
     return value
-

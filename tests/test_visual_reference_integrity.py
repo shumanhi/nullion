@@ -1,6 +1,6 @@
 from PIL import Image
 from nullion.tools import ToolInvocation,_build_file_read_handler
-from nullion.agent_orchestrator import _tool_result_visual_reference_blocks
+from nullion.agent_turn.reports import _tool_result_visual_reference_blocks
 
 
 def test_preview_rejects_changed_file_and_never_upgrades_metadata_to_visual_proof(tmp_path):

@@ -7,8 +7,8 @@ from tests.workflow_provider_protocol import workflow_provider_reply
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Container E2E')
 
 
-@pytest.mark.parametrize('mixed', [False, True])
-def test_live_tracker_confirms_prepared_setup_without_reopening_sources(live_fixture, mixed):
+@pytest.mark.parametrize('mixed, repair', [(False, False), (True, False), (False, True)])
+def test_live_tracker_confirms_prepared_setup_without_reopening_sources(live_fixture, mixed, repair):
     from fastapi.testclient import TestClient
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.web_app import create_app
@@ -16,12 +16,19 @@ def test_live_tracker_confirms_prepared_setup_without_reopening_sources(live_fix
 
     f = live_fixture
 
+    if repair:
+        f.source.extra['observation_setup'] = [{'tool_name': 'observation_wait', 'arguments': {}}]
+
     class Model(type(f.model)):
         after_acceptance = 0
 
         def create(self, **kwargs):
             if protocol := workflow_provider_reply(kwargs, completion=True):
                 return protocol
+            if repair and f.source.extra and self.prepared and kwargs.get('tools'):
+                assert 'needs_source_replay' in json.dumps(kwargs['messages'])
+                f.source.extra.clear()
+                self.prepared = False
             if self.created and kwargs.get('tools'):
                 self.after_acceptance += 1
                 assert mixed, 'A completed setup allowed the model to reopen research'
@@ -42,6 +49,9 @@ def test_live_tracker_confirms_prepared_setup_without_reopening_sources(live_fix
             response = super().create(**kwargs)
             block = response['content'][0]
             if block.get('name') == 'request_tool_scope':
+                if not mixed:
+                    block['input']['capabilities'].append('web')
+                    block['input']['required_tool_names'] = ['create_live_tracker', 'browser_read_pages']
                 block['input']['required_outcomes'] = [
                     {'id': 'setup', 'kind': 'setup_preparation', 'description': '観測準備'},
                     {'id': 'start', 'kind': 'action', 'description': '監視開始'},
@@ -63,7 +73,7 @@ def test_live_tracker_confirms_prepared_setup_without_reopening_sources(live_fix
              row['output'].get('outcome_validation_errors'), row['output'].get('reason'))
             for row in turn['tool_results']]
         tools = [r['tool_name'] for r in turn['tool_results']]
-        assert tools.count('create_live_tracker') == 1 and tools.count('observation_read') == (2 if mixed else 1)
+        assert tools.count('create_live_tracker') == 1 and tools.count('observation_read') == (2 if mixed or repair else 1)
         if not mixed:
             receipt = next(row['output']['action_receipt'] for row in turn['tool_results']
                            if row['tool_name'] == 'create_live_tracker')

@@ -139,3 +139,36 @@ def test_resume_completion_uses_native_state_instead_of_reply_prefix(tmp_path,mo
     else:
         assert events[-1]['history_state']=='terminal'
         assert mirror.load_messages(conversation)[-1]['text']==reply
+
+
+def test_selected_repair_looks_up_its_own_chat_only(tmp_path, monkeypatch):
+    """An open page repeats this lookup during a question, so other chats must not slow it down."""
+    import sqlite3
+    from nullion import chat_history_projection
+    from nullion.chat_store import ChatStore
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
+    runtime = isolate(tmp_path, monkeypatch)
+    store = ChatStore(tmp_path/'chat.db', key_path=tmp_path/'chat.key')
+    for chat, text in [('web:owner', '完了'), ('web:other', 'Otro')]:
+        runtime.store.add_conversation_event(dict(conversation_id=chat, event_type='conversation.chat_turn',
+            history_state='terminal', turn_id=chat, created_at='2026-11-22T01:00:00+00:00',
+            user_message='資料', assistant_reply=text))
+    runtime.checkpoint(force=True)
+    statements, connect = [], sqlite3.connect
+
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        if 'mode=ro' in str(args[0]):
+            db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(chat_history_projection.sqlite3, 'connect', traced)
+    chat_history_projection.repair_selected_terminal_history(runtime, 'web:owner', store)
+    monkeypatch.undo()
+    assert [m['text'] for m in store.load_messages('web:owner')] == ['資料', '完了']
+    turns = [sql for sql in statements if "'conversation.chat_turn'" in sql]
+    assert turns
+    with connect(runtime.checkpoint_path) as db:
+        for sql in turns:
+            plan = ' '.join(row[3] for row in db.execute('EXPLAIN QUERY PLAN ' + sql))
+            assert 'idx_conversation_events_conversation_created' in plan, plan

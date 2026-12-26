@@ -75,10 +75,13 @@ def test_native_preflight_and_following_reads_retain_task_session(tmp_path, monk
             if self.phase == 2:
                 return call('browser_run_task', {'url':base+'/entry', 'task':'確認してください'})
             if self.phase == 3:
+                return call('browser_run_task', {'url':base+'/entry', 'task':'詳細を確認してください',
+                    'execution_kind':'adaptive_interaction'})
+            if self.phase == 4:
                 return call('browser_read_pages', {'independent_pages':True, 'pages':[
                     {'url':base+'/a', 'ready_selector':'#results'},
                     {'url':base+'/b', 'ready_selector':'#results'}]})
-            assert self.phase == 4, 'Unexpected extra model/inner browser loop'
+            assert self.phase == 5, 'Unexpected extra model/inner browser loop'
             assert 'Verified option' in json.dumps(kwargs['messages'])
             return text('Verified option: $17. '+base+'/product')
     model = Model(); registry = ToolRegistry()
@@ -104,8 +107,15 @@ def test_native_preflight_and_following_reads_retain_task_session(tmp_path, monk
                 results = turns[-1]['tool_results']
                 preflight = next(r['output'] for r in results if r['tool_name']=='browser_run_task')
                 assert preflight['strategy']['adaptive_browser_started'] is False
+                delegated = [r for r in results if r['tool_name']=='browser_run_task']
+                assert len(delegated) == 2 and delegated[1]['status'] == 'completed'
+                assert delegated[1]['output']['strategy']['read_reused'] is True
+                assert delegated[1]['output']['strategy']['adaptive_browser_started'] is False
+                assert delegated[1]['response_requirements']['_native_reused_observation'] == {
+                    'same_request':True, 'external_read_executed':False,
+                    'source_invocation_id':delegated[0]['invocation_id']}
                 batch = next(r['output'] for r in results if r['tool_name']=='browser_read_pages')
-                assert batch['completed_pages'] == 2 and model.phase == 4
+                assert batch['completed_pages'] == 2 and model.phase == 5
         assert len(protected_reads) == 6 and all(protected_reads), protected_reads
         assert sum(samples)/len(samples) < 3 and max(samples) < 4, samples
         record_property('mean_session_lookup_seconds', sum(samples)/len(samples))

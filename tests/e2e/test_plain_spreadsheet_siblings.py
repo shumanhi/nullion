@@ -40,7 +40,8 @@ def test_collected_image_does_not_block_plain_spreadsheet_export(tmp_path,monkey
             self.phase+=1
             if self.phase==1:return tool('request_tool_scope',{'capabilities':['local_files','web'],'tool_names':['browser_image_collect','spreadsheet_create'],'artifact_extensions':['.xlsx',extension],'embedded_media_artifact_extensions':['.xlsx']})
             if self.phase==2:return tool('browser_image_collect',{'url':'https://example.test/source'})
-            if self.phase==3:return tool('spreadsheet_create',{'output_path':str(workbook),'columns':['Name','Value'],'rows':[['Verified',37]],'image_paths':[str(image)]})
+            if self.phase==3:return tool('spreadsheet_create',{'output_path':str(workbook),'columns':['Name','Value'],'rows':[['Verified',37],['合計','=SUM(B2:B2)'],['残り','=100-B3']],
+                'number_formats':[{'column':'Value','format_code':'$#,##0.00'}],'image_paths':[str(image)]})
             if self.phase==4:return tool('spreadsheet_create',{'output_path':str(output),'columns':['Name','Value'],'rows':[['Verified',37]]})
             assert self.phase==5,'Plain export was blocked or unnecessarily repeated'
             return text('The workbook and data export are attached.\nMEDIA:'+str(workbook)+'\nMEDIA:'+str(output))
@@ -53,6 +54,10 @@ def test_collected_image_does_not_block_plain_spreadsheet_export(tmp_path,monkey
         assert len(calls)==2
         import io,zipfile
         wb=client.get(next(item['url'] for item in data['artifacts'] if item['path']==str(workbook))).content
+        from openpyxl import load_workbook
+        preview = load_workbook(io.BytesIO(wb), data_only=True).active
+        assert preview['B4'].value == 63 and preview['B4'].number_format == '$#,##0.00'
+        assert load_workbook(io.BytesIO(wb)).active['B4'].value == '=100-B3'
         with zipfile.ZipFile(io.BytesIO(wb)) as z:
             assert len([name for name in z.namelist() if name.startswith('xl/media/')])==1
     restored=bootstrap_persistent_runtime(tmp_path/'runtime.db');turn=next(r for r in restored.store.list_conversation_events('web:plain-export') if r.get('event_type')=='conversation.chat_turn')

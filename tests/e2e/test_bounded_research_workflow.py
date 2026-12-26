@@ -128,7 +128,7 @@ def test_lookup_reads_an_observed_attachment_after_former_research_deadline(
         calls.append(invocation.tool_name)
         if invocation.tool_name == 'email_read':
             offset += 301
-            tools._EMAIL_CONNECTION_OBSERVATION.get()(tools._mail_connection_binding(
+            tools._CONNECTOR_READ_OBSERVATION.get()(tools._connector_read_binding(
                 tools._connector_connection_identity(connection), {'Authorization': 'fixture'}, url,
                 ('https://connector.example.test',)))
             return {'id': 'fixture-message', 'payload': {'parts': [{'filename': 'booking.txt',

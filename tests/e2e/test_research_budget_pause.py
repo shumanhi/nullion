@@ -4,11 +4,13 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 import json
 import os
+from urllib.parse import urlsplit
 
 import pytest
 
+from nullion.research_budget import current_budget
 from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
-from tests.workflow_provider_protocol import workflow_provider_reply
+from tests.workflow_provider_protocol import displayed_documents, quoted_item, shown_pages, workflow_provider_reply
 
 
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker E2E")
@@ -33,7 +35,6 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
     runtime = isolate(tmp_path, monkeypatch)
     attempts = []
     contended = malformed == "contended"
-    needs_answer_repair = malformed in {"schema", "link"}
     if contended:
         import threading
         from nullion import runtime_persistence
@@ -66,6 +67,7 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
 
         monkeypatch.setattr(runtime_persistence, "checkpoint_pending_approvals", contend)
 
+    timed_out = malformed == "timeout"
     monkeypatch.setenv("NULLION_RESEARCH_MODEL_CALLS", "3")
     monkeypatch.setenv("NULLION_DOCTOR_ENABLED", "true")
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
@@ -97,7 +99,15 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
     runtime.active_tool_registry = registry
 
     def ref(url, field, value):
-        return {"invocation_id": reads[url], "json_pointer": f"/documents/0/{field}", "value": value}
+        if url != source:
+            return {"invocation_id": reads[url], "json_pointer": f"/documents/0/{field}", "value": value}
+        if field == "text":
+            block = (document.get("text_windows") or document["evidence_blocks"])[0]
+            return {"evidence_ref": block["evidence_ref"], "quote": value}
+        return {"evidence_ref": next((link["evidence_ref"] for link in document["links"]
+                                     if link["url"] == value), "E0000000000000000")}
+
+    document = {}
 
     class Model:
         phases = 0
@@ -128,37 +138,42 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
             if self.phases == 2:
                 assert "browser_read_pages" in {row["name"] for row in kwargs["tools"]}, kwargs["system"][-1200:]
                 return tool("browser_read_pages", {"url": source})
-            if needs_answer_repair and self.phases == 3:
-                arguments = {"answer": title}
-                if malformed == "link":
-                    arguments = {"answer": f"[Directo]({invented})",
-                        "outcome_updates": [{"id": "time", "status": "verified", "evidence": [ref(source, "text", title)]}]}
-                return tool("present_research_answer", arguments)
-            phase = self.phases - int(needs_answer_repair and self.phases > 3)
-            if phase == 3:
-                names = {row["name"] for row in kwargs["tools"]}
-                assert "present_research_answer" in names, (names, reads, kwargs["system"][-1200:])
-                if needs_answer_repair:
-                    assert "Final answer pass" in kwargs["system"]
+            if self.phases == 3:
+                document.update(displayed_documents(kwargs, reads[source])[0])
+                if timed_out:
+                    raise TimeoutError("Simulated provider timeout on publication")
+            if timed_out:
+                # The second try gets the numbered pages. The writer itself names what stays open.
+                page, = [key for key, shown in shown_pages(kwargs).items() if title in shown]
                 return tool("present_research_answer", {
-                    "answer": f"{title}\n\n- [Reserva]({destination})\n- [Directo]({invented})",
+                    "answer": f"{title} [{page}]\n\n[Reserva]({page}-1) [Directo]({invented})\n\n{remaining}",
+                    "outcomes": [
+                        {"id": "time", "complete": True, "evidence": [{"page": page, "quote": title}]},
+                        {"id": "booking", "complete": False, "evidence": [{"page": page, "quote": unsupported_finding}]}]})
+            phase = self.phases
+            if phase == 3:
+                assert "present_research_answer" in {row["name"] for row in kwargs["tools"]}
+                unsupported = ref(source, "links/0/url", invented)
+                if malformed == "schema":
+                    unsupported = {"invalid": True}
+                form = next(row for row in kwargs["tools"] if row["name"] == "present_research_answer")["input_schema"]["properties"]
+                return tool("present_research_answer", {
+                    # The form for whole pages. The writer names the open part there and not in its answer.
+                    **({"outcomes": [{"id": "booking", "complete": False, "still_open": remaining, "evidence": []}]} if "outcomes" in form else {}),
+                    "answer": f"{title}\n\n- [Reserva]({destination})" + (
+                        f"\n- [Directo]({invented})" if malformed == "link" else ""),
                     "findings": [{"text": f"{title} [Reserva]({destination})", "evidence": [
                         ref(source, "text", title), ref(source, "links/0/url", destination)]},
-                        {"text": unsupported_finding, "evidence": [ref(source, "links/0/url", invented)]}],
+                        {"text": unsupported_finding, "evidence": [unsupported]}],
                     "outcome_updates": [{"id": "time", "status": "verified", "evidence": [ref(source, "text", title)]},
-                        {"id": "booking", "status": "verified", "evidence": [ref(source, "links/0/url", invented)]}]})
+                        {"id": "booking", "status": "pending"}]})
             if phase == 4:
-                assert {row["name"] for row in kwargs["tools"]} == {"present_research_answer"}
-                if malformed == "timeout":
-                    raise TimeoutError("Simulated provider timeout during citation correction")
-                return tool("present_research_answer", {"answer": title, "outcome_updates": []})
-            if phase == 5:
                 assert reads[source] in json.dumps(kwargs["messages"])
                 return tool("browser_read_pages", {"url": destination})
-            if phase == 6:
+            if phase == 5:
                 return tool("request_tool_scope", {"capabilities": [], "outcome_updates": [
                     {"id": "booking", "status": "verified", "evidence": [ref(destination, "text", "open")]}]})
-            assert phase == 7
+            assert phase == 6
             return text(f"{title}\n[Reservas]({destination})")
 
     model = Model()
@@ -171,11 +186,22 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
             raise model.error
         elapsed = time.monotonic() - start
         data = response.json()
+        if timed_out:
+            # A recovered final attempt already delivered the supported answer.
+            # It must not be replaced by a budget approval or repeat the read.
+            assert data["type"] == "message" and not data.get("approval_id"), data
+            assert title in data["text"] and remaining in data["text"]
+            assert invented not in data["text"] and unsupported_finding not in data["text"]
+            assert "1." in data["text"] and "2." in data["text"]
+            assert list(reads) == [source] and model.phases == 4
+            failures = runtime.store.list_conversation_events(cid, event_types=("conversation.model_failure",))
+            assert [row["error_type"] for row in failures] == ["TimeoutError"]
+            return
         assert data["type"] == "approval_required", data
-        assert destination in data["tool_detail"] and "destination unchecked" in data["tool_detail"], data
+        assert destination in data["tool_detail"] and "I haven’t opened the linked page." in data["tool_detail"], data
         assert invented not in data["tool_detail"] and title in data["tool_detail"]
         assert unsupported_finding not in data["tool_detail"]
-        assert model.phases == 4 + int(needs_answer_repair) and list(reads) == [source]
+        assert model.phases == 3 and list(reads) == [source]
         approval_id = data["approval_id"]
         if contended:
             assert attempts == [approval_id, approval_id]
@@ -187,15 +213,14 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
     assert approval.context["research_budget"]["remaining"] == [remaining]
     saved = reopened.store.get_suspended_turn(approval_id)
     checkpoint = saved.resume_token["research_execution"]
-    assert checkpoint["pause"]["findings"] == approval.context["research_budget"]["findings"] == [
-        f"{title} {source} [Link from the listing]({destination}) (destination unchecked)"]
+    assert checkpoint["pause"]["findings"] == approval.context["research_budget"]["findings"]
+    assert title in checkpoint["pause"]["findings"][0]
+    assert checkpoint["pause"]["findings"] == [
+        f"{title} [{urlsplit(destination).hostname}]({destination}) (not opened)"]
     outcomes = checkpoint["result"]["workflow_checkpoint"]["outcomes"]
     assert outcomes["time"]["status"] == "verified"
     assert outcomes["time"]["evidence"][0]["invocation_id"] == reads[source]
     assert outcomes["booking"]["status"] == "pending" and not outcomes["booking"]["evidence"]
-    if malformed == "timeout":
-        failures = reopened.store.list_conversation_events(cid, event_types=("conversation.model_failure",))
-        assert [row["error_type"] for row in failures] == ["TimeoutError"]
     source_turn = next(row["turn_id"] for row in reopened.store.list_conversation_events(cid,
         event_types=("conversation.chat_turn",)) if row.get("user_message") == prompt)
     assert source_turn != "parallel-web-turn"
@@ -211,7 +236,7 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
         delivered = result.json()["resume"]
         assert delivered["type"] == "message" and title in delivered["text"] and destination in delivered["text"], delivered
         assert delivered["turn_id"] == source_turn
-    assert list(reads) == [source, destination] and model.phases == 7 + int(needs_answer_repair)
+    assert list(reads) == [source, destination] and model.phases == 6
 
 
 @pytest.mark.parametrize(("choice", "code_mode", "surface", "normal_approval", "table_mode"), [
@@ -249,7 +274,7 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
     prompt = "両方の資料の料金を確認してください。"
     partial = "資料Aは37円です。"
     preview = partial + "\n\n1. 後で調べる\n2. ここで止める"
-    choices = ["Continue at 2×", "Continue at 5×", "Continue at 10×", "Stop with current results"]
+    choices = ["Continue", "Stop"]
     numbered_choices = [f"{number}. {label}" for number, label in enumerate(choices, 1)]
     final = "資料Aは37円、資料Bは47円です。"
     rows = [[f"資料 {index}", "37" if index % 2 == 0 else "47"] for index in range(24)]
@@ -265,8 +290,10 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
         if surface == "telegram" and key == "a":
             runtime.process_conversation_message(conversation_id="telegram:77", chat_id="77",
                 user_message="別の依頼", turn_id="parallel-telegram-turn", checkpoint=False)
-        output = {"url": url, "price": 37 if key == "a" else 47}
-        reads[key] = (invocation.invocation_id, output["price"])
+        price = 37 if key == "a" else 47
+        output = {"details": [{"source_page_url": url, "price": price}], "result_kind": "browser_page_collection",
+                  "pages": [{"page_url": url, "status": "completed", "read_kind": "detail"}]}
+        reads[key] = (invocation.invocation_id, price)
         return ToolResult(invocation.invocation_id, tool_name, "completed", output)
 
     registry.register(ToolSpec(tool_name, "Read source", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 3,
@@ -293,7 +320,7 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
             try:
                 return self.advance(kwargs)
             except Exception as error:
-                self.error = error
+                self.error = self.error or error
                 raise
 
         def advance(self, kwargs):
@@ -319,10 +346,10 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                 if phase == 5:
                     assert ("code_mode" if code_mode else tool_name) in names
                     assert reads["a"][0] in json.dumps(kwargs["messages"])
-                    assert f'"model_calls": {3 * choice}' in kwargs["system"]
+                    assert '"model_calls": 6' in kwargs["system"]
                     if normal_approval:
                         assert len(approved_reads) == 1
-                        assert '"native_calls": 1' in kwargs["system"]
+                        assert current_budget().native_calls == 1
                         assert "request_tool_scope" in names and unrelated_tool not in names
                 key = "a" if phase == 2 else "b"
                 args = {"url": f"https://source.example.test/{key}"}
@@ -330,23 +357,31 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                     action = f"call_tool({tool_name!r}, {args!r})"
                     commands = (
                         "first = " + action + "\nfirst['output']" if phase == 2 else
-                        "assert first['output']['price'] == 37\n" + action + "['output']"
+                        "assert first['output']['details'][0]['price'] == 37\n" + action + "['output']"
                     )
                     return request("code_mode", {"tool_names": [tool_name], "code": commands})
                 return request(tool_name, args)
             if phase in (3, 6):
                 key = "a" if phase == 3 else "b"
                 invocation_id, price = reads[key]
+                if phase == 3:
+                    from tests.workflow_provider_protocol import displayed_receipt
+                    if code_mode:
+                        view, = [out["value"] for message in kwargs["messages"] for b in message["content"]
+                                 if b.get("type") == "tool_result" and isinstance(b.get("content"), list)
+                                 and (out := json.JSONDecoder().raw_decode(b["content"][0]["text"])[0]["output"])
+                                 and out.get("value_reference", {}).get("invocation_id") == invocation_id]
+                    else:
+                        view = displayed_receipt(kwargs, invocation_id)["output"]
+                    self.price_id = view["evidence_refs"]["/details/0/price"]
                 return request("request_tool_scope", {"capabilities": [], "outcome_updates": [
                     {"id": key, "status": "verified", "evidence": [
-                        {"invocation_id": invocation_id, "json_pointer": "/price", "value": price}]}],
+                        {"invocation_id": invocation_id, "json_pointer": "/details/0/price", "value": price}]}],
                     **({"table_delivery": "automatic"} if table_mode == "inline" and phase == 6 else {})})
             if phase == 4:
                 assert tool_name not in names
-                invocation_id, price = reads["a"]
                 return request("present_research_answer", {"answer": preview, "outcome_updates": [], "findings": [
-                    {"text": partial, "evidence": [
-                        {"invocation_id": invocation_id, "json_pointer": "/price", "value": price}]}]})
+                    {"text": partial, "evidence": [{"evidence_ref": self.price_id}]}]})
             assert phase == 7
             return text(final)
 
@@ -373,9 +408,9 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
             expect(card).to_contain_text("Doctor paused research", timeout=10000)
             expect(card).to_contain_text(partial)
             expect(card).to_contain_text("Nullion reached a call limit with work left to do.")
-            expect(card).to_contain_text("Calls already used count toward the new limits.")
+            expect(card).to_contain_text("Nothing more runs until you choose.")
             expect(card).to_contain_text(partial)
-            expect(card).not_to_contain_text("後で調べる")
+            expect(card).not_to_contain_text("1. 後で調べる")
             expect(card.locator("[data-budget-choice]")).to_have_text(numbered_choices)
             approval_id = card.get_attribute("data-approval-id")
         elif surface == "telegram":
@@ -409,7 +444,8 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                     if kwargs.get("reply_markup"):
                         markup.append(kwargs["reply_markup"])
                     sent = SimpleNamespace(message_id=800 + len(sent_messages), text=value, chat=self.chat,
-                        from_user=SimpleNamespace(id=888, is_bot=True), reply_markup=kwargs.get("reply_markup"))
+                        from_user=SimpleNamespace(id=888, is_bot=True), reply_markup=kwargs.get("reply_markup"),
+                        reply_parameters=kwargs.get("reply_parameters"))
                     sent_messages.append(sent)
                     if table_mode == "superseded" and "The results table has 24 rows" in value:
                         runtime.process_conversation_message(conversation_id="telegram:77", chat_id="77",
@@ -440,8 +476,8 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                 raise model.error
             card_text = next(message for message in delivered if "Doctor paused research" in message)
             assert "Nullion reached a call limit with work left to do." in card_text
-            assert "Calls already used count toward the new limits." in card_text
-            assert "後で調べる" not in card_text and "ここで止める" not in card_text
+            assert "Nothing more runs until you choose." in card_text
+            assert "1. 後で調べる" not in card_text and "2. ここで止める" not in card_text
             assert [line for line in card_text.splitlines() if line[:1].isdigit() and line[1:3] == ". "] == numbered_choices
             assert partial in card_text and "`" not in card_text
             assert markup
@@ -468,16 +504,17 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
         if page:
             assert page.request.get(f"{server.base_url}/api/status?full=1").ok
             assert runtime.store._memory_checkpoint_path == runtime.checkpoint_path
-            page.locator("#user-input").fill("1" if choice else "4")
+            page.locator("#user-input").fill("1" if choice else "2")
             endpoint = "approve" if choice else "reject"
             with page.expect_response(lambda reply: f"/api/{endpoint}/{approval_id}" in reply.url, timeout=10000):
                 page.locator("#send-btn").click()
-            expected = final if choice else "Research stopped."
+            expected = final if choice else "Stopped."
             expect(page.locator("#messages")).to_contain_text(expected, timeout=10000)
             assert set(reads) == ({"a", "b"} if choice else {"a"})
             assert model.phase == (7 if choice else 4)
         elif surface == "telegram":
             card = Message()
+            card.message_id = 800
             card.from_user = SimpleNamespace(id=888, is_bot=True)
             card.reply_markup = markup[-1]
             assert [button.text for row in card.reply_markup.inline_keyboard for button in row] == choices
@@ -487,6 +524,23 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
 
                 tap = SimpleNamespace(message=card, from_user=first_message.from_user, answer=answer_callback,
                     data=card.reply_markup.inline_keyboard[0][0].callback_data)
+                if table_mode == "button":
+                    other_chat = Message()
+                    other_chat.chat = SimpleNamespace(id=88, send_action=lambda **kw: asyncio.sleep(0))
+                    alerts = []
+
+                    async def other_chat_notice(value, **kwargs):
+                        alerts.append(value)
+
+                    forwarded_tap = SimpleNamespace(message=other_chat, from_user=first_message.from_user,
+                        answer=other_chat_notice, data=tap.data)
+                    before = len(delivered)
+                    asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=forwarded_tap, update_id=705),
+                        SimpleNamespace(bot=bot)))
+                    assert alerts == ["Resume this research from its original Telegram chat."]
+                    assert len(delivered) == before
+                    assert runtime.store.get_suspended_turn(approval_id) is not None
+                    assert runtime.store.get_approval_request(approval_id).status.value == "pending"
                 asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=tap, update_id=703),
                     SimpleNamespace(bot=bot)))
             else:
@@ -497,6 +551,10 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                 asyncio.run(service.on_message(SimpleNamespace(message=reply, update_id=703), SimpleNamespace(bot=bot)))
             if model.error:
                 raise model.error
+            resume_reply = sent_messages[-1]
+            assert resume_reply.reply_parameters.message_id == first_message.message_id
+            assert resume_reply.reply_parameters.allow_sending_without_reply is True
+            assert all("`" not in message for message in delivered if "Continuing with" in message)
             assert set(reads) == {"a", "b"} and model.phase == 7
             terminal = next(row for row in runtime.store.list_conversation_events("telegram:77",
                 event_types=("conversation.chat_turn",)) if row.get("history_state") == "terminal"
@@ -548,7 +606,7 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                 normal_approval_id = paused_again["approval_id"]
                 suspended = runtime.store.get_suspended_turn(normal_approval_id)
                 pending = suspended.pending_tool_calls[0]
-                assert pending["work_usage"]["research_approved_model_calls"] == 3 * choice and not approved_reads
+                assert pending["work_usage"]["research_approved_model_calls"] == 6 and not approved_reads
                 allowed = pending["research_scope"]["allowed_tools"]
                 assert {"request_tool_scope", tool_name, approval_tool} <= set(allowed)
                 assert unrelated_tool not in allowed
@@ -574,6 +632,8 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
 @pytest.mark.parametrize(("decision", "surface"), [
     ("continue", "web"), ("stop", "web"), ("legacy", "web"), ("tool-continue", "web"),
     ("tool-deny", "web"), ("native-read", "web"), ("tool-continue", "telegram"),
+    ("after-text", "web"), ("after-action", "web"), ("inspect-scoped", "web"), ("recheck", "web"), ("unconfirmed", "web"),
+    ("late-text", "web"),
 ])
 def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch, decision, surface):
     from dataclasses import replace
@@ -594,10 +654,15 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
     from nullion.workflow_recovery import fingerprint
 
     runtime = isolate(tmp_path, monkeypatch)
+    needs_snapshot = decision in {"after-text", "after-action"}
+    inspect_scoped = decision == "inspect-scoped"
+    # An action without observe_after is a write, not a source read.
+    recheck = decision in {"recheck", "unconfirmed"}
+    native_limit = 5 if decision == "after-text" or recheck else 3
     for key, value in {
         "NULLION_BROWSER_BACKEND": "playwright", "NULLION_BROWSER_HEADLESS": "true",
         "NULLION_BROWSER_BLOCK_PRIVATE": "false", "NULLION_CODE_MODE": "on",
-        "NULLION_RESEARCH_TOOL_CALLS": "3", "NULLION_RESEARCH_MODEL_CALLS": "8",
+        "NULLION_RESEARCH_TOOL_CALLS": str(native_limit), "NULLION_RESEARCH_MODEL_CALLS": "8",
         "NULLION_DOCTOR_ENABLED": "true",
         "NULLION_TASK_DECOMPOSITION_ENABLED": "0",
     }.items():
@@ -626,6 +691,11 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
                     main.querySelector("button").onclick = () => main.innerHTML = "<p>14時20分</p>";
                 };
                 </script>"""
+                if decision == "unconfirmed":
+                    body = body.replace("<button>空き時間を確認</button>", "<button>戻る</button>")
+                elif recheck:
+                    body = body.replace("<button>空き時間を確認</button>",
+                                        "<h1>緑の相談室</h1><p>14時20分</p><button>戻る</button>")
             else:
                 self.send_error(404)
                 return
@@ -684,12 +754,17 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
                 return response
 
             if not self.approved and self.phase == 1:
-                names = ["browser_read_pages", entry_tool, click_tool]
+                names = ["browser_read_pages", entry_tool, "browser_snapshot" if inspect_scoped else click_tool]
+                if needs_snapshot or recheck:
+                    names.extend(["browser_extract_text", "browser_snapshot"])
                 if needs_tool_approval:
                     names.append(approval_tool)
                 return request("request_tool_scope", {"capabilities": ["web"], "tool_names": names,
+                    **({"research_effort": "standard", "evidence_policy": "fresh"}
+                       if needs_snapshot or inspect_scoped or recheck else {}),
                     "required_tool_names": [entry_tool], "required_outcomes": [
-                        {"id": "time", "description": "窓口の空き時間"}]})
+                        {"id": "time", "description": "窓口の空き時間", **({"itemized": {
+                            "fields": [{"id": "open", "label": "空き時間", "kind": "fact"}]}} if recheck else {})}]})
             if not self.approved and self.phase == 2:
                 program = (
                     f"catalog = call_tool('browser_read_pages', {{'pages':[{{'url':{url!r},'read_kind':'text'}}]}})\n"
@@ -699,7 +774,17 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
                     "'execution_kind':'native_controls','ready_text':'窓口を開く'})\nopened['output']"
                 )
                 return request("code_mode", {"tool_names": ["browser_read_pages", entry_tool], "code": program})
-            if not self.approved and self.phase == 3:
+            if not self.approved and inspect_scoped and self.phase == 3:
+                return request("request_tool_scope", {"capabilities": ["web"],
+                    "tool_names": [entry_tool, "browser_snapshot", click_tool], "required_tool_names": [entry_tool]})
+            if not self.approved and inspect_scoped and self.phase == 4:
+                return request("code_mode", {"tool_names": ["inspect_retained_evidence"], "code":
+                    "call_tool('inspect_retained_evidence', {'requests':[{'invocation_id':opened['invocation_id'],"
+                    "'json_pointer':'/snapshot'}]})"})
+            extra_steps = 2 if inspect_scoped else 0
+            if not self.approved and self.phase == 3 + extra_steps:
+                if inspect_scoped:
+                    assert "code_mode" in {tool["name"] for tool in kwargs["tools"]}
                 capture = next(row for message in reversed(kwargs["messages"])
                     if isinstance(message.get("content"), list)
                     for row in message["content"] if row.get("type") == "tool_result"
@@ -712,25 +797,37 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
                     "session = opened['session_id']\n"
                     "element = [row['element_id'] for row in opened['snapshot']['elements'] "
                     "if row['text']=='窓口を開く'][0]\n"
-                    "entered = call_tool('browser_click_id', {'session_id':session,'element_id':element,"
-                    "'observe_after':{'ready_text':'空き時間を確認'}})\n"
-                    "assert entered['output']['session_id'] == session\n"
-                    "entered['output']"
+                    "args = {'session_id':session,'element_id':element}\n"
                 )
-                return request("code_mode", {"tool_names": [click_tool], "code": program})
-            if not self.approved and self.phase == 4:
-                capture = next(row for message in reversed(kwargs["messages"])
-                    if isinstance(message.get("content"), list)
-                    for row in message["content"] if row.get("type") == "tool_result"
-                    and row.get("tool_use_id") == "pause-step-3")
-                receipt = json.JSONDecoder().raw_decode(capture["content"][0]["text"])[0]
-                if receipt["status"] != "completed":
-                    raise AssertionError(json.dumps(receipt, ensure_ascii=False))
-                snapshot = receipt["output"]["value"]["snapshot"]
-                self.next_element = next(row["element_id"] for row in snapshot["elements"]
-                    if row["text"] == "空き時間を確認")
-                self.session = receipt["output"]["value"]["session_id"]
-                assert '"native_calls": 3' in kwargs["system"], kwargs["system"][-3000:]
+                names = [click_tool]
+                if recheck:
+                    program += "args['observe_after'] = {'ready_text':'空き時間を確認', 'timeout_seconds':0.25}\n"
+                elif decision != "after-action":
+                    program += "args['observe_after'] = {'ready_text':'空き時間を確認'}\n"
+                program += "entered = call_tool('browser_click_id', args)\nassert entered['output']['session_id'] == session\n"
+                if decision == "after-text":
+                    names.append("browser_extract_text")
+                    program += "read = call_tool('browser_extract_text', {'session_id':session})\nassert '空き時間を確認' in read['output']['text']\n"
+                return request("code_mode", {"tool_names": names, "code": program + "entered['output']"})
+            if recheck:
+                if self.phase == 4:
+                    # The click reached its destination, but the requested landmark never appeared.
+                    return text("窓口を確認しました。")
+                assert self.phase == 5
+                assert "present_research_answer" in {tool["name"] for tool in kwargs["tools"]}
+                if decision == "unconfirmed":
+                    return request("present_research_answer", {"items": []})
+                return request("present_research_answer", {"items": [
+                    quoted_item(kwargs, "time", "緑の相談室", open="14時20分")]})
+            if not self.approved and self.phase == 4 and needs_snapshot:
+                assert "code_mode" in {tool["name"] for tool in kwargs["tools"]}
+                return request("code_mode", {"tool_names": ["browser_snapshot"], "code":
+                    "entered = call_tool('browser_snapshot', {'session_id': session})\nentered['output']"})
+            if not self.approved and self.phase == 4 + needs_snapshot + extra_steps:
+                # The allowance is used up, so the writer gets the pages as they look now.
+                assert current_budget().native_calls == native_limit
+                pages = "\n".join(shown_pages(kwargs).values())
+                assert "空き時間を確認" in pages and "14時20分" not in pages
                 return text(partial)
             if not self.approved:
                 return text(partial)
@@ -761,7 +858,15 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
                         "'observe_after':{'ready_text':'空き時間を確認'}})\n"
                     )
                 if decision == "native-read":
-                    program += f"session = {self.session!r}\nelement = {self.next_element!r}\n"
+                    # Continuing must bring back the open tab and its controls.
+                    capture = next(row for message in reversed(kwargs["messages"])
+                        if isinstance(message.get("content"), list)
+                        for row in message["content"] if row.get("type") == "tool_result"
+                        and row.get("tool_use_id") == "pause-step-3")
+                    opened = json.JSONDecoder().raw_decode(capture["content"][0]["text"])[0]["output"]["value"]
+                    element = next(row["element_id"] for row in opened["snapshot"]["elements"]
+                        if row["text"] == "空き時間を確認")
+                    program += f"session = {opened['session_id']!r}\nelement = {element!r}\n"
                 else:
                     program += (
                         "assert entered['output']['session_id'] == session\n"
@@ -774,6 +879,10 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
                     "assert observed['output']['session_id'] == session\n"
                     "{'native': observed['invocation_id'], 'fact': observed['output']['snapshot']['page_text_excerpt']}"
                 )
+                if decision == "late-text":
+                    program = program.replace("'ready_text':'14時20分'", "'ready_text':'残席', 'timeout_seconds':0.25")
+                    program += "\nassert observed['output']['observation_readiness']['reason'] == 'source_not_ready'\n"
+                    program += "{'native': observed['invocation_id'], 'fact': observed['output']['snapshot']['page_text_excerpt']}"
                 names = [entry_tool, click_tool] if decision == "legacy" else [click_tool]
                 if needs_tool_approval and decision != "native-read":
                     names.append(approval_tool)
@@ -794,7 +903,12 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
 
     model = Provider()
     monkeypatch.setattr(browser_use_adapter, "browser_use_python", lambda: sys.executable)
-    register_browser_tools(registry, policy=BrowserPolicy(), model_client_getter=lambda: model)
+    # Both ingestion and execution must use this test's loopback policy,
+    # independent of which earlier fixture first used the process default.
+    from nullion.plugins.browser_plugin import browser_policy
+    policy = BrowserPolicy()
+    monkeypatch.setattr(browser_policy, "_default_policy", policy)
+    register_browser_tools(registry, policy=policy, model_client_getter=lambda: model)
     browser = registry.get_resumable_resource("browser_plugin")
     orchestrator = AgentOrchestrator(model_client=model)
     app = create_app(runtime, orchestrator, registry)
@@ -866,12 +980,39 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
             if model.error:
                 raise model.error
             pause = first.json()
-            assert pause["type"] == "approval_required" and "no verified findings" in pause["tool_detail"], pause
+            if decision == "unconfirmed":
+                assert first.status_code == 200 and "expected page update" in pause["text"], pause
+                assert "14時20分" not in pause["text"] and len(visits) == 1
+                return
+            if recheck:
+                assert first.status_code == 200 and "14時20分" in pause["text"] and "緑の相談室" in pause["text"], pause
+                turn = next(row for row in runtime.store.list_conversation_events("web:doctor-browser-tab")
+                            if row["event_type"] == "conversation.chat_turn")
+                click, = [r for r in turn["tool_results"] if r["tool_name"] == click_tool]
+                capture, = [r for r in turn["tool_results"] if r["tool_name"] == "browser_snapshot"]
+                assert click["output"]["observation_readiness"]["reason"] == "source_not_ready"
+                assert click["output"]["session_id"] == capture["output"]["session_id"]
+                # The answer must stand on the second look, not on the unconfirmed click.
+                import sqlite3
+                from contextlib import closing
+
+                with closing(sqlite3.connect(runtime.checkpoint_path)) as db:
+                    payload, = db.execute("SELECT payload FROM workflow_checkpoints WHERE conversation_id = ?",
+                                          ("web:doctor-browser-tab",)).fetchone()
+                evidence = json.loads(payload)["outcomes"]["time"]["evidence"]
+                assert evidence and {row["invocation_id"] for row in evidence} == {capture["invocation_id"]}
+                assert turn["response_fulfilled"] is True and len(visits) == 1
+                return
+            # The model's last words are shown, and never as confirmed.
+            assert pause["type"] == "approval_required" and "not confirmed" in pause["tool_detail"], pause
             approval_id = pause["approval_id"]
         assert len(visits) == 1
         saved = runtime.store.get_suspended_turn(approval_id)
         binding = saved.resume_token["research_execution"]["pause"]["browser_session"]
         assert set(browser._sessions_by_scope) == {binding["lease_id"]}
+        model.session, = {row["output"]["session_id"] for row in
+                          saved.resume_token["research_execution"]["result"]["tool_results"]
+                          if row["tool_name"] == click_tool}
         assert model.session in browser._sessions_by_scope[binding["lease_id"]]
         if decision == "legacy":
             from nullion.runtime_persistence import checkpoint_pending_approvals
@@ -887,7 +1028,7 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
         if decision != "stop":
             model.approved = True
             if surface == "telegram":
-                telegram_choose(approval_id, "extend_limit_2x", 703)
+                telegram_choose(approval_id, "extend_limit_1x", 703)
                 action_id = next(key for key in cards if key != approval_id)
             else:
                 response = client.post(f"/api/approve/{approval_id}", json={"mode": "limit_2x"})
@@ -925,3 +1066,70 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
         assert len(visits) == (2 if decision == "legacy" else 1)
         assert not browser._sessions_by_scope and not browser._paused_leases
         assert runtime.store.get_suspended_turn(approval_id) is None
+
+
+def test_research_budget_delivers_the_grounded_draft_when_it_is_the_only_output(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.web_app import create_app
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_RESEARCH_MODEL_CALLS", "3")
+    monkeypatch.setenv("NULLION_DOCTOR_ENABLED", "true")
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv("NULLION_TASK_DECOMPOSITION_ENABLED", "0")
+    url = "https://source.example.test/programme"
+    title = "Alborada llegó al catálogo el 29 de noviembre."
+    source_text = title + " La página incluye notas editoriales del estreno." * 18
+    popularity = "Confirmar la clasificación de audiencia"
+    reads = []
+    registry = ToolRegistry()
+
+    def read(invocation):
+        reads.append(invocation.invocation_id)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+            "result_kind": "browser_page_collection", "completed_pages": 1,
+            "pages": [{"status": "completed", "read_kind": "text", "page_url": url}],
+            "documents": [{"url": url, "text": source_text, "links": []}],
+        })
+
+    registry.register(ToolSpec("browser_read_pages", "Read an opened title page", ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 3, capability_tags=("web",),
+        input_schema={"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}), read)
+    runtime.active_tool_registry = registry
+
+    class Model:
+        steps = 0
+
+        def create(self, **kwargs):
+            if reply := workflow_provider_reply(kwargs, completion=False):
+                return reply
+            self.steps += 1
+            if self.steps == 1:
+                return call("request_tool_scope", {"capabilities": ["web"], "tool_names": ["browser_read_pages"],
+                    "required_tool_names": ["browser_read_pages"], "research_effort": "standard",
+                    "required_outcomes": [{"id": "title", "description": "Título y estreno"},
+                                          {"id": "popularity", "description": popularity}]})
+            if self.steps == 2:
+                return call("browser_read_pages", {"url": url})
+            doc, = displayed_documents(kwargs, reads[0])
+            block = (doc.get("text_windows") or doc["evidence_blocks"])[0]
+            return call("present_research_answer", {"answer": title, "outcome_updates": [{
+                "id": "title", "status": "verified", "evidence": [{"evidence_ref": block["evidence_ref"]}]}]})
+
+    model = Model()
+    conversation = "web:publish-draft-at-research-limit"
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+        response = client.post("/api/chat", json={"conversation_id": conversation,
+            "text": "Recomienda un documental reciente y confirma su popularidad."})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["type"] == "message" and not data.get("approval_id"), data
+    assert title in data["text"] and popularity in data["text"], data
+    assert len(reads) == 1 and model.steps == 3
+    events = runtime.store.list_conversation_events(conversation)
+    budget = next(row for row in events if row["event_type"] == "conversation.research_budget")
+    assert budget["reason"] == "model_call_limit"
+    delivered = next(row for row in events if row["event_type"] == "conversation.chat_turn")
+    assert delivered["response_fulfilled"] is False

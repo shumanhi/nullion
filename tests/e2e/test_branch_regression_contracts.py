@@ -151,8 +151,8 @@ def test_builder_manages_concise_workspace_memory_from_structured_model_output()
     )
 
     assert result.written == 1
-    assert result.removed == 1
-    assert "workspace:admin:old" in store.removed
+    assert result.removed == 0
+    assert "workspace:admin:old" in store.entries
     assert "workspace:other:keep" in store.entries
     assert store.entries["workspace:admin:reply_style"].value == "Prefers concise updates"
     prompt_payload = model.calls[0]["messages"][1]["content"][0]["text"]
@@ -173,9 +173,9 @@ def test_memory_bucket_settings_round_trip_through_config(monkeypatch, tmp_path:
 
     client = TestClient(web_app.create_app(SimpleNamespace(store=None), orchestrator=None, registry=ToolRegistry()))
     initial = client.get("/api/config").json()
-    assert initial["memory_long_term_limit"] == 25
-    assert initial["memory_mid_term_limit"] == 15
-    assert initial["memory_short_term_limit"] == 10
+    assert initial["memory_long_term_limit"] == 100
+    assert initial["memory_mid_term_limit"] == 100
+    assert initial["memory_short_term_limit"] == 100
 
     response = client.post(
         "/api/config",

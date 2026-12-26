@@ -34,9 +34,12 @@ class SessionStopResult:
 
 def stop_session_reply(result: SessionStopResult | int) -> str:
     cancelled_count = result if isinstance(result, int) else result.cancelled_count
+    from nullion.chat_text import finish_chat_reply
+
     if cancelled_count <= 0:
-        return "No active tasks are running in this session."
-    return f"Stopped {cancelled_count} active task{'s' if cancelled_count != 1 else ''} in this session."
+        return finish_chat_reply("No active tasks are running in this session.")
+    return finish_chat_reply(f"Stopped {cancelled_count} active task{'s' if cancelled_count != 1 else ''} in this session.",
+                             message_kind="success")
 
 
 def reset_conversation_session(

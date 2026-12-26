@@ -1,18 +1,69 @@
-"""Standard health probes for built-in Nullion services.
-
-Each probe is a zero-arg callable that returns a ProbeResult.
-Use the factory functions to build probes that capture the target
-(model_client, bot application) in a closure.
-"""
+"""Observe service attempts at their adapters and isolate recovery probes."""
 from __future__ import annotations
 
 import logging
 import json
 import re
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from functools import lru_cache, wraps
+from pathlib import Path
 from typing import Awaitable, Callable
 
-from nullion.health_monitor import ProbeResult
+
+@dataclass(slots=True)
+class ProbeResult:
+    service_id: str          # e.g. "model_api", "telegram_bot", "plugin:gmail"
+    ok: bool
+    latency_ms: float | None = None
+    error: str | None = None
+    details: dict | None = None
+
+
+ProbeFunc = Callable[[], ProbeResult | None | Awaitable[ProbeResult | None]]
+
+
+@dataclass(slots=True)
+class ModelHealthSource:
+    """Only the latest completed attempt, local to this client and never cloned."""
+
+    last_model_observation: ProbeResult | None = field(default=None, init=False, repr=False, compare=False)
+    _health_scope: object = field(default_factory=object, init=False, repr=False, compare=False)
+
+
+@dataclass(slots=True)
+class ModelRecovery:
+    checked_at: datetime | None = None
+    recovered_at: datetime | None = None
+
+    covered: ProbeResult | None = None
+
+    def recovered(self, checked_at: datetime | None = None, *, covered: ProbeResult | None = None) -> None:
+        self.checked_at = None
+        self.covered = covered
+        self.recovered_at = checked_at or datetime.now(UTC)
+
+
+@lru_cache
+def _recovery_for_scope(runtime_key, client_scope) -> ModelRecovery:
+    return ModelRecovery()
+
+
+def model_recovery(runtime, client) -> ModelRecovery:
+    """Share a recovery with the same runtime and client without retaining either."""
+    path = getattr(runtime, "checkpoint_path", None)
+    try:
+        key = Path(path).resolve() if path else id(runtime)
+    except (OSError, TypeError, ValueError):
+        key = id(runtime)
+    # External adapters without observation support retain their runtime-wide throttle.
+    scope = client._health_scope if isinstance(client, ModelHealthSource) else None
+    return _recovery_for_scope(key, scope)
+
+
+_confirming_model = ContextVar("confirming_model", default=False)
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +71,7 @@ _AUTH_ERROR_CODE_RE = re.compile(r'"code"\s*:\s*"([^"]+)"')
 _ERROR_TYPE_RE = re.compile(r'"type"\s*:\s*"([^"]+)"')
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b|\"status\"\s*:\s*(\d{3})")
 _RESETS_IN_SECONDS_RE = re.compile(r'"resets_in_seconds"\s*:\s*(\d+)')
+_RESETS_AT_RE = re.compile(r'"resets_at"\s*:\s*(\d+)')
 _TERMINAL_AUTH_CODES = {"token_invalidated", "token_revoked", "invalid_api_key", "invalid_token"}
 _TERMINAL_QUOTA_TYPES = {"usage_limit_reached", "insufficient_quota"}
 
@@ -27,14 +79,23 @@ _TERMINAL_QUOTA_TYPES = {"usage_limit_reached", "insufficient_quota"}
 def recorded_model_error_details(record: dict[str, object]) -> dict[str, object]:
     """Read provider diagnostics without inspecting a recorded user's message."""
     details = record.get("details")
+    service = details.get("service_id") if isinstance(details, dict) else None
+    if service and service != "model_api":
+        return {}
     if isinstance(details, dict) and details.get("category") in ("quota", "auth"):
-        return {key: details[key] for key in ("category", "terminal", "http_status", "provider_code", "error_type", "retry_after_seconds") if key in details}
+        return {key: details[key] for key in ("category", "terminal", "http_status", "provider_code", "error_type", "retry_after_seconds", "resets_at") if key in details}
+    from nullion.remediation import model_failure_category
+
+    category = model_failure_category(record.get("recommendation_code"))
+    if category:
+        return {"category": category, "terminal": True}
     diagnostic = record.get("error") or ""
     reason = str(record.get("reason") or record.get("source_reason") or "")
     offset = 0
     for part in reason.split(";"):
         key, separator, value = part.partition("=")
         if key.strip() == "message_text":
+            reason = reason[:offset]
             break
         if not diagnostic and separator and key.strip() in ("error", "detail", "backend_detail"):
             diagnostic = value.strip()
@@ -52,7 +113,19 @@ def recorded_model_error_details(record: dict[str, object]) -> dict[str, object]
                     pass
             break
         offset += len(part) + 1
-    return _model_probe_error_details(RuntimeError(str(diagnostic)))
+    facts = _model_probe_error_details(RuntimeError(str(diagnostic)))
+    if "category" not in facts:
+        # Older Doctor records predate distinct auth and quota recommendations.
+        # The legacy error envelope ends before any saved message text.
+        envelope = reason.partition(";message_text=")[0].lower()
+        legacy = str(diagnostic or envelope).lower()
+        if "token_invalidated" in legacy or "token_revoked" in legacy:
+            facts["category"] = "auth"
+        elif (record.get("recommendation_code") == "model_api_unreachable"
+              or service == "model_api" or "service_id=model_api" in envelope.split(";")
+              or "codex responses request failed" in legacy):
+            facts["category"] = "connectivity"
+    return facts
 
 
 def _model_probe_error_details(exc: Exception) -> dict[str, object]:
@@ -86,6 +159,12 @@ def _model_probe_error_details(exc: Exception) -> dict[str, object]:
         )
     )
     details: dict[str, object] = {}
+    if exc.__cause__ is not None:
+        from nullion.model_clients import _httpx_transient_exception_types
+
+        if isinstance(exc.__cause__, _httpx_transient_exception_types()):
+            # Store the transport category without request URLs or response text.
+            details["transport_error"] = type(exc.__cause__).__name__
     if isinstance(status_code, int):
         details["http_status"] = status_code
     if provider_code:
@@ -110,10 +189,52 @@ def _model_probe_error_details(exc: Exception) -> dict[str, object]:
         match = _RESETS_IN_SECONDS_RE.search(text)
         if match:
             details["retry_after_seconds"] = int(match.group(1))
+        if match := _RESETS_AT_RE.search(text):
+            details["resets_at"] = int(match.group(1))
     return details
 
 
-def make_model_api_probe(model_client) -> "ProbeFunc":
+def _model_failure(exc: Exception) -> ProbeResult:
+    try:
+        facts = _model_probe_error_details(exc)
+        details = {key: facts[key] for key in ("category", "terminal", "http_status", "retry_after_seconds", "resets_at")
+                   if key in facts}
+        if facts.get("provider_code") in _TERMINAL_AUTH_CODES:
+            details["provider_code"] = facts["provider_code"]
+        if facts.get("error_type") in _TERMINAL_QUOTA_TYPES:
+            details["error_type"] = facts["error_type"]
+    except Exception:
+        # A diagnostic must not replace a provider exception.
+        details = {}
+    return ProbeResult("model_api", False, error=type(exc).__name__, details=details)
+
+
+def observe_model_call(create):
+    """Record the outcome without retaining inputs, response bodies or exceptions."""
+    @wraps(create)
+    def observed(client, *args, **kwargs):
+        if _confirming_model.get():
+            return create(client, *args, **kwargs)
+        try:
+            reply = create(client, *args, **kwargs)
+        except Exception as exc:
+            client.last_model_observation = _model_failure(exc)
+            raise
+        client.last_model_observation = ProbeResult("model_api", True)
+        return reply
+    return observed
+
+
+def confirm_model_health(client) -> ProbeResult:
+    """A background verification cannot overwrite a concurrent real call."""
+    token = _confirming_model.set(True)
+    try:
+        return make_model_api_probe(client)()
+    finally:
+        _confirming_model.reset(token)
+
+
+def make_model_api_probe(model_client) -> Callable[[], ProbeResult]:
     """Probe model connectivity with a small, valid completion budget."""
 
     def _probe() -> ProbeResult:
@@ -135,48 +256,49 @@ def make_model_api_probe(model_client) -> "ProbeFunc":
                 latency_ms=(time.monotonic() - t0) * 1000,
             )
         except Exception as exc:
-            return ProbeResult(service_id="model_api", ok=False, error=str(exc), details=_model_probe_error_details(exc))
+            return _model_failure(exc)
 
     setattr(_probe, "service_id", "model_api")
     return _probe
 
 
-def make_telegram_probe(bot_application) -> "ProbeFunc":
-    """Probe Telegram connectivity without touching the live polling client.
+def make_telegram_probe(bot_application) -> ProbeFunc:
+    """Prefer the last completed poll, including empty updates, over a separate request."""
+    consumed = None
 
-    python-telegram-bot's Application owns an HTTPX client bound to its polling
-    lifecycle. Reusing that same bot object from a background probe can leave
-    the live client in a bad state after loop shutdown/rebuild edges, producing
-    ``RuntimeError('Event loop is closed')`` on real replies. A short-lived Bot
-    keeps the health check isolated from message delivery.
-    """
+    async def _probe() -> ProbeResult | None:
+        nonlocal consumed
+        bot = getattr(bot_application, "bot", None)
+        sample = getattr(bot, "last_poll_observation", None)
+        if sample is not None:
+            if sample is not consumed:
+                consumed = sample
+                return sample
+            if not sample.ok:
+                # A successful identity check cannot resolve a failed poll.
+                return None
 
-    async def _probe() -> ProbeResult:
+        # No recent poll (startup, stalled polling, or an external application).
+        # Initialize an isolated bot on this loop. PTB initialization calls get_me.
         try:
-            t0 = time.monotonic()
-            from telegram import Bot  # type: ignore[import]
-
-            token = getattr(getattr(bot_application, "bot", None), "token", None)
-            if not isinstance(token, str) or not token:
-                raise RuntimeError("Telegram bot token unavailable for probe")
-            from nullion.messaging_adapters import retry_messaging_delivery_operation
+            from telegram import Bot
             from nullion.telegram_transport import build_telegram_bot
 
-            async with build_telegram_bot(Bot, token) as bot:
-                await retry_messaging_delivery_operation(lambda: bot.get_me())
-            return ProbeResult(
-                service_id="telegram_bot",
-                ok=True,
-                latency_ms=(time.monotonic() - t0) * 1000,
-            )
+            token = getattr(bot, "token", None)
+            if not isinstance(token, str) or not token:
+                raise RuntimeError("Telegram bot token unavailable for probe")
+            started = time.monotonic()
+            async with build_telegram_bot(Bot, token):
+                pass
+            result = ProbeResult("telegram_bot", True, latency_ms=(time.monotonic() - started) * 1000)
         except Exception as exc:
-            return ProbeResult(service_id="telegram_bot", ok=False, error=str(exc))
+            result = ProbeResult("telegram_bot", False, error=type(exc).__name__)
+        if bot is getattr(bot_application, "bot", None) and sample is getattr(bot, "last_poll_observation", None):
+            return result
+        return None
 
-    setattr(_probe, "service_id", "telegram_bot")
+    _probe.service_id = "telegram_bot"
     return _probe
 
-
-# Re-export ProbeResult for convenience
-ProbeFunc = Callable[[], ProbeResult | Awaitable[ProbeResult]]
 
 __all__ = ["ProbeResult", "make_model_api_probe", "make_telegram_probe"]

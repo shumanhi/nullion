@@ -1,153 +1,202 @@
 <div align="center">
-  <img src="src/nullion/assets/nullion-assistant-avatar.svg" width="88" alt="Nullion assistant">
+  <img src="docs/assets/readme-banner.svg" width="100%" alt="Nulliøn. Hand it off. Get on with your day. An AI assistant that runs on your own computer.">
   <h1>Nulliøn</h1>
-  <p><strong>Hand off the work. Keep the controls.</strong></p>
-  <p>Your personal AI assistant for browser research, useful files, and work that keeps running after you ask.</p>
+  <p><strong>The AI assistant that does your online errands, from your own computer.</strong></p>
+  <p>Ask in a chat. Nullion opens the websites, compares the options, fills in the form,<br>and comes back with an answer you can use.</p>
   <p>
-    <a href="#get-started"><strong>Get started</strong></a> ·
+    <a href="#install-it-with-one-command"><strong>Install it</strong></a> ·
+    <a href="#what-would-you-hand-off">See examples</a> ·
     <a href="https://www.nullion.ai/#demo">Watch the demo</a> ·
-    <a href="docs/README.md">Read the docs</a> ·
-    <a href="https://github.com/shumanhi/nullion/releases">Latest release</a>
+    <a href="docs/README.md">Read the docs</a>
   </p>
-  <p>Open source · Runs on your computer · Bring your own model · macOS, Windows &amp; Linux</p>
+  <p>
+    <a href="https://github.com/shumanhi/nullion/releases"><img src="https://img.shields.io/github/v/release/shumanhi/nullion?label=release&color=7b63ff" alt="Latest release"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-7b63ff" alt="Apache 2.0 license"></a>
+    <img src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-7b63ff" alt="Runs on macOS, Windows and Linux">
+  </p>
 </div>
 
-Nullion connects the model you choose to your browser, files, and enabled tools.
-Ask from the local Web console, Telegram, Slack, or Discord. Get an answer, a
-file you can use, or an update when a scheduled job or temporary watch has news.
-You choose the capabilities, connected accounts, and approval rules.
+You know the evening. Fourteen tabs open to buy one dishwasher. A booking form
+that wants your phone number again. A ticket page you refresh every ten minutes.
+
+None of it is hard. It just takes your time. Hand it to Nullion.
 
 ## What would you hand off?
 
-| You ask | Nullion can help you get |
-| --- | --- |
-| “Compare these three options, explain the tradeoffs, and attach a PDF.” | A comparison with findings, sources, and a downloadable report. |
-| “Turn these attached notes into a project brief.” | A useful document built from the material you supplied. |
-| “Every weekday at 8 AM, send me a briefing on these topics.” | Recurring research delivered to the chat you selected. |
-| “Watch this page for two hours. Tell me once tickets become available.” | A temporary, read-only tracker with a defined end time. |
-| “What did we decide about this earlier?” | Relevant saved conversation history and memory, when available. |
+| Instead of | Say this | And get |
+| --- | --- | --- |
+| Fourteen tabs and a spreadsheet | “Find a quiet dishwasher that fits a 60 cm gap, under $700. Send me a PDF.” | A short list with prices, links and one clear pick, plus the file |
+| Filling in the same form again | “Book me a haircut on Thursday after 5.” | The form filled in, and a question before the last click |
+| Refreshing a sold-out page | “Watch this ticket page until 6 and tell me if two seats open up.” | A message when it happens, and quiet until then |
+| Losing track of a date | “Remind me on Friday at 9 to call the plumber.” | A reminder in the chat you use |
+| Starting Monday in your inbox | “Every weekday at 8, tell me which emails need an answer today.” | A morning briefing, once you've connected your email (preview) |
 
-Capabilities depend on the tools and providers you enable. Websites can restrict
-access, and account integrations need their own setup and permission.
+## Watch it work, in a browser you share
 
-<!-- This is the real Web UI with explicitly labeled example data, not a live customer workspace. -->
-![Nullion Web console with an example comparison and a downloadable file](docs/assets/nullion-readme-example.png)
+Nullion doesn't click around on a server somewhere. With the recommended setup, it
+uses a real Brave or Chrome window on your own computer. You can watch the pages
+open and the forms fill in.
 
-*The actual Web console with sample data. [Watch the product demo](https://www.nullion.ai/#demo).*
+It's your window too. Sign in to a website there once, and Nullion can keep using
+that sign-in until the site asks again. Want to do a step yourself? Do it right there
+in the same window.
 
-## Why Nullion?
+- **Your everyday browser stays separate.** The shared window has its own profile, so
+  your usual tabs, history and saved passwords aren't in it.
+- **What the AI sees:** the AI you chose gets your question and what it needs from the
+  pages. With a local model, that part stays on your computer too.
+- **Don't want to watch?** Choose the invisible browser during setup.
 
-**Your assistant, wherever you chat.** Start in the Web console or connect
-Telegram, Slack, or Discord. Conversation context, tools, approvals, and results
-use the same shared assistant underneath.
+## See it work
 
-**Work you can see.** Follow planned tasks and current activity, review requests
-for permission, and receive a clear final result. Planner cards and detailed
-activity have separate controls, so you can choose how much to see.
+*This is the real app. The people, shops, products and prices are made up.*
 
-**Useful beyond the current message.** Set reminders and recurring jobs, or
-watch a condition for a limited time. Keep your hosting machine running and
-connected for background work and notifications.
+### Ask once. Get an answer you can use.
 
-**A setup you control.** Choose your model provider, enabled tools, file roots,
-browser, and connected accounts. Repeated workflows can become reusable skills
-through reviewable proposals.
+Nullion reads the pages for you and starts with the result. You get links to the
+sources and a note on anything it couldn't confirm. Need a file? Ask for a PDF or a
+spreadsheet and it arrives in the chat.
 
-## Get started
+![A chat in which Nullion compares three dishwashers, recommends one and attaches a PDF](docs/assets/readme-compare.png)
 
-### 1. Install
+### It does the typing. You make the call.
 
-**macOS or Linux** — open Terminal:
+Nullion can fill in a booking or an order on a website. Before the step that
+buys, books, pays, cancels or sends, it shows you the details and asks. Reply
+with `1` to go ahead or `2` to stop.
+
+![A chat in which Nullion has filled in a haircut booking and asks before the last step](docs/assets/readme-booking.png)
+
+The check has [limits](src/nullion/plugins/browser_plugin/README.md#before-the-last-step-on-a-website),
+so follow along when money or a binding booking is involved.
+
+### It keeps watch while you do something else.
+
+Ask for a one-time reminder, a job that runs every morning, or a check that
+repeats until a time you choose. Nullion writes to you when there is something
+to know.
+
+![A chat in which Nullion watches a ticket page and reports two free seats](docs/assets/readme-watch.png)
+
+## Why people keep it around
+
+- **It's where you already chat.** Use the app in your browser, or connect
+  Telegram, Slack or Discord and send a task from your phone.
+- **Your passwords stay out of the chat.** You sign in on the website yourself, in
+  the window you share.
+- **It remembers what you tell it.** Say once that you don't eat meat or prefer
+  the aisle seat. You can read, correct and delete everything it remembers.
+- **You choose the AI behind it.** Sign in with your ChatGPT account, use a key
+  from OpenAI, Anthropic, Google and others, or run a local model with Ollama.
+- **It doesn't run off on its own.** Long searches stop at a limit. You see what
+  was found and choose to continue or stop.
+- **It's yours.** The code is open and free to use. There is no Nullion account
+  to create. Your AI provider may charge for its part.
+
+## Install it with one command
+
+**macOS or Linux:** open Terminal and paste:
 
 ```bash
 curl -fsSL "https://raw.githubusercontent.com/shumanhi/nullion/main/install.sh?$(date +%s)" | bash
 ```
 
-**Windows** — open PowerShell:
+**Windows:** open PowerShell and paste:
 
 ```powershell
 irm https://raw.githubusercontent.com/shumanhi/nullion/main/install.ps1 | iex
 ```
 
-You can inspect the [macOS/Linux installer](install.sh) or
-[Windows installer](install.ps1) before running it. Already cloned the repo?
-Run `bash install.sh` on macOS or Linux.
+The installer asks a few questions and sets everything up. The first download can
+take several minutes.
 
-The installer supports Python **3.11–3.13** and attempts to install a compatible
-version when needed. It prepares the browser worker and guides you through
-configuration. Initial downloads and optional capabilities can take several
-minutes. If a dependency cannot be installed automatically, follow the setup
-instructions and rerun the installer.
+**Then open [localhost:8742](http://localhost:8742)**, choose your AI under
+**Settings → Model**, and try this:
 
-### 2. Connect your model and tools
+> Open https://example.com in the browser and summarize what the page says.
 
-Open the console at **[localhost:8742](http://localhost:8742)**, or run:
+And then something with a file:
+
+> Create a packing list for a weekend trip and attach it as a PDF.
+
+Start small. Turn on more tools and accounts as you come to trust it.
+
+<details>
+<summary>What the installer needs, and how to check it first</summary>
+
+You can read the [macOS and Linux installer](install.sh) or the
+[Windows installer](install.ps1) before you run it. If you've already cloned the
+repository, run `bash install.sh` on macOS or Linux.
+
+Nullion runs on Python **3.11–3.13**. The installer tries to add a suitable
+version if you don't have one, and it prepares the browser. If something can't be
+installed automatically, follow the instructions it shows and run it again.
+
+You can also open the app with:
 
 ```bash
 nullion --dashboard
 ```
 
-Choose your provider and model in **Settings → Model**. Enable the browser and
-file capabilities you want to use; connect chat apps or accounts when you need
-them. The local Web console works without a Telegram account.
+Some features need an extra package. Nullion shows you what it wants to install
+and asks first. See [Configuration](docs/configuration.md),
+[Plugins and account connections](docs/plugins.md) and
+[Chat setup](docs/configuration.md#chat-adapters).
 
-See [Configuration](docs/configuration.md), [Plugins and account connections](docs/plugins.md),
-and [Chat setup](docs/configuration.md#chat-adapters).
+</details>
 
-### 3. Give it a first task
+## Your computer, your rules
 
-With browser access enabled, try:
+- **Your data stays with you, with one exception.** Chats, memory and settings are
+  stored on your computer. What Nullion needs for a task, including text from
+  pages you're signed in to, goes to the AI provider you chose. Search and other
+  services you connect receive what they need too.
+- **You decide what it can reach.** Turn on only the tools you want and limit the
+  folders, websites and accounts. You can take a permission back at any time.
+- **Everyone gets their own space.** Add family or teammates with their own memory
+  and permissions. They share one browser, so they can also reach accounts that
+  are signed in there.
+- **Protect the computer itself.** Nullion encrypts the chat history and protects
+  saved keys. Other local files, such as reports, logs and the browser profile,
+  can still hold private information.
 
-> Open https://example.com in the browser and summarize what the page says.
+Read [Security and data handling](SECURITY.md) before you connect accounts.
 
-Then try a file task:
+**Good to know:** Nullion works while your computer is on and connected. Some
+websites limit automated visits or ask you to sign in again. Email and calendar
+are preview features and need some setup.
 
-> Create a weekend-trip packing checklist and attach it as a PDF.
+## Something broke? Please tell me
 
-If a capability needs an optional package or additional setup, complete its
-reviewable setup request first. Start with a small task and narrowly scoped
-permissions, then add the tools you want to trust.
+Nullion opens a lot of different websites, and I can't try them all. If something
+goes wrong, looks odd or just annoys you, I want to know. I read the reports myself
+and get to them as soon as I can. Small things count too, and you don't have to be
+technical.
 
-## Local first, with clear boundaries
+**[Report a bug](https://github.com/shumanhi/nullion/issues/new?body=%2A%2AWhat%20I%20asked%20or%20did%2A%2A%0A%0A%0A%2A%2AWhat%20happened%2A%2A%0A%0A%0A%2A%2AWhat%20I%20expected%2A%2A%0A%0A%0A%2A%2AMy%20setup%2A%2A%0A-%20Nullion%20version%20%28type%20%2Fversion%20in%20the%20chat%29%3A%0A-%20macOS%2C%20Windows%20or%20Linux%3A%0A-%20Where%20I%20was%20chatting%20%28app%2C%20Telegram%2C%20Slack%2C%20Discord%29%3A%0A%0A%3C%21--%20This%20page%20is%20public.%20Please%20leave%20out%20keys%2C%20passwords%20and%20anything%20private.%20--%3E%0A)**
 
-- **Local state.** History, memory, schedules, skills, and runtime state are
-  stored on the machine running Nullion. Your selected model and connected
-  services receive the data needed for the work you authorize; local storage
-  does not make cloud processing local.
-- **Explicit access.** Tool permissions are separate from allowed files,
-  destinations, and accounts. Sensitive actions can pause for your approval;
-  you can inspect and revoke grants. Review the approval mode you select.
-- **Workspace ownership.** Member workspaces keep their own context and account
-  connections. Access to one workspace does not automatically grant another
-  member access to your accounts.
-- **Honest costs.** Nullion is open-source software under Apache 2.0. Model
-  providers, APIs, and other connected services may charge for usage.
+The form has a few questions to fill in. What helps most is what you asked, what
+happened and what you expected. A screenshot is great. You need a free GitHub account.
 
-Chat history and saved provider credentials support local encryption, including
-optional operating-system key storage. This is **not encryption of every file**
-in the instance directory: generated files, logs, runtime records, and browser
-profiles can contain private data. Read [Security and data handling](SECURITY.md)
-before connecting sensitive accounts.
+Reports are public, so please leave out passwords, keys, emails and anything else
+that's private. Found a security problem? Please don't post it there. The
+[security policy](SECURITY.md) explains how to report it privately.
 
-## Make it yours
+## Find your way around
 
-| Explore | Start here |
+| I want to | Start here |
 | --- | --- |
-| Browser research and visible browser setup | [Browser guide](src/nullion/plugins/browser_plugin/README.md) |
-| Reminders, recurring jobs, and temporary watches | [Live tracking and scheduled work](docs/live-tracking.md) |
-| Search, files, media, and account connections | [Plugin catalog](docs/plugins.md) |
-| Reusable instructions and optional skill packs | [Skill packs](docs/skill-packs.md) |
-| Models, chat apps, storage, and settings | [Configuration](docs/configuration.md) |
-| Everyday chat and terminal commands | [Command reference](docs/commands.md) |
-
-Email and calendar integrations are **preview features** with provider-specific
-setup. Connecting Telegram, Slack, or Discord as a chat interface does not
-itself grant account-level messaging access.
+| Set up the browser and sign in to websites | [Browser guide](src/nullion/plugins/browser_plugin/README.md) |
+| Use reminders, repeating jobs and temporary checks | [Live tracking and scheduled work](docs/live-tracking.md) |
+| Connect search, files, email and other accounts | [Plugin catalog](docs/plugins.md) |
+| Teach it how I like things done | [Skill packs](docs/skill-packs.md) |
+| Change the model, chat apps or storage | [Configuration](docs/configuration.md) |
+| Look up a command | [Command reference](docs/commands.md) |
 
 ## Updates and help
 
-See [release highlights](docs/releases/v0.12.0.md) for browser, report, and
-scheduled-work improvements in v0.12.0.
+See the [release notes](docs/releases/v0.13.0.md) for what's new and what to
+check after an update.
 
 Update an installed copy to the latest release:
 
@@ -163,10 +212,8 @@ nullion --logs
 nullion --restart
 ```
 
-[Find setup and troubleshooting help](docs/support.md) or
-[report a bug](https://github.com/shumanhi/nullion/issues).
-Include your OS, version, and reproduction steps; keep credentials and private
-data out of public reports.
+Stuck? See [setup and troubleshooting help](docs/support.md), or
+[report a bug](#something-broke-please-tell-me).
 
 <details>
 <summary>Uninstall or recover an installation</summary>

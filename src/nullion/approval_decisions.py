@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
+import threading
 from typing import Any, Callable, Iterable
 
 from nullion.agent_turn_limits import (
     AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND,
+    CONTINUE_MULTIPLIER,
     multiplier_for_limit_extension_mode,
 )
 from nullion.approvals import (
@@ -22,6 +27,25 @@ from nullion.policy import BoundaryKind
 
 
 ApprovalMode = str
+_reviewed_approval: ContextVar[ApprovalRequest | None] = ContextVar("reviewed_approval", default=None)
+
+
+@contextmanager
+def reviewed_approval_scope(approval: ApprovalRequest | None):
+    token = _reviewed_approval.set(approval)
+    try:
+        yield
+    finally:
+        _reviewed_approval.reset(token)
+
+
+def require_matching_approval_review(approval: ApprovalRequest) -> ApprovalRequest:
+    reviewed = _reviewed_approval.get()
+    if reviewed is None or reviewed.approval_id != approval.approval_id:
+        return approval
+    if approval != reviewed:
+        raise ApprovalDecisionConflict("This request changed. Refresh the approval review and choose again.")
+    return reviewed
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +130,8 @@ def is_outbound_boundary_approval(approval: ApprovalRequest) -> bool:
 def approval_decision_reason(*, mode: str, source: str) -> str:
     source_label = str(source or "operator").strip() or "operator"
     multiplier = multiplier_for_limit_extension_mode(mode)
+    if multiplier == CONTINUE_MULTIPLIER:
+        return f"Continue chosen from {source_label}"
     if multiplier is not None:
         return f"Approved {multiplier}x tool budget from {source_label}"
     if mode == "run":
@@ -113,6 +139,55 @@ def approval_decision_reason(*, mode: str, source: str) -> str:
     if mode == "always":
         return f"Always allowed from {source_label}"
     return f"Allowed once from {source_label}"
+
+
+REPLACED_BY = "runtime"
+REPLACED_REASON = "Replaced by your changed request. Nothing was run from this card."
+
+
+def approval_was_replaced(approval: Any) -> bool:
+    return (getattr(approval, "decided_by", None) == REPLACED_BY
+            and getattr(approval, "decision_reason", None) == REPLACED_REASON
+            and approval_status_value(approval) == ApprovalStatus.DENIED.value)
+
+
+CHANGING_REASON = "This request is being changed. Use the new card when it appears, or press this one again if the change fails."
+_CHANGE_LOCK = threading.Lock()
+_CHANGE: ContextVar[object | None] = ContextVar("nullion_request_change", default=None)
+
+
+class ApprovalBeingChanged(ApprovalDecisionConflict):
+    """Nothing was decided. The same card works again if the change fails."""
+
+
+def holds_changed_cards(turn):
+    """Release the cards that a turn holds when it ends, also when it breaks."""
+    @wraps(turn)
+    def run(runtime, *args, **kwargs):
+        owner = object()
+        token = _CHANGE.set(owner)
+        try:
+            return turn(runtime, *args, **kwargs)
+        finally:
+            _CHANGE.reset(token)
+            with _CHANGE_LOCK:
+                held = getattr(getattr(runtime, "store", None), "approvals_being_changed", None) or {}
+                for approval_id in [key for key, value in held.items() if value is owner]:
+                    del held[approval_id]
+    return run
+
+
+def hold_changed_cards(store, approval_ids) -> None:
+    """Only the version the user asked for last may run while the change is worked out."""
+    owner = _CHANGE.get()
+    if owner is not None and approval_ids:
+        with _CHANGE_LOCK:
+            store.approvals_being_changed.update(dict.fromkeys(approval_ids, owner))
+
+
+def approval_is_being_changed(store, approval_id: str) -> bool:
+    with _CHANGE_LOCK:
+        return approval_id in (getattr(store, "approvals_being_changed", None) or {})
 
 
 def approve_request_with_mode(
@@ -131,6 +206,16 @@ def approve_request_with_mode(
     approval = store.get_approval_request(approval_id)
     if approval is None:
         raise KeyError(approval_id)
+    if approval_was_replaced(approval):
+        # Not even "Allow once" in the decision history may bring the old version back.
+        raise ApprovalDecisionConflict(REPLACED_REASON)
+    if approval_status_value(approval) != ApprovalStatus.APPROVED.value and approval_is_being_changed(store, approval_id):
+        raise ApprovalBeingChanged(CHANGING_REASON)
+    from nullion.approval_resume import active_report_destination_matches
+
+    if not active_report_destination_matches(approval):
+        raise ApprovalDecisionConflict("Open this approval in the original scheduled chat.")
+    approval = require_matching_approval_review(approval)
     from nullion.admin_settings import SETTINGS_REQUEST_KIND, validate_settings_decision
     if approval.request_kind == SETTINGS_REQUEST_KIND:
         mode = normalize_approval_mode(mode, allowed=("once",))
@@ -139,16 +224,28 @@ def approve_request_with_mode(
     if approval.action == "use_tool" and approval.resource == "delete_live_tracker":
         mode = normalize_approval_mode(mode, allowed=("once",))
         allow_redecide_denied = False
+    from nullion.approvals import is_calendar_change_approval
+    if is_calendar_change_approval(approval):
+        mode = normalize_approval_mode(mode, allowed=("once", "always"))
+        # A standing calendar permission lasts until revoked. An expiry
+        # would silently pause the scheduled jobs that depend on it.
+        expires_at = None
     research_budget = (approval.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
                        and isinstance(approval_context(approval).get("research_budget"), dict))
-    if research_budget:
+    from nullion.agent_turn_limits import is_bound_hard_limit
+
+    exact_budget = research_budget or is_bound_hard_limit(approval, None)
+    if exact_budget:
         allow_redecide_denied = False
+    if approval.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND:
+        from nullion.agent_turn_limits import limit_extension_mode_for_request
+        mode = limit_extension_mode_for_request(approval, mode)
     normalized_mode = normalize_approval_mode(
         mode,
         allowed=(
             ("once", "always", "run")
             if approval.request_kind != AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
-            else ("limit_2x", "limit_5x", "limit_10x")
+            else ("limit_1x", "limit_2x", "limit_5x", "limit_10x")
         ),
     )
 
@@ -158,7 +255,7 @@ def approve_request_with_mode(
             raise ValueError("This request was already denied.")
     if status == ApprovalStatus.APPROVED.value:
         committed_mode = approval_context(approval).get("decision_mode")
-        if research_budget and committed_mode and committed_mode != normalized_mode:
+        if exact_budget and committed_mode and committed_mode != normalized_mode:
             raise ApprovalDecisionConflict("This request already has a different decision.")
         return ApprovalDecisionResult(approval=approval, mode=str(committed_mode or normalized_mode))
 
@@ -196,6 +293,8 @@ def approve_request_with_mode(
 
     committed_mode = str(approval_context(approved).get("decision_mode") or normalized_mode)
     if committed_mode != normalized_mode:
+        if exact_budget:
+            raise ApprovalDecisionConflict("This request already has a different decision.")
         return ApprovalDecisionResult(approval=approved, mode=committed_mode)
 
     auto_approved_ids: list[str] = []
@@ -204,6 +303,8 @@ def approve_request_with_mode(
             if other.approval_id == approved.approval_id:
                 continue
             if approval_status_value(other) != ApprovalStatus.PENDING.value:
+                continue
+            if approval_is_being_changed(store, other.approval_id):
                 continue
             if not is_outbound_boundary_approval(other):
                 continue

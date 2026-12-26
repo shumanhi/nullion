@@ -11,7 +11,7 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Docker E2E')
 
 
-@pytest.mark.parametrize('execution,extent', [('native','auto'),('native','full_page'),('code_mode','auto'),('code_mode','full_page')])
+@pytest.mark.parametrize('execution,extent', [('native','auto'),('native','full_page'),('supplied','auto'),('redirect','auto'),('code_mode','auto'),('code_mode','full_page')])
 @pytest.mark.parametrize('explicit_outcomes', [False, True])
 def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tmp_path, monkeypatch, record_property, execution, extent, explicit_outcomes):
     from fastapi.testclient import TestClient
@@ -29,15 +29,30 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
     monkeypatch.setenv('NULLION_BROWSER_HEADLESS','true')
     class Source(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == '/redirect':
+                self.send_response(302)
+                self.send_header('Location', '/other')
+                self.end_headers()
+                return
             self.send_response(200); self.send_header('Content-Type','text/html'); self.end_headers()
             self.wfile.write(b'<title>Extent fixture</title><body style="margin:0;background:rgb(17,34,51)"><h1>CAPTUREFIXTURE</h1><main style="height:9000px"></main><footer style="height:200px;background:rgb(64,128,192)">BOTTOM</footer></body>')
         def log_message(self,*args): pass
     server = ThreadingHTTPServer(('127.0.0.1',0),Source)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/'
+    redirect = execution == 'redirect'
+    if redirect:
+        url += 'redirect'
+        execution = 'supplied'
     quote = 'ページ全体を画像でください。' if extent == 'full_page' else '現在の画面を画像でください。'
     prompt = quote+' '+url
     names = ['browser_navigate','browser_wait_for','browser_screenshot']
+    if execution == 'supplied':
+        from nullion.plugins.browser_plugin import browser_use_worker
+        names = ['browser_run_task','browser_navigate','browser_screenshot']
+        from unittest.mock import Mock
+        worker = Mock(side_effect=AssertionError("Unrestricted worker started for supplied pages"))
+        monkeypatch.setattr(browser_use_worker, 'run_isolated_browser_task', worker)
     captured = {}
     class Model:
         phase = 0
@@ -50,6 +65,7 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
             self.phase += 1
             if self.phase == 1:
                 return call('request_tool_scope',{'capabilities':['web'],'tool_names':names,'required_tool_names':names,
+                    **({'public_source_scope': 'supplied_only'} if execution == 'supplied' else {}),
                     'browser_capture_extent':extent,'browser_capture_request_evidence':quote if extent=='full_page' else '',
                     'source_artifact_delivery_requested':True,'source_artifact_request_evidence':quote,
                     **({'artifact_extensions': ['.png'], 'required_outcomes': [
@@ -59,10 +75,16 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
                     "nav=call_tool('browser_navigate',"+repr({'url':url})+")\nsid=nav['output']['session_id']\n"
                     "call_tool('browser_wait_for',{'session_id':sid,'text':'CAPTUREFIXTURE'})\n"
                     "call_tool('browser_screenshot',{'session_id':sid,'mode':'full_page'})['output']"})
+            if execution == 'supplied':
+                if self.phase == 2: return call('browser_run_task',{'url':url,'task':quote,'execution_kind':'read'})
+                if self.phase == 3: return call('browser_navigate',{'url':url})
+                if self.phase == 4: return call('browser_screenshot',{'mode':'full_page'})
             if execution == 'native':
                 if self.phase == 2: return call('browser_navigate',{'url':url})
                 if self.phase == 3: return call('browser_wait_for',{'text':'CAPTUREFIXTURE'})
                 if self.phase == 4: return call('browser_screenshot',{'mode':'full_page'})
+            if redirect:
+                return text('ページが変更されたため画像を保存しませんでした。')
             if explicit_outcomes and self.phase == (3 if execution == 'code_mode' else 5):
                 assert captured['id'] in json.dumps(kwargs['messages'])
                 reply = call('request_tool_scope', {'capabilities': [], 'outcome_updates': [
@@ -77,13 +99,22 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
     native_capture = registry._handlers['browser_screenshot']
     def observed_capture(invocation):
         result = native_capture(invocation)
-        captured.update(id=invocation.invocation_id, path=result.output.get('artifact_path'))
+        captured.update(id=invocation.invocation_id, path=result.output.get('artifact_path'),
+                        reason=result.output.get('reason'))
         return result
     monkeypatch.setitem(registry._handlers, 'browser_screenshot', observed_capture)
     started = time.monotonic()
     try:
         with TestClient(create_app(runtime,AgentOrchestrator(model_client=model),registry)) as client:
             response = client.post('/api/chat',json={'text':prompt,'conversation_id':'web:extent'})
+            if redirect:
+                worker.assert_not_called()
+                assert response.status_code == 200 and not response.json().get('artifacts'), response.text
+                assert captured.get('reason') == 'outside_supplied_sources' and not captured.get('path'), captured
+                turns = runtime.store.list_conversation_events('web:extent')
+                latest = next(e for e in reversed(turns) if e.get('event_type') == 'conversation.chat_turn')
+                assert not latest.get('response_fulfilled'), latest
+                return
             assert response.status_code == 200 and response.json()['artifacts'], response.text
             artifacts = response.json()['artifacts']; assert len(artifacts) == 1
             downloaded = client.get(artifacts[0]['url']); assert downloaded.status_code == 200
@@ -94,6 +125,13 @@ def test_web_capture_delivers_selected_extent_despite_full_page_tool_argument(tm
                 assert turn['response_fulfilled'] is True, turn
                 states = [r['output']['request_outcomes'] for r in results if r['tool_name'] == 'request_tool_scope']
                 assert states[-1]['satisfied'] is True, states
+            if execution == 'supplied':
+                worker.assert_not_called()
+                preflight = next(r for r in results if r['tool_name']=='browser_run_task')
+                assert preflight['output']['strategy']['adaptive_browser_started'] is False, preflight
+                assert preflight['output']['strategy']['continuation']['native_step'] == {
+                    'tool_name': 'browser_navigate', 'arguments': {'url': url}}
+                assert any(r['tool_name']=='browser_navigate' and r['status']=='completed' for r in results)
             screenshot = next(r for r in results if r['tool_name']=='browser_screenshot')
             output = screenshot['output']; assert screenshot['status'] == 'completed',screenshot
             assert output['requested_mode'] == 'full_page'

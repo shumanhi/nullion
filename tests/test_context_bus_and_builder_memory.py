@@ -150,7 +150,7 @@ def test_compact_memory_skips_owners_below_threshold() -> None:
     store = MemoryStore([_entry(index) for index in range(builder_memory.COMPACTION_THRESHOLD - 1)])
     client = ModelClient('[{"key":"merged","value":"value","kind":"fact"}]')
 
-    assert builder_memory.compact_memory(Runtime(store), client) == 0
+    assert builder_memory.compact_memory(Runtime(store), client, owner="workspace:one") == 0
     assert client.calls == []
     assert store.written == []
 
@@ -167,7 +167,7 @@ def test_compact_memory_writes_replacements_and_removes_candidates() -> None:
         ```"""
     )
 
-    written = builder_memory.compact_memory(Runtime(store), client)
+    written = builder_memory.compact_memory(Runtime(store), client, owner="workspace:one")
 
     assert written == 2
     assert [entry.key for entry in store.written] == ["editor", "bad_kind"]
@@ -184,7 +184,7 @@ def test_compact_memory_supports_model_clients_without_system_kwarg() -> None:
     store = MemoryStore(entries)
     client = ModelClient('[{"key":"merged","value":"value","kind":"fact"}]', reject_system_kwarg=True)
 
-    assert builder_memory.compact_memory(Runtime(store), client) == 1
+    assert builder_memory.compact_memory(Runtime(store), client, owner="workspace:one") == 1
     assert client.calls[0]["messages"][0]["role"] == "system"
 
 
@@ -643,10 +643,10 @@ def test_compact_memory_fails_silently_when_store_raises() -> None:
         def list_user_memory_entries(self):
             raise RuntimeError("boom")
 
-    assert builder_memory.compact_memory(Runtime(BrokenStore()), ModelClient("[]")) == 0
+    assert builder_memory.compact_memory(Runtime(BrokenStore()), ModelClient("[]"), owner="workspace:one") == 0
 
 
-def test_manage_turn_memory_rewrites_one_workspace_with_structured_model_output() -> None:
+def test_manage_turn_memory_adds_to_one_workspace_with_structured_model_output() -> None:
     other = _entry(1, owner="workspace:two")
     stale = UserMemoryEntry(
         entry_id="workspace:one:stale_detail",
@@ -678,14 +678,14 @@ def test_manage_turn_memory_rewrites_one_workspace_with_structured_model_output(
     )
 
     assert result.written == 2
-    assert result.removed == 1
-    assert "workspace:one:stale_detail" in store.removed
+    assert result.removed == 0
+    assert store.user_facts["workspace:one:stale_detail"].value == "remove me"
     assert "workspace:two:e1" in store.preferences
     assert store.preferences["workspace:one:reply_style"].value == "Prefers concise direct answers"
     assert store.environment_facts["workspace:one:project_repo"].owner == "workspace:one"
 
 
-def test_manage_turn_memory_preserves_existing_preferences_omitted_by_rewrite() -> None:
+def test_manage_turn_memory_preserves_every_fact_the_model_omits() -> None:
     existing_preference = UserMemoryEntry(
         entry_id="workspace:one:reply_emoji_preference",
         owner="workspace:one",
@@ -724,8 +724,8 @@ def test_manage_turn_memory_preserves_existing_preferences_omitted_by_rewrite() 
     )
 
     assert result.written == 1
-    assert result.removed == 1
-    assert "workspace:one:stale_fact" in store.removed
+    assert result.removed == 0
+    assert "workspace:one:stale_fact" in store.user_facts
     assert existing_preference.entry_id in store.preferences
     assert store.preferences[existing_preference.entry_id].value == "User prefers expressive emoji use in replies."
     assert store.environment_facts["workspace:one:project_repo"].owner == "workspace:one"
@@ -752,7 +752,8 @@ def test_manage_turn_memory_keeps_prompt_bounded_and_drops_low_confidence() -> N
     )
 
     assert result.written == 1
-    assert list(store.user_facts.values())[0].key == "keep"
+    assert "workspace:one:keep" in store.user_facts
+    assert "workspace:one:drop" not in store.user_facts
     payload = client.calls[0]["messages"][1]["content"][0]["text"]
     assert len(payload) < 5000
     assert "xxxxx" in payload
@@ -776,6 +777,7 @@ def test_manage_turn_memory_enforces_configured_memory_buckets(monkeypatch) -> N
         """
     )
 
+    monkeypatch.setattr(builder_memory, "MAX_TURN_FACTS", 6)
     result = builder_memory.manage_turn_memory(
         Runtime(store),
         client,
@@ -788,23 +790,19 @@ def test_manage_turn_memory_enforces_configured_memory_buckets(monkeypatch) -> N
     assert set(store.preferences) == {"workspace:one:stable_preference"}
     assert set(store.environment_facts) == {"workspace:one:workspace_repo"}
     assert set(store.user_facts) == {"workspace:one:active_detail"}
-    payload = client.calls[0]["messages"][1]["content"][0]["text"]
-    assert '"long_term_memory": 1' in payload
-    assert '"mid_term_memory": 1' in payload
-    assert '"short_term_memory": 1' in payload
 
 
 def test_memory_policy_from_env_clamps_bad_values() -> None:
     policy = builder_memory.memory_policy_from_env(
         {
             "NULLION_MEMORY_LONG_TERM_LIMIT": "bad",
-            "NULLION_MEMORY_MID_TERM_LIMIT": "99",
+            "NULLION_MEMORY_MID_TERM_LIMIT": "999",
             "NULLION_MEMORY_SHORT_TERM_LIMIT": "-4",
         }
     )
 
     assert policy.long_term_limit == builder_memory.DEFAULT_MEMORY_LONG_TERM_LIMIT
-    assert policy.mid_term_limit == 50
+    assert policy.mid_term_limit == builder_memory.MAX_CONFIGURED_MEMORY_LIMIT
     assert policy.short_term_limit == builder_memory.DEFAULT_MEMORY_SHORT_TERM_LIMIT
 
 
@@ -837,13 +835,13 @@ def test_recalled_memory_gets_higher_survival_score() -> None:
 
     assert selected == [hot]
     assert builder_memory.reinforce_memory_entries(store, selected) == 1
-    reinforced = store.environment_facts[hot.entry_id]
+    reinforced = store.user_facts[hot.entry_id]
     assert reinforced.use_score == 8.0
     assert reinforced.use_count == 4
     assert reinforced.last_used_at is not None
 
 
-def test_recalled_memory_promotes_toward_long_term() -> None:
+def test_recalled_memory_keeps_its_kind() -> None:
     short = _entry(3, owner="workspace:one")
     short.kind = UserMemoryKind.FACT
     short.use_score = 2.0
@@ -853,8 +851,8 @@ def test_recalled_memory_promotes_toward_long_term() -> None:
     store = MemoryStore([short, mid])
 
     assert builder_memory.reinforce_memory_entries(store, [short, mid]) == 2
-    assert short.entry_id in store.environment_facts
-    assert mid.entry_id in store.preferences
+    assert short.entry_id in store.user_facts
+    assert mid.entry_id in store.environment_facts
 
 
 def test_memory_pressure_and_smart_cleanup_preserve_recalled_items() -> None:
@@ -890,7 +888,8 @@ def test_manage_turn_memory_can_auto_cleanup_without_user_prompt(monkeypatch) ->
     monkeypatch.setenv("NULLION_MEMORY_SHORT_TERM_LIMIT", "5")
     monkeypatch.setenv("NULLION_MEMORY_SMART_CLEANUP_ENABLED", "true")
     runtime = Runtime(MemoryStore([cold, hot]))
-    client = ModelClient('{"entries": []}')
+    client = ModelClient('{"entries": [{"key": "tone", "value": "Prefers short answers", "kind": "preference",'
+                         ' "content_type": "durable_memory", "confidence": 0.9}]}')
 
     result = builder_memory.manage_turn_memory(
         runtime,
@@ -935,6 +934,6 @@ def test_manage_turn_memory_does_not_wipe_existing_memory_on_empty_rewrite() -> 
         assistant_reply="done",
     )
 
-    assert result.skipped == "empty_rewrite"
+    assert result.skipped == "empty"
     assert existing.entry_id in store.preferences
     assert store.removed == []

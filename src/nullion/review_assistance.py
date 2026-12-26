@@ -18,7 +18,7 @@ def assisted_reply(draft, review, *, artifact_paths=None, prepared_answer=None):
     """Use a grounded improvement, otherwise preserve the producer's answer."""
     if review is None or getattr(review, 'review_error', None):
         return draft
-    from nullion.agent_orchestrator import _publishable_review_correction
+    from nullion.agent_turn.reports import _publishable_review_correction
     original = str(draft or '')
     from nullion.execution_outcome import PreparedAnswer
     owned_answer = (isinstance(prepared_answer, PreparedAnswer)

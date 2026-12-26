@@ -27,7 +27,7 @@ def test_messaging_captures_temporary_context_web_reuses_it(tmp_path, monkeypatc
     monkeypatch.setenv("NULLION_MEMORY_NO_TOOL_MIN_USER_CHARS", "16")
     pending = []
     monkeypatch.setattr(builder_background, "schedule_builder_background_task",
-                        lambda label, worker: not pending.append(worker))
+                        lambda label, worker, **_kwargs: not pending.append(worker))
 
     class Provider(ScriptedProvider):
         def create(self, **kwargs):
@@ -79,7 +79,8 @@ def test_messaging_captures_temporary_context_web_reuses_it(tmp_path, monkeypatc
         assert after_expiry.status_code == 200 and statement not in after_expiry.json()["text"], after_expiry.text
 
 
-def test_verified_calendar_context_survives_restart_and_disconnect(tmp_path, monkeypatch):
+@pytest.mark.parametrize("relative", [False, True])
+def test_verified_calendar_context_survives_restart_and_disconnect(tmp_path, monkeypatch, relative):
     from nullion import tools, turn_context_policy, web_app
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.approvals import create_permission_grant
@@ -126,6 +127,8 @@ def test_verified_calendar_context_survives_restart_and_disconnect(tmp_path, mon
         "fixture", OPERATOR_PERMISSION_PRINCIPAL, BoundaryKind.ACCOUNT_ACCESS, PolicyMode.ALLOW,
         "*", "fixture", datetime.now(UTC)))
     runtime.checkpoint()
+    monkeypatch.setattr("nullion.preferences.time_presentation_context", lambda *a: {
+        "timezone": "UTC", "time_format": "24h", "date_format": "YYYY-MM-DD"})
     original = "Lies bitte meinen Kalender für morgen."
     followup = "Wann ist die Projektbesprechung Lumen?"
 
@@ -146,10 +149,15 @@ def test_verified_calendar_context_survives_restart_and_disconnect(tmp_path, mon
                         "tool_names": ["calendar_list"], "required_tool_names": ["calendar_list"],
                     })
                 if not reads:
+                    if relative:
+                        return tool("calendar_list", {"provider_id": "example", "window": "tomorrow"})
                     return tool("calendar_list", {
                         "provider_id": "example", "start": (starts - timedelta(hours=1)).isoformat(),
                         "end": (ends + timedelta(hours=1)).isoformat(),
                     })
+                if relative:
+                    assert starts.strftime("%A, %B %d, %Y (%Y-%m-%d)") in messages
+                    assert "results[0]:" in messages
                 return response(f"{title} in Raum Blau.")
             if "Previously seen calendar plans" in messages and title in messages:
                 assert secret not in messages
@@ -160,6 +168,10 @@ def test_verified_calendar_context_survives_restart_and_disconnect(tmp_path, mon
     with TestClient(web_app.create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
         found = client.post("/api/chat", json={"text": original, "conversation_id": "web:calendar-read"})
         assert found.status_code == 200 and title in found.json()["text"], found.text
+    if relative:
+        midnight = starts.replace(hour=0, minute=0, second=0)
+        assert reads[0]["params"]["timeMin"] == midnight.isoformat()
+        assert reads[0]["params"]["timeMax"] == (midnight + timedelta(days=1)).isoformat()
     wait_runtime_checkpoints(runtime)
     restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
     entries = memory_entries_for_owner(restarted.store, "workspace:workspace_admin")

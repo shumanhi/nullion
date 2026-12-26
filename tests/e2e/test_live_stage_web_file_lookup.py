@@ -11,7 +11,8 @@ def test_live_web_missing_filename_finishes_without_creating_replacement(live_we
     response,turn,elapsed=_submit(live_web,f'Busca el archivo existente {filename} en mi espacio de trabajo. Si no existe, dilo brevemente. No crees ni adjuntes archivos.')
     results=turn.get('tool_results',[])
     searches=[r for r in results if r['tool_name']=='file_search' and r['status']=='completed']
-    assert searches and any(r['output'].get('matches')==[] for r in searches),results
+    assert any(r['output'].get('matches') == [] and r['output'].get('match_count') == 0
+               and r['output'].get('search_coverage', {}).get('complete') is True for r in searches), results
     assert turn.get('response_fulfilled') is True and not response.get('artifacts'),turn
     assert not any(r['status']=='completed' and r['tool_name'] in {'pdf_create','file_write','pdf_edit'} for r in results),results
     assert filename in response['text'],response

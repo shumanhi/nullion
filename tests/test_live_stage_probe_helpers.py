@@ -7,6 +7,7 @@ import time
 import zipfile
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -45,6 +46,12 @@ def test_repeated_live_prompt_requires_its_own_turn_evidence(prompt, terminal_id
 def test_probe_deduplicates_selected_scenarios_and_stops_paid_work_after_failure(tmp_path, monkeypatch, fail,max_single_ms,expected_timeout):
     probe = live_stage_chat_contract_probe
     calls = []
+    # There is no runtime database here, so evidence polls always run out.
+    # Their pauses advance this clock instead of holding the test for 20 seconds.
+    skipped = [0.0]
+    monkeypatch.setattr(probe, 'time', SimpleNamespace(**{**vars(time),
+        'perf_counter': lambda: time.perf_counter() + skipped[0],
+        'sleep': lambda seconds: skipped.__setitem__(0, skipped[0] + seconds)}))
     monkeypatch.setattr(probe, '_get_json', lambda *args, **kwargs: {})
     monkeypatch.setattr(probe, 'SCENARIOS', {name: Scenario(name, name, None, max_single_ms) for name in ['a', 'b']})
     def post(url, payload, timeout):
@@ -826,7 +833,7 @@ def test_auto_approve_retries_doctor_budget_mode(monkeypatch) -> None:
         del timeout
         calls.append((url, dict(body)))
         if body == {"mode": "once"}:
-            raise AssertionError('HTTP 409 from /api/approve/id: {"error":"Choose 2x, 5x, or 10x"}')
+            raise AssertionError('HTTP 409 from /api/approve/id: {"error":"Any wording"}')
         return {"ok": True, "resume": {"type": "message", "text": "continued"}}, 1.0
 
     monkeypatch.setattr(live_stage_chat_contract_probe, "_post_json", fake_post_json)
@@ -836,7 +843,7 @@ def test_auto_approve_retries_doctor_budget_mode(monkeypatch) -> None:
     assert response == {"type": "message", "text": "continued"}
     assert calls == [
         ("http://stage.test/api/approve/id", {"mode": "once"}),
-        ("http://stage.test/api/approve/id", {"mode": "limit_2x"}),
+        ("http://stage.test/api/approve/id", {"mode": "limit_1x"}),
     ]
 
 

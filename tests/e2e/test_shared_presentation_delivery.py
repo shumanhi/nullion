@@ -107,7 +107,7 @@ def test_shared_message_contract_reaches_other_platform_bytes_and_preserves_arti
     isolate_preferences(tmp_path,monkeypatch)
     monkeypatch.setenv('NULLION_DATA_DIR',str(tmp_path/'data'))
     save_preferences({'emoji_level':emoji,'markdown_style':markdown})
-    artifact=tmp_path/'outputs'/'presentation.csv';artifact.parent.mkdir();artifact.write_bytes(b'name,value\nCedar,37\n')
+    artifact=tmp_path/'data'/'outputs'/'presentation.csv';artifact.parent.mkdir(parents=True);artifact.write_bytes(b'name,value\nCedar,37\n')
     body=UserMessage(title='結果',kind='update',sections=(ReplySection('変化',('43 → 45','31 → 34')),),
         choices=('継続','停止'),footer='MEDIA:'+str(artifact))
     calls=[]
@@ -155,7 +155,10 @@ def test_live_stage_common_contract_restores_sections_literals_and_numeric_choic
         browser=pw.chromium.launch(headless=True)
         try:
             context=browser.new_context(viewport={'width':430,'height':932})
-            context.add_init_script("localStorage.setItem('nullion_conv_id',"+json.dumps(cid)+");")
+            context.add_init_script(
+                "localStorage.setItem('nullion_chat_restore_suppressed','true');"
+                "localStorage.setItem('nullion_conv_id'," + json.dumps(cid) + ");"
+            )
             saved=context.request.get(base+'/api/preferences').json()
             prefs=Preferences(**{k:saved[k] for k in ('emoji_level','markdown_style','response_structure')})
             literal='print("**literal** 🦊")'
@@ -226,3 +229,57 @@ def test_common_contract_formats_in_real_web_for_every_markdown_preference(tmp_p
             assert bubble.locator('ol li').first.get_attribute('value')=='1'
             page.reload(wait_until='domcontentloaded');expect(bubble.locator('ol li')).to_have_count(2)
         finally:browser.close()
+
+
+@pytest.mark.parametrize('columns,fits',[(4,True),(14,False)])
+def test_web_table_shows_every_column_or_that_it_scrolls(tmp_path,monkeypatch,columns,fits):
+    from playwright.sync_api import sync_playwright,expect
+    from tests.e2e.test_web_surface_contracts import _UvicornThread,_free_port
+    isolate_preferences(tmp_path,monkeypatch)
+    app,runtime,db=setup(tmp_path,monkeypatch)
+    names=['Absender','Datum','Beleg oder Bestätigung','Betrag',*(f'Spalte{n}' for n in range(5,15))][:columns]
+    values=['Nordlicht Buchhandlung','Do, 3. Dez','Bestätigung der Bestellung mit einem recht langen Betreff','1.082,45€',
+            *(f'Eintrag{n}' for n in range(5,15))][:columns]
+    text='\n'.join('| '+' | '.join(row)+' |' for row in (names,['---']*columns,values))
+    cid='web:presentation-table'
+    with _UvicornThread(app,_free_port()) as server,sync_playwright() as pw:
+        browser=pw.chromium.launch(headless=True,ignore_default_args=['--hide-scrollbars'])
+        context=browser.new_context(viewport={'width':1024,'height':768},device_scale_factor=2)
+        context.add_init_script("localStorage.setItem('nullion_conv_id',"+json.dumps(cid)+")")
+        assert context.request.post(server.base_url+'/api/chat/history/'+cid+'/message',data={'role':'bot','text':text}).ok
+        page=context.new_page();page.goto(server.base_url,wait_until='domcontentloaded')
+        box=page.locator('.message-table-wrap');expect(box).to_have_count(1,timeout=10000)
+        page.screenshot(path=str(tmp_path/'table.png'))
+        inner,outer,bar=box.evaluate('e=>[e.scrollWidth,e.clientWidth,e.offsetHeight-e.clientHeight]')
+        assert (inner<=outer) is fits,(inner,outer)
+        # A headless browser hides scroll bars unless told otherwise. Borders take two pixels. Anything above that is the scroll bar.
+        assert (bar>2) is not fits,bar
+        # A short value stays on one line, so an amount is never broken.
+        assert page.locator('.message-table td',has_text='1.082,45€').evaluate(
+            "e=>{const r=document.createRange();r.selectNodeContents(e);return r.getClientRects().length}")==1
+        browser.close()
+
+
+@pytest.mark.parametrize('emoji', ['none', 'standard', 'expressive'])
+def test_a_short_reply_and_a_failed_one_follow_the_emoji_setting_also_after_a_lost_connection(tmp_path, monkeypatch, emoji):
+    from fastapi.testclient import TestClient
+    from urllib.parse import urlencode
+    isolate_preferences(tmp_path, monkeypatch)
+    systems = []
+
+    class Model:
+        def create(self, **options):
+            if reply := workflow_provider_reply(options, completion=True):
+                return reply
+            systems.append(options.get('system', ''))
+            return {'content': [{'type': 'text', 'text': '東京は晴れです。'}]}
+
+    app, runtime, db = setup(tmp_path, monkeypatch, Model())
+    with TestClient(app) as client:
+        headers = {'x-nullion-csrf': client.get('/api/session').json()['csrf_token']}
+        assert client.post('/api/preferences', headers=headers, json={'emoji_level': emoji}).json()['ok']
+        reply = client.post('/api/chat', headers=headers, json={'text': '天気は？', 'conversation_id': 'web:short'}).json()
+        assert reply['text'] == ('💬 ' if emoji == 'expressive' else '') + '東京は晴れです。'
+        assert ('even one sentence or a question' in systems[-1]) == (emoji == 'expressive')
+        again = client.get('/api/chat/history/web:short?' + urlencode({'turn_ids': json.dumps([reply['turn_id']])})).json()
+        assert again['terminal_replies'][0]['text'] == reply['text']

@@ -15,6 +15,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from nullion.chat_text import presentation_prefix
 from nullion.config import NullionSettings, load_settings
 from nullion.delivery_acknowledgement import UnconfirmedDelivery
 from nullion.connections import workspace_id_for_principal
@@ -41,6 +42,10 @@ def _target_key_for_chat_id(chat_id: object) -> str:
     text = str(chat_id or "").strip()
     if not text:
         return ""
+    from nullion.users import parse_messaging_chat
+
+    if (chat := parse_messaging_chat(text)) is not None:
+        return f"{chat.channel}:{chat.target_id}"
     if ":" in text:
         channel, target_id = text.split(":", 1)
         return f"{channel.strip().lower()}:{target_id.strip()}"
@@ -164,6 +169,13 @@ async def _deliver_reminder(
                 getattr(reminder, "task_id", None),
                 exc_info=True,
             )
+
+    from nullion.delivered_notices import save_reminder_notice
+
+    for key in delivered_targets:
+        # The web chat saves its own copy before it shows the reminder.
+        if not key.startswith("web:"):
+            await asyncio.to_thread(save_reminder_notice, key, text, getattr(reminder, "task_id", None))
 
     if uncertain_targets:
         exc = UnconfirmedDelivery()
@@ -402,7 +414,7 @@ async def _due_reminder_deliver_node(state: _DueReminderDeliveryState) -> dict[s
     try:
         sent = await _deliver_reminder(
             reminder,
-            f"⏰ Reminder: {reminder.text}",
+            f"{presentation_prefix('scheduled')}Reminder: {reminder.text}",
             send=state["send"],
             settings=state.get("settings"),
         )

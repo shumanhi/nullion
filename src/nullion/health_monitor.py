@@ -1,18 +1,7 @@
-"""Background health monitor — probes services and creates targeted doctor actions.
+"""Evaluate fresh service evidence and confirm model outages on the monitor loop.
 
-Runs every 30 seconds as an asyncio background task. Each registered probe is
-called in a thread-pool executor so blocking I/O (HTTP pings, etc.) doesn't
-stall the event loop. The monitor escalates to a doctor action card only after
-2 consecutive failures — single transient blips are swallowed silently.
-
-Usage (in telegram_app.py run_polling startup)::
-
-    monitor = HealthMonitor(runtime=service.runtime, settings=settings)
-    monitor.register_probe(make_model_api_probe(model_client))
-    monitor.register_probe(make_telegram_probe(application))
-    await monitor.start()
-    # ... polling ...
-    await monitor.stop()
+The result graph alone owns escalation, cooldown and recovery. Polling stays on
+its own event loop. Synchronous checks run outside it.
 """
 from __future__ import annotations
 
@@ -21,12 +10,15 @@ import inspect
 import logging
 import os
 import time
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Any, Awaitable, Callable, TypedDict
+from typing import Any, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+
+from nullion.health_probes import (
+    ProbeFunc, ProbeResult, confirm_model_health, model_recovery, recorded_model_error_details,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,22 +26,6 @@ PROBE_INTERVAL_SECONDS = 30
 _ESCALATION_THRESHOLD = 2   # consecutive failures before creating a doctor action
 _DEFAULT_TERMINAL_AUTH_BACKOFF_SECONDS = 15 * 60
 _DEFAULT_TERMINAL_QUOTA_BACKOFF_SECONDS = 15 * 60
-_MODEL_RECOVERY_RECOMMENDATION_CODES = {
-    "model_api_unreachable",
-    "model_quota_exhausted",
-}
-
-
-@dataclass(slots=True)
-class ProbeResult:
-    service_id: str          # e.g. "model_api", "telegram_bot", "plugin:gmail"
-    ok: bool
-    latency_ms: float | None = None
-    error: str | None = None
-    details: dict | None = None
-
-
-ProbeFunc = Callable[[], ProbeResult | Awaitable[ProbeResult]]
 
 
 class HealthMonitor:
@@ -60,10 +36,61 @@ class HealthMonitor:
         self._settings = settings
         self._task: asyncio.Task | None = None
         self._probes: list[ProbeFunc] = []
+        self._model_source: Callable[[], object | None] | None = None
+        self._observed_client = None
+        self._last_model_observation: ProbeResult | None = None
         self._failure_counts: dict[str, int] = {}
+        self._pending_recovery: set[str] = set()
         self._probe_paused_until: dict[str, float] = {}
 
     # ── Public API ────────────────────────────────────────────────────────────
+
+    def watch_model(self, current_client: Callable[[], object | None]) -> None:
+        """Resolve the currently selected client, including hot switches."""
+        self._model_source = current_client
+
+    def _reset_failures(self, service_id: str) -> int:
+        self._probe_paused_until.pop(service_id, None)
+        return self._failure_counts.pop(service_id, 0)
+
+    async def _check_model(self) -> None:
+        source = self._model_source
+        if source is None:
+            return
+        client = source()
+        if client is not self._observed_client:
+            self._observed_client = client
+            self._last_model_observation = None
+            self._reset_failures("model_api")
+        observed = getattr(client, "last_model_observation", None)
+        if observed is None:
+            return
+        fresh = observed is not self._last_model_observation
+        self._last_model_observation = observed
+        recovering = "model_api" in self._failure_counts or "model_api" in self._pending_recovery
+        if observed.ok and not (fresh and recovering):
+            return
+        recovery = model_recovery(self._runtime, client)
+        if recovery.covered is observed:
+            # Chat already resolved the exact action revisions it verified.
+            self._reset_failures("model_api")
+            self._pending_recovery.discard("model_api")
+            return
+        if observed.ok:
+            self._handle_result(observed)
+            return
+        if self._probe_is_paused("model_api"):
+            return
+        if fresh and _is_terminal_model_failure(observed):
+            self._handle_result(observed)
+            return
+        if not fresh and "model_api" not in self._failure_counts:
+            return
+        # A rejected individual request need not imply an outage. Confirm
+        # independently, dropping late replies after a switch or newer work.
+        result = await asyncio.to_thread(confirm_model_health, client)
+        if source() is client and client.last_model_observation is observed and recovery.covered is not observed:
+            self._handle_result(result)
 
     def register_probe(self, probe_fn: ProbeFunc) -> None:
         """Add a probe function.
@@ -100,7 +127,7 @@ class HealthMonitor:
             await self._run_all_probes()
 
     async def _run_all_probes(self) -> None:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         for probe in self._probes:
             service_id = getattr(probe, "service_id", None)
             if isinstance(service_id, str) and self._probe_is_paused(service_id):
@@ -112,7 +139,9 @@ class HealthMonitor:
                     result = await loop.run_in_executor(None, probe)
             except Exception as exc:
                 result = ProbeResult(service_id="unknown", ok=False, error=str(exc))
-            self._handle_result(result)
+            if result is not None:
+                self._handle_result(result)
+        await self._check_model()
 
     def _handle_result(self, result: ProbeResult) -> None:
         _compiled_health_result_graph().invoke({"monitor": self, "result": result})
@@ -131,13 +160,12 @@ class HealthMonitor:
 
     def _escalate(self, result: ProbeResult) -> None:
         """Attempt auto-heal; if that fails, create a doctor action card."""
-        from nullion.remediation import playbook_for_service
+        from nullion.remediation import MODEL_FAILURE_PLAYBOOKS, playbook_for_service
+
         details = result.details if isinstance(result.details, dict) else {}
-        playbook_service_id = (
-            "model_quota"
-            if result.service_id == "model_api" and details.get("category") == "quota"
-            else result.service_id
-        )
+        playbook_service_id = result.service_id
+        if result.service_id == "model_api":
+            playbook_service_id = MODEL_FAILURE_PLAYBOOKS.get(details.get("category"), result.service_id)
         playbook = playbook_for_service(playbook_service_id)
         if playbook is None:
             logger.debug("Health monitor: no playbook for service %s — skipping escalation", playbook_service_id)
@@ -167,6 +195,7 @@ class HealthMonitor:
                     "remediation_actions": playbook.button_labels,
                 },
             )
+            self._pending_recovery.add(result.service_id)
             logger.info(
                 "Health monitor: escalated %s to doctor action (%s)",
                 result.service_id,
@@ -183,6 +212,9 @@ class HealthMonitor:
                 service_id,
                 reason=f"{service_id} recovered automatically",
             )
+            if service_id == "model_api" and self._observed_client is not None:
+                model_recovery(self._runtime, self._observed_client).recovered()
+            self._pending_recovery.discard(service_id)
             if cleared:
                 logger.info("Health monitor: auto-resolved %d doctor action(s) for %s", cleared, service_id)
         except Exception as exc:
@@ -195,11 +227,10 @@ def _doctor_action_matches_recovered_service(action: dict, service_id: str) -> b
     normalized_service_id = str(service_id or "").strip().lower()
     details = action.get("details") or {}
     details_service_id = str(details.get("service_id") or "").strip().lower() if isinstance(details, dict) else ""
-    if details_service_id == normalized_service_id:
-        return True
-    recommendation_code = str(action.get("recommendation_code") or "").strip().lower()
-    if normalized_service_id == "model_api" and recommendation_code in _MODEL_RECOVERY_RECOMMENDATION_CODES:
-        return True
+    if normalized_service_id == "model_api":
+        return bool(recorded_model_error_details(action).get("category"))
+    if details_service_id:
+        return details_service_id == normalized_service_id
     text_fields = " ".join(
         str(action.get(field) or "")
         for field in ("reason", "source_reason", "error")
@@ -207,14 +238,21 @@ def _doctor_action_matches_recovered_service(action: dict, service_id: str) -> b
     return bool(normalized_service_id and f"service_id={normalized_service_id}" in text_fields)
 
 
-def clear_recovered_service_doctor_actions(runtime, service_id: str, *, reason: str | None = None) -> int:
+def clear_recovered_service_doctor_actions(
+    runtime, service_id: str, *, reason: str | None = None, observed: dict[str, object] | None = None,
+) -> int:
     """Close stale Doctor service actions after a verified recovery signal."""
     cleared = 0
     for action in list(runtime.store.list_doctor_actions()):
+        action_id = action.get("action_id")
+        if not action_id or (observed is not None and (
+            action_id not in observed or action.get("updated_at") != observed[action_id]
+        )):
+            continue
         if not _doctor_action_matches_recovered_service(action, service_id):
             continue
         runtime.cancel_doctor_action(
-            str(action["action_id"]),
+            str(action_id),
             reason=reason or f"{service_id} recovered",
         )
         cleared += 1
@@ -284,13 +322,12 @@ def _health_result_route_ok(state: _HealthResultState) -> str:
 def _health_result_success_node(state: _HealthResultState) -> dict[str, object]:
     service_id = state["service_id"]
     monitor = state["monitor"]
-    previous_failures = monitor._failure_counts.pop(service_id, 0)
-    monitor._probe_paused_until.pop(service_id, None)
+    previous_failures = monitor._reset_failures(service_id)
     return {"previous_failures": previous_failures}
 
 
 def _health_result_route_success(state: _HealthResultState) -> str:
-    return "auto_resolve" if int(state.get("previous_failures") or 0) >= _ESCALATION_THRESHOLD else END
+    return "auto_resolve" if state["service_id"] in state["monitor"]._pending_recovery else END
 
 
 def _health_result_auto_resolve_node(state: _HealthResultState) -> dict[str, object]:

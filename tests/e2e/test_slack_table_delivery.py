@@ -88,7 +88,7 @@ def test_slack_table_delivery_reaches_the_original_channel_and_thread(tmp_path, 
         await send("10.101", "結果一覧をお願いします。", origin_thread)
         if native_accepted:
             return
-        offer = runtime.store.latest_conversation_event_after_reset("slack:U1", scope.event_type())
+        offer = runtime.store.latest_conversation_event_after_reset("slack:C1:user:U1", scope.event_type())
         assert offer and offer["status"] == "offered" and offer["message_id"] == "10.121", replies
         selection = "1" if delivery == "partial_rows" else "2"
         await send("10.102", selection, origin_thread or offer["message_id"])
@@ -96,7 +96,7 @@ def test_slack_table_delivery_reaches_the_original_channel_and_thread(tmp_path, 
     asyncio.run(run())
 
     receipts = list_platform_delivery_receipts()
-    history = get_chat_store().load_messages("slack:U1")
+    history = get_chat_store().load_messages("slack:C1:user:U1")
     assert len(answers) == 1
     native_posts = [post for post in posts if post.get("blocks")]
     if native_accepted:
@@ -108,7 +108,7 @@ def test_slack_table_delivery_reaches_the_original_channel_and_thread(tmp_path, 
             assert "試料 1" in native_post["text"] and "43" in native_post["text"]
         else:
             assert "HTML file" not in (native_post.get("text") or "")
-        assert runtime.store.latest_conversation_event_after_reset("slack:U1", scope.event_type()) is None
+        assert runtime.store.latest_conversation_event_after_reset("slack:C1:user:U1", scope.event_type()) is None
         assert not replies and not uploads
         receipt, = receipts
         assert receipt["status"] == "succeeded" and receipt["message_id"] == "10.120"
@@ -120,7 +120,7 @@ def test_slack_table_delivery_reaches_the_original_channel_and_thread(tmp_path, 
         assert all(reply[1] == {"thread_ts": origin_thread} for reply in replies)
         receipt = receipts[0]
         assert receipt["status"] == "partial" and receipt["message_id"] == "10.122"
-        choice = runtime.store.latest_conversation_event_after_reset("slack:U1", scope.event_type())
+        choice = runtime.store.latest_conversation_event_after_reset("slack:C1:user:U1", scope.event_type())
         assert choice["status"] == "unconfirmed"
     else:
         assert len(native_posts) == int(delivery == "native_format_rejected")
@@ -132,7 +132,7 @@ def test_slack_table_delivery_reaches_the_original_channel_and_thread(tmp_path, 
         assert attachment["filename"].endswith(".html") and b"<table>" in attachment["bytes"]
         assert "試料 19".encode() in attachment["bytes"]
         assert receipts[0]["status"] == "succeeded" and receipts[0]["attachment_count"] == 1
-        choice = runtime.store.latest_conversation_event_after_reset("slack:U1", scope.event_type())
+        choice = runtime.store.latest_conversation_event_after_reset("slack:C1:user:U1", scope.event_type())
         assert choice["status"] == "delivered"
         if delivery == "native_format_rejected":
             prompt = receipts[1]["delivered_text"]

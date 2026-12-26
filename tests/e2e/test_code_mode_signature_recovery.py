@@ -45,14 +45,17 @@ def test_signature_correction_delivers_the_once_written_file(tmp_path, monkeypat
                     'required_tool_names': ['file_write'], 'artifact_extensions': ['.html']})
             if self.phase == 2:
                 args = {'path': str(self.target), 'content': '<!doctype html><html><body><h1>Verified 37</h1><p>The completed native write is retained through correction and delivered exactly once.</p></body></html>'}
+                self.save = "saved=call_tool('file_write', "+repr(args)+")\n"
                 return call('code_mode', {'tool_names': ['file_write'],
-                    'code': "saved=call_tool('file_write', "+repr(args)+")\ncall_tool('file_write', {}, unsupported=True)"})
+                    'code': self.save+"call_tool('file_write', {}, unsupported=True)"})
             if self.phase == 3:
                 packets = [json.JSONDecoder().raw_decode(b['text'])[0] for m in kw['messages'] if isinstance(m.get('content'), list)
                     for p in m['content'] if isinstance(p, dict) and p.get('type') == 'tool_result'
                     and p.get('tool_use_id') == 'code_mode-id' for b in p.get('content', []) if b.get('type') == 'text']
-                assert packets[-1]['output']['execution_error']['session_usable'] is True
-                result = call('code_mode', {'tool_names': [], 'code': "saved['output']['artifact_path']"})
+                error = packets[-1]['output']['execution_error']
+                assert error['session_usable'] is True and error['program_executed'] is False
+                assert len(writes) == self.written  # rejected before the first write
+                result = call('code_mode', {'tool_names': ['file_write'], 'code': self.save+"saved['output']['artifact_path']"})
                 result['content'][0]['id'] = 'reuse-the-receipt'
                 return result
             assert self.phase == 4
@@ -64,7 +67,7 @@ def test_signature_correction_delivers_the_once_written_file(tmp_path, monkeypat
             cid = 'web:signature-correction-'+str(index)
             root = artifact_root_for_principal(cid)
             root.mkdir(parents=True, exist_ok=True)
-            model.phase = 0
+            model.phase, model.written = 0, len(writes)
             model.target = root/f'verified-{index}.html'
             started = time.monotonic()
             response = client.post('/api/chat', json={'text': prompt, 'conversation_id': cid})

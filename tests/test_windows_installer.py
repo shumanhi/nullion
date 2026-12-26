@@ -385,7 +385,7 @@ def test_windows_env_acl_hardening_is_best_effort() -> None:
 def test_windows_installer_offers_system_key_storage_and_persists_choice() -> None:
     text = _installer_text()
     helper = text[text.index("function Choose-KeyStorage") : text.index("function Get-SetupValue")]
-    install_section = text[text.index("[void](Install-PlaywrightRuntime)") : text.index("# Step 3: Capabilities")]
+    install_section = text[text.index("if (-not (Install-PlaywrightRuntime))") : text.index("# Step 3: Capabilities")]
     final_env = text[text.index("# Write .env") :]
 
     assert "Windows Credential Manager" in helper

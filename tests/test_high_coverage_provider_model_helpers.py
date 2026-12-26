@@ -34,13 +34,13 @@ def test_model_client_small_helpers_cover_jwt_reasoning_and_tool_parsing(monkeyp
     for invalid in ("[1, 2]", "not-json", 3):
         with pytest.raises(model_clients.ToolArgumentsDecodeError):
             model_clients.parse_tool_arguments(invalid)
-    assert model_clients._chat_reasoning_kwargs("openrouter", "any", "HIGH") == {}
+    assert model_clients._chat_reasoning_kwargs("openrouter", "any", "HIGH") == {"extra_body": {"reasoning": {"effort": "high"}}}
     assert model_clients._chat_reasoning_kwargs("gemini", "gemini-2.5-flash", "medium") == {"reasoning_effort": "medium"}
     assert model_clients._chat_reasoning_kwargs("mistral", "mistral-small-latest", "low") == {"reasoning_effort": "low"}
     assert model_clients._chat_reasoning_kwargs("unknown", "m", "high") == {}
-    assert model_clients._anthropic_thinking_kwargs("medium", 4096) == {"thinking": {"type": "enabled", "budget_tokens": 2048}}
-    assert model_clients._anthropic_thinking_kwargs("high", 1200) == {"thinking": {"type": "enabled", "budget_tokens": 1024}}
-    assert model_clients._anthropic_thinking_kwargs("high", 1024) == {}
+    assert model_clients._anthropic_thinking_kwargs("medium", 4096, "claude-haiku-4-5") == {"thinking": {"type": "enabled", "budget_tokens": 2048}}
+    assert model_clients._anthropic_thinking_kwargs("high", 1200, "claude-haiku-4-5") == {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+    assert model_clients._anthropic_thinking_kwargs("high", 1024, "claude-haiku-4-5") == {}
 
 
 def test_image_generation_provider_resolution_uses_svg_fallback_without_real_setup(tmp_path, monkeypatch) -> None:
@@ -134,7 +134,7 @@ def test_openai_chat_adapter_serializes_messages_tools_and_parses_tool_calls() -
     )
     stop, blocks = model_clients.OpenAIChatCompletionsModelClient._content_blocks_from_choice(choice)
     assert stop == "tool_use"
-    assert blocks[0] == {"type": "thinking", "text": "why"}
+    assert blocks[0] == {"type": "thinking", "text": "why", "provider_field": "reasoning_content"}
     assert blocks[1] == {"type": "tool_use", "id": "call-3", "name": "lookup", "input": {"q": "x"}}
 
 
@@ -214,7 +214,7 @@ def test_anthropic_adapter_serializes_parses_and_creates() -> None:
             return response
 
     messages_api = Messages()
-    adapter = model_clients.AnthropicMessagesModelClient(client=SimpleNamespace(messages=messages_api), model="claude", reasoning_effort="low")
+    adapter = model_clients.AnthropicMessagesModelClient(client=SimpleNamespace(messages=messages_api), model="claude-haiku-4-5", reasoning_effort="low")
     result = adapter.create(messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], tools=[{"name": "tool"}], max_tokens=4096)
     assert result["stop_reason"] == "tool_use"
     assert messages_api.kwargs["system"] == "sys"
@@ -234,7 +234,7 @@ def test_anthropic_adapter_handles_none_max_tokens() -> None:
     messages_api = Messages()
     adapter = model_clients.AnthropicMessagesModelClient(
         client=SimpleNamespace(messages=messages_api),
-        model="claude",
+        model="claude-haiku-4-5",
         reasoning_effort="low",
     )
     adapter.create(messages=[{"role": "user", "content": "hi"}], tools=[], max_tokens=None)
@@ -245,7 +245,7 @@ def test_anthropic_adapter_handles_none_max_tokens() -> None:
 
     adapter = model_clients.AnthropicMessagesModelClient(
         client=SimpleNamespace(messages=messages_api),
-        model="claude",
+        model="claude-haiku-4-5",
         max_tokens=1536,
         reasoning_effort="medium",
     )
@@ -412,7 +412,8 @@ def test_codex_adapter_enforces_wall_clock_timeout_budget(monkeypatch) -> None:
         adapter.create(messages=[{"role": "user", "content": "hi"}], tools=[], timeout=1)
 
 
-def test_codex_adapter_retries_transient_read_timeout(monkeypatch) -> None:
+@pytest.mark.parametrize("after_output", [False, True])
+def test_codex_adapter_retries_transient_read_timeout(monkeypatch, after_output) -> None:
     calls: list[int] = []
 
     class FakeTimeout(Exception):
@@ -433,6 +434,8 @@ def test_codex_adapter_retries_transient_read_timeout(monkeypatch) -> None:
 
         def iter_lines(self):
             yield 'data: {"type":"response.output_text.delta","delta":"recovered"}'
+            if after_output:
+                raise FakeReadTimeout("read timed out after a delta")
             yield "data: [DONE]"
 
     class Stream:
@@ -455,7 +458,7 @@ def test_codex_adapter_retries_transient_read_timeout(monkeypatch) -> None:
         def stream(self, *args, **kwargs):
             _ = (args, kwargs)
             calls.append(1)
-            if len(calls) == 1:
+            if not after_output and len(calls) == 1:
                 raise FakeReadTimeout("read timed out")
             return Stream()
 
@@ -465,7 +468,18 @@ def test_codex_adapter_retries_transient_read_timeout(monkeypatch) -> None:
         SimpleNamespace(Client=Client, TimeoutException=FakeTimeout, ReadTimeout=FakeReadTimeout),
     )
     adapter = model_clients.CodexResponsesModelClient(api_key="tok", account_id="acct", model="gpt", reasoning_effort="low")
-    result = adapter.create(messages=[{"role": "user", "content": "hi"}], tools=[], timeout=1)
+    request = {"messages": [{"role": "user", "content": "hi"}], "tools": [], "timeout": 1}
+    if after_output:
+        output = []
+        from nullion.health_probes import _model_probe_error_details
+
+        with pytest.raises(model_clients.ModelClientConfigurationError, match="waiting for model response") as failure:
+            adapter.create(**request, text_delta_callback=output.append)
+        assert _model_probe_error_details(failure.value) == {"transport_error": "FakeReadTimeout"}
+        assert len(calls) == 1
+        assert output == ["recovered"]
+        return
+    result = adapter.create(**request)
 
     assert len(calls) == 2
     assert result["content"] == [{"type": "text", "text": "recovered"}]
@@ -537,6 +551,7 @@ def test_codex_adapter_retries_transient_remote_protocol_error(monkeypatch) -> N
 
 
 def test_codex_adapter_retries_with_unsupported_max_output_tokens(monkeypatch) -> None:
+    monkeypatch.setattr(model_clients, "_codex_refuses_token_limit", False)
     calls: list[dict[str, Any]] = []
 
     class Response:
@@ -606,6 +621,12 @@ def test_codex_adapter_retries_with_unsupported_max_output_tokens(monkeypatch) -
     assert result["stop_reason"] == "end_turn"
     assert result["content"] == [{"type": "text", "text": "fallback"}]
 
+    # Later calls, also from another client, don't pay for a refused request again.
+    other = model_clients.CodexResponsesModelClient(api_key="tok", account_id="acct", model="other")
+    other.create(messages=[{"role": "user", "content": "hi"}], tools=[], max_tokens=9999)
+    assert len(calls) == 3
+    assert "max_output_tokens" not in calls[2]["json"]
+
 
 @pytest.mark.parametrize("error_code", ["token_expired", "token_invalidated"])
 @pytest.mark.parametrize("retry_succeeds", [True, False])
@@ -674,7 +695,7 @@ def test_codex_adapter_refreshes_and_retries_once_on_token_expired(monkeypatch, 
         return Response(200, b"")
 
     monkeypatch.setattr(model_clients, "_httpx", SimpleNamespace(Client=Client, post=post))
-    monkeypatch.setattr(model_clients, "_shared_codex_token_sources", lambda: ())
+    monkeypatch.setattr(model_clients, "_shared_codex_token_sources", lambda **_: ())
     monkeypatch.setattr(
         model_clients,
         "_persist_codex_oauth_tokens",
@@ -728,7 +749,7 @@ def test_codex_refresh_contract_preserves_rotated_refresh_token(monkeypatch) -> 
     assert calls[0]["kwargs"]["data"]["refresh_token"] == "old-refresh-token"
 
 
-def test_codex_factory_falls_back_to_local_auth_refresh_when_configured_refresh_is_stale(
+def test_codex_factory_never_renews_the_codex_app_when_configured_refresh_is_stale(
     monkeypatch,
     tmp_path,
 ) -> None:
@@ -771,24 +792,22 @@ def test_codex_factory_falls_back_to_local_auth_refresh_when_configured_refresh_
         lambda access_token, refresh_token=None: persisted.append((access_token, refresh_token)),
     )
 
-    client = model_clients.build_model_client_from_settings(
-        SimpleNamespace(
-            model=SimpleNamespace(
-                provider="codex",
-                openai_api_key="",
-                codex_refresh_token="stale-refresh",
-                openai_model="gpt",
-                reasoning_effort=None,
+    with pytest.raises(model_clients.ModelClientConfigurationError):
+        model_clients.build_model_client_from_settings(
+            SimpleNamespace(
+                model=SimpleNamespace(
+                    provider="codex",
+                    openai_api_key="",
+                    codex_refresh_token="stale-refresh",
+                    openai_model="gpt",
+                    reasoning_effort=None,
+                )
             )
         )
-    )
 
-    assert isinstance(client, model_clients.CodexResponsesModelClient)
-    assert calls == ["fresh-refresh"]
-    assert client.api_key == refreshed_token
-    assert client.account_id == "acct-refreshed"
-    assert client.refresh_token == "rotated-refresh"
-    assert persisted == [(refreshed_token, "rotated-refresh")]
+    assert calls == ["stale-refresh"]
+    assert persisted == []
+    assert json.loads(fallback_auth_path.read_text())["tokens"]["refresh_token"] == "fresh-refresh"
 
 
 def test_codex_oauth_rotation_persists_for_legacy_openai_credentials(monkeypatch) -> None:
@@ -952,10 +971,6 @@ def test_provider_env_search_and_media_helpers(monkeypatch, tmp_path) -> None:
     assert providers._clamped_limit(0) == 1
     assert providers._result(" title ", " http://x ", 123) == {"title": "title", "url": "http://x", "snippet": ""}
     assert providers._result("", "url") is None
-    assert providers._extract_rows({"items": [1]}, provider_name="p") == [1]
-    with pytest.raises(RuntimeError):
-        providers._extract_rows({}, provider_name="p")
-
     monkeypatch.setattr(providers, "_request_json", lambda url, **kwargs: {"web": {"results": [{"title": "A", "url": "u", "description": "s"}, "bad"]}})
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "brave")
     assert providers._brave_web_search("q", 2) == [{"title": "A", "url": "u", "snippet": "s"}]
@@ -1081,3 +1096,37 @@ def test_provider_commands_custom_api_and_resolution(monkeypatch, tmp_path) -> N
     assert "image_generator" in providers.resolve_plugin_provider_kwargs(plugin_name="media_plugin", provider_name="local_media_provider")
     with pytest.raises(ValueError):
         providers.resolve_plugin_provider_kwargs(plugin_name="unknown", provider_name="x")
+
+
+@pytest.mark.parametrize(('status', 'fallback_fails'), [(402, False), (402, True), (503, False), (429, True), (401, False)])
+def test_bound_search_uses_the_free_engines_whenever_the_provider_fails(monkeypatch, status, fallback_fails):
+    from urllib.error import HTTPError
+
+    attempts = []
+    primary_error = HTTPError('https://example.test/search', status, 'Provider error', {}, None)
+    fallback_error = RuntimeError('Search unavailable')
+    hits = [{'title': 'Résultats', 'url': 'https://example.test/page', 'snippet': 'Source'}]
+
+    def paid(query, limit):
+        attempts.append(('paid', query, limit))
+        raise primary_error
+
+    def builtin(query, limit):
+        attempts.append(('builtin', query, limit))
+        if fallback_fails:
+            raise fallback_error
+        return hits
+
+    monkeypatch.setattr(providers, '_brave_web_search', paid)
+    monkeypatch.setattr(providers, 'search_web', builtin)
+    search = providers.resolve_plugin_provider_kwargs(
+        plugin_name='search_plugin', provider_name='brave_search_provider',
+    )['web_searcher']
+    if not fallback_fails:
+        assert search('資料', 3) == hits
+    else:
+        with pytest.raises(HTTPError) as captured:
+            search('資料', 3)
+        assert captured.value is primary_error
+        assert captured.value.__cause__ is fallback_error
+    assert attempts == [('paid', '資料', 3), ('builtin', '資料', 3)]

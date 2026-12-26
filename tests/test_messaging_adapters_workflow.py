@@ -44,6 +44,33 @@ def test_messaging_roots_and_allowed_roots_use_data_dir(tmp_path, monkeypatch) -
     assert (tmp_path / "nested").resolve() in roots
 
 
+@pytest.mark.parametrize("surface", ["web", "telegram", "slack", "discord"])
+def test_background_cron_receipt_cannot_suppress_mixed_foreground_answer(monkeypatch, surface):
+    from nullion import chat_operator, messaging_turn_graph
+
+    prompt = "Informe y valor del registro."
+    reply = "Se inició el informe. El valor confirmado es 137."
+    event = {
+        "user_message": prompt,
+        "assistant_reply": reply,
+        "artifact_paths": [],
+        "manual_cron_independent_outcomes": True,
+        "tool_results": [{
+            "invocation_id": "run", "tool_name": "run_cron", "status": "completed",
+            "output": {"delivery_status": "deferred", "task_group_id": "scheduled-group",
+                "foreground_reply_suppressed": True, "result_text": "Informe aceptado."},
+        }],
+    }
+    runtime = SimpleNamespace(list_recent_conversation_events=lambda *args, **kwargs: [event])
+    monkeypatch.setattr(chat_operator, "handle_chat_operator_message", lambda *args, **kwargs: reply)
+    response = messaging_turn_graph.run_platform_chat_request(runtime,
+        messaging_turn_graph.PlatformChatRequest(platform=surface, text=prompt, chat_id="1"))
+
+    assert response.text == reply
+    assert not response.reply_already_sent
+    assert not response.mini_agent_dispatch
+
+
 def test_platform_chat_waits_for_deferred_artifact_turn_evidence(tmp_path, monkeypatch) -> None:
     from nullion import chat_operator, messaging_turn_graph
     from nullion.artifacts import artifact_root_for_principal
@@ -214,8 +241,11 @@ def test_messaging_ingress_ids_and_authorization(monkeypatch) -> None:
     from nullion import messaging_adapters as adapters
 
     ingress = adapters.MessagingIngress(channel="slack", user_id="U1", text="hi", delivery_target_id="C1")
-    assert ingress.operator_chat_id == "slack:U1"
+    assert ingress.operator_chat_id == "slack:C1:user:U1"
     assert ingress.reminder_chat_id == "slack:C1"
+    private = adapters.MessagingIngress(
+        channel="slack", user_id="U1", text="hi", delivery_target_id="D1", is_private=True)
+    assert private.operator_chat_id == "slack:U1"
 
     monkeypatch.setattr(adapters, "is_authorized_messaging_identity", lambda channel, user_id, settings: channel == "slack")
     assert adapters.require_authorized_ingress(ingress, NullionSettings()) is True
@@ -308,7 +338,7 @@ def test_decision_snapshot_and_fallbacks_are_appended(monkeypatch) -> None:
 
     monkeypatch.setattr(adapters, "save_messaging_chat_history", lambda ingress, reply: None)
 
-    reply = adapters.handle_messaging_ingress(Service(), adapters.MessagingIngress("telegram", "1", "do it"))
+    reply = adapters.handle_messaging_ingress(Service(), adapters.MessagingIngress("telegram", "1", "do it", is_private=True))
 
     assert reply.startswith("Base reply")
     assert "Approval pending" in reply
@@ -998,7 +1028,7 @@ def test_prepare_reply_for_platform_delivery_sanitizes_and_reports_missing_attac
     attachment = tmp_path / "report.txt"
     attachment.write_text("hello", encoding="utf-8")
     monkeypatch.setattr(adapters, "media_candidate_paths_from_text", lambda text: [attachment])
-    monkeypatch.setattr(adapters, "split_reply_for_platform_delivery", lambda text, principal_id=None: ("caption", (attachment,)))
+    monkeypatch.setattr(adapters, "split_reply_for_platform_delivery", lambda text, principal_id=None, own_files=(): ("caption", (attachment,)))
 
     delivery = adapters.prepare_reply_for_platform_delivery(
         "<b>caption</b> [file]",
@@ -1009,12 +1039,12 @@ def test_prepare_reply_for_platform_delivery_sanitizes_and_reports_missing_attac
     assert delivery.requires_attachment_delivery
     assert delivery.has_deliverable_attachments
 
-    monkeypatch.setattr(adapters, "split_reply_for_platform_delivery", lambda text, principal_id=None: ("caption", ()))
+    monkeypatch.setattr(adapters, "split_reply_for_platform_delivery", lambda text, principal_id=None, own_files=(): ("caption", ()))
     missing = adapters.prepare_reply_for_platform_delivery(
         "<b>caption</b> [file]",
         delivery_contract=adapters.DeliveryContract.attachment_required(source="test"),
     )
-    assert missing.text == "I couldn't attach the requested file."
+    assert missing.text == "caption\n\nI couldn't attach the requested file."
     assert missing.unavailable_attachment_count == 1
 
     assert adapters.prepare_reply_for_platform_delivery(None).text is None
@@ -1026,9 +1056,13 @@ def test_prepare_reply_for_platform_delivery_attaches_explicit_media_temp_file(t
 
     report = tmp_path / "cron-contract-report.json"
     report.write_text('{"status":"ready"}', encoding="utf-8")
+    from nullion.tools import ToolResult
+
+    made = [ToolResult("save", "terminal_exec", "completed", {"stdout": f"saved {report}", "local_files": [str(report)]})]
 
     delivery = adapters.prepare_reply_for_platform_delivery(
         f"⏰ **SCHEDULED TASK: Cron contract file-only**\n\nMEDIA:{report}",
+        tool_results=made,
         principal_id="telegram:contract-chat",
     )
 
@@ -1039,6 +1073,7 @@ def test_prepare_reply_for_platform_delivery_attaches_explicit_media_temp_file(t
 
     text_and_file = adapters.prepare_reply_for_platform_delivery(
         f"⏰ **SCHEDULED TASK: Cron contract text-and-file**\n\nStatus ready\nMEDIA:{report}",
+        tool_results=made,
         principal_id="telegram:contract-chat",
     )
     assert text_and_file.text == "**SCHEDULED TASK: Cron contract text-and-file**\n\nStatus ready"
@@ -1057,7 +1092,7 @@ def test_prepare_reply_for_platform_delivery_rejects_explicit_media_script(tmp_p
     )
 
     assert delivery.attachments == ()
-    assert delivery.text == "I couldn't attach the requested file."
+    assert delivery.text == "Helper script\n\nI couldn't attach the requested file."
     assert delivery.unavailable_attachment_count == 1
 
 
@@ -1072,7 +1107,7 @@ def test_prepare_reply_for_platform_delivery_confirms_large_attachment_batches(m
     monkeypatch.setattr(
         adapters,
         "split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Attached requested files.", attachments),
+        lambda text, principal_id=None, own_files=(): ("Attached requested files.", attachments),
     )
 
     delivery = adapters.prepare_reply_for_platform_delivery(
@@ -1099,7 +1134,7 @@ def test_prepare_reply_for_platform_delivery_confirms_oversized_attachment_befor
     monkeypatch.setattr(
         adapters,
         "split_reply_for_platform_delivery",
-        lambda text, principal_id=None: ("Attached requested file.", (attachment,)),
+        lambda text, principal_id=None, own_files=(): ("Attached requested file.", (attachment,)),
     )
 
     delivery = adapters.prepare_reply_for_platform_delivery(
@@ -1135,7 +1170,7 @@ def test_prepare_reply_for_platform_delivery_does_not_mark_contract_filtered_ext
     monkeypatch.setattr(
         adapters,
         "_is_deliverable_messaging_attachment",
-        lambda path, principal_id=None, allow_explicit_media_path=False: True,
+        lambda path, principal_id=None, own_files=frozenset(): True,
     )
 
     delivery = adapters.prepare_reply_for_platform_delivery(
@@ -1163,7 +1198,7 @@ def test_prepare_reply_for_platform_delivery_names_files_for_generic_package_cap
     monkeypatch.setattr(
         adapters,
         "_is_deliverable_messaging_attachment",
-        lambda path, principal_id=None, allow_explicit_media_path=False: True,
+        lambda path, principal_id=None, own_files=frozenset(): True,
     )
 
     delivery = adapters.prepare_reply_for_platform_delivery(
@@ -1192,7 +1227,7 @@ def test_prepare_reply_for_platform_delivery_names_file_for_single_generic_capti
     monkeypatch.setattr(
         adapters,
         "_is_deliverable_messaging_attachment",
-        lambda path, principal_id=None, allow_explicit_media_path=False: True,
+        lambda path, principal_id=None, own_files=frozenset(): True,
     )
 
     delivery = adapters.prepare_reply_for_platform_delivery(
@@ -1220,7 +1255,7 @@ def test_prepare_reply_for_platform_delivery_keeps_meaningful_filename_bullet(
     monkeypatch.setattr(
         adapters,
         "_is_deliverable_messaging_attachment",
-        lambda path, principal_id=None, allow_explicit_media_path=False: True,
+        lambda path, principal_id=None, own_files=frozenset(): True,
     )
 
     delivery = adapters.prepare_reply_for_platform_delivery(
@@ -1251,7 +1286,7 @@ def test_prepare_reply_for_platform_delivery_suppresses_unrequested_data_sidecar
     monkeypatch.setattr(
         adapters,
         "_is_deliverable_messaging_attachment",
-        lambda path, principal_id=None, allow_explicit_media_path=False: True,
+        lambda path, principal_id=None, own_files=frozenset(): True,
     )
 
     delivery = adapters.prepare_reply_for_platform_delivery(
@@ -1402,7 +1437,7 @@ def test_platform_delivery_hides_local_paths_in_attachment_captions(monkeypatch,
     monkeypatch.setattr(
         adapters,
         "split_reply_for_platform_delivery",
-        lambda text, principal_id=None: (
+        lambda text, principal_id=None, own_files=(): (
             "Found artifact: /Users/example/.nullion/workspaces/workspace_admin/artifacts/report.html",
             (attachment,),
         ),
@@ -1752,9 +1787,33 @@ async def test_execute_platform_reply_delivery_centralizes_attachment_success_an
 
     assert failure.ok is False
     assert failure.fallback_text_sent is True
-    assert sent_text[-1] == adapters.platform_delivery_failure_reply(delivery)
+    with pytest.raises(adapters.UnconfirmedDelivery) as delivery_failure:
+        failure.require_delivery_acknowledgement()
+    assert delivery_failure.value.status == 'failed'
+    assert delivery_failure.value.any_output_confirmed and delivery_failure.value.notice_sent
+    assert delivery_failure.value.confirmed_text is False
+    assert sent_text[-1] == delivery_failure.value.notice() == adapters.platform_delivery_failure_reply(delivery)
     assert recorded[-1].status == "failed"
     assert recorded[-1].error == "attachment_upload_failed"
+
+    async def lose_notice_acknowledgement(text: str) -> bool:
+        sent_text.append(text)
+        raise adapters.UnconfirmedDelivery()
+
+    uncertain = await adapters.execute_platform_reply_delivery(
+        "ignored",
+        channel="discord",
+        target_id="D1",
+        send_text=lose_notice_acknowledgement,
+        send_attachments=fail_attachments,
+    )
+
+    with pytest.raises(adapters.UnconfirmedDelivery) as notice_failure:
+        uncertain.require_delivery_acknowledgement()
+    assert notice_failure.value.notice_attempted and not notice_failure.value.notice_sent
+    assert notice_failure.value.unsent == (str(attachment),)
+    assert notice_failure.value.uncertain == ()
+    assert recorded[-1].status == "unknown" and recorded[-1].delivered_text is None
 
 
 @pytest.mark.asyncio

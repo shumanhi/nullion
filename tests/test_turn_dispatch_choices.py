@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
@@ -262,3 +262,241 @@ async def test_ambiguity_preserves_running_publication_and_includes_recent_reque
     assert not await parent.is_superseded()
     await question.finish()
     await parent.finish()
+
+
+@pytest.mark.parametrize("relationship", ["follow_up", "ambiguous"])
+@pytest.mark.parametrize("message", ["Continue", "続けて", "تابع"])
+@pytest.mark.parametrize("case,linked", [
+    ("read", True), ("not_executed", True), ("not_submitted", True), ("awaiting_approval", False), ("denied", True),
+    ("sent", False), ("uncertain_send", False), ("unknown_tool", False), ("earlier_send", False),
+    # It asked for a detail and kept its page open. That page was clicked and typed in, but the last press is held.
+    ("open_page", True), ("open_card", True), ("two_open_pages", False), ("open_page_done", False),
+    ("open_page_not_asked", False), ("open_page_not_newest", False),
+    ("two_requests", False), ("cancelled", False), ("revise", False), ("cancel_effect", False), ("no_effect", False),
+])
+def test_unnamed_continue_links_only_one_request_that_did_nothing(case, linked, message, relationship):
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.turn_dispatch_choices import continue_only_candidate
+
+    registry = ToolRegistry()
+    for name, effect in [("browser_read_pages", ToolSideEffectClass.READ), ("email_send", ToolSideEffectClass.ACCOUNT_WRITE)]:
+        registry.register(ToolSpec(name, name, ToolRiskLevel.LOW, effect, False, 2), lambda _: None)
+    send = {"tool_name": "email_send", "status": "completed", "output": {}}
+    rows = {"not_executed": {**send, "status": "failed", "output": {"executed": False}},
+            "not_submitted": {**send, "output": {"submitted": False}},
+            "awaiting_approval": {**send, "status": "approval_required"},
+            "denied": {**send, "status": "denied"},
+            "sent": send, "uncertain_send": {**send, "status": "failed"},
+            "unknown_tool": {**send, "tool_name": "unregistered"}}
+    store = RuntimeStore()
+    add_target(store, "a", "Earlier request")
+    add_target(store, "b", "Last request")
+    if case == "earlier_send":
+        store.add_conversation_turn(replace(store.get_conversation_turn("b"), parent_turn_id="a"))
+    for identity, results in [("a", [send]), ("b", [rows.get(
+            case, {"tool_name": "browser_read_pages", "status": "completed", "output": {}})])]:
+        store.add_conversation_event({"event_type": "conversation.chat_turn", "conversation_id": "chat:1",
+            "turn_id": identity, "assistant_reply": "Done.", "tool_results": results})
+    if "open_" in case:
+        store.add_conversation_event({"event_type": "conversation.chat_turn", "conversation_id": "chat:1",
+            "turn_id": "b", "assistant_reply": "Which name?", "tool_results": [send],
+            "response_fulfilled": case == "open_page_done", "needs_input": case != "open_page_not_asked",
+            "pending_request": {"browser_confirmation" if case == "open_card" else "browser_page": {"lease_id": "x"}}})
+    if case == "open_page_not_newest":
+        add_target(store, "c", "Newer request")
+    if case == "cancelled":
+        store.add_conversation_branch(replace(store.get_conversation_branch(store.get_conversation_turn("b").branch_id),
+                                              status=ConversationBranchStatus.CANCELLED))
+    effect = {"revise": "revise", "cancel_effect": "interrupt", "no_effect": None}.get(case, "continue")
+    class Model:
+        def create(self, **kwargs):
+            return {"content": [{"type": "text", "text": json.dumps({"relationship": relationship, "effect": effect,
+                "confidence": .9, "target_index": 0 if relationship == "follow_up" else None,
+                "target_is_explicit": False})}]}
+    ids = ("a", "b") if case in {"two_requests", "two_open_pages"} else ("b",)
+    asked = route_turn_dispatch_with_context(message, active_turn_ids=ids, active_turn_texts=ids, model_client=Model())
+    assert dispatch_choice_question(asked), "A running request must still ask"
+    decision = continue_only_candidate(asked, store, "chat:1", registry)
+    assert decision.dependency_turn_ids == (("b",) if linked else ())
+    assert bool(dispatch_choice_question(decision)) is not linked
+
+
+@pytest.mark.parametrize("case,linked", [
+    ("finished", True), ("first_sent", True), ("last_sent", False), ("continued_after_send", False),
+    ("first_unfinished", False), ("last_unfinished", False), ("first_suspended", False), ("unrelated", False),
+    ("later_step_beside_it", False), ("cancelled", False), ("revise", False), ("interrupt", False),
+    ("no_effect", True), ("new_result", True), ("no_effect_unrelated", False), ("unsure", False), ("unsure_no_effect", False),
+])
+def test_unclear_followup_takes_the_newest_step_of_one_finished_chain(case, linked):
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.turn_dispatch_choices import continue_only_candidate
+
+    registry = ToolRegistry()
+    for name, effect in [("browser_read_pages", ToolSideEffectClass.READ), ("email_send", ToolSideEffectClass.ACCOUNT_WRITE)]:
+        registry.register(ToolSpec(name, name, ToolRiskLevel.LOW, effect, False, 2), lambda _: None)
+    read, send = ({"tool_name": name, "status": "completed", "output": {}} for name in ("browser_read_pages", "email_send"))
+    store = RuntimeStore()
+    add_target(store, "first", "Read a page")
+    add_target(store, "last", "Ask about it")
+    parent = {"unrelated": None, "no_effect_unrelated": None, "later_step_beside_it": "earlier"}.get(case, "first")
+    if parent == "earlier":
+        # The first request went on after the question about its earlier step.
+        store.add_conversation_turn(replace(store.get_conversation_turn("first"), turn_id="earlier"))
+        store.add_conversation_turn(replace(store.get_conversation_turn("first"), parent_turn_id="earlier",
+                                            disposition=ConversationTurnDisposition.CONTINUE))
+    store.add_conversation_turn(replace(store.get_conversation_turn("last"), parent_turn_id=parent, disposition=(
+        ConversationTurnDisposition.INDEPENDENT if parent is None else ConversationTurnDisposition.CONTINUE
+        if case == "continued_after_send" else ConversationTurnDisposition.BACKGROUND_FOLLOW_UP)))
+    for identity in ("first", "last"):
+        sent = case == identity + "_sent" or (identity == "first" and case == "continued_after_send")
+        store.add_conversation_event({"event_type": "conversation.chat_turn", "conversation_id": "chat:1",
+            "turn_id": identity, "assistant_reply": "Done.", "tool_results": [send if sent else read],
+            "response_fulfilled": case != identity + "_unfinished",
+            **({"history_state": "suspended"} if case == identity + "_suspended" else {})})
+    if case == "cancelled":
+        store.add_conversation_branch(replace(store.get_conversation_branch("first"), status=ConversationBranchStatus.CANCELLED))
+
+    class Model:
+        def create(self, **kwargs):
+            return {"content": [{"type": "text", "text": json.dumps({"relationship": "ambiguous",
+                "effect": effect, "confidence": .4 if case.startswith("unsure") else .9})}]}
+
+    effect = (None if "no_effect" in case else {"revise": "revise", "interrupt": "interrupt",
+                                                "new_result": "background_follow_up"}.get(case, "continue"))
+    ids = ("last", "first")
+    asked = route_turn_dispatch_with_context("¿Y cuál es menor?", active_turn_ids=ids, active_turn_texts=ids, model_client=Model())
+    assert dispatch_choice_question(asked), "A running request must still ask"
+    decision = continue_only_candidate(asked, store, "chat:1", registry)
+    assert decision.dependency_turn_ids == (("last",) if linked else ())
+    assert bool(dispatch_choice_question(decision)) is not linked
+    if linked:
+        assert decision.disposition is ConversationTurnDisposition.BACKGROUND_FOLLOW_UP
+    else:
+        record_dispatch_choice(store, "chat:1", "menu", "¿Y cuál es menor?", decision)
+        row = store.list_recent_conversation_events("chat:1", event_type="conversation.dispatch_choice", limit=1)[-1]
+        assert (row["model_effect"], row["model_confidence"]) == (effect, .4 if case.startswith("unsure") else .9)
+
+
+@pytest.mark.parametrize("card", ["email", "limit"])
+@pytest.mark.parametrize("status,linked", [("pending", True), ("approved", False), ("denied", True)])
+def test_unnamed_continue_follows_the_card_of_a_paused_request(card, status, linked):
+    """Waiting: linked, and the caller shows the card. Allowed: it may be running now, so ask. Refused: safe to go on."""
+    from nullion.approvals import ApprovalStatus, create_approval_request
+    from nullion.suspended_turns import SuspendedTurn
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.turn_dispatch_choices import continue_only_candidate, open_card_id
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec("email_send", "Send", ToolRiskLevel.LOW, ToolSideEffectClass.ACCOUNT_WRITE, False, 2),
+                      lambda _: None)
+    store = RuntimeStore()
+    add_target(store, "paused", "Request")
+    approval = create_approval_request(requested_by="chat:1", action="use_tool", resource="email_send")
+    store.add_approval_request(approval)
+    rows = [{"tool_name": "email_send", "status": "approval_required", "output": {
+        "reason": "approval_required", "requires_approval": True, "approval_id": approval.approval_id}}]
+    if card == "limit":
+        rows = []
+        store.add_suspended_turn(SuspendedTurn(approval.approval_id, "chat:1", None, "/chat Request", None, None,
+            datetime.now(timezone.utc), resume_token={"conversation_turn_id": "paused"}))
+    store.add_conversation_event({"event_type": "conversation.chat_turn", "conversation_id": "chat:1", "turn_id": "paused",
+        "assistant_reply": f"Tool approval requested: {approval.approval_id}", "history_state": "suspended",
+        "response_fulfilled": False, "tool_results": rows})
+    store.add_approval_request(replace(approval, status=ApprovalStatus(status)))
+    # A message that only pointed to the card has a turn but no answer of its own.
+    store.add_conversation_turn(replace(store.get_conversation_turn("paused"), turn_id="pointer", parent_turn_id="paused"))
+    waiting = approval.approval_id if status == "pending" else None
+    assert open_card_id(store, "chat:1", "paused") == open_card_id(store, "chat:1", "pointer") == waiting
+    assert open_card_id(store, "chat:2", "paused") is None and open_card_id(store, "chat:1", None) is None
+    asked = TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL, reason="ambiguous_dispatch_target",
+        clarification_targets=(("paused", "Request"),), unnamed_continuation=True)
+    decision = continue_only_candidate(asked, store, "chat:1", registry)
+    assert decision.dependency_turn_ids == (("paused",) if linked else ())
+
+
+def test_only_an_allowed_request_that_still_runs_counts_as_running(tmp_path):
+    from types import SimpleNamespace
+    from nullion.approval_resume import approval_resume_running, claim_approval_resume, tracks_approval_resume
+    from nullion.approvals import ApprovalStatus, create_approval_request
+    from nullion.suspended_turns import SuspendedTurn
+
+    store, now = RuntimeStore(), datetime.now(timezone.utc)
+    runtime = SimpleNamespace(store=store, checkpoint_path=tmp_path / "runtime.db")
+    card = create_approval_request(requested_by="chat:1", action="use_tool", resource="email_send")
+    key = card.approval_id
+    paused = SuspendedTurn(key, "chat:1", None, "/chat Request", None, None, now)
+    store.add_suspended_turn(paused)
+    assert not approval_resume_running(store, card)
+    allowed = replace(card, status=ApprovalStatus.APPROVED, decided_at=now)
+    # Not started here yet, or running in the process of another chat app.
+    assert approval_resume_running(store, allowed)
+    assert not approval_resume_running(store, replace(allowed, decided_at=now - timedelta(minutes=11)))
+
+    @tracks_approval_resume
+    def resume(runtime, *, approval_id, tapped_again=False):
+        assert claim_approval_resume(runtime, approval_id) is not tapped_again
+        if not tapped_again:
+            resume(runtime, approval_id=approval_id, tapped_again=True)
+            assert approval_resume_running(store, allowed)
+            raise RuntimeError("the run broke")
+
+    with pytest.raises(RuntimeError):
+        resume(runtime, approval_id=key)
+    # A broken run must not make every later message wait for it.
+    assert not approval_resume_running(store, allowed) and not store.approval_resumes_running
+    # A delegated task goes on in the background after its resume returned.
+    store.add_suspended_turn(replace(paused, task_id="task-1"))
+    assert approval_resume_running(store, allowed)
+    store.remove_suspended_turn(key)
+    assert not approval_resume_running(store, allowed)
+    # The other process won this claim. A second press here says nothing about that run.
+    second = replace(allowed, approval_id="second")
+    store.add_suspended_turn(replace(paused, approval_id="second"))
+    other = SimpleNamespace(store=RuntimeStore(), checkpoint_path=runtime.checkpoint_path)
+    assert claim_approval_resume(other, "second")
+    tracks_approval_resume(lambda runtime: claim_approval_resume(runtime, "second"))(runtime)
+    assert approval_resume_running(store, second)
+
+
+@pytest.mark.parametrize("case,closed", [
+    ("new_card", True), ("acted", True), ("interrupt", True), ("answered_question", True), ("second_change", True),
+    ("text_only", False),
+    ("failed_action", False), ("stopped", False), ("question", False), ("not_verified", False), ("other_chat", False),
+    ("card_of_other_chat", False)])
+def test_old_cards_close_only_when_the_change_has_a_card_or_a_result(case, closed):
+    from nullion.approvals import create_approval_request
+    from nullion.conversation_runtime import ConversationTurnDisposition as Disposition
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.turn_dispatch_choices import replaced_card_ids
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec("email_send", "Send", ToolRiskLevel.LOW, ToolSideEffectClass.ACCOUNT_WRITE, False, 2),
+                      lambda _: None)
+    store = RuntimeStore()
+    add_target(store, "old", "Request", *(("chat:2",) if case == "other_chat" else ()))
+    conversation = store.get_conversation_turn("old").conversation_id
+    card = create_approval_request(requested_by=conversation, action="use_tool", resource="email_send")
+    store.add_approval_request(card)
+    store.add_conversation_event({"event_type": "conversation.chat_turn", "conversation_id": conversation, "turn_id": "old",
+        "assistant_reply": f"Tool approval requested: {card.approval_id}", "history_state": "suspended", "tool_results": []})
+    if case == "card_of_other_chat":
+        from nullion.suspended_turns import SuspendedTurn
+
+        store.add_suspended_turn(SuspendedTurn(card.approval_id, "chat:2", None, "/chat Other", None, None,
+                                               datetime.now(timezone.utc)))
+    disposition = {"interrupt": Disposition.INTERRUPT, "question": Disposition.BACKGROUND_FOLLOW_UP}.get(case, Disposition.REVISE)
+    turn = replace(store.get_conversation_turn("old"), turn_id="change", parent_turn_id="old",
+                   conversation_id="chat:1", disposition=disposition)
+    store.add_conversation_turn(turn)
+    if case == "answered_question":
+        # The change first asked something. The answer continues that change.
+        turn = replace(turn, turn_id="answer", parent_turn_id="change", disposition=Disposition.CONTINUE)
+        store.add_conversation_turn(turn)
+    if case == "second_change":
+        turn = replace(turn, turn_id="again", parent_turn_id="change")
+        store.add_conversation_turn(turn)
+    status = {"acted": "completed", "failed_action": "failed"}.get(case)
+    found = replaced_card_ids(store, turn, registry=registry, paused=case in {"new_card", "card_of_other_chat", "answered_question", "second_change", "question"},
+        tool_results=[ToolResult("1", "email_send", status, {})] if status else [],
+        succeeded=case != "stopped", fulfilled=False if case == "not_verified" else True)
+    assert found == ([card.approval_id] if closed else [])

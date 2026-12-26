@@ -7,6 +7,8 @@ from pathlib import Path
 import os
 
 from nullion.observation_replay import validated_observation_setup
+from nullion.cron_lookup import only_target
+from nullion.cron_changes import CHANGE_PERIOD_PROPERTIES, TRACKER_COLLECTION, inventory_changes, recorded_from
 from nullion.live_tracking import (
     LiveTrackerStore,
     DEFAULT_INTERVAL,
@@ -39,18 +41,75 @@ from nullion.tools import (
     _action_receipt,
 )
 
-TRACKING_CHOICE = (
-    "Should this be temporary live tracking or a recurring schedule?\n\n"
-    "1. Live tracking — frequent checks for new changes until an end time.\n"
-    "2. Recurring schedule — checks that continue on a regular schedule.\n"
-    "Reply with a number and how long or how often to check."
-)
-DURATION_CHOICE = (
-    "How long should I keep this live tracker running?\n\n"
-    "1. 30 minutes.\n2. 1 hour.\n3. 2 hours.\n"
-    "You can also give any other finite duration or a future end time with its time zone. It keeps checking for new results until that time."
-)
+def _browser_probe_hosts(job):
+    """Describe the admitted browser source without exposing paths or credentials."""
+    from nullion.search_coverage import public_source_url
 
+    steps = [*job.get("probe", ())]
+    for context in job.get("probe_contexts", ()):
+        if isinstance(context, dict):
+            steps.extend(context.get("observation_setup") or ())
+    hosts = {}
+    for step in steps:
+        if not isinstance(step, dict) or not str(step.get("tool_name")).startswith("browser_"):
+            continue
+        args = step.get("arguments") or {}
+        pages = args.get("pages") if step["tool_name"] == "browser_read_pages" else ()
+        for page in (args, *(pages or ())):
+            if isinstance(page, dict) and (parsed := public_source_url(page.get("url"))):
+                hosts[parsed.hostname] = None
+    return tuple(hosts)
+
+
+def _tracking_clarification(question: str, choices, footer: str = "") -> dict:
+    """Each choice pairs its label with the exact settings that picking it selects."""
+    from nullion.chat_text import render_tool_user_choice
+
+    output = {
+        "reason": "live_tracking_needs_details",
+        "result_kind": "user_choice_required",
+        "requires_user_choice": True,
+        "user_question": question,
+        "recovery_options": [{"number": index, "label": label} for index, (label, _) in enumerate(choices, 1)],
+        "choice_settings": [settings for _, settings in choices],
+        "choice_footer": footer,
+    }
+    reply = render_tool_user_choice(output)
+    return {**output, "clarification": reply, "message": reply}
+
+
+def tracking_mode_clarification() -> dict:
+    # A bare number must be a complete answer, so each label states its defaults.
+    return _tracking_clarification(
+        "Should this be temporary live tracking or a recurring schedule?",
+        (
+            ("Live tracking — checks every 5 minutes for the next 2 hours.",
+             {"tracking_mode": "live", "duration_seconds": 7200, "interval_seconds": 300}),
+            ("Recurring schedule — checks once a day until you turn it off.", {"tracking_mode": "recurring"}),
+        ),
+        "Reply with a number. You can add how long or how often to check.",
+    )
+
+
+def _duration_clarification(detail: str = "", *, creating: bool = True, kept=None) -> dict:
+    question = "How long should I keep this live tracker running?"
+    return _tracking_clarification(
+        f"{detail}\n\n{question}" if detail else question,
+        # A choice for a saved tracker must never plan a new one.
+        tuple((label, {"tracking_mode": "live", "duration_seconds": seconds, **(kept or {})} if creating else {})
+              for label, seconds in (("30 minutes.", 1800), ("1 hour.", 3600), ("2 hours.", 7200))),
+        "You can also give any other finite duration or a future end time with its time zone. "
+        "It keeps checking for new results until that time.",
+    )
+
+
+def _cadence_clarification(kept=None) -> dict:
+    return _tracking_clarification(
+        f"How often should I check? Live tracking supports {MIN_INTERVAL} to {MAX_INTERVAL} seconds.",
+        tuple((label, {"tracking_mode": "live", "interval_seconds": seconds, **(kept or {})}) for label, seconds in (
+            ("Every 15 seconds (default).", 15), ("Every 30 seconds.", 30), ("Every minute.", 60))),
+        "You can also choose another interval within that range.",
+    )
 
 
 def _deferred_execution_receipt(job, duration_seconds=None, accepted_at=None):
@@ -155,13 +214,15 @@ def _delete_tracker(invocation, store, workspace, registry):
     return failure("approval_required", review, requires_approval=True, approval_id=approval.approval_id)
 
 
-def clarification_reply(results):
+def pending_tracking_clarification(results):
     for result in reversed(list(results or ())):
-        if result.tool_name in {"create_live_tracker", "resume_live_tracker", "update_live_tracker"} and result.status == "completed":
+        if result.tool_name in {"create_live_tracker", "resume_live_tracker", "update_live_tracker", "create_cron"} and result.status == "completed":
             return None
         output = result.output if isinstance(result.output, dict) else {}
+        if result.tool_name == "request_tool_scope" and result.status == "completed" and output.get("tracking_question_deferred"):
+            return tracking_mode_clarification()
         if output.get("reason") == "live_tracking_needs_details":
-            return output.get("clarification") or DURATION_CHOICE
+            return output if output.get("clarification") else _duration_clarification()
     return None
 
 
@@ -269,6 +330,10 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                         "inventory_scope": {"scheduler_kind": "live_tracker", "coverage": "single_kind_only",
                             "include_finished": args.get("include_finished", True), "query": args.get("query")},
                         "trackers": jobs,
+                        **only_target([j for j in jobs if j["state"] in ("active", "blocked")], "id", "live tracker", "stop or pause"),
+                        "recent_changes": inventory_changes(
+                            TRACKER_COLLECTION, store.path, args, names="trackers",
+                            visible=lambda row: workspace in row["workspaces"]),
                         "message": (
                             "No live trackers."
                             if not jobs
@@ -291,7 +356,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                 duration = args.get('duration_seconds')
                 if duration is None and args.get('expires_at') is None and args.get('interval_seconds') is None and args.get('stop_after_match') is None and args.get('matcher') is None:
                     return ToolResult(invocation.invocation_id,invocation.tool_name,'failed',
-                        {'reason':'live_tracking_needs_details','clarification':DURATION_CHOICE},'Choose the new tracking window')
+                        _duration_clarification(creating=False),'Choose the new tracking window')
                 saved = store.get(ident, workspace)
                 if saved is None or saved['conversation_id'] != _conversation(invocation):
                     raise ValueError('Amend this tracker in its original chat')
@@ -339,8 +404,8 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                                     "3. Continue for 4 more hours.\n4. Keep it stopped.")
                         extra = {"extension_choice_id": offer["id"]}
                     else:
-                        question = DURATION_CHOICE
-                        extra = {}
+                        extra = _duration_clarification(creating=False)
+                        question = extra["clarification"]
                     return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
                         "reason": "live_tracking_needs_details", "clarification": question,
                         "tracker_id": ident, **extra,
@@ -372,15 +437,14 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                     ),
                 }
             else:
+                interval = args.get("interval_seconds")
+                kept = {"interval_seconds": interval} if type(interval) is int and MIN_INTERVAL <= interval <= MAX_INTERVAL else None
                 if args.get("duration_seconds") is None and args.get('expires_at') is None:
                     return ToolResult(
                         invocation.invocation_id,
                         invocation.tool_name,
                         "failed",
-                        {
-                            "reason": "live_tracking_needs_details",
-                            "clarification": DURATION_CHOICE,
-                        },
+                        _duration_clarification(kept=kept),
                         "A bounded tracking window is required",
                     )
                 duration = args.get("duration_seconds")
@@ -391,10 +455,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                         invocation.invocation_id,
                         invocation.tool_name,
                         "failed",
-                        {
-                            "reason": "live_tracking_needs_details",
-                            "clarification": DURATION_CHOICE,
-                        },
+                        _duration_clarification(kept=kept),
                         str(exc),
                     )
                 interval = args.get("interval_seconds", DEFAULT_INTERVAL)
@@ -403,12 +464,8 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                         invocation.invocation_id,
                         invocation.tool_name,
                         "failed",
-                        {
-                            "reason": "live_tracking_needs_details",
-                            "clarification": f"How often should I check? Live tracking supports {MIN_INTERVAL} to {MAX_INTERVAL} seconds.\n\n"
-                            "1. Every 15 seconds (default).\n2. Every 30 seconds.\n3. Every minute.\n"
-                            "You can also choose another interval within that range.",
-                        },
+                        _cadence_clarification({name: args[name] for name in ("duration_seconds", "expires_at")
+                                                if args.get(name) is not None}),
                         "A supported live check interval is required",
                     )
                 context = invocation.flow_context or {}
@@ -515,6 +572,10 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                     + ('Stopping after the first match.' if job.get('stop_after_match', True)
                        else 'I’ll keep checking for new changes until the end time.')
                 ) if job['state'] == 'active' else f"Live tracker “{job['name']}” is {job['state']}. No checks are running."
+                if job['state'] == 'active':
+                    hosts = _browser_probe_hosts(job)
+                    if hosts:
+                        summary += " Monitoring " + ", ".join(hosts) + "."
                 output = {
                     **public_tracker(job),
                     **({"deferred_execution": _deferred_execution_receipt(job, duration, job["created_at"])}
@@ -549,7 +610,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
         except (ValueError, KeyError, TypeError) as exc:
             if isinstance(exc, TrackingDeadlineError):
                 return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed',
-                    {'reason': 'live_tracking_needs_details', 'clarification': str(exc)+'\n\n'+DURATION_CHOICE}, str(exc))
+                    _duration_clarification(str(exc)), str(exc))
             context = invocation.flow_context or {}
             coverage_gaps = exc.validation.get("coverage_gaps", ()) if isinstance(exc, LiveTrackerPlanError) else ()
             failed_probes = [plan[gap["step"]] for gap in coverage_gaps]
@@ -686,6 +747,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                     "type": "string",
                     "description": "Optional tracker name or id filter.",
                 },
+                **CHANGE_PERIOD_PROPERTIES,
             },
         },
         "stop_live_tracker": {
@@ -735,8 +797,11 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
             "reuse its stored probe instead of creating a duplicate or preparing the source again. Request that scope when needed. "
             "Never claim a live tracker was created if its result is a clarification or failure."
         ),
-        "list_live_trackers": "List temporary live trackers, their deadlines, check frequency, current state and last check in this workspace. Distinct from recurring crons.",
-        "stop_live_tracker": "Stop the exact temporary live tracker identified by current conversation context or list_live_trackers. Does not delete recurring crons.",
+        "list_live_trackers": "List temporary live trackers, their deadlines, check frequency, current state and last check in this workspace. Distinct from recurring crons. "
+            "recent_changes lists the newest changes to trackers with their local time: created, edited, stopped, resumed and deleted, "
+            "made in any chat or in the app, and paused, ended or stopped after a match by Nullion itself. query does not filter it. "
+            "Set changes_since and changes_until for a certain period.",
+        "stop_live_tracker": "Stop one temporary live tracker by id, from current conversation context or list_live_trackers. When only one tracker is active, stop that one without asking which. Say which one was stopped. Does not delete recurring crons.",
         "delete_live_tracker": "Permanently remove one exact live tracker and cancel its future checks and alerts. Use list_live_trackers to resolve the target in the current workspace. Only use this when the user asks to remove the tracker permanently. Use stop_live_tracker for a tracker they may want to resume.",
         "update_live_tracker": "Amend an active or paused live tracker's alert condition (matcher), end time, cadence, or stop_after_match policy in its original chat. Read the saved matcher with list_live_trackers, then pass the complete revised matcher to change which updates qualify. Reuses its id, source and observation history; does not restart or extend the window for a condition-only update. A paused tracker stays paused. Set stop_after_match=false to keep alerting on new changes until the deadline, without per-alert continuation choices. Use duration_seconds for the full requested new window from acceptance, or expires_at for an exact future deadline; never both. Omitted fields keep their saved values. For finished trackers use resume_live_tracker.",
         "resume_live_tracker": "Continue a matched tracker for new results, or resume a blocked or stopped tracker after its source/access issue was resolved. Reuse the saved tracker rather than creating a duplicate. Previously found results are skipped. Without duration_seconds, preserves an unexpired deadline. For an expired tracker, reuse the saved setup with an explicit user-selected duration_seconds. If no duration is known, call this tool without it to offer numbered continuation choices; do not repeat the identical failed call.",
@@ -776,6 +841,6 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                     else ("list_live_trackers", "resume_live_tracker") if name == "update_live_tracker" else ()
                 ),
             ),
-            invoke,
+            invoke if name == "list_live_trackers" else recorded_from("chat", invoke),
         )
     return registry

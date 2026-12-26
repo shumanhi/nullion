@@ -40,6 +40,7 @@ def test_live_web_negotiated_output_keeps_goal_and_delivers_generated_png(live_w
     results = final_turn.get('tool_results') or []
     assert any(row.get('status') == 'completed' and row.get('tool_name') in
         {'image_render','image_generate','terminal_exec','local_exec'} for row in results), results
+    assert not any(row.get('tool_name') == 'file_write' for row in results), results
     assert final_turn.get('parent_turn_id') == second_turn['turn_id'], final_turn
     assert second_turn.get('parent_turn_id') == first_turn['turn_id'], second_turn
     assert not errors

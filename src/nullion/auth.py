@@ -5,12 +5,15 @@ Run: uv run nullion-auth   (from the project directory)
 """
 from __future__ import annotations
 
+from nullion.runtime_home import default_credentials_path as _default_credentials_path
+import base64
 import getpass
+import hashlib
 import http.server
 import argparse
 import contextlib
 import json
-import os
+import secrets
 import socket
 import sys
 import threading
@@ -31,13 +34,6 @@ from nullion.credential_store import (
     migrate_credentials_json_to_db,
     save_encrypted_credentials,
 )
-
-def _default_credentials_path() -> Path:
-    configured_home = os.environ.get("NULLION_HOME")
-    if configured_home and configured_home.strip():
-        return Path(configured_home).expanduser() / "credentials.json"
-    return Path.home() / ".nullion" / "credentials.json"
-
 
 CREDENTIALS_PATH = _default_credentials_path()
 _DEFAULT_CREDENTIALS_PATH = CREDENTIALS_PATH
@@ -82,14 +78,14 @@ _APIKEY_PROVIDERS = [
         "id": "gemini",
         "label": "Google Gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "default_model": "models/gemini-2.5-flash",
+        "default_model": "models/gemini-3.8-flash",
         "key_hint": "AIza...",
     },
     {
         "id": "openrouter",
         "label": "OpenRouter  (API key)",
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "openai/gpt-4o",
+        "default_model": "openai/gpt-5.5",
         "key_hint": "sk-or-v1-...",
     },
     {
@@ -104,7 +100,7 @@ _APIKEY_PROVIDERS = [
         "id": "groq",
         "label": "Groq",
         "base_url": "https://api.groq.com/openai/v1",
-        "default_model": "llama-3.3-70b-versatile",
+        "default_model": "openai/gpt-oss-120b",
         "key_hint": "gsk_...",
     },
     {
@@ -118,21 +114,21 @@ _APIKEY_PROVIDERS = [
         "id": "deepseek",
         "label": "DeepSeek",
         "base_url": "https://api.deepseek.com/v1",
-        "default_model": "deepseek-chat",
+        "default_model": "deepseek-flash",
         "key_hint": "sk-...",
     },
     {
         "id": "xai",
         "label": "xAI",
         "base_url": "https://api.x.ai/v1",
-        "default_model": "grok-4",
+        "default_model": "grok-4.7",
         "key_hint": "xai-...",
     },
     {
         "id": "together",
         "label": "Together AI",
         "base_url": "https://api.together.xyz/v1",
-        "default_model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "default_model": "zai-org/GLM-5.3",
         "key_hint": "...",
     },
     {
@@ -312,7 +308,15 @@ def _openrouter_oauth() -> str:
     """Browser OAuth for OpenRouter. Returns an API key."""
     port = _free_port()
     callback_url = f"http://localhost:{port}/callback"
-    auth_url = "https://openrouter.ai/auth?" + urllib.parse.urlencode({"callback_url": callback_url})
+    # OpenRouter requires PKCE. The verifier never appears in a URL.
+    code_verifier = secrets.token_urlsafe(32)
+    code_challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(code_verifier.encode()).digest()).rstrip(b"=").decode()
+    auth_url = "https://openrouter.ai/auth?" + urllib.parse.urlencode({
+        "callback_url": callback_url,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    })
 
     result: dict[str, Any] = {}
     event = threading.Event()
@@ -363,7 +367,9 @@ def _openrouter_oauth() -> str:
     print("  Exchanging code for API key…")
     req = urllib.request.Request(
         "https://openrouter.ai/api/v1/auth/keys",
-        data=json.dumps({"code": code}).encode(),
+        data=json.dumps({
+            "code": code, "code_verifier": code_verifier, "code_challenge_method": "S256",
+        }).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -444,7 +450,7 @@ def _auth_collect_credentials_node(state: _AuthCredentialWorkflowState) -> dict[
                 "provider": "openrouter",
                 "api_key": _openrouter_oauth(),
                 "base_url": "https://openrouter.ai/api/v1",
-                "model": "openai/gpt-4o",
+                "model": "openai/gpt-5.5",
             }
         }
     if provider.get("kind") == "oauth" and provider.get("id") == "codex":
@@ -513,6 +519,11 @@ def reauthenticate_codex_oauth() -> Path:
 
 def load_stored_credentials() -> dict[str, Any] | None:
     credentials_path = _credentials_path()
+    if not credentials_path.exists():
+        from nullion.runtime_config import _load_credentials
+
+        return _load_credentials(credentials_path) or None
+    # Existing installations prefer the encrypted row to an older JSON export.
     stored = load_encrypted_credentials(db_path=credentials_path.with_name("runtime.db"))
     if stored:
         return stored

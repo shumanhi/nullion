@@ -10,6 +10,9 @@ import sys
 from urllib.parse import urlparse, urlunparse
 from typing import Iterable
 
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import InvalidName, canonicalize_name
+
 
 @dataclass(frozen=True, slots=True)
 class CapabilityDependency:
@@ -115,10 +118,6 @@ _DEPENDENCY_CATALOG: tuple[CapabilityDependency, ...] = (
     ),
 )
 
-_PYPI_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_REQUIREMENT_RE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[A-Za-z0-9_,.-]+\])?(?:[<>=!~]=?[A-Za-z0-9*_.!+,-]+)?(?:,[<>=!~]=?[A-Za-z0-9*_.!+,-]+)*$"
-)
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,120}$")
 _GIT_SUBDIRECTORY_RE = re.compile(r"^[A-Za-z0-9._/-]{1,180}$")
 
@@ -246,8 +245,10 @@ def normalize_custom_dependency(
 ) -> CapabilityDependency:
     normalized_package = str(package or "").strip()
     normalized_requirement = str(requirement or normalized_package).strip()
-    if not _PYPI_PACKAGE_RE.fullmatch(normalized_package):
-        raise ValueError("Package must be a PyPI package name, not a path, URL, or shell command.")
+    try:
+        package_key = canonicalize_name(normalized_package, validate=True)
+    except InvalidName:
+        raise ValueError("Package must be a PyPI package name, not a path, URL, or shell command.") from None
     normalized_github_url = str(github_url or "").strip()
     normalized_ref = str(git_ref or "").strip()
     normalized_subdirectory = str(subdirectory or "").strip().strip("/")
@@ -259,10 +260,14 @@ def normalize_custom_dependency(
             subdirectory=normalized_subdirectory,
         )
     else:
-        if not _REQUIREMENT_RE.fullmatch(normalized_requirement):
+        try:
+            parsed_requirement = Requirement(normalized_requirement)
+        except InvalidRequirement:
+            raise ValueError("Requirement must be a PyPI requirement such as package, package>=1, or package>=1,<2.") from None
+        if (parsed_requirement.url is not None or parsed_requirement.marker is not None
+                or not re.fullmatch(r"[A-Za-z0-9_.\[\]<>=!~*+, -]+", normalized_requirement)):
             raise ValueError("Requirement must be a PyPI requirement such as package, package>=1, or package>=1,<2.")
-        requirement_package = re.split(r"[\[<>=!~,]", normalized_requirement, maxsplit=1)[0].strip()
-        if requirement_package.lower().replace("_", "-") != normalized_package.lower().replace("_", "-"):
+        if canonicalize_name(parsed_requirement.name) != package_key:
             raise ValueError("Requirement package must match the package name.")
     normalized_import = str(import_name or normalized_package.replace("-", "_")).strip()
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", normalized_import):

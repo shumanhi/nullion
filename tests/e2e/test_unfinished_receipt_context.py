@@ -13,7 +13,7 @@ from tests.workflow_provider_protocol import workflow_provider_reply
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker product boundary')
 
 
-@pytest.mark.parametrize('legacy_broken_root',[False,True,'completed'])
+@pytest.mark.parametrize('legacy_broken_root',[False,True,'completed','sent'])
 @pytest.mark.parametrize('followup',['Continue','Continúa','続けて',
     'Continúa con el borrador, sin enviarlo. Incluye el número de pedido y todas las salsas que faltaron.'])
 def test_failed_notification_keeps_receipt_and_resolution_without_reasking(tmp_path,monkeypatch,legacy_broken_root,followup):
@@ -39,10 +39,11 @@ def test_failed_notification_keeps_receipt_and_resolution_without_reasking(tmp_p
                 relations.append(kw)
                 if not self.recovering:time.sleep(1.7)
                 body=json.dumps(kw['messages'],ensure_ascii=False)
-                if legacy_broken_root != 'completed':
+                if legacy_broken_root not in ('completed','sent'):
                     assert 'unfinished' in body
                 return text(json.dumps({'relationship':'follow_up','effect':'continue','confidence':1,
-                    'target_index':0,'target_is_explicit':False}))
+                    # Only the full sentence says which request it means.
+                    'target_index':0,'target_is_explicit':len(followup.split())>1}))
             if 'Workflow action preflight.' in system:
                 packet=json.loads(kw['messages'][0]['content'][0]['text']);reviews.append(packet)
                 context=json.dumps(packet['request_context'],ensure_ascii=False)
@@ -77,11 +78,12 @@ def test_failed_notification_keeps_receipt_and_resolution_without_reasking(tmp_p
     _remember_chat_turn(runtime,chat_id='123',conversation_turn_id=resolution.turn_id,
         user_message=resolution.user_message,
         assistant_reply=('The draft for management is ready; nothing has been submitted.'
-            if legacy_broken_root == 'completed' else 'The selected action did not execute.'),
-        response_fulfilled=legacy_broken_root == 'completed',
+            if legacy_broken_root in ('completed','sent') else 'The selected action did not execute.'),
+        response_fulfilled=legacy_broken_root in ('completed','sent'),
         tool_results=([ToolResult('prepared', 'browser_run_task', 'completed', {
-            'draft': 'Order 05B33: eleven sauces were missing.', 'submitted': False})]
-            if legacy_broken_root == 'completed' else [ToolResult('rejected','prepare_notice','failed',{
+            'draft': 'Order 05B33: eleven sauces were missing.', 'submitted': False}),
+            *([ToolResult('sent','email_send','completed',{'message_id':'m1'})] if legacy_broken_root == 'sent' else [])]
+            if legacy_broken_root in ('completed','sent') else [ToolResult('rejected','prepare_notice','failed',{
                 'reason':'request_plan_conflict','executed':False,'review_decision':'revise'})]))
     parent=resolution.turn_id
     if legacy_broken_root is True:
@@ -102,6 +104,10 @@ def test_failed_notification_keeps_receipt_and_resolution_without_reasking(tmp_p
             sent.append(value);return SimpleNamespace(message_id=881+len(sent))
     Message.text=followup;Message.chat.send_action=lambda **kw:asyncio.sleep(0)
     asyncio.run(service.on_message(SimpleNamespace(update_id=880,message=Message()),SimpleNamespace(bot=None)))
+    if legacy_broken_root == 'sent' and len(followup.split())==1:
+        # The email already went out, so a bare "continue" asks and runs nothing.
+        assert not prepared and relations and any('1. ' in value and '2. ' in value for value in sent),sent
+        return
     assert len(prepared)==1 and not reviews and relations,sent
     assert any('all eleven sauces' in value and '1. Approve' in value for value in sent),sent
     turns=[e for e in runtime.store.list_conversation_events(cid) if e.get('event_type')=='conversation.chat_turn']

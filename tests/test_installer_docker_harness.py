@@ -204,8 +204,9 @@ def test_docker_harnesses_copy_worktrees_without_host_git_metadata() -> None:
 def test_app_pre_push_uses_container_isolated_home() -> None:
     hook = (ROOT / '.githooks/pre-push').read_text()
     compose = (ROOT / 'docker-compose.e2e.yml').read_text()
-    assert 'scripts/test-docker.sh' in hook
-    assert 'scripts/e2e-docker.sh' in hook
+    assert 'scripts/test-affected.sh" --all' in hook
+    assert 'scripts/full_run_receipt.py' in (ROOT / 'scripts/test-affected.sh').read_text()
+    assert 'scripts/e2e-docker.sh' in (ROOT / 'scripts/full_run_receipt.py').read_text()
     assert 'HOME: /tmp/nullion-home' in compose
     assert 'NULLION_HOME: /tmp/nullion-home/.nullion' in compose
     assert 'NULLION_ENV_FILE: /tmp/nullion-home/.nullion/.env' in compose
@@ -236,9 +237,10 @@ def test_macos_installer_harness_runs_real_shell_installer_without_docker() -> N
     assert "Nullion web service did not become healthy after installer smoke launch." in script
     assert "nullion-tray\" --help" in script
     assert "assert_update_rollback_smoke" in script
-    assert '"$HOME/.nullion/venv/bin/nullion" update --hash' in script
+    assert 'run_update(update_channel="hash")' in script
     assert "broken update target" in script
-    assert "Rolled back to previous version automatically|Rollback successful" in script
+    assert "not result.success and result.rolled_back" in script
+    assert '[[ "$after_commit" != "$healthy_commit" ]]' in script
     assert "git_commit.txt" in script
     assert '"$HOME/.nullion/venv/bin/nullion" uninstall --yes' in script
     assert '"$HOME/.nullion/webview.pid"' in script
@@ -259,9 +261,11 @@ def test_installer_smokes_cover_update_rollback_on_each_os() -> None:
     assert "WinError 32|\\.deleteme|process cannot access the file" in windows
     assert "assert_update_rollback_smoke" in macos
     assert '"$HOME/.nullion/venv/bin/nullion" uninstall --yes' in macos
+    assert 'run_update(update_channel="hash")' in macos
+    for script in (linux, windows):
+        assert "update --hash" in script
     for script in (linux, windows, macos):
         assert "NULLION_SRC_DIR" in script
-        assert "update --hash" in script
         assert "broken update target" in script
         assert "git_commit.txt" in script
 

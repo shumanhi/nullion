@@ -198,7 +198,7 @@ def test_account_source_discovery_asks_before_reading_vague_account_source_e2e(m
             visible = {str(tool.get("name") or "") for tool in (kwargs.get("tools") or ())}
             self.tool_sets.append(visible)
             if len(self.tool_sets) == 1:
-                assert visible == {"request_tool_scope"}
+                assert visible - {"PresentUserChoices"} == {"request_tool_scope"}
                 return {
                     "stop_reason": "tool_use",
                     "content": [
@@ -247,10 +247,13 @@ def test_account_source_discovery_asks_before_reading_vague_account_source_e2e(m
     assert "request_tool_scope" in model.tool_sets[0]
 
 
-def test_account_source_selection_overrides_unhelpful_scope_reply_e2e(monkeypatch) -> None:
+def test_account_source_selection_overrides_unhelpful_scope_reply_e2e(tmp_path, monkeypatch) -> None:
     from nullion import turn_context_policy
     from nullion.agent_orchestrator import AgentOrchestrator
-    from nullion.chat_backend import generate_chat_reply
+    from fastapi.testclient import TestClient
+    from nullion.turn_dispatch_choices import selected_conversation_option
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
     from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
     monkeypatch.setattr(
@@ -301,7 +304,8 @@ def test_account_source_selection_overrides_unhelpful_scope_reply_e2e(monkeypatc
             visible = {str(tool.get("name") or "") for tool in (kwargs.get("tools") or ())}
             self.tool_sets.append(visible)
             if len(self.tool_sets) == 1:
-                assert visible == {"request_tool_scope"}
+                assert "request_tool_scope" in visible
+                assert not visible.intersection({"connector_request", "email_search", "email_read", "calendar_list"})
                 return {
                     "stop_reason": "tool_use",
                     "content": [
@@ -319,13 +323,17 @@ def test_account_source_selection_overrides_unhelpful_scope_reply_e2e(monkeypatc
             }
 
     model = BadScopeReplyModel()
-    reply = generate_chat_reply(
-        message="verificar estado externo",
-        live_tool_registry=registry,
-        agent_orchestrator=AgentOrchestrator(model_client=model),
-        conversation_id="web:e2e-account-source-selection-bad-reply",
-        principal_id="web:e2e-account-source-selection-bad-reply",
-    )
+    runtime = isolate(tmp_path, monkeypatch)
+    conversation = "web:e2e-account-source-selection-bad-reply"
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+        response = client.post("/api/chat", json={"conversation_id": conversation, "text": "verificar estado externo"})
+        assert response.status_code == 200, response.text
+        reply = response.json()["text"]
+    turn = runtime.store.latest_conversation_event_after_reset(conversation, "conversation.chat_turn")
+    assert turn["numbered_choices"][:2] == ["Example connector: Email records", "Example connector: Calendar records"]
+    decision = selected_conversation_option(runtime.store, conversation, "２")
+    assert decision.dependency_turn_ids == (turn["turn_id"],)
+
 
     assert "please choose which authorized source" in reply
     assert "1. Example connector: Email records" in reply
@@ -436,7 +444,7 @@ def test_generic_gateway_skill_pack_context_exposes_connector_path_e2e(tmp_path,
                 assert "Associated connector skill context:" in context
                 assert "active_app_ids=[example-drive]" in context
                 assert "Builder can create or save a reusable skill or connector workflow" in context
-                assert visible == {"request_tool_scope"}
+                assert visible - {"PresentUserChoices"} == {"request_tool_scope"}
                 return {
                     "stop_reason": "tool_use",
                     "content": [{
@@ -568,7 +576,7 @@ def test_account_tool_answer_is_not_replaced_by_generic_message_list_e2e(monkeyp
             visible = {str(tool.get("name") or "") for tool in (kwargs.get("tools") or ())}
             self.tool_sets.append(visible)
             if len(self.tool_sets) == 1:
-                assert visible == {"request_tool_scope"}
+                assert visible - {"PresentUserChoices"} == {"request_tool_scope"}
                 return {
                     "stop_reason": "tool_use",
                     "content": [{
@@ -1119,9 +1127,11 @@ def test_active_revision_supersedes_only_selected_parallel_target() -> None:
     asyncio.run(scenario())
 
 
-def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("new_goal", [False, True], ids=["continue", "related-new-goal"])
+def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_path, monkeypatch, new_goal) -> None:
     from nullion import chat_operator
     from nullion.config import load_settings
+    from nullion.connections import workspace_id_for_principal
     from nullion.conversation_runtime import ConversationTurnDisposition
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
@@ -1149,9 +1159,22 @@ def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_pa
         turn_id="turn-cron",
     )
 
+    runtime.store.add_conversation_event({
+        "event_type": "conversation.chat_turn", "conversation_id": "telegram:100001",
+        "workspace_id": workspace_id_for_principal("telegram:100001"),
+        "turn_id": email_turn.turn.turn_id, "user_message": email_turn.turn.user_message,
+        "assistant_reply": "請求書関連のメールが届きました。",
+        "response_fulfilled": False,
+        "tool_results": [{"tool_name": "request_tool_scope", "output": {"request_outcomes":
+            {"version": 1, "outcomes": [{"id": "old_status", "description": "Confirm the earlier status",
+                                        "kind": "fact", "status": "pending", "required": True}]}}}],
+    })
+    disposition = (ConversationTurnDisposition.BACKGROUND_FOLLOW_UP if new_goal
+                   else ConversationTurnDisposition.CONTINUE)
+    message = "Et les autres fournisseurs ?" if new_goal else "Rien de critique alors ?"
     reply = chat_operator._render_chat_turn(
         runtime,
-        message="/chat Rien de critique alors ?",
+        message="/chat " + message,
         chat_id="100001",
         settings=settings,
         request_id="telegram-update:follow-up",
@@ -1162,8 +1185,8 @@ def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_pa
         turn_dispatch_decision=TurnDispatchDecision(
             policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE,
             dependency_turn_ids=("telegram-update:email",),
-            disposition=ConversationTurnDisposition.CONTINUE,
-            reason="model_structured_follow_up",
+            disposition=disposition,
+            reason=("model_structured_background_follow_up" if new_goal else "model_structured_follow_up"),
             target_active_turn_index=0,
         ),
     )
@@ -1172,9 +1195,19 @@ def test_messaging_platform_dispatch_decision_reaches_runtime_persistence(tmp_pa
     assert reply == "Follow-up attached to selected active turn."
     assert follow_up_turn is not None
     assert follow_up_turn.parent_turn_id == email_turn.turn.turn_id
-    assert follow_up_turn.branch_id == email_turn.turn.branch_id
+    assert (follow_up_turn.branch_id == email_turn.turn.branch_id) is (not new_goal)
+    assert runtime.store.get_conversation_branch(email_turn.turn.branch_id).status.value == "active"
     assert follow_up_turn.branch_id != cron_turn.turn.branch_id
-    assert orchestrator.calls[-1]["user_message"] == "Rien de critique alors ?"
+    assert follow_up_turn.disposition is disposition
+    assert orchestrator.calls[-1]["user_message"] == message
+    selected = orchestrator.calls[-1]["tool_flow_context"]["selected_request_context"]
+    assert selected["turns"][-1]["assistant"] == "請求書関連のメールが届きました。"
+    if new_goal:
+        assert selected["original_request"] == message
+        assert "required_outcomes" not in selected and selected["turns"][-1]["context_only"] is True
+    else:
+        assert selected["original_request"] == email_turn.turn.user_message
+        assert [row["id"] for row in selected["required_outcomes"]] == ["old_status"]
 
 
 def test_completed_messaging_turn_follow_up_uses_structured_recent_context(tmp_path, monkeypatch) -> None:
@@ -1328,6 +1361,7 @@ def test_completed_messaging_turn_follow_up_keeps_full_context_across_a_third_me
                                     "effect": "continue",
                                     "confidence": 0.98,
                                     "target_index": 0,
+                                    "target_is_explicit": True,
                                 }
                             ),
                         }

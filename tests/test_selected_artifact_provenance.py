@@ -52,7 +52,7 @@ def test_native_inspection_cannot_invalidate_media_but_overwrite_can(tmp_path,ex
     producer.output.update({'source_image_paths':[str(image)],'embedded_image_count':1})
     collector=ToolResult('collect','browser_image_collect','completed',{'image_paths':[str(image)]})
     read=_build_file_read_handler(allowed_roots=[tmp_path],include_principal_workspace=False)(
-        ToolInvocation('inspect','file_read','user:fixture',{'path':str(path)}))
+        ToolInvocation('inspect','file_read','user:admin',{'path':str(path)}))
     assert read.status=='completed',read.error
     assert not artifact_plain_replacement_artifact_paths([collector,producer,read])
     overwrite=generated(path,'overwrite')

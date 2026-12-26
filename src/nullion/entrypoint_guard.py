@@ -6,10 +6,12 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import sys
-import time
 import warnings
 from collections.abc import Callable
 from typing import TypeVar
+
+from portalocker import Lock
+from portalocker.exceptions import LockException
 
 
 T = TypeVar("T")
@@ -53,77 +55,37 @@ class SingleInstanceLock:
         self.lock_dir = Path(lock_dir).expanduser() if lock_dir is not None else _nullion_home() / "locks"
         self.wait_seconds = max(wait_seconds, 0.0)
         self.path = self.lock_dir / f"{self.name}.lock"
-        self._file = None
+        self._lock: Lock | None = None
 
     def acquire(self) -> bool:
+        if self._lock is not None:
+            return False
         self.lock_dir.mkdir(parents=True, exist_ok=True)
-        handle = self.path.open("a+", encoding="utf-8")
-        deadline = time.monotonic() + self.wait_seconds
-        while True:
-            if self._try_lock(handle):
-                self._file = handle
-                self._write_metadata()
-                return True
-            if time.monotonic() >= deadline:
-                handle.close()
-                return False
-            time.sleep(0.1)
+        lock = Lock(self.path, mode="a+", encoding="utf-8",
+                    timeout=self.wait_seconds, check_interval=0.1)
+        try:
+            handle = lock.acquire()
+        except LockException:
+            return False
+        try:
+            self._write_metadata(handle)
+        except BaseException:
+            lock.release()
+            raise
+        self._lock = lock
+        return True
 
     def release(self) -> None:
-        handle = self._file
-        self._file = None
-        if handle is None:
-            return
-        try:
-            self._unlock(handle)
-        finally:
-            handle.close()
+        lock, self._lock = self._lock, None
+        if lock is not None:
+            lock.release()
 
-    def _try_lock(self, handle) -> bool:
-        if os.name == "nt":
-            import msvcrt
-
-            try:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                return True
-            except OSError:
-                return False
-
-        import fcntl
-
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except OSError:
-            return False
-
-    def _unlock(self, handle) -> None:
-        if os.name == "nt":
-            import msvcrt
-
-            try:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-            return
-
-        import fcntl
-
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-
-    def _write_metadata(self) -> None:
-        if self._file is None:
-            return
-        self._file.seek(0)
-        self._file.truncate()
-        self._file.write(f"pid={os.getpid()}\n")
-        self._file.write(f"name={self.name}\n")
-        self._file.flush()
+    def _write_metadata(self, handle) -> None:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"pid={os.getpid()}\n")
+        handle.write(f"name={self.name}\n")
+        handle.flush()
 
 
 @contextmanager

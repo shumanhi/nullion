@@ -1,9 +1,7 @@
-from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from nullion.agent_orchestrator import _completion_review_required
+from nullion.producer_completion import without_quality_review
 from nullion.tools import ToolResult
 from nullion.workflow_reasoning import WORKFLOW_REASONING_INSTRUCTION, outcome_binding
 
@@ -12,16 +10,11 @@ from nullion.workflow_reasoning import WORKFLOW_REASONING_INSTRUCTION, outcome_b
 @pytest.mark.parametrize('status', ['completed', 'failed', 'denied'])
 def test_every_tool_workflow_keeps_quality_review_disabled(family, status):
     result = ToolResult('e1', family, status, {'value': 7})
-    assert not _completion_review_required({}, tool_results=[result])
-
-
-def test_plain_text_does_not_add_an_independent_review():
-    assert not _completion_review_required({}, tool_results=[])
-
-
-def test_old_review_budget_never_reopens_an_independent_grader():
-    assert not _completion_review_required({'completion_review_count': 99},
-        tool_results=[ToolResult('e', 'sensor', 'completed', {'value': 7})])
+    state = without_quality_review({'tool_results': [result], 'completion_review_count': 99,
+        'completion_recovery_pending': True, 'outcome_review_cache': {'stale': True}})
+    assert state['tool_results'] == [result]
+    assert not state['outcome_review_cache'] and not state['completion_recovery_pending']
+    assert state['completion_review_count'] == 0
 
 
 def test_review_binding_changes_with_request_context_evidence_and_file(tmp_path):
@@ -56,28 +49,11 @@ def test_plain_direct_and_backend_calls_share_reasoning_contract():
     assert WORKFLOW_REASONING_INSTRUCTION in _build_system_prompt()
 
 
-@pytest.mark.parametrize('change', ['file', 'tool', 'output'])
-def test_review_cannot_cache_proof_for_evidence_that_changed_during_the_call(tmp_path,monkeypatch,change):
-    import os
+def test_retired_review_cannot_run_or_cache_stale_evidence():
     import nullion.agent_orchestrator as module
-    from nullion.tools import ToolRegistry
-    path=tmp_path/'result.txt';path.write_text('one');stamp=path.stat()
-    result=ToolResult('read','opaque_read','completed',{'value':7})
-    state={'user_message':'指定した値を確認。','tool_registry':ToolRegistry()}
-    def review(*args,**kwargs):
-        # A provider boundary can overlap a real writer. Preserve timestamps
-        # and size to prove the binding follows bytes, not just metadata.
-        if change=='file':
-            path.write_text('two');os.utime(path,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
-        elif change=='tool':result.tool_name='different_reader'
-        else:result.output={'value':8}
-        return module._CompletionReviewDecision('complete',execution_satisfied=True)
-    monkeypatch.setattr(module,'_perform_completion_review',review)
-    decision=module._review_risky_agent_completion(state,final_text='値は7です。',
-        tool_results=[result],artifacts=[str(path)],force=True)
-    assert decision is None
-    assert path.read_text() == 'one' and result.output == {'value':7}
-    assert not state.get('outcome_review_cache')
+
+    assert not hasattr(module, "_review_risky_agent_completion")
+    assert not hasattr(module, "_perform_completion_review")
 
 
 def test_prepared_answer_accepts_legacy_receipts_without_losing_tool_or_recovery_identity():
@@ -91,18 +67,17 @@ def test_prepared_answer_accepts_legacy_receipts_without_losing_tool_or_recovery
 
 
 def test_action_receipt_optional_ids_are_not_empty_source_evidence():
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
     from nullion.tools import _action_receipt
     receipt = _action_receipt(action='updated', object_type='resource', summary='Updated the selected resource.')
-    result = ToolResult('a', 'resource_write', 'completed', {'action_receipt': receipt})
-    assert _completion_review_evidence_result_is_positive(result)
-    for invalid in ({'items': []}, {'status': 'failed'}, {'verified': False}, {'error': 'source rejected'}):
-        result.output = {'action_receipt': receipt, **invalid}
-        assert not _completion_review_evidence_result_is_positive(result)
+    from nullion.workflow_reasoning import structured_action_receipt
+    assert structured_action_receipt(receipt)
+    for key in ('type', 'action', 'object_type', 'summary'):
+        assert not structured_action_receipt({k:v for k,v in receipt.items() if k != key})
+        assert not structured_action_receipt({**receipt,key:None})
 
 
 def test_review_retains_loaded_profile_and_selected_reply_context():
-    from nullion.agent_orchestrator import _completion_review_request_context
+    from nullion.agent_turn.reports import _completion_review_request_context
     state = {'tool_flow_context': {'known_user_context': 'Home city: Example City. Ask before sending messages.',
         'request_context': {'quoted_message': {'platform': 'web', 'reply_to_text': 'Use the selected departure.'}}}}
     packet = _completion_review_request_context(state)
@@ -133,7 +108,6 @@ def test_action_review_context_is_scoped_and_read_tools_do_not_enter_it():
 @pytest.mark.asyncio
 async def test_summary_critique_cannot_restart_completed_child_or_suppress_file(tmp_path, monkeypatch):
     import json
-    from nullion.agent_orchestrator import TurnResult
     from nullion.result_aggregator import ResultAggregator, GroupState
     from nullion.task_queue import TaskGroup, TaskRecord, TaskRegistry, TaskResult, TaskStatus, TaskPriority
     draft = tmp_path/'draft.html'
@@ -146,51 +120,23 @@ async def test_summary_critique_cannot_restart_completed_child_or_suppress_file(
             return {'content': [{'type': 'text', 'text': json.dumps({'status': 'partial', 'answer': 'The unit is missing.',
                 'evaluated_task_ids': ['t'], 'missing_outcomes': ['Report the unit.'],
                 'assistance_plan':{'kind':'execution_improvement','task_ids':['t'],'tool_names':['source_read']}})}]}
-    async def recover(*args):
-        return TurnResult('reviewed', 'The unit source is unavailable.', artifacts=[], response_fulfilled=False)
     wire = []
     async def deliver(_conversation, value, **kw):
         wire.append((value, kw))
         return True
     registry = TaskRegistry(); await registry.add_group(group)
     aggregator = ResultAggregator(deliver_fn=deliver, task_registry=registry, model_client=Provider(),
-        outbox_path=tmp_path/'outbox.db', recover_outcome=recover)
+        outbox_path=tmp_path/'outbox.db')
     await aggregator._on_group_complete(GroupState('g', 'web:g', group.original_message), group)
     assert any(kw.get('is_artifact') for _, kw in wire)
     assert aggregator._outbox.get('g')['artifacts'] == [str(draft)]
     assert aggregator._outbox.get('g')['work_complete'] is True
-
-
-@pytest.mark.asyncio
-async def test_group_repair_without_owned_child_receipts_cannot_replay_writes():
-    from nullion.agent_orchestrator import AgentOrchestrator
-    from nullion.task_queue import TaskGroup, TaskRecord, TaskResult, TaskStatus, TaskPriority
-    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
-    registry = ToolRegistry()
-    registry.register(ToolSpec('change', 'Change resource', ToolRiskLevel.LOW, ToolSideEffectClass.ACCOUNT_WRITE,
-        False, 2), lambda invocation: pytest.fail('A completed write must not be replayed without its receipts'))
-    task = TaskRecord('t', 'g', 'web:g', 'web:g', 'Change', 'Apply change', TaskStatus.COMPLETE,
-        TaskPriority.NORMAL, ['change'], [], result=TaskResult('t', 'success', 'Changed.'))
-    group = TaskGroup('g', 'web:g', 'Change and report status', tasks=[task])
-    group.planner_metadata['outcome_assistance_plan']={'kind':'execution_improvement','task_ids':['t'],'tool_names':['change']}
-    runner = AgentOrchestrator(model_client=None)
-    runner._group_execution_contexts = {'g': (registry, None, None)}
-    assert await runner._recover_group_outcome(group, 'The status is missing.', []) is None
-
-
-@pytest.mark.parametrize('wrapper', ['record', 'message', 'data'])
-def test_complete_record_envelopes_are_evidence_without_flattening_source_fields(wrapper):
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    output = {wrapper: {'id': 'record-1', 'body': 'Requested value: 7.', 'status': 'failed'}}
-    # A failed business transaction is a source fact, not a failed read.
-    assert _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque_adapter', 'completed', output))
-    assert not _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque_adapter', 'failed', output))
-    assert not _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque_adapter', 'completed',
-        {**output, 'verified': False}))
+    assert task.status == TaskStatus.COMPLETE and task.result.artifacts == [str(draft)]
+    assert not group.planner_metadata.get('outcome_recovery_attempted')
 
 
 def test_temporary_completion_focus_retains_permitted_scope_discovery():
-    from nullion.agent_orchestrator import _focus_tools_for_completion_recovery
+    from nullion.agent_turn.recovery import _focus_tools_for_completion_recovery
     from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
     registry = ToolRegistry()
     for name in ['source_read', 'request_tool_scope', 'unrelated_write']:
@@ -198,31 +144,6 @@ def test_temporary_completion_focus_retains_permitted_scope_discovery():
     focused = _focus_tools_for_completion_recovery(registry, ['source_read'])
     assert {row['name'] for row in focused.list_tool_definitions()} == {'source_read', 'request_tool_scope'}
     assert {row['name'] for row in _focus_tools_for_completion_recovery(focused, ['source_read']).list_tool_definitions()} == {'source_read', 'request_tool_scope'}
-
-
-@pytest.mark.parametrize('output', [{'count': 7}, {'json': {'files': [{'id': 'a', 'name': 'Lease.pdf'}]}}])
-def test_native_counts_and_structured_connector_json_are_evidence(output):
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    assert _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque', 'completed', output))
-    assert not _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque', 'completed',
-        {**output, 'verified': False}))
-
-
-@pytest.mark.parametrize('output', [{'count': -1}, {'count': True}, {'json': {'items': []}},
-    {'json': {'records': [{'id': 'a'}], 'verified': False}}, {'json': {'error': 'unavailable'}}])
-def test_nested_connector_envelopes_cannot_rescue_invalid_evidence(output):
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    assert not _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque', 'completed', output))
-
-
-@pytest.mark.parametrize('state', ['active', 'paused', '失敗', 'pending'])
-def test_scalar_resource_state_is_not_a_malformed_runtime_envelope(state):
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    assert _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque', 'completed', {'state': state}))
-    assert not _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque', 'completed',
-        {'state': state, 'results': []}))
-    assert not _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque', 'completed',
-        {'state': state, 'verified': False}))
 
 
 def test_background_receipts_are_bound_to_actual_completed_dispatch():
@@ -234,14 +155,6 @@ def test_background_receipts_are_bound_to_actual_completed_dispatch():
     assert not deferred_execution_receipts([ToolResult('r', 'opaque', 'failed', output)])
     assert not deferred_execution_receipts([ToolResult('r', 'opaque', 'completed',
         {**output, 'deferred_execution': {**output['deferred_execution'], 'handle': 'other-job'}})])
-
-
-@pytest.mark.parametrize('output', [{'match_count': 0, 'matches': []}, {'match_count': 1, 'matches': [{'id': 'a'}]}])
-def test_history_match_counts_prove_the_actual_lookup_scope(output):
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    assert _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque', 'completed', output))
-    assert not _completion_review_evidence_result_is_positive(ToolResult('r', 'opaque', 'completed',
-        {**output, 'verified': False}))
 
 
 @pytest.mark.parametrize('value,expected', [('1. Create it', 'Create it'), ('٢) متابعة', 'متابعة'),
@@ -261,22 +174,6 @@ def test_transient_interactions_are_not_reused_as_committed_writes(effect, durab
     result = ToolResult('r', 'opaque', 'completed', {'action_receipt': {'type': 'action_receipt',
         'action': 'changed', 'object_type': 'opaque', 'summary': 'Changed selected state.'}})
     assert durable_action_receipt(spec, result) is expected
-
-
-def test_execution_constraint_needs_proof_but_not_unrequested_narration():
-    from nullion.agent_orchestrator import (_CompletionRequirementContractRow, _CompletionReviewDecision,
-        _CompletionReviewMaterialRequirement, _forced_completion_review_is_grounded)
-    row = _CompletionRequirementContractRow('r1', 'Prepare the selected source', 'constraint',
-        ('opaque_read',), 'source', delivery_required=False)
-    result = ToolResult('source-read', 'opaque_read', 'completed', {'value': 7})
-    decision = _CompletionReviewDecision('complete', all_material_requirements_enumerated=True,
-        material_requirements=(_CompletionReviewMaterialRequirement('r1', row.requirement, 'constraint',
-            True, False, ('source-read',)),))
-    assert _forced_completion_review_is_grounded(decision, tool_results=[result], requirement_contract=(row,))
-    from dataclasses import replace
-    assert not _forced_completion_review_is_grounded(decision, tool_results=[replace(result, status='failed')], requirement_contract=(row,))
-    assert not _forced_completion_review_is_grounded(decision, tool_results=[result],
-        requirement_contract=(replace(row, delivery_required=True),))
 
 
 def test_action_preflight_receives_registered_argument_semantics():
@@ -309,21 +206,6 @@ def test_required_receipt_preserves_synthesis_and_is_idempotent(reply):
     assert sanitize_user_visible_reply(user_message='指定された観測を確認して開始して。', reply=rendered, tool_results=[result]) == rendered
 
 
-@pytest.mark.parametrize('kind', ['fact', 'action', 'deliverable', 'reasoned_answer'])
-def test_requested_outcomes_cannot_be_hidden_as_execution_only_constraints(kind):
-    import json
-    from nullion.agent_orchestrator import _parse_completion_requirement_contract
-    response = {'content': [{'type': 'text', 'text': json.dumps({
-        'all_material_requirements_enumerated': True, 'material_requirements': [{
-            'requirement': 'Deliver the selected outcome', 'requirement_kind': kind,
-            'delivery_required': False, 'evidence_subject_id': 'selected',
-            'eligible_evidence_tool_names': ['opaque']}],
-        'requested_artifact_extensions': ['.html'] if kind == 'deliverable' else []})}]}
-    diagnostics = []
-    assert _parse_completion_requirement_contract(response, registered_tool_names={'opaque'}, diagnostics=diagnostics) == ()
-    assert diagnostics == ['invalid_delivery_requirement']
-
-
 @pytest.mark.parametrize('name', ['browser_extract_items', 'opaque_collection', 'inventory_read'])
 def test_action_evidence_preserves_contract_fields_around_large_collections(name):
     from nullion.workflow_reasoning import action_review_evidence
@@ -340,7 +222,7 @@ def test_action_evidence_preserves_contract_fields_around_large_collections(name
 
 
 def test_blocked_read_is_retired_after_later_scope_changes_but_mutation_is_not():
-    from nullion.agent_orchestrator import _BlockedToolRegistry
+    from nullion.agent_turn.recovery import _BlockedToolRegistry
     from nullion.tools import ToolSpec, ToolSideEffectClass, ToolRiskLevel, ToolInvocation
     class Delegate:
         def get_spec(self, name):
@@ -350,12 +232,15 @@ def test_blocked_read_is_retired_after_later_scope_changes_but_mutation_is_not()
             return ToolResult('scope', 'request_tool_scope', 'completed', {
                 'required_tool_names': ['read', 'effect', 'alternate'],
                 'requested_required_tool_names': ['read', 'effect', 'alternate'],
+                'unavailable_required_tool_names': ['read'], 'unavailable_tools': ['read'],
                 'available_tools': ['read', 'effect', 'alternate']}), self
     registry = _BlockedToolRegistry(Delegate(), {'read', 'effect'})
     result, widened = registry.apply_scope_request(ToolInvocation('scope', 'request_tool_scope', 'p', {}))
     assert result.output['required_tool_names'] == ['alternate']
     assert result.output['requested_required_tool_names'] == ['read', 'effect', 'alternate']
     assert result.output['retired_preparatory_read_tools'] == ['read']
+    assert result.output['unavailable_required_tool_names'] == ['effect']
+    assert result.output['unavailable_tools'] == ['effect']
     assert not widened.can_invoke_tool('read') and not widened.can_invoke_tool('effect')
     assert widened.can_invoke_tool('alternate')
 
@@ -375,7 +260,7 @@ def test_retired_read_does_not_excuse_a_missing_effect():
 
 
 def test_argument_repairs_group_by_typed_failure_not_wording_or_changed_arguments():
-    from nullion.agent_orchestrator import _tool_failure_fingerprint
+    from nullion.agent_turn.policy import _tool_failure_fingerprint
     def failed(code, detail):
         return ToolResult('bad', 'opaque_setup', 'failed', {'reason':'invalid_tool_arguments',
             'validation':{'code':code}, 'recovery':{'kind':'correct_arguments','retry_tool_name':'opaque_setup',

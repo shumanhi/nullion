@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import plistlib
 import textwrap
 import time
 from pathlib import Path
@@ -115,7 +116,10 @@ def _cli_impl() -> None:
 
     if args.one_shot:
         reply = _send_message(args.one_shot, runtime=runtime, orchestrator=orchestrator, registry=registry)
-        print(reply)
+        if isinstance(reply, _ApprovalUndecided):
+            print(reply, file=sys.stderr)
+            sys.exit(1)
+        print(_terminal_text(reply))
         return
 
     if not args.no_banner:
@@ -178,7 +182,7 @@ def _cli_impl() -> None:
         except Exception as exc:
             reply = f"[Error: {exc}]"
 
-        print(f"\n  Nullion: {reply}\n")
+        print(f"\n  Nullion: {_terminal_text(reply)}\n")
 
         # Accumulate history for context
         history.append({"role": "user", "content": [{"type": "text", "text": user_input}]})
@@ -195,35 +199,33 @@ def _wait_for_web_health(
     expected_commit: str | None = None,
 ) -> bool:
     import json
-    import time
     import urllib.request
+    from nullion.service_control import wait_for_readiness
 
-    deadline = time.monotonic() + timeout
     health_url = f"http://127.0.0.1:{port}/api/health"
     version_url = f"http://127.0.0.1:{port}/api/version"
     expected = (expected_commit or "").strip().lower()
-    while time.monotonic() < deadline:
+    def ready():
         try:
             with urllib.request.urlopen(health_url, timeout=min(interval, 2.0)) as response:
                 if getattr(response, "status", 200) >= 400:
-                    time.sleep(interval)
-                    continue
+                    return False
                 payload = json.loads(response.read())
                 if payload.get("status") == "ok" and not expected:
                     return True
             if expected:
                 with urllib.request.urlopen(version_url, timeout=min(interval, 2.0)) as response:
                     if getattr(response, "status", 200) >= 400:
-                        time.sleep(interval)
-                        continue
+                        return False
                     version_payload = json.loads(response.read())
                     current = str(version_payload.get("current") or "").strip().lower()
                     if current and (current == expected or current.startswith(expected) or expected.startswith(current)):
                         return True
         except Exception:
-            pass
-        time.sleep(interval)
-    return False
+            return False
+        return False
+
+    return wait_for_readiness(ready, timeout=timeout, interval=interval)
 
 
 def _run_update_cli(
@@ -369,13 +371,10 @@ def _enable_skill_pack_id(pack_id: str) -> str:
         raise SystemExit(f"Skill pack is not installed: {normalized}")
     env_path = Path(os.environ.get("NULLION_ENV_FILE") or os.path.expanduser("~/.nullion/.env"))
     env_path.parent.mkdir(parents=True, exist_ok=True)
-    current = []
-    if env_path.exists():
-        for line in env_path.read_text().splitlines():
-            if line.strip().startswith("NULLION_ENABLED_SKILL_PACKS="):
-                _, _, value = line.partition("=")
-                current = [item.strip().strip('"').strip("'") for item in value.split(",") if item.strip().strip('"').strip("'")]
-                break
+    from nullion.config import read_env_file_values
+
+    saved = read_env_file_values(env_path).get("NULLION_ENABLED_SKILL_PACKS", "")
+    current = [item.strip() for item in saved.split(",") if item.strip()]
     if normalized not in current:
         current.append(normalized)
     _merge_env_updates(env_path, {"NULLION_ENABLED_SKILL_PACKS": ", ".join(current)})
@@ -384,27 +383,21 @@ def _enable_skill_pack_id(pack_id: str) -> str:
 
 
 def _merge_env_updates(env_path: Path, updates: dict[str, str]) -> None:
-    lines: list[str] = []
-    written: set[str] = set()
-    if env_path.exists():
-        for line in env_path.read_text().splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or "=" not in stripped:
-                lines.append(line)
-                continue
-            key = stripped.split("=", 1)[0].strip()
-            if key in updates:
-                lines.append(f'{key}="{updates[key]}"')
-                written.add(key)
-            else:
-                lines.append(line)
-    for key, value in updates.items():
-        if key not in written:
-            lines.append(f'{key}="{value}"')
-    env_path.write_text("\n".join(lines) + "\n")
+    from nullion.admin_settings import write_env_updates
+
+    write_env_updates(env_path, updates)
 
 
 # ── core send ─────────────────────────────────────────────────────────────────
+
+def _terminal_text(reply) -> str:
+    """The reply as readable text on a screen. A script that reads the output still gets the Markdown."""
+    if not sys.stdout.isatty():
+        return str(reply)
+    from nullion.telegram_formatting import telegram_plain_text
+
+    return telegram_plain_text(str(reply))
+
 
 def _send_message(
     message: str,
@@ -441,10 +434,12 @@ def _send_message(
     )
 
     if result.suspended_for_approval:
-        return (
-            f"⏸  Approval required (id: {result.approval_id})\n"
-            "   The bot needs your permission to proceed. "
-            "In Telegram you'd tap Approve — CLI approval flow coming soon."
+        return _review_approval(
+            result.approval_id,
+            runtime=runtime,
+            orchestrator=orchestrator,
+            registry=registry,
+            conversation_id=conversation_id,
         )
 
     reply = result.final_text or "(no reply)"
@@ -454,6 +449,144 @@ def _send_message(
         tool_results=getattr(result, "tool_results", None),
         source="agent",
     ) or reply
+
+
+# ── approvals ────────────────────────────────────────────────────────────────
+
+class _ApprovalUndecided(str):
+    """The request still needs an answer, so its action did not run."""
+
+
+def _visible_text(text: str) -> str:
+    """Show characters that could hide, overwrite or reorder terminal text as escapes. Line breaks stay."""
+    import unicodedata
+
+    return "".join(char if char == "\n" or unicodedata.category(char) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+                   else char.encode("unicode_escape", "surrogatepass").decode("ascii") for char in text)
+
+
+def _approval_review_text(approval, actions) -> str:
+    """Show the same review as the Telegram card, with numbered terminal choices."""
+    from nullion.approval_display import approval_display_from_request, format_approval_detail_markdown
+    from nullion.telegram_app import _approval_card_fields, _approval_copy_for
+
+    display = approval_display_from_request(approval)
+    tool_name, detail = _approval_card_fields(approval)
+    lines = [f"⏸  {display.title}", display.copy or _approval_copy_for(tool_name, detail), ""]
+    lines.append(detail if display.choices else format_approval_detail_markdown(detail))
+    preview = str((approval.context or {}).get("html_preview_path") or "").strip()
+    if preview:
+        lines.extend(["", f"Preview: {preview}"])
+    lines.append("")
+    for index, (label, action) in enumerate(actions, 1):
+        if action == "always_allow":
+            label += " (also applies in web and messaging chats)"
+        lines.append(f"{index}. {label}")
+    return textwrap.indent(_visible_text("\n".join(lines)), "  ")
+
+
+def _ask_approval_action(approval) -> str | None:
+    """Return the chosen card action, or None when the user leaves without choosing."""
+    from nullion.telegram_app import _approval_card_actions
+
+    actions = _approval_card_actions(approval)
+    # Compare text, because Python refuses to convert very long numbers.
+    numbered = {str(index): action for index, (_label, action) in enumerate(actions, 1)}
+    print(f"\n{_approval_review_text(approval, actions)}\n")
+    while True:
+        try:
+            choice = input(f"  Choose 1-{len(actions)}: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return None
+        action = numbered.get(choice.lstrip("0"))
+        if action is not None:
+            return action
+        print(f"  Enter a number from 1 to {len(actions)}. Press Ctrl-C to leave without deciding.")
+
+
+def _apply_approval_action(runtime, approval, action: str) -> str:
+    """Save one decision through the path shared with web and messaging."""
+    from nullion.agent_turn_limits import limit_extension_mode_for_multiplier, multiplier_for_limit_extension_action
+    from nullion.approval_decisions import approve_request_with_mode
+    from nullion.approvals import ApprovalDecisionConflict
+    from nullion.telegram_app import _approval_decision_messages, _web_session_allow_expires_at
+
+    if action == "deny":
+        runtime.deny_approval_request(approval.approval_id, actor="operator")
+        return _visible_text(_approval_decision_messages(approval, action)[1])
+    multiplier = multiplier_for_limit_extension_action(action)
+    if multiplier is not None:
+        mode = limit_extension_mode_for_multiplier(multiplier)
+    else:
+        mode = {"allow_once": "once", "always_allow": "always", "allow_session": "run"}[action]
+    expires_at = _web_session_allow_expires_at() if mode == "run" else None
+    decision = approve_request_with_mode(
+        runtime,
+        approval.approval_id,
+        mode=mode,
+        source="command line",
+        expires_at=expires_at,
+        run_expires_at=expires_at,
+        # Requests waiting in web and messaging chats keep their own decision.
+        auto_approve_run_boundaries=False,
+    )
+    if decision.mode != mode:
+        raise ApprovalDecisionConflict("This request already has an approval with a different scope.")
+    return _visible_text(_approval_decision_messages(decision.approval, action)[1])
+
+
+def _review_approval(approval_id: str | None, *, runtime, orchestrator, registry, conversation_id: str) -> str:
+    """Ask about this conversation's paused request, then continue or stop it."""
+    from dataclasses import replace
+    from nullion.approval_markers import split_tool_approval_marker
+    from nullion.approvals import ApprovalDecisionBusy
+    from nullion.chat_operator import resume_approved_telegram_request
+    from nullion.chat_text import render_report_reply
+
+    while True:
+        approval = runtime.store.get_approval_request(approval_id) if approval_id else None
+        turn = runtime.store.get_suspended_turn(approval_id) if approval_id else None
+        owner = turn.conversation_id if turn is not None else getattr(approval, "requested_by", None)
+        if approval is None or owner != conversation_id:
+            return _ApprovalUndecided("I couldn't open the approval for this request. The action was not run.")
+        # Piped input is conversation text. It must never answer an approval.
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return _ApprovalUndecided(
+                "This request needs your approval, and there is no terminal to ask in. The action was not run."
+            )
+        action = _ask_approval_action(approval)
+        if action is None:
+            return _ApprovalUndecided("No decision made. The action was not run. Send the request again to be asked again.")
+        try:
+            confirmation = _apply_approval_action(runtime, approval, action)
+        except ApprovalDecisionBusy as exc:
+            print(f"  {exc}")
+            continue
+        except ValueError as exc:
+            return _ApprovalUndecided(str(exc))
+        if action == "deny":
+            return confirmation
+        print(f"\n{textwrap.indent(confirmation, '  ')}")
+
+        # The shared resume path reads its tools from the runtime. It treats a
+        # bare chat target as a Telegram user, and a process ID is not one.
+        runtime.active_tool_registry = registry
+        if turn is not None and turn.chat_id is not None:
+            runtime.store.add_suspended_turn(replace(turn, chat_id=None))
+        reply = resume_approved_telegram_request(
+            runtime,
+            approval_id=approval_id,
+            chat_id=conversation_id,
+            model_client=getattr(orchestrator, "model_client", None),
+            agent_orchestrator=orchestrator,
+        )
+        marker = split_tool_approval_marker(reply)
+        if marker is None:
+            return render_report_reply(reply) or (
+                "Your approval was saved, but no answer came back here. The request may already be running elsewhere. "
+                "Check that before you send it again.")
+        approval_id = marker.approval_id
 
 
 # ── status / tools / skills display ──────────────────────────────────────────
@@ -556,92 +689,9 @@ def _build_runtime():
 
 
 def _build_model_client(settings):
-    """Build a model client from environment / settings."""
-    try:
-        from nullion.model_clients import build_model_client_from_settings
-        return build_model_client_from_settings(settings)
-    except (ImportError, AttributeError):
-        pass
+    from nullion.model_clients import build_model_client_from_settings
 
-    provider = os.environ.get("NULLION_MODEL_PROVIDER", "").lower()
-    if provider == "openai" or os.environ.get("OPENAI_API_KEY"):
-        return _build_openai_client()
-    if provider == "anthropic" or os.environ.get("ANTHROPIC_API_KEY"):
-        return _build_anthropic_client()
-    raise RuntimeError(
-        "No model provider configured. "
-        "Set OPENAI_API_KEY or ANTHROPIC_API_KEY in your .env file."
-    )
-
-
-def _build_anthropic_client():
-    try:
-        import anthropic
-    except ImportError:
-        raise RuntimeError("anthropic package not installed. Run: pip install anthropic")
-    api_key = os.environ["ANTHROPIC_API_KEY"]
-    client = anthropic.Anthropic(api_key=api_key)
-    model = os.environ.get("NULLION_MODEL", "").strip()
-    if not model:
-        raise RuntimeError("Anthropic provider requires NULLION_MODEL to be set.")
-
-    class _AnthropicAdapter:
-        def create(self, *, messages, tools, max_tokens=4096, system=None):
-            kwargs: dict = dict(model=model, messages=messages, max_tokens=max_tokens)
-            if system:
-                kwargs["system"] = system
-            if tools:
-                kwargs["tools"] = tools
-            resp = client.messages.create(**kwargs)
-            return {
-                "stop_reason": resp.stop_reason,
-                "content": [
-                    {"type": b.type, "text": b.text}
-                    if b.type == "text"
-                    else {"type": b.type, "id": b.id, "name": b.name, "input": b.input}
-                    for b in resp.content
-                ],
-            }
-
-    return _AnthropicAdapter()
-
-
-def _build_openai_client():
-    try:
-        import openai
-    except ImportError:
-        raise RuntimeError("openai package not installed. Run: pip install openai")
-    api_key = os.environ["OPENAI_API_KEY"]
-    client = openai.OpenAI(api_key=api_key)
-    model = os.environ.get("NULLION_MODEL", "gpt-4o")
-
-    class _OpenAIAdapter:
-        def create(self, *, messages, tools, max_tokens=4096, system=None):
-            msgs = list(messages)
-            if system:
-                msgs = [{"role": "system", "content": system}] + msgs
-            kwargs: dict = dict(model=model, messages=msgs, max_tokens=max_tokens)
-            if tools:
-                kwargs["tools"] = [
-                    {"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}}
-                    for t in tools
-                ]
-                kwargs["tool_choice"] = "auto"
-            resp = client.chat.completions.create(**kwargs)
-            choice = resp.choices[0]
-            msg = choice.message
-            content = []
-            if msg.content:
-                content.append({"type": "text", "text": msg.content})
-            if msg.tool_calls:
-                from nullion.model_clients import parse_tool_arguments
-
-                for tc in msg.tool_calls:
-                    content.append({"type": "tool_use", "id": tc.id, "name": tc.function.name, "input": parse_tool_arguments(tc.function.arguments)})
-            stop = "tool_use" if msg.tool_calls else "end_turn"
-            return {"stop_reason": stop, "content": content}
-
-    return _OpenAIAdapter()
+    return build_model_client_from_settings(settings)
 
 
 # ── nullion shortcut command ───────────────────────────────────────────────────
@@ -702,6 +752,8 @@ def _active_nullion_home() -> Path:
     configured = os.environ.get("NULLION_HOME")
     if configured and configured.strip():
         return Path(configured).expanduser()
+    if os.environ.get("NULLION_ENV_FILE"):
+        return _environment_env_file().parent
     return _NULLION_HOME
 
 
@@ -736,7 +788,20 @@ def _lane_venv_script(home: Path, script: str) -> Path:
 
 
 def _launchd_plist() -> Path:
-    return Path.home() / "Library" / "LaunchAgents" / "com.nullion.web.plist"
+    return _launchd_plist_for_label(_service_label("web"))
+
+
+def _service_label(name: str, *, home: Path | None = None, check_owner: bool = False) -> str:
+    from nullion.runtime_home import check_installation
+    from nullion.service_control import _check_launchd_owner, service_for_name
+
+    home = home or _active_nullion_home()
+    check_installation(home)
+    label = service_for_name(name).launchd_labels_for_home(home)[0]
+    if check_owner:
+        _check_launchd_owner(_launchd_plist_for_label(label), label, home=home)
+    return label
+
 
 def _launchd_plist_for_label(label: str) -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
@@ -804,17 +869,6 @@ def _switch_model(*, model: str | None, provider: str | None) -> None:
     print("  →  Restart the service to apply: nullion --restart")
 
 
-def _begin_gateway_restart_notice() -> None:
-    try:
-        from nullion.gateway_notifications import begin_gateway_restart
-
-        begin_gateway_restart(async_delivery=False)
-    except Exception:
-        # Restart commands must remain operational even if notification state or
-        # chat delivery is temporarily unavailable.
-        pass
-
-
 def nullion_ctl() -> None:
     return run_user_facing_entrypoint(_nullion_ctl_impl)
 
@@ -849,7 +903,7 @@ def _nullion_ctl_impl() -> None:
     group.add_argument("--stop",    action="store_true", help="Stop the background service and tray icon")
     group.add_argument("--restart", action="store_true", help="Restart the service, tray icon, and Web UI")
     group.add_argument("--status",  action="store_true", help="Show service and tray status")
-    group.add_argument("--model",   metavar="MODEL",     help="Switch model (e.g. gpt-5.5, gpt-4o)")
+    group.add_argument("--model",   metavar="MODEL",     help="Switch model (e.g. gpt-5.5, gpt-5.6-sol)")
     group.add_argument("--provider",metavar="PROVIDER",  help="Switch provider (openai, anthropic, codex)")
 
     sub = parser.add_subparsers(dest="command")
@@ -1342,77 +1396,37 @@ def _install_tray_autostart(*, port: int = 8742, start: bool = True) -> bool:
     return False
 
 
-def _xml_escape(value: str) -> str:
-    """Escape a string for safe inclusion as plist <string> content."""
-    return (
-        str(value)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
-
-
 def _install_tray_launchd(*, exe: Path, port: int, env_file: Path, home: Path, log_dir: Path) -> None:
-    plist = _launchd_plist_for_label("com.nullion.tray")
+    label = _service_label("tray", home=home)
+    plist = _launchd_plist_for_label(label)
+    if plist.exists():
+        _service_label("tray", home=home, check_owner=True)
+    if env_file.parent.resolve() != home.resolve():
+        raise RuntimeError("Tray configuration belongs to a different installation.")
     plist.parent.mkdir(parents=True, exist_ok=True)
-    # XML-escape every interpolated path. Even though our paths normally don't
-    # contain '<', '>' or '&', a username or workspace folder with one of those
-    # characters would silently produce a malformed plist — and launchctl's
-    # response is the cryptic "Bootstrap failed: 5: Input/output error".
-    body = textwrap.dedent(
-        f"""\
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>com.nullion.tray</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>{_xml_escape(exe)}</string>
-                <string>--port</string>
-                <string>{int(port)}</string>
-                <string>--env-file</string>
-                <string>{_xml_escape(env_file)}</string>
-            </array>
-            <key>EnvironmentVariables</key>
-            <dict>
-                <key>NULLION_ENV_FILE</key>
-                <string>{_xml_escape(env_file)}</string>
-                <key>PATH</key>
-                <string>{_xml_escape(f"{exe.parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")}</string>
-            </dict>
-            <key>WorkingDirectory</key>
-            <string>{_xml_escape(home)}</string>
-            <key>StandardOutPath</key>
-            <string>{_xml_escape(log_dir / "tray.log")}</string>
-            <key>StandardErrorPath</key>
-            <string>{_xml_escape(log_dir / "tray-error.log")}</string>
-            <key>RunAtLoad</key>
-            <true/>
-            <key>KeepAlive</key>
-            <dict>
-                <key>SuccessfulExit</key>
-                <false/>
-            </dict>
-            <key>ThrottleInterval</key>
-            <integer>10</integer>
-        </dict>
-        </plist>
-        """
-    )
-    # Atomic write + fsync so launchctl bootstrap doesn't race the OS page
-    # cache. Bootstrap returning "5: Input/output error" is sometimes launchd
-    # observing a partially-written file or a stale inode.
-    tmp = plist.with_suffix(plist.suffix + ".tmp")
-    tmp.write_text(body)
-    try:
-        with open(tmp, "rb+") as f:
-            os.fsync(f.fileno())
-    except OSError:
-        pass
-    os.replace(tmp, plist)
+    job = {
+        "Label": label,
+        "ProgramArguments": [str(exe), "--port", str(int(port)), "--env-file", str(env_file)],
+        "EnvironmentVariables": {
+            "NULLION_ENV_FILE": str(env_file),
+            "NULLION_HOME": str(home),
+            "PATH": f"{exe.parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        "WorkingDirectory": str(home),
+        "StandardOutPath": str(log_dir / "tray.log"),
+        "StandardErrorPath": str(log_dir / "tray-error.log"),
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 10,
+    }
+    with tempfile.NamedTemporaryFile(dir=plist.parent, delete=False) as tmp:
+        try:
+            plistlib.dump(job, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, plist)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
     # Validate the plist before we hand it to launchctl. plutil's error
     # messages are vastly more useful than launchctl's "5".
     plutil = shutil.which("plutil")
@@ -1486,7 +1500,7 @@ def _install_tray_windows_task(*, exe: Path, port: int, env_file: Path, home: Pa
 def _start_tray_service() -> bool:
     if sys.platform == "darwin":
         uid = os.getuid()
-        label = "com.nullion.tray"
+        label = _service_label("tray", check_owner=True)
         plist = _launchd_plist_for_label(label)
         # bootout the previous instance and give launchd a beat to release
         # the label — otherwise bootstrap can race and return EIO (5).
@@ -1584,7 +1598,7 @@ def _start_tray_directly(*, port: int | None = None) -> bool:
 def _tray_service_running() -> bool:
     if sys.platform == "darwin":
         result = subprocess.run(
-            ["launchctl", "print", f"gui/{os.getuid()}/com.nullion.tray"],
+            ["launchctl", "print", f"gui/{os.getuid()}/{_service_label('tray')}"],
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1727,7 +1741,8 @@ def _start_desktop_tray(*, port: int = 8742) -> bool:
 
 
 def _open_desktop_entrypoint(*, port: int = 8742, force_reload: bool = False) -> None:
-    _start_desktop_tray(port=port)
+    if not force_reload:
+        _start_desktop_tray(port=port)
     if _open_native_webview(port=port, force_reload=force_reload):
         print("  Reloaded Web UI." if force_reload else "  Opened Web UI.")
         return
@@ -1758,7 +1773,9 @@ def _close_webview_for_uninstall(*, dry_run: bool) -> str:
 
 def _stop_tray_service() -> None:
     if sys.platform == "darwin":
-        label = "com.nullion.tray"
+        if not _launchd_plist_for_label(_service_label("tray")).exists():
+            return
+        label = _service_label("tray", check_owner=True)
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], check=False)
         subprocess.run(["launchctl", "unload", str(_launchd_plist_for_label(label))], check=False)
     elif os.name == "nt":
@@ -1769,7 +1786,7 @@ def _stop_tray_service() -> None:
 
 def _tray_status() -> None:
     if sys.platform == "darwin":
-        subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/com.nullion.tray"], check=False)
+        subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{_service_label('tray')}"], check=False)
     elif os.name == "nt":
         subprocess.run(["schtasks", "/Query", "/TN", "Nullion Tray"], check=False)
     else:
@@ -1967,229 +1984,66 @@ def _uninstall_python_package(*, dry_run: bool, keep_data: bool) -> list[str]:
     return [f"{prefix} {' '.join(command)}"]
 
 
-def _chat_service_enabled_from_env(name: str) -> bool:
-    if name == "telegram":
-        return bool(os.environ.get("NULLION_TELEGRAM_BOT_TOKEN", "").strip())
-    if name == "slack":
-        enabled = os.environ.get("NULLION_SLACK_ENABLED", "false").strip().lower() not in {
-            "0",
-            "false",
-            "no",
-            "off",
-        }
-        return enabled and bool(
-            os.environ.get("NULLION_SLACK_BOT_TOKEN", "").strip()
-            and os.environ.get("NULLION_SLACK_APP_TOKEN", "").strip()
-        )
-    if name == "discord":
-        enabled = os.environ.get("NULLION_DISCORD_ENABLED", "false").strip().lower() not in {
-            "0",
-            "false",
-            "no",
-            "off",
-        }
-        return enabled and bool(os.environ.get("NULLION_DISCORD_BOT_TOKEN", "").strip())
-    return False
-
-
-def _restart_launchd_chat_services() -> None:
-    try:
-        from nullion.service_control import restart_managed_services
-    except ModuleNotFoundError as exc:
-        if exc.name != "nullion.service_control":
-            raise
-        _restart_managed_services_legacy(manager="launchd", names=("telegram", "slack", "discord"))
-        return
-
-    for result in restart_managed_services(groups={"chat"}, continue_on_error=True):
-        if result.ok:
-            print(f"  {result.message}")
-
-
-def _restart_systemd_chat_services() -> None:
-    try:
-        from nullion.service_control import restart_managed_services
-    except ModuleNotFoundError as exc:
-        if exc.name != "nullion.service_control":
-            raise
-        _restart_managed_services_legacy(manager="systemd", names=("telegram", "slack", "discord"))
-        return
-
-    for result in restart_managed_services(groups={"chat"}, continue_on_error=True):
-        if result.ok:
-            print(f"  {result.message}")
-
-
-def _restart_all_managed_services(*, manager: str = "auto") -> None:
-    try:
-        from nullion.service_control import restart_managed_services
-    except ModuleNotFoundError as exc:
-        if exc.name != "nullion.service_control":
-            raise
-        _restart_managed_services_legacy(manager=manager)
-        return
-
-    for result in restart_managed_services(continue_on_error=True, manager=manager):  # type: ignore[arg-type]
-        if result.ok:
-            print(f"  {result.message}")
-
-
-_LEGACY_SERVICE_HINTS: dict[str, dict[str, tuple[str, ...]]] = {
-    "web": {
-        "launchd": ("com.nullion.web",),
-        "systemd": ("nullion.service",),
-        "windows": ("Nullion Web Dashboard",),
-    },
-    "tray": {
-        "launchd": ("com.nullion.tray",),
-        "systemd": ("nullion-tray.service",),
-        "windows": ("Nullion Tray",),
-    },
-    "slack": {
-        "launchd": ("ai.nullion.slack", "com.nullion.slack"),
-        "systemd": ("nullion-slack.service",),
-        "windows": ("Nullion Slack",),
-    },
-    "discord": {
-        "launchd": ("ai.nullion.discord", "com.nullion.discord"),
-        "systemd": ("nullion-discord.service",),
-        "windows": ("Nullion Discord",),
-    },
-    "recovery": {
-        "launchd": ("ai.nullion.recovery",),
-        "systemd": ("nullion-recovery.service",),
-        "windows": ("Nullion Recovery",),
-    },
-    "telegram": {
-        "launchd": ("ai.nullion.telegram", "com.nullion.telegram"),
-        "systemd": ("nullion-telegram.service",),
-        "windows": ("Nullion Telegram",),
-    },
-}
-
-
-def _restart_managed_services_legacy(*, manager: str, names: tuple[str, ...] | None = None) -> None:
-    """Best-effort fallback used when the installed service_control module is unavailable."""
-    import subprocess
-
-    targets = names or ("web", "tray", "slack", "discord", "recovery", "telegram")
-    normalized_manager = manager
-    if normalized_manager == "auto":
-        normalized_manager = _detect_service_manager()
-    print("  Service helper unavailable; using legacy restart path.")
-    if normalized_manager == "launchd":
-        uid = os.getuid()
-        for name in targets:
-            for label in _LEGACY_SERVICE_HINTS.get(name, {}).get("launchd", ()):
-                plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
-                if not plist.exists():
-                    continue
-                target = f"gui/{uid}/{label}"
-                subprocess.run(["launchctl", "bootout", target], check=False)
-                time.sleep(0.4)
-                result = subprocess.run(["launchctl", "kickstart", "-k", target], check=False)
-                if result.returncode != 0:
-                    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], check=False)
-                    subprocess.run(["launchctl", "kickstart", "-k", target], check=False)
-                print(f"  Restarted {label}.")
-                break
-        return
-    if normalized_manager == "systemd":
-        for name in targets:
-            for unit in _LEGACY_SERVICE_HINTS.get(name, {}).get("systemd", ()):
-                unit_path = Path.home() / ".config" / "systemd" / "user" / unit
-                if not unit_path.exists():
-                    continue
-                subprocess.run(["systemctl", "--user", "restart", unit], check=False)
-                print(f"  Restarted {unit}.")
-                break
-        return
-    if normalized_manager == "windows":
-        for name in targets:
-            for task in _LEGACY_SERVICE_HINTS.get(name, {}).get("windows", ()):
-                query = subprocess.run(["schtasks", "/Query", "/TN", task], check=False, capture_output=True, text=True)
-                if query.returncode != 0:
-                    continue
-                subprocess.run(["schtasks", "/End", "/TN", task], check=False)
-                subprocess.run(["schtasks", "/Run", "/TN", task], check=False)
-                print(f"  Restarted {task}.")
-                break
-
-
 def _service_cmd(sm: str, action: str) -> None:
     import subprocess
+
+    if action == "restart":
+        if os.name == "nt" and sm not in {"launchd", "systemd", "windows"}:
+            sm = "windows"
+        if sm in {"launchd", "systemd", "windows"}:
+            for key, value in _active_env_file_values().items():
+                if key in {"NULLION_HOME", "NULLION_DATA_DIR"} or key.startswith(("NULLION_BROWSER_", "NULLION_TELEGRAM_", "NULLION_SLACK_", "NULLION_DISCORD_")):
+                    os.environ.setdefault(key, value)
+            try:
+                from nullion.service_control import restart_managed_services
+            except ModuleNotFoundError as exc:
+                if exc.name != "nullion.service_control":
+                    raise
+                raise SystemExit("The service manager is missing. Repair the Nullion installation before restarting.") from exc
+            from nullion.recovery import begin_gateway_restart_notice
+            begin_gateway_restart_notice()
+            for result in restart_managed_services(continue_on_error=True, manager=sm):
+                print(f"  {result.message}")
+            _open_desktop_entrypoint(port=_default_web_port(), force_reload=True)
+            return
+
     if sm == "launchd":
-        plist = str(_launchd_plist())
+        label = _service_label("web", check_owner=action == "stop")
+        plist = str(_launchd_plist_for_label(label))
         if action == "stop":
             _stop_tray_service()
-            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/com.nullion.web"], check=False)
+            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], check=False)
             subprocess.run(["launchctl", "unload", plist], check=False)
             print("  Stopped.")
-        elif action == "restart":
-            _begin_gateway_restart_notice()
-            _restart_all_managed_services(manager="launchd")
-            _open_desktop_entrypoint(port=_default_web_port(), force_reload=True)
-            print("  Restarted.")
         elif action == "status":
-            subprocess.run(["launchctl", "list", "com.nullion.web"], check=False)
-    elif sm == "systemd":
-        svc = "nullion.service"
-        cmds = {
-            "stop":    ["systemctl", "--user", "stop", svc],
-            "restart": ["systemctl", "--user", "restart", svc],
-            "status":  ["systemctl", "--user", "status", svc],
-        }
-        if action == "restart":
-            _begin_gateway_restart_notice()
-        if action == "stop" and os.name == "nt":
-            _stop_tray_service()
-        if action == "restart":
-            _restart_all_managed_services(manager="systemd")
-            _open_desktop_entrypoint(port=_default_web_port(), force_reload=True)
-        else:
-            subprocess.run(cmds[action], check=False)
+            subprocess.run(["launchctl", "list", label], check=False)
+    elif sm == "systemd" and action in {"stop", "status"}:
+        subprocess.run(["systemctl", "--user", action, "nullion.service"], check=False)
     elif sm == "windows":
-        if action == "restart":
-            _begin_gateway_restart_notice()
-            _restart_all_managed_services(manager="windows")
-            _open_desktop_entrypoint(port=_default_web_port(), force_reload=True)
-            print("  Restarted.")
-            return
+        from nullion.service_control import MANAGED_SERVICES
+
         if action == "stop":
             _stop_tray_service()
-            stopped_any = False
-            for name in ("web", "telegram", "slack", "discord", "recovery"):
-                for task in _LEGACY_SERVICE_HINTS.get(name, {}).get("windows", ()):
-                    query = subprocess.run(["schtasks", "/Query", "/TN", task], check=False, capture_output=True, text=True)
-                    if query.returncode != 0:
-                        continue
-                    subprocess.run(["schtasks", "/End", "/TN", task], check=False)
-                    stopped_any = True
-            if stopped_any:
-                print("  Stopped.")
-            else:
-                print("  No managed Windows tasks found to stop.")
-            return
-        if action == "status":
-            shown_any = False
-            for task in ("Nullion Web Dashboard", "Nullion Tray", "Nullion Telegram", "Nullion Slack", "Nullion Discord", "Nullion Recovery"):
-                query = subprocess.run(["schtasks", "/Query", "/TN", task], check=False, capture_output=True, text=True)
-                if query.returncode != 0:
+        found = False
+        for service in MANAGED_SERVICES:
+            if action == "stop" and service.name == "tray":
+                continue
+            for task in service.windows_tasks:
+                query = ["schtasks", "/Query", "/TN", task]
+                if subprocess.run(query, check=False, capture_output=True, text=True).returncode != 0:
                     continue
-                shown_any = True
-                subprocess.run(["schtasks", "/Query", "/TN", task, "/FO", "LIST", "/V"], check=False)
-            if not shown_any:
-                print("  No managed Windows tasks found.")
-            return
+                found = True
+                if action == "stop":
+                    subprocess.run(["schtasks", "/End", "/TN", task], check=False)
+                elif action == "status":
+                    subprocess.run([*query, "/FO", "LIST", "/V"], check=False)
+        if not found:
+            print("  No managed Windows tasks found.")
+        elif action == "stop":
+            print("  Stopped.")
     else:
         if action == "stop" and (sys.platform == "darwin" or os.name == "nt"):
             _stop_tray_service()
-        if action == "restart" and os.name == "nt":
-            _begin_gateway_restart_notice()
-            _restart_all_managed_services(manager="windows")
-            _open_desktop_entrypoint(port=_default_web_port(), force_reload=True)
-            print("  Restarted.")
-            return
         print("  Could not detect service manager. Try:")
         print("    macOS:  launchctl unload ~/Library/LaunchAgents/com.nullion.web.plist")
         print("    Linux:  systemctl --user stop nullion")

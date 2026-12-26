@@ -44,6 +44,12 @@ Before running Nullion against sensitive workspaces or connected accounts:
 
 - Review enabled plugins and tool permissions.
 - Keep approval mode strict until you trust the workflow.
+- Add only people you trust as members. They share the browser profile, including
+  the accounts signed in there.
+- Follow along when a browser task involves money or a binding booking. Nullion asks
+  before the last step, but it can't recognize that step on every website.
+- Ask about private matters in a private chat. Everyone in a Slack or Discord
+  channel can read the answers there.
 - Scope file roots and external destinations narrowly.
 - Redact secrets before sharing logs or screenshots.
 - Rotate any token that may have been exposed.

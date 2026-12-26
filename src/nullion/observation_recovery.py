@@ -21,7 +21,8 @@ def repair_observation(registry, invocation, failed, *, runtime_store, model_cli
     from nullion.tools import ToolInvocation, ToolSideEffectClass, normalize_tool_status
     from nullion.runtime import invoke_tool_with_boundary_policy
     from nullion.workflow_recovery import WorkflowCheckpoint, fingerprint
-    from nullion.turn_dispatch_graph import _parse_json_object, _text_from_model_response
+    from nullion.model_json import parse_model_json
+    from nullion.turn_dispatch_graph import _text_from_model_response
 
     kind = tool_repair_kind(failed)
     if kind not in {'repair_precondition', 'inspect_page', 'correct_arguments'}:
@@ -107,7 +108,7 @@ def repair_observation(registry, invocation, failed, *, runtime_store, model_cli
             messages=[{'role': 'user', 'content': [{'type': 'text', 'text': packet}]}])
         response_text = _text_from_model_response(response)
         stop_reason = response.get("stop_reason") if isinstance(response, dict) else None
-        decision = _parse_json_object(response_text)
+        decision = parse_model_json(response_text, container=dict)
         validate(decision, schema)
         arguments = {**invocation.arguments, **decision['updates']}
         validate(arguments, spec.input_schema or {'type': 'object'})

@@ -173,8 +173,12 @@ async def test_golden_user_input_workflow_pauses_cleanly() -> None:
     result, updates = await run_task(client, registry, task(description="Ask a clarifying question"))
 
     assert result.status == "partial"
-    assert result.output == "Waiting for user input: Which repo?"
-    assert any(update.kind == "input_needed" and update.data == {"options": ["A", "B"]} for update in updates)
+    assert result.output == "Which repo?"
+    assert result.resume_token["reason"] == "user_input"
+    assert result.resume_token["question"] == "Which repo?"
+    assert result.resume_token["options"] == ["A", "B"]
+    # Only the dispatcher can publish a pause once its ID is persisted.
+    assert not any(update.kind == "input_needed" for update in updates)
 
 
 @pytest.mark.asyncio
@@ -201,7 +205,7 @@ async def test_golden_approval_workflow_returns_partial_result() -> None:
     assert result.output == "Approval required before this delegated task can continue. Approval ID: ap-1"
     assert result.resume_token["reason"] == "approval_required"
     assert result.resume_token["approval_id"] == "ap-1"
-    assert any(update.kind == "approval_needed" and update.data["approval_id"] == "ap-1" for update in updates)
+    assert not any(update.kind == "approval_needed" for update in updates)
 
 
 @pytest.mark.asyncio

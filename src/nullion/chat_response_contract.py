@@ -265,16 +265,6 @@ def _has_live_information_resolution_fact(state: ChatTurnStateSnapshot) -> bool:
     return any(fact.kind is OperationalFactKind.LIVE_INFORMATION_RESOLUTION for fact in state.facts)
 
 
-def _has_tool_completed_fact_for_name(state: ChatTurnStateSnapshot, tool_name: str) -> bool:
-    tool_name_lower = tool_name.lower()
-    return any(
-        fact.kind is OperationalFactKind.TOOL_COMPLETED
-        and isinstance(fact.payload.get("tool_name"), str)
-        and fact.payload["tool_name"].lower() == tool_name_lower
-        for fact in state.facts
-    )
-
-
 def _latest_tool_attempt(state: ChatTurnStateSnapshot) -> Mapping[str, Any] | None:
     for fact in reversed(state.facts):
         if fact.kind is OperationalFactKind.TOOL_ATTEMPTED:

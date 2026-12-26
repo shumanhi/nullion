@@ -678,14 +678,30 @@ function Get-SetupBool {
     return [bool](Get-SetupValue $Name $false)
 }
 
+# Google Calendar needs a wrapper script that Nullion does not ship. Everyone else uses a connector.
+function Get-GoogleWorkspaceScriptSetting {
+    if ($env:NULLION_GOOGLE_WORKSPACE_SCRIPT) { return $env:NULLION_GOOGLE_WORKSPACE_SCRIPT }
+    return Get-EnvValue "NULLION_GOOGLE_WORKSPACE_SCRIPT"
+}
+
+function Test-GoogleCalendarWrapper {
+    $wrapper = Get-GoogleWorkspaceScriptSetting
+    if (-not $wrapper) { $wrapper = Join-Path $HOME ".nullion\providers\google-workspace\google_api.py" }
+    return (Test-Path -LiteralPath $wrapper -PathType Leaf)
+}
+
 function Save-PluginCheckpoint {
     $searchProvider = [string](Get-SetupValue "SEARCH_PROVIDER" "builtin_search_provider")
     $enabledPlugins = "search_plugin,browser_plugin,workspace_plugin,media_plugin"
     $providerBindings = "search_plugin=$searchProvider,media_plugin=local_media_provider"
 
     if (Get-SetupBool "EMAIL_CALENDAR_ENABLED") {
-        $enabledPlugins += ",email_plugin,calendar_plugin"
-        $providerBindings += ",email_plugin=google_workspace_provider,calendar_plugin=google_workspace_provider"
+        $enabledPlugins += ",email_plugin"
+        $providerBindings += ",email_plugin=google_workspace_provider"
+        if (Test-GoogleCalendarWrapper) {
+            $enabledPlugins += ",calendar_plugin"
+            $providerBindings += ",calendar_plugin=google_workspace_provider"
+        }
     } elseif (Get-SetupBool "CUSTOM_EMAIL_API_ENABLED") {
         $enabledPlugins += ",email_plugin"
         $providerBindings += ",email_plugin=custom_api_provider"
@@ -910,6 +926,7 @@ print(json.dumps({"ok": True, "warnings": details.get("warnings") or []}, sort_k
         $env:NULLION_ENV_FILE = $NULLION_ENV_FILE
         $env:NULLION_INSTALL_DIR = $NULLION_DIR
         $env:NULLION_CHECKPOINT_PATH = $checkpointPath
+        $env:NULLION_UPDATE_PREPARED = "1"
         $finalizeScript = [System.IO.Path]::ChangeExtension([System.IO.Path]::GetTempFileName(), ".py")
         try {
             Set-Content -Path $finalizeScript -Value $code -Encoding UTF8
@@ -917,6 +934,7 @@ print(json.dumps({"ok": True, "warnings": details.get("warnings") or []}, sort_k
             $exitCode = $LASTEXITCODE
         } finally {
             Remove-Item -Force $finalizeScript -ErrorAction SilentlyContinue
+            Remove-Item Env:NULLION_UPDATE_PREPARED -ErrorAction SilentlyContinue
         }
         if ($exitCode -eq 0) {
             Write-Ok "Local runtime database is ready."
@@ -1276,7 +1294,7 @@ function Test-MediaModelSupport {
         "image_ocr" {
             return (
                 $providerL -match "^(anthropic|codex)$" -or
-                $modelL -match "(gpt-4o|gpt-4\.1|gpt-5|vision|vl|llava|pixtral|gemini|claude|sonnet|opus|haiku)"
+                $modelL -match "(gpt-4o|gpt-4\.1|gpt-5|gpt-6|vision|vl|llava|pixtral|mistral-large|mistral-medium|grok-4|gemini|claude|sonnet|opus|haiku)"
             )
         }
         "image_generate" {
@@ -1287,7 +1305,7 @@ function Test-MediaModelSupport {
         }
         "video" {
             if ($providerL -eq "openai") {
-                return ($modelL -match "(gpt-4o|gpt-4\.1|gpt-5|video|sora)")
+                return ($modelL -match "(gpt-4o|gpt-4\.1|gpt-5|gpt-6|video|sora)")
             }
             return ($modelL -match "(video|veo|gemini|vision|vl)")
         }
@@ -1307,21 +1325,20 @@ function Test-CurrentMediaModelUsable {
 function Get-MediaProviderDefaultModel {
     param([string]$Capability, [string]$Provider)
     switch ("$Capability`:$Provider") {
-        "audio:openai" { return "gpt-4o-transcribe" }
+        "audio:openai" { return "gpt-transcribe" }
         "audio:groq" { return "whisper-large-v3-turbo" }
-        "image_ocr:openai" { return "gpt-4o" }
+        "image_ocr:openai" { return "gpt-5.5" }
         "image_ocr:anthropic" { return "claude-sonnet-4-6" }
-        "image_ocr:openrouter" { return "openai/gpt-4o" }
-        "image_ocr:gemini" { return "models/gemini-2.5-flash" }
-        "image_ocr:mistral" { return "pixtral-large-latest" }
-        "image_generate:openai" { return "gpt-image-1" }
-        "image_generate:openrouter" { return "google/gemini-3.1-flash-image-preview" }
-        "image_generate:gemini" { return "gemini-3.1-flash-image-preview" }
-        "image_generate:xai" { return "grok-2-image" }
-        "image_generate:together" { return "black-forest-labs/FLUX.1-schnell-Free" }
-        "video:openai" { return "gpt-4o" }
-        "video:openrouter" { return "openai/gpt-4o" }
-        "video:gemini" { return "models/gemini-2.5-flash" }
+        "image_ocr:openrouter" { return "openai/gpt-5.5" }
+        "image_ocr:gemini" { return "models/gemini-3.8-flash" }
+        "image_ocr:mistral" { return "mistral-large-latest" }
+        "image_generate:openai" { return "gpt-image-2.6-flare" }
+        "image_generate:openrouter" { return "google/gemini-3.1-flash-image" }
+        "image_generate:gemini" { return "gemini-3.1-flash-image" }
+        "image_generate:xai" { return "grok-imagine-image-2.0" }
+        "video:openai" { return "gpt-5.5" }
+        "video:openrouter" { return "openai/gpt-5.5" }
+        "video:gemini" { return "models/gemini-3.8-flash" }
         default { return "" }
     }
 }
@@ -1522,6 +1539,35 @@ function Test-SupportedPythonVersionText {
     return $false
 }
 
+function Backup-RuntimeBeforeInstall {
+    param([string]$SourceDir, [string]$TargetRef)
+
+    $database = Join-Path $NULLION_DIR "runtime.db"
+    if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { return }
+
+    $helper = "src/nullion/runtime_database_backup.py"
+    $temporary = $null
+    try {
+        if ($TargetRef) {
+            $script = & git -C $SourceDir show "${TargetRef}:$helper" 2>$null
+            if ($LASTEXITCODE -ne 0) { return }
+            $temporary = [System.IO.Path]::GetTempFileName()
+            Set-Content -LiteralPath $temporary -Value $script -Encoding ascii
+            $scriptPath = $temporary
+        } else {
+            $scriptPath = Join-Path $SourceDir $helper
+            if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
+        }
+        Write-Info "Backing up the runtime database before updating..."
+        Invoke-Python $PYTHON $scriptPath $database
+        if ($LASTEXITCODE -ne 0) { throw "Runtime database backup failed" }
+    } catch {
+        Write-Warning "Runtime database backup could not be saved. Continuing the installer."
+    } finally {
+        if ($temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Checkout-InstallTarget {
     param([string]$SourceDir)
 
@@ -1538,6 +1584,7 @@ function Checkout-InstallTarget {
     if ($LASTEXITCODE -ne 0) { throw "git fetch release tags failed" }
 
     if ($script:NULLION_VERSION -eq "main") {
+        Backup-RuntimeBeforeInstall $SourceDir "origin/main"
         & git -C $SourceDir reset --quiet --hard origin/main
         if ($LASTEXITCODE -ne 0) { throw "git reset to origin/main failed" }
         & git -C $SourceDir clean --quiet -ffd
@@ -1552,6 +1599,7 @@ function Checkout-InstallTarget {
         exit 1
     }
 
+    Backup-RuntimeBeforeInstall $SourceDir $latestTag
     & git -C $SourceDir reset --quiet --hard $latestTag
     if ($LASTEXITCODE -ne 0) { throw "git reset to $latestTag failed" }
     & git -C $SourceDir clean --quiet -ffd
@@ -1685,6 +1733,7 @@ $SOURCE_DIR = $null
 if ($SCRIPT_DIR -and (Test-Path (Join-Path $SCRIPT_DIR "pyproject.toml"))) {
     $SOURCE_DIR = $SCRIPT_DIR
     Write-Info "Installing from local source at $SOURCE_DIR"
+    Backup-RuntimeBeforeInstall $SOURCE_DIR
 } else {
     Write-Info "Cloning Nullion from GitHub..."
     Ensure-Git
@@ -1744,7 +1793,7 @@ try {
     Install-WindowsProxyToolsWheel
     & $VENV_PYTHON -m pip install --quiet --no-cache-dir -e $SOURCE_DIR
     if ($LASTEXITCODE -ne 0) { throw "Nullion dependency install failed." }
-    & $VENV_PYTHON -c "import PIL; import pypdf"
+    & $VENV_PYTHON -c "import PIL; import pypdf; import pypdfium2"
     if ($LASTEXITCODE -ne 0) { throw "PDF runtime dependency check failed." }
 } catch {
     if (-not (Invoke-FreshResetAfterInstallFailure $_.Exception.Message)) {
@@ -1755,10 +1804,7 @@ Test-NullionInstalledEntrypoints
 Write-Ok "Nullion installed."
 Add-UserPathEntry $NULLION_SCRIPTS_DIR
 
-[void](Install-PlaywrightRuntime)
-Write-Info "Installing visual browser navigation in its own environment..."
-& $VENV_PYTHON (Join-Path $SOURCE_DIR "src\nullion\plugins\browser_plugin\stagehand_setup.py") --home $NULLION_DIR
-if ($LASTEXITCODE -ne 0) { throw "Visual browser navigation setup failed." }
+if (-not (Install-PlaywrightRuntime)) { throw "Visual browser navigation setup failed." }
 
 $NULLION_KEY_STORAGE = Choose-KeyStorage
 Initialize-KeyStorage $NULLION_KEY_STORAGE
@@ -2105,7 +2151,7 @@ switch ($providerChoice) {
     "3" {
         $MODEL_PROVIDER = "openrouter"
         $MODEL_BASE_URL = "https://openrouter.ai/api/v1"
-        $MODEL_NAME = "openai/gpt-4o"
+        $MODEL_NAME = "openai/gpt-5.5"
         Write-Host ""
         Write-Host "  Get an API key at https://openrouter.ai/keys" -ForegroundColor Cyan
         while ($true) {
@@ -2124,7 +2170,7 @@ switch ($providerChoice) {
     "4" {
         $MODEL_PROVIDER = "gemini"
         $MODEL_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-        $MODEL_NAME = "models/gemini-2.5-flash"
+        $MODEL_NAME = "models/gemini-3.8-flash"
         Write-Host ""
         Write-Host "  Get an API key at https://aistudio.google.com/app/apikey" -ForegroundColor Cyan
         $secure = Read-Host "  Paste your Gemini API key (hidden)" -AsSecureString
@@ -2146,7 +2192,7 @@ switch ($providerChoice) {
     "6" {
         $MODEL_PROVIDER = "groq"
         $MODEL_BASE_URL = "https://api.groq.com/openai/v1"
-        $MODEL_NAME = "llama-3.3-70b-versatile"
+        $MODEL_NAME = "openai/gpt-oss-120b"
         Write-Host "  Get an API key at https://console.groq.com/keys" -ForegroundColor Cyan
         $secure = Read-Host "  Paste your Groq API key (hidden)" -AsSecureString
         $OPENAI_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
@@ -2166,7 +2212,7 @@ switch ($providerChoice) {
     "8" {
         $MODEL_PROVIDER = "deepseek"
         $MODEL_BASE_URL = "https://api.deepseek.com/v1"
-        $MODEL_NAME = "deepseek-chat"
+        $MODEL_NAME = "deepseek-flash"
         Write-Host "  Get an API key at https://platform.deepseek.com/api_keys" -ForegroundColor Cyan
         $secure = Read-Host "  Paste your DeepSeek API key (hidden)" -AsSecureString
         $OPENAI_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
@@ -2176,7 +2222,7 @@ switch ($providerChoice) {
     "9" {
         $MODEL_PROVIDER = "xai"
         $MODEL_BASE_URL = "https://api.x.ai/v1"
-        $MODEL_NAME = "grok-4"
+        $MODEL_NAME = "grok-4.7"
         Write-Host "  Get an API key at https://console.x.ai/" -ForegroundColor Cyan
         $secure = Read-Host "  Paste your xAI API key (hidden)" -AsSecureString
         $OPENAI_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
@@ -2186,7 +2232,7 @@ switch ($providerChoice) {
     "10" {
         $MODEL_PROVIDER = "together"
         $MODEL_BASE_URL = "https://api.together.xyz/v1"
-        $MODEL_NAME = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+        $MODEL_NAME = "zai-org/GLM-5.3"
         Write-Host "  Get an API key at https://api.together.xyz/settings/api-keys" -ForegroundColor Cyan
         $secure = Read-Host "  Paste your Together API key (hidden)" -AsSecureString
         $OPENAI_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
@@ -2319,7 +2365,7 @@ if (-not $SKIP_SEARCH_SETUP) {
 Write-Info "For the best web-search experience, use Brave Search API. It includes monthly free credits and is faster than browser-only research."
 Write-Info "Create a key at https://api-dashboard.search.brave.com/app/keys"
 Write-MenuItem "1" "Brave Search API" "Monthly free credits; better live search results" "[recommended]"
-Write-MenuItem "2" "Headless browser fallback" "No extra key; uses the browser instead of direct fetch"
+Write-MenuItem "2" "Built-in browser search (free)" "No extra key; uses the browser instead of direct fetch"
 Write-MenuItem "3" "Google Custom Search API" "Requires API key plus search engine ID"
 Write-MenuItem "4" "Perplexity Search API" "Ranked AI-oriented web results"
 Write-MenuItem "5" "DuckDuckGo Instant Answers" "Legacy keyless adapter; browser remains the default fallback"
@@ -2337,7 +2383,7 @@ switch ($SearchChoice) {
     }
     "2" {
         $SEARCH_PROVIDER = "builtin_search_provider"
-        Write-Info "Using headless browser fallback. You can switch to Brave Search API later from Settings for faster web research."
+        Write-Info "Using the built-in browser search. You can switch to Brave Search API later from Settings for faster web research."
     }
     "3" {
         $SEARCH_PROVIDER = "google_custom_search_provider"
@@ -2425,7 +2471,7 @@ if (",$ExistingEnabledPlugins," -match ',(email_plugin|calendar_plugin),' -or $C
 }
 
 if ((-not $EMAIL_CALENDAR_ENABLED) -and (-not $CUSTOM_EMAIL_API_ENABLED) -and (-not $CONNECTOR_CREDENTIALS_ENABLED)) {
-    Write-MenuItem "1" "Gmail / Google Calendar" "Local setup with Himalaya plus the Google API wrapper" "[recommended]"
+    Write-MenuItem "1" "Gmail" "Local setup with Himalaya; use a connector for Google Calendar" "[recommended]"
     Write-MenuItem "2" "Connector skill credentials" "Maton, Composio, Nango, Activepieces, n8n, or custom gateway"
     Write-MenuItem "3" "Custom email API bridge" "Bind Nullion email tools to your own HTTP bridge"
     Write-MenuItem "4" "Skip" "Set up account/API tools later in the web UI"
@@ -2457,7 +2503,7 @@ if ((-not $EMAIL_CALENDAR_ENABLED) -and (-not $CUSTOM_EMAIL_API_ENABLED) -and (-
             Write-Host "  After Himalaya has a Gmail account profile, open:"
             Write-Host "    Settings -> Users -> Workspace connections"
             Write-Host "  Then add a Gmail / Google Workspace connection using that profile name."
-            Write-Ok "Email/calendar plugins will be enabled."
+            Write-Ok "The email plugin will be enabled."
         }
         "2" {
             $CONNECTOR_SKILLS_ENABLED = $true
@@ -2647,7 +2693,7 @@ if ((-not $MEDIA_ENABLED) -and (Confirm-Prompt "Configure media tools now?")) {
                 $AUDIO_TRANSCRIBE_MODEL = $MODEL_NAME
                 Write-Ok "$(Get-MediaProviderLabel $MODEL_PROVIDER) - $MODEL_NAME will be used for audio transcription."
             } else {
-                $selection = Request-MediaApiProvider "audio" "Audio transcription" "openai" "gpt-4o-transcribe" $false
+                $selection = Request-MediaApiProvider "audio" "Audio transcription" "openai" "gpt-transcribe" $false
                 $AUDIO_TRANSCRIBE_PROVIDER = $selection.provider
                 $AUDIO_TRANSCRIBE_MODEL = $selection.model
             }
@@ -2656,7 +2702,7 @@ if ((-not $MEDIA_ENABLED) -and (Confirm-Prompt "Configure media tools now?")) {
         "3" {
             if ($audioCurrentSupported -and (Test-CurrentMediaModelUsable $MODEL_PROVIDER)) {
                 $MEDIA_ENABLED = $true
-                $selection = Request-MediaApiProvider "audio" "Audio transcription" "openai" "gpt-4o-transcribe" $false
+                $selection = Request-MediaApiProvider "audio" "Audio transcription" "openai" "gpt-transcribe" $false
                 $AUDIO_TRANSCRIBE_PROVIDER = $selection.provider
                 $AUDIO_TRANSCRIBE_MODEL = $selection.model
                 $AUDIO_TRANSCRIBE_ENABLED = $true
@@ -2694,7 +2740,7 @@ if ((-not $MEDIA_ENABLED) -and (Confirm-Prompt "Configure media tools now?")) {
                 $IMAGE_OCR_PROVIDER = $MODEL_PROVIDER
                 $IMAGE_OCR_MODEL = $MODEL_NAME
             } else {
-                $selection = Request-MediaApiProvider "image_ocr" "Image text extraction" "openai" "gpt-4o" $false
+                $selection = Request-MediaApiProvider "image_ocr" "Image text extraction" "openai" "gpt-5.5" $false
                 $IMAGE_OCR_PROVIDER = $selection.provider
                 $IMAGE_OCR_MODEL = $selection.model
             }
@@ -2703,7 +2749,7 @@ if ((-not $MEDIA_ENABLED) -and (Confirm-Prompt "Configure media tools now?")) {
         "3" {
             if ($ocrCurrentSupported -and (Test-CurrentMediaModelUsable $MODEL_PROVIDER)) {
                 $MEDIA_ENABLED = $true
-                $selection = Request-MediaApiProvider "image_ocr" "Image text extraction" "openai" "gpt-4o" $false
+                $selection = Request-MediaApiProvider "image_ocr" "Image text extraction" "openai" "gpt-5.5" $false
                 $IMAGE_OCR_PROVIDER = $selection.provider
                 $IMAGE_OCR_MODEL = $selection.model
                 $IMAGE_OCR_ENABLED = $true
@@ -2732,7 +2778,7 @@ if ((-not $MEDIA_ENABLED) -and (Confirm-Prompt "Configure media tools now?")) {
         $IMAGE_GENERATE_ENABLED = $true
     } elseif (($ImageGenChoice -eq "2" -and $imageGenCurrentSupported -and $imageGenCurrentUsable) -or ($ImageGenChoice -eq "1" -and (-not $imageGenCurrentSupported -or -not $imageGenCurrentUsable))) {
         $MEDIA_ENABLED = $true
-        $selection = Request-MediaApiProvider "image_generate" "Image generation" "openai" "gpt-image-1" $false
+        $selection = Request-MediaApiProvider "image_generate" "Image generation" "openai" "gpt-image-2.6-flare" $false
         $IMAGE_GENERATE_PROVIDER = $selection.provider
         $IMAGE_GENERATE_MODEL = $selection.model
         $IMAGE_GENERATE_ENABLED = $true
@@ -2758,7 +2804,7 @@ if ((-not $MEDIA_ENABLED) -and (Confirm-Prompt "Configure media tools now?")) {
         $VIDEO_INPUT_ENABLED = $true
     } elseif (($VideoChoice -eq "2" -and $videoCurrentSupported) -or ($VideoChoice -eq "1" -and (-not $videoCurrentSupported -or -not (Test-CurrentMediaModelUsable $MODEL_PROVIDER)))) {
         $MEDIA_ENABLED = $true
-        $selection = Request-MediaApiProvider "video" "Video understanding" "openai" "gpt-4o" $false
+        $selection = Request-MediaApiProvider "video" "Video understanding" "openai" "gpt-5.5" $false
         $VIDEO_INPUT_PROVIDER = $selection.provider
         $VIDEO_INPUT_MODEL = $selection.model
         $VIDEO_INPUT_ENABLED = $true
@@ -2881,12 +2927,18 @@ if ($CUSTOM_API_TOKEN)     { $envLines += "NULLION_CUSTOM_API_TOKEN=`"$CUSTOM_AP
 $enabledPlugins = "search_plugin,browser_plugin,workspace_plugin,media_plugin"
 $providerBindings = "search_plugin=$SEARCH_PROVIDER,media_plugin=local_media_provider"
 if ($EMAIL_CALENDAR_ENABLED) {
-    $enabledPlugins += ",email_plugin,calendar_plugin"
-    $providerBindings += ",email_plugin=google_workspace_provider,calendar_plugin=google_workspace_provider"
+    $enabledPlugins += ",email_plugin"
+    $providerBindings += ",email_plugin=google_workspace_provider"
+    if (Test-GoogleCalendarWrapper) {
+        $enabledPlugins += ",calendar_plugin"
+        $providerBindings += ",calendar_plugin=google_workspace_provider"
+    }
 } elseif ($CUSTOM_EMAIL_API_ENABLED) {
     $enabledPlugins += ",email_plugin"
     $providerBindings += ",email_plugin=custom_api_provider"
 }
+$googleWorkspaceScript = Get-GoogleWorkspaceScriptSetting
+if ($googleWorkspaceScript) { $envLines += "NULLION_GOOGLE_WORKSPACE_SCRIPT=`"$googleWorkspaceScript`"" }
 $envLines += "NULLION_ENABLED_PLUGINS=`"$enabledPlugins`""
 $envLines += "NULLION_PROVIDER_BINDINGS=`"$providerBindings`""
 $envLines += "NULLION_ACTIVITY_TRACE_ENABLED=false"

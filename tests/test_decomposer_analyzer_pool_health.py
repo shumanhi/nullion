@@ -4,6 +4,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+from hypothesis import given, settings, strategies as st
 import pytest
 
 from nullion import conversation_analyzer
@@ -21,7 +22,6 @@ from nullion.task_decomposer import (
     DecomposedTask,
     TaskDecomposer,
     _has_cycle,
-    _parse_decomposed_tasks,
     _parse_dag_plan,
     _response_text,
     _validate_dag_plan,
@@ -985,9 +985,12 @@ def test_task_decomposer_uses_scheduled_preview_system_override() -> None:
 
 
 def test_task_decomposer_parsing_and_validation_edges() -> None:
-    legacy = _parse_dag_plan('[{"title":"A","description":"A","tool_scope":[]},{"title":"B","description":"B","dependencies":[0]}]')
-    assert legacy.disposition == "sequential_mission"
-    assert _parse_decomposed_tasks("```json\n[{\"title\":\"A\",\"description\":\"A\"}]\n```")[0].title == "A"
+    tasks = '[{"title":"調査","description":"資料を探す"},{"title":"要約","dependencies":[0]}]'
+    assert _parse_dag_plan(tasks) is None
+    assert _parse_dag_plan('{"tasks":' + tasks + '}') is None
+    plan = _parse_dag_plan('{"disposition":"sequential_mission","tasks":' + tasks + '}')
+    assert plan is not None and plan.disposition == "sequential_mission"
+    assert plan.tasks[1].dep_indices == [0]
     assert _parse_dag_plan("no json") is None
     assert _response_text({"content": "text"}) == "text"
     assert _response_text({"content": [{"type": "output_text", "text": "a"}, "b", SimpleNamespace(text="c")]}) == "abc"
@@ -1291,7 +1294,7 @@ def test_health_monitor_pauses_terminal_model_auth_failures(monkeypatch) -> None
         button_labels=["Sign in"],
         auto_heal_fn=None,
     )
-    monkeypatch.setattr("nullion.remediation.playbook_for_service", lambda service_id: playbook if service_id == "model_api" else None)
+    monkeypatch.setattr("nullion.remediation.playbook_for_service", lambda service_id: playbook if service_id == "model_auth" else None)
 
     class Runtime:
         def __init__(self) -> None:
@@ -1510,3 +1513,46 @@ async def test_health_monitor_runs_sync_async_and_exception_probes() -> None:
 
     assert seen == ["sync", "async"]
     assert monitor._failure_counts["unknown"] == 1
+
+
+@given(attempts=st.lists(st.booleans(), min_size=1, max_size=9), missing=st.booleans())
+@settings(deadline=None, max_examples=24)
+def test_telegram_checks_consume_each_poll_once_and_drop_stale_fallbacks(attempts, missing):
+    from unittest.mock import patch
+    from nullion.health_probes import make_telegram_probe
+
+    calls = []
+    bot = SimpleNamespace(token=None if missing else "1:fake", last_poll_observation=None)
+    probe = make_telegram_probe(SimpleNamespace(bot=bot))
+
+    class Session:
+        async def __aenter__(self):
+            calls.append("init")
+            if replace:
+                bot.last_poll_observation = ProbeResult("telegram_bot", False, error="Conflict")
+            return self
+
+        async def __aexit__(self, *exc):
+            calls.append("close")
+
+    async def exercise():
+        nonlocal replace
+        with patch("nullion.telegram_transport.build_telegram_bot", return_value=Session()):
+            for ok in attempts:
+                sample = ProbeResult("telegram_bot", ok)
+                bot.last_poll_observation = sample
+                assert await probe() is sample
+                if not ok:
+                    assert await probe() is None
+            assert not calls
+            bot.last_poll_observation = None
+            assert (await probe()).ok == (not missing)
+            assert calls == ([] if missing else ["init", "close"])
+            bot.token = "1:fake"
+            replace = True
+            assert await probe() is None
+            assert (await probe()).error == "Conflict"
+            assert calls[-2:] == ["init", "close"]
+
+    replace = False
+    asyncio.run(exercise())

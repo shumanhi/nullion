@@ -44,27 +44,53 @@ def required_action_receipt_delivery(results):
 
 
 def record_reviewed_action_reply(results, user_message, reply):
+    return _record_reviewed_reply(results, user_message, reply, '_reviewed_action_reply')
+
+
+def record_reviewed_choice_reply(results, user_message, reply):
+    return _record_reviewed_reply(results, user_message, reply, '_reviewed_choice_reply')
+
+
+def _record_reviewed_reply(results, user_message, reply, key):
     """Called only after the owner's grounded completion review approves copy."""
     rows = list(results or ())
     for row in reversed(rows):
         output = _value(row, 'output')
         receipt = output.get('action_receipt') if isinstance(output, Mapping) else None
-        if (_value(row, 'status') == 'completed' and isinstance(receipt, Mapping)
-                and receipt.get('type') == 'action_receipt'
-                and hasattr(row, 'response_requirements')):
+        if key == '_reviewed_choice_reply':
+            eligible = row is rows[-1] and isinstance(output, Mapping) and output.get('requires_user_choice') is True
+        else:
+            eligible = (_value(row, 'status') == 'completed' and isinstance(receipt, Mapping)
+                        and receipt.get('type') == 'action_receipt')
+        if eligible and hasattr(row, 'response_requirements'):
             metadata = row.response_requirements if isinstance(row.response_requirements, Mapping) else {}
-            row.response_requirements = {**metadata, '_reviewed_action_reply': {
+            row.response_requirements = {**metadata, key: {
                 'version': 1, 'request_digest': _request_digest(user_message),
                 'reply_digest': _request_digest(reply), 'evidence_binding': _action_presentation_binding(rows)}}
             return True
     return False
 
 
+def is_reviewed_partial_reply(results, reply):
+    """Whether this text is the reviewed partial reply. Delivery no longer has the request itself."""
+    text = ' '.join(str(reply or '').split())
+    return bool(text) and any(' '.join(str(record.get('partial_reply') or '').split()) == text for row in results or ()
+                              if isinstance(record := _value(row, _KEY), Mapping) and record.get('version') == 1)
+
+
 def reviewed_action_reply_matches(results, user_message, reply):
+    return _reviewed_reply_matches(results, user_message, reply, '_reviewed_action_reply')
+
+
+def reviewed_choice_reply_matches(results, user_message, reply):
+    return _reviewed_reply_matches(results, user_message, reply, '_reviewed_choice_reply')
+
+
+def _reviewed_reply_matches(results, user_message, reply, key):
     rows = list(results or ())
     for row in reversed(rows):
         metadata = _value(row, 'response_requirements')
-        record = metadata.get('_reviewed_action_reply') if isinstance(metadata, Mapping) else None
+        record = metadata.get(key) if isinstance(metadata, Mapping) else None
         if (isinstance(record, Mapping) and record.get('version') == 1
                 and record.get('request_digest') == _request_digest(user_message)
                 and record.get('reply_digest') == _request_digest(reply)
@@ -103,9 +129,10 @@ def record_request_delivery_requirements(results, user_message, extensions, *, p
             origin = result.response_requirements.get('_retained_observation') if isinstance(result.response_requirements, dict) else None
             if isinstance(origin, dict):
                 record['_retained_observation'] = dict(origin)
-            reviewed = result.response_requirements.get('_reviewed_action_reply') if isinstance(result.response_requirements, dict) else None
-            if isinstance(reviewed, dict):
-                record['_reviewed_action_reply'] = dict(reviewed)
+            for key in ('_reviewed_action_reply', '_reviewed_choice_reply'):
+                reviewed = result.response_requirements.get(key) if isinstance(result.response_requirements, dict) else None
+                if isinstance(reviewed, dict):
+                    record[key] = dict(reviewed)
             result.response_requirements = record
             return True
     return False

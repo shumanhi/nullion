@@ -270,6 +270,10 @@ def test_builder_dependency_proposal_can_be_reviewed_and_accepted_from_web_api(
         assert pending
         assert pending[0]["approval_mode"] == "dependency"
         assert pending[0]["acceptance_benefit"] == proposal["acceptance_benefit"]
+        with builder_capabilities.proposal_resolution(runtime, proposal["proposal_id"]):
+            conflict = client.post(f"/api/builder/proposals/{proposal['proposal_id']}/reject")
+            assert conflict.status_code == 409
+            assert conflict.json()["ok"] is False
         assert "dependency:soundfile" in pending[0]["suggested_tags"]
         assert status["health"]["attention_needed"] >= 1
 

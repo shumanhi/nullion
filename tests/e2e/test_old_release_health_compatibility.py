@@ -23,7 +23,8 @@ def test_release_health_accepts_two_slow_required_bootstraps(tmp_path, monkeypat
     source = Path(updater.__file__).parent
     package = tmp_path / 'nullion'
     package.mkdir()
-    (package / '__init__.py').write_text(f'__path__.append({str(source)!r})\n')
+    (package / '__init__.py').write_text(
+        f'__path__.append({str(source)!r})\nfrom nullion.version import __version__\n')
     # Only external application construction is faked. Both real subprocess
     # boundaries, the installed health implementation and the old parent run.
     marker = tmp_path / 'web'

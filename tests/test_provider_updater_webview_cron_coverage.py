@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +35,7 @@ from nullion.memory import UserMemoryKind
 from nullion.reminders import reminder_chat_context
 from nullion.runtime_persistence import load_runtime_store, save_runtime_store
 from nullion.runtime_store import RuntimeStore
+from nullion.sqlite_connections import sqlite_connection
 from nullion.tools import (
     ToolInvocation,
     _build_create_cron_handler,
@@ -77,7 +80,7 @@ def registered_cron_operator(tmp_path,monkeypatch):
     users.save_user_registry(users.UserRegistry(True,[users.NullionUser('1','Fixture operator',role='admin')]))
 
 
-def test_cron_final_repair_evidence_preserves_account_result_head_and_tail() -> None:
+def test_cron_final_repair_evidence_keeps_all_account_results_within_budget() -> None:
     from nullion.cron_delivery import _cron_final_repair_tool_evidence
     from nullion.tools import ToolResult
 
@@ -102,11 +105,10 @@ def test_cron_final_repair_evidence_preserves_account_result_head_and_tail() -> 
 
     record = evidence[0]
     assert record["tool_name"] == "email_search"
-    assert record["items_truncated"] == {"shown": 8, "head": 5, "tail": 3, "total": 14}
-    assert record["items"][0]["title"] == "Rosemarie thread 0"
-    assert record["items"][-1]["title"] == "Rosemarie thread 13"
-    evidence_text = json.dumps(evidence)
-    assert "Rosemarie thread 7" not in evidence_text
+    assert [item["title"] for item in record["items"]] == [
+        f"Rosemarie thread {index}" for index in range(14)
+    ]
+    assert not record.get("content_truncated_for_prompt")
 
 
 def test_cron_block_reason_rejects_raw_terminal_stdout_delivery() -> None:
@@ -140,7 +142,7 @@ def test_cron_block_reason_rejects_raw_terminal_stdout_delivery() -> None:
 def test_cron_tool_handlers_cover_create_list_delete_toggle_and_run(tmp_path, monkeypatch,registered_cron_operator) -> None:
     monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", tmp_path / "runtime.db")
     monkeypatch.setattr(crons, "_cron_timezone", lambda: crons.timezone.utc)
-    monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace-a")
+    monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace_admin")
     monkeypatch.setattr("nullion.artifacts.is_safe_artifact_path", lambda path: True)
 
     create = _build_create_cron_handler(default_delivery_channel="web", default_delivery_target="web:operator")
@@ -152,7 +154,7 @@ def test_cron_tool_handlers_cover_create_list_delete_toggle_and_run(tmp_path, mo
                 "name": "Morning Brief",
                 "schedule": "*/5 * * * *",
                 "task": "Summarize",
-                "workspace_id": "workspace-a",
+                "workspace_id": "workspace_admin",
             },
         )
     )
@@ -186,7 +188,9 @@ def test_cron_tool_handlers_cover_create_list_delete_toggle_and_run(tmp_path, mo
 
     update = _build_update_cron_handler()
     assert update(invoke("update_cron", {})).error == "id is required"
-    assert update(invoke("update_cron", {"id": "missing", "name": "Nope"})).error == "No cron found with id='missing'"
+    missing = update(invoke("update_cron", {"id": "missing", "name": "Nope"}))
+    assert missing.status == "failed" and missing.output["reason"] == "cron_not_found"
+    assert missing.output["executed"] is False and missing.error == "Scheduled task not found."
     renamed = update(
         invoke(
             "update_cron",
@@ -212,7 +216,7 @@ def test_cron_tool_handlers_cover_create_list_delete_toggle_and_run(tmp_path, mo
     artifact.write_text("{}", encoding="utf-8")
     run = _build_run_cron_handler(lambda job: {"text": f"finished\nMEDIA:{artifact}", "artifact_paths": [{"path": str(artifact)}]})
     assert run(invoke("run_cron", {})).error == "id or name is required"
-    by_name = run(invoke("run_cron", {"name": "morning brief"}))
+    by_name = run(invoke("run_cron", {"name": "morning brief v2"}))
     assert by_name.status == "completed"
     assert "task" not in by_name.output
     assert by_name.output["has_task"] is True
@@ -352,7 +356,7 @@ def test_cron_tool_handlers_cover_create_list_delete_toggle_and_run(tmp_path, mo
     assert no_runner.error == "This runtime can list crons but cannot run them on demand."
     assert "task" not in no_runner.output
 
-    second = create(invoke("create_cron", {"name": "Morning Brief Copy", "schedule": "*/10 * * * *", "task": "Summarize", "workspace_id": "workspace-a"}))
+    second = create(invoke("create_cron", {"name": "Morning Brief Copy", "schedule": "*/10 * * * *", "task": "Summarize", "workspace_id": "workspace_admin"}))
     bulk = run(invoke("run_cron", {"ids": [cron_id, second.output["id"]]}))
     assert bulk.status == "completed"
     assert bulk.output["started_count"] == 2
@@ -381,10 +385,10 @@ def test_cron_tool_handlers_cover_create_list_delete_toggle_and_run(tmp_path, mo
 
     ambiguous = run(invoke("run_cron", {"name": "morning"}))
     assert ambiguous.status == "failed"
-    assert "Multiple crons matched" in ambiguous.error
+    assert ambiguous.output["reason"] == "cron_selection_required"
     assert ambiguous.output["matches"][0]["selection_index"] == 1
     assert ambiguous.output["matches"][0]["reply_with"] == "1"
-    assert "1. Morning Brief" in ambiguous.output["message"]
+    assert {row["id"] for row in ambiguous.output["matches"]} == {cron_id, second.output["id"]}
 
     delete = _build_delete_cron_handler()
     assert delete(invoke("delete_cron", {})).error == "id is required"
@@ -441,6 +445,16 @@ def test_create_cron_blocks_second_creation_in_same_capsule(tmp_path, monkeypatc
     monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace-a")
 
     create = _build_create_cron_handler(default_delivery_channel="telegram", default_delivery_target="100001")
+    with monkeypatch.context() as locked:
+        def busy(**kwargs):
+            import sqlite3
+            raise sqlite3.OperationalError("busy")
+
+        locked.setattr(crons, "list_crons", busy)
+        result = create(ToolInvocation("first-unreadable", "create_cron", "telegram_chat",
+            {"name": "記録", "schedule": "*/30 * * * *", "task": "指定の資料を確認"},
+            capsule_id="turn-create-once"))
+        assert result.status == "failed" and result.output["reason"] == "scheduler_unreadable"
     first = create(
         ToolInvocation(
             "inv-create-1",
@@ -462,7 +476,7 @@ def test_create_cron_blocks_second_creation_in_same_capsule(tmp_path, monkeypatc
             "telegram_chat",
             {
                 "name": "noop",
-                "schedule": "0 0 31 2 *",
+                "schedule": "0 0 * * *",
                 "task": "noop",
                 "workspace_id": "workspace-a",
             },
@@ -477,7 +491,7 @@ def test_create_cron_blocks_second_creation_in_same_capsule(tmp_path, monkeypatc
     assert [job.name for job in jobs] == ["Delivery tracker"]
 
 
-def test_run_cron_matches_diacritic_user_reference_against_enabled_job_task(tmp_path, monkeypatch) -> None:
+def test_run_cron_starts_the_only_job_with_this_word_in_its_name(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", tmp_path / "runtime.db")
     monkeypatch.setattr(crons, "_cron_timezone", lambda: crons.timezone.utc)
     monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace-a")
@@ -494,15 +508,15 @@ def test_run_cron_matches_diacritic_user_reference_against_enabled_job_task(tmp_
         return {"cron_delivery_status": "deferred"}
 
     result = _build_run_cron_handler(runner)(
-        invoke("run_cron", {"name": "Trigger my Nulliøn tracker"})
+        invoke("run_cron", {"name": "Nullión"})
     )
 
     assert result.status == "completed"
+    assert result.output["name"] == job.name
     assert ran == [job.id]
-    assert "mini_agent_dispatch" not in result.output
 
 
-def test_run_cron_resolves_unique_descriptive_reference_without_exact_name(tmp_path, monkeypatch) -> None:
+def test_run_cron_requires_selection_even_for_a_unique_descriptive_reference(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", tmp_path / "runtime.db")
     monkeypatch.setattr(crons, "_cron_timezone", lambda: crons.timezone.utc)
     monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace-a")
@@ -530,11 +544,12 @@ def test_run_cron_resolves_unique_descriptive_reference_without_exact_name(tmp_p
         invoke("run_cron", {"name": "Trigger my nullion cron"})
     )
 
-    assert result.status == "completed"
-    assert ran == [target.id]
+    assert result.output["reason"] == "cron_selection_required"
+    assert [row["id"] for row in result.output["matches"]] == [target.id]
+    assert ran == []
 
 
-def test_run_cron_resolves_small_name_typo_against_unique_cron(tmp_path, monkeypatch) -> None:
+def test_run_cron_typo_cannot_dispatch_a_job(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", tmp_path / "runtime.db")
     monkeypatch.setattr(crons, "_cron_timezone", lambda: crons.timezone.utc)
     monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace-a")
@@ -562,7 +577,13 @@ def test_run_cron_resolves_small_name_typo_against_unique_cron(tmp_path, monkeyp
         invoke("run_cron", {"name": "trigger my provinctown cron"})
     )
 
-    assert result.status == "completed"
+    assert result.output["reason"] == "cron_selection_required"
+    assert target.id in {row["id"] for row in result.output["matches"]}
+    assert ran == []
+    handler = _build_run_cron_handler(runner)
+    wrong_id = handler(invoke("run_cron", {"id": "removed-id", "name": target.name}))
+    assert wrong_id.status == "failed" and ran == []
+    assert handler(invoke("run_cron", {"id": target.id})).status == "completed"
     assert ran == [target.id]
 
 
@@ -586,9 +607,9 @@ def test_run_cron_returns_numbered_choices_for_ambiguous_descriptive_reference(t
     result = _build_run_cron_handler(lambda job: "ran")(invoke("run_cron", {"name": "stock cron"}))
 
     assert result.status == "failed"
-    assert "choose by number" in result.error
+    assert result.output["reason"] == "cron_selection_required"
     assert [match["selection_index"] for match in result.output["matches"]] == [1, 2, 3]
-    assert "1. Daily Pre-Market Stock Research" in result.output["message"]
+    assert "Daily Pre-Market Stock Research" in result.output["message"]
     assert result.output["matches"][0]["reply_with"] == "1"
 
 
@@ -691,15 +712,15 @@ def test_telegram_manual_cron_runner_uses_structured_delivery_workflow() -> None
     from nullion.cron_delivery import cron_delivery_block_reason, cron_structured_result_block_reason
 
     source = inspect.getsource(telegram_entrypoint._build_runtime_service_from_settings)
-    block_source = inspect.getsource(cron_delivery_block_reason)
-    structured_block_source = inspect.getsource(cron_structured_result_block_reason)
-
     assert "run_cron_delivery_workflow" in source
     assert "CronRunDeliveryCallbacks" in source
     assert "scheduled_task_delivery_text" in source
     assert "cron_delivery_block_reason" in source
-    assert "cron_structured_result_block_reason" in block_source
-    assert "raw_tool_payload_blocked" in structured_block_source
+    blocked = {"raw_tool_payload_blocked": True}
+    assert cron_delivery_block_reason(blocked, "合計", []) == "cron_run_raw_tool_payload"
+    assert cron_structured_result_block_reason(blocked, [], text="合計") == "cron_run_raw_tool_payload"
+    assert cron_delivery_block_reason({}, "合計", []) is None
+    assert cron_structured_result_block_reason({}, [], text="合計") is None
     assert "service.handle_text_message(\n            text=f\"[Manual scheduled task run:" not in source
     assert "message = f\"Scheduled task:" not in source
 
@@ -757,7 +778,7 @@ def test_messaging_runtime_manual_cron_blocks_raw_connector_payload_before_platf
             [
                 "NULLION_HOME=" + str(tmp_path),
                 "NULLION_MODEL_PROVIDER=openai",
-                "NULLION_OPENAI_API_KEY=test-key",
+                "NULLION_OPENAI_API_KEY=sk-test-key",
                 *env_lines,
             ]
         ),
@@ -857,7 +878,7 @@ def test_messaging_runtime_manual_cron_can_send_non_telegram_platform_delivery(
             [
                 "NULLION_HOME=" + str(tmp_path),
                 "NULLION_MODEL_PROVIDER=openai",
-                "NULLION_OPENAI_API_KEY=test-key",
+                "NULLION_OPENAI_API_KEY=sk-test-key",
                 *env_lines,
             ]
         ),
@@ -1010,6 +1031,71 @@ def test_telegram_recovery_restores_good_backup_instead_of_empty_runtime(tmp_pat
     assert [record.action for record in runtime.store.list_audit_records()] == ["good.backup.state"]
     loaded = load_runtime_store(checkpoint)
     assert [record.action for record in loaded.list_audit_records()] == ["good.backup.state"]
+
+
+@pytest.mark.parametrize("database_alias", [False, True])
+def test_telegram_recovery_holds_cron_writes_through_auxiliary_restore(
+    monkeypatch, tmp_path, database_alias,
+) -> None:
+    checkpoint = tmp_path / "runtime.db"
+    if database_alias:
+        try:
+            checkpoint.symlink_to(tmp_path / "physical.db")
+        except OSError as exc:
+            pytest.skip(f"Symlinks unavailable: {exc}")
+    monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", checkpoint)
+    save_runtime_store(RuntimeStore(), checkpoint)
+    checkpoint.with_name("runtime.db.bak").write_bytes(checkpoint.read_bytes())
+    checkpoint.write_text("not sqlite", encoding="utf-8")
+    restoring_auxiliary = threading.Event()
+    allow_recovery = threading.Event()
+    write_connected = threading.Event()
+    restore_auxiliary = telegram_entrypoint.restore_sqlite_auxiliary_rows_from_candidates
+    cron_connection = crons.sqlite_connection
+
+    def pause_auxiliary_restore(*args):
+        restoring_auxiliary.set()
+        assert allow_recovery.wait(5)
+        return restore_auxiliary(*args)
+
+    @contextmanager
+    def observe_cron_connection(*args, **kwargs):
+        write_connected.set()
+        with cron_connection(*args, **kwargs) as connection:
+            yield connection
+
+    monkeypatch.setattr(telegram_entrypoint, "restore_sqlite_auxiliary_rows_from_candidates", pause_auxiliary_restore)
+    monkeypatch.setattr(crons, "sqlite_connection", observe_cron_connection)
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        recovery = worker.submit(
+            telegram_entrypoint._recover_runtime_from_corrupt_checkpoint, checkpoint, ValueError("Invalid runtime"),
+        )
+        try:
+            assert restoring_auxiliary.wait(3)
+            write = worker.submit(crons.add_cron, "Planification", "0 * * * *", "Vérifier.", False)
+            assert not write_connected.wait(0.15), "Cron writes reached SQLite before auxiliary recovery finished"
+        finally:
+            allow_recovery.set()
+        recovery.result(timeout=4)
+        saved_job = write.result(timeout=4)
+    assert crons.get_cron(saved_job.id) is not None
+    assert checkpoint.is_symlink() == database_alias
+
+
+def test_telegram_recovery_does_not_quarantine_locked_sqlite(monkeypatch, tmp_path) -> None:
+    checkpoint = tmp_path / "runtime.db"
+    save_runtime_store(RuntimeStore(), checkpoint)
+
+    def short_connection(path, *, timeout):
+        return sqlite_connection(path, timeout=0.05)
+
+    monkeypatch.setattr(telegram_entrypoint, "sqlite_connection", short_connection)
+    with sqlite_connection(checkpoint) as connection:
+        connection.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError) as busy:
+            telegram_entrypoint._recover_runtime_from_corrupt_checkpoint(checkpoint, ValueError("Load failed"))
+        assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    assert checkpoint.exists() and not list(tmp_path.glob("runtime.db.corrupt-*"))
 
 
 def test_telegram_recovery_without_good_backup_starts_empty_runtime(tmp_path) -> None:

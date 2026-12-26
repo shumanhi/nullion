@@ -8,7 +8,6 @@ from nullion.messaging_delivery_contract import (
     deferred_cron_status_owned_by_background_from_event,
     foreground_deferred_cron_planner_status_from_event,
     foreground_reply_should_be_suppressed,
-    task_status_has_active_work,
 )
 
 
@@ -185,20 +184,3 @@ def test_run_cron_flag_can_suppress_duplicate_foreground_reply() -> None:
     ]
 
     assert foreground_reply_should_be_suppressed(tool_results)
-
-
-def test_terminal_activity_rows_do_not_keep_platform_typing_alive() -> None:
-    active_text = "→ Working on 1 task:\n  ◐ Search mail"
-    terminal_with_activity_text = (
-        "Planner: Sequential mission\n"
-        "→ Working on 2 tasks:\n"
-        "  ✕ Search mail\n"
-        "  ✕ Evaluate whether to report\n\n"
-        "Activity\n"
-        "✓ Search mail tools\n"
-        "  ✓ file_read"
-    )
-
-    assert task_status_has_active_work(active_text)
-    assert task_status_has_active_work("⏰ **SCHEDULED TASK**\nFor: Daily report\n  ◑ Running: Daily report")
-    assert not task_status_has_active_work(terminal_with_activity_text)

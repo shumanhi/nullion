@@ -103,7 +103,7 @@ def drain_test_builder_tasks(monkeypatch, _close_test_timers):
     completed = []
     original_schedule = builder_background.schedule_builder_background_task
 
-    def schedule(label, worker):
+    def schedule(label, worker, **options):
         done = threading.Event()
 
         def run():
@@ -112,7 +112,7 @@ def drain_test_builder_tasks(monkeypatch, _close_test_timers):
             finally:
                 done.set()
 
-        accepted = original_schedule(label, run)
+        accepted = original_schedule(label, run, **options)
         if accepted:
             completed.append((label, done))
         return accepted

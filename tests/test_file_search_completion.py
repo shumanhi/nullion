@@ -1,8 +1,7 @@
 """A complete bounded filename search proves absence; stale scope is not consent."""
 from types import SimpleNamespace
 import pytest
-from nullion.agent_orchestrator import (_completion_review_evidence_result_is_positive,
-    _completion_review_scope_contract,_CompletionRequirementContractRow)
+from nullion.agent_turn.policy import _completion_review_scope_contract, _CompletionRequirementContractRow
 from nullion.tools import ToolResult,ToolInvocation,_build_file_search_handler
 
 
@@ -15,10 +14,11 @@ def test_complete_empty_filename_search_is_scoped_negative_evidence(tmp_path):
     result=search(tmp_path)
     assert result.output['searched_roots']==[str(tmp_path)]
     assert result.output['searched_file_count']==0
-    assert _completion_review_evidence_result_is_positive(result)
+    assert result.output['search_coverage']['complete'] is True
+    assert result.output['search_coverage']['mode'] == 'filename'
 
 
-@pytest.mark.parametrize('case',['truncated','content','missing_root','walk_error','malformed','legacy'])
+@pytest.mark.parametrize('case',['truncated','content','missing_root','walk_error'])
 def test_partial_or_unqualified_absence_is_not_completion_evidence(tmp_path,monkeypatch,case):
     if case=='truncated':
         (tmp_path/'one').write_text('x');monkeypatch.setenv('NULLION_FILE_SEARCH_MAX_ENTRIES','1')
@@ -28,9 +28,11 @@ def test_partial_or_unqualified_absence_is_not_completion_evidence(tmp_path,monk
         def walk(*args,onerror,**kwargs):onerror(PermissionError('denied'));return iter(())
         monkeypatch.setattr(tools.os,'walk',walk)
     result=search(tmp_path,search_contents=case=='content')
-    if case=='malformed':result.output['searched_file_count']=True
-    if case=='legacy':result.output.pop('search_coverage')
-    assert not _completion_review_evidence_result_is_positive(result)
+    coverage = result.output['search_coverage']
+    if case == 'content':
+        assert coverage['mode'] == 'filename_and_content_prefix'
+    else:
+        assert coverage['complete'] is False
 
 
 @pytest.mark.parametrize('material_tool',['file_search','pdf_create'])

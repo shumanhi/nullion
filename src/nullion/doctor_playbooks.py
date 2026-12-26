@@ -42,7 +42,7 @@ def _get_doctor_action(runtime: Any, action_id: str) -> dict[str, Any]:
     return action
 
 
-def _reason_fields(action: dict[str, Any]) -> dict[str, str]:
+def doctor_reason_fields(action: dict[str, Any]) -> dict[str, str]:
     raw = str(action.get("reason") or action.get("source_reason") or "")
     fields: dict[str, str] = {}
     for part in raw.split(";"):
@@ -54,7 +54,7 @@ def _reason_fields(action: dict[str, Any]) -> dict[str, str]:
 
 def _cancel_related_runtime_work(runtime: Any, action: dict[str, Any], *, source: str) -> list[str]:
     """Best-effort cancellation for structured work referenced by a Doctor action."""
-    fields = _reason_fields(action)
+    fields = doctor_reason_fields(action)
     store = _runtime_store(runtime)
     cancelled: list[str] = []
 
@@ -178,7 +178,7 @@ def _numbered_lines(items: list[str]) -> list[str]:
 
 def format_doctor_action_inspection(runtime: Any, action: dict[str, Any]) -> str:
     """Render concrete Doctor evidence for chat surfaces."""
-    fields = _reason_fields(action)
+    fields = doctor_reason_fields(action)
     action_id = str(action.get("action_id") or "")
     lines = [
         "Doctor run inspection",

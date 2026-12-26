@@ -20,7 +20,8 @@ pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason
 def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_path, monkeypatch, record_property):
     from fastapi.testclient import TestClient
 
-    from nullion.agent_orchestrator import AgentOrchestrator, _compact_tool_output_for_repair
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.agent_turn.context import _compact_tool_output_for_repair
     from nullion.plugins.browser_plugin import browser_use_adapter, browser_use_worker, register_browser_tools
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.policy import BoundaryKind, BoundaryPolicyRule, GLOBAL_PERMISSION_PRINCIPAL, PolicyMode
@@ -168,7 +169,8 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
             try:
                 return self.turn(**kwargs)
             except Exception as error:
-                self.error = error
+                if self.error is None:
+                    self.error = error
                 raise
 
         def turn(self, **kwargs):
@@ -231,12 +233,12 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
                         "url = read['page_url']\n"
                         f"assert url.endswith({redirected_location!r})\n"
                     )
-                mode = ("'execution_kind':'adaptive_interaction'," if implicit
-                        else "'execution_kind':'native_controls',")
-                program += (
-                    f"opened = call_tool('browser_run_task', {{'task':{heading!r}, 'url':url, "
-                    f"{mode}'ready_text':{control if implicit else '受付窓口'!r}}})\n"
-                )
+                # One caller knows a landmark. The other must discover the
+                # first control after navigation without a guessed label.
+                mode = ("'execution_kind':'adaptive_interaction'" if implicit
+                        else "'execution_kind':'native_controls','ready_text':'受付窓口'")
+                program += f"opened = call_tool('browser_run_task', {{'task':{heading!r}, 'url':url, {mode}}})\n"
+
                 if implicit:
                     program += (
                         "other_url = catalog['output']['results'][1]['url']\n"
@@ -273,16 +275,16 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
                     assert view["actionable_element_count"] > view["shown_element_count"]
                     assert view["elements"][0]["label"] == "受付窓口"
                     assert view["elements"][0]["source_pointer"] == "/snapshot/elements/106"
-                    assert view["elements"][1]["label"] == "人数"
-                    assert view["elements"][1]["selected_option_text"] == "二名"
-                    assert "value" not in view["elements"][1]
-                    assert view["elements"][2]["label"] == "未表示"
-                    assert "selected_option_text" not in view["elements"][2]
-                    assert view["elements"][3]["label"] == "全体の表示が長い項目"
-                    assert "selected_option_text" not in view["elements"][3]
-                    assert view["elements"][4]["text"] == "日付を設定"
+                    controls = {row.get("label"): row for row in view["elements"]}
+                    party = controls["人数"]
+                    assert party["selected_option_text"] == "二名" and "value" not in party
+                    assert party["source_pointer"] == "/snapshot/elements/107"
+                    assert "selected_option_text" not in controls["全体の表示が長い項目"]
+                    assert "表示されない設定" not in json.dumps(view, ensure_ascii=False)
+                    assert "selected_option_text" not in controls.get("未表示", {})
+                    assert any(row.get("text") == "日付を設定" for row in view["elements"])
                     assert view["control_selections"] == [{
-                        "element_id": view["elements"][1]["element_id"], "label": "人数",
+                        "element_id": party["element_id"], "label": "人数",
                         "selected_option_text": "二名",
                     }]
                 element = result_view["snapshot"]["elements"][0]
@@ -298,7 +300,7 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
                 if role == "combobox":
                     plan["query"] = control
                 program = (
-                    "assert opened['status'] == 'completed' and opened['output']['observation_readiness']['verified']\n"
+                    f"assert opened['status'] == 'completed' and opened['output']['observation_readiness']['verified'] is {not implicit}\n"
                     f"element = [row for row in opened['output']['snapshot']['elements'] "
                     f"if row['element_id'] == {element['element_id']!r}][0]\n"
                     f"assert element['role'] == {role!r}\n"
@@ -310,7 +312,7 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
                 if implicit:
                     program += (
                         "stale = call_tool(action, {'session_id':args['session_id'],'element_id':'stale-id'}, on_error='return')\n"
-                        "assert stale['output']['reason'] == 'element_not_found' and stale['output']['executed'] is False\n"
+                        "assert stale['output']['validation']['code'] == 'element_not_found' and stale['output']['executed'] is False\n"
                         "refreshed = call_tool('browser_snapshot', {'session_id':args['session_id'],'max_elements':250})\n"
                         "assert refreshed['output']['session_id'] == args['session_id']\n"
                         f"args['element_id'] = [row['element_id'] for row in refreshed['output']['snapshot']['elements'] "
@@ -321,6 +323,9 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
                     program += (
                         f"alternate = call_tool('browser_snapshot', {{'session_id':'another-tab','url':{alternate_url!r}}})\n"
                         "assert alternate['output']['session_id'] != args['session_id']\n"
+                        f"active = call_tool('browser_snapshot', {{'session_id':{compact['session_id']!r}}})\n"
+                        "assert active['output']['session_id'] == alternate['output']['session_id']\n"
+                        "assert active['output']['page_url'] == alternate['output']['page_url']\n"
                         "ambiguous_args = dict(args)\n"
                         f"ambiguous_args['session_id'] = {compact['session_id']!r}\n"
                         "rejected = call_tool(action, ambiguous_args, on_error='return')\n"
@@ -414,6 +419,7 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
             {"title": "Recogida", "url": discovered_url, "snippet": "Recogida en tiendas."},
             {"title": "Sucursal Norte", "url": second_source_url, "snippet": "Horarios de recogida."},
         ]
+    monkeypatch.setenv("NULLION_ENABLED_PLUGINS", "search_plugin")
     monkeypatch.setenv("NULLION_PROVIDER_BINDINGS", "search_plugin=brave_search_provider")
     monkeypatch.setenv("NULLION_BRAVE_SEARCH_API_KEY", "fixture-search-key")
     monkeypatch.setattr("nullion.providers.resolve_plugin_provider_kwargs", lambda **kwargs: {"web_searcher": search})
@@ -446,7 +452,8 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
                 failures = [row for row in browser_steps if row["status"] == "failed"]
                 if case and case[3] == "button":
                     assert [row["output"]["reason"] for row in failures] == [
-                        "browser_interaction_source_not_observed", "element_not_found"]
+                        "browser_interaction_source_not_observed", "invalid_tool_arguments"]
+                    assert failures[1]["output"]["validation"]["code"] == "element_not_found"
                     assert all(row["output"]["executed"] is False for row in failures)
                 elif case:
                     assert [row["output"]["validation"]["code"] for row in failures] == [
@@ -468,7 +475,7 @@ def test_browser_native_steps_keep_source_and_result_in_the_action_session(tmp_p
                 interaction_seconds.append(elapsed)
                 names = [] if case[3] == "button" else ["browser_snapshot", "browser_read_pages"]
                 continuation = (["browser_snapshot", "browser_click_id", "browser_snapshot", "browser_click_id"]
-                                if case[3] == "button" else ["browser_snapshot", "browser_snapshot", "browser_select_combobox"])
+                                if case[3] == "button" else ["browser_snapshot"] * 3 + ["browser_select_combobox"])
                 captures = ["browser_run_task"] * (4 if case[3] == "button" else 1)
                 assert [row["tool_name"] for row in actions] == [*names, *captures, *continuation]
                 if case[3] == "button":
@@ -519,6 +526,8 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
         def do_GET(self):
             if self.path.startswith("/query/"):
                 requests.append(self.path)
+                if self.path.endswith("external"):
+                    time.sleep(3.6)
                 if self.path.endswith("pending"):
                     time.sleep(1.5)
                 if self.path.endswith("stale"):
@@ -526,10 +535,19 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
                 errored = self.path.endswith("error")
                 body = b"temporarily unavailable" if errored else b""
                 self.send_response(503 if errored else 204)
+                self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
+                return
+            if self.path == "/late":
+                body = b"""<main></main><script>setTimeout(() => {
+                    document.querySelector('main').innerHTML='<p>10:45 disponible</p>'},350)</script>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if self.path == "/results":
                 requests.append(self.path)
@@ -550,6 +568,31 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
               <script>
               document.querySelector('button').onclick = async () => {{
                 const scenario = {json.dumps(case)};
+                if (scenario === 'choice' || scenario === 'expanded') {{
+                  const button = document.querySelector('button');
+                  button.setAttribute(scenario === 'choice' ? 'aria-selected' : 'aria-expanded', 'true');
+                  document.querySelector('output').innerHTML = '<p>選択中</p>';
+                  return;
+                }}
+                if (['route', 'deferred', 'preview'].includes(scenario)) {{
+                  history.pushState(null, '', '/schedule');
+                  const output = document.querySelector('output');
+                  output.innerHTML = '<h2>日程</h2>';
+                  if (scenario === 'route') document.querySelector('main').setAttribute('aria-busy','true');
+                  setTimeout(() => {{
+                    document.querySelector('main').removeAttribute('aria-busy');
+                    output.innerHTML += '<p class="loaded">本日空きなし</p>';
+                  }}, scenario === "deferred" ? 3600 : 1050);
+                  return;
+                }}
+                if (['external', 'settled', 'local'].includes(scenario)) {{
+                  history.pushState(null, '', '/schedule');
+                  const output = document.querySelector('output');
+                  output.innerHTML = '<h2>日程</h2>';
+                  await fetch((scenario === 'local' ? '' : 'http://127.0.0.1:' + location.port) + '/query/' + scenario);
+                  output.innerHTML += '<p class="loaded">本日空きなし</p>';
+                  return;
+                }}
                 if (scenario === 'navigate') {{
                   location.assign('/results');
                   return;
@@ -563,6 +606,10 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
                   setTimeout(() => output.innerHTML = '<p class="empty">Sin horarios disponibles</p>', 150);
                 }}
                 if (scenario === 'stale') output.innerHTML = '<p class="result">Resultado actualizado</p>';
+                if (scenario === 'panel') {{
+                  output.innerHTML = '<section style="opacity:0"><button role="option">雲海</button></section>';
+                  setTimeout(() => output.firstChild.style.opacity = "1", 250);
+                }}
                 if (scenario === 'field') document.querySelector('#arrival').value = '2026-12-05';
               }};
               </script></main>"""
@@ -583,8 +630,24 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
     result_landmark = {"ready_selector": ".result", "timeout_seconds": 1}
     scoped_result = {**result_landmark, "ready_contains": "Resultado actualizado"}
     cases = [
+        ("deferred", "browser_click_id", {"ready_selector": ".loaded", "timeout_seconds": 5},
+         ".loaded", None, "no_request_observed", None),
+        ("external", "browser_click_element", {"ready_selector": ".loaded"},
+         ".loaded", None, "no_request_observed", None),
+        ("local", "browser_click_id", {"ready_text": "別の結果"},
+         None, None, "response_completed", 204),
+        ("settled", "browser_click_element", {"ready_any": [{"ready_text": "別の結果"}, {"ready_selector": ".later"}]},
+         None, None, "no_request_observed", None),
+        ("choice", "browser_click_id", {"ready_text": "別の結果"}, None, None, "no_request_observed", None),
+        ("expanded", "browser_click_element", {"ready_selector": ".later"}, None, None, "no_request_observed", None),
+        ("preview", "browser_click_id", {"ready_text": "別の結果"},
+         None, None, "no_request_observed", None),
+        ("route", "browser_click_id", {},
+         None, None, "no_request_observed", None),
         ("empty", "browser_click_id", landmarks, ".empty", "Sin horarios disponibles", "response_completed", 204),
         ("error", "browser_click_element", landmarks, ".error", "Error de servicio", "response_completed", 503),
+        ("panel", "browser_click_id", {"ready_text": "雲海", "timeout_seconds": 1},
+         None, None, "response_completed", 204),
         ("bare", "browser_click", {}, None, None, "response_completed", 204),
         ("pending", "browser_click_id", landmarks, None, None, "request_pending", None),
         ("stale", "browser_click_id", scoped_result, ".result", "Resultado actualizado", "response_completed", 204),
@@ -603,6 +666,17 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
         return result.output
 
     try:
+        # The previous worker released its own tab. There is no implicit page
+        # in this new session. Correct the read without reopening that worker.
+        blank = registry.invoke(ToolInvocation("empty", "browser_read_pages", "action-observation",
+            {"session_id": "late", "pages": [{"read_kind": "text"}]}))
+        assert blank.status == "failed" and blank.output["reason"] == "source_not_ready", blank
+        assert blank.output["recovery"]["kind"] == "correct_arguments"
+        invoke("browser_navigate", "late", url=f"http://127.0.0.1:{server.server_port}/late")
+        assert "10:45 disponible" in invoke("browser_extract_text", "late")["text"]
+        captured = invoke("browser_read_pages", "late", pages=[{"read_kind": "text"}])
+        assert "10:45 disponible" in captured["documents"][0]["text"]
+        form_times = []
         for case, tool, plan, selector, fact, network_status, status_code in cases:
             url = f"http://localhost:{server.server_port}/form/{case}"
             initial = invoke("browser_snapshot", case, url=url)
@@ -613,22 +687,58 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
             started = time.monotonic()
             result = invoke(tool, case, observe_after=plan, **target)
             elapsed = time.monotonic() - started
-            observations.append(elapsed)
+            if case in {"choice", "expanded"}:
+                assert result["page_url"] == url and result["session_id"] == initial["session_id"]
+                assert result["observation_readiness"]["reason"] == "source_not_ready"
+                assert not result["observation_readiness"]["verified"]
+                assert "選択中" in result["snapshot"]["page_text_excerpt"]
+                form_times.append(elapsed)
+                continue
+            if case in {"external", "deferred"}:
+                assert 3.5 < elapsed < 7
+            elif case in {"preview", "settled", "local"}:
+                assert (5.8 < elapsed < 8 if case == "settled" else elapsed < 5)
+                assert result["observation_readiness"]["reason"] == "source_not_ready"
+                record_property("unmatched_route_seconds", elapsed)
+            elif case == "route":
+                assert elapsed < 3  # The address changed without a landmark, so this waits for a form that is drawn later.
+            else:
+                observations.append(elapsed)
             assert result["session_id"] == initial["session_id"]
             expected_url = {
+                "deferred": f"http://localhost:{server.server_port}/schedule",
+                "route": f"http://localhost:{server.server_port}/schedule",
+                "preview": f"http://localhost:{server.server_port}/schedule",
+                "local": f"http://localhost:{server.server_port}/schedule",
+                "settled": f"http://localhost:{server.server_port}/schedule",
+                "external": f"http://localhost:{server.server_port}/schedule",
                 "stale": url + "?refresh=1",
                 "navigate": f"http://localhost:{server.server_port}/results",
             }.get(case, url)
             assert result["page_url"] == expected_url
             assert result["observation_status"] == "completed" and result["completion_scope"] == "tool_step"
             network = result["network_observation"]
+            if case == "local":
+                assert network["status"] == "response_completed" and network["http_status"] == 204
+                assert "本日空きなし" in result["snapshot"]["page_text_excerpt"]
+                assert not result["observation_readiness"]["verified"]
+                continue
+            if case in {"route", "deferred", "preview", "external", "settled"}:
+                assert network == {"status": "no_request_observed"}
+                assert result["observation_readiness"]["verified"] is (case in {"deferred", "external"})
+                assert "本日空きなし" in result["snapshot"]["page_text_excerpt"]
+                continue
             assert network["request_count"] == 1 and network.get("http_status") == status_code, (case, network)
             allowed_states = {network_status}
-            if selector and network_status == "response_completed":
+            if (selector or case == "panel") and network_status == "response_completed":
                 allowed_states.add("response_received")
             assert network["status"] in allowed_states, (case, network)
             readiness = result["observation_readiness"]
-            assert readiness["verified"] is bool(selector), (case, readiness, result["snapshot"])
+            assert readiness["verified"] is bool(selector or case == "panel"), (case, readiness, result["snapshot"])
+            if case == "panel":
+                assert readiness["matched_condition"] == {"ready_text": "雲海"}
+                option, = (row for row in result["snapshot"]["elements"] if row["role"] == "option")
+                assert option["visible"] and option["text"] == "雲海" and option["element_id"]
             if selector:
                 expected_condition = {"ready_selector": selector}
                 if case == "stale":
@@ -642,7 +752,10 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
                 assert readiness["reason"] == "source_not_ready"
                 assert any(item["text"] == "Consultar" for item in result["snapshot"]["elements"])
                 assert elapsed >= 0.5
-        assert requests == ["/query/empty", "/query/error", "/query/bare", "/query/pending", "/query/stale",
+        assert len(form_times) == 2 and max(form_times) < 8 and sum(form_times) / len(form_times) < 7
+        record_property("changed_form_max_seconds", max(form_times))
+        record_property("changed_form_mean_seconds", sum(form_times) / len(form_times))
+        assert requests == ["/query/external", "/query/local", "/query/settled", "/query/empty", "/query/error", "/query/panel", "/query/bare", "/query/pending", "/query/stale",
                             "/query/field", "/results"]
         assert max(observations) < 2 and sum(observations) / len(observations) < 0.8
         record_property("observed_action_max_seconds", max(observations))
@@ -654,7 +767,7 @@ def test_observed_actions_distinguish_empty_failed_and_pending_results(tmp_path,
         server.server_close()
 
 
-def test_open_date_grid_survives_bounded_browser_handoff(monkeypatch):
+def test_open_date_grid_survives_bounded_browser_handoff(monkeypatch, record_property):
     from nullion.code_mode import _project_browser_snapshot
     from nullion.plugins.browser_plugin.backends.playwright_backend import PlaywrightBackend
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
@@ -664,15 +777,16 @@ def test_open_date_grid_survives_bounded_browser_handoff(monkeypatch):
 
     class Picker(BaseHTTPRequestHandler):
         def do_GET(self):
-            content = """<button aria-controls="picker" onclick="picker.showModal()">日付を選ぶ</button>
-              <div role="grid" aria-label="既存の結果">""" + "<button role='gridcell'>既存</button>" * 140 + """</div>
-              <dialog id="picker"><div role="group" id="month" aria-label="11月">
+            content = """<main><button aria-controls="picker" onclick="picker.showModal()">日付を選ぶ</button>
+              <div role="grid" aria-label="既存の結果">""" + "<button role='gridcell'>既存</button>" * 140 + """</div></main>
+              <dialog id="picker"><output id="pageNumber">0</output><div role="group" id="month" aria-label="11月">
                 <button onclick="next()">次へ</button><div role="grid" id="days"></div>
               </div></dialog><output id="chosen"></output>
               <label id="time" hidden>来店時刻<select id="slot"><option>09:00</option><option>11:30</option>
                 <option disabled>12:30 受付終了</option></select></label>
               <script>
                 function next() {
+                  if (+pageNumber.textContent < 2) { pageNumber.textContent++; return; }
                   month.setAttribute('aria-label', '12月');
                   days.innerHTML = '<button role="gridcell" onclick="selectDay()">12月5日</button>';
                 }
@@ -694,7 +808,7 @@ def test_open_date_grid_survives_bounded_browser_handoff(monkeypatch):
     browser = BrowserTools(backend, BrowserSessionPool(), BrowserPolicy())
 
     def invoke(tool_name, action, **arguments):
-        result = action(ToolInvocation(tool_name, tool_name, "web:grid-fixture", {"session_id": "grid", **arguments}))
+        result = action(ToolInvocation(tool_name, tool_name, "web:grid-fixture", {"session_id": "grid", **arguments}, capsule_id="grid-task"))
         assert result.status == "completed", (result.error, result.output)
         return result.output
 
@@ -710,6 +824,17 @@ def test_open_date_grid_survives_bounded_browser_handoff(monkeypatch):
             element_id=control(first, "日付を選ぶ")["element_id"], observe_after={"ready_text": "次へ"})
         next_month = control(opened, "次へ")
         assert next_month.get("interaction_group") == "11月", (next_month, opened["snapshot"]["elements"][:5])
+        durations = []
+        for step in range(2):
+            started = time.monotonic()
+            partial = invoke("browser_click_id", browser.browser_click_id,
+                element_id=next_month["element_id"], observe_after={"ready_text": "12月5日"})
+            durations.append(time.monotonic() - started)
+            assert not partial["observation_readiness"]["verified"]
+            assert str(step + 1) in partial["snapshot"]["page_text_excerpt"]
+            next_month = control(partial, "次へ")
+        record_property("widget_preview_seconds", durations)
+        assert sum(durations) / len(durations) < 5
         updated = invoke("browser_click_id", browser.browser_click_id,
             element_id=next_month["element_id"], observe_after={"ready_text": "12月5日"})
         date = control(updated, "12月5日")
@@ -727,7 +852,301 @@ def test_open_date_grid_survives_bounded_browser_handoff(monkeypatch):
         chosen = invoke("browser_select_combobox", browser.browser_select_combobox,
                         element_id=slot["element_id"], query="11:30")
         assert chosen["selected"] == "11:30"
+        script = browser.browser_run_js(ToolInvocation("確認", "browser_run_js", "web:grid-fixture",
+            {"session_id": "program", "script": "() => document.querySelector('#chosen').innerText"},
+            capsule_id="grid-task", flow_context={"_active_code_mode_session_id": "program"}))
+        assert script.output["session_id"] == first["session_id"]
+        assert "12月5日" in script.output["result"]
     finally:
         _run(backend.shutdown())
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_playwright_select_uses_the_open_page_and_verifies_selection():
+    from playwright.async_api import async_playwright
+
+    from nullion.plugins.browser_plugin.backends.playwright_backend import PlaywrightBackend
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        try:
+            page = await browser.new_page()
+            await page.set_content("""
+                <select data-nullion-eid="n-1">
+                    <option value="1">一名</option>
+                    <option value="2">二名</option>
+                    <option value="3" disabled>三名</option>
+                </select>
+                <output></output>
+                <script>
+                  document.querySelector("select").addEventListener("change", event => {
+                    const output = document.querySelector("output");
+                    output.textContent += event.target.value;
+                  });
+                </script>
+            """)
+            backend = PlaywrightBackend()
+            assert await backend.select_native_option("missing-tab", "n-1", "二名") is None
+            from nullion.plugins.browser_plugin.browser_tools import _browser_snapshot_script
+            assert await backend.select_native_option("open-tab", "n-1", "二名", page=page) is None
+            control, = (await page.evaluate(_browser_snapshot_script()))["elements"]
+            issued = control["element_id"]
+            result = await backend.select_native_option("open-tab", issued, "二名", page=page)
+            assert result["selection_driver"] == "playwright"
+            assert result["verified"]
+            assert result["selected_text"] == "二名"
+            assert await page.locator("output").inner_text() == "2"
+            result = await backend.select_native_option("open-tab", issued, "三名", page=page)
+            assert result["reason"] == "option_disabled"
+            assert await page.locator("output").inner_text() == "2"
+            await page.evaluate("""() => {
+                const host = document.createElement('wrapped-select');
+                document.body.append(host);
+                host.attachShadow({mode:'open'}).append(document.querySelector('select'));
+                host.setAttribute('aria-hidden','true');
+            }""")
+            assert await backend.select_native_option("open-tab", issued, "一名", page=page) is None
+            assert await page.locator("output").inner_text() == "2"
+            await page.locator("wrapped-select").evaluate("node => node.removeAttribute('aria-hidden')")
+            assert (await backend.select_native_option("open-tab", issued, "一名", page=page))["verified"]
+            assert await page.locator("output").inner_text() == "21"
+        finally:
+            await browser.close()
+
+
+def test_replaced_controls_need_their_own_id_before_one_click_or_fill(monkeypatch):
+    from urllib.parse import quote
+
+    from hypothesis import example, given, settings, strategies as st
+    from nullion.plugins.browser_plugin.backends.playwright_backend import PlaywrightBackend
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
+    from nullion.plugins.browser_plugin.browser_tools import BrowserTools, _run
+    from nullion.tools import ToolInvocation
+
+    monkeypatch.setenv("NULLION_BROWSER_HEADLESS", "true")
+    backend = PlaywrightBackend()
+    tools = BrowserTools(backend, BrowserSessionPool(), BrowserPolicy())
+    from nullion.tool_repair_contract import tool_repair_kind
+
+    session = 'nested-controls'
+
+    def invoke(name, **args):
+        call = ToolInvocation(name, name, 'actor', {'session_id': session, **args}, capsule_id='scope',
+                              flow_context={'browser_session_id': session})
+        return getattr(tools, name)(call)
+
+    def observe():
+        rows = invoke('browser_snapshot').output['snapshot']['elements']
+        return {item['role']: item['element_id'] for item in rows}
+
+    def js(script):
+        return _run(backend.run_js(session, script))
+
+    @settings(deadline=None, max_examples=10)
+    @example('続ける', 'replace')
+    @example('続ける', 'reload')
+    @example('変更', 'focus')
+    @given(st.sampled_from(['保存', 'Suivant', 'نعم']), st.sampled_from(['replace', 'reload', 'disabled', 'focus']))
+    def check(label, mutation):
+        html = f"""<main><x-go>{label}</x-go><input aria-label="{label}"><output></output></main>
+            <script>
+            const host=document.querySelector('x-go');
+            host.attachShadow({{mode:'open'}}).innerHTML='<button><slot></slot></button>';
+            const output=document.querySelector('output');
+            host.onclick=()=>output.textContent+='C';
+            document.oninput=()=>output.textContent+='I';
+            </script>"""
+        url = 'data:text/html,' + quote(html)
+        _run(backend.navigate(session, url))
+        first = observe()
+        if mutation == 'reload':
+            _run(backend.navigate(session, url))
+        elif mutation == 'replace':
+            js("""() => {
+                const button = document.querySelector('x-go').shadowRoot.querySelector('button');
+                const input = document.querySelector('input');
+                button.replaceWith(button.cloneNode(true));
+                input.replaceWith(input.cloneNode(true));
+            }""")
+        elif mutation == 'focus':
+            js("""() => {
+                const other = document.body.appendChild(document.createElement('article'));
+                const field = document.querySelector('input');
+                host.shadowRoot.querySelector('button').addEventListener('focus', () => other.append(host), {once:true});
+                field.addEventListener('focus', () => other.append(field), {once:true});
+            }""")
+        else:
+            js("""() => document.querySelector('main').setAttribute('aria-disabled', 'true')""")
+        for response in (invoke('browser_click_id', element_id=first['button']),
+                         invoke('browser_type_id', element_id=first['textbox'], text=label)):
+            assert response.status == 'failed' and response.output['executed'] is False
+            assert tool_repair_kind(response) == 'correct_arguments'
+            assert response.output['recovery']['required_tool_names'] == ['browser_snapshot']
+            assert response.output['recovery']['argument_constraints']['session_id']['enum'] == [session]
+        assert js("() => [document.querySelector('output').textContent, document.querySelector('input').value]") == ['', '']
+        if mutation == 'disabled':
+            js("""() => document.querySelector('main').removeAttribute('aria-disabled')""")
+        current = observe()
+        if mutation != 'disabled':
+            assert current['button'] != first['button'] and current['textbox'] != first['textbox']
+        assert invoke('browser_click_id', element_id=current['button']).status == 'completed'
+        assert invoke('browser_type_id', element_id=current['textbox'], text=label).status == 'completed'
+        assert js("() => [document.querySelector('output').textContent, document.querySelector('input').value]") == ['CI', label]
+        for n, action in enumerate(["e.target.value = ''", "e.target.value = '別'",
+                                    "e.target.replaceWith(e.target.cloneNode(false))"], 1):
+            js("() => {document.querySelector('input').oninput = e => {" + action + "}}")
+            rejected = invoke('browser_type_id', element_id=current['textbox'], text=label)
+            assert rejected.status == 'failed' and rejected.output['executed'] is True
+            assert rejected.output['recovery']['kind'] == 'inspect_current_state'
+            assert js("() => document.querySelector('output').textContent") == 'CI' + 'I' * n
+        fresh = observe()
+        js("""() => {
+            const sibling = document.body.appendChild(document.createElement('article'));
+            sibling.onchange = () => output.textContent += 'X';
+            document.querySelector('input').oninput = e => sibling.append(e.target);
+        }""")
+        partial = invoke('browser_type_id', element_id=fresh['textbox'], text=label)
+        assert partial.status == 'failed' and partial.output['executed'] is True
+        assert "after_value" not in partial.output["result"]
+        assert js("() => document.querySelector('output').textContent") == 'CIIIII'
+        js("""() => {
+            const other = document.body.appendChild(document.createElement('article'));
+            host.shadowRoot.querySelector('button').onpointerdown = () => other.append(host);
+            for (const name of ['mousedown', 'pointerup', 'mouseup', 'click'])
+                other.addEventListener(name, () => output.textContent += 'X');
+        }""")
+        interrupted = invoke('browser_click_id', element_id=fresh['button'])
+        assert interrupted.status == 'failed' and interrupted.output['executed']
+        assert interrupted.output['recovery']['kind'] == 'inspect_current_state'
+        assert interrupted.output['result']['pressed'] and not interrupted.output.get('clicked')
+        assert js("() => document.querySelector('output').textContent") == 'CIIIII'
+
+    try:
+        check()
+    finally:
+        _run(backend.shutdown())
+
+
+def test_native_dropdown_receipts_stay_with_the_record_that_issued_the_id():
+    import asyncio
+    from hypothesis import given, settings, strategies as st
+    from playwright.async_api import async_playwright
+    from nullion.plugins.browser_plugin.backends.playwright_backend import PlaywrightBackend
+    from nullion.plugins.browser_plugin.browser_tools import _browser_select_combobox_script, _browser_snapshot_script
+
+    async def exercise(page, engine, move):
+        from nullion.plugins.browser_plugin.adaptive_browser import _CAPTURE
+        await page.set_content("""
+            <article id="a">北<select aria-label="席"><option>一</option><option>二</option></select></article>
+            <article id="b">南</article><output></output>""")
+        control, = (await page.evaluate(_browser_snapshot_script()))["elements"]
+        issued = control["element_id"]
+        capture = await page.evaluate(_CAPTURE)
+        await page.evaluate("""move => {
+            const field = document.querySelector('select'), second = document.getElementById('b');
+            if (move === 'input') field.oninput = () => second.append(field);
+            field.onchange = () => {
+                document.querySelector('output').textContent += field.parentElement.id;
+                if (move === 'after') second.append(field);
+            };
+            if (move === 'before') second.append(field);
+            if (move === 'reorder') document.body.append(field.parentElement);
+        }""", move)
+        if engine == 'playwright':
+            result = await PlaywrightBackend().select_native_option('open-tab', issued, '二', page=page)
+        elif engine == "adaptive":
+            result = await page.evaluate(_CAPTURE, {"url": capture["url"], "control": capture["controls"][0], "value": "二"})
+        else:
+            result = await page.evaluate(_browser_select_combobox_script(
+                element_id=issued, query='二', expected_text='二'))
+        events = await page.locator('output').inner_text()
+        if move == 'before':
+            assert result is None or result["reason"] == (
+                "capture_changed" if engine == "adaptive" else "combobox_not_found")
+            assert events == '' and await page.locator('select').input_value() == '一'
+        elif move in ('after', 'input'):
+            assert events == ('a' if move == 'after' else '')
+            assert result['option_activated'] and not result['verified']
+        else:
+            assert events == 'a'
+            if engine == 'adaptive':
+                assert result == {'selected_value': '二'}
+            else:
+                assert result['verified'] and result['after_value'] == '二'
+
+    async def suggest(page, move):
+        await page.set_content("""
+            <article id="a">北<input role="combobox" aria-label="席" aria-controls="items"></article>
+            <article id="b">南</article><output></output>
+            <div hidden id="items" role="listbox"><button role="option">二</button></div>""")
+        await page.evaluate("""move => {
+            const second = document.getElementById('b'), output = document.querySelector('output');
+            for (const name of ['input', 'keydown', 'change', 'mousedown', 'pointerup', 'mouseup', 'click'])
+                second.addEventListener(name, () => output.textContent += name);
+            if (move === 'open' || move === 'expand') {
+                const wrapper = document.createElement('div');
+                wrapper.innerHTML = '北';
+                wrapper.setAttribute('role','combobox');
+                wrapper.setAttribute('aria-expanded','false');
+                document.querySelector('input').replaceWith(wrapper);
+                wrapper.onclick = () => {
+                    if (move === 'open') second.append(wrapper);
+                    wrapper.innerHTML = '<input aria-controls="items">';
+                };
+            }
+            if (move === 'focus') document.querySelector('input').onfocus = event => second.append(event.target);
+            document.oninput = event => {
+                if (move === 'input') second.append(event.target);
+                document.getElementById('items').hidden = false;
+            };
+            if (move === 'press') document.querySelector('button').onpointerdown = e => second.append(e.target);
+            document.querySelector('button').onclick = event => {
+                output.textContent += document.querySelector('input').closest('article').id;
+                if (move === 'commit') second.append(event.target);
+                event.target.setAttribute('aria-selected','true');
+            };
+        }""", move)
+        control, = (await page.evaluate(_browser_snapshot_script()))["elements"]
+        result = await page.evaluate(_browser_select_combobox_script(
+            element_id=control["element_id"], query='二', expected_text='二'))
+        assert await page.locator('input').input_value() == ('' if move in ('focus', 'open') else '二')
+        completed = move in ('none', 'expand', 'commit')
+        assert await page.locator('output').inner_text() == ('a' if completed else '')
+        assert result['ok'] == completed
+        if completed:
+            assert result['option_activated'] and result['verified'] == (move != 'commit')
+        if move in ('press', 'input', 'open'):
+            assert result['executed'] and result['reason'] == 'control_changed'
+        if move == 'press':
+            assert result['pressed']
+        if move == 'input':
+            assert result["typed"] == 1
+        if move == 'open':
+            assert result["opened"]
+
+    with asyncio.Runner() as loop:
+        pw = loop.run(async_playwright().start())
+        browser = loop.run(pw.chromium.launch())
+        try:
+            page = loop.run(browser.new_page())
+
+            @settings(deadline=None)
+            @given(st.sampled_from(['playwright', 'dom', 'adaptive']), st.sampled_from(['before', 'after', 'reorder']))
+            def check(engine, move):
+                loop.run(exercise(page, engine, move))
+                if engine != 'playwright' and move == 'after':
+                    loop.run(exercise(page, engine, 'input'))
+
+            @settings(deadline=None)
+            @given(st.sampled_from(['focus', 'input', 'open', 'press', 'commit', 'expand', 'none']))
+            def check_suggestions(move):
+                loop.run(suggest(page, move))
+
+            check()
+            check_suggestions()
+        finally:
+            loop.run(browser.close())
+            loop.run(pw.stop())

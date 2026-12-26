@@ -50,7 +50,7 @@ def test_explicit_format_exclusions_survive_raw_producer_paths_and_descriptors(t
 
 
 def test_scheduler_tool_context_preserves_health_and_doctor_threshold():
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     from nullion.tools import ToolResult
     status={'state':'paused','doctor_streak_limit':12,'health_notifications_enabled':True,
             'consecutive_failures':0,'consecutive_no_matches':4}
@@ -136,7 +136,7 @@ def test_cron_edits_preserve_inventory_order(isolated):
 
 
 def test_backup_during_writer_rollback_contains_only_committed_rows(tmp_path):
-    from nullion.runtime_persistence import _snapshot_runtime_sqlite, _backup_path_for
+    from nullion.runtime_database_backup import backup_runtime_database, backup_path_for
     database=tmp_path/'runtime.db'
     with sqlite3.connect(database) as conn:
         conn.execute('CREATE TABLE fixture(value TEXT)')
@@ -148,15 +148,15 @@ def test_backup_during_writer_rollback_contains_only_committed_rows(tmp_path):
             conn.execute('UPDATE fixture SET value=?',('new'*4000,));ready.set()
             time.sleep(.15);conn.rollback()
     thread=threading.Thread(target=writer);thread.start();assert ready.wait(2)
-    _snapshot_runtime_sqlite(database)
+    backup_runtime_database(database)
     thread.join(2);assert not thread.is_alive()
-    with sqlite3.connect(_backup_path_for(database,0)) as conn:
+    with sqlite3.connect(backup_path_for(database,0)) as conn:
         assert conn.execute('SELECT DISTINCT substr(value,1,3) FROM fixture').fetchall()==[('old',)]
         assert conn.execute('PRAGMA quick_check').fetchone()==('ok',)
 
 
 def test_backup_closes_handles_before_atomic_publish(tmp_path,monkeypatch):
-    from nullion.runtime_persistence import _snapshot_runtime_sqlite
+    from nullion.runtime_database_backup import backup_runtime_database
     database=tmp_path/'runtime.db'
     initial=sqlite3.connect(database);initial.execute('CREATE TABLE fixture(value TEXT)');initial.commit();initial.close()
     connect=sqlite3.connect;replace_path=Path.replace;open_handles=set()
@@ -170,8 +170,28 @@ def test_backup_closes_handles_before_atomic_publish(tmp_path,monkeypatch):
         assert not open_handles,'Publishing an open SQLite file fails on Windows'
         return replace_path(path,target)
     monkeypatch.setattr(sqlite3,'connect',tracked_connect);monkeypatch.setattr(Path,'replace',publish)
-    _snapshot_runtime_sqlite(database)
+    backup_runtime_database(database)
     assert not open_handles
+
+
+def test_update_backup_stays_beside_configured_checkpoint_symlink(tmp_path):
+    from nullion.runtime_database_backup import backup_runtime_database
+    from nullion.runtime_persistence import list_runtime_store_backups
+
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    database = storage / "data"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE fixture (value TEXT)")
+    checkpoint = tmp_path / "runtime.db"
+    try:
+        checkpoint.symlink_to(database)
+    except OSError:
+        pytest.skip("Checkpoint symlinks are unavailable")
+
+    assert backup_runtime_database(checkpoint) == tmp_path / "runtime.db.bak"
+    assert [row["restore_id"] for row in list_runtime_store_backups(checkpoint)] == ["0"]
+    assert not (storage / "data.bak").exists()
 
 
 @pytest.mark.parametrize('failure',['missing','invalid','swap'])
@@ -234,7 +254,7 @@ def test_tracker_reconciles_lost_lease_without_reclassifying_active_job(isolated
         start_check(isolated/'runtime.db',job,'owned',now=datetime.now(UTC)-timedelta(days=3))
         assert tracker_statuses(isolated/'runtime.db',[job])[job.id]['state']=='running'
     facts=tracker_statuses(isolated/'runtime.db',[job])[job.id]
-    assert facts['state']=='interrupted' and facts['consecutive_failures']==1
+    assert facts['state']=='interrupted' and facts['consecutive_failures']==0
     assert facts['incomplete_checks_24h']==1
     with sqlite3.connect(isolated/'runtime.db') as conn:
         assert conn.execute("SELECT status FROM cron_tracker_runs WHERE run_id='owned'").fetchone()==('interrupted',)
@@ -253,8 +273,7 @@ def test_current_delivery_exclusions_override_inherited_flow_contract(source):
     from types import SimpleNamespace
     from nullion.turn_context_policy import TurnToolScopeDecision,TurnToolEvidence
     from nullion.tools import ToolResult
-    from nullion.agent_orchestrator import (_required_attachment_extensions_from_turn_state,
-        _required_embedded_media_extensions_from_turn_state,_turn_has_artifact_delivery_contract,_refresh_scoped_delivery_context)
+    from nullion.agent_turn.artifacts import (_required_attachment_extensions_from_turn_state, _required_embedded_media_extensions_from_turn_state, _turn_has_artifact_delivery_contract, _refresh_scoped_delivery_context)
     decision=TurnToolScopeDecision(valid=True,requested_artifact_extensions=('.pdf',),
         excluded_artifact_extensions=('.pdf',) if source=='decision' else ())
     registry=SimpleNamespace(turn_tool_scope_decision=decision,_evidence=TurnToolEvidence(requested_extensions=('.pdf',)))
@@ -279,7 +298,7 @@ def test_explicit_empty_delivery_contract_does_not_reinfer_filename_repair(isola
 
 
 @pytest.mark.asyncio
-async def test_failed_final_text_stays_retryable_across_aggregator_restart(tmp_path):
+async def test_failed_final_text_stays_retryable_across_aggregator_restart(tmp_path, monkeypatch):
     from nullion.result_aggregator import ResultAggregator,GroupState
     from nullion.task_queue import TaskGroup,TaskRegistry,TaskRecord,TaskStatus,TaskPriority,TaskResult
     registry=TaskRegistry();calls=[]
@@ -294,6 +313,10 @@ async def test_failed_final_text_stays_retryable_across_aggregator_restart(tmp_p
     assert 'g' not in first._completed_groups
     second=ResultAggregator(deliver_fn=lambda *a,**kw: True,task_registry=registry,outbox_path=tmp_path/'outbox.db')
     await second._on_group_complete(state,group)
+    failed = second._outbox.get('g')
+    assert failed['status'] == 'failed' and failed['attempts'] == 1
+    monkeypatch.setattr('time.time', lambda: failed['retry_at'])
+    await second.retry_pending_deliveries()
     assert group.planner_metadata['delivery_status']=='completed'
     assert second._outbox.get('g')['text_delivered'] is True
 
@@ -362,6 +385,39 @@ def test_duplicate_outbox_preparation_preserves_existing_receipts(tmp_path):
     assert second.get('fixture')=={'status':'delivered','delivered_artifacts':['fixture.pdf']}
 
 
+def test_outbox_initializes_the_replacement_database_once(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from nullion import delivery_outbox
+
+    statements = []
+    original = delivery_outbox.sqlite_connection
+
+    @contextmanager
+    def traced(*args, **kwargs):
+        with original(*args, **kwargs) as connection:
+            connection.set_trace_callback(statements.append)
+            yield connection
+
+    monkeypatch.setattr(delivery_outbox, 'sqlite_connection', traced)
+    path = tmp_path / 'outbox.db'
+    with original(path):
+        pass
+    outbox = delivery_outbox.DeliveryOutbox(path, index_pending=True)
+    record = {'status': 'pending', 'attempts': 0, 'retry_at': 0}
+    outbox.enqueue('one', record)
+    assert outbox.get('one') == record
+    assert sum(statement.startswith('CREATE TABLE') for statement in statements) == 1
+
+    replacement = tmp_path / 'replacement.db'
+    with original(replacement) as connection:
+        connection.execute('CREATE TABLE empty_runtime (id INTEGER PRIMARY KEY)')
+    replacement.replace(path)
+    assert outbox.get('one') is None
+    outbox.enqueue('two', record)
+    assert outbox.due() == ['two']
+    assert sum(statement.startswith('CREATE TABLE') for statement in statements) == 2
+
+
 @pytest.mark.parametrize('in_loop',[False,True])
 def test_confirmed_telegram_delivery_preserves_transport_false(in_loop):
     from nullion.telegram_app import _run_confirmed_telegram_delivery
@@ -406,7 +462,7 @@ def test_connector_endpoint_scope_cannot_be_escaped_by_dot_segments(path):
 
 
 @pytest.mark.asyncio
-async def test_outbox_partial_upload_retries_only_missing_receipts(tmp_path):
+async def test_outbox_partial_upload_retries_only_missing_receipts(tmp_path, monkeypatch):
     from nullion.result_aggregator import ResultAggregator
     from nullion.task_queue import TaskRegistry
     registry=TaskRegistry();calls=[]
@@ -421,6 +477,10 @@ async def test_outbox_partial_upload_retries_only_missing_receipts(tmp_path):
     assert calls.count('first')==1 and 'Final fixture' not in calls
     resumed=ResultAggregator(deliver_fn=transport,task_registry=registry,outbox_path=tmp_path/'outbox.db')
     await resumed._deliver_outbox('g')
+    failed = resumed._outbox.get('g')
+    assert failed['status'] == 'failed' and calls.count('second') == 1
+    monkeypatch.setattr('time.time', lambda: failed['retry_at'])
+    await resumed.retry_pending_deliveries()
     assert resumed._outbox.get('g')['status']=='delivered'
     assert calls.count('first')==1 and calls.count('second')==2 and calls.count('Final fixture')==1
 
@@ -433,7 +493,8 @@ def test_legacy_orphan_is_terminalized_after_grace(isolated):
     first=tracker_statuses(isolated/'runtime.db',[job])[job.id]
     second=tracker_statuses(isolated/'runtime.db',[job])[job.id]
     assert first['state']==second['state']=='interrupted'
-    assert first['consecutive_failures']==second['consecutive_failures']==1
+    assert first['consecutive_failures']==second['consecutive_failures']==0
+    assert first['incomplete_checks_24h']==second['incomplete_checks_24h']==1
 
 
 @pytest.mark.parametrize("answer", [
@@ -518,7 +579,7 @@ def test_temporary_helper_recovery_does_not_follow_symlink_to_private_file(isola
 
 @pytest.mark.parametrize('tool_name',['terminal_exec','file_write','file_patch'])
 def test_model_context_compaction_retains_structured_recovery_paths(tool_name):
-    from nullion.agent_orchestrator import _tool_result_message_payload
+    from nullion.agent_turn.context import _tool_result_message_payload
     from nullion.tools import ToolResult
     output={'message':'Use the workspace scratch path.','reason':'workspace_scratch_path_required',
         'requires_approval':False,'retryable':True,'suggested_scratch_root':'/workspace/scratch',
@@ -538,3 +599,69 @@ def test_partial_existing_source_lookup_does_not_enable_direct_multi_file_delive
     runtime=bootstrap_persistent_runtime(isolated/'runtime.db')
     assert _existing_named_workspace_artifact_paths(runtime,prompt=names,principal_id='operator')==()
     assert _existing_named_workspace_artifact_paths(runtime,prompt=names,principal_id='operator',require_all=False)==(str(source),)
+
+
+@pytest.mark.parametrize("extension,format", [
+    ("png", "PNG"), ("jpg", "JPEG"), ("gif", "GIF"), ("webp", "WEBP"), ("bmp", "BMP"), ("tiff", "TIFF"),
+])
+def test_image_artifacts_must_be_readable_in_the_declared_format(tmp_path, extension, format):
+    from PIL import Image
+
+    from nullion.artifact_validation import validate_artifact_paths
+
+    path = tmp_path / f"report.{extension}"
+    Image.new("RGB", (8, 8), "blue").save(path, format=format)
+    assert validate_artifact_paths([str(path)]).ok
+    if extension == "png":
+        path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"fake data")
+    else:
+        Image.new("RGB", (8, 8), "blue").save(path, format="PNG")
+    assert validate_artifact_paths([str(path)]).issues[0].code == "image_signature_invalid"
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_zip_validation_reads_the_crc_of_each_entry(tmp_path, duplicate):
+    from zipfile import ZIP_STORED, ZipFile
+
+    from nullion.artifact_validation import validate_artifact_paths
+
+    path = tmp_path / "report.zip"
+    content = b"first record sequence" + b"x" * (1024 * 1024 + 64)
+    with ZipFile(path, "w", compression=ZIP_STORED) as archive:
+        archive.writestr("item.txt", content)
+        if duplicate:
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr("item.txt", b"another record")
+    assert validate_artifact_paths([str(path)]).ok
+    with path.open("r+b") as stream:
+        offset = stream.read(1024).index(b"first record sequence")
+        stream.seek(offset)
+        stream.write(b"F")
+    assert validate_artifact_paths([str(path)]).issues[0].code == "zip_invalid"
+
+
+def test_pdf_inspection_counts_each_page_image_resource_once(tmp_path):
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+
+    from nullion.deep_agent_runner import _pdf_artifact_content_summary
+
+    single = tmp_path / "one.pdf"
+    repeated = tmp_path / "repeated.pdf"
+    Image.new("RGB", (24, 24), "blue").save(single, format="PDF")
+    assert _pdf_artifact_content_summary(single)["media_refs"] == 1
+    reader = PdfReader(single)
+    writer = PdfWriter()
+    for _ in range(2):
+        writer.add_page(reader.pages[0])
+    writer.write(repeated)
+    summary = _pdf_artifact_content_summary(repeated)
+    assert summary["media_refs"] == 2
+    assert summary["nontrivial_media"] == 1
+    from nullion.deep_agent_runner import _artifact_content_delivery_failure_for_obligations
+
+    assert "found 1" in _artifact_content_delivery_failure_for_obligations(
+        [str(repeated)], {"requires_media": True, "image_count": 2}
+    )
+    single.write_bytes(b"%PDF-1.4\n/Subtype /Image\n")
+    assert _pdf_artifact_content_summary(single) is None

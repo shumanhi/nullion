@@ -58,3 +58,15 @@ def test_exception_releases_reentrant_ownership(tmp_path):
                 raise ValueError('rollback')
     with _runtime_store_file_lock(path, timeout_seconds=0):
         pass
+
+
+def test_runtime_lock_interoperates_with_legacy_posix_owner(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    path = tmp_path / "runtime.db"
+    with (tmp_path / ".runtime.db.lock").open("a+") as previous_version:
+        fcntl.flock(previous_version, fcntl.LOCK_EX)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            with _runtime_store_file_lock(path, timeout_seconds=0):
+                pytest.fail("acquired while the previous version held the same lock")
+    with _runtime_store_file_lock(path, timeout_seconds=0):
+        pass

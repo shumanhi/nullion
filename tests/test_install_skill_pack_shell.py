@@ -124,12 +124,12 @@ def test_fresh_install_provisions_media_and_browser_runtime_by_default() -> None
     install_sh = _read_app_file("install.sh")
     install_ps1 = _read_app_file("install.ps1")
 
-    assert 'install_playwright_runtime || true' in install_sh
+    assert '\ninstall_playwright_runtime\n' in install_sh
     assert 'install_default_local_media_runtime' in install_sh
     assert 'ENABLED_PLUGINS="search_plugin,browser_plugin,workspace_plugin,media_plugin"' in install_sh
     assert 'PROVIDER_BINDINGS="search_plugin=${SEARCH_PROVIDER},media_plugin=local_media_provider"' in install_sh
 
-    assert "[void](Install-PlaywrightRuntime)" in install_ps1
+    assert "if (-not (Install-PlaywrightRuntime))" in install_ps1
     assert "Install-DefaultLocalMediaRuntime" in install_ps1
     assert '$enabledPlugins = "search_plugin,browser_plugin,workspace_plugin,media_plugin"' in install_ps1
     assert '$providerBindings = "search_plugin=$SEARCH_PROVIDER,media_plugin=local_media_provider"' in install_ps1
@@ -142,7 +142,8 @@ def test_fresh_install_verifies_pdf_runtime_dependencies() -> None:
     assert '"$VENV_DIR/bin/python" - <<' in install_sh
     assert "import PIL" in install_sh
     assert "import pypdf" in install_sh
-    assert '& $VENV_PYTHON -c "import PIL; import pypdf"' in install_ps1
+    assert "import pypdfium2" in install_sh
+    assert '& $VENV_PYTHON -c "import PIL; import pypdf; import pypdfium2"' in install_ps1
     assert 'throw "PDF runtime dependency check failed."' in install_ps1
 
 

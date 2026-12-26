@@ -190,3 +190,89 @@ def test_threshold_validation_is_typed(isolated,value):
     from nullion.crons import add_cron
     with pytest.raises(ValueError):
         add_cron('Task','0 9 * * *','Check',artifact_delivery_options={'doctor_streak_limit':value})
+
+
+DAY=1440
+
+
+def test_an_alert_job_reports_its_first_failure_and_one_line_when_it_works(isolated):
+    db=isolated;j=job();sent=[]
+    record(db,j,'failure',0)
+    assert tick(db,j,sent,minute=1)==1 and tick(db,j,sent,minute=2)==0
+    assert 'could not finish its last check' in sent[0][0]
+    record(db,j,'no_match',DAY)
+    assert tick(db,j,sent,minute=DAY+1)==1
+    assert [kind for _,kind in sent]==['failure','recovery'] and len(sent[1][0].strip().splitlines())==1
+
+
+def test_a_failing_alert_job_is_repeated_weekly_as_a_message_of_its_own(isolated):
+    db=isolated;j=job();ids=[]
+    for day in range(16):
+        record(db,j,'failure',day*DAY)
+        for minute in (1,30):
+            dispatch_tracker_updates(db,[j],now=NOW+timedelta(minutes=day*DAY+minute),
+                resolve_route=lambda j:('web','web:fixture'),
+                send=lambda j,c,t,text,kind,notice_id:ids.append((day,kind,notice_id)) or True)
+    assert [(day,kind) for day,kind,_ in ids]==[(0,'failure'),(7,'failure'),(14,'failure')]
+    assert len({notice_id for *_,notice_id in ids})==3
+    # Without a new failed check there is nothing to repeat, and one success ends the series once.
+    sent=[]
+    assert tick(db,j,sent,minute=40*DAY)==0
+    record(db,j,'match',41*DAY)
+    assert tick(db,j,sent,minute=41*DAY+1)==1 and tick(db,j,sent,minute=41*DAY+2)==0
+    assert [kind for _,kind in sent]==['recovery']
+
+
+def test_a_job_that_flips_all_day_sends_one_early_notice(isolated):
+    db=isolated;j=job();sent=[]
+    for index in range(20):
+        record(db,j,'match' if index%2 else 'failure',index*30)
+        tick(db,j,sent,minute=index*30+1)
+    assert [kind for _,kind in sent]==['failure','recovery']
+
+
+@pytest.mark.parametrize('options, first',[({},3),({'alert_delivery_mode':'verified_matches_only','doctor_streak_limit':5},5),
+                                           ({'doctor_streak_limit':2},2)])
+def test_other_jobs_and_a_chosen_threshold_keep_their_number(isolated,options,first):
+    db=isolated;j=job(artifact_delivery_options=options);sent=[]
+    for index in range(1,first+1):
+        record(db,j,'failure',index*DAY)
+        assert tick(db,j,sent,minute=index*DAY+1)==int(index==first)
+
+
+def test_a_job_whose_runs_established_the_alert_policy_counts_as_one(isolated):
+    db=isolated;j=job(artifact_delivery_options={});sent=[]
+    start_check(db,j,'run',now=NOW)
+    finish_check(db,j,'run',{'cron_alert_delivery_mode':'verified_matches_only','cron_report_failed':True,
+        'cron_delivery_status':'silent','response_fulfilled':False},now=NOW+timedelta(seconds=1))
+    assert tick(db,j,sent,minute=1)==1
+
+
+def test_an_unclear_reminder_is_not_replayed_and_keeps_the_recovery(isolated):
+    from nullion.delivery_acknowledgement import UnconfirmedDelivery
+    db=isolated;j=job();sent=[]
+    record(db,j,'failure',0)
+    assert tick(db,j,sent,minute=1)==1
+    for day in range(1,8):record(db,j,'failure',day*DAY)
+    tries=[]
+    def unclear(*args):
+        tries.append(args)
+        raise UnconfirmedDelivery()
+    for minute in (1,11,21):
+        assert dispatch_tracker_updates(db,[j],now=NOW+timedelta(minutes=7*DAY+minute),
+            resolve_route=lambda j:('web','web:fixture'),send=unclear)==0
+    assert len(tries)==1
+    record(db,j,'no_match',8*DAY)
+    assert tick(db,j,sent,minute=8*DAY+1)==1 and tick(db,j,sent,minute=8*DAY+2)==0
+    assert [kind for _,kind in sent]==['failure','recovery']
+
+
+def test_an_unclear_first_notice_counts_for_the_daily_limit(isolated):
+    from nullion.delivery_acknowledgement import UnconfirmedDelivery
+    db=isolated;j=job();sent=[]
+    def unclear(*args):raise UnconfirmedDelivery()
+    record(db,j,'failure',0)
+    dispatch_tracker_updates(db,[j],now=NOW+timedelta(minutes=1),resolve_route=lambda j:('web','web:fixture'),send=unclear)
+    record(db,j,'match',30)
+    record(db,j,'failure',60)
+    assert tick(db,j,sent,minute=61)==0 and not sent

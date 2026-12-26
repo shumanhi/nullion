@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from uuid import uuid4
 import zlib
 
@@ -1614,11 +1614,11 @@ def _approve_once(base_url: str, approval_id: str, timeout: int, *, mode: str = 
             timeout=timeout,
         )
     except AssertionError as exc:
-        message = str(exc)
-        if mode == "once" and "Choose 2x, 5x, or 10x" in message:
+        # The app refuses "once" for a request that waits at its limit. Continue is the choice there.
+        if mode == "once" and str(exc).startswith("HTTP 409 "):
             response, _elapsed_ms = _post_json(
                 url,
-                {"mode": "limit_2x"},
+                {"mode": "limit_1x"},
                 timeout=timeout,
             )
         else:
@@ -4298,7 +4298,7 @@ for row in telegram_app._approval_card_actions(approval):
 acknowledgement, reply = telegram_app._execute_decision_action(
     SimpleNamespace(runtime=runtime),
     kind="approval",
-    action="extend_limit_5x",
+    action="extend_limit_1x",
     record_id=approval_id,
 )
 suspended = runtime.store.get_suspended_turn(approval_id)
@@ -4341,11 +4341,10 @@ print(json.dumps({
     assert payload["web_payload_request_kind"] == "agent_turn_limit_extension"
     assert payload["presented_by"] == "doctor"
     assert "doctor" in str(payload["title"]).lower()
-    assert {"extend_limit_2x", "extend_limit_5x", "extend_limit_10x", "deny"}.issubset(
-        set(payload["actions"])
-    )
-    assert payload["acknowledgement"] == "Doctor approved 5x tool budget"
-    assert payload["resume_max_iterations"] == 60
+    assert set(payload["actions"]) == {"Continue", "extend_limit_1x", "Stop", "deny"}
+    assert payload["acknowledgement"] == "Continuing"
+    # Continue allows one more portion of the same size.
+    assert payload["resume_max_iterations"] == 12
     if scenario.max_single_ms is not None:
         assess_live_latency(elapsed_ms, scenario.max_single_ms, label=scenario.name+": single probe")
     return {
@@ -4356,9 +4355,9 @@ print(json.dumps({
         "run": index,
         "checked": [
             "doctor_presents_tool_budget_approval",
-            "telegram_has_2x_5x_10x_actions",
+            "telegram_offers_continue_and_stop",
             "web_payload_preserves_request_kind",
-            "approved_multiplier_extends_resume_budget",
+            "continue_allows_one_more_portion",
         ],
     }
 
@@ -4375,7 +4374,7 @@ import json
 from types import SimpleNamespace
 from dataclasses import dataclass
 from nullion import chat_operator, tools
-from nullion.agent_orchestrator import _terminal_tool_failure_text
+from nullion.agent_turn.receipts import _terminal_tool_failure_text
 from nullion.runtime_store import RuntimeStore
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
@@ -4555,7 +4554,7 @@ import tempfile
 with tempfile.TemporaryDirectory() as home:
     os.environ["NULLION_HOME"] = home
 
-    from nullion.agent_orchestrator import _repeated_tool_failure_message
+    from nullion.agent_turn.receipts import _repeated_tool_failure_message
     from nullion.builder_memory import _EXPLICIT_TURN_MEMORY_SYSTEM_PROMPT
     from nullion.preferences import Preferences, save_preferences
     from nullion.response_sanitizer import sanitize_user_visible_reply
@@ -6183,7 +6182,7 @@ def main(argv: list[str] | None = None) -> int:
                         approval_id = str(response.get("approval_id") or "").strip()
                         assert approval_id, f"{scenario.name}: approval_required without approval_id: {response!r}"
                         approval_mode = (
-                            "limit_2x"
+                            "limit_1x"
                             if str(response.get("request_kind") or "").strip() == "agent_turn_limit_extension"
                             else "once"
                         )

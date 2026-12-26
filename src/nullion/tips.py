@@ -5,7 +5,7 @@ from __future__ import annotations
 TIP_EMOJI = "💡"
 SETUP_TIP_LABEL = "Setup tip"
 WEB_RESEARCH_SETUP_TIP = (
-    "adding a Brave Search API key in Settings would make weather/web research faster and more reliable."
+    "add credentials for your selected search provider in Settings to enable API search."
 )
 IMAGE_GENERATION_SETUP_TIP = "configure an image generation provider in Settings for better generated images."
 MEDIA_PROVIDER_SETUP_TIP = (

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 import re
+import shlex
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 from urllib.parse import unquote, urlparse
 import zipfile
 
@@ -22,11 +24,16 @@ from nullion.artifacts import (
     output_has_artifact_descriptors,
 )
 from nullion.attachment_format_graph import (
-    ATTACHMENT_TOKEN_EXTENSIONS,
+    extension_for_artifact_kind,
     VALID_ATTACHMENT_EXTENSIONS,
     is_domain_suffix_extension,
 )
-from nullion.execution_outcome import ExecutionOutcomeEvaluation, ExecutionStatus, build_execution_outcome
+from nullion.execution_outcome import (
+    ExecutionOutcomeEvaluation, ExecutionStatus, build_execution_outcome,
+    tool_result_name as _tool_result_name,
+    tool_result_output as _tool_result_output,
+    tool_result_status as _tool_result_status,
+)
 from nullion.messaging_adapters import delivery_contract_for_turn
 from nullion.task_frames import TaskFrameStatus
 from nullion.tools import ToolInvocation, ToolResult, normalize_tool_status
@@ -424,6 +431,80 @@ def artifact_output_media_count(output: object) -> int:
     if not isinstance(output, dict):
         return 0
     return _artifact_media_count(output)
+
+
+def _event_artifact_candidate_paths(event: Mapping[str, Any]) -> tuple[str, ...]:
+    paths: list[str] = []
+
+    def add_path(value: object) -> None:
+        if isinstance(value, str) and value.strip():
+            paths.append(value.strip())
+
+    def add_output_paths(output: object) -> None:
+        if not isinstance(output, Mapping):
+            return
+        for key in ("path", "artifact_path", "file_path"):
+            add_path(output.get(key))
+        for key in ("artifact_paths", "artifacts"):
+            values = output.get(key)
+            if isinstance(values, (list, tuple, set)):
+                for value in values:
+                    if isinstance(value, Mapping):
+                        add_path(value.get("path") or value.get("artifact_path") or value.get("file_path"))
+                    else:
+                        add_path(value)
+        descriptors = output.get("artifact_descriptors")
+        if isinstance(descriptors, (list, tuple, set)):
+            for descriptor in descriptors:
+                if isinstance(descriptor, Mapping):
+                    add_path(descriptor.get("path"))
+
+    for artifact in event.get("artifacts") or ():
+        if isinstance(artifact, Mapping):
+            add_path(artifact.get("path") or artifact.get("artifact_path") or artifact.get("file_path"))
+        else:
+            add_path(artifact)
+    for tool_result in event.get("tool_results") or ():
+        if isinstance(tool_result, Mapping):
+            add_output_paths(tool_result.get("output"))
+        else:
+            add_output_paths(getattr(tool_result, "output", None))
+    return tuple(dict.fromkeys(paths))
+
+
+def _required_embedded_media_extensions_from_tool_registry(registry: object | None) -> tuple[str, ...]:
+    decision = getattr(registry, "turn_tool_scope_decision", None)
+    if decision is None:
+        return ()
+    return normalize_artifact_media_required_extensions(
+        getattr(decision, "required_embedded_media_extensions", ()) or ()
+    )
+
+
+def merge_required_embedded_media_extensions(
+    required: Iterable[str] | None,
+    tool_results: list[ToolResult] | tuple[ToolResult, ...] | None,
+) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((
+        *normalize_artifact_media_required_extensions(required),
+        *_required_embedded_media_extensions_from_tool_scope(tool_results),
+    )))
+
+
+def _required_embedded_media_extensions_from_tool_scope(
+    tool_results: list[ToolResult] | tuple[ToolResult, ...] | None,
+) -> tuple[str, ...]:
+    extensions: list[str] = []
+    for result in tool_results or ():
+        if result.tool_name != "request_tool_scope" or normalize_tool_status(result.status) != "completed":
+            continue
+        output = result.output if isinstance(result.output, dict) else {}
+        for extension in normalize_artifact_media_required_extensions(
+            output.get("embedded_media_artifact_extensions")
+        ):
+            if extension not in extensions:
+                extensions.append(extension)
+    return tuple(extensions)
 
 
 def _office_artifact_embedded_media_count(path: Path) -> int:
@@ -1082,16 +1163,27 @@ def artifact_completed_embedded_media_paths(tool_results: Iterable[ToolResult] |
     results = tuple(tool_results or ())
     browser_screenshot_identities = _browser_screenshot_path_identities(results)
     verified_browser_screenshot_identities = _browser_screenshot_path_identities(results, verified=True)
-    paths: list[str] = []
+    from nullion.artifact_lifecycle import EXISTING_ARTIFACT_REFERENCE_TOOLS, identity
+
+    collected = _collected_browser_image_path_identities(results)
+    verified = {}
     for result in results:
-        if _artifact_result_media_extension(result) is None:
+        if _artifact_result_media_extension(result) is None or normalize_tool_status(result.status) != "completed":
             continue
-        if normalize_tool_status(getattr(result, "status", None)) != "completed":
+        # Only the latest producer of each path can establish what the user
+        # would receive, including a replacement written to the same path.
+        # Reading or selecting a finished file does not change it.
+        if result.tool_name not in EXISTING_ARTIFACT_REFERENCE_TOOLS and _artifact_result_is_producer_receipt(result):
+            for path in _artifact_result_paths(result):
+                verified.pop(identity(path), None)
+        if collected and not any(_path_matches_identities(source, collected)
+                                 for source in _artifact_result_embedded_source_image_paths(result)):
             continue
-        paths.extend(_embedded_media_paths_for_result(result,
-            known_browser_screenshot_identities=browser_screenshot_identities,
-            verified_browser_screenshot_identities=verified_browser_screenshot_identities))
-    return tuple(dict.fromkeys(paths))
+        for path in _embedded_media_paths_for_result(result,
+                known_browser_screenshot_identities=browser_screenshot_identities,
+                verified_browser_screenshot_identities=verified_browser_screenshot_identities):
+            verified[identity(path)] = path
+    return tuple(verified.values())
 
 
 def _embedded_media_paths_for_result(result: ToolResult, **screenshot_evidence) -> tuple[str, ...]:
@@ -1125,7 +1217,21 @@ def _artifact_result_paths_matching_extension(result: ToolResult, extension: str
     return tuple(path for path in _artifact_result_paths(result) if Path(path).suffix.lower() == normalized)
 
 
-def artifact_valid_plain_media_siblings(tool_results, selected_paths, *, required_extensions=()) -> frozenset[str]:
+def selected_media_paths(tool_results, selected_paths, *, required_extensions=()) -> frozenset[str]:
+    """Files that satisfy an embedded-media obligation in this exact selection."""
+    from nullion.artifact_lifecycle import identity
+
+    results = tuple(tool_results or ())
+    paths = tuple(map(str, selected_paths))
+    verified = artifact_completed_embedded_media_paths(results)
+    siblings = artifact_valid_plain_media_siblings(results, paths, required_extensions=required_extensions,
+                                                    verified_paths=verified)
+    valid = {identity(path) for path in (*verified, *siblings)}
+    return frozenset(path for path in paths if identity(path) in valid)
+
+
+def artifact_valid_plain_media_siblings(tool_results, selected_paths, *, required_extensions=(),
+                                        verified_paths=None) -> frozenset[str]:
     """Allow separately selected plain outputs beside a verified media output.
 
     A typed final manifest can preserve multiple requested files of one format;
@@ -1143,7 +1249,7 @@ def artifact_valid_plain_media_siblings(tool_results, selected_paths, *, require
                 required_counts[extension] = max(required_counts[extension], count)
     verified_formats = {
         Path(path).suffix.lower()
-        for path in artifact_completed_embedded_media_paths(tool_results)
+        for path in (artifact_completed_embedded_media_paths(tool_results) if verified_paths is None else verified_paths)
         if _path_matches_identities(path, selected_ids) and Path(path).is_file()
     }
     return frozenset(path for path in selected
@@ -1627,15 +1733,17 @@ def _path_reference_identity_variants(value: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(variants))
 
 
-def _consumed_file_write_artifact_paths(tool_results: Iterable[ToolResult] | None) -> set[str]:
+def _consumed_file_write_artifact_paths(
+    tool_results: Iterable[ToolResult] | None,
+) -> set[str]:
     results = list(tool_results or ())
     consumed: set[str] = set()
     for index, result in enumerate(results):
-        if str(getattr(result, "tool_name", "") or "") != "file_write":
+        if _tool_result_name(result) != "file_write":
             continue
-        if normalize_tool_status(getattr(result, "status", None)) != "completed":
+        if normalize_tool_status(_tool_result_status(result)) != "completed":
             continue
-        output = result.output if isinstance(result.output, Mapping) else {}
+        output = _tool_result_output(result)
         path = output.get("path") or output.get("artifact_path")
         if not isinstance(path, str) or not path.strip():
             continue
@@ -1643,15 +1751,13 @@ def _consumed_file_write_artifact_paths(tool_results: Iterable[ToolResult] | Non
         if not identities:
             continue
         for later in results[index + 1 :]:
-            if normalize_tool_status(getattr(later, "status", None)) != "completed":
+            if normalize_tool_status(_tool_result_status(later)) != "completed":
                 continue
-            tool_name = str(getattr(later, "tool_name", "") or "")
-            if tool_name not in {"browser_navigate", "browser_open"}:
+            if _tool_result_name(later) not in {"browser_navigate", "browser_open"}:
                 continue
-            later_output = later.output if isinstance(later.output, Mapping) else {}
             references = {
                 identity
-                for value in _iter_nested_string_values(later_output)
+                for value in _iter_nested_string_values(_tool_result_output(later))
                 for identity in _path_reference_identity_variants(value)
             }
             if identities & references:
@@ -1755,6 +1861,9 @@ def strip_unselected_artifact_references(
         for path in candidate_list
         if Path(path).name in suppressed_names and Path(path).suffix
     }
+    # A suppressed draft cannot suppress the format of a selected sibling.
+    suppressed_suffixes.difference_update(Path(name).suffix.lower() for name in selected_names)
+    suppressed_labels.difference_update(_artifact_delivery_label_for_path(name) for name in selected_names)
     lines: list[str] = []
     for raw_line in str(text).splitlines():
         line = _strip_suppressed_artifact_names_from_line(raw_line, suppressed_names)
@@ -1791,18 +1900,53 @@ def _terminal_exec_stdout_artifact_paths(output: dict[str, object]) -> list[str]
     return paths
 
 
-def _pathlike_lines_from_stdout(text: object) -> tuple[str, ...]:
+def terminal_local_files(command: str, stdout: str, *, cwd: Path | None, started_at: float) -> list[str]:
+    """Files that a command names itself, and files it printed that changed while it ran.
+
+    Other paths in its output can be the words of a page that it only showed. Nullion's own data, such as its
+    database, changes all the time, so a printed path there says nothing. Its output folders need no receipt.
+    """
+    from nullion.artifacts import nullion_data_home, path_is_within
+
+    # The data folder and the home folder can be set apart.
+    own_data = {Path(root).expanduser().resolve() for root in (nullion_data_home(), os.environ.get("NULLION_HOME")) if root}
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    named = [*words, *(match.group("path") for match in _TERMINAL_STDOUT_ATTACHMENT_PATH_RE.finditer(command))]
+    printed = [*_pathlike_lines_from_text(stdout, allow_bare_filenames=True),
+               *(match.group("path").strip().rstrip(".,;:)]}") for match in _TERMINAL_STDOUT_ATTACHMENT_PATH_RE.finditer(stdout))]
+    files: dict[str, None] = {}
+    for own, values in ((True, named), (False, printed)):
+        for value in dict.fromkeys(values):
+            try:
+                path = ((cwd or Path()) / Path(value).expanduser()).resolve()
+                if path.is_file() and (own or path.stat().st_mtime >= started_at - 1 and not any(path_is_within(path, root) for root in own_data)):
+                    files[str(path)] = None
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if len(files) >= 50:
+                return list(files)
+    return list(files)
+
+
+def _pathlike_lines_from_text(text: object, *, allow_bare_filenames: bool = False) -> tuple[str, ...]:
     paths: list[str] = []
     for raw_line in str(text or "").splitlines():
         candidate = raw_line.strip().strip("`'\"<>")
         if not candidate or "\x00" in candidate:
             continue
-        expanded = Path(candidate.removeprefix("file:")).expanduser()
+        expanded = Path(candidate.removeprefix("file:"))
         if candidate.startswith(("~", "/", "file:")) or expanded.is_absolute():
             paths.append(candidate.removeprefix("file:"))
-        elif _BARE_FILENAME_LISTING_RE.match(candidate):
+        elif allow_bare_filenames and _BARE_FILENAME_LISTING_RE.match(candidate):
             paths.append(candidate)
-        elif ("/" in candidate or "\\" in candidate) and _RELATIVE_PATH_LISTING_RE.match(candidate):
+        elif (
+            allow_bare_filenames
+            and ("/" in candidate or "\\" in candidate)
+            and _RELATIVE_PATH_LISTING_RE.match(candidate)
+        ):
             paths.append(candidate)
     return tuple(dict.fromkeys(paths))
 
@@ -1815,7 +1959,7 @@ def _terminal_exec_stdout_is_path_listing(output: dict[str, object]) -> bool:
     lines = [line.strip().strip("`'\"<>") for line in stdout.splitlines() if line.strip()]
     if not lines:
         return False
-    return len(_pathlike_lines_from_stdout(stdout)) == len(lines)
+    return len(_pathlike_lines_from_text(stdout, allow_bare_filenames=True)) == len(lines)
 
 
 def _completed_image_fallback_used(tool_results: Iterable[ToolResult] | None) -> bool:
@@ -1860,19 +2004,6 @@ def _existing_deliverable_paths(paths: Iterable[str], *, artifact_roots: Iterabl
         seen.add(str(path))
         valid.append(str(path))
     return valid
-
-
-def _required_extension_for_artifact_kind(artifact_kind: str | None) -> str | None:
-    normalized = str(artifact_kind or "").strip().lower().removeprefix(".")
-    if not normalized or normalized == "file":
-        return None
-    extension = ATTACHMENT_TOKEN_EXTENSIONS.get(normalized)
-    if extension is not None:
-        return extension
-    direct_extension = f".{normalized}"
-    if re.fullmatch(r"\.[a-z0-9]{1,16}", direct_extension):
-        return direct_extension
-    return None
 
 
 def _normalize_required_extensions(required_attachment_extensions: Iterable[str] | None) -> tuple[str, ...]:
@@ -1986,13 +2117,24 @@ def _reply_is_artifact_attachment_failure_reply(reply: str) -> bool:
     }
 
 
-def _completed_scheduler_mutation_without_artifact_attempt(
-    completed_tool_names: set[str],
-    attempted_tool_names: set[str],
-) -> bool:
-    return bool(completed_tool_names.intersection(SCHEDULER_MUTATION_TOOLS)) and not bool(
-        attempted_tool_names.intersection(STRUCTURED_ARTIFACT_PRODUCER_TOOLS)
-    )
+def scheduler_only_delivery(tool_results: Iterable[object] | None, *, user_message: str) -> bool:
+    """Defer a future job's outputs without cancelling this request's independent deliverables."""
+    results = tuple(tool_results or ())
+    if not any(_tool_result_name(r) in SCHEDULER_MUTATION_TOOLS
+               and normalize_tool_status(_tool_result_status(r)) == "completed" for r in results):
+        return False
+    # Scheduling scopes drop future file requirements at selection. A reviewed
+    # request, separate file scope or delivery receipt still applies immediately.
+    if scoped_artifact_extensions_from_tool_results(results, user_message=user_message):
+        return False
+    # A failed producer may have no output. A shell preflight or an ordinary
+    # edit with no deliverable, by itself, is not a request to send a file.
+    for result in results:
+        if _tool_result_name(result) in STRUCTURED_ARTIFACT_PRODUCER_TOOLS or _tool_result_name(result) == "archive_create":
+            receipt = _result_like_output(result).get("action_receipt")
+            if not isinstance(receipt, Mapping) or receipt.get("object_type") != "file":
+                return False
+    return True
 
 
 def _active_frame_for_contract(store, conversation_id: str):
@@ -2043,9 +2185,10 @@ def _completed_tool_evidence_reply(tool_results: Iterable[ToolResult] | None) ->
 
 def _missing_dependency_reply(tool_results: Iterable[ToolResult] | None) -> str | None:
     for result in tool_results or ():
-        if normalize_tool_status(getattr(result, "status", None)) == "completed":
+        field = result.get if isinstance(result, Mapping) else lambda key: getattr(result, key, None)
+        if normalize_tool_status(field("status")) == "completed":
             continue
-        output = result.output if isinstance(result.output, dict) else {}
+        output = field("output") if isinstance(field("output"), Mapping) else {}
         if output.get("reason") != "missing_dependency":
             continue
         return ("A required dependency is unavailable. Installation requires approval before retrying.")
@@ -2105,6 +2248,68 @@ def artifact_delivery_failure_reply(tool_results, *, default="I couldn't attach 
     return _failed_artifact_producer_setup_reply(tool_results, provider_rejections_only=True) or default
 
 
+_MISSING_FILE_REPLIES = (
+    "Some requested files are not available for delivery.",
+    "The requested file has not been created.",
+    "The requested file is not available for delivery.",
+)
+
+
+# Nullion's own sentences about a file it was going to attach, exactly as the attachment replies build them.
+_DELIVERED_FILE_TEXT = re.compile(
+    r"^Done [—-] attached the requested artifact package:(?:\n\n(?:- .+(?:\n|$))*)?"
+    r"|^Done [—-] attached the requested artifacts: [^\n]+\.\nFiles: .+"
+    r"|^Done — fetched the URL and attached the requested file\."
+    r"|^Done [—-] attached the requested (?:[^.\n]|\.\w+ file)+\."
+    r"|^Created the requested (?:[^:.\n]|\.\w+ file)+:(?:(?:\n- `[^`\n]+`)+|[ \t]*$)(?:\n\nStill missing the requested [^\n]+\.)?", re.MULTILINE)
+
+
+def _is_only_a_file_note(answer, receipts) -> bool:
+    """One sentence from a run that did nothing but make files is about those files. Without them it is wrong."""
+    work = [row for row in receipts if row.tool_name != "request_tool_scope"]
+    # Any other tool that was tried counts, because the sentence can tell what went wrong there.
+    return (any(normalize_tool_status(row.status) == "completed" for row in work) and all(row.tool_name != "terminal_exec" and _artifact_result_is_producer_receipt(row) for row in work)
+            and "\n" not in answer.strip() and len(re.findall(r"[.!?…](?=\s|$)|[。！？]", answer)) <= 1)
+
+
+def answer_with_missing_file(answer, tool_results, *, default="", user_message=None) -> str | None:
+    """Keep an answer whose file cannot be delivered, with what happened to the file below it once."""
+    from nullion.artifact_lifecycle import artifact_terminal_failure_reply, terminal_failure_is_reply
+    from nullion.artifacts import split_media_reply_attachments
+    from nullion.chat_text import UserMessage, render_user_message
+    from nullion.request_delivery_requirements import is_reviewed_partial_reply, reviewed_request_delivery_requirements
+
+    answer = str(answer or "").strip()
+    recorded = artifact_terminal_failure_reply(tool_results, user_message=user_message)
+    reviewed = reviewed_request_delivery_requirements(tool_results, user_message) or {}
+    # Some recorded texts already are the whole answer: a reviewed partial reply and the reply of a failed turn.
+    if recorded and (str(reviewed.get("partial_reply") or "").strip() or terminal_failure_is_reply(tool_results)):
+        return split_media_reply_attachments(recorded, is_safe_attachment_path=lambda _: False)[0]
+    if is_reviewed_partial_reply(tool_results, answer):
+        return answer
+    reason = recorded or artifact_delivery_failure_reply(tool_results, default=default)
+    if reason:
+        from nullion.response_sanitizer import _coerce_tool_results, is_raw_tool_payload_reply
+        # Neither raw tool text nor Nullion's own line about the attached file is an answer.
+        answer = split_media_reply_attachments(answer, is_safe_attachment_path=lambda _: False)[0] or ""
+        receipts = _coerce_tool_results(tool_results)
+        answer = "" if is_raw_tool_payload_reply(reply=answer, tool_results=receipts) else (
+            _DELIVERED_FILE_TEXT.sub("", answer).strip())
+    if not any(char.isalnum() for char in answer):
+        return reason or answer or None
+    if not reason:
+        return answer
+    # Fulfillment may have closed the answer with its own reason for the same file.
+    given = {reason, *_MISSING_FILE_REPLIES, _failed_artifact_producer_setup_reply(tool_results), _missing_dependency_reply(tool_results)}
+    body, _, last = answer.rpartition("\n\n")
+    closed = " ".join(last.split()) in {" ".join(text.split()) for text in given if text}
+    if _is_only_a_file_note(body if closed else answer, receipts):
+        return last if closed and last not in _MISSING_FILE_REPLIES else reason
+    if closed:
+        return answer
+    return render_user_message(UserMessage(paragraphs=(answer,), footer=reason))
+
+
 def _artifact_generation_not_started(results) -> bool:
     """Only known discovery/read receipts can prove no production was attempted."""
     read_tools = {"request_tool_scope", "chat_history_search", "memory_search",
@@ -2162,8 +2367,15 @@ def operation_failure_reply(tool_results: Iterable[ToolResult], *, required_tool
     if failures and all(isinstance(r.output, dict) and r.output.get('executed') is False
                         and r.output.get('reason') == 'request_plan_conflict' for r in failures):
         return "A proposed step was withheld because its plan needed correction. The requested result remains unconfirmed."
+    from nullion.source_context_projection import current_partial_mail
+    if failures and all(map(current_partial_mail, failures)):
+        return "Some selected messages could not be read."
     browser_failures = [result for result in failures if result.tool_name.startswith("browser_")]
     if browser_failures:
+        from nullion.request_outcomes import _accepted_tracker_preparation
+
+        if _accepted_tracker_preparation(tool_results):
+            return "The tracker was created. A separate browser check could not be verified."
         reasons = {result.output.get("reason") for result in browser_failures
                    if isinstance(result.output, dict) and isinstance(result.output.get("reason"), str)}
         if "handler_timeout" in reasons:
@@ -2227,6 +2439,24 @@ def evaluate_response_fulfillment(
     preserve_authored_reply: bool = False,
 ) -> ResponseFulfillmentDecision:
     """Validate that a final response is backed by required runtime evidence."""
+    from nullion.execution_review_evidence import reviewed_execution_evidence
+
+    results = list(tool_results or ())
+    return _evaluate_fulfillment(
+        execution_review=reviewed_execution_evidence(results, user_message, reply),
+        store=store, conversation_id=conversation_id, user_message=user_message, reply=reply,
+        tool_results=results, artifact_paths=artifact_paths, artifact_roots=artifact_roots,
+        platform_artifact_count=platform_artifact_count, required_attachment_extensions=required_attachment_extensions,
+        required_embedded_media_extensions=required_embedded_media_extensions, required_tool_names=required_tool_names,
+        excluded_artifact_paths=excluded_artifact_paths, preserve_authored_reply=preserve_authored_reply,
+    )
+
+
+def _evaluate_fulfillment(
+    *, execution_review, store, conversation_id, user_message, reply, tool_results, artifact_paths,
+    artifact_roots, platform_artifact_count, required_attachment_extensions, required_embedded_media_extensions,
+    required_tool_names, excluded_artifact_paths, preserve_authored_reply,
+) -> ResponseFulfillmentDecision:
     normalized_results = [
         (result, normalize_tool_status(getattr(result, "status", None)))
         for result in (tool_results or ())
@@ -2234,8 +2464,6 @@ def evaluate_response_fulfillment(
     from nullion.request_delivery_requirements import reviewed_request_delivery_requirements
     reviewed_requirements = reviewed_request_delivery_requirements(
         [result for result, _status in normalized_results], user_message)
-    from nullion.execution_review_evidence import reviewed_execution_evidence
-    execution_review = reviewed_execution_evidence([r for r, _ in normalized_results], user_message, reply)
     frame = None if reviewed_requirements is not None else _active_frame_for_contract(store, conversation_id)
     if reviewed_requirements is not None:
         required_attachment_extensions = reviewed_requirements['required_attachment_extensions']
@@ -2284,7 +2512,7 @@ def evaluate_response_fulfillment(
             # Waiting-input frames represent an explicit clarification turn.
             # Do not convert that question into an artifact-delivery failure.
             return ResponseFulfillmentDecision(True, reply)
-    required_extension = _required_extension_for_artifact_kind(artifact_kind)
+    required_extension = extension_for_artifact_kind(artifact_kind)
     if required_extension in excluded_extensions:
         # A current validated scope can replace the output contract inherited
         # from an older task frame. A filename-only follow-up must not recreate
@@ -2320,7 +2548,7 @@ def evaluate_response_fulfillment(
         if required_extension is None:
             required_extension = media_required_extensions[0]
             artifact_kind = _artifact_media_label(required_extension).lower()
-    if _completed_scheduler_mutation_without_artifact_attempt(completed_tool_names, attempted_tool_names):
+    if scheduler_only_delivery((result for result, _ in normalized_results), user_message=user_message):
         explicit_required_extension_counts = {}
         explicit_required_extensions = ()
         media_required_extensions = ()
@@ -2487,7 +2715,9 @@ def evaluate_response_fulfillment(
         has_completed_output = any(status == 'completed' and result.tool_name != 'request_tool_scope'
             and result.output for result, status in normalized_results)
         from nullion.tool_partial_capture import has_native_partial_capture
-        captured_tools = {result.tool_name for result, _ in normalized_results if has_native_partial_capture(result)}
+        from nullion.source_context_projection import current_partial_mail
+        captured_tools = {result.tool_name for result, _ in normalized_results
+                          if has_native_partial_capture(result) or current_partial_mail(result)}
         has_publishable_output = has_completed_output or bool(captured_tools)
         capture_only_gap = bool(captured_tools) and all(
             item.startswith('tool:') and item[5:] in captured_tools for item in missing)
@@ -2537,11 +2767,11 @@ def evaluate_response_fulfillment(
                     and len(missing_attachments) == len(missing)):
                 return ResponseFulfillmentDecision(False, reviewed_requirements['partial_reply'], tuple(missing))
             response = (
-                "Some requested files are not available for delivery."
+                _MISSING_FILE_REPLIES[0]
                 if existing_deliverables and (len(missing_attachments) > 1 or len(explicit_required_extensions) > 1)
-                else "The requested file has not been created."
+                else _MISSING_FILE_REPLIES[1]
                 if _artifact_generation_not_started(result for result, _status in normalized_results)
-                else "The requested file is not available for delivery."
+                else _MISSING_FILE_REPLIES[2]
             )
         elif attempted_tool_names:
             response = operation_failure_reply((result for result, _status in normalized_results),
@@ -2647,12 +2877,12 @@ def evaluate_response_execution_outcome(
     """Return fulfillment and normalized outcome without adding a model hop."""
     tool_results = list(tool_results or ())
     artifact_paths = tuple(artifact_paths or ())
-    decision = evaluate_response_fulfillment(
-        store=store,
-        conversation_id=conversation_id,
-        user_message=user_message,
-        reply=reply,
-        preserve_authored_reply=True,
+    from nullion.execution_review_evidence import reviewed_execution_evidence
+
+    review = reviewed_execution_evidence(tool_results, user_message, reply)
+    decision = _evaluate_fulfillment(
+        execution_review=review, store=store, conversation_id=conversation_id,
+        user_message=user_message, reply=reply, preserve_authored_reply=True,
         tool_results=tool_results,
         artifact_paths=artifact_paths,
         artifact_roots=artifact_roots,
@@ -2704,9 +2934,11 @@ def evaluate_response_execution_outcome(
                     or facts.get('terminal_user_action_required') is not True or not isinstance(formats,list)):
                 continue
             receipts=[identity for identity,extensions in alternatives if extensions.intersection(formats)]
-            if receipts:failed.recovered_by=tuple(dict.fromkeys([*failed.recovered_by,*receipts]))
-    from nullion.execution_review_evidence import reviewed_execution_evidence
-    review = reviewed_execution_evidence(tool_results, user_message, reply)
+            if receipts:
+                recovered = tuple(dict.fromkeys([*failed.recovered_by, *receipts]))
+                if failed.recovered_by != recovered:
+                    failed.recovered_by = recovered
+                    review = None  # Recovery changes the binding of any prior execution review.
     outcome = build_execution_outcome(
         requested_outcome=user_message,
         user_visible_message=decision.reply,

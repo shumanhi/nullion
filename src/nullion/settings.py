@@ -6,7 +6,7 @@ and cli.py call Settings() to get a fully resolved config object.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -54,16 +54,18 @@ class Settings:
     checkpoint_path: Path = field(default_factory=lambda: _nullion_home() / "runtime.db")
     operator_name: str = ""
     data_dir: str = ""
+    load_credentials: InitVar[bool] = True
 
-    def __post_init__(self) -> None:
-        self._load()
+    credential_snapshot: InitVar[dict[str, Any] | None] = None
+
+    def __post_init__(self, load_credentials: bool, credential_snapshot: dict[str, Any] | None = None) -> None:
+        if credential_snapshot is not None:
+            self._apply_credentials(credential_snapshot)
+        elif load_credentials:
+            self._apply_credentials(_load_credentials())
+        self._apply_env()
 
     # ── Internal loading ──────────────────────────────────────────────────────
-
-    def _load(self) -> None:
-        creds = _load_credentials()
-        self._apply_credentials(creds)
-        self._apply_env()
 
     def _apply_credentials(self, creds: dict[str, Any]) -> None:
         if not creds:
@@ -172,13 +174,9 @@ class Settings:
 # ── Credentials file ──────────────────────────────────────────────────────────
 
 def _load_credentials() -> dict[str, Any]:
-    try:
-        from nullion.credential_store import migrate_credentials_json_to_db
+    from nullion.runtime_config import _load_credentials as read_credentials
 
-        credentials_path = _credentials_path()
-        return migrate_credentials_json_to_db(credentials_path, db_path=credentials_path.with_name("runtime.db")) or {}
-    except Exception:
-        return {}
+    return read_credentials(_credentials_path())
 
 
 __all__ = ["Settings", "ModelSettings"]

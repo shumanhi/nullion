@@ -1,9 +1,8 @@
 """Terminal partial research remains evidence-backed and cannot restart itself."""
-from types import SimpleNamespace
 
 import pytest
 
-from nullion import agent_orchestrator as agent
+import nullion.agent_turn.completion as turn_completion
 from nullion.execution_outcome import prepare_answer
 from nullion.source_observation_contract import (
     compact_source_observations, render_source_answer, source_answer_context,
@@ -33,9 +32,8 @@ def test_terminal_report_keeps_cause_and_uncertainty_without_certifying_claims(e
     text = render_source_answer([result], draft)
     assert 'requires login' in text and 'Independent evidence' in text
     assert '42' not in text  # Irrelevant or unverified source claims need not be presented.
-    preserved = agent._complete_agent_turn({'user_message': '検証して', 'tool_results': [result],
-        'source_answer_checkpoint': {'presentation': draft, 'tool_result_count': 1,
-            'composed_answer': prepare_answer('検証して', text, [result])}},
+    preserved = turn_completion._complete_agent_turn({'user_message': '検証して', 'tool_results': [result],
+        'completion_prepared_answer': prepare_answer('検証して', text, [result])},
         final_text='Generic failure', response_fulfilled=False)['result']
     assert 'requires login' in preserved.final_text and not preserved.response_fulfilled
 
@@ -45,23 +43,9 @@ def test_empty_answer_requires_specific_limitation():
         render_source_answer([report()], {'intro': '', 'points': [], 'limitation_ids': []})
 
 
-@pytest.mark.parametrize('tools,expected', [(('reader',), 'blocked'), ((), 'blocked'),
-                                         (('reader', 'other_reader'), 'retry')])
-def test_review_cannot_repeat_terminal_producer_but_can_choose_other_methods(tools, expected):
-    state = {'tool_results': [report()]}
-    decision = agent._CompletionReviewDecision('retry', ('Unverified outcome',), tools)
-    actual = agent._source_report_recovery_decision(state, decision)
-    assert actual.disposition == expected
-    assert 'reader' not in actual.retry_tool_names
-    if expected == 'retry': assert actual.retry_tool_names == ('other_reader',)
-
-
-def test_explicit_continuation_and_scheduled_contract_are_preserved():
-    decision = agent._CompletionReviewDecision('retry', ('Unverified outcome',), ('reader',))
+def test_explicit_continuation_and_terminal_producer_stops_are_distinct():
+    assert terminal_source_report_tools([report()]) == {'reader'}
     assert not terminal_source_report_tools([report(continuation=True)])
-    assert agent._source_report_recovery_decision({'tool_results': [report(continuation=True)]}, decision) is decision
-    state = {'tool_results': [report()], 'tool_flow_context': {'scheduled_task_run': True}}
-    assert agent._source_report_recovery_decision(state, decision) is decision
 
 
 @pytest.mark.parametrize('done,alternative,expected', [(True, False, False), (False, False, True), (True, True, True)])

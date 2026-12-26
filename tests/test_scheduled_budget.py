@@ -34,13 +34,13 @@ def saved(tmp_path, monkeypatch):
         invocation_metadata={'source-1': {'arguments': {'id': 'selected'}, 'tool_use_id': 'source'}},
         completed_invocation_signatures=['write-signature'], completed_action_results={'write-signature': action},
         completed_read_results={'source-signature': row})
-    from nullion.agent_orchestrator import _CompletionReviewHandoff
+    from nullion.agent_turn.state import _CompletionReviewHandoff
     from nullion.completion_pipeline import capture_recovery
     from nullion.execution_outcome import prepare_answer
     recovery = capture_recovery({'conversation_id': 'web:selected', 'principal_id': 'web:selected',
         'completion_review_count': 2, 'completion_composition_count': 1,
         'completion_review_progress_fingerprints': ['selected-proof']}, job.task)
-    turn.completion_review_handoff = _CompletionReviewHandoff({}, None, None, recovery)
+    turn.completion_review_handoff = _CompletionReviewHandoff({}, recovery_checkpoint=recovery)
     turn.prepared_answer = prepare_answer(job.task, turn.final_text, turn.tool_results, turn.artifacts)
     ident = store_scheduled_budget_approval(runtime, job=job, original_job_binding=job_binding(job),
         conversation_id='web:selected', result=turn, max_iterations=4,
@@ -54,6 +54,33 @@ def approve(runtime, ident):
     approve_request_with_mode(runtime, approval_id=ident, mode='limit_2x', source='fixture')
     runtime.checkpoint()
     return runtime.store.get_suspended_turn(ident)
+
+
+@pytest.mark.parametrize('acknowledged', [True, False])
+def test_rejected_continuation_status_uses_approval_origin_once(acknowledged):
+    from types import SimpleNamespace
+    from nullion.delivery_acknowledgement import UnconfirmedDelivery
+    from nullion.scheduled_budget import _deliver_continuation_status
+
+    job = crons.CronJob('selected', '確認', '* * * * *', '確認する。',
+        delivery_channel='telegram', delivery_target='99')
+    sends, events = [], []
+    result = {'reason': 'scheduled_continuation_not_started', 'text': 'La tarea cambió.'}
+
+    def send(job, channel, target, text, *, exact_artifact_paths):
+        sends.append((channel, target, text, exact_artifact_paths))
+        if not acknowledged:
+            raise UnconfirmedDelivery()
+        return True
+
+    callbacks = SimpleNamespace(send_platform_delivery=send,
+        record_event=lambda event, *args, **details: events.append((event, details)))
+    status = _deliver_continuation_status(job, 'telegram:42', result, callbacks)
+    assert sends == [('telegram', '42', result['text'], ())]
+    assert status['cron_failure_notice_sent'] is status['cron_user_output_delivered'] is acknowledged
+    assert events == [('cron.continuation.not_started', {'reason': result['reason'], 'notice_delivered': acknowledged})]
+    if not acknowledged:
+        assert status['cron_delivery_progress']['status'] == 'unknown'
 
 
 def test_checkpoint_survives_restart_and_retains_actions_reads_and_browser_scope(tmp_path, monkeypatch):
@@ -227,3 +254,56 @@ def test_manual_tool_keeps_delivered_partial_work_without_marking_it_failed(tmp_
             ToolInvocation('selected-run', 'run_cron', 'workspace:workspace_admin', {'id': job.id}))
     assert result.status == 'completed'
     assert crons.get_cron(job.id).last_result == 'partial_success'
+
+
+def _alert_budget(mode='verified_matches_only', *, scheduled=True, effort='standard'):
+    from nullion.research_budget import ResearchBudget, _current, prepare_model
+
+    budget = ResearchBudget(effort=effort)
+    budget.activate()
+    token = _current.set(budget)
+    try:
+        prepare_model({'tool_flow_context': {'scheduled_task_run': scheduled, 'scheduled_alert_delivery_mode': mode},
+                       'messages': [], 'tool_results': []})
+    finally:
+        _current.reset(token)
+    return budget
+
+
+@pytest.mark.parametrize('mode,scheduled,effort,reads,calls', [
+    ('verified_matches_only', True, 'standard', 128, 16),
+    ('verified_matches_only', True, 'focused', 128, 8),
+    ('verified_matches_only', True, 'extended', 128, 32),
+    ('verified_matches_only', True, 'exhaustive', 192, 64),
+    ('report_each_run', True, 'standard', 128, 16),
+    ('verified_matches_only', False, 'standard', 48, 16),
+])
+def test_a_job_gets_the_reads_it_needs_without_more_model_calls(monkeypatch, mode, scheduled, effort, reads, calls):
+    monkeypatch.delenv('NULLION_RESEARCH_TOOL_CALLS', raising=False)
+    budget = _alert_budget(mode, scheduled=scheduled, effort=effort)
+    assert budget.limits() == {'native_calls': reads, 'model_calls': calls}
+
+
+@pytest.mark.parametrize('mode,reason,required_action,phases', [
+    ('verified_matches_only', 'native_call_limit', False, ['final_answer'] * 5),
+    ('verified_matches_only', 'model_call_limit', False, ['writing'] * 3 + ['final_answer'] * 2),
+    # Model calls alone still leave lookups to finish a report with.
+    ('report_each_run', 'model_call_limit', False, ['writing'] * 5),
+    # A file or an action that is still owed keeps its tools.
+    ('verified_matches_only', 'native_call_limit', True, ['writing'] * 5),
+    ('report_each_run', 'native_call_limit', False, ['final_answer'] * 5),
+    ('report_each_run', 'native_call_limit', True, ['writing'] * 5),
+])
+def test_a_job_answers_as_soon_as_its_reading_closed(mode, reason, required_action, phases):
+    from nullion.research_budget import prepare_model_request
+
+    budget = _alert_budget(mode)
+    budget.finish_research(reason)
+    seen = []
+    for _ in phases:
+        options = {'tools': [{'name': 'code_mode'}], 'system': '', 'timeout': 30}
+        attempt = prepare_model_request(options, budget, protect_answer=True, required_action=required_action)
+        seen.append(attempt.phase)
+        assert bool(options['tools']) is (attempt.phase == 'writing')
+    assert seen == phases
+    assert not budget.exhausted_writer()

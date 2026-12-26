@@ -10,15 +10,16 @@ import time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import pytest
-from tests.workflow_provider_protocol import workflow_provider_reply
 
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker workflow E2E')
 
 
 @pytest.mark.parametrize('prompt',['表示価格を教えて。','Dime el precio mostrado.'])
 @pytest.mark.parametrize('fail',[False,True])
-@pytest.mark.parametrize('exit_after_publish,deny_exited_group_signal',[(False,False),(True,False),(True,True)])
-def test_published_browser_report_survives_stuck_sdk_shutdown(tmp_path,monkeypatch,prompt,source_summary_model_reply,fail,exit_after_publish,deny_exited_group_signal):
+@pytest.mark.parametrize('ending',['stuck','exits','exits_group_denied','exiting_group_denied','crashes'])
+def test_browser_findings_survive_every_way_the_worker_can_end(tmp_path,monkeypatch,prompt,source_summary_model_reply,fail,ending):
+    exit_after_publish=ending in {'exits','exits_group_denied'}
+    deny_exited_group_signal=ending=='exits_group_denied'
     from fastapi.testclient import TestClient
     from nullion import web_app,chat_store
     from nullion.runtime import bootstrap_persistent_runtime
@@ -52,6 +53,16 @@ def test_published_browser_report_survives_stuck_sdk_shutdown(tmp_path,monkeypat
                 raise PermissionError(1,'Synthetic macOS exited-group signal denial')
             return original_killpg(pid,sig)
         monkeypatch.setattr(browser_use_worker.os,'killpg',signal_group)
+    if ending=='exiting_group_denied':
+        # macOS refuses a group signal while the published worker is still leaving.
+        from nullion.plugins.browser_plugin import browser_use_worker
+        original_killpg = browser_use_worker.os.killpg
+        def refuse_once(pid, sig):
+            if marker.exists() and pid==int(marker.read_text()) and not denied_groups:
+                denied_groups.append(pid)
+                raise PermissionError(1,'Operation not permitted')
+            return original_killpg(pid,sig)
+        monkeypatch.setattr(browser_use_worker.os,'killpg',refuse_once)
     sdk.write_text('''#!/usr/bin/env python3
 import asyncio,json,os,sys
 from pathlib import Path
@@ -59,11 +70,11 @@ from types import SimpleNamespace
 from urllib.request import urlopen
 from nullion.plugins.browser_plugin import browser_use_adapter as adapter
 from nullion.plugins.browser_plugin import browser_use_worker as worker
-from nullion.plugins.browser_plugin import stagehand_adapter
+from nullion.plugins.browser_plugin import adaptive_browser
 job=json.loads(Path(sys.argv[-2]).read_text())
 Path(MARKER).write_text(str(os.getpid()))
-assert job.get('engine') != 'browser_use'
-async def sdk_read(task,*,client,principal_id,policy,timeout,progress_callback=None,browser_mode="configured",tab_lease_path=None,browser_connection=None):
+assert job.get('engine') == 'crawl4ai'
+async def sdk_read(task,*,client,principal_id,policy,timeout,progress_callback=None,browser_mode="configured",tab_lease_path=None,browser_connection=None,save_findings=None):
     async def stubborn():
         while True:
             try:await asyncio.sleep(60)
@@ -78,22 +89,30 @@ async def sdk_read(task,*,client,principal_id,policy,timeout,progress_callback=N
     evidence.retain(adapter.BrowserReport(goal_status='partial',next_action='report',
         observations=[{'label':'Displayed total','value':'$37','quote':'Total $37','source_id':0,'semantic_role':'attribute'}],
         unknowns=[],blocker=None))
+    if CRASH:
+        save_findings({**evidence.findings_so_far(elapsed=.1,steps=1),'execution_audit':{'version':1,'complete':False,
+            'url_inventory_complete':False,'visited_urls':[task.url],'action_names':['record_observations'],
+            'read_only_actions_only':False,'host_file_actions_enabled':False,'downloaded_file_count':0,'captures_are_internal':True}})
+        os._exit(7)
     result=evidence.result(error='Synthetic SDK deadline; captured value retained',elapsed=.1,steps=1,done=False)
     result['execution_audit']={'version':1,'complete':False,'url_inventory_complete':False,
         'visited_urls':[task.url],'action_names':['record_observations'],'read_only_actions_only':False,
         'host_file_actions_enabled':False,'downloaded_file_count':0,'captures_are_internal':True}
     return result
-stagehand_adapter.run_stagehand_task=sdk_read
-if EXIT:
+adaptive_browser.run_adaptive_browser_task=sdk_read
+if EXIT or LINGER:
     publish=worker._publish_worker_result
     def publish_then_exit(path,result):
         publish(path,result)
+        if LINGER:
+            import time;time.sleep(1)
         os._exit(7)
     worker._publish_worker_result=publish_then_exit
 asyncio.run(worker._worker(job,Path(sys.argv[-1])))
-'''.replace('MARKER',repr(str(marker))).replace('READY',repr(str(ready))).replace('FAIL',repr(fail)).replace('EXIT',repr(exit_after_publish)))
+'''.replace('MARKER',repr(str(marker))).replace('READY',repr(str(ready))).replace('FAIL',repr(fail)).replace('EXIT',repr(exit_after_publish))
+        .replace('CRASH',repr(ending=='crashes')).replace('LINGER',repr(ending=='exiting_group_denied')))
     sdk.chmod(0o700)
-    for key,value in {'NULLION_HOME':str(tmp_path/'home'),'NULLION_STAGEHAND_PYTHON':str(sdk),
+    for key,value in {'NULLION_HOME':str(tmp_path/'home'),'NULLION_BROWSER_WORKER_PYTHON':str(sdk),
         'NULLION_BROWSER_BACKEND':'playwright','NULLION_BROWSER_HEADLESS':'true',
         'NULLION_BROWSER_BLOCK_PRIVATE':'false','NULLION_MEMORY_ENABLED':'false','NULLION_WORKSPACE_STORAGE_ROOT':str(tmp_path/'workspaces')}.items():monkeypatch.setenv(key,value)
     monkeypatch.setattr(chat_store,'_store',chat_store.ChatStore(tmp_path/'chat.db'))
@@ -163,6 +182,6 @@ asyncio.run(worker._worker(job,Path(sys.argv[-1])))
             assert any(r['role']=='bot' and r['text'].strip() for r in history)
             if not fail:assert any(r['role']=='bot' and '$37' in r['text'] for r in history)
         with pytest.raises(ProcessLookupError):os.kill(int(marker.read_text()),0)
-        if deny_exited_group_signal:assert denied_groups
+        if ending.endswith('group_denied'):assert denied_groups
         assert not list((tmp_path/'home'/'browser-task-scratch').glob('run-*'))
     finally:server.shutdown();server.server_close()

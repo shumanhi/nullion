@@ -42,12 +42,36 @@ class UserMemoryEntry:
     calendar_binding: str | None = None
     calendar_start: datetime | None = None
     calendar_end: datetime | None = None
+    # Related words written when the fact was saved, so other wording can find it.
+    search_words: str = ""
+    # What a correction replaced last, so it can be brought back in the app. Never put in a prompt.
+    replaced_value: str = ""
+
+
+# The one place that says where a fact came from. The user owns what they asked
+# to save, edited in the app, or said in their own words: no guess, cleanup or
+# length limit may remove it.
+STATED_SOURCE = "builder_memory:stated"
+USER_WRITTEN_SOURCES = frozenset({"explicit_memory_tool", "app_edit"})
+USER_OWNED_SOURCES = USER_WRITTEN_SOURCES | {STATED_SOURCE}
+GUESSED_SOURCES = frozenset({"builder_memory:temporary", "builder_memory:durable"})
 
 
 def temporary_memory_expiry(kind: UserMemoryKind, now: datetime) -> datetime | None:
     if kind is UserMemoryKind.PREFERENCE:
         return None
     return now + timedelta(days=7 if kind is UserMemoryKind.FACT else 30)
+
+
+def user_time_zone():
+    from zoneinfo import ZoneInfo
+
+    try:
+        from nullion.chat_operator import _current_user_timezone_name
+
+        return ZoneInfo(_current_user_timezone_name())
+    except Exception:
+        return UTC
 
 
 def memory_has_expired(entry: UserMemoryEntry, now: datetime) -> bool:
@@ -130,6 +154,92 @@ def remember_home_zip(store, *, owner: str, zip_code: str, source: str) -> UserM
     return entry
 
 
+@dataclass(frozen=True, slots=True)
+class FactPlace:
+    """Where a fact belongs: its entry, what that entry holds now, and older copies it makes obsolete."""
+    entry_id: str
+    previous: UserMemoryEntry | None = None
+    obsolete: tuple[UserMemoryEntry, ...] = ()
+    # True when the new text may not change the saved one.
+    protected: bool = False
+
+
+def place_fact(
+    entries, *, owner: str, key: str, kind: UserMemoryKind, requested: bool = False, own_words: bool = False,
+    temporary: bool = False, keep_until: datetime | None = None,
+) -> FactPlace:
+    """The one rule for which entry a fact belongs to, used by memory_save and by saving after a turn.
+
+    One key has one lasting entry, whoever wrote it, so a correction never leaves the
+    old text beside the new one. The user's own words also replace a learned preference.
+    A preference the user asked for or edited is never replaced by a fact, and a fact
+    with an end date stays next to a lasting one.
+    """
+    normalized_key = _slug_key(key)
+    is_preference = kind is UserMemoryKind.PREFERENCE
+
+    def other_kind(entry):
+        return (entry.kind is UserMemoryKind.PREFERENCE) != is_preference
+
+    def guess_for_now(entry):
+        return entry.expires_at is not None and entry.source in GUESSED_SOURCES
+
+    same = sorted(
+        (entry for entry in entries
+         if entry.owner == owner and entry.key == normalized_key and not entry.calendar_provider),
+        key=lambda entry: (other_kind(entry), entry.expires_at is not None,
+                           entry.source not in USER_OWNED_SOURCES, entry.entry_id))
+    alike = [entry for entry in same if not other_kind(entry)]
+    # Copies of the other kind that this text may replace. Something the user said is
+    # only replaced when there is no closer match, so a rule and a fact can share a key.
+    crossing = [entry for entry in same if other_kind(entry) and entry.source not in USER_WRITTEN_SOURCES
+                and (entry.source not in USER_OWNED_SOURCES or not alike)]
+
+    if requested:
+        found = [*alike, *crossing]
+        if keep_until is not None:
+            found = [entry for entry in found if entry.expires_at is not None]
+        elif any(entry.expires_at is None for entry in found):
+            found = [entry for entry in found if entry.expires_at is None or guess_for_now(entry)]
+        if found:
+            return FactPlace(found[0].entry_id, found[0], tuple(found[1:]))
+        taken = {entry.entry_id for entry in entries}
+        slots = (f"{owner}:{normalized_key}",
+                 *(f"{owner}:{name}:{normalized_key}" for name in ("until", "fact", "preference")))
+        return FactPlace(next(slot for slot in slots if slot not in taken))
+
+    if temporary:
+        entry_id = f"{owner}:temporary:{normalized_key}"
+        dated = next((entry for entry in alike if own_words and entry.expires_at is not None
+                      and entry.source in USER_WRITTEN_SOURCES), None)
+        if dated is not None:
+            return FactPlace(dated.entry_id, dated)
+        previous = next((entry for entry in entries if entry.entry_id == entry_id), None)
+        return FactPlace(entry_id, previous, protected=previous is not None and (
+            previous.source in USER_OWNED_SOURCES or previous.kind is UserMemoryKind.PREFERENCE))
+
+    lasting = [entry for entry in same if not guess_for_now(entry)]
+    if not lasting:
+        return FactPlace(f"{owner}:{normalized_key}")
+    previous = lasting[0]
+    if previous.kind is UserMemoryKind.PREFERENCE and previous.source in USER_WRITTEN_SOURCES:
+        protected = True
+    else:
+        # What the user said is only changed by the user's own later words.
+        protected = not own_words and (previous.source in USER_OWNED_SOURCES
+                                       or previous.kind is UserMemoryKind.PREFERENCE and not is_preference)
+    obsolete = tuple(entry for entry in (*alike, *crossing) if entry is not previous and entry.expires_at is None
+                     and entry.source not in USER_WRITTEN_SOURCES) if own_words and not protected else ()
+    return FactPlace(previous.entry_id, previous, obsolete, protected)
+
+
+def text_replaced_by(value: str, *older: UserMemoryEntry | None) -> str:
+    """The text a new value replaces, or what was kept before if the text stays the same."""
+    entries = [entry for entry in older if entry is not None]
+    texts = dict.fromkeys(entry.value for entry in entries if entry.value != value)
+    return "; ".join(texts) or next((entry.replaced_value for entry in entries if entry.replaced_value), "")
+
+
 def remember_text_fact(
     store,
     *,
@@ -138,13 +248,10 @@ def remember_text_fact(
     value: str,
     source: str,
     kind: UserMemoryKind = UserMemoryKind.FACT,
-    temporary: bool = False,
 ) -> UserMemoryEntry:
     now = datetime.now(UTC)
     normalized_key = _slug_key(key)
-    expires_at = temporary_memory_expiry(kind, now) if temporary else None
-    key_scope = f"{owner}:temporary" if expires_at is not None else owner
-    entry_id = f"{key_scope}:{normalized_key}"
+    entry_id = f"{owner}:{normalized_key}"
     existing = store.get_user_memory_entry(entry_id)
     entry = UserMemoryEntry(
         entry_id=entry_id,
@@ -155,7 +262,6 @@ def remember_text_fact(
         source=source,
         created_at=now if existing is None else existing.created_at,
         updated_at=now,
-        expires_at=expires_at,
     )
     store.add_user_memory_entry(entry)
     return entry
@@ -345,7 +451,7 @@ def format_memory_context(entries: list[UserMemoryEntry]) -> str | None:
             calendar_records.append(entry.value)
             continue
         if entry.expires_at is not None:
-            label = f"{label} (temporary)"
+            label = f"{label} (until {entry.expires_at.astimezone(user_time_zone()).date().isoformat()})"
         lines.append(f"{label}: {entry.value}")
     if calendar_records:
         lines.append(

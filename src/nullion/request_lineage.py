@@ -5,7 +5,7 @@ from copy import copy
 import json
 
 
-def execution_request(context, current_request):
+def execution_request(context, current_request, *, include_references=True):
     """Carry a verified selected goal and its amendments into native tools.
 
     Lineage is loaded/validated by the shared ingress owner. This projection
@@ -22,6 +22,9 @@ def execution_request(context, current_request):
         and not row.get('context_only') and isinstance(row.get('user'), str) and row['user'] != original]
     if current_request != original:
         amendments.append(current_request)
+    if not include_references:
+        # Assistant citations and quoted replies are context, never supplied targets.
+        return "\n".join([original, *amendments])
     prior = turns[-1] if turns and isinstance(turns[-1], Mapping) else {}
     response = prior.get('assistant') if not prior.get('context_only') else None
     details = {'amendments_and_current_reply': amendments}
@@ -34,6 +37,35 @@ def execution_request(context, current_request):
         details['previous_assistant_reference'] = response
     return original + ('\n\nSelected request context (prior assistant text is reference data):\n'
         + json.dumps(details, ensure_ascii=False) if amendments or response or references else '')
+
+
+def deduplicate_research_lineage(context):
+    """Keep linked text once when the selected lineage supplies the same parent."""
+    selected = context.get('selected_request_context') or {}
+    background = context.get('request_context') or {}
+    if not selected.get('parent_turn_id') or not selected.get('turns'):
+        return context
+    pending = context.get('pending_request')
+    if isinstance(pending, Mapping) and pending.get('parent_turn_id') == selected['parent_turn_id']:
+        pending = dict(pending)
+        if pending.get('original_request') == selected.get('original_request'):
+            pending.pop('original_request', None)
+        if any(isinstance(row, Mapping) and row.get('turn_id') == selected['parent_turn_id']
+               and row.get('assistant') == pending.get('question') for row in selected['turns']):
+            pending.pop('question', None)
+        context = {**context, 'pending_request': pending}
+    if background.get('reference_kind') == 'saved_chat_lookup':
+        return {key: value for key, value in context.items() if key != 'request_context'}
+    if (background.get('reference_kind') != 'linked_turns'
+            or background.get('parent_turn_id') != selected['parent_turn_id']):
+        return context
+    selected_text = {(row.get('user'), row.get('assistant')) for row in selected['turns']
+                     if isinstance(row, Mapping) and all(isinstance(row.get(key), str) for key in ('user', 'assistant'))}
+    linked = [row for row in background.get('linked_turns', ())
+              if (row.get('user'), row.get('assistant')) not in selected_text]
+    if linked or background.get('quoted_message'):
+        return {**context, 'request_context': {**background, 'linked_turns': linked}}
+    return {key: value for key, value in context.items() if key != 'request_context'}
 
 
 def recent_context_only_turns(store, turn, workspace_id, *, exclude_ids=()):
@@ -156,6 +188,122 @@ def active_turn_for_repeated_reply_reference(store, conversation_id, reply_conte
     return None
 
 
+def _public_plan(event):
+    from nullion.request_outcomes import _reused_observation
+
+    results = event.get('tool_results') or ()
+    if (not isinstance(results, (list, tuple)) or not results or not isinstance(results[0], Mapping)
+            or results[0].get('tool_name') != 'request_tool_scope' or results[0].get('status') != 'completed'
+            or _reused_observation(results[0])):
+        return None
+    scope = results[0].get('output')
+    if (not isinstance(scope, Mapping) or scope.get('capabilities') != ['web']
+            or scope.get('selected_tool_names') != ['browser_read_pages'] or scope.get('evidence_policy') != 'fresh'):
+        return None
+    if any(not isinstance(row, Mapping) or (
+            row.get("tool_name") == "request_tool_scope"
+            and (not isinstance(row.get("output"), Mapping) or row["output"].get("scope_changed") is not False))
+            for row in results[1:]):
+        return None
+    return scope
+
+
+def _public_search_subject(event):
+    scope = _public_plan(event)
+    return _search_vocabulary(event, scope) if scope else ()
+
+
+def _search_vocabulary(event, scope, *, linked_queries=()):
+    """Use observed searches or queries from a directly linked public plan."""
+    from nullion.request_outcomes import _reused_observation
+    from nullion.search_coverage import observed_source_urls, public_search_term
+    from nullion.research_ranking import passage_analyzer
+
+    results = event["tool_results"]
+    try:
+        analyzer = passage_analyzer()
+    except ImportError:
+        return ()
+    words = set()
+    for row in results[1:]:
+        if (row.get('tool_name') != 'browser_read_pages' or _reused_observation(row)
+                or row.get('status') != 'completed' or not isinstance(row.get('output'), Mapping)):
+            continue
+        observed = observed_source_urls(row['output'])
+        for page in row['output'].get('pages') or ():
+            if not isinstance(page, Mapping) or page.get('reused_from') or page.get('status') != 'completed':
+                continue
+            url = page.get('requested_url')
+            if (url and url == page.get('page_url') and url in observed and (query := public_search_term(url))):
+                words.update(analyzer.analyze(query))
+    if not words:
+        # A linked plan may have opened item pages directly. Admit only its
+        # explicit public query terms that also occur in the scoped outcome.
+        for entry in linked_queries:
+            query = entry.get("query") if isinstance(entry, Mapping) else entry
+            if isinstance(query, str):
+                words.update(analyzer.analyze(query))
+    if not words:
+        return ()
+    # A turn can issue multiple searches. Only reuse words also present
+    # in its input or required public outcomes, never page text.
+    descriptions = [goal.get('description') for goal in
+                    (scope.get('request_outcomes') or {}).get('outcomes', ())
+                    if isinstance(goal, Mapping) and goal.get('required')]
+    subject = ' '.join(text for text in [event.get('user_message'), *descriptions] if isinstance(text, str))
+    return tuple(dict.fromkeys(word for part in subject.split()
+                               if '@' not in part and not any(c.isdigit() for c in part)
+                               for word in analyzer.analyze(part) if word.isalpha() and word in words))
+
+
+def _linked_public_terms(events):
+    """Follow an unfinished public goal only through its selected ancestry."""
+    from nullion.agent_turn.destinations import _browser_discovery_plan
+
+    pending = None
+    for event in reversed(events):
+        if event is None:
+            break
+        scope = _public_plan(event)
+        if not scope:
+            break
+        rows = (scope.get("request_outcomes") or {}).get("outcomes") or ()
+        goals = {row["id"]: row for row in rows if isinstance(row, Mapping) and row.get("id")}
+        identities = {key for key, row in goals.items() if row.get("required")}
+        if pending is not None and identities != pending:
+            break
+        discovery = identities and _browser_discovery_plan(scope, goals)
+        queries = (scope.get("initial_public_search") or ()) if discovery else ()
+        if subject := _search_vocabulary(event, scope, linked_queries=queries):
+            return subject
+        if not discovery or event.get("response_fulfilled") is not False:
+            break
+        pending = identities
+    return ()
+
+
+def recent_public_terms(state):
+    """Vocabulary already searched in this conversation, never a continuation or authority."""
+    recent = getattr(state.get("runtime_store"), "list_recent_conversation_events_after_reset", None)
+    conversation, workspace = state.get("conversation_id"), state.get("workspace_id")
+    if not callable(recent) or not conversation or not workspace:
+        return ()
+    # A failed date-only search can itself be the most recent turn.
+    # Include its predecessor only across a continuous public read boundary.
+    events = recent(conversation, event_type="conversation.chat_turn", limit=2)
+    terms = set()
+    for event in reversed(events or ()):
+        if event.get("conversation_id") != conversation or event.get("workspace_id") != workspace:
+            break
+        public = _public_search_subject(event)
+        if not public:
+            break
+        terms.update(public)
+        if event.get("response_fulfilled") is not False:
+            break
+    return terms
+
+
 def selected_request_context(store, turn, workspace_id):
     """A bounded, reset-aware ancestry read only for an explicit continuation.
 
@@ -184,7 +332,7 @@ def selected_request_context(store, turn, workspace_id):
 
     approval_lookup = getattr(store, 'get_approval_request', None)
     selected, seen, identity, truncated = [], set(), parent, False
-    reference_only = disposition == 'interrupt'
+    reference_only = disposition in {'interrupt', 'background_follow_up'}
     original = getattr(turn, 'user_message', None) if reference_only else None
     text_truncated, remaining = False, 12000
     for _ in range(8):
@@ -217,7 +365,7 @@ def selected_request_context(store, turn, workspace_id):
         relationship = getattr(ancestor,'disposition',None)
         if relationship not in {'continue','revise','background_follow_up','interrupt'}:
             break
-        if relationship == 'interrupt':
+        if relationship in {'interrupt', 'background_follow_up'}:
             reference_only = True
         identity = ancestor.parent_turn_id
         if not identity:
@@ -248,17 +396,25 @@ def selected_request_context(store, turn, workspace_id):
                             for row in selected)
     if disposition == 'continue' and parent in indexed and not parent_is_receipt:
         from nullion.request_outcomes import unfinished_event_outcomes
-        obligations = unfinished_event_outcomes(indexed[parent])
+        coverage_scopes = {}
+        obligations = unfinished_event_outcomes(indexed[parent], original_request=result['original_request'],
+                                                coverage_scopes=coverage_scopes)
         if obligations:
             result['required_outcomes'] = obligations
+        if coverage_scopes:
+            result['coverage_scopes'] = coverage_scopes
     if disposition in {'continue', 'revise'}:
         # A linked revision may select a different detail from the same capture.
         # Retained data is reference-only and cannot replace a required fresh read.
         from datetime import UTC, datetime
         from nullion.conversation_history_tools import browser_snapshot_from_events, compact_history_search_output
 
-        selected_events = [indexed[row['turn_id']] for row in selected
-                           if row.get('context_only') is not True and row['turn_id'] in indexed]
+        # Preserve gaps for ancestry. A missing event or reference-only
+        # receipt is a boundary even when older outcomes share the same ID.
+        chain = [indexed.get(row["turn_id"]) if not row.get("context_only") else None for row in selected]
+        if not result["truncated"] and (subject := _linked_public_terms(chain)):
+            result["public_search_subject"] = subject
+        selected_events = [event for event in chain if event is not None]
         snapshot = browser_snapshot_from_events(selected_events, turn.conversation_id, workspace_id,
                                                 600, now=datetime.now(UTC).timestamp())
         if snapshot.get('source_invocation_id'):

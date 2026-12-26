@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion.agent_orchestrator import _native_tool_user_choice
+from nullion.chat_text import render_tool_user_choice
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
 from nullion.plugins.browser_plugin.browser_use_adapter import BrowserReport, PageEvidence
 from nullion.tools import ToolResult
@@ -41,8 +41,7 @@ def test_grounded_prerequisite_returns_shared_choice_without_continuation(questi
     for done in (False, True):
         output = evidence.result(error=None, elapsed=.1, steps=1, done=done)
         assert output['requires_user_choice'] is True and output['continuation'] is None
-        result = ToolResult(invocation_id='required-input', tool_name='browser_run_task', status='completed', output=output)
-        text = _native_tool_user_choice(result)
+        text = render_tool_user_choice(output)
         assert question in text and all(f'{i}. {label}' in text for i,label in enumerate(options, 1))
         assert output['captured_documents'] and not output['observations']
 

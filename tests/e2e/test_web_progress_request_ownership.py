@@ -1,6 +1,5 @@
 """Concurrent browser requests retain their own progress and terminal state."""
 import os
-import json
 import threading
 
 import pytest
@@ -17,7 +16,7 @@ def test_one_request_terminal_event_preserves_other_request_progress(tmp_path, m
     from nullion.web_app import create_app
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text, call
     from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page
-    from tests.workflow_provider_protocol import workflow_provider_reply
+    from tests.workflow_provider_protocol import turn_relationship_reply, workflow_provider_reply
     runtime = isolate(tmp_path, monkeypatch)
     save_preferences({'emoji_level':'none', 'markdown_style':'plain'})
     monkeypatch.setenv('NULLION_CODE_MODE', 'off')
@@ -34,15 +33,9 @@ def test_one_request_terminal_event_preserves_other_request_progress(tmp_path, m
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol is not None:
                 return protocol
+            if relation := turn_relationship_reply(kwargs, 'separate'):
+                return relation
             if not kwargs.get('tools'):
-                try:
-                    packet = json.loads(kwargs['messages'][0]['content'][0]['text'])
-                except (ValueError, KeyError, IndexError, TypeError):
-                    packet = None
-                if isinstance(packet, dict) and packet.get('allowed_relationships'):
-                    return text(json.dumps({'relationship':'separate', 'effect':'continue',
-                        'confidence':1, 'target_index':None, 'target_is_explicit':False,
-                        'plausible_target_indexes':[]}))
                 return text('{}')
             self.calls += 1
             if self.calls == 1:

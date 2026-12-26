@@ -8,12 +8,46 @@ from __future__ import annotations
 
 import json
 import hashlib
+import sqlite3
 import threading
+import time
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from uuid import uuid4
 
 _LOCK = threading.RLock()
+# A whole-state save can hold the database for a while. One attempt stays short, so /stop is noticed.
+STORAGE_WAIT_SECONDS = 60
+STORAGE_ATTEMPT_SECONDS = 2
+
+
+def _waits_for_storage(operation):
+    """Try one journal transaction again while the database is busy.
+
+    A busy transaction was rolled back as a whole and `save` compares the revision,
+    so another attempt can neither claim a session twice nor repeat a native effect.
+    """
+    @wraps(operation)
+    def wrapped(self, *args, **kwargs):
+        from nullion.sqlite_connections import is_storage_busy
+
+        started = time.monotonic()
+        # One allowance for the whole program, not one for every save.
+        deadline = started + max(0., self.sqlite_timeout - self.waited)
+        try:
+            while True:
+                self.attempt_timeout = max(0., min(STORAGE_ATTEMPT_SECONDS, deadline - time.monotonic()))
+                try:
+                    return operation(self, *args, **kwargs)
+                except sqlite3.OperationalError as exc:
+                    stopped = callable(self.cancelled) and self.cancelled()
+                    if not is_storage_busy(exc) or stopped or time.monotonic() >= deadline:
+                        raise
+                time.sleep(.05)
+        finally:
+            self.waited += time.monotonic() - started
+    return wrapped
 
 
 class CodeModeSessionMissing(ValueError):
@@ -21,10 +55,14 @@ class CodeModeSessionMissing(ValueError):
 
 
 class SessionJournal:
-    def __init__(self, state):
+    def __init__(self, state, *, sqlite_timeout: float | None = None):
         self.owner = [state.get('principal_id', ''), state.get('conversation_id', ''), hashlib.sha256(state.get('user_message', '').encode()).hexdigest()]
         store = state.get('runtime_store')
         self.store = store
+        self.sqlite_timeout = STORAGE_WAIT_SECONDS if sqlite_timeout is None else sqlite_timeout
+        self.attempt_timeout = self.sqlite_timeout
+        self.waited = 0.
+        self.cancelled = state.get('cancellation_checker')
         if store is not None:
             if not hasattr(store, '_code_mode_sessions'):
                 store._code_mode_sessions = {}
@@ -43,7 +81,7 @@ class SessionJournal:
     def _connection(self):
         from nullion.sqlite_connections import sqlite_connection
         migrated = list(self.memory.items())
-        with sqlite_connection(str(self.path), timeout=10) as conn:
+        with sqlite_connection(str(self.path), timeout=self.attempt_timeout) as conn:
             self._table(conn)
             for identity, record in migrated:
                 # Existing durable claims win, including another worker's
@@ -60,6 +98,7 @@ class SessionJournal:
     def _table(conn):
         conn.execute('CREATE TABLE IF NOT EXISTS code_mode_sessions (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)')
 
+    @_waits_for_storage
     def read(self, identity):
         with _LOCK:
             if self.path:
@@ -76,6 +115,7 @@ class SessionJournal:
                 raise ValueError('code_mode_session_owner_mismatch')
             return record
 
+    @_waits_for_storage
     def create(self):
         record = {'id': 'cms-'+uuid4().hex, 'revision': 0, 'owner': self.owner,
                   'phase': 'idle', 'snapshot': None, 'consumed': []}
@@ -89,6 +129,7 @@ class SessionJournal:
                 self.memory[record['id']] = json.loads(json.dumps(record))
         return record
 
+    @_waits_for_storage
     def save(self, record, **changes):
         """Compare-and-swap makes a second worker fail before any native effect."""
         updated = {**record, **changes, 'revision': record['revision']+1}

@@ -128,7 +128,7 @@ def test_inspection_unknown_observation_never_changes_scheduler(tmp_path, monkey
     model.plain = False; model.mutate = True; model.phase = 0
     with TestClient(app) as client:
         changed = client.post('/api/chat', json={'text':'Pausa Condition Alpha.', 'conversation_id':'web:explicit-change'})
-        assert changed.status_code == 200 and any(word in changed.json()['text'] for word in ('paused','disabled')), changed.text
+        assert changed.status_code == 200 and changed.json()['text'] == 'Condition Alpha is now turned off.', changed.text
     assert crons.get_cron(target.id).enabled is False
     assert crons.get_cron(target.id).schedule == before['schedule']
     events = runtime.store.list_conversation_events('web:explicit-change')

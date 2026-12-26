@@ -2,6 +2,7 @@ from datetime import datetime,timedelta,timezone
 import threading,time
 from dataclasses import replace
 import pytest
+from hypothesis import given, settings, strategies as st
 from nullion import crons
 from nullion.crons import CronJob,CronScheduler,save_crons,get_cron,update_cron,remove_cron
 from nullion import cron_scheduler_state as state
@@ -117,7 +118,10 @@ def test_stale_lease_can_recover_and_old_owner_cannot_overwrite(db):
     j=get_cron('a');j.next_run=due('a').next_run;save_crons([j])
     with state.connection(db) as conn:conn.execute("UPDATE cron_execution_leases SET expires_at='2000-01-01T00:00:00+00:00'")
     fresh,new_token=state.claim_scheduled(db,get_cron('a'),1)
-    state.save_result(db,first,'old');assert get_cron('a').last_result is None
+    assert fresh.last_result == 'running' and fresh.last_run != first.last_run
+    state.save_result(db, first, 'old')
+    current = get_cron('a')
+    assert (current.last_result, current.last_run) == ('running', fresh.last_run)
     state.release(db,'a',token);assert 'a' in state.leases(db)
     state.save_result(db,fresh,'ok');state.release(db,'a',new_token)
     assert get_cron('a').last_result=='ok'
@@ -187,3 +191,32 @@ def test_cron_browser_context_cannot_reuse_another_runs_session():
             flow_context={'browser_session_id':'previous-shared-session'}))
         assert result.status=='completed'
     assert [context['browser_session_id'] for context in seen]==['cron-run-a','cron-run-b']
+
+
+@given(st.sampled_from((*state.EXECUTION_FIELDS, "name", "schedule")), st.booleans(), st.booleans())
+@settings(deadline=None)
+def test_edit_only_retires_a_running_result_when_the_executed_definition_changes(field, same, finished):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    new = {"task": "更新", "delivery_target": "web:二", "workspace_id": "second",
+           "delivery_channel": "web", "name": "تم", "schedule": "0 14 * * *"}
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        path = Path(directory) / "runtime.db"
+        patch.setattr(crons, "_RUNTIME_DB_PATH", path)
+        patch.setenv("NULLION_HOME", directory)
+        save_crons([due("edited")])
+        before, token = state.claim_scheduled(path, get_cron("edited"), 1)
+        if finished:
+            state.save_result(path, before, "ok")
+        value = getattr(before, field) if same else new[field]
+        edited = update_cron("edited", **{field: value})
+        assert getattr(edited, field) == value
+        changed = not same and field in state.EXECUTION_FIELDS
+        if finished:
+            assert edited.last_result == "ok"
+        else:
+            assert edited.last_result == (None if changed else "running")
+            state.save_result(path, before, "late")
+            assert get_cron("edited").last_result == (None if changed else "late")
+        state.release(path, before.id, token)

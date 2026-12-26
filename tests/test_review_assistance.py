@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from nullion.agent_orchestrator import _CompletionReviewDecision as Review
+from nullion.agent_turn.state import _CompletionReviewDecision as Review
 from nullion.review_assistance import assisted_reply,assisted_fulfillment,record_assistance
 
 
@@ -44,7 +44,7 @@ def test_material_shortlist_gap_is_specific_and_does_not_discard_the_answer():
 
 
 def test_attributed_operation_failure_keeps_findings_and_replaces_only_an_unsupported_draft():
-    from nullion.agent_orchestrator import _CompletionReviewMaterialRequirement as Requirement
+    from nullion.agent_turn.state import _CompletionReviewMaterialRequirement as Requirement
     review = Review('blocked', runtime_failure_code='browser_operation_failed',
         material_requirements=(Requirement('r', 'Selected result', 'fact', False, False, ()),))
     reply = assisted_reply('Unsupported draft.', review)
@@ -55,15 +55,15 @@ def test_attributed_operation_failure_keeps_findings_and_replaces_only_an_unsupp
 
 
 def test_editor_can_apply_a_grounded_improvement():
-    from tests.test_reviewed_presentation_correction import parse,correction_payload
-    review=replace(parse(correction_payload()),execution_satisfied=True)
+    from tests.test_reviewed_presentation_correction import corrected_report
+    review=replace(corrected_report(),execution_satisfied=True)
     assert assisted_reply('Verbose draft',review)==review.corrected_reply
     assert '$720' in assisted_reply('Verbose draft',review)
     assert assisted_fulfillment(None,review) is True
 
 
 def test_a_bound_composer_answer_survives_an_operational_blocker_with_no_replacement_findings():
-    from nullion.agent_orchestrator import _CompletionReviewMaterialRequirement as Requirement
+    from nullion.agent_turn.state import _CompletionReviewMaterialRequirement as Requirement
     from nullion.execution_outcome import prepare_answer
     from nullion.tools import ToolResult
     draft='観測値は7です。'
@@ -79,14 +79,14 @@ def test_a_bound_composer_answer_survives_an_operational_blocker_with_no_replace
 @pytest.mark.parametrize('draft',['ページを開けませんでした。接続が拒否されました。',
     'No se pudo abrir la página: conexión rechazada.', 'The page could not be opened: connection refused.'])
 def test_an_already_described_failure_does_not_get_a_second_generic_warning(draft):
-    from nullion.agent_orchestrator import _CompletionReviewMaterialRequirement as Requirement
+    from nullion.agent_turn.state import _CompletionReviewMaterialRequirement as Requirement
     review=Review('blocked',runtime_failure_code='browser_operation_failed',
         material_requirements=(Requirement('r','Selected page','fact',False,True,()),))
     assert assisted_reply(draft,review)==draft
 
 
 def test_grounded_question_keeps_findings_and_supports_numbered_followup_state():
-    from nullion.agent_orchestrator import _CompletionReviewMaterialRequirement as Requirement
+    from nullion.agent_turn.state import _CompletionReviewMaterialRequirement as Requirement
     review=Review('needs_user_input',execution_satisfied=False,
         material_requirements=(Requirement('r','対象の日付','fact',False,False,('current-source',)),),
         clarification_question='日付を選んでください。',clarification_options=('次の期間','元の日付'))
@@ -98,7 +98,7 @@ def test_grounded_question_keeps_findings_and_supports_numbered_followup_state()
 
 @pytest.mark.parametrize('kind', ['user_input', 'fact', 'action'])
 def test_only_typed_missing_user_input_can_ask_without_source_receipts(kind):
-    from nullion.agent_orchestrator import _CompletionReviewMaterialRequirement as Requirement
+    from nullion.agent_turn.state import _CompletionReviewMaterialRequirement as Requirement
     review = Review('needs_user_input', execution_satisfied=False,
         material_requirements=(Requirement('r', '作成前の確認', kind, False, False, ()),),
         clarification_question='指定した条件で作成しますか？', clarification_options=('作成する', '作成しない'))
@@ -110,12 +110,6 @@ def test_only_typed_missing_user_input_can_ask_without_source_receipts(kind):
         assert '1.' in body and '2.' in body and metadata['needs_input'] is True
     else:
         assert body == draft and not metadata.get('needs_input')
-
-
-def test_critique_without_execution_progress_cannot_extend_the_producer_budget():
-    from nullion.agent_orchestrator import _completion_review_retry_progress_update
-    for count in (2,100):
-        assert _completion_review_retry_progress_update({'completion_review_count':count},Review('retry')) is None
 
 
 @pytest.mark.parametrize('plan', [None, {'kind':'critique'},
@@ -136,7 +130,7 @@ def test_owned_execution_plan_keeps_exact_selected_scope():
 
 
 def test_partial_helper_selection_cannot_discard_the_larger_producer_answer():
-    from nullion.agent_orchestrator import _CompletionReviewMaterialRequirement as Requirement, _CompletionReviewSupportedFinding as Finding
+    from nullion.agent_turn.state import (_CompletionReviewMaterialRequirement as Requirement, _CompletionReviewSupportedFinding as Finding)
     draft='\n'.join('Result '+str(index) for index in range(13))
     rows=tuple(Requirement('r'+str(i),'対象','fact',True,True,('source',)) for i in range(13))
     rows+= (Requirement('missing','未取得','fact',False,False,()),)
@@ -153,7 +147,7 @@ def test_partial_helper_selection_cannot_discard_the_larger_producer_answer():
 @pytest.mark.parametrize('disposition', ['retry', 'blocked'])
 @pytest.mark.parametrize('message_format', [None, 'nullion.report.v1'])
 def test_reworded_full_report_is_not_appended_to_primary_answer(draft, alternate, limitation, disposition, message_format):
-    from nullion.agent_orchestrator import _CompletionReviewMaterialRequirement as Requirement, _CompletionReviewSupportedFinding as Finding
+    from nullion.agent_turn.state import (_CompletionReviewMaterialRequirement as Requirement, _CompletionReviewSupportedFinding as Finding)
     rows=(Requirement('facts','結果','fact',True,True,('read',)),
           Requirement('action','操作','action',False,False,('write',)))
     review=Review(disposition,material_requirements=rows,supported_findings=(
@@ -166,65 +160,44 @@ def test_reworded_full_report_is_not_appended_to_primary_answer(draft, alternate
 
 
 def test_a_whole_structured_report_cannot_be_appended_even_when_mislabeled_additional():
-    from nullion.agent_orchestrator import _CompletionReviewSupportedFinding as Finding
+    from nullion.agent_turn.state import _CompletionReviewSupportedFinding as Finding
     review=Review('blocked',supported_findings=(Finding('Another whole report',('read',),
         draft_relation='additional',message_format='nullion.report.v1'),))
     assert assisted_reply('Original useful report',review)=='Original useful report'
 
 
 def test_already_covered_fact_is_not_appended():
-    from nullion.agent_orchestrator import _CompletionReviewSupportedFinding as Finding
+    from nullion.agent_turn.state import _CompletionReviewSupportedFinding as Finding
     review=Review('blocked',supported_findings=(Finding('A rephrased fact',('read',),draft_relation='already_covered'),))
     assert assisted_reply('Original useful report',review)=='Original useful report'
 
 
 def test_supported_partial_findings_remain_available_when_producer_has_no_answer():
-    from nullion.agent_orchestrator import _CompletionReviewSupportedFinding as Finding
+    from nullion.agent_turn.state import _CompletionReviewSupportedFinding as Finding
     review=Review('blocked',supported_findings=(Finding('観測値は7です。',('read',)),))
     assert assisted_reply('',review)=='観測値は7です。'
 
 
-def test_parser_treats_a_structured_report_as_replacement_even_if_provider_marks_additional():
-    from tests.test_reviewed_presentation_correction import correction_payload, parse
-    payload=correction_payload();payload['supported_findings'][0]['draft_relation']='additional'
-    assert parse(payload).supported_findings[0].draft_relation=='replacement'
-    payload['supported_findings'][0]['draft_relation']='unrecognized'
-    assert parse(payload) is None
-
-
 def test_cosmetic_report_fallback_cannot_be_appended_as_a_narrow_limitation():
-    from nullion.agent_orchestrator import _CompletionReviewSupportedFinding as Finding
+    from nullion.agent_turn.state import _CompletionReviewSupportedFinding as Finding
     review=Review('blocked',supported_findings=(Finding('Whole fallback report',('read',),
         kind='limitation',draft_relation='additional',is_report=True),))
     assert assisted_reply('Original useful report',review)=='Original useful report'
 
 
-def test_parser_preserves_report_identity_after_cosmetic_layout_failure():
-    from tests.test_reviewed_presentation_correction import correction_payload, parse
-    payload=correction_payload();payload.update(disposition='blocked',reply_target='draft')
-    row=payload['supported_findings'][0]
-    row['draft_relation']='additional';row['text']['message']['sections'][0]['layout']='unsupported'
-    review=parse(payload)
-    assert review.supported_findings[0].message_format is None
-    assert review.supported_findings[0].is_report is True
-    assert review.supported_findings[0].draft_relation=='replacement'
-
-
-def test_completed_batch_errors_support_a_limitation_but_cannot_certify_success():
-    from nullion.agent_orchestrator import _completion_review_limitation_evidence_ids,_completion_review_evidence_result_is_positive
-    from nullion.tools import ToolResult
-    row=ToolResult('batch','opaque_batch','completed',{'items':[{'value':7}],
-        'errors':[{'record_id':'missing','error':'Source unavailable'}]})
-    assert _completion_review_limitation_evidence_ids([row])=={'batch'}
-    assert not _completion_review_evidence_result_is_positive(row)
+def test_completed_batch_errors_survive_repair_for_the_writer():
+    from nullion.agent_turn.context import _project_tool_output_for_repair
+    output={'items':[{'value':7}], 'errors':[{'record_id':'missing','error':'Source unavailable'}]}
+    packet = _project_tool_output_for_repair('opaque_batch',output)
+    assert packet['items'] == output['items'] and packet['errors'] == output['errors']
 
 
 @pytest.mark.parametrize('complete',[True,False])
 def test_grounded_composition_improvement_preserves_producer_attachment_selection(complete):
-    from nullion.agent_orchestrator import _CompletionReviewSupportedFinding as Finding
+    from nullion.agent_turn.state import _CompletionReviewSupportedFinding as Finding
     if complete:
-        from tests.test_reviewed_presentation_correction import parse,correction_payload
-        review=replace(parse(correction_payload()),execution_satisfied=True)
+        from tests.test_reviewed_presentation_correction import corrected_report
+        review=replace(corrected_report(),execution_satisfied=True)
     else:
         review=Review('blocked',source_presentation_valid=False,
             supported_findings=(Finding('One selected source is unavailable.',('failed-source',),kind='limitation'),))

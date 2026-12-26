@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings, strategies as st
 
 from nullion.cron_delivery import (
     _cron_final_repair_tool_evidence, _repair_cron_agent_final_text_if_needed,
@@ -155,7 +156,7 @@ def test_empty_unfounded_or_incomplete_reports_never_fulfill(reply):
 def test_early_quotes_survive_later_browser_noise_and_timeout():
     rows = [{'symbol': f'X{i:02}', 'price': 20+i, 'change_percent': i-8,
              'regular_market_time': '2028-04-02T12:00:00Z'} for i in range(16)]
-    results = [ToolResult('quotes', 'market_quote', 'completed', {'quotes': rows})]
+    results = [ToolResult('quotes', 'market_quote', 'completed', {"source_record_collections": [{"path": ["quotes"], "identity_fields": ["symbol"]}], 'quotes': rows})]
     results += [ToolResult(f'b{i}', 'browser_extract_text', 'completed', {'text': 'navigation text ' * 400}) for i in range(30)]
     results += [ToolResult('timeout', 'browser_navigate', 'failed', {}, 'timeout')]
     evidence = _cron_final_repair_tool_evidence(results)
@@ -310,7 +311,8 @@ def test_cron_management_tools_persist_and_update_attachment_contract(tmp_path, 
 def test_provider_stream_preserves_completion_status_and_reasoning_usage(monkeypatch, status):
     from nullion import model_clients
     terminal = {'status': status, 'incomplete_details': {'reason': 'max_output_tokens'},
-                'usage': {'output_tokens': 1400, 'output_tokens_details': {'reasoning_tokens': 1400}}}
+                'usage': {'input_tokens': 3200, 'input_tokens_details': {'cached_tokens': 2048},
+                          'output_tokens': 1400, 'output_tokens_details': {'reasoning_tokens': 1400}}}
     class Response:
         status_code = 200
         reason_phrase = 'OK'
@@ -336,6 +338,7 @@ def test_provider_stream_preserves_completion_status_and_reasoning_usage(monkeyp
     assert reply['completion']['status'] == status
     assert reply['completion']['reason'] == 'max_output_tokens'
     assert reply['completion']['usage']['reasoning_tokens'] == 1400
+    assert reply['completion']['usage']['cached_input_tokens'] == 2048
     assert reply['content'] == []
 
 
@@ -403,3 +406,119 @@ def test_html_timeout_retries_same_evidence_once_with_bounded_budget(monkeypatch
     traces = [item for item in result['cron_artifact_review_attempts'] if item['phase'] == phase]
     assert [item['attempt'] for item in traces] == [1, 2]
     assert [item['status'] for item in traces] == ['error', 'accepted' if recovers else 'error']
+
+
+def test_partial_fact_repair_keeps_valid_native_evidence_and_never_closes_run():
+    from nullion.cron_delivery import _bind_recovered_cron_facts
+    from nullion.request_outcomes import apply_scope
+    from nullion.tools import ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec('email_read', 'Read a message', ToolRiskLevel.LOW,
+                               ToolSideEffectClass.READ, False, 5), lambda invocation: None)
+    outcomes = apply_scope({}, {'required_outcomes': [
+        {'id': 'deadline', 'kind': 'fact', 'description': 'Date de renouvellement'},
+        {'id': 'amount', 'kind': 'fact', 'description': 'Montant attendu'},
+        {'id': 'action', 'kind': 'action', 'description': 'Créer le rappel manquant'},
+    ]}, [])
+    workflow = SimpleNamespace(outcomes=outcomes, revision=0)
+    read = source_result()
+
+    def verify(outcome_id, value):
+        return {'id': outcome_id, 'status': 'verified', 'evidence': [{
+            'invocation_id': read.invocation_id, 'json_pointer': '/message/body',
+            'text_match': 'unique_substring', 'value': value}]}
+
+    assert _bind_recovered_cron_facts(workflow, [read], registry,
+        {'deadline': 'Date de renouvellement', 'amount': 'Montant attendu'},
+        [verify('deadline', '2028-04-09'), verify('amount', '85 USD'), verify('action', '45 USD')],
+        partial=True) is False
+    assert workflow.revision == 1
+    assert {key: row['status'] for key, row in workflow.outcomes.items()} == {
+        'deadline': 'verified', 'amount': 'pending', 'action': 'pending'}
+
+
+@settings(deadline=None, max_examples=12)
+@given(st.sampled_from(['read-1', 'e0', 'other', None]), st.booleans())
+def test_writer_fact_references_use_the_inspection_inventory(identity, correct):
+    from nullion.cron_delivery import _bind_recovered_cron_facts
+    from nullion.request_outcomes import apply_scope
+    from nullion.tools import ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    read = source_result()
+    facts = {'deadline': 'Date de renouvellement'}
+    registry = ToolRegistry()
+    registry.register(ToolSpec('email_read', 'Read', ToolRiskLevel.LOW,
+                               ToolSideEffectClass.READ, False, 5), lambda invocation: None)
+    workflow = SimpleNamespace(outcomes=apply_scope({}, {'required_outcomes': [
+        {'id': 'deadline', 'kind': 'fact', 'description': facts['deadline']}]}, []), revision=0)
+    def create(**kwargs):
+        assert '"outcome_updates":' in kwargs['system']
+        return report_response('期限は2028-04-09です。', remaining_work=[], outcome_updates=[{
+            'id': 'deadline', 'status': 'verified', 'evidence': [{
+                'invocation_id': identity, 'json_pointer': '/message/body',
+                'text_match': 'unique_substring', 'value': '2028-04-09' if correct else '2031-02-03'}]}])
+    result = {'cron_presentation_assistance_pending': True, 'tool_results': [read]}
+    _repair_cron_agent_final_text_if_needed(SimpleNamespace(task='更新期限', name='更新'), result,
+        model_client=SimpleNamespace(create=create), recoverable_facts=facts)
+    assert _bind_recovered_cron_facts(workflow, [read], registry, facts,
+            result['cron_recovered_fact_updates']) == (correct and identity in ('read-1', 'e0'))
+
+
+@settings(deadline=None, max_examples=8)
+@given(st.integers(1, 14), st.booleans(), st.booleans())
+def test_recovery_reuses_displayed_field_evidence(count, valid, scalar):
+    from nullion.cron_delivery import _bind_recovered_cron_facts
+    from nullion.request_outcomes import apply_scope
+    from nullion.tools import ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec('file_read', 'Read', ToolRiskLevel.LOW,
+                               ToolSideEffectClass.READ, False, 5), lambda invocation: None)
+    read = ToolResult('r', 'file_read', 'completed', {'source_document_format': 'json',
+        'content': json.dumps({'項目': '記録' * count if scalar else list(range(count))}), 'truncated': False})
+    facts = {'x': '項目'}
+    workflow = SimpleNamespace(outcomes=apply_scope({}, {'required_outcomes': [
+        {'id': 'x', 'kind': 'fact', 'description': facts['x']}]}, []), revision=0)
+    def create(**kwargs):
+        raw = kwargs['messages'][0]['content'][0]['text']
+        rows, _ = json.JSONDecoder().raw_decode(raw.split('Verified compact tool evidence from this run:\n')[1])
+        field, = rows[0]['document_fields']
+        return report_response('一覧を確認しました。', remaining_work=[], outcome_updates=[{
+            'id': 'x', 'status': 'verified', 'evidence': [{
+                'evidence_ref': field['evidence_ref'] if valid else 'E0000000000000000'}]}])
+    result = {'cron_presentation_assistance_pending': True, 'tool_results': [read]}
+    _repair_cron_agent_final_text_if_needed(SimpleNamespace(task='確認', name='確認'), result,
+        model_client=SimpleNamespace(create=create), recoverable_facts=facts)
+    assert _bind_recovered_cron_facts(workflow, [read], registry, facts,
+            result['cron_recovered_fact_updates']) is valid
+
+
+@settings(deadline=None, max_examples=9)
+@given(st.integers(2, 10), st.integers(10, 128))
+@example(10, 128)
+def test_citation_shortcuts_cannot_crowd_out_report_documents(count, width):
+    from nullion.cron_delivery import MAX_CRON_ACCOUNT_FINAL_REPAIR_EVIDENCE_CHARS
+
+    data = {f"file{i}": {"n": i, **{f"a{j}": "値" for j in range(width)}} for i in range(count)}
+    tools = [ToolResult(k, "file_read", "completed", {"source_document_format": "json",
+        "content": json.dumps(v, ensure_ascii=False), "truncated": False}) for k, v in data.items()]
+    captured = []
+
+    def create(**kwargs):
+        raw = kwargs["messages"][0]["content"][0]["text"]
+        evidence = raw.split("Verified compact tool evidence from this run:\n")[1]
+        captured.append(json.JSONDecoder().raw_decode(evidence))
+        return report_response("記録を確認しました。", remaining_work=[], outcome_updates=[])
+
+    result = {"cron_presentation_assistance_pending": True, "tool_results": tools}
+    _repair_cron_agent_final_text_if_needed(SimpleNamespace(task="記録", name="確認"), result,
+        model_client=SimpleNamespace(create=create), recoverable_facts={"x": "記録"})
+    (rows, size), = captured
+    assert size <= MAX_CRON_ACCOUNT_FINAL_REPAIR_EVIDENCE_CHARS
+    assert {r["invocation_id"]: r["source_data"] for r in rows} == data
+    for row in rows:
+        assert row.get("document_fields")
+        for field in row["document_fields"]:
+            assert field["json_pointer"].removeprefix("/content/") in data[row["invocation_id"]]
+            assert field["evidence_ref"]

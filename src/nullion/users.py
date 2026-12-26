@@ -7,9 +7,13 @@ granting them admin control over global settings.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import uuid
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +26,8 @@ def _nullion_home() -> Path:
 
 
 _USERS_PATH = _nullion_home() / "users.json"
+log = logging.getLogger(__name__)
+
 _ADMIN_ID = "admin"
 _ADMIN_WORKSPACE_ID = "workspace_admin"
 
@@ -58,6 +64,8 @@ class NullionUser:
 class UserRegistry:
     multi_user_enabled: bool = False
     users: list[NullionUser] = field(default_factory=list)
+    # False when the saved list exists but could not be read.
+    readable: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -165,6 +173,24 @@ def _coerce_user(raw: object) -> NullionUser | None:
     )
 
 
+def prompt_owner(principal_id: str | None) -> str:
+    """Web conversation IDs identify chats for the authenticated local operator."""
+    principal = str(principal_id or "")
+    if principal.startswith("web:") and (owner := user_id_for_authenticated_principal(principal)):
+        return f"web:{owner}"
+    return principal
+
+
+def registry_revision() -> tuple:
+    """Detect edits, replacements and removals without reloading user data on a cache hit."""
+    path = Path(_USERS_PATH)
+    try:
+        info = path.stat()
+    except OSError as error:
+        return (str(path), error.errno)
+    return (str(path), info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+
+
 def load_user_registry(
     *,
     path: Path | str | None = None,
@@ -172,13 +198,17 @@ def load_user_registry(
 ) -> UserRegistry:
     registry_path = Path(path) if path else _USERS_PATH
     raw: dict[str, Any] = {}
+    readable = True
     if registry_path.exists():
         try:
             loaded = json.loads(registry_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                raw = loaded
         except Exception:
-            raw = {}
+            loaded = None
+        if isinstance(loaded, dict):
+            raw = loaded
+        else:
+            readable = False
+            log.warning("The list of people could not be read. Only the admin has access until it can.")
 
     users = [_admin_user(settings)]
     seen = {_ADMIN_ID}
@@ -201,6 +231,7 @@ def load_user_registry(
     return UserRegistry(
         multi_user_enabled=bool(raw.get("multi_user_enabled", False)),
         users=users,
+        readable=readable,
     )
 
 
@@ -228,7 +259,15 @@ def save_user_registry(
         users=[admin, *members],
     )
     registry_path.parent.mkdir(parents=True, exist_ok=True)
-    registry_path.write_text(json.dumps(cleaned.to_dict(), indent=2) + "\n", encoding="utf-8")
+    # A check during the save must see the old list or the new one, never half of it.
+    pending = registry_path.with_name(f"{registry_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        pending.write_text(json.dumps(cleaned.to_dict(), indent=2) + "\n", encoding="utf-8")
+        if registry_path.exists():
+            pending.chmod(registry_path.stat().st_mode & 0o777)
+        pending.replace(registry_path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def is_authorized_telegram_chat(chat_id: str | int | None, settings: NullionSettings | None) -> bool:
@@ -324,6 +363,134 @@ def resolve_messaging_user(
     return _admin_user(settings)
 
 
+# True: one-to-one chat. False: other people can read it. None: not reported.
+_CHAT_IS_PRIVATE: ContextVar[bool | None] = ContextVar("chat_is_private", default=None)
+
+
+@contextmanager
+def chat_audience_scope(is_private: bool | None):
+    token = _CHAT_IS_PRIVATE.set(is_private)
+    try:
+        yield
+    finally:
+        _CHAT_IS_PRIVATE.reset(token)
+
+
+_SHARED_CHAT_PERSON = ":user:"
+
+
+@dataclass(frozen=True, slots=True)
+class MessagingChat:
+    """The parts of a messaging conversation ID."""
+
+    channel: str
+    person: str
+    # Set for a channel other people can read. A private chat has only a person.
+    place: str | None = None
+
+    @property
+    def target_id(self) -> str:
+        """Where a message for this conversation is sent."""
+        return self.place or self.person
+
+
+def shared_chat_id(channel: str, place: str, person: str) -> str:
+    """One conversation per person and shared channel, never the person's private one."""
+    return f"{channel}:{place}{_SHARED_CHAT_PERSON}{person}"
+
+
+def parse_messaging_chat(chat_id: object) -> MessagingChat | None:
+    """Split a Telegram, Slack or Discord conversation ID. Other IDs return None."""
+    text = str(chat_id or "").strip().split(":background:", 1)[0]
+    channel, separator, identity = text.partition(":")
+    channel, identity = channel.strip().lower(), identity.strip()
+    if not separator or channel not in {"telegram", "slack", "discord"} or not identity:
+        return None
+    if channel != "telegram":
+        place, shared, person = identity.partition(_SHARED_CHAT_PERSON)
+        if shared:
+            return MessagingChat(channel, person.strip(), place.strip()) if place.strip() and person.strip() else None
+    return MessagingChat(channel, identity)
+
+
+def messaging_target(chat_id: object) -> tuple[str, str]:
+    """Return the platform and where a message for this conversation is sent."""
+    chat = parse_messaging_chat(chat_id)
+    return (chat.channel, chat.target_id) if chat is not None else ("", "")
+
+
+def is_owner_chat(chat_id: str | int | None, settings: NullionSettings | None) -> bool:
+    """Return whether the owner's personal details may be used in this chat.
+
+    Unlike resolve_messaging_user, this never falls back to the admin. Anything
+    unknown, unconfigured or readable by other people is not the owner's chat.
+    """
+    text = str(chat_id or "").strip().split(":background:", 1)[0]
+    channel, separator, identity = text.partition(":")
+    if not separator:
+        channel, identity = "telegram", text
+    channel, identity = channel.lower(), identity.strip()
+    if channel == "web":
+        # The web server is the loopback-only operator surface.
+        return bool(identity)
+    if channel not in {"telegram", "slack", "discord"} or not identity:
+        return False
+    if settings is None:
+        try:
+            from nullion.config import load_settings
+
+            settings = load_settings()
+        except Exception:
+            return False
+    field_name = "operator_chat_id" if channel == "telegram" else "operator_user_id"
+    owner = _normalize_chat_id(getattr(getattr(settings, channel, None), field_name, None))
+    if owner is None or identity != owner:
+        return False
+    return chat_has_one_reader(text)
+
+
+def chat_has_one_reader(chat_id: str | int | None) -> bool:
+    """Return whether only the person writing can read this chat. Unknown means no."""
+    text = str(chat_id or "").strip().split(":background:", 1)[0]
+    channel, separator, identity = text.partition(":")
+    if not separator:
+        channel, identity = "telegram", text
+    channel, identity = channel.lower(), identity.strip()
+    if channel == "web":
+        return bool(identity)
+    chat = parse_messaging_chat(text)
+    if chat is not None and chat.place is not None:
+        return False
+    if channel == "telegram":
+        # Telegram gives groups and channels negative ids.
+        return bool(identity) and not identity.startswith("-") and _CHAT_IS_PRIVATE.get() is not False
+    return channel in {"slack", "discord"} and bool(identity) and _CHAT_IS_PRIVATE.get() is True
+
+
+def personal_details_allowed(
+    chat_id: str | int | None, settings: NullionSettings | None, *, principal_id: str | None,
+) -> bool:
+    """Return whether this chat may show the writer their own saved facts and history."""
+    if str(principal_id or "").startswith("user:"):
+        return chat_has_one_reader(chat_id)
+    return is_owner_chat(chat_id, settings)
+
+
+def is_owner_scheduled_job(job: object, conversation_id: str | None, settings: NullionSettings | None) -> bool:
+    """Return whether a job is the owner's own and reports to the owner's chat."""
+    return (str(getattr(job, "workspace_id", None) or "") == _ADMIN_WORKSPACE_ID
+            and is_owner_chat(conversation_id, settings))
+
+
+def owner_details_allowed_for_tool(principal_id: str | None, flow_context: object) -> bool:
+    """Prefer the decision made for the turn; otherwise accept only operator principals."""
+    decision = flow_context.get("owner_details_allowed") if isinstance(flow_context, Mapping) else None
+    if isinstance(decision, bool):
+        return decision
+    principal = str(principal_id or "").strip()
+    return principal in {"operator", "telegram_chat"} or is_owner_chat(principal, None)
+
+
 def user_id_for_authenticated_principal(principal_id: str | None) -> str | None:
     """Resolve a runtime-supplied principal to a stable user registry ID."""
     from nullion.connections import principal_has_admin_access
@@ -338,32 +505,106 @@ def user_id_for_authenticated_principal(principal_id: str | None) -> str | None:
     return None
 
 
+NO_ACCESS_WORKSPACE_ID = "workspace_no_access"
+_UNKNOWN_MEMBER_PRINCIPAL = "user:unknown"
+
+
+def member_principal(principal_id: str | None, *, settings: NullionSettings | None = None) -> str | None:
+    """Return who a member's work belongs to, or None when it is the admin's.
+
+    Chats, scheduled jobs and background runs name the same person in different
+    ways. A chat identity that is neither the admin's nor a member's gets a
+    principal without any access, never the admin's.
+    """
+    text = str(principal_id or "").strip().split(":background:", 1)[0]
+    kind, _, identity = text.partition(":")
+    identity = identity.strip()
+    if kind == "user":
+        if identity == _ADMIN_ID:
+            return None
+        return f"user:{identity}" if identity else _UNKNOWN_MEMBER_PRINCIPAL
+    if kind not in {"telegram", "slack", "discord", "workspace"} or not identity:
+        return None
+    if (chat := parse_messaging_chat(text)) is not None:
+        identity = chat.person
+    if kind == "workspace" and identity == _ADMIN_WORKSPACE_ID:
+        return None
+    registry = load_user_registry(settings=settings)
+    members = [user for user in registry.users if user.role == "member"]
+    if kind == "workspace":
+        # Also when nobody is left there: another workspace is never the admin's.
+        owners = [user for user in members if workspace_id_for_user(user) == identity]
+        return f"user:{owners[0].user_id}" if len(owners) == 1 else text
+    if registry.readable and not members and not registry.multi_user_enabled:
+        return None
+    matches = [user for user in members if _user_has_identity(user, kind, identity)]
+    if matches:
+        # An old, inactive row must not hide the person's current one.
+        return f"user:{next((user for user in matches if user.active), matches[0]).user_id}"
+    return None if _is_admin_identity(kind, identity, registry, settings) else _UNKNOWN_MEMBER_PRINCIPAL
+
+
+def _user_has_identity(user: NullionUser, channel: str, identity: str) -> bool:
+    if channel == "telegram" and _normalize_chat_id(user.telegram_chat_id) == identity:
+        return True
+    return (_normalize_channel(user.messaging_channel) == channel
+            and _normalize_chat_id(user.messaging_user_id) == identity)
+
+
+def _is_admin_identity(
+    channel: str, identity: str, registry: UserRegistry, settings: NullionSettings | None,
+) -> bool:
+    if any(user.role == "admin" and _user_has_identity(user, channel, identity) for user in registry.users):
+        return True
+    if channel == "discord" and _normalize_chat_id(os.environ.get("NULLION_DISCORD_OPERATOR_CHANNEL_ID")) == identity:
+        return True
+    if settings is None:
+        try:
+            from nullion.config import load_settings
+
+            settings = load_settings()
+        except Exception:
+            log.warning("The settings could not be read, so the admin's %s chat is not recognised.", channel)
+            return False
+    field_name = "operator_chat_id" if channel == "telegram" else "operator_user_id"
+    return _normalize_chat_id(getattr(getattr(settings, channel, None), field_name, None)) == identity
+
+
+def users_for_member_principal(
+    member: str | None, *, settings: NullionSettings | None = None,
+) -> tuple[NullionUser, ...]:
+    """Return the active people a value from member_principal stands for."""
+    kind, _, identity = str(member or "").partition(":")
+    registry = load_user_registry(settings=settings)
+    if not registry.multi_user_enabled:
+        return ()
+    return tuple(
+        user for user in registry.users
+        if user.active and user.role == "member"
+        and (user.user_id if kind == "user" else workspace_id_for_user(user)) == identity
+    )
+
+
 def tool_blocked_for_principal(
     principal_id: str | None,
     tool_name: str | None,
     *,
     settings: NullionSettings | None = None,
 ) -> bool:
-    """Return whether the user registry explicitly blocks a tool for a member.
+    """Return whether a member may not use a tool at all.
 
-    Global operator approvals remain global. This is a higher-priority member
-    deny list so an admin can disable a tool for a specific user without
-    revoking the global grant for everyone else.
+    The admin's block list for a person wins over any permission that person
+    has. Someone inactive or unknown may not use any tool.
     """
-    principal = str(principal_id or "").strip()
-    if not principal.startswith("user:"):
+    member = member_principal(principal_id, settings=settings)
+    if member is None:
         return False
-    user_id = principal.removeprefix("user:").strip()
-    tool = str(tool_name or "").strip()
-    if not user_id or not tool:
-        return False
-    registry = load_user_registry(settings=settings)
-    for user in registry.users:
-        if user.user_id != user_id or user.role != "member":
-            continue
-        blocked = {str(item).strip().lower() for item in user.blocked_tools if str(item).strip()}
-        return "*" in blocked or tool.lower() in blocked
-    return False
+    users = users_for_member_principal(member, settings=settings)
+    if not users:
+        return True
+    tool = str(tool_name or "").strip().lower()
+    blocked = {str(item).strip().lower() for user in users for item in user.blocked_tools}
+    return bool(tool) and ("*" in blocked or tool in blocked)
 
 
 def workspace_users(
@@ -486,6 +727,7 @@ def build_messaging_user_context_prompt(
 def format_workspace_registry_for_prompt(
     *,
     settings: NullionSettings | None = None,
+    only_workspace_id: str | None = None,
 ) -> str | None:
     """Return structured workspace IDs available to routing/tool prompts."""
     registry = load_user_registry(settings=settings)
@@ -495,7 +737,7 @@ def format_workspace_registry_for_prompt(
         if not user.active:
             continue
         workspace_id = workspace_id_for_user(user)
-        if workspace_id in seen:
+        if workspace_id in seen or only_workspace_id is not None and workspace_id != only_workspace_id:
             continue
         seen.add(workspace_id)
         rows.append(
@@ -513,6 +755,14 @@ def format_workspace_registry_for_prompt(
 
 __all__ = [
     "build_messaging_user_context_prompt",
+    "chat_audience_scope",
+    "MessagingChat",
+    "is_owner_chat",
+    "messaging_target",
+    "parse_messaging_chat",
+    "shared_chat_id",
+    "is_owner_scheduled_job",
+    "owner_details_allowed_for_tool",
     "format_workspace_registry_for_prompt",
     "MessagingDeliveryTarget",
     "NullionUser",

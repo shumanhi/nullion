@@ -2,8 +2,12 @@
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
+from copy import deepcopy
 from dataclasses import replace
 from time import monotonic
+
+
+MAX_MESSAGES = 10
 
 
 def read_independent_messages(invocation, read_message, *, prepare_read=None):
@@ -16,28 +20,44 @@ def read_independent_messages(invocation, read_message, *, prepare_read=None):
 
     ids = invocation.arguments['ids']
     if (invocation.arguments.get('independent_messages') is not True or 'id' in invocation.arguments
-            or not 1 <= len(ids) <= 10 or not all(isinstance(item, str) and len(item) <= 512 and item == item.strip()
+            or not 1 <= len(ids) <= MAX_MESSAGES or not all(isinstance(item, str) and len(item) <= 512 and item == item.strip()
                 and item and not _invalid_concrete_resource_id_reason(item) for item in ids)
             or len(set(ids)) != len(ids)):
         return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed',
-            {'reason': 'invalid_tool_arguments', 'executed': False}, 'Select up to ten distinct, exact message ids.')
+            {'reason': 'invalid_tool_arguments', 'executed': False,
+             'recovery': {'kind': 'correct_arguments', 'retry_tool_name': invocation.tool_name,
+                          'argument_constraints': {'maxItems': MAX_MESSAGES, 'uniqueItems': True,
+                                                   'independent_messages': True}}},
+            f'Use the existing exact message IDs in independent batches of 1–{MAX_MESSAGES} distinct IDs. '
+            'Set independent_messages=true and omit id. No reads were executed.')
     try:
         provider_id = str(invocation.arguments.get('provider_id') or '').strip()
         if not provider_id:
             provider_id = _default_email_connector_provider_id(invocation.principal_id)
+        metadata = {}
         if prepare_read is not None:
-            read_message = prepare_read(invocation, provider_id)
+            read_message, metadata['_native_mail_scope'] = prepare_read(invocation, provider_id)
     except Exception as error:
         return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed',
             {'reason': 'email_source_unavailable', 'executed': False}, str(error))
 
     children = [replace(invocation, invocation_id=f'{invocation.invocation_id}:message:{index}',
-                        arguments={'id': identifier, 'provider_id': provider_id}, progress_callback=None)
+                        arguments={'id': identifier, 'provider_id': provider_id}, progress_callback=None, read_batch_reuse=None,
+                        read_batch_limit=None)
                 for index, identifier in enumerate(ids)]
     remaining = tool_execution_remaining_seconds()
     # Publish completed items just before the outer native timer closes.
     deadline = monotonic() + (max(0.0, remaining - 0.25) if remaining is not None else 20.0)
-    pending, results = {}, {}
+    reusable = invocation.read_batch_reuse.items if invocation.read_batch_reuse else {}
+    results = {i: ToolResult(children[i].invocation_id, invocation.tool_name, "completed", deepcopy(item["output"]))
+               for i, item in reusable.items()}
+    if invocation.read_batch_limit is not None:
+        fresh = [index for index in range(len(children)) if index not in reusable]
+        for index in fresh[invocation.read_batch_limit:]:
+            results[index] = ToolResult(children[index].invocation_id, invocation.tool_name, 'failed',
+                {'reason': 'research_budget_exhausted', 'executed': False}, 'No reads were left for this message.')
+    not_opened = len(results) - len(reusable)
+    pending = {}
     next_index = 0
     pool = ThreadPoolExecutor(max_workers=min(3, len(children)), thread_name_prefix='nullion-email-read')
     try:
@@ -45,7 +65,8 @@ def read_independent_messages(invocation, read_message, *, prepare_read=None):
             if tool_execution_cancelled() or monotonic() >= deadline:
                 break
             while next_index < len(children) and len(pending) < 3 and monotonic() < deadline:
-                pending[pool.submit(copy_context().run, read_message, children[next_index])] = next_index
+                if next_index not in results:
+                    pending[pool.submit(copy_context().run, read_message, children[next_index])] = next_index
                 next_index += 1
             done, _ = wait(pending, timeout=min(0.1, max(0.0, deadline - monotonic())), return_when=FIRST_COMPLETED)
             for future in done:
@@ -66,14 +87,12 @@ def read_independent_messages(invocation, read_message, *, prepare_read=None):
             reason = 'request_cancelled' if cancelled else 'source_timeout'
             result = ToolResult(child.invocation_id, child.tool_name, 'failed',
                 {'reason': reason, 'executed': index < next_index}, 'The selected message read did not finish.')
-        message = result.output.get('message')
-        if result.status == 'completed' and (not isinstance(message, dict) or message.get('id') != ids[index]):
-            result = ToolResult(child.invocation_id, child.tool_name, 'failed',
-                {'reason': 'email_message_identity_mismatch'}, 'The provider did not return the selected message.')
         row = {'id': ids[index], 'invocation_id': child.invocation_id, 'status': result.status,
                'output': result.output, **({'error': result.error} if result.error else {})}
         if result.status == 'completed' and (field := email_body_field(result.output.get('message'))):
             row['inspection_request'] = inspection_request(invocation.invocation_id, f'/messages/{index}/output/message/{field}')
+        if index in reusable:
+            row['reused_from'] = reusable[index]['reused_from']
         rows.append(row)
     completed = sum(row['status'] == 'completed' for row in rows)
     output = {'result_kind': 'email_message_batch', 'provider_id': provider_id, 'messages': rows,
@@ -81,7 +100,16 @@ def read_independent_messages(invocation, read_message, *, prepare_read=None):
               'parallel_limit': min(3, len(children))}
     # Preserve partial evidence without caching it as a successful read batch.
     if output['complete']:
-        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', output)
+        if len(reusable) == len(rows):
+            metadata['_native_reused_observation'] = {'same_request': True, 'external_read_executed': False}
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', output,
+                          response_requirements=metadata)
     output['reason'] = 'email_batch_incomplete'
+    if not_opened:
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {**output, 'not_opened': not_opened},
+                          f'No reads were left for {not_opened} of the {len(rows)} selected messages. Answer from the '
+                          f'messages that were read, and say that {not_opened} were not opened.',
+                          response_requirements=metadata)
     return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', output,
-                      'Some selected messages could not be read.' if completed else 'None of the selected messages could be read.')
+                      'Some selected messages could not be read.' if completed else 'None of the selected messages could be read.',
+                      response_requirements=metadata)

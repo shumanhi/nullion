@@ -62,19 +62,25 @@ def test_account_status_answer_survives_mixed_searches_and_reaches_platform(tmp_
   reads.append(message_id);return dict(message)
  registry=ToolRegistry();register_email_plugin(registry,email_searcher=search,email_reader=read)
  if mixed_source:
-  # Fake only the external browser transport; keep scope, real browser tools,
-  # runner, SQLite, final formatting, API and Telegram delivery intact.
+  # Intercept the carrier's network only. Keep navigation, readiness, page
+  # identity, rendered-text capture and session cleanup on the same browser.
+  from playwright.async_api import Browser
   from nullion.plugins.browser_plugin import register_browser_tools
-  from nullion.plugins.browser_plugin.backends.auto_backend import AutoBackend
-  async def navigate(self,session_id,url):
-   assert url=='https://carrier.example.test/track/FIXTURE123'
-   return 'Navigated (status 200)'
-  async def extract_text(self,session_id,selector=None):return 'Track a package. Sign in. No verified tracking event available.'
-  async def close(self,*args,**kwargs):pass
-  monkeypatch.setattr(AutoBackend,'navigate',navigate)
-  monkeypatch.setattr(AutoBackend,'extract_text',extract_text)
-  monkeypatch.setattr(AutoBackend,'close_session',close)
-  monkeypatch.setenv('NULLION_BROWSER_BACKEND','auto')
+  carrier='https://carrier.example.test/track/FIXTURE123'
+  requests=[]
+  async def serve(route):
+   if route.request.url!=carrier:
+    return await route.abort()
+   requests.append(route.request.url)
+   await route.fulfill(content_type='text/html',body='<main>Track a package. Sign in. No verified tracking event available.</main>')
+  new_context=Browser.new_context
+  async def isolated_context(self,**options):
+   context=await new_context(self,**options)
+   await context.route('**/*',serve)
+   return context
+  monkeypatch.setattr(Browser,'new_context',isolated_context)
+  monkeypatch.setenv('NULLION_BROWSER_BACKEND','playwright')
+  monkeypatch.setenv('NULLION_BROWSER_HEADLESS','true')
   register_browser_tools(registry)
  class Model:
   calls=0
@@ -157,7 +163,9 @@ def test_account_status_answer_survives_mixed_searches_and_reaches_platform(tmp_
  if mixed_source:
   browser=[r for r in results if r['tool_name'] in {'browser_navigate','browser_extract_text'}]
   assert len(browser)==2 and all(r['status']=='completed' for r in browser),browser
-  assert 'No verified tracking event available' in browser[-1]['output']['text']
+  capture=browser[-1]['output']
+  assert requests==[carrier] and capture['page_url']==carrier
+  assert capture['rendered_text_verified'] and 'No verified tracking event available' in capture['text']
  bodies=[r for r in results if r['tool_name']=='email_read']
  if history_found:assert bodies[0]['output']['evidence_scope']['current_account_state_verified'] is False
  else:assert bodies==[]

@@ -12,8 +12,8 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
 
 
 def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_arguments=None,
-                     expected_repair_reason='html_pdf_unplaced_media', code_mode_budget_repair=False,
-                     repair_after_final_answer=False):
+                     expected_repair_reason='html_pdf_unplaced_media', code_mode_budget_repair=False, extension_only=False,
+                     repair_after_final_answer=False, after_page=False, extension='.pdf'):
     from fastapi.testclient import TestClient
     from playwright.sync_api import sync_playwright
     from nullion import web_app
@@ -23,14 +23,18 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
     runtime = setup_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv('NULLION_CHAT_STARTUP_WARMUP', '0')
     monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'off')
-    if code_mode_budget_repair:
+    if code_mode_budget_repair or after_page == "direct":
         monkeypatch.setenv('NULLION_CODE_MODE', 'on')
     with sync_playwright() as playwright:
         monkeypatch.setenv('NULLION_CHROMIUM_EXECUTABLE', playwright.chromium.executable_path)
     cid = 'web:pagination-' + label
     root = artifact_root_for_principal(cid); root.mkdir(parents=True, exist_ok=True)
-    output = root / 'report.pdf'
-    native = _build_pdf_create_handler(tmp_path, allowed_roots=[tmp_path]); receipts = []
+    output = root / ('report' + extension)
+    from nullion.tools import _build_spreadsheet_create_handler, _build_document_create_handler
+    producer, builder = {'.docx': ('document_create', _build_document_create_handler),
+                         '.pdf': ('pdf_create', _build_pdf_create_handler),
+                         '.xlsx': ('spreadsheet_create', _build_spreadsheet_create_handler)}[extension]
+    native = builder(tmp_path, allowed_roots=[tmp_path]); receipts = []
     def create(invocation):
         result = native(invocation)
         if result.output.get('reason') == 'html_pdf_unplaced_media':
@@ -39,8 +43,20 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
         return result
 
     registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
-    registry.register(ToolSpec('pdf_create', 'Create a local PDF report', ToolRiskLevel.LOW,
-                              ToolSideEffectClass.WRITE, False, 30, code_mode_allowed=True), create)
+    registry.register(ToolSpec(producer, 'Create a local report', ToolRiskLevel.LOW,
+                              ToolSideEffectClass.WRITE, False, 30, code_mode_allowed=True, produced_artifact_extensions=(extension,)), create)
+    source_url = "https://museum.test/guide"
+    if after_page:
+        from nullion.tools import ToolResult
+
+        def read(invocation):
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+                "result_kind": "browser_page_collection", "completed_pages": 1, "requested_pages": 1,
+                "pages": [{"page_url": source_url, "status": "completed", "read_kind": "items"}],
+                "documents": [{"url": source_url, "text": "Horarios 14:27", "atomic_text_capture": True}],
+                "items": [{"title": "Visita", "url": source_url + "/1", "source_page_url": source_url}]})
+        registry.register(ToolSpec("browser_read_pages", "Read page", ToolRiskLevel.LOW,
+            ToolSideEffectClass.READ, False, 15, capability_tags=("web",)), read)
     class Provider:
         phase = 0
         def create(self, **kwargs):
@@ -48,12 +64,34 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
             if protocol is not None: return protocol
             names = {tool['name'] for tool in kwargs.get('tools', [])}
             if 'select_attachment_format' in names:
-                return tool_response('select_attachment_format', {'extension': '.pdf', 'confidence': 1})
+                return tool_response('select_attachment_format', {'extension': extension, 'confidence': 1, 'output_kind': 'attachment'})
             if not names: return text_response('{}')
             self.phase += 1
             if self.phase == 1:
-                return tool_response('request_tool_scope', {'capabilities': ['local_files'],
-                    'tool_names': ['pdf_create'], 'required_tool_names': ['pdf_create'], 'artifact_extensions': ['.pdf']})
+                if after_page and not getattr(self, "opened", False):
+                    self.opened = True
+                    self.phase -= 1
+                    return tool_response("browser_read_pages", {"pages": [
+                        {"url": source_url} if after_page == "direct" else {"url": source_url, "read_kind": "text"}]})
+                if after_page == "direct":
+                    self.first_offer = names
+                    self.phase += 1
+                elif after_page:
+                    return tool_response("request_tool_scope", {"capabilities": ["local_files"],
+                        "artifact_extensions": [], "tool_names": []})
+                if extension_only:
+                    return tool_response('request_tool_scope', {'capabilities': ['local_files'], 'artifact_extensions': ['.pdf']})
+                if not after_page:
+                    return tool_response('request_tool_scope', {'capabilities': ['local_files'],
+                        'tool_names': [producer], 'required_tool_names': [producer], 'artifact_extensions': [extension]})
+            if extension_only and self.phase == 2:
+                assert 'registered producer (pdf_create)' in kwargs['system']
+                if not getattr(self, 'premature', False):
+                    self.premature = True
+                    self.phase -= 1
+                    return text_response('Listo.')
+                assert kwargs['tools'][0]['name'] == 'pdf_create'
+                assert 'Pending execution' in kwargs['tools'][0]['description']
             repair_phase = 4 if repair_after_final_answer else 3
             if repair_after_final_answer and self.phase == 3:
                 return text_response('Listo.')
@@ -85,7 +123,7 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
                         'code': program + "created['output']"})
                 else:
                     assert not code_mode_budget_repair or self.phase == 3, names
-                    result = tool_response('pdf_create', inputs)
+                    result = tool_response(producer, inputs)
                 result['content'][0]['id'] = f"pdf-production-{self.phase}"
                 return result
             assert self.phase == (repair_phase + 1 if repair_arguments is not None else 3), receipts
@@ -94,7 +132,9 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
             return text_response('Listo.\nMEDIA:' + str(output))
     model = Provider(); runtime.model_client = model
     with TestClient(web_app.create_app(runtime, orchestrator=AgentOrchestrator(model_client=model), registry=registry)) as api:
-        response = api.post('/api/chat', json={'text': 'Prepara el informe PDF adjunto.', 'conversation_id': cid}).json()
+        response = api.post('/api/chat', json={'text': f'Prepara el informe {extension[1:].upper()} adjunto.' + (' ' + source_url if after_page else ''), 'conversation_id': cid}).json()
+        if after_page == "direct":
+            assert {producer, "code_mode"} <= model.first_offer, model.first_offer
         assert len(receipts) == (2 if repair_arguments is not None else 1) and receipts[-1].status == 'completed', (response, receipts)
         if repair_arguments is not None:
             assert receipts[0].status == 'failed' and receipts[0].output['reason'] == expected_repair_reason
@@ -104,6 +144,10 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
         turn = next(event for event in reversed(runtime.store.list_conversation_events(cid))
                     if event.get('event_type') == 'conversation.chat_turn')
         assert turn['response_fulfilled'] is True, turn
+        if after_page:
+            scope = next(r for r in turn["tool_results"] if r["tool_name"] == "request_tool_scope")
+            assert extension in scope["output"]["artifact_extensions"]
+            assert producer in scope["output"]["available_tools"]
         if code_mode_budget_repair:
             stopped = next(row for row in turn['tool_results'] if row['tool_name'] == 'code_mode'
                            and row['status'] == 'failed')
@@ -112,7 +156,7 @@ def _download_report(tmp_path, monkeypatch, arguments, *, label, repair_argument
             duplicate = next(row for row in turn['tool_results'] if row['tool_name'] == 'pdf_create'
                              and row['output'].get('reason') == 'pdf_page_repair_scope_mismatch')
             assert duplicate['output']['executed'] is False
-        native = [row for row in turn['tool_results'] if row['tool_name'] == 'pdf_create'
+        native = [row for row in turn['tool_results'] if row['tool_name'] == producer
                   and row['output'].get('executed') is not False]
         assert native[-1]['status'] == 'completed'
     receipt = dict(receipts[-1].output)
@@ -142,11 +186,12 @@ def _inspect(data, label):
     return pages
 
 
-def test_compact_sections_flow_without_reserving_five_sheets(tmp_path, monkeypatch):
+@pytest.mark.parametrize('extension_only', [False, True])
+def test_compact_sections_flow_without_reserving_five_sheets(tmp_path, monkeypatch, extension_only):
     fragments = [f'<article><h2>Sección {i}</h2><p>Registro {i} — precio 25 EUR. '
                  'Una descripción breve y una referencia verificada para esta selección.</p>'
                  f'<p>Referencia {i}: https://example.test/item/{i}</p></article>' for i in range(1, 6)]
-    data, receipt = _download_report(tmp_path, monkeypatch, {'html_pages': fragments}, label='compact')
+    data, receipt = _download_report(tmp_path, monkeypatch, {'html_pages': fragments}, label='compact', extension_only=extension_only)
     pages = _inspect(data, 'compact')
     assert len(pages) == 1, [(p['text'], p['height']) for p in pages]
     for i in range(1, 6): assert f'Registro {i}' in pages[0]['text']
@@ -457,14 +502,14 @@ def test_selected_package_validates_pending_file_bindings(tmp_path, monkeypatch,
         def create(self, **kwargs):
             from json import JSONDecoder
 
-            from nullion.agent_orchestrator import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+            from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
 
             protocol = workflow_provider_reply(kwargs)
             if protocol is not None:
                 return protocol
             names = {tool['name'] for tool in kwargs.get('tools', [])}
             if 'select_attachment_format' in names:
-                return tool_response('select_attachment_format', {'extension': '.pdf', 'confidence': 1})
+                return tool_response('select_attachment_format', {'extension': extension, 'confidence': 1, 'output_kind': 'attachment'})
             if 'select_artifact_delivery' in names:
                 text = kwargs['messages'][0]['content'][0]['text']
                 candidates, _ = JSONDecoder().raw_decode(text.split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].lstrip())
@@ -561,3 +606,43 @@ def test_rejected_pdf_replacement_preserves_verified_file_and_producer(tmp_path,
     assert replaced.status == 'completed' and replaced.output['artifact_paths'] == [str(target)]
     assert target.read_bytes() != original_bytes
     assert filter_delivery_paths([str(target)], [first, rejected, replaced]) == [str(target)]
+
+
+def test_page_then_unplanned_file(tmp_path, monkeypatch):
+    data, _ = _download_report(tmp_path, monkeypatch, {"text_pages": ["Horario 14:27"]},
+                               label="page-file", after_page=True)
+    assert data.startswith(b"%PDF")
+
+
+def test_page_then_unplanned_spreadsheet(tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+    data, _ = _download_report(tmp_path, monkeypatch, {"columns": ["Horario"], "rows": [["14:27"]]},
+                               label="page-sheet", after_page=True, extension=".xlsx")
+    book = load_workbook(io.BytesIO(data), read_only=True)
+    try:
+        assert book.active["A2"].value == "14:27"
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("extension", [".pdf", ".xlsx"])
+def test_page_selects_producer_before_draft(tmp_path, monkeypatch, extension):
+    arguments = {"text_pages": ["Horario 14:27"]} if extension == ".pdf" else {
+        "columns": ["Horario"], "rows": [["14:27"]]}
+    data, _ = _download_report(tmp_path, monkeypatch, arguments, label="direct-page",
+                               after_page="direct", extension=extension)
+    assert data.startswith(b"%PDF" if extension == ".pdf" else b"PK")
+
+
+def test_word_download_opens_before_table_without_duplicate_heading(tmp_path, monkeypatch):
+    from docx import Document
+    from docx.table import Table
+
+    data, _ = _download_report(tmp_path, monkeypatch, {
+        "title": "Entrega", "sections": [{"heading": "Entrega", "body": "Faltan dos revisiones."}],
+        "tables": [{"headers": ["Persona", "Tarea"], "rows": [["Ana", "Verificar los permisos de acceso"]]}],
+    }, label="word-opening", extension=".docx")
+    doc = Document(io.BytesIO(data))
+    assert ["table" if isinstance(b, Table) else b.text for b in doc.iter_inner_content()] == [
+        "Entrega", "Faltan dos revisiones.", "table"]
+    assert doc.tables[0].cell(1, 1).text == "Verificar los permisos de acceso"

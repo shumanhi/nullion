@@ -104,7 +104,7 @@ def test_action_snapshot_needs_fresh_landmark_in_its_own_capture():
         visible = {"ready_text": "空き枠なし"}
         path = "https://source.invalid/result"
         payloads = iter([
-            [[1, "前回の検索"], None],
+            [[[1, "前回の検索"], None], [1, "/result", 10]],
             {"url": path, "_action_landmarks": [[1, "前回の検索"], None]},
             {"url": path, "_action_landmarks": [[1, "前回の検索"], [1]]},
         ])

@@ -233,6 +233,7 @@ def test_structured_detailed_report_preserves_explicit_full_audit_on_real_runner
 @pytest.mark.parametrize('helper_shape', ['report', 'plain', 'bad_report'])
 @pytest.mark.parametrize('child_layout', ['structured', 'content_fallback'])
 async def test_synthesis_and_group_keep_shared_report_ownership_through_cosmetic_fallback(tmp_path, monkeypatch, helper_shape, child_layout):
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     import asyncio
     from copy import deepcopy
     from nullion import preferences, telegram_app
@@ -295,7 +296,7 @@ async def test_synthesis_and_group_keep_shared_report_ownership_through_cosmetic
     deliveries, _ = telegram_boundary(monkeypatch)
     async def deliver(conversation, text, **kw):
         if kw.get('is_status'): return True
-        return await telegram_app._send_operator_telegram_message('fixture', '123', text, principal_id=conversation)
+        return await _send_operator_telegram_delivery('fixture', '123', text, principal_id=conversation)
     aggregator = ResultAggregator(deliver_fn=deliver, model_client=provider, task_registry=tasks)
     await aggregator._handle(ProgressUpdate(agent_id='synthesis', task_id='synthesis', group_id='shared-summary', kind='task_complete'))
     assert provider.producer_calls == provider.summary_calls == 1 and provider.helper_calls == 0
@@ -307,6 +308,7 @@ async def test_synthesis_and_group_keep_shared_report_ownership_through_cosmetic
 @pytest.mark.asyncio
 @pytest.mark.parametrize('malformed_layout', [False, True])
 async def test_deep_agent_and_group_summary_preserve_same_compact_contract(tmp_path, monkeypatch, malformed_layout):
+    from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     import asyncio
     from nullion import preferences, telegram_app
     from nullion.chat_text import REPORT_MESSAGE_FORMAT, render_report_message
@@ -355,7 +357,7 @@ async def test_deep_agent_and_group_summary_preserve_same_compact_contract(tmp_p
     deliveries, _ = telegram_boundary(monkeypatch)
     async def deliver(conversation, text, **kwargs):
         if kwargs.get('is_status'): return True
-        return await telegram_app._send_operator_telegram_message('fixture', '123', text, principal_id=conversation)
+        return await _send_operator_telegram_delivery('fixture', '123', text, principal_id=conversation)
     aggregator = ResultAggregator(deliver_fn=deliver, model_client=provider, task_registry=tasks, min_progress_interval_s=0)
     await aggregator._handle(ProgressUpdate(agent_id='report', task_id='source', group_id='compact-group', kind='task_complete'))
     assert provider.summaries == 1 and len(reads) == 1
@@ -415,13 +417,15 @@ def test_real_json_file_read_binds_ten_findings_and_shares_compact_policy_with_b
     runtime = setup_runtime(tmp_path, monkeypatch)
     preferences.save_preferences(preferences.Preferences(markdown_style='plain'))
     message, _, source = report_fixture()
+    label = source['sources'][0]['label']
+    message['sections'][0]['items'][0]['required_details'].append(label)
     path = tmp_path / '記録.json'; path.write_text(json.dumps(source))
     reads = []
     native_read = _build_file_read_handler(workspace_root=tmp_path, include_principal_workspace=False)
     def read(call):
         reads.append(call)
         return native_read(call)
-    registry = ToolRegistry()
+    registry = ToolRegistry(filesystem_allowed_roots=[tmp_path])
     registry.register(ToolSpec('file_read', 'Read selected JSON', ToolRiskLevel.LOW,
         ToolSideEffectClass.READ, False, 2), read)
     class Provider:
@@ -454,12 +458,22 @@ def test_real_json_file_read_binds_ten_findings_and_shares_compact_policy_with_b
             protocol = workflow_provider_reply(kwargs)
             if protocol is not None: return protocol
             if not reads: return tool_response('file_read', {'path': str(path)})
+            blocks = [block for row in kwargs['messages'] if isinstance(row['content'], list)
+                      for block in row['content'] if block.get('type') == 'tool_result']
+            view = json.loads(blocks[-1]['content'][0]['text'])['output']
+            assert any(field['json_pointer'] == '/content/records' and field['evidence_ref']
+                       for field in view['document_fields'])
+            assert any(field['json_pointer'] == '/content/calendar_outcome' and field['evidence_ref']
+                       for field in view['document_fields'])
+            self.saw_document = True
             return text_response(json.dumps({'format': REPORT_MESSAGE_FORMAT, 'message': message}))
     provider = Provider(); deliveries, send = telegram_boundary(monkeypatch)
     result = run_scheduled(CronJob(id='json-report', name='報告', task='記録を簡潔に報告。', schedule='0 * * * *',
         delivery_channel='telegram', delivery_target='123'), provider, runtime, registry, send)
     assert result['response_fulfilled'] is True, result
+    assert provider.saw_document
     assert len(reads) == 1 and provider.plans == provider.reviews == 0
+    assert deliveries[0]['text'].count(label) == 1
     assert len(deliveries) == 1 and 'Historical detail' not in deliveries[0]['text']
 
 @pytest.mark.parametrize('summary', ['HTML report emailed successfully.', 'HTMLレポートを送信しました。'])

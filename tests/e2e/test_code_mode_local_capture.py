@@ -145,3 +145,70 @@ def test_authored_html_render_is_final_image_without_second_producer(tmp_path,mo
         assert sum(samples)/len(samples)<12 and max(samples)<20,samples
         record_property('mean_authored_render_seconds',sum(samples)/len(samples))
     finally:registry.run_cleanup_hooks()
+
+
+@pytest.mark.parametrize("mode", ("native", "program"))
+def test_report_download_preserves_findings_links_and_native_file(tmp_path, monkeypatch, mode):
+    from fastapi.testclient import TestClient
+    from lxml import html
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.tools import (
+        ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, _build_document_create_handler,
+    )
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, call, text
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_CODE_MODE", "on" if mode == "program" else "off")
+    cid = "web:document-" + mode
+    root = artifact_root_for_principal(cid)
+    root.mkdir(parents=True, exist_ok=True)
+    document = root / "fuentes.html"
+    urls = ["https://example.org/primera", "https://example.org/segunda"]
+    facts = ["Abierto el sábado de 12 a 15", "La entrada cuesta 9 euros"]
+    args = {"output_path": str(document), "title": "Opciones",
+            "sections": [{"heading": f"Opción {index}", "paragraphs": [fact, url]}
+                         for index, (url, fact) in enumerate(zip(urls, facts), 1)]}
+    prompt = f"Adjunta un informe .html de estas fuentes. {facts[0]} {urls[0]}. {facts[1]} {urls[1]}."
+    registry = ToolRegistry()
+    registry.register(ToolSpec("document_create", "Informe", ToolRiskLevel.LOW, ToolSideEffectClass.WRITE, False, 10,
+        code_mode_allowed=True, produced_artifact_extensions=(".html",)), _build_document_create_handler(root))
+
+    class Model:
+        phase = 0
+
+        def create(self, **kw):
+            if reply := workflow_provider_reply(kw, completion=True):
+                return reply
+            if any(t["name"] == "select_attachment_format" for t in kw.get("tools", [])):
+                return call("select_attachment_format", {"extension": ".html", "confidence": 1})
+            if not kw.get("tools"):
+                return text("{}")
+            self.phase += 1
+            if self.phase == 1:
+                return call("request_tool_scope", {"capabilities": ["local_files"],
+                    "tool_names": ["document_create"], "required_tool_names": ["document_create"],
+                    "artifact_extensions": [".html"]})
+            if self.phase == 2:
+                if mode == "native":
+                    return call("document_create", args)
+                return call("code_mode", {"tool_names": ["document_create"],
+                    "code": f"call_tool('document_create', {args!r})['output']"})
+            return text("Adjunto las dos opciones.")
+
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as web:
+        sent = web.post("/api/chat", json={"text": prompt, "conversation_id": cid})
+        assert sent.status_code == 200, sent.text
+        assert len(sent.json().get("artifacts", [])) == 1, sent.text
+        download = web.get(sent.json()["artifacts"][0]["url"])
+    assert download.status_code == 200 and download.content == document.read_bytes()
+    report = html.fromstring(download.content.decode())
+    assert report.xpath("//section//a/@href") == urls
+    assert all(fact in section.text_content() for fact, section in zip(facts, report.xpath("//section"), strict=True))
+    rows = [row for row in runtime.store.list_conversation_events()
+            if row.get("event_type") == "conversation.chat_turn" and row.get("conversation_id") == cid]
+    [turn] = rows
+    writes = [row for row in turn["tool_results"] if row["tool_name"] == "document_create"]
+    assert len(writes) == 1 and writes[0]["status"] == "completed"

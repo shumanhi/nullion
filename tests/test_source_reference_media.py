@@ -1,6 +1,6 @@
 """Only current selected source media reach internal decisions."""
 import pytest
-from nullion.agent_orchestrator import _source_reference_media_blocks,_source_reference_media_policy
+from nullion.agent_turn.reports import _source_reference_media_blocks, _source_reference_media_policy
 
 
 def test_unrelated_history_media_are_never_added_to_internal_review():
@@ -10,7 +10,7 @@ def test_unrelated_history_media_are_never_added_to_internal_review():
 
 
 def test_selection_uses_selected_media_without_turning_inputs_into_deliverables():
-    from nullion.agent_orchestrator import _artifact_delivery_selection_request
+    from nullion.agent_turn.selection import _artifact_delivery_selection_request
     selected={'type':'image','source':{'type':'base64','media_type':'image/png','data':'selected'}}
     state={'source_reference_media_blocks':[selected,{'type':'tool_use','name':'unsafe'}],
         'artifact_selection_candidates':[],'user_message':'選択してください','tool_results':[]}
@@ -23,7 +23,7 @@ def test_selection_uses_selected_media_without_turning_inputs_into_deliverables(
 
 @pytest.mark.parametrize('caption',['Use this source','Usa esta fuente','この資料を使ってください'])
 def test_resume_recovers_selected_request_media_without_older_caption_leak(caption):
-    from nullion.agent_orchestrator import _source_media_from_request_snapshot
+    from nullion.agent_turn.reports import _source_media_from_request_snapshot
     image={'type':'image','source':{'type':'base64','data':'selected','media_type':'image/png'}}
     old={'role':'user','content':[{'type':'text','text':caption},image]}
     snapshot=[old,{'role':'assistant','content':[{'type':'tool_use','name':'file_write'}]}]
@@ -41,8 +41,7 @@ def test_resume_retains_completed_artifact_and_exact_pending_receipt(tmp_path,mo
     class Graph:
         def invoke(self,state,config):
             captured.update(state)
-            return {'result':module.TurnResult(turn_id='resume',final_text='Saved',artifacts=state['artifacts']),
-                'cleanup_done':True}
+            return {'result':module.TurnResult(turn_id='resume',final_text='Saved',artifacts=state['artifacts'])}
     monkeypatch.setattr(module,'_compiled_agent_turn_graph',lambda:Graph())
     batch=[{'type':'tool_use','id':'saved-1','name':'spreadsheet_create','input':{'name':'report'}},
         {'type':'tool_use','id':'read-2','name':'source_fixture','input':{}}]

@@ -102,7 +102,7 @@ def test_discord_table_choice_binds_the_acknowledged_offer(tmp_path, monkeypatch
     scope = TableDeliveryScope("discord", str(origin.id), str(user.id))
 
     def current_offer():
-        return runtime.store.latest_conversation_event_after_reset("discord:123", scope.event_type())
+        return runtime.store.latest_conversation_event_after_reset(f"discord:{origin.id}:user:123", scope.event_type())
 
     def reference(sent):
         return SimpleNamespace(message_id=sent.id, channel_id=sent.channel.id, type=0, resolved=sent)

@@ -3,7 +3,7 @@ import pytest
 from nullion.tools import ToolInvocation,ToolResult,_build_list_crons_handler
 from nullion.scheduler_context_compaction import compact_list_crons_output_for_context
 from nullion.tool_repair_contract import tool_repair_kind
-from nullion.agent_orchestrator import _should_block_failed_tool_during_recovery
+from nullion.agent_turn.recovery import _should_block_failed_tool_during_recovery
 
 @pytest.mark.parametrize('name',['選択された対象','Objetivo seleccionado'])
 def test_id_lookup_and_inventory_version_recovery_keep_exact_scope(tmp_path,monkeypatch,name):

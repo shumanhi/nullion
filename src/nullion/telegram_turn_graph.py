@@ -20,13 +20,11 @@ class TelegramPostRunState(TypedDict, total=False):
     runtime: Any
     conversation_id: str | None
     decision_card: Any
-    suggestion_markup: Any
     stream_final_reply: bool
     streaming_mode: Any
     final_only_streaming_mode: Any
     primary_card: Any
     supplemental_card: Any
-    additional_markup: Any
     delivery_contract: DeliveryContract
     selected_streaming_mode: Any
 
@@ -35,7 +33,6 @@ class TelegramPostRunState(TypedDict, total=False):
 class TelegramPostRunDeliveryPlan:
     primary_card: Any
     supplemental_card: Any
-    additional_markup: Any
     delivery_contract: DeliveryContract
     streaming_mode: Any
 
@@ -44,11 +41,9 @@ def _split_decision_card_node(state: TelegramPostRunState) -> dict[str, object]:
     decision_card = state.get("decision_card")
     supplemental_card = decision_card if bool(getattr(decision_card, "supplemental", False)) else None
     primary_card = None if supplemental_card is not None else decision_card
-    additional_markup = state.get("suggestion_markup") if primary_card is None else None
     return {
         "primary_card": primary_card,
         "supplemental_card": supplemental_card,
-        "additional_markup": additional_markup,
     }
 
 
@@ -108,7 +103,6 @@ def plan_telegram_post_run_delivery(
     runtime: Any = None,
     conversation_id: str | None = None,
     decision_card: Any = None,
-    suggestion_markup: Any = None,
     stream_final_reply: bool,
     streaming_mode: Any,
     final_only_streaming_mode: Any,
@@ -122,7 +116,6 @@ def plan_telegram_post_run_delivery(
             "runtime": runtime,
             "conversation_id": conversation_id,
             "decision_card": decision_card,
-            "suggestion_markup": suggestion_markup,
             "stream_final_reply": stream_final_reply,
             "streaming_mode": streaming_mode,
             "final_only_streaming_mode": final_only_streaming_mode,
@@ -135,7 +128,6 @@ def plan_telegram_post_run_delivery(
     return TelegramPostRunDeliveryPlan(
         primary_card=final_state.get("primary_card"),
         supplemental_card=final_state.get("supplemental_card"),
-        additional_markup=final_state.get("additional_markup"),
         delivery_contract=delivery_contract,
         streaming_mode=final_state.get("selected_streaming_mode"),
     )

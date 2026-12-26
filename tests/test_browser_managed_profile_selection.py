@@ -15,9 +15,9 @@ def test_switching_back_reuses_exact_profile_even_when_saved_port_belongs_to_oth
     executable = '/Applications/Selected Browser.app/Contents/MacOS/' + selected
     profile = a._browser_profile_dir(executable)
     commands = '\n'.join([
-        f'{executable} --remote-debugging-port=9444 --user-data-dir={profile}-different --no-first-run',
-        f'{executable} --remote-debugging-port=9222 --user-data-dir={profile} --no-first-run',
-        f'/Applications/Other.app/other --remote-debugging-port=9555 --user-data-dir={profile}',
+        f'101 {executable} --remote-debugging-port=9444 --user-data-dir={profile}-different --no-first-run',
+        f'102 {executable} --remote-debugging-port=9222 --user-data-dir={profile} --no-first-run',
+        f'103 /Applications/Other.app/other --remote-debugging-port=9555 --user-data-dir={profile}',
     ])
     monkeypatch.setattr(a.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(stdout=commands))
     monkeypatch.setattr(a, '_is_cdp_reachable_at', lambda host, port: port in {9222, 9223, 9444, 9555})
@@ -34,7 +34,7 @@ def test_profile_selection_does_not_attach_other_profiles_or_scan_remote_hosts(m
     monkeypatch.delenv('NULLION_BROWSER_USER_DATA_DIR', raising=False)
     monkeypatch.setattr(a.platform, 'system', lambda: 'Darwin')
     executable = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-    commands = f'{executable} --remote-debugging-port=9222 --user-data-dir={tmp_path}/different-profile'
+    commands = f'101 {executable} --remote-debugging-port=9222 --user-data-dir={tmp_path}/different-profile'
     def processes(*args, **kwargs):
         assert host == '127.0.0.1', 'Remote configuration must remain attach-only'
         return SimpleNamespace(stdout=commands)

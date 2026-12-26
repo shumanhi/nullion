@@ -10,7 +10,7 @@ from nullion.approval_display import approval_display_from_request
 from nullion.approvals import ApprovalRequest, ApprovalStatus, PermissionGrant, is_permission_grant_active
 from nullion.doctor_actions import PENDING
 from nullion.intent import IntentCapsule, IntentState
-from nullion.mini_agent_runs import MiniAgentRun, MiniAgentRunStatus
+from nullion.mini_agent_runs import MiniAgentRunStatus, mini_agent_run_summary
 from nullion.mission_status import build_mission_snapshot
 from nullion.missions import MissionRecord
 from nullion.progress import ProgressUpdate
@@ -134,16 +134,6 @@ def _doctor_action_summary(action: dict[str, object]) -> dict[str, object]:
         "updated_at": action.get("updated_at"),
     }
 
-
-
-def _mini_agent_run_summary(run: MiniAgentRun) -> dict[str, object]:
-    return {
-        "run_id": run.run_id,
-        "capsule_id": run.capsule_id,
-        "mini_agent_type": run.mini_agent_type,
-        "status": run.status.value,
-        "result_summary": run.result_summary,
-    }
 
 
 
@@ -550,13 +540,14 @@ def build_runtime_status_snapshot(
     *,
     capsule_id: str | None = None,
     checkpoint_path: str | Path | None = None,
+    include_history: bool = True,
 ) -> dict[str, object]:
     capsules = store.list_capsules() if hasattr(store, "list_capsules") else list(store.capsules.values())
     if capsule_id is not None:
         capsules = [capsule for capsule in capsules if capsule.capsule_id == capsule_id]
 
     capsule_ids = {capsule.capsule_id for capsule in capsules}
-    latest_progress = _latest_progress_by_capsule(store)
+    latest_progress = _latest_progress_by_capsule(store) if include_history else {}
     capsule_summaries = [
         _capsule_summary(capsule, latest_progress=latest_progress.get(capsule.capsule_id))
         for capsule in capsules
@@ -588,7 +579,7 @@ def build_runtime_status_snapshot(
         key=_doctor_action_sort_key,
     )
     mini_agent_run_summaries = sorted(
-        [_mini_agent_run_summary(run) for run in mini_agent_runs],
+        [mini_agent_run_summary(run) for run in mini_agent_runs],
         key=_mini_agent_run_sort_key,
     )
     scheduled_task_summaries = sorted(
@@ -613,17 +604,19 @@ def build_runtime_status_snapshot(
         key=_mission_sort_key,
     )
 
-    conversation_ids = {
-        *store.conversation_heads.keys(),
-        *(branch.conversation_id for branch in store.conversation_branches.values()),
-        *(turn.conversation_id for turn in store.conversation_turns.values()),
-        *(str(event.get("conversation_id")) for event in store.list_conversation_events()),
-    }
-    conversation_summaries = [
-        _conversation_summary(store, conversation_id=conversation_id)
-        for conversation_id in sorted(conversation_ids)
-        if conversation_id
-    ]
+    conversation_summaries = []
+    if include_history:
+        conversation_ids = {
+            *store.conversation_heads.keys(),
+            *(branch.conversation_id for branch in store.conversation_branches.values()),
+            *(turn.conversation_id for turn in store.conversation_turns.values()),
+            *(str(event.get("conversation_id")) for event in store.list_conversation_events()),
+        }
+        conversation_summaries = [
+            _conversation_summary(store, conversation_id=conversation_id)
+            for conversation_id in sorted(conversation_ids)
+            if conversation_id
+        ]
 
     return {
         "counts": {

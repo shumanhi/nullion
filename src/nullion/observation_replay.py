@@ -28,7 +28,12 @@ def validated_observation_setup(registry, source_tool, output):
     for step in steps:
         if not isinstance(step, dict) or step.get('tool_name') not in allowed or not isinstance(step.get('arguments'), dict):
             raise ValueError('Observation prerequisite is not declared by the source adapter')
-        spec = registry.get_spec(step['tool_name'])
+        try:
+            spec = registry.get_spec(step['tool_name'])
+        except KeyError as exc:
+            # The capture can be authorized while an adapter prerequisite
+            # is outside this turn's scope. Let the caller request another probe.
+            raise ValueError('Observation prerequisite unavailable in this scope') from exc
         if (spec.side_effect_class != ToolSideEffectClass.READ or spec.requires_approval
                 or spec.delegated_tools or spec.source_artifact_extensions or spec.source_artifact_only
                 or not 0 < spec.timeout_seconds <= 30):

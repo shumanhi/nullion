@@ -104,7 +104,7 @@ PLUGIN_CATALOG: tuple[PluginCatalogEntry, ...] = (
             ),
             PluginProviderCatalogEntry(
                 provider_id="browser_use_provider",
-                name="Stagehand (optional)",
+                name="Crawl4AI navigation",
                 status="available",
                 notes="Visual task navigation using the configured chat model and an isolated browser profile.",
             ),
@@ -115,7 +115,7 @@ PLUGIN_CATALOG: tuple[PluginCatalogEntry, ...] = (
                 notes="Connects to a configured local browser debug session.",
             ),
         ),
-        setup_hint="Install Stagehand in its isolated Python environment for optional visual task navigation. Set NULLION_BROWSER_ENABLED=true, choose NULLION_BROWSER_BACKEND=auto, playwright, or cdp, and set NULLION_BROWSER_PREFERRED plus NULLION_BROWSER_CDP_URL when using a visible browser.",
+        setup_hint="Install the Playwright Chromium runtime for visual task navigation. Set NULLION_BROWSER_ENABLED=true, choose NULLION_BROWSER_BACKEND=auto, playwright, or cdp, and set NULLION_BROWSER_PREFERRED plus NULLION_BROWSER_CDP_URL when using a visible browser.",
     ),
     PluginCatalogEntry(
         plugin_id="workspace_plugin",
@@ -201,8 +201,8 @@ PLUGIN_CATALOG: tuple[PluginCatalogEntry, ...] = (
             PluginProviderCatalogEntry(
                 provider_id="google_workspace_provider",
                 name="Google Calendar",
-                status="preview",
-                notes="Same provider family as Gmail, but calendar_plugin is enabled separately.",
+                status="planned",
+                notes="Not available yet through the local Google Workspace profile. Use a connector instead.",
             ),
             PluginProviderCatalogEntry(
                 provider_id="microsoft_365_provider",
@@ -217,7 +217,7 @@ PLUGIN_CATALOG: tuple[PluginCatalogEntry, ...] = (
                 notes="Planned local/calendar-account provider adapter.",
             ),
         ),
-        setup_hint="Enable calendar_plugin and bind it to a provider such as google_workspace_provider.",
+        setup_hint="Connect Google Calendar through a connector in Settings > Users > Workspace connections.",
     ),
     PluginCatalogEntry(
         plugin_id="messaging_plugin",

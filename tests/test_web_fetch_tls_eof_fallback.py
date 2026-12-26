@@ -58,3 +58,44 @@ def test_web_fetch_retries_same_url_over_http_after_https_transport_eof(monkeypa
         "reason": "https_transport_eof",
     }
     assert "Noticias" in result["text"]
+    assert result["title"] == "Noticias"
+
+
+def test_web_fetch_extracts_article_without_changing_download_body(monkeypatch) -> None:
+    from nullion.tools import _fetch_web_url_once
+
+    body = b"""<html><head><title>Metro &amp; Accessibility</title></head>
+    <body><nav>Subscriber resources</nav><article><h1>New access ramps</h1>
+    <p>The downtown transit station is adding three ramps and automatic doors for wheelchair users.
+    Construction starts next Monday and ends in September. The north entrance will remain open during construction.</p>
+    <p>Passengers can use the existing elevator and the temporary route through the east concourse.</p>
+    </article><aside>Visitor desk closes at 6 PM.</aside><footer>Subscribe to our newsletter</footer><script>privateScript()</script></body></html>"""
+
+    class Response:
+        headers = SimpleNamespace(get_content_type=lambda: "text/html")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self, size):
+            return body[:size]
+
+        def geturl(self):
+            return "https://news.example.test/transit"
+
+    monkeypatch.setattr("nullion.tools._resolve_web_fetch_resolution", lambda url: object())
+    monkeypatch.setattr("nullion.tools._build_web_fetch_opener", lambda: SimpleNamespace(
+        open=lambda request, timeout: Response()))
+
+    result = _fetch_web_url_once("https://news.example.test/brief", 5)
+
+    assert result["page_url"] == "https://news.example.test/transit"
+    assert result["title"] == "Metro & Accessibility"
+    assert "temporary route through the east concourse" in result["text"]
+    assert "Subscriber resources" not in result["text"]
+    assert "privateScript" not in result["text"]
+    assert "Visitor desk closes at 6 PM." in result["full_page_text"]
+    assert result["body"] == body.decode()

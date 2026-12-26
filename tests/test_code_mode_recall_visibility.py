@@ -73,3 +73,16 @@ def test_unscoped_fast_path_uses_ready_reads_without_program_signatures(monkeypa
     definitions = registry.list_tool_definitions()
     assert {tool['name'] for tool in definitions} == {'browser_read_pages', 'request_tool_scope'}
     assert code_mode.offer_code_mode(definitions, registry) == definitions
+
+
+def test_a_directly_offered_write_is_not_treated_as_reading_context(monkeypatch):
+    from nullion.memory_tools import _SPECS
+    from nullion.turn_context_policy import TurnToolScopeDecision
+
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    registry = ToolRegistry()
+    for spec in _SPECS.values():
+        registry.register(spec, lambda invocation: None)
+    registry.turn_tool_scope_decision = TurnToolScopeDecision(requested_tool_names=('request_tool_scope',), valid=True)
+    offered = {tool['name'] for tool in code_mode.offer_code_mode(registry.list_tool_definitions(), registry)}
+    assert offered == {'memory_search', 'memory_save', 'code_mode'}

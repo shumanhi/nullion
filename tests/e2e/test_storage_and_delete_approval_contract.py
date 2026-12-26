@@ -16,7 +16,7 @@ def test_status_refresh_never_approves_deletion_and_explicit_review_runs_once(tm
     from nullion.approval_decisions import approve_request_with_mode
     from nullion.approval_display import approval_display_from_request
     from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolExecutor, ToolInvocation, create_core_tool_registry
+    from nullion.tools import ToolInvocation, create_core_tool_registry
     from nullion.web_app import create_app
     from test_browser_cleanup_and_delete_review import terminal_setup
     runtime, _, _ = terminal_setup(tmp_path, monkeypatch)
@@ -35,7 +35,11 @@ def test_status_refresh_never_approves_deletion_and_explicit_review_runs_once(tm
         principal_id=permission_scope_principal(principal),boundary_kind=BoundaryKind.FILESYSTEM_ACCESS,
         selector=str(victim),granted_by='fixture',granted_at=datetime.now(UTC)))
     command = f"set -e\nrm -f '{victim}'\nprintf completed"
-    executor = ToolExecutor(store=runtime.store, registry=registry)
+    # The product route adds the network setting that the review names.
+    from types import SimpleNamespace
+    from nullion.runtime import invoke_tool_with_boundary_policy
+    executor = SimpleNamespace(invoke=lambda request: invoke_tool_with_boundary_policy(
+        runtime.store, request, registry=registry))
     invocation = ToolInvocation('delete','terminal_exec',principal,{'command':command})
     blocked = executor.invoke(invocation)
     aid = blocked.output['approval_id']; runtime.checkpoint(force=True)
@@ -55,7 +59,6 @@ def test_status_refresh_never_approves_deletion_and_explicit_review_runs_once(tm
             visible = response.json().get('resumed_text') or ''
         else:
             import asyncio
-            from types import SimpleNamespace
             from nullion import telegram_app
             from nullion.agent_orchestrator import AgentOrchestrator
             from nullion.chat_operator import handle_chat_operator_message

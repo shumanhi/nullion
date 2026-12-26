@@ -1,0 +1,537 @@
+# Browser details
+
+Part of [Runtime architecture](architecture.md), which holds the core rules.
+
+## Browser state
+
+Shared CDP recovery matches native target identities, never URLs, and preserves
+task ownership across transport replacement. A missing original target requires
+explicit recovery instead of adopting another user's tab. Resolved local-browser
+connections cannot fall back to an unrelated environment CDP endpoint.
+Native controls and the adaptive browser worker retain target ownership across browser
+operations. A worker attached to the managed browser borrows the session and
+its sign-in state. Cleanup releases task-owned targets and leaves unrelated
+tabs and the browser profile in place.
+
+A booking or another required action on a site keeps one tab from the first
+page to the last. `agent_turn/resources.py` holds that tab for ten minutes
+while the user answers, and the reply goes on in it. If the tab has closed, the
+model is told so and opens the page again. Missing details are asked for with
+`browser_details_question` in `request_tool_scope`.
+
+`waits_with_open_page` in `turn_dispatch_choices.py` reads from the saved turn
+whether the newest request waits like this. Its answer is then linked without
+the "Which request" menu, however short it is. No separate tool decision runs for
+it: the main model selects the browser tools again and names the action. Pages
+that were read before can add to that, but never replace the browser tools. The
+link gives no permission. The last press still needs its own confirmation.
+
+A press that can send filled contact or payment details needs a confirmation
+first. `browser_tools.py` holds the press back until the user confirms it on a
+card with its numbered choice, not in words. One confirmation covers one press,
+and any later edit or choice ends it. It counts only for the press that was
+held: the same tab, site and button words, and no price that was not there. So
+the model tries the final press first, and the card follows. The check
+reads field types and autocomplete hints, never labels or values. A page
+without such a filled field is covered by the next check.
+
+`press_guard.py` alone decides whether a press could buy, book, pay, cancel or
+send something, also when the site already has the person's details. It is a
+safety check on the page, not a reading of the request. It runs in the page and
+judges the control that really gets the click or Enter: its words in the
+languages of `COVERED`, its technical names, its form, its dialog and whether
+the page is a checkout. Another language, a button without words, a component
+that hides its content and a frame count as doubt, and doubt holds the press.
+The watch is also placed in any page that replaces the watched one before the
+press. Scripts are watched for clicks and form submissions, and a request that
+sends data is stopped if the script itself started it, not the page. Scripts
+cannot run on a checkout or on a page with a held press.
+A link that says "book" is not clicked: its address is opened instead. A link
+that says "confirm" or "cancel" is held, and so is opening its address in
+another way. Search forms, choices, cookie notices and other links go through.
+A menu entry and a button inside a choice are judged by their words. The native tools and the
+browser worker use the same check. A chat then asks with the card. A saved job
+and the worker cannot ask, so the press is not made. `presses_left_note` puts
+that into the job's message, also when the job had nothing else to say, then at
+most once a day while it stays the same. A form
+that the operator saved with a job (`scheduled_browser_action.py`) is judged by
+the same words, names and page. It can still fill a cart, but not buy, book or cancel.
+
+This check has limits. It does not catch a button with harmless words on a page
+without any sign of a checkout, a date or list entry that books as soon as it is
+chosen, an address that acts when a script opens it, a payment frame that a new
+page adds after the press began, a price without a currency, or a language in Latin letters that
+`COVERED` lacks on a page that does not name its language. The terminal and the
+connector tools do not go through it. They keep their own approvals.
+
+A transparent native dropdown is actionable by its captured element ID when
+a visible sibling confirms its selected label. Selection and post-action record
+verification use the same rendered label and keep hidden backing values private.
+
+The terminal preparation phase says "Preparing your response" for text and file
+results alike. A phase name inherited from artifact preparation does not prove
+that this request produced a file. Actual producer operations may still show
+file-specific progress from their registered metadata.
+
+Foreground progress uses one request-local fact collector in the shared chat
+pipeline. Only typed phase transitions, registered tool receipts and validated
+native batch counts update it. It never parses prompts/source prose, generates
+percentages, or claims that a completed read means the whole request is done.
+The collector builds the existing `UserMessage` contract and uses its shared
+presentation preferences. Web replaces its status area; messaging adapters edit
+one delayed, coalesced notice. Stop updates when the result is ready and remove
+the notice when delivery completes, keeping existing progress visible during uploads.
+Web's HTTP transport polls only the current request's in-memory snapshot; it
+does not resubmit work, load the dashboard or repeat execution. WebSocket
+progress and these snapshots receive the same shared content. Verbose
+tool logs remain optional. Fast replies need no extra notice, progress delivery
+cannot block final delivery, and cancellation/supersession closes the publisher.
+The initial working notice says: "Working on your request. Feel free to send
+other tasks — I can handle multiple at once." Later updates replace it with
+the current progress facts.
+The executing tool registry supplies lifecycle metadata before optional verbose
+activity suppression. Dynamically scoped history and runtime-owned inspection
+tools therefore update the same notice without exposing private results or
+depending on a client's base registry. This adds no inference calls.
+Native approval identifiers and approval-required state take precedence over a
+generic denied status when presenting a tool's waiting state. Planner cards obey
+their own saved setting; verbose controls activity details independently.
+Coalesced activity edits publish the latest state under the per-group delivery
+lock, retain a trailing update, and retire pending updates when the group ends.
+Long planner cards retain their complete canonical content and split only at the
+transport boundary. A request-local multipart ledger edits confirmed message
+handles, appends missing parts, and removes only confirmed task-owned surplus
+parts. An uncertain append is retained without automatic resend. Every operation
+checks that its publishing group remains open; terminal delivery is independent
+of status delivery and prevents further parts from being appended.
+Web transport failures and approval transitions retire only their owning turn,
+preserving progress and watchdogs for other concurrent requests.
+History lookup selects chat/reset event types before copying runtime payloads,
+preserving workspace and reset rules while excluding unrelated timing receipts.
+Retained inspection descriptors union overlapping ranges of the same unchanged
+owned source; fresh visible ranges are subtracted from carryover. Shorter
+subsequent reads cannot erase earlier coverage, and duplicate excerpts do not
+consume the budget needed for unique facts. Gaps and changed sources remain
+unverified and require their own reads.
+Retired-review cleanup discards verdicts but preserves validated source-window
+descriptors. Their content is always rebuilt from the current request-owned
+receipt and fingerprint; no old quality decision or copied fact is restored.
+Adaptive browser counters update the same notice with observed pages/findings
+without inventing a total or exposing captured source prose.
+The shared notice publisher checks request publication ownership before queued
+sends or edits, so revoked requests cannot publish stale updates. Approval waits
+remain distinct from denials in the lifecycle projection.
+Its delay starts when shared execution accepts the request, before memory and
+context preparation, so cold preparation does not postpone feedback. Telegram
+mirrors secondary chat history outside its event loop and bounds terminal-reply
+lookups to recent indexed turns. History mirroring cannot block typing refreshes
+or the completed answer; final network acknowledgements precede typing shutdown.
+Telegram typing refreshes retry transient failures; background refreshes reuse
+one connection pool for their active lifetime. Confirmed delivery stops typing
+before post-delivery persistence cleanup.
+The first Telegram typing signal starts before attachment processing and
+admission, while the separate progress notice retains its fast-turn delay.
+Publishing the terminal result releases active-turn ownership and dependency
+waiters before history cleanup finishes. Cancellation of one waiting successor
+cannot cancel its predecessor. Admission uses only genuinely active requests
+plus the current conversation family; older conversations remain recallable
+without becoming an indiscriminate clarification menu. The existing semantic
+decision receives bounded result/tool context and can filter plausible targets.
+Numbered replies to one current option group bind that group without another
+concurrent relationship inference.
+Explicit delivery of an existing source artifact uses its native descriptor
+format when the validated scope omits an extension. Only selected, completed
+source producers qualify; excluded formats and incidental research captures
+remain excluded. The same contract feeds Web downloads and messaging uploads.
+
+Public research uses one stopping rule across API search, browser-only reads,
+Code Mode and delegated tasks: resolve material requirements of the current
+request, then deliver. A positive shortlist does not require exhaustive source
+discovery. Optional background and media do not block delivery unless required
+by the current request or an applicable durable preference. An explicit complete
+inventory, comparison or broad negative conclusion retains its required coverage.
+This uses the existing primary model and typed source receipts, without another
+classifier call or a fixed page quota.
+
+That stopping guidance is backed by a request-owned research allowance shared
+across the primary LangGraph loop, Code Mode's native calls, common recovery,
+approval continuation, scheduled reports and Deep Agents. The primary's existing
+validated scope selects `research_effort` (`standard`, `extended`, `exhaustive`)
+and optional material `research_questions`; no prompt keyword classifier or
+additional ordinary-chat model call selects a policy. Standard defaults are 48
+native read units and 16 research model attempts. Extended and exhaustive
+allow twice and four times that work. Independently batched reads count their
+items before admission. A scheduled job that only reports verified matches gets at
+least the reads of Extended research, because one unread message leaves its check
+open. Its model attempts stay those of the chosen effort. Once its reading has
+closed at a limit, three more steps may work on what was read, unless a file or an
+action is still owed. Then the answer follows. If its proof is refused, the job may
+submit once more from the same evidence. Scope widening and retrying programs
+preserve spent work. Individual source and model attempts use their registered timeouts.
+After the final research answer pass, an unresolved required source tool that
+is closed by the research allowance stays incomplete. Delivery preserves the
+primary's authored findings and native limitation without retrying that tool.
+
+At exhaustion, both model visibility and the native boundary close external
+research. The primary retains exact source receipts, local inspection and
+requested production/actions, and composes findings with explicit unresolved
+facts. Writing has a separate 60-second/eight-call allowance; native local or
+action waits do not spend composition time, and completed productive writes
+renew only composition, never research. Artifact-capable model calls retain their
+registered generation timeout. A structured non-source tool selection keeps
+generation time out of the composition window.
+Artifact focusing alone never certifies that required source work is complete.
+Fixed-tool scheduled/delegated workflows expose the same scope control for
+declaring effort, while retaining exactly their existing tool permissions.
+Actual provider attempts and native calls are bounded, including a
+provider that ignores its timeout argument. Spent counters survive continuation
+without counting time waiting for the user's consent. `conversation.research_budget`
+records the phase, effort, reason, usage and limits without raw source payloads.
+Its `stages` record time and tokens for planning, reading, review, writing, other
+tools and the time between them, each against `STAGE_LIMITS` in
+`research_budget.py`. Extended and Exhaustive scale those limits. A stage that
+goes over is listed there and logged. It never stops work or shortens an answer.
+Failed model attempts count as time between stages.
+
+Adapter-declared same-request snapshots reuse exact observations with origin
+invocation metadata. Writes, declared observation-changing navigation, and an
+explicit `research_refresh` invalidate snapshots; failures are never cached.
+Principal, adapter identity and declared context bindings isolate reuse. Code
+Mode supports `output_fields` JSON pointers into a final value and a bounded
+research projection (16,000 characters per typed source bundle, capped at
+48,000; other programs retain an 8,000-character ceiling), while exact native
+records and inspector-only windows stay
+available. The corresponding `NULLION_RESEARCH_*` environment settings tune the
+allowances without changing ordinary chat behavior.
+
+A public text read keeps up to 50,000 characters of each page, alone or in a batch
+(`_page_read_batch_for_invocation`). A scheduled job, a signed-in session, a selector or an
+explicit limit keeps its own size. The writer's view of a page stays bounded either way.
+
+Native page batches enter the same discovery/observation ledger as individual
+reads. Successful page outcomes observe their containing pages; outbound links
+remain candidates, and failed reads prove no observation. The model checkpoint
+shares repeated invocation-id sets losslessly, keeping exact URLs and receipt
+identities while avoiding repeated large indexes. Code Mode model projections
+are bounded separately from artifact payloads; archival compaction retains the
+typed projection rather than reintroducing entire raw source collections.
+Original outputs and VM values remain intact and inspectable. Invalid local
+inspection pointers return request-owned keys and correction metadata, so a
+projection pointer error can be repaired without repeating external research.
+Scheduled report-writer errors record their typed cause and phase without
+source bodies or credentials. Writer timeouts retain the shared deadline and
+have a distinct user-facing cause. A delivered failure notice cannot become a
+retained partial report or a successful scheduled-run outcome; previously
+grounded partial findings and verified artifacts retain their existing receipts.
+Account-summary recovery uses all current-request sources and preserves their
+dated facts. It distinguishes reporting what a source says from certifying live
+account status, without imposing a new account-status audit on every summary.
+Presentation never selects a preferred source family from substring overlap
+with subjects, senders or event titles. A combined, paraphrased account answer
+remains authored content; raw-payload and copied-body protection apply separately.
+
+Release availability is shared by the Web update button and messaging notices.
+Active Telegram, Slack and Discord adapters check in the background, beginning
+30 seconds after startup. A SQLite cache and cross-process lease share one
+release lookup per hour; an installed HEAD change invalidates that cache. The
+target is the same released tag used by `/update`, never unreleased `main`
+commits or a downgrade from a development candidate. No chat turn waits for a
+release fetch or invokes a model to decide whether to show a notice.
+
+Each configured operator destination receives one notice per available release,
+with its native update command (`/nullion update` on Slack). Content uses the
+shared `UserMessage` contract. SQLite claims are committed before transport and
+survive checkpoints and restarts. Confirmed or uncertain deliveries are never
+replayed; only failures known to precede acceptance can retry. The adapters own
+escaping and native transport, while shared code owns availability and dedupe.
+Notices never install an update automatically.
+
+Ordinary turns expose registered public search and page-batch READ tools beside
+the existing cheap read defaults, including later turns with saved history.
+Their presence does not execute them, load connector inventories, or add a scope
+classifier. Account, outbound-network and approval boundaries still apply at
+invocation. Explicit independent search batches run at most two queries at once;
+dependent work waits for prerequisite evidence. Cancellation and deadlines stop
+new submissions while preserving completed findings and per-query failures.
+Model-context projections retain all returned source identities, exact URLs and
+prices while removing exact duplicate links and redundant fields. Full receipts
+remain in runtime storage. Completed reads use the existing shared progress
+contract; client adapters only render and transport it.
+
+Low-level browser tools keep session/page state and serialize operations on the
+same physical session. A tracker must carry trusted setup context and the
+verified physical session handle into repeated reads. Raw model aliases and a
+new task scope must not silently choose a different page. A browser restart can
+invalidate in-memory handles; source failure is distinct from a negative match.
+
+`browser_read_pages` executes a model-selected read plan in retained browser
+state. Independent URLs use at most two concurrent task-owned tabs, with
+navigation, observed readiness and structured extraction in one invocation.
+Explicitly related Playwright read tabs share their task's browser context,
+including cookies and storage, through Auto and recovery adapters. Unrelated
+tasks retain isolated contexts. Closing a read tab releases only that tab;
+the context closes after its last task/session lease is released, even when
+the parent has no open page or closes before its children.
+Text reads retain a bounded visible-link index with coverage alongside the text.
+The same index is used by ordinary `browser_extract_text`; links are source
+references rather than inferred real-world entities.
+A link captured from an index retains its exact destination and is labeled
+"not opened" until a browser receipt proves the destination was opened. For
+shortlists, the configured model can select captured link indices and optional
+verbatim excerpts in one call. Tantivy token boundaries align excerpts against the
+captured item and retains the original text. Parsel can supplement missing
+details from the same capture for unambiguous cards, without another navigation
+or model call. Crawl4AI extracts rows from rendered table snapshots using an
+XPath schema. Publisher event metadata continues to use Extruct. A captured section carries the
+link indices that supplied its excerpt. The writer can cite the section or its
+link and both resolve to the same item record. Direct navigation receipts bind
+the listed destination to its captured page even after a redirect changes the
+URL or title. A companion fact can cite a link from that item page and the
+browser receipt of following it. LlamaIndex and local BM25 ranking preserve
+the original text spans needed to support each pick. Pydantic supplies the writer's structured field schema. The publication
+step uses the same accepted field values for new and retained items, and keeps
+a request-backed eligibility condition distinct from a missing detail. The
+common renderer puts supported facts about unconfirmed items under a leads
+heading and lists missing eligibility once. A directory of bare links does
+not satisfy a request for supported picks.
+
+Anonymous HTTP reads use Trafilatura for the article body and Parsel for the
+document title and full page text. The same receipt retains the downloaded
+body for file delivery and the full text for facts outside the article.
+Actual constituent reads receive registry-validated native receipts, so the
+runtime does not demand redundant navigation/extraction calls. A scope that
+selects the batch reader alone uses its observation as the required browser
+entry point. Explicitly selected navigation remains available for interactive
+work. These receipts
+cannot attest writes, come from adapter metadata rather than page payloads,
+and survive normal continuation and request-delivery metadata updates.
+
+The registered adaptive browser tool enforces a request-local native page read
+before starting its nested agent, even when the primary initially selects the
+adaptive tool. It returns that read as tool-step evidence so the primary can
+answer or decide which interaction remains. Current native observations of the
+same URL allow delegation; old conversation history cannot unlock it. Opaque
+request identity and objective digests prevent reuse across unrelated requests
+or amendments. An explicit typed source-capture delivery requirement can go
+directly to visual capture. A generated-image output requirement alone cannot
+promote research screenshots to the requested final image. Pending recovery consent and cancellation never unlock adaptive
+execution. This rule is shared tool execution policy for every client and adds
+no classifier or ordinary-chat model call.
+
+Adaptive action IDs are short references to the live nodes identified during capture.
+Only the current offer is actionable. Playwright keeps that node through dispatch,
+so a replacement cannot inherit the action. A report uses capture-local observation
+indices to associate attributes with the subject selected in that report. These
+relationships survive compaction, retries and history. Publication resolves the
+record once and preserves each field's original evidence ID.
+
+Several steps on a live page belong to code, so they work the same with any configured model.
+
+- **Reported facts** (`browser_citations.py`). The cited place has to exist and the value has
+  to be in the cited lines. Only spaces and line breaks may differ. A field that fails is
+  left out and named as not confirmed, and its item stays. Code never puts the page's value
+  in place of the reported one. The name of an item is the only exception and may show the
+  page's text. An item is dropped when its own citation points to nothing.
+- **Pages that did not load fully.** When the site refuses one of the current page's own
+  scripts (401, 403, 429 or a server error), from the page's own host, the model is told in each decision. An answer that lacks
+  something then says so too, because such a page can show an empty list. A finished answer
+  gets no note. Scripts from other hosts and scripts that never answer are not counted.
+- **Which item a value belongs to** (`captured_rows.py`, the only owner of this decision).
+  It uses only what the live page marks: table and list rows, cards, the columns of a table
+  with one header row, and the text under the one main heading up to the next
+  heading. The text alone never decides, because in a plain list the next item's price looks the same. The same marked row
+  links the value to the item. Another row of the same list rejects it when that row names
+  another reported item, and the model can correct it. Everything else is unclear: the value
+  stays, without a link, and is named as not confirmed for that item (`not_confirmed_for`).
+  Unclear cases include an item over several table rows, a citation over two items, a name
+  that several rows show, several names in one element, and lines that only line breaks
+  separate. Blocks inside a card, such as its times and its prices, are parts of its item when they are
+  made of different parts, or are plain texts of different classes. Blocks that also share one class list count as parts only inside a row that
+  the page marks itself. A block stays an item of its own when a neighbour has a text that looks like
+  the item's name, with the same tag, role and class. A card or list row that holds a second such text is
+  unclear too, because it can hold two items. A text without a class has the nearest class around it.
+  A value that names none of several reported items is also open. A shared detail,
+  such as the date above a list, needs no row, but it never links from a row beside the item's own.
+  The label of a button counts only when the button is in the item's own row.
+  When the main heading is the item's name, the answer says that the values are on that page.
+  The heading alone never links them, because such a page can also show similar items.
+  Limits, where a wrong value can still count: two items in one card or row whose names look
+  different, when only one of them is reported, two cards wrapped differently whose names have
+  no class of their own, a related product inside the item's own card, or under the main heading
+  without a heading of its own. A shared detail can also come from another item where the page
+  marks no rows, such as `dl` lists or a list with the name and price as separate rows, or from
+  the date heading of another section or a column that holds several headings. A date in the
+  first row of the list or in a merged cell stays unconfirmed, and so does a detail in a row
+  where another text looks like the name, such as a stopover code beside an airline, or a price
+  with the same tag and classes as the name. Page numbers of a list without marked rows are not
+  seen. Times under a later heading of a detail page stay unconfirmed.
+- **Selected choices** (`_is_only_offered`). A date or option that a page offers is no proof
+  that the results are for it. It counts when the page marks it as selected, or when this
+  run pressed it on the same site and the page then changed. A later press of the same kind
+  replaces it. When a page shows the strip twice, both places are judged. Otherwise the model
+  is told to press it. If that fails too, the answer names it. Two choices without a mark,
+  such as a strip of only two dates, are not told apart.
+
+- **Fields that offer choices** (`browser_choice.py`). The model names the field and up to
+  three texts for one value. Code types, waits, picks the only option that carries all the
+  words of a supplied text, and returns what was picked. Shorter forms are typed only while
+  the field offers nothing, and they never identify a choice. Several matches or none go
+  back to the model with the options offered.
+  A site shows the list for the text before until it has answered, and a new list can arrive
+  in parts. So a list counts once it has stayed the same for 0.6 seconds, with no request to
+  the site open in that time, or after 2.5 seconds. A match is not picked then if the list
+  still changes, or if it is the list from before and the site has not answered. Two limits:
+  a request that starts later than 0.6 seconds, or goes to another site, is not waited for.
+  Near the 9 second limit a later text can have too little time, and goes back to the model.
+- **Lists** (`browser_listing.py`). Each decision sees one view, so a row counts as checked
+  only when it was in view while the model wrote a report. The first view of a page has about
+  4,800 characters. When rows of one list stand on both sides of that cut, it has up to 14,000,
+  like a look the model asks for, so a list of short rows is read at once. Code compares the reported rows
+  with every similar row of the same list, and with other captured pages of that list. Rows
+  belong to one list while each is at most 40 lines from the next, whether read or not. It shows
+  what was not checked, at most four times, and reported facts are kept. The rest of a list comes
+  as plain numbered lines, up to 24,000 characters, so most lists need one more look. Rows are compared
+  by shape, with numbers masked. That cannot tell which rows match the request, so no count
+  reaches the user. A list that still has unchecked rows is partial.
+  Further pages count only when the page marks them, in a navigation element with page
+  numbers or by `rel="next"`. Numbers elsewhere, such as guest counts or booking steps, are
+  never pages, and neither is any navigation on a page whose result is not in a list. A pager
+  without a navigation element and a "load more" button are not seen. Code offers each next page
+  once, for at most three pages, and never after personal details were typed or the page itself
+  was submitted, also when the task's own click sends its form into a frame or a new tab. A
+  form that another frame sends, such as an advertising pixel, does not end the offers, and
+  neither does one that a page script sends inside a frame after a click. Both do count for
+  failed pages below. The model decides whether the next rows matter. When only a
+  class sets the current page number apart from the others, that finds the next page to offer,
+  but never proves that a page is the last. While
+  the page shows a later page that was not read, the list is partial. The result then names the
+  pages read and the first row after the reported ones (`listing_coverage`). The reader can tell
+  from it whether a sorted list has passed the asked range. Code does not decide that.
+  A numbered page that was read is not offered again. What was read or reported is remembered
+  only while the task does nothing but use the page navigation of that list, or scroll. Any
+  other action starts anew, and so does a change in the text, the fields or the marked choices
+  above the rows, other rows on a page that was read, or a second page navigation (`same_list`).
+  Forgetting costs a repeated look. Remembering too much would hide results. Two cases go
+  unnoticed: a strip of days that is the only navigation element and shows plain numbers, such
+  as 25, 26 and 27, looks like page numbers, and a site can change a choice while it turns the
+  page without any other sign of it.
+- **A refused detail** (`browser_use_adapter.py`). When a detail does not stand in its cited
+  lines, the next decision learns which detail of which item it was, and may name that item again.
+  When the task asks for one choice and a later part of the list has a better one, both stay in
+  the result, each with its own details. Nothing that was found is taken out again.
+- **A name shown twice**: a row can show its item's name once more, right beside it, for screen
+  readers. The first one then counts as the name, if its text starts with it. When the name stands
+  in several other places of a citation, and that citation also holds a different text that looks
+  like the name (`names_another`), it can cover two items, and the owner stays unproven. That also
+  holds back a right price when a card lists other versions of its product.
+- **Each item once** (`browser_repeats.py`). The model sees one page at a time, so each decision
+  shows the names of the items already kept for this list, up to 60, and the numbers of the
+  list pages read.
+  When an item is reported again anyway, the result lists it once with the details of all
+  reports. Two reports name one item only when they cite the same marked row. On two captures,
+  the text from the top of the page to the end of that row and the fields and chosen options in
+  that part must be the same too, and so must the address, unless the task only turned pages in
+  between. The page number has to be the same as well, because two pages of a list can start
+  with rows that read the same. Where no page number is known, the whole text of the
+  two captures has to be the same: an item listed twice is better than a lost one. Any other difference keeps both. A page that
+  marks a chosen date only by a class can show the same rows for two dates. The rows then
+  become one item, and each date that was reported stays linked to it. Within one report, two
+  items always stay two. An item moves with all of its facts or not at all.
+- **Reading again.** After two lookups in a row that show nothing new, the model gets the
+  part of the page it has not read and has to report from it.
+- **Reports with a broken part** (`BrowserReport.read`). Only the broken optional part is
+  dropped, never a fact. A later report cannot remove facts or open questions from an
+  earlier one.
+- **New tabs.** A page can show the result of a step in a tab that its script opens. `_opened_result` alone decides
+  whether the task goes on there. A tab of another site counts only if nothing happened on the page itself, so an
+  advertisement beside a result is not followed, and the model is told that such a tab opened. If a followed tab of
+  another site has nothing for the task, the worker returns to the first page once. Requests that a page only sends in
+  the background do not prevent that, so the model is told not to repeat a step that may have sent or booked something. A followed tab whose page was sent
+  by another method than GET, or in an unknown way, counts as a submission. Every new tab gets the same request
+  rules, which attach just after it opens, and is closed with the task. A tab that opens while the model decides is
+  looked at after the next step.
+- **Panels that open by themselves.** The model first sees only an open panel, because that is usually what a step has
+  opened. When it asks for more, `in_view` remembers the panel and shows the whole page from then on. That costs no step,
+  for up to `MAX_PANELS_PASSED` panels. If something lies over a control, `_covering` names it and nothing is clicked.
+  Text and keys go to whatever has the focus, so `_open_the_way_for_keys` first moves it to the control and sends nothing
+  if a panel that was already open keeps it.
+- **A site that leads to another one.** The worker compares the page's publisher with the one where the task
+  began (`another_site`), unless it began on a page of search results. On a different one it is told to go on and report
+  there instead of calling that a blocker, without signing in, entering personal details or booking. The result then has
+  `read_on_another_site` with both names, and the page the writer sees names the first site, so the answer names the real source.
+  A later task that starts on the second site directly no longer knows about the first.
+- **Failed pages.** The model names a failure with `source_failed`, and the current page has
+  to show the text it quotes. The worker opens a page with a site error once more, by GET,
+  and does not repeat the control that led there. It never does so after personal details
+  were typed, after anything was submitted by another method, also in the background or in a frame, or when
+  access was refused. The
+  handoff then names the failed address, the kind of failure, and asks for a different site.
+  The main model keeps the site and page tools directly on its menu for that next visit
+  (`_only_public_reads` in `agent_turn/prepare.py`). `_next_site_step` there is the only place that
+  decides whether another site follows. After three failed visits (`MAX_FAILED_VISITS`) the
+  site tool is withdrawn, and if nothing else was asked, the model has to answer. If something
+  may already have been submitted when the site failed, no other site is offered and the user
+  is asked to check first. `_TurnCompletion` in `agent_turn/completion.py` adds that request to every
+  final reply, so it does not depend on what the model writes. That holds for every kind of request, also when the visit brought facts
+  or a later one succeeded. It costs something: a plain search on a site that sends its form by POST
+  looks the same as a booking, so it also ends after one failure. If its answer does not get through, code names the
+  sites that were tried and what happened. The fields of a failed page are never an answer.
+  If the page itself was refused (HTTP 403, 429 and similar) and the model gives no usable
+  report, code makes the same handoff.
+- **Typing** is not an uncertain action. A control that takes no text is refused before
+  anything is typed, and a failed fill returns to the model with a fresh capture. A click or
+  key press without a receipt still ends the task.
+
+Several calls in one reply run in order. An identical call that directly repeats another one
+runs once, and the receipt counts it in `identical_repeats_not_run`.
+
+Limit for the approval design: a background submit blocks opening the page again, but code
+cannot tell a booking from a search that is sent the same way. If the site then fails, another site
+is still offered, so only the worker's instruction not to book protects here. The approval step has to
+record a booking before it runs.
+
+Repeated adaptive actions on unchanged page state hand off with the captured
+observations. A fresh post-action capture confirms the stall before the worker
+stops, and productive interactions keep running.
+
+Screenshot extent belongs to the existing structured tool-scope decision and
+survives scope expansion and Code Mode. Automatic captures use a viewport for
+websites and preserve complete local rendered documents. An explicit full-page
+selection carries a quote from the current user request as provenance; the quote
+does not itself prove intent. A screenshot argument cannot expand the selected
+extent. Native receipts retain requested and effective modes and any adjustment;
+completion checks the actual PNG against the selected capture contract.
+
+The adaptive browser worker handles adaptive multi-step browsing after an
+exact structured scope selection. Auto or CDP mode uses the configured managed
+browser. Explicit Playwright or headless mode uses an isolated browser. The
+worker uses the configured model through a local bridge. Native tools handle
+straightforward page reads and form actions. Frequent live polling uses its
+prepared narrow read contract. See the [browser guide](../src/nullion/plugins/browser_plugin/README.md)
+for setup and ownership details.
+
+In isolated adaptive sessions the optional Stagehand navigator opens the
+leased Chromium target and observes its accessibility tree. The SDK callback
+binds frame and backend node IDs to the current native offer. Only the shared
+navigation planner and provider bridge choose the next step. The model never
+receives the raw SDK tree. Playwright executes the selected live control once,
+preserving policy, cancellation and interaction receipts. In either mode
+Crawl4AI reads visible row context from the same page capture by record and
+control ID. These labels guide navigation. PageEvidence still owns reportable
+facts. The research graph, citation bindings and writer are unchanged.
+
+Model timing events retain reported token counts when the provider supplies
+them. Nested browser performance records retain model/capture time, call count,
+reported usage and the count of calls with reported usage. Missing usage is
+unknown rather than zero; these measurements do not imply a provider quota
+percentage or billing estimate.
+
+**A browser that starts slowly**
+
+Nullion waits 10 seconds for a managed browser to answer (`BROWSER_START_SECONDS`), and up to
+60 while its process is visibly still starting (`BROWSER_SLOW_START_SECONDS`). A closed browser
+gets a second try within the same 60 seconds before the user is asked what to do. A browser that
+is already starting with the saved profile is not started again. If the running programs cannot
+be listed, Nullion goes by its own last start. It can then open a second window only when another
+Nullion process started the browser. Both ways to start it use one lock per port, and a stopped request starts nothing. A page read keeps its own time budget on top of this
+wait (`BROWSER_CONNECT_SECONDS`).

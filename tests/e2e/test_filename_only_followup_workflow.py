@@ -1,5 +1,5 @@
 """Real API/history/native file search must not repeat a previous writer."""
-from tests.workflow_provider_protocol import workflow_provider_reply
+from tests.workflow_provider_protocol import turn_relationship_reply, workflow_provider_reply
 import json,os,hashlib
 import pytest
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Native API/history/file boundary')
@@ -22,6 +22,7 @@ def test_filename_lookup_after_generation_does_not_rewrite_or_attach(tmp_path,mo
         def create(self,**kw):
             protocol_reply = workflow_provider_reply(kw, completion=False)
             if protocol_reply is not None: return protocol_reply
+            if relation := turn_relationship_reply(kw, 'follow_up'): return relation
             try:return self.run(**kw)
             except Exception as exc:self.errors.append(repr(exc));raise
         def run(self,**kw):

@@ -19,11 +19,10 @@ def test_scheduler_batch_records_bind_successful_exact_ids(tmp_path,monkeypatch,
     expected=({first.id} if missing else {first.id,second.id}) if result.status=='completed' else set()
     assert {r.output['record']['id'] for r in records}==expected
     assert len(records)==len(fingerprints)==len(expected)
-    from nullion.agent_orchestrator import _completion_review_evidence_result_is_positive
-    assert all(_completion_review_evidence_result_is_positive(row) for row in records)
+    assert all(row.status == 'completed' for row in records)
     assert all(r.output['source_record_binding']['parent_invocation_id']=='batch' for r in records)
     if tool=='run_cron':
         assert result.output['failed_count']==int(missing)
         assert all(row['status']=='completed' for row in result.output['started_results'])
     if missing and tool=='toggle_cron':
-        assert result.status=='failed' and not records
+        assert result.status=='completed' and [row['id'] for row in result.output['not_done']]==[other]

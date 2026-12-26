@@ -49,10 +49,11 @@ def repair_selected_terminal_history(runtime, conversation_id, store):
         source = str(Path(path).resolve())
         cursor = store.terminal_projection_cursor(source, conversation_id)
         with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
+            # The plus sign makes SQLite look up the chat, not every chat turn ever saved.
             selected = """ FROM conversation_events
                 WHERE collection='conversation_events'
                   AND json_extract(payload,'$.conversation_id')=?
-                  AND json_extract(payload,'$.event_type')='conversation.chat_turn'
+                  AND +json_extract(payload,'$.event_type')='conversation.chat_turn'
                   AND json_extract(payload,'$.history_state')='terminal'"""
             latest = db.execute('SELECT item_key,payload' + selected +
                 " ORDER BY json_extract(payload,'$.created_at') DESC,item_key DESC LIMIT 1", (conversation_id,)).fetchone()

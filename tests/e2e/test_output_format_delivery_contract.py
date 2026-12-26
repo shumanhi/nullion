@@ -56,6 +56,7 @@ def test_scheduled_report_reaches_telegram_with_natural_paragraphs(tmp_path, mon
     from nullion.telegram_formatting import format_telegram_text
     monkeypatch.setenv('NULLION_DATA_DIR', str(tmp_path))
     TelegramBoundary.calls = []
+    report = REPORT + '\n\n~~~~text\n```literal```\n~~~~'
     with _MockWebServer(TelegramBoundary, _free_port()) as server:
         monkeypatch.setattr(telegram_entrypoint, 'build_telegram_bot',
                             lambda cls, token: Bot(token, base_url=server.base_url + '/bot'))
@@ -66,7 +67,7 @@ def test_scheduled_report_reaches_telegram_with_natural_paragraphs(tmp_path, mon
         events = []
         callbacks = CronRunDeliveryCallbacks(
             effective_channel=lambda job: 'telegram', delivery_target=lambda job, channel: '42',
-            run_agent_turn=lambda job, cid: {'final_text': REPORT},
+            run_agent_turn=lambda job, cid: {'final_text': report},
             record_event=lambda kind, *a, **kw: events.append(kind),
             block_reason=lambda *a: None, save_web_delivery=lambda *a: False, send_platform_delivery=send,
         )
@@ -77,6 +78,7 @@ def test_scheduled_report_reaches_telegram_with_natural_paragraphs(tmp_path, mon
     assert len(messages) == 1
     payload = messages[0]
     assert payload['parse_mode'] == 'HTML'
+    assert '<pre><code class="language-text">```literal```\n</code></pre>' in payload['text']
     text = visible(payload['text'], {'parse_mode': 'HTML'})
     assert '**' not in text and PARAGRAPH in text
     assert all(phrase in text for phrase in ('Oct 13.', 'Nov 10.', 'Oct 21.', 'Nov 14.'))

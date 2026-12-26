@@ -64,7 +64,7 @@ from nullion.task_frames import (
     TaskFrameStatus,
     TaskFrameTarget,
 )
-from nullion.task_queue import TaskPriority, TaskRecord, TaskStatus
+from nullion.task_queue import TaskPriority, TaskRecord, TaskResult, TaskStatus
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
 
@@ -638,6 +638,41 @@ def test_browser_answer_preservation_incomplete_blocker_preserves_current_reques
     )
 
     assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+
+
+@pytest.mark.parametrize("different_control,navigation_status,different_tab,ready", [
+    (False, None, False, True),
+    (True, None, False, True),
+    (False, "completed", False, True),
+    (False, "failed", False, True),
+    (False, None, True, True),
+    (False, None, False, False),
+])
+def test_browser_select_failure_is_cleared_only_by_exact_retry_and_ready_read(
+    different_control, navigation_status, different_tab, ready,
+) -> None:
+    from nullion.response_sanitizer import _browser_form_action_failed
+
+    session = "original"
+    next_session = "other" if different_tab else session
+    rows = [ToolResult("failed", "browser_select_combobox", "failed", {
+        "session_id": session, "selection_id": "人数2",
+        "executed": False, "validation": {"code": "combobox_not_found"},
+    })]
+    if navigation_status:
+        navigation = {"session_id": session} if navigation_status == "completed" else {}
+        rows.append(ToolResult("navigation", "browser_navigate", navigation_status, navigation))
+    rows.extend([
+        ToolResult("selected", "browser_select_combobox", "completed", {
+            "session_id": next_session, "selection_id": "日付2" if different_control else "人数2",
+            "result": {"verified": True},
+        }),
+        ToolResult("read", "browser_extract_text", "completed", {
+            "session_id": next_session, "text": "残りの空席 19:30",
+            "observation_readiness": {"verified": ready},
+        }),
+    ])
+    assert _browser_form_action_failed(rows) == (different_control or bool(navigation_status) or different_tab or not ready)
 
 
 def test_browser_answer_preservation_extract_dump_repair_uses_task_relevant_extract_source() -> None:
@@ -1903,7 +1938,6 @@ def test_model_issue_recovery_probe_is_throttled(monkeypatch, tmp_path) -> None:
 
     monkeypatch.setattr(health_probes, "make_model_api_probe", fake_probe_factory)
     monkeypatch.setenv("NULLION_MODEL_RECOVERY_PROBE_MIN_INTERVAL_SECONDS", "300")
-    chat_operator._MODEL_ISSUE_RECOVERY_CHECKED_AT_BY_RUNTIME.clear()
     runtime = SimpleNamespace(checkpoint_path=tmp_path / "runtime.db")
 
     assert chat_operator._recover_stale_model_issue_if_possible(runtime, object()) is False
@@ -1951,7 +1985,7 @@ def test_agent_orchestrator_invokes_browser_scoped_turn_without_global_lock(monk
 
 
 def test_agent_orchestrator_widens_scope_when_fulfillment_requires_structured_tool() -> None:
-    from nullion import agent_orchestrator
+    import nullion.agent_turn.finalize as turn_finalize
 
     class Registry:
         def __init__(
@@ -1989,7 +2023,7 @@ def test_agent_orchestrator_widens_scope_when_fulfillment_requires_structured_to
         ["web_search", "browser_navigate", "request_tool_scope"],
         required_tool_names=("browser_extract_items",),
     )
-    update = agent_orchestrator._agent_turn_finalize_node(
+    update = turn_finalize._agent_turn_finalize_node(
         {
             "content": [{"type": "text", "text": "I couldn't complete the requested operation."}],
             "tool_results": [
@@ -2046,7 +2080,7 @@ def test_agent_orchestrator_widens_scope_when_fulfillment_requires_structured_to
     ((), False), (("web_search",), False), (("browser_click_element",), False), (("browser_click_element",), True),
 ])
 def test_agent_orchestrator_repeats_required_tool_nudge_only_while_it_is_available(closed_tools, raw_draft) -> None:
-    from nullion import agent_orchestrator
+    import nullion.agent_turn.finalize as turn_finalize
 
     registry = SimpleNamespace(
         turn_tool_scope_decision=SimpleNamespace(required_tool_names=("browser_click_element",)),
@@ -2060,7 +2094,7 @@ def test_agent_orchestrator_repeats_required_tool_nudge_only_while_it_is_availab
     source_output = {"results": [{"title": "General source page", "url": "https://source.example.test/guide",
                                   "snippet": "Raw internal tool payload"}]}
     draft = json.dumps(source_output) if raw_draft else "I couldn't complete the requested operation."
-    update = agent_orchestrator._agent_turn_finalize_node(
+    update = turn_finalize._agent_turn_finalize_node(
         {
             "content": [{"type": "text", "text": draft}],
             "tool_results": [
@@ -2101,7 +2135,6 @@ def test_agent_orchestrator_repeats_required_tool_nudge_only_while_it_is_availab
             "cleanup_scope": "scope-test",
             "tool_recovery_scopes_attempted": [],
             "post_tool_delivery_nudged": True,
-            "missing_required_tool_nudge_count": 1,
             "research_final_closed_tools": closed_tools,
         }
     )
@@ -2116,12 +2149,12 @@ def test_agent_orchestrator_repeats_required_tool_nudge_only_while_it_is_availab
         assert not result.model_timed_out
         return
     assert "result" not in update
-    assert update["missing_required_tool_nudge_count"] == 2
+    assert len(update["delivery_retry_keys"]) == 1
     assert "browser_click_element" in update["messages"][-1]["content"][0]["text"]
 
 
 def test_agent_orchestrator_enforces_typed_required_tool_even_without_tool_results() -> None:
-    from nullion import agent_orchestrator
+    import nullion.agent_turn.finalize as turn_finalize
 
     registry = SimpleNamespace(
         turn_tool_scope_decision=SimpleNamespace(
@@ -2134,7 +2167,7 @@ def test_agent_orchestrator_enforces_typed_required_tool_even_without_tool_resul
         ],
     )
 
-    update = agent_orchestrator._agent_turn_finalize_node(
+    update = turn_finalize._agent_turn_finalize_node(
         {
             "content": [{"type": "text", "text": "Created the requested spreadsheet and emailed it."}],
             "tool_results": [],
@@ -2151,14 +2184,14 @@ def test_agent_orchestrator_enforces_typed_required_tool_even_without_tool_resul
     )
 
     assert "result" not in update
-    assert update["missing_required_tool_nudge_count"] == 1
+    assert len(update["delivery_retry_keys"]) == 1
     nudge_text = update["messages"][-1]["content"][0]["text"]
     assert "email_send" in nudge_text
     assert "spreadsheet_create" in nudge_text
 
 
 def test_agent_orchestrator_replaces_fake_completion_after_required_tool_retries_exhausted() -> None:
-    from nullion import agent_orchestrator
+    import nullion.agent_turn.finalize as turn_finalize
 
     registry = SimpleNamespace(
         turn_tool_scope_decision=SimpleNamespace(
@@ -2171,24 +2204,17 @@ def test_agent_orchestrator_replaces_fake_completion_after_required_tool_retries
         ],
     )
 
-    update = agent_orchestrator._agent_turn_finalize_node(
-        {
-            "content": [{"type": "text", "text": "Created the requested spreadsheet and emailed it."}],
-            "tool_results": [],
-            "artifacts": [],
-            "messages": [],
-            "tool_registry": registry,
-            "runtime_store": SimpleNamespace(get_active_task_frame_id=lambda _conversation_id: None),
-            "conversation_id": "web:typed-contract",
-            "principal_id": "web:typed-contract",
-            "user_message": "typed structured delivery request",
-            "cleanup_scope": "typed-contract",
-            "tool_recovery_scopes_attempted": [],
-            "missing_required_tool_nudge_count": 3,
-            "post_tool_delivery_nudged": True,
-        }
-    )
-
+    state = {
+        "content": [{"type": "text", "text": "Created the requested spreadsheet and emailed it."}],
+        "tool_results": [], "artifacts": [], "messages": [], "tool_registry": registry,
+        "runtime_store": SimpleNamespace(get_active_task_frame_id=lambda _conversation_id: None),
+        "conversation_id": "web:typed-contract", "principal_id": "web:typed-contract",
+        "user_message": "typed structured delivery request", "cleanup_scope": "typed-contract",
+        "tool_recovery_scopes_attempted": [], "post_tool_delivery_nudged": True,
+    }
+    first = turn_finalize._agent_turn_finalize_node(state)
+    assert len(first["delivery_retry_keys"]) == 1
+    update = turn_finalize._agent_turn_finalize_node({**state, **first, "content": state["content"]})
     result = update["result"]
     assert result.final_text == "The requested file has not been created."
     assert result.response_fulfilled is False
@@ -2228,8 +2254,8 @@ def test_chat_no_tool_model_memory_capture_is_default_background_enabled(monkeyp
 
     monkeypatch.setenv("NULLION_MEMORY_ENABLED", "1")
     monkeypatch.delenv("NULLION_MEMORY_NO_TOOL_CAPTURE_ENABLED", raising=False)
-    monkeypatch.setattr(builder_background, "schedule_builder_background_task", lambda _label, worker: (worker() or True))
-    monkeypatch.setattr(builder_memory, "capture_turn_memory_claims_verified", fake_capture)
+    monkeypatch.setattr(builder_background, "schedule_builder_background_task", lambda _label, worker, **_kwargs: (worker() or True))
+    monkeypatch.setattr(builder_memory, "capture_turn_memory_claims", fake_capture)
     monkeypatch.setattr(builder_memory, "record_turn_memory_capture_event", fake_record)
     runtime = SimpleNamespace(store=SimpleNamespace())
     orchestrator = SimpleNamespace(model_client=object())
@@ -2257,7 +2283,7 @@ def test_chat_no_tool_model_memory_capture_can_be_disabled(monkeypatch) -> None:
 
     monkeypatch.setenv("NULLION_MEMORY_ENABLED", "1")
     monkeypatch.setenv("NULLION_MEMORY_NO_TOOL_CAPTURE_ENABLED", "0")
-    monkeypatch.setattr(builder_background, "schedule_builder_background_task", lambda _label, worker: calls.append("scheduled") or True)
+    monkeypatch.setattr(builder_background, "schedule_builder_background_task", lambda _label, worker, **_kwargs: calls.append("scheduled") or True)
 
     chat_operator._schedule_chat_turn_memory_capture(
         SimpleNamespace(store=SimpleNamespace()),
@@ -2837,33 +2863,6 @@ def test_completed_dispatch_group_summary_uses_terminal_mini_agent_result(tmp_pa
     )
 
     assert _completed_dispatch_group_summary(runtime, "grp-1") == "Planner terminal result."
-
-
-def test_scheduled_artifact_task_does_not_recover_after_failed_dependency() -> None:
-    from nullion.agent_orchestrator import AgentOrchestrator
-
-    task = TaskRecord(
-        task_id="task-report",
-        group_id="group-scheduled",
-        conversation_id="telegram:123",
-        principal_id="telegram_chat",
-        title="Create HTML report",
-        description="Create the scheduled report.",
-        status=TaskStatus.BLOCKED,
-        priority=TaskPriority.NORMAL,
-        allowed_tools=["file_write"],
-        dependencies=["task-research"],
-        metadata={
-            "scheduled_task_run": True,
-            "requires_artifact_delivery": True,
-            "required_artifact_kind": "html",
-        },
-    )
-
-    assert AgentOrchestrator(model_client=object())._can_recover_blocked_artifact_task(
-        task,
-        ["task-research"],
-    ) is False
 
 
 def test_uploaded_spreadsheet_summary_does_not_echo_source_workbook(
@@ -3634,10 +3633,7 @@ def test_tool_flow_context_carries_attachment_and_media_requirements() -> None:
 
 
 def test_orchestrator_required_artifacts_wait_for_every_extension(tmp_path: Path) -> None:
-    from nullion.agent_orchestrator import (
-        _completed_required_artifact_paths_for_turn,
-        _completed_required_artifact_reply,
-    )
+    from nullion.agent_turn.artifacts import _completed_required_artifact_paths_for_turn, _completed_required_artifact_reply
 
     xlsx = tmp_path / "pack.xlsx"
     csv = tmp_path / "pack.csv"
@@ -3659,7 +3655,7 @@ def test_orchestrator_required_artifacts_wait_for_every_extension(tmp_path: Path
 
 
 def test_orchestrator_counts_embedded_media_html_as_completed_deliverable(tmp_path: Path) -> None:
-    from nullion.agent_orchestrator import _completed_required_artifact_paths_for_turn
+    from nullion.agent_turn.artifacts import _completed_required_artifact_paths_for_turn
 
     html = tmp_path / "train_accessible_outdoor_day_trips.html"
     image = tmp_path / "trail.jpg"
@@ -3694,7 +3690,7 @@ def test_orchestrator_counts_embedded_media_html_as_completed_deliverable(tmp_pa
 
 
 def test_orchestrator_rejects_plain_html_for_embedded_media_deliverable(tmp_path: Path) -> None:
-    from nullion.agent_orchestrator import _completed_required_artifact_paths_for_turn
+    from nullion.agent_turn.artifacts import _completed_required_artifact_paths_for_turn
 
     html = tmp_path / "train_accessible_outdoor_day_trips.html"
     html.write_text("<html><body>No embedded media.</body></html>", encoding="utf-8")
@@ -4086,7 +4082,7 @@ def test_append_chat_artifacts_prefers_recent_media_complete_office_attachment_f
 def test_email_send_guard_rejects_plain_office_replacement_when_recent_media_artifact_exists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nullion.agent_orchestrator import _email_attachment_artifact_preflight_guard_result
+    from nullion.agent_turn.artifacts import _email_attachment_artifact_preflight_guard_result
     from nullion.artifacts import artifact_root_for_principal
     from nullion.runtime import bootstrap_persistent_runtime
 
@@ -7588,7 +7584,7 @@ def test_runtime_checkpoint_reuses_payload_for_fingerprint_and_save(tmp_path, mo
     payload = {"format_version": 1, "events": []}
     calls = {"payload": 0, "save": 0}
 
-    def fake_payload(store):
+    def fake_payload(store, **_):
         calls["payload"] += 1
         return payload
 
@@ -7651,10 +7647,7 @@ def test_deep_agent_prompt_lists_scoped_browser_research_tools(tmp_path, monkeyp
 
 
 def test_deep_agent_rejects_file_delivery_outside_workspace_artifacts(tmp_path, monkeypatch) -> None:
-    from nullion.deep_agent_runner import (
-        _artifact_delivery_failure_for_task,
-        _deliverable_artifact_paths_for_task,
-    )
+    from nullion.deep_agent_runner import _task_files
     from nullion.workspace_storage import workspace_storage_roots_for_principal
 
     monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path))
@@ -7677,20 +7670,19 @@ def test_deep_agent_rejects_file_delivery_outside_workspace_artifacts(tmp_path, 
     )
     config = MiniAgentConfig(agent_id="a1", task=task)
 
-    assert _deliverable_artifact_paths_for_task(config, [str(outside_file), str(valid_artifact)]) == [
-        str(valid_artifact)
-    ]
-    failure = _artifact_delivery_failure_for_task(config, [str(outside_file)], [])
-    assert failure is not None
-    assert "outside the downloadable workspace" in failure
-    assert str(roots.artifacts) in failure
+    from nullion.tools import ToolResult
+    files = _task_files(config, [ToolResult("write", "file_write", "completed",
+        {"artifact_paths": [str(valid_artifact)], "source_path": str(outside_file)})])
+    assert files.deliverable == [str(valid_artifact)]
+    task.metadata["requires_artifact_delivery"] = True
+    unselected = _task_files(config, [ToolResult("write", "file_write", "completed",
+        {"source_path": str(outside_file)})])
+    assert unselected.failure and not unselected.deliverable
+    assert str(outside_file) not in unselected.failure
 
 
 def test_deep_agent_rejects_wrong_artifact_kind_for_required_delivery(tmp_path, monkeypatch) -> None:
-    from nullion.deep_agent_runner import (
-        _artifact_delivery_failure_for_task,
-        _deliverable_artifact_paths_for_task,
-    )
+    from nullion.deep_agent_runner import _task_files
     from nullion.workspace_storage import workspace_storage_roots_for_principal
 
     monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path))
@@ -7712,17 +7704,19 @@ def test_deep_agent_rejects_wrong_artifact_kind_for_required_delivery(tmp_path, 
     )
     config = MiniAgentConfig(agent_id="a-required-workbook", task=task)
 
-    deliverable = _deliverable_artifact_paths_for_task(config, [str(fallback)])
-    failure = _artifact_delivery_failure_for_task(config, [str(fallback)], deliverable)
-
-    assert deliverable == [str(fallback)]
+    from nullion.tools import ToolResult
+    from nullion.artifacts import artifact_output_descriptor
+    files = _task_files(config, [ToolResult("write", "spreadsheet_create", "completed",
+        {"artifact_descriptors": [artifact_output_descriptor(fallback)]})])
+    failure = files.failure
+    assert not files.deliverable
     assert failure is not None
     assert "required .xlsx artifact kind" in failure
     assert "records.csv" in failure
 
 
 def test_deep_agent_verifier_rejects_wrong_artifact_kind_from_context(tmp_path, monkeypatch) -> None:
-    from nullion.deep_agent_runner import _artifact_verification_failure_for_task
+    from nullion.deep_agent_runner import _verify_task_files
     from nullion.workspace_storage import workspace_storage_roots_for_principal
 
     monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path))
@@ -7748,13 +7742,13 @@ def test_deep_agent_verifier_rejects_wrong_artifact_kind_from_context(tmp_path, 
     )
     config = MiniAgentConfig(agent_id="a-verify-workbook", task=task)
 
-    failure = _artifact_verification_failure_for_task(
+    result = _verify_task_files(
         config,
         context_in={"artifacts": [{"path": str(fallback), "role": "deliverable"}]},
         output_text=f"Verified {fallback.name}",
         tool_results=[],
-        deliverable_artifacts=[],
     )
+    failure = result.error
 
     assert failure is not None
     assert "required .xlsx artifact" in failure
@@ -7762,16 +7756,17 @@ def test_deep_agent_verifier_rejects_wrong_artifact_kind_from_context(tmp_path, 
 
 
 def test_deep_agent_rejects_plain_workbook_after_embedded_media_failure(tmp_path, monkeypatch) -> None:
-    from nullion.deep_agent_runner import (
-        _artifact_delivery_failure_for_task,
-        _deliverable_artifact_paths_for_task,
-    )
+    from nullion.deep_agent_runner import _task_files
     from nullion.workspace_storage import workspace_storage_roots_for_principal
 
     monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path))
     roots = workspace_storage_roots_for_principal("telegram:123")
     workbook = roots.artifacts / "products.xlsx"
-    workbook.write_bytes(b"PK\x03\x04plain workbook without embedded media")
+    from openpyxl import Workbook
+    sheet = Workbook()
+    sheet.active.append(["Title"])
+    sheet.active.append(["Item"])
+    sheet.save(workbook)
     task = TaskRecord(
         task_id="t-sheet",
         group_id="g-sheet",
@@ -7786,7 +7781,10 @@ def test_deep_agent_rejects_plain_workbook_after_embedded_media_failure(tmp_path
         metadata={"requires_artifact_delivery": True, "required_artifact_kind": "xlsx"},
     )
     config = MiniAgentConfig(agent_id="a-sheet", task=task)
-    deliverable = _deliverable_artifact_paths_for_task(config, [str(workbook)])
+    from nullion.tools import ToolResult
+    from nullion.artifacts import artifact_output_descriptor
+    deliverable = _task_files(config, [ToolResult("write", "spreadsheet_create", "completed",
+        {"artifact_descriptors": [artifact_output_descriptor(workbook)]})]).deliverable
     failed_media = ToolResult(
         "sheet-remote-images",
         "spreadsheet_create",
@@ -7810,12 +7808,9 @@ def test_deep_agent_rejects_plain_workbook_after_embedded_media_failure(tmp_path
     )
 
     assert deliverable == [str(workbook)]
-    failure = _artifact_delivery_failure_for_task(
-        config,
-        [str(workbook)],
-        deliverable,
-        tool_results=[failed_media, plain_replacement],
-    )
+    files = _task_files(config, [failed_media, plain_replacement])
+    assert files.rejected == [str(workbook)] and not files.deliverable
+    failure = files.failure
 
     assert failure is not None
     assert "embedded image/screenshot media" in failure
@@ -13304,7 +13299,6 @@ def test_browser_answer_preservation_does_not_promote_prior_raw_catalog_extract_
         "Call us at 1.800.BROADWAY\n"
     )
 
-    draft_reply = (not_found_extract)
     reply = sanitize_user_visible_reply(
         user_message="Any tickets for broadway shows tonight?",
         reply=not_found_extract,
@@ -13318,7 +13312,8 @@ def test_browser_answer_preservation_does_not_promote_prior_raw_catalog_extract_
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert not_found_extract.strip() not in reply
 
 
 def test_browser_answer_preservation_does_not_promote_unverified_browser_price_snippets_as_results() -> None:
@@ -13335,7 +13330,6 @@ def test_browser_answer_preservation_does_not_promote_unverified_browser_price_s
         "$187"
     )
 
-    draft_reply = (raw_text)
     reply = sanitize_user_visible_reply(
         user_message="Find travel options for a specified route and dates.",
         reply=raw_text,
@@ -13360,7 +13354,8 @@ def test_browser_answer_preservation_does_not_promote_unverified_browser_price_s
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert raw_text.strip() not in reply
 
 
 def test_browser_answer_preservation_treats_browser_site_error_text_as_non_evidence() -> None:
@@ -13370,7 +13365,6 @@ def test_browser_answer_preservation_treats_browser_site_error_text_as_non_evide
         "Request blocked"
     )
 
-    draft_reply = (raw_text)
     reply = sanitize_user_visible_reply(
         user_message="Use live browser results to answer the request.",
         reply=raw_text,
@@ -13381,7 +13375,8 @@ def test_browser_answer_preservation_treats_browser_site_error_text_as_non_evide
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert raw_text.strip() not in reply
 
 
 def test_browser_answer_preservation_keeps_matching_browser_extract_reply_when_web_search_failed() -> None:
@@ -13419,7 +13414,7 @@ def test_browser_answer_preservation_keeps_matching_browser_extract_reply_when_w
     assert sanitized == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
 
 
-def test_browser_answer_preservation_allows_raw_catalog_text_only_with_verified_record_metadata() -> None:
+def test_browser_answer_preservation_rejects_catalog_metadata_without_a_bound_capture() -> None:
     raw_text = (
         "Option Alpha\n"
         "$20\n"
@@ -13427,7 +13422,6 @@ def test_browser_answer_preservation_allows_raw_catalog_text_only_with_verified_
         "$35"
     )
 
-    draft_reply = (raw_text)
     reply = sanitize_user_visible_reply(
         user_message="Summarize extracted record prices.",
         reply=raw_text,
@@ -13442,7 +13436,8 @@ def test_browser_answer_preservation_allows_raw_catalog_text_only_with_verified_
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert raw_text.strip() not in reply
 
 
 def test_browser_answer_preservation_replaces_general_raw_browser_extract_dump_with_compact_source_points() -> None:
@@ -13457,7 +13452,6 @@ def test_browser_answer_preservation_replaces_general_raw_browser_extract_dump_w
         "Privacy Policy\n"
     )
 
-    draft_reply = (raw_text)
     reply = sanitize_user_visible_reply(
         user_message="Research city e-bike helmet requirements for adults.",
         reply=raw_text,
@@ -13473,7 +13467,8 @@ def test_browser_answer_preservation_replaces_general_raw_browser_extract_dump_w
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert raw_text.strip() not in reply
 
 
 def test_browser_answer_preservation_rejects_heading_and_copyright_footer_as_result_evidence() -> None:
@@ -13899,7 +13894,6 @@ def test_browser_answer_preservation_does_not_promote_generic_browser_page_after
         "Enterprise Truck Rentals\n"
     )
 
-    draft_reply = (raw_text)
     reply = sanitize_user_visible_reply(
         user_message="Find live results for this request.",
         reply=raw_text,
@@ -13936,7 +13930,8 @@ def test_browser_answer_preservation_does_not_promote_generic_browser_page_after
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert raw_text.strip() not in reply
 
 
 def test_browser_answer_preservation_withholds_short_browser_ui_dump_after_confirmation_turn() -> None:
@@ -13954,7 +13949,6 @@ def test_browser_answer_preservation_withholds_short_browser_ui_dump_after_confi
         "Options"
     )
 
-    draft_reply = (raw_text)
     reply = sanitize_user_visible_reply(
         user_message="Yes",
         reply=raw_text,
@@ -13970,7 +13964,8 @@ def test_browser_answer_preservation_withholds_short_browser_ui_dump_after_confi
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert raw_text.strip() not in reply
 
 
 def test_browser_answer_preservation_withholds_domain_only_browser_source_points() -> None:
@@ -13984,7 +13979,6 @@ def test_browser_answer_preservation_withholds_domain_only_browser_source_points
         "Amazon Haul"
     )
 
-    draft_reply = (raw_text)
     reply = sanitize_user_visible_reply(
         user_message="Check amazon.com",
         reply=raw_text,
@@ -14000,10 +13994,11 @@ def test_browser_answer_preservation_withholds_domain_only_browser_source_points
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert raw_text.strip() not in reply
 
 
-def test_browser_answer_preservation_uses_verified_browser_assertion_for_domain_page_dump() -> None:
+def test_browser_answer_preservation_rejects_page_assertion_without_a_bound_capture() -> None:
     raw_text = (
         "Skip to\n"
         "Main content\n"
@@ -14023,7 +14018,6 @@ def test_browser_answer_preservation_uses_verified_browser_assertion_for_domain_
         "Amazon Fresh\n"
     )
 
-    draft_reply = (raw_text)
     reply = sanitize_user_visible_reply(
         user_message="Check amazon.com",
         reply=raw_text,
@@ -14057,7 +14051,8 @@ def test_browser_answer_preservation_uses_verified_browser_assertion_for_domain_
         source="agent",
     )
 
-    assert reply == sanitize_user_visible_reply(user_message=None, reply=draft_reply, tool_results=[])
+    assert "couldn’t assemble the requested findings" in reply
+    assert raw_text.strip() not in reply
 
 
 def test_browser_answer_preservation_rewrites_browser_assertion_status_reply() -> None:
@@ -14174,9 +14169,9 @@ def test_chat_reply_sanitizer_withholds_short_browser_ui_dump() -> None:
         source="agent",
     )
 
-    assert 'Search along the route' in reply
-    assert '26 min' in reply
-    assert 'Live-search blocker' not in reply
+    assert 'Search along the route' not in reply
+    assert '26 min' not in reply
+    assert 'couldn’t assemble the requested findings' in reply
 
 
 @pytest.mark.parametrize("scope_verified", [True, False])
@@ -15047,7 +15042,8 @@ def test_no_tool_scope_retry_skips_tool_backed_browser_verification_blocker() ->
     assert calls == []
 
 
-def test_schema_followup_directly_recovers_failed_read_from_completed_source_results() -> None:
+@pytest.mark.parametrize('target', ['msg-1', 'Rosemarie'])
+def test_schema_followup_directly_recovers_failed_read_from_completed_source_results(target) -> None:
     from nullion import chat_operator
     from nullion.tools import register_email_plugin
 
@@ -15090,7 +15086,7 @@ def test_schema_followup_directly_recovers_failed_read_from_completed_source_res
                 "email_read",
                 "failed",
                 {
-                    "id": "Rosemarie",
+                    "id": target,
                     "reason": "invalid_message_id",
                     "required_source_tool": "email_search",
                 },
@@ -15103,6 +15099,8 @@ def test_schema_followup_directly_recovers_failed_read_from_completed_source_res
     synthesis_calls: list[list[dict[str, object]]] = []
 
     def synthesize(history, retry_registry):  # noqa: ANN001
+        if target != "msg-1":
+            return initial_result
         synthesis_calls.append(history)
         assert retry_registry.list_tool_definitions() == []
         assert "Recovered evidence:" in history[-1]["content"][0]["text"]
@@ -15125,6 +15123,9 @@ def test_schema_followup_directly_recovers_failed_read_from_completed_source_res
         user_message="Check account records.",
     )
 
+    if target != "msg-1":
+        assert not read_ids
+        return
     assert retried is True
     assert active_registry is registry
     assert read_ids == ["msg-1"]
@@ -15190,7 +15191,7 @@ def test_schema_followup_directly_recovers_failed_read_from_compacted_source_pre
                 "email_read",
                 "failed",
                 {
-                    "id": "dummy",
+                    "id": "19dfe3705a4bdbec",
                     "reason": "invalid_message_id",
                     "required_source_tool": "email_search",
                 },
@@ -15263,7 +15264,7 @@ def test_schema_followup_direct_recovery_uses_active_scoped_registry_when_base_l
                 "email_read",
                 "failed",
                 {
-                    "id": "Rosemarie",
+                    "id": "msg-1",
                     "reason": "invalid_message_id",
                     "required_source_tool": "email_search",
                 },
@@ -15298,7 +15299,7 @@ def test_schema_followup_direct_recovery_uses_active_scoped_registry_when_base_l
 
 
 @pytest.mark.usefixtures('expressive_account_presentation')
-def test_sanitizer_uses_completed_source_summary_when_read_failed_invalid_id() -> None:
+def test_sanitizer_without_a_report_uses_preview_limit_when_read_failed_invalid_id() -> None:
     search = ToolResult(
         "search",
         "email_search",
@@ -15327,27 +15328,19 @@ def test_sanitizer_uses_completed_source_summary_when_read_failed_invalid_id() -
 
     reply = sanitize_user_visible_reply(
         user_message="Check account records.",
-        reply="I couldn't open that email message. I need to run a fresh email search and then read one of the returned message ids.",
+        reply="email_read failed via email_search.",
         tool_results=[search, failed_read],
         source="agent",
     )
 
-    assert reply == (
-        "✉️ I found structured source evidence, but I could not open the selected detail record.\n\n"
-        "What is proven from the source step:\n"
-        "- 1 source record returned.\n"
-        "- subject: Lease follow-up, from: Rose <rose@example.com>, snippet: Could you please send the new signed lease?\n\n"
-        "What is not proven yet:\n"
-        "- I still need to open a matching detail record with `email_read` before treating the source list as final.\n\n"
-        "I will not treat the source list as the final answer by itself."
-    )
+    assert "only check email previews" in reply and "Lease follow-up" not in reply
     assert "fresh email search" not in reply
     assert "message ids" not in reply
     assert "record id" not in reply
     assert "Found 1 matching message" not in reply
 
 
-def test_sanitizer_infers_source_records_when_failed_read_lacks_required_source_tool() -> None:
+def test_sanitizer_does_not_infer_a_thread_when_failed_read_lacks_required_source_tool() -> None:
     search = ToolResult(
         "search",
         "email_search",
@@ -15374,14 +15367,14 @@ def test_sanitizer_infers_source_records_when_failed_read_lacks_required_source_
 
     reply = sanitize_user_visible_reply(
         user_message="Find the best escalation contact.",
-        reply="Please send me the message ID from the email search results.",
+        reply="email_read requires an internal record id.",
         tool_results=[search, failed_read],
         source="agent",
     )
 
     assert reply is not None
-    assert "Escalation" in reply
-    assert "Office <office@example.com>" in reply
+    assert "only check email previews" in reply
+    assert "Escalation" not in reply and "office@example.com" not in reply
     assert "message ID" not in reply
     assert "record id" not in reply
     assert "Found 1 matching message" not in reply
@@ -15435,10 +15428,9 @@ def test_sanitizer_does_not_dump_email_search_rows_when_body_read_failed() -> No
 
     assert "Found 2 matching messages" not in reply
     assert "Re: lease - from" not in reply
-    assert "matching email thread" in reply
-    assert "Latest sent follow-up" in reply
-    assert "Latest inbound reply" in reply
-    assert "Recommended next step" in reply
+    assert "I couldn't open that email message." in reply
+    assert "matching email thread" not in reply and "Latest inbound" not in reply
+    assert "Recommended next step" not in reply
 
 
 def test_sanitizer_reads_email_search_rows_from_compacted_preview_without_internal_retry_instruction() -> None:
@@ -15485,9 +15477,9 @@ def test_sanitizer_reads_email_search_rows_from_compacted_preview_without_intern
         source="agent",
     )
 
-    assert "Latest inbound reply" in reply
+    assert "I couldn't open the full message body." in reply and "Latest inbound reply" not in reply
     assert "retry opening one of the returned message records" not in reply
-    assert "search rows as the final answer" in reply
+    assert "lease" not in reply
 
 
 @pytest.mark.usefixtures('expressive_account_presentation')
@@ -15815,7 +15807,7 @@ def test_sanitizer_covers_expected_and_unexpected_payload_shapes() -> None:
 
 
 def test_agent_structured_tool_fallback_does_not_dump_json() -> None:
-    from nullion.agent_orchestrator import _tool_result_structured_text
+    from nullion.agent_turn.receipts import _tool_result_structured_text
 
     result = ToolResult(
         "inv",
@@ -15995,7 +15987,7 @@ def test_agent_request_tool_scope_widens_registry_before_retrying_turn() -> None
         tool_result_callback=activity.append,
     )
 
-    assert client.tool_sets[0] == {"request_tool_scope"}
+    assert client.tool_sets[0] - {"PresentUserChoices"} == {"request_tool_scope"}
     assert "weather_forecast" in client.tool_sets[1]
     assert [tool.tool_name for tool in result.tool_results] == ["request_tool_scope", "weather_forecast"]
     assert activity[0].tool_name == "request_tool_scope"
@@ -16102,7 +16094,7 @@ def test_capability_inventory_registry_signature_is_cached_until_registry_change
     from nullion import chat_operator
     from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
-    chat_operator._CHAT_TOOL_REGISTRY_SIGNATURE_CACHE.clear()
+    chat_operator.runtime_cache.tool_registry_signature.cache_clear()
     registry = ToolRegistry()
     original_list_tool_definitions = registry.list_tool_definitions
     calls = 0
@@ -16114,8 +16106,8 @@ def test_capability_inventory_registry_signature_is_cached_until_registry_change
 
     registry.list_tool_definitions = counted_list_tool_definitions  # type: ignore[method-assign]
 
-    first = chat_operator._chat_tool_registry_signature(registry)
-    second = chat_operator._chat_tool_registry_signature(registry)
+    first = chat_operator.runtime_cache.tool_registry_signature(registry)
+    second = chat_operator.runtime_cache.tool_registry_signature(registry)
     assert second == first
     assert calls == 1
 
@@ -16131,7 +16123,7 @@ def test_capability_inventory_registry_signature_is_cached_until_registry_change
         lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}),
     )
 
-    changed = chat_operator._chat_tool_registry_signature(registry)
+    changed = chat_operator.runtime_cache.tool_registry_signature(registry)
     assert changed != first
     assert calls == 2
 
@@ -17370,11 +17362,11 @@ def test_bulk_toggle_cron_updates_current_workspace_jobs(tmp_path: Path, monkeyp
     assert result.status == "completed"
     assert result.output["ids"] == [first.id, second.id]
     assert result.output["updated_count"] == 2
-    assert result.output["message"] == "Enabled 2 cron jobs."
+    assert result.output["message"] == "Turned on 2 scheduled tasks."
     assert crons.get_cron(first.id).enabled is True
     assert crons.get_cron(second.id).enabled is True
     assert crons.get_cron(other_workspace.id).enabled is False
-    assert "Enabled: Morning report" in result.output["action_receipt"]["details"][0]
+    assert result.output["action_receipt"]["objects"] == ["Morning report", "Evening report"]
 
 
 def test_bulk_toggle_cron_updates_exact_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17397,9 +17389,34 @@ def test_bulk_toggle_cron_updates_exact_ids(tmp_path: Path, monkeypatch: pytest.
 
     assert result.status == "completed"
     assert result.output["ids"] == [first.id, second.id]
-    assert result.output["message"] == "Disabled 2 cron jobs."
+    assert result.output["message"] == "Turned off 2 scheduled tasks."
     assert crons.get_cron(first.id).enabled is False
     assert crons.get_cron(second.id).enabled is False
+
+
+def test_bulk_toggle_keeps_successful_jobs_when_an_old_schedule_is_invalid(tmp_path, monkeypatch):
+    from nullion import crons
+    from nullion.tools import _build_toggle_cron_handler
+
+    monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", tmp_path / "runtime.db")
+    monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace_admin")
+    good = crons.add_cron("Checks", "0 8 * * MON", "Check updates", workspace_id="workspace_admin", enabled=False)
+    old = crons.add_cron("Old checks", "0 8 * * *", "Check updates", workspace_id="workspace_admin", enabled=False)
+    old.schedule = "0 8 31 2 *"
+    crons.save_crons([old])
+    toggle = _build_toggle_cron_handler()
+
+    result = toggle(ToolInvocation("bulk", "toggle_cron", "telegram:test-chat",
+                                   {"ids": [good.id, old.id], "enabled": True}))
+
+    assert result.status == "completed"
+    assert [item["name"] for item in result.output["not_done"]] == ["Old checks"]
+    assert result.output["invalid_schedule_ids"] == [old.id]
+    assert [item["id"] for item in result.output["results"]] == [good.id]
+    assert crons.get_cron(good.id).enabled
+    assert not crons.get_cron(old.id).enabled
+    single = toggle(ToolInvocation("single", "toggle_cron", "telegram:test-chat", {"id": old.id, "enabled": True}))
+    assert single.status == "failed" and single.output["reason"] == "invalid_schedule"
 
 
 def test_single_run_cron_receipt_uses_status_card_for_continued_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17497,8 +17514,10 @@ def test_update_cron_returns_changed_field_action_receipt(tmp_path: Path, monkey
     receipt = result.output["action_receipt"]
     assert receipt["action"] == "updated"
     assert receipt["object_type"] == "cron"
-    assert "Find listings." in receipt["details"][0]
-    assert "listing images from the listing pages themselves" in receipt["details"][0]
+    from nullion.workflow_recovery import fingerprint
+    assert receipt["details"][0] == "Task instructions updated."
+    assert "Find listings" not in str(result.output)
+    assert result.output["task_digest"] == fingerprint(crons.get_cron(job.id).task)
 
 
 def test_tool_executor_adds_default_action_receipt_for_write_tools(tmp_path: Path) -> None:
@@ -19476,6 +19495,9 @@ async def test_scheduled_deep_agent_completion_gate_blocks_unverified_dependency
     assert result.status == "success"
     assert result.error is None
     assert "The scheduled step did not have enough verified evidence." not in (result.error or "")
+    from nullion.agent_turn.planning import _publish_task_result_context
+    assert context_bus.get("verified_research", group_id="group-report") is None
+    _publish_task_result_context(context_bus, task, result, agent_id="test")
     assert context_bus.get("verified_research", group_id="group-report") is not None
     assert "outcome_review_role" not in (getattr(result, "report_presentation", None) or {})
 
@@ -19623,6 +19645,9 @@ async def test_deep_agent_artifact_producer_publishes_typed_current_run_context(
 
     assert result.status == "success"
     assert result.artifacts == [str(report)]
+    from nullion.agent_turn.planning import _publish_task_result_context
+    assert context_bus.get("report_artifact", group_id="group-report") is None
+    _publish_task_result_context(context_bus, task, result, agent_id="test")
     published = context_bus.get("report_artifact", group_id="group-report")
     assert published["artifact_paths"] == [str(report)]
     assert published["artifacts"][0]["name"] == "current_report.html"
@@ -20167,16 +20192,16 @@ def test_durable_context_handoff_requires_parseable_structured_records(tmp_path:
     )
 
     assert not deep_agent_runner._tool_results_include_durable_data_handoff(
-        [ToolResult("empty", "file_write", "completed", {"path": str(empty_csv)})]
+        [ToolResult("empty", "file_write", "completed", {"path": str(empty_csv)})], roots=(tmp_path,)
     )
     assert not deep_agent_runner._tool_results_include_durable_data_handoff(
-        [ToolResult("summary", "file_write", "completed", {"path": str(summary_only_json)})]
+        [ToolResult("summary", "file_write", "completed", {"path": str(summary_only_json)})], roots=(tmp_path,)
     )
     assert deep_agent_runner._tool_results_include_durable_data_handoff(
-        [ToolResult("records", "file_write", "completed", {"path": str(real_csv)})]
+        [ToolResult("records", "file_write", "completed", {"path": str(real_csv)})], roots=(tmp_path,)
     )
     assert deep_agent_runner._tool_results_include_durable_data_handoff(
-        [ToolResult("text", "file_write", "completed", {"path": str(text_handoff)})]
+        [ToolResult("text", "file_write", "completed", {"path": str(text_handoff)})], roots=(tmp_path,)
     )
 
 
@@ -20315,6 +20340,28 @@ async def test_context_producer_ignores_empty_placeholder_file_and_persists_hand
     assert [record["title"] for record in payload["records"]] == ["Alpha", "Beta"]
 
 
+def _write_handoff_workbook(path: Path, rows: list[dict]) -> None:
+    from io import BytesIO
+
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as WorkbookImage
+    from PIL import Image
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Record"])
+    for index, row in enumerate(rows, start=1):
+        sheet.append([index])
+        if row.get("image_path"):
+            image = BytesIO()
+            Image.new("RGB", (24, 24), "navy").save(image, format="JPEG")
+            image.seek(0)
+            sheet.add_image(WorkbookImage(image), f"B{index + 1}")
+    workbook.save(path)
+    workbook.close()
+
+
 @pytest.mark.asyncio
 async def test_artifact_fallback_builds_spreadsheet_from_workspace_handoff_file(
     tmp_path: Path,
@@ -20324,7 +20371,7 @@ async def test_artifact_fallback_builds_spreadsheet_from_workspace_handoff_file(
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
-    handoff_path = tmp_path / "files" / "records_handoff.json"
+    handoff_path = deep_agent_runner.workspace_storage_roots_for_principal("telegram:123", create=False).files / "records_handoff.json"
     handoff_path.parent.mkdir(parents=True)
     handoff_path.write_text(
         json.dumps(
@@ -20361,13 +20408,7 @@ async def test_artifact_fallback_builds_spreadsheet_from_workspace_handoff_file(
             self.invocations.append(invocation)
             assert invocation.tool_name == "spreadsheet_create"
             output_path = Path(invocation.arguments["output_path"])
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            row_xml = "".join(
-                f'<row r="{index + 2}"><c r="A{index + 2}"><v>{index + 1}</v></c></row>'
-                for index, _row in enumerate(invocation.arguments["rows"])
-            )
-            with zipfile.ZipFile(output_path, "w") as workbook:
-                workbook.writestr("xl/worksheets/sheet1.xml", f"<worksheet><sheetData>{row_xml}</sheetData></worksheet>")
+            _write_handoff_workbook(output_path, invocation.arguments["rows"])
             return ToolResult(
                 invocation.invocation_id,
                 "spreadsheet_create",
@@ -20421,7 +20462,7 @@ async def test_artifact_fallback_prefers_complete_delimited_handoff_over_partial
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
-    files_dir = tmp_path / "files"
+    files_dir = deep_agent_runner.workspace_storage_roots_for_principal("telegram:123", create=False).files
     files_dir.mkdir(parents=True)
     partial_path = files_dir / "partial_handoff.json"
     complete_path = files_dir / "complete_handoff.csv"
@@ -20483,15 +20524,7 @@ async def test_artifact_fallback_prefers_complete_delimited_handoff_over_partial
             assert invocation.tool_name == "spreadsheet_create"
             assert all(str(row.get("image_path") or "").endswith(".jpg") for row in invocation.arguments["rows"])
             output_path = Path(invocation.arguments["output_path"])
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            row_xml = "".join(
-                f'<row r="{index + 2}"><c r="A{index + 2}"><v>{index + 1}</v></c></row>'
-                for index, _row in enumerate(invocation.arguments["rows"])
-            )
-            with zipfile.ZipFile(output_path, "w") as workbook:
-                workbook.writestr("xl/worksheets/sheet1.xml", f"<worksheet><sheetData>{row_xml}</sheetData></worksheet>")
-                for index in range(1, 4):
-                    workbook.writestr(f"xl/media/image{index}.jpg", b"\xff\xd8\xff\xe0" + b"0" * 1024)
+            _write_handoff_workbook(output_path, invocation.arguments["rows"])
             return ToolResult(
                 invocation.invocation_id,
                 "spreadsheet_create",
@@ -20553,7 +20586,7 @@ async def test_artifact_fallback_does_not_create_text_only_sheet_when_media_coll
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
-    files_dir = tmp_path / "files"
+    files_dir = deep_agent_runner.workspace_storage_roots_for_principal("telegram:123", create=False).files
     files_dir.mkdir(parents=True)
     handoff_path = files_dir / "asset_records.csv"
     handoff_path.write_text(
@@ -20624,7 +20657,7 @@ async def test_artifact_fallback_continues_when_some_structured_media_is_missing
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
-    files_dir = tmp_path / "files"
+    files_dir = deep_agent_runner.workspace_storage_roots_for_principal("telegram:123", create=False).files
     files_dir.mkdir(parents=True)
     handoff_path = files_dir / "asset_records.csv"
     handoff_path.write_text(
@@ -20675,15 +20708,7 @@ async def test_artifact_fallback_continues_when_some_structured_media_is_missing
             assert str(rows[1].get("image_path") or "").endswith("002.jpg")
             assert not rows[2].get("image_path")
             output_path = Path(invocation.arguments["output_path"])
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            row_xml = "".join(
-                f'<row r="{index + 2}"><c r="A{index + 2}"><v>{index + 1}</v></c></row>'
-                for index, _row in enumerate(rows)
-            )
-            with zipfile.ZipFile(output_path, "w") as workbook:
-                workbook.writestr("xl/worksheets/sheet1.xml", f"<worksheet><sheetData>{row_xml}</sheetData></worksheet>")
-                workbook.writestr("xl/media/image1.jpg", b"\xff\xd8\xff\xe0" + b"0" * 1024)
-                workbook.writestr("xl/media/image2.jpg", b"\xff\xd8\xff\xe0" + b"0" * 1024)
+            _write_handoff_workbook(output_path, invocation.arguments["rows"])
             return ToolResult(
                 invocation.invocation_id,
                 "spreadsheet_create",
@@ -20736,7 +20761,7 @@ async def test_artifact_fallback_collects_large_media_handoff_in_bounded_chunks(
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
-    files_dir = tmp_path / "files"
+    files_dir = deep_agent_runner.workspace_storage_roots_for_principal("telegram:123", create=False).files
     files_dir.mkdir(parents=True)
     handoff_path = files_dir / "asset_records.csv"
     rows = ["title,url,media_url,score"]
@@ -20779,15 +20804,7 @@ async def test_artifact_fallback_collects_large_media_handoff_in_bounded_chunks(
             assert len(sheet_rows) == 17
             assert all(str(row.get("image_path") or "").endswith(".jpg") for row in sheet_rows)
             output_path = Path(invocation.arguments["output_path"])
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            row_xml = "".join(
-                f'<row r="{index + 2}"><c r="A{index + 2}"><v>{index + 1}</v></c></row>'
-                for index, _row in enumerate(sheet_rows)
-            )
-            with zipfile.ZipFile(output_path, "w") as workbook:
-                workbook.writestr("xl/worksheets/sheet1.xml", f"<worksheet><sheetData>{row_xml}</sheetData></worksheet>")
-                for index, image_path in enumerate(image_paths.values(), start=1):
-                    workbook.writestr(f"xl/media/image{index}.jpg", image_path.read_bytes())
+            _write_handoff_workbook(output_path, invocation.arguments["rows"])
             return ToolResult(
                 invocation.invocation_id,
                 "spreadsheet_create",
@@ -20842,7 +20859,7 @@ async def test_deep_agent_prefers_structured_spreadsheet_context_before_model_lo
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
-    files_dir = tmp_path / "files"
+    files_dir = deep_agent_runner.workspace_storage_roots_for_principal("telegram:123", create=False).files
     files_dir.mkdir(parents=True)
     handoff_path = files_dir / "structured_records.json"
     handoff_path.write_text(
@@ -20873,6 +20890,7 @@ async def test_deep_agent_prefers_structured_spreadsheet_context_before_model_lo
                     {
                         "title": "Asset Alpha",
                         "url": "https://example.test/archive/assets/alpha",
+                        "canonical_url": "https://example.test/current/assets/alpha",
                         "image_url": "https://example.test/media/alpha.jpg?variant=1",
                         "source_fields": {"asset_code": "A-001-duplicate"},
                     },
@@ -20919,15 +20937,7 @@ async def test_deep_agent_prefers_structured_spreadsheet_context_before_model_lo
             assert [row["Title"] for row in rows] == ["Asset Alpha", "Asset Beta"]
             assert all(str(row.get("image_path") or "").endswith(".jpg") for row in rows)
             output_path = Path(invocation.arguments["output_path"])
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            row_xml = "".join(
-                f'<row r="{index + 2}"><c r="A{index + 2}"><v>{index + 1}</v></c></row>'
-                for index, _row in enumerate(rows)
-            )
-            with zipfile.ZipFile(output_path, "w") as workbook:
-                workbook.writestr("xl/worksheets/sheet1.xml", f"<worksheet><sheetData>{row_xml}</sheetData></worksheet>")
-                workbook.writestr("xl/media/image1.jpg", image_paths["https://example.test/media/alpha.jpg"].read_bytes())
-                workbook.writestr("xl/media/image2.jpg", image_paths["https://example.test/media/beta.jpg"].read_bytes())
+            _write_handoff_workbook(output_path, invocation.arguments["rows"])
             return ToolResult(
                 invocation.invocation_id,
                 "spreadsheet_create",
@@ -20985,7 +20995,10 @@ async def test_remote_spreadsheet_image_failure_retries_with_collected_local_ima
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
     image_path = tmp_path / "data" / "workspaces" / "telegram_123" / "artifacts" / "image-001.jpg"
     image_path.parent.mkdir(parents=True)
-    image_path.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 256)
+    from PIL import Image
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as SheetImage
+    Image.new("RGB", (12, 12)).save(image_path)
     output_path = tmp_path / "data" / "workspaces" / "telegram_123" / "artifacts" / "catalog.xlsx"
     remote_image_url = "https://example.com/images/001"
 
@@ -21007,7 +21020,11 @@ async def test_remote_spreadsheet_image_failure_retries_with_collected_local_ima
                 )
             if invocation.tool_name == "spreadsheet_create":
                 assert invocation.arguments["rows"][0]["image_path"] == str(image_path)
-                output_path.write_bytes(b"PK\x03\x04spreadsheet")
+                book = Workbook()
+                book.active.append(["Title"])
+                book.active.append(["Catalog item 001"])
+                book.active.add_image(SheetImage(image_path), "B2")
+                book.save(output_path)
                 return ToolResult(
                     invocation.invocation_id,
                     "spreadsheet_create",
@@ -21115,7 +21132,7 @@ async def test_deep_agent_unavailable_review_does_not_certify_fallback_workbook(
 
     monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
-    handoff_path = tmp_path / "files" / "timeout_handoff.json"
+    handoff_path = deep_agent_runner.workspace_storage_roots_for_principal("telegram:123", create=False).files / "timeout_handoff.json"
     handoff_path.parent.mkdir(parents=True)
     handoff_path.write_text(
         json.dumps(
@@ -21140,13 +21157,7 @@ async def test_deep_agent_unavailable_review_does_not_certify_fallback_workbook(
         def invoke(self, invocation: ToolInvocation):
             assert invocation.tool_name == "spreadsheet_create"
             output_path = Path(invocation.arguments["output_path"])
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            row_xml = "".join(
-                f'<row r="{index + 2}"><c r="A{index + 2}"><v>{index + 1}</v></c></row>'
-                for index, _row in enumerate(invocation.arguments["rows"])
-            )
-            with zipfile.ZipFile(output_path, "w") as workbook:
-                workbook.writestr("xl/worksheets/sheet1.xml", f"<worksheet><sheetData>{row_xml}</sheetData></worksheet>")
+            _write_handoff_workbook(output_path, invocation.arguments["rows"])
             return ToolResult(
                 invocation.invocation_id,
                 "spreadsheet_create",
@@ -21509,6 +21520,9 @@ async def test_artifact_verifier_allows_html_report_with_static_primary_content(
     )
 
     assert result.status == "success"
+    from nullion.agent_turn.planning import _publish_task_result_context
+    assert context_bus.get("report_artifact_verified", group_id="group-report") is None
+    _publish_task_result_context(context_bus, task, result, agent_id="test")
     verified_context = context_bus.get("report_artifact_verified", group_id="group-report")
     assert verified_context["output"] == f"Report verified: {report}"
     assert verified_context["workspace_file_paths"] == [str(report)]

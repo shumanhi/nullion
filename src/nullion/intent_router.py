@@ -77,8 +77,6 @@ class _TurnDispositionState(TypedDict, total=False):
 
 
 _URL_TERMS = ("http://", "https://", "www.")
-_NUMERIC_REPLY_RE = re.compile(r"^\s*(\d{1,2})\s*$")
-_NUMBERED_OPTION_RE = re.compile(r"^\s*(\d{1,2})[\.)]\s*(.*\S)?\s*$")
 _NUMBERED_CONTEXT_EXCERPT_MAX_CHARS = 700
 
 
@@ -93,59 +91,22 @@ def _words(normalized_text: str) -> list[str]:
     return normalized_text.split()
 
 
-def _previous_numbered_prompt_excerpt(previous_assistant_message: object) -> str:
-    excerpt_lines: list[str] = []
-    for raw_line in str(previous_assistant_message or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if _NUMBERED_OPTION_RE.match(line):
-            continue
-        excerpt_lines.append(line)
-        if len("\n".join(excerpt_lines)) >= _NUMBERED_CONTEXT_EXCERPT_MAX_CHARS:
-            break
-    excerpt = "\n".join(excerpt_lines).strip()
+def _matching_numbered_options(user_text: object, previous_assistant_message: object):
+    selected = str(user_text or "").strip()
+    if not selected.isdecimal() or len(selected) > 2:
+        return None, [], ""
+    from nullion.markdown_tables import markdown_numbered_groups
+
+    selected = str(int(selected))
+    groups, excerpt = markdown_numbered_groups(str(previous_assistant_message or ""))
     if len(excerpt) > _NUMBERED_CONTEXT_EXCERPT_MAX_CHARS:
         excerpt = excerpt[: _NUMBERED_CONTEXT_EXCERPT_MAX_CHARS - 1].rstrip() + "…"
-    return excerpt
-
-
-def _matching_numbered_options(
-    user_text: object,
-    previous_assistant_message: object,
-):
-    match = _NUMERIC_REPLY_RE.fullmatch(str(user_text or ""))
-    if not match:
-        return None, []
-    selected = match.group(1)
-    lines = str(previous_assistant_message or "").splitlines()
-    blocks: list[dict[str, list[str]]] = []
-    current_block: dict[str, list[str]] = {}
-    current_option: str | None = None
-    for line in lines:
-        option_match = _NUMBERED_OPTION_RE.match(line)
-        if option_match:
-            option_number = option_match.group(1)
-            if option_number == "1" and current_block:
-                blocks.append(current_block)
-                current_block = {}
-            current_option = option_number
-            current_block.setdefault(current_option, [])
-            first = (option_match.group(2) or "").strip()
-            if first:
-                current_block[current_option].append(first)
-            continue
-        if current_option is not None and line.strip():
-            current_block.setdefault(current_option, []).append(line.strip())
-    if current_block:
-        blocks.append(current_block)
-    matching_blocks = [block for block in blocks if selected in block and block.get(selected)]
-    return selected, matching_blocks
+    return selected, [group for group in groups if group.get(selected)], excerpt
 
 
 def has_unambiguous_numbered_selection(user_text: object, previous_assistant_message: object) -> bool:
     """Recognize only the rendered numbered UI structure, in any language."""
-    selected, blocks = _matching_numbered_options(user_text, previous_assistant_message)
+    selected, blocks, _ = _matching_numbered_options(user_text, previous_assistant_message)
     return selected is not None and len(blocks) == 1 and len(blocks[0]) >= 2
 
 
@@ -153,7 +114,7 @@ def _selected_numbered_option_context_from_message(
     user_text: object,
     previous_assistant_message: object,
 ) -> str | None:
-    selected, matching_blocks = _matching_numbered_options(user_text, previous_assistant_message)
+    selected, matching_blocks, prior_excerpt = _matching_numbered_options(user_text, previous_assistant_message)
     if selected is None:
         return None
     if len(matching_blocks) > 1:
@@ -162,15 +123,9 @@ def _selected_numbered_option_context_from_message(
             "but the immediately previous assistant response contained multiple numbered option groups "
             f"with option {selected}. Ask which group they meant before acting."
         )
-    selected_lines: list[str] = []
-    for block in reversed(matching_blocks):
-        selected_lines = block.get(selected, [])
-        if selected_lines:
-            break
-    if not selected_lines:
+    if not matching_blocks:
         return None
-    body = "\n".join(selected_lines)
-    prior_excerpt = _previous_numbered_prompt_excerpt(previous_assistant_message)
+    body = "\n".join(matching_blocks[0][selected])
     prior_context = f"\nPrevious assistant context:\n{prior_excerpt}" if prior_excerpt else ""
     return (
         f"Structured numbered-option selection: the user replied with option {selected} "
@@ -202,10 +157,6 @@ def _intent_signals(normalized_text: str) -> IntentSignals:
         artifact_targets=(),
         has_url=any(term in normalized_text for term in _URL_TERMS) or any("." in word for word in word_set),
     )
-
-
-def _has_social_open_prefix(normalized_text: str) -> bool:
-    return False
 
 
 def _is_referential_follow_up(normalized_text: str) -> bool:
@@ -500,10 +451,6 @@ def classify_turn_disposition_with_reason(
     )
 
 
-def split_compound_intent(text: str) -> list[str]:
-    return [text]
-
-
 __all__ = [
     "ConversationTurnDisposition",
     "ConversationTurnDispositionDecision",
@@ -514,5 +461,4 @@ __all__ = [
     "classify_turn_disposition",
     "classify_turn_disposition_with_reason",
     "selected_numbered_option_context",
-    "split_compound_intent",
 ]

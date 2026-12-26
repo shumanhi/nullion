@@ -22,6 +22,12 @@ def terminal_runtime(tmp_path, monkeypatch, *, backend=None):
     return runtime, registry, workspace
 
 
+def product_invoke(runtime, registry, invocation):
+    """The app's own route. It adds the network setting that the approval covers."""
+    from nullion.runtime import invoke_tool_with_boundary_policy
+    return invoke_tool_with_boundary_policy(runtime.store, invocation, registry=registry)
+
+
 def allow_selected_file(runtime, path):
     """Model an existing exact filesystem grant, separate from delete review."""
     from datetime import UTC, datetime
@@ -38,7 +44,7 @@ def test_discard_redirection_is_not_a_delete_target_and_exact_review_resumes(tmp
     from nullion.approval_display import approval_display_from_request
     from nullion.policy import BoundaryKind
     from nullion.tool_boundaries import extract_boundary_facts
-    from nullion.tools import ToolExecutor, ToolInvocation
+    from nullion.tools import ToolInvocation
     from nullion.web_app import create_app
     runtime, registry, workspace = terminal_runtime(tmp_path, monkeypatch)
     selected = workspace/'選択したキャッシュ.txt'
@@ -49,7 +55,7 @@ def test_discard_redirection_is_not_a_delete_target_and_exact_review_resumes(tmp
     facts = extract_boundary_facts(invocation)
     deletes = [fact.target for fact in facts if fact.kind is BoundaryKind.FILESYSTEM_ACCESS and fact.operation=='delete']
     assert deletes == [str(selected)]
-    blocked = ToolExecutor(store=runtime.store, registry=registry).invoke(invocation)
+    blocked = product_invoke(runtime, registry, invocation)
     assert blocked.output['reason']=='terminal_destructive_action_confirmation_required'
     aid = blocked.output['approval_id']
     review = runtime.store.get_approval_request(aid)
@@ -243,7 +249,7 @@ def test_explicit_operands_still_require_delete_review_without_execution(tmp_pat
 @pytest.mark.parametrize('prompt', ['Clean the selected disposable cache.', '選択した一時キャッシュを削除してください。'])
 def test_unresolved_delete_requires_literal_repair_before_approval_or_execution(tmp_path, monkeypatch, prompt):
     from fastapi.testclient import TestClient
-    from nullion.tools import ToolExecutor, ToolInvocation, SubprocessTerminalExecutorBackend
+    from nullion.tools import ToolInvocation, SubprocessTerminalExecutorBackend
     from nullion.web_app import create_app
     class ObservedBackend(SubprocessTerminalExecutorBackend):
         def __init__(self):
@@ -260,8 +266,7 @@ def test_unresolved_delete_requires_literal_repair_before_approval_or_execution(
     expression = '$(printf %s '+shlex.quote(str(cache))+')'
     dynamic_command = 'rm -rf "'+expression+'"/* 2>/dev/null || true'
     context = {'conversation_id':'web:review','user_message':prompt}
-    executor = ToolExecutor(store=runtime.store,registry=registry)
-    refused = executor.invoke(ToolInvocation('dynamic','terminal_exec','web:review',
+    refused = product_invoke(runtime, registry, ToolInvocation('dynamic','terminal_exec','web:review',
         {'command':dynamic_command},capsule_id='selected-cleanup',flow_context=context))
     assert refused.status in {'denied','failed'}
     assert refused.output['executed'] is False
@@ -274,7 +279,7 @@ def test_unresolved_delete_requires_literal_repair_before_approval_or_execution(
     assert selected.read_text()=='disposable selected bytes'
     allow_selected_file(runtime, selected)
     resolved_command = f'rm -f -- {shlex.quote(str(selected))} 2>/dev/null || true'
-    reviewed = executor.invoke(ToolInvocation('resolved','terminal_exec','web:review',
+    reviewed = product_invoke(runtime, registry, ToolInvocation('resolved','terminal_exec','web:review',
         {'command':resolved_command},capsule_id='selected-cleanup',flow_context=context))
     assert reviewed.status=='denied' and reviewed.output['reason']=='terminal_destructive_action_confirmation_required'
     aid = reviewed.output['approval_id']

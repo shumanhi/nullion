@@ -19,7 +19,6 @@ def test_telegram_post_run_graph_splits_supplemental_card_and_contracts_media(mo
     artifact = tmp_path / "result.custom"
     artifact.write_text("artifact", encoding="utf-8")
     supplemental_card = SimpleNamespace(text="Doctor card", supplemental=True)
-    suggestion_markup = object()
 
     monkeypatch.setattr("nullion.messaging_adapters.media_candidate_paths_from_text", lambda text: [artifact])
 
@@ -27,7 +26,6 @@ def test_telegram_post_run_graph_splits_supplemental_card_and_contracts_media(mo
         text_for_ack="whatever the user says",
         reply=f"Done.\nMEDIA:{artifact}",
         decision_card=supplemental_card,
-        suggestion_markup=suggestion_markup,
         stream_final_reply=True,
         streaming_mode="stream",
         final_only_streaming_mode="final",
@@ -35,7 +33,6 @@ def test_telegram_post_run_graph_splits_supplemental_card_and_contracts_media(mo
 
     assert plan.primary_card is None
     assert plan.supplemental_card is supplemental_card
-    assert plan.additional_markup is suggestion_markup
     assert plan.streaming_mode == "stream"
     assert plan.delivery_contract.requires_attachment_delivery
     assert plan.delivery_contract.source == "media_directive"
@@ -50,7 +47,6 @@ def test_telegram_post_run_graph_contracts_structured_artifact_paths(tmp_path) -
         reply="Done — attached the requested XLSX.",
         artifact_paths=(str(artifact),),
         decision_card=None,
-        suggestion_markup=None,
         stream_final_reply=True,
         streaming_mode="stream",
         final_only_streaming_mode="final",
@@ -62,14 +58,12 @@ def test_telegram_post_run_graph_contracts_structured_artifact_paths(tmp_path) -
 
 def test_telegram_post_run_graph_prefers_primary_card_and_final_streaming() -> None:
     primary_card = SimpleNamespace(text="Approval", supplemental=False)
-    suggestion_markup = object()
 
     plan = plan_telegram_post_run_delivery(
         text_for_ack="/chat hi",
         reply="Plain reply",
         inbound_attachments=({"path": "/tmp/upload.bin", "name": "upload.bin"},),
         decision_card=primary_card,
-        suggestion_markup=suggestion_markup,
         stream_final_reply=False,
         streaming_mode="stream",
         final_only_streaming_mode="final",
@@ -77,7 +71,6 @@ def test_telegram_post_run_graph_prefers_primary_card_and_final_streaming() -> N
 
     assert plan.primary_card is primary_card
     assert plan.supplemental_card is None
-    assert plan.additional_markup is None
     assert plan.streaming_mode == "final"
     assert not plan.delivery_contract.requires_attachment_delivery
 
@@ -88,7 +81,6 @@ def test_telegram_post_run_graph_does_not_contract_plain_paths_from_attachment_t
         reply="I reviewed the uploaded image at /tmp/nullion-upload/chart.png and summarized it here.",
         inbound_attachments=({"path": "/tmp/nullion-upload/chart.png", "name": "chart.png"},),
         decision_card=None,
-        suggestion_markup=None,
         stream_final_reply=True,
         streaming_mode="stream",
         final_only_streaming_mode="final",
@@ -103,7 +95,6 @@ def test_telegram_post_run_graph_ignores_text_only_file_verbs() -> None:
         text_for_ack="send me this as a text file",
         reply="Here is the summary in chat.",
         decision_card=None,
-        suggestion_markup=None,
         stream_final_reply=True,
         streaming_mode="stream",
         final_only_streaming_mode="final",
@@ -144,7 +135,6 @@ def test_telegram_post_run_graph_uses_runtime_task_frame_contract() -> None:
         runtime=SimpleNamespace(store=Store()),
         conversation_id="telegram:123",
         decision_card=None,
-        suggestion_markup=None,
         stream_final_reply=True,
         streaming_mode="stream",
         final_only_streaming_mode="final",
@@ -160,7 +150,6 @@ def test_telegram_post_run_graph_does_not_require_attachment_for_reply_path_text
         text_for_ack="Please send the report as .pdf",
         reply="PDF file: artifacts/hantavirus_news_report.pdf",
         decision_card=None,
-        suggestion_markup=None,
         stream_final_reply=True,
         streaming_mode="stream",
         final_only_streaming_mode="final",

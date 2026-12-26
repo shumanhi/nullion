@@ -26,7 +26,6 @@ from nullion.intent_router import (
     classify_intent,
     classify_turn_disposition,
     classify_turn_disposition_with_reason,
-    split_compound_intent,
 )
 from nullion.live_information import (
     LiveInformationResolution,
@@ -94,9 +93,6 @@ def test_intent_classification_turn_disposition_and_compound_split() -> None:
         True,
         ambiguity_classifier=lambda text, ctx: (_ for _ in ()).throw(RuntimeError()),
     ).reason == "ambiguity_classifier_error"
-
-    assert split_compound_intent("fetch the page and then summarize the page") == ["fetch the page and then summarize the page"]
-    assert split_compound_intent("hello and then summarize") == ["hello and then summarize"]
 
 
 def test_task_planner_builds_single_parallel_and_sequential_missions() -> None:

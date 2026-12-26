@@ -1,10 +1,10 @@
 """Primary reminder writes are atomic, bounded and safe beside stale snapshots."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import sqlite3
-import threading
 
 import pytest
 
@@ -141,18 +141,17 @@ def test_rescheduled_reminder_cannot_fire_from_a_stale_due_list(tmp_path, monkey
 
 
 def test_native_write_does_not_wait_for_a_snapshot_encoding_lock(tmp_path, monkeypatch):
-    from nullion.runtime_persistence import _runtime_store_file_lock
+    from nullion.runtime_persistence import _runtime_store_file_lock, read_runtime_reminders
     runtime = runtime_for(tmp_path, monkeypatch)
-    started, release = threading.Event(), threading.Event()
-    def snapshot():
+    with ThreadPoolExecutor(max_workers=1) as worker:
         with runtime._checkpoint_lock, _runtime_store_file_lock(runtime.checkpoint_path):
-            started.set(); assert release.wait(5)
-    worker = threading.Thread(target=snapshot); worker.start(); assert started.wait(2)
-    try:
-        task = runtime.schedule_reminder(chat_id='web:fixture', text='No history wait', due_at=datetime.now(UTC))
-        assert not release.is_set() and load_runtime_store(runtime.checkpoint_path).get_reminder(task.task_id)
-    finally:
-        release.set(); worker.join(2)
+            write = worker.submit(runtime.schedule_reminder, chat_id='web:fixture',
+                                  text='No history wait', due_at=datetime.now(UTC))
+            task = write.result(timeout=5)
+            reminders, tasks, _ = read_runtime_reminders(runtime.checkpoint_path)
+            assert task.task_id in reminders and tasks[task.task_id] == task
+    # A full reload can take the snapshot lock to migrate legacy memory.
+    assert load_runtime_store(runtime.checkpoint_path).get_reminder(task.task_id)
 
 
 @pytest.mark.parametrize('surface', ['operator', 'telegram_button'])

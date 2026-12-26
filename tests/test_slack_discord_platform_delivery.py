@@ -35,6 +35,14 @@ def test_slack_formatter_preserves_native_quote_blocks():
     assert formatted == "Body:\n> A puppy wakes\n> With bright eyes"
 
 
+def test_slack_formatter_preserves_parenthesized_link_and_code():
+    formatted = _format_slack_reply(
+        "[案内](https://example.test/(shop)/)\n\n```\n[例](https://example.test/example)\n```"
+    )
+    assert "<https://example.test/(shop)/|案内>" in formatted
+    assert "```\n[例](https://example.test/example)\n```" in formatted
+
+
 def test_slack_formatter_normalizes_quote_fenced_code_blocks():
     formatted = _format_slack_reply("'''svg\n<svg></svg>\n'''")
 
@@ -117,7 +125,7 @@ async def test_slack_message_uses_dispatch_model_and_sends_plain_reply(monkeypat
     monkeypatch.setattr(
         slack_app,
         "handle_messaging_ingress_result",
-        lambda service, ingress: SimpleNamespace(reply="Plain Slack reply", delivery_contract=None),
+        lambda service, ingress, **kwargs: SimpleNamespace(reply="Plain Slack reply", delivery_contract=None),
     )
 
     service = SimpleNamespace(model_client=object())
@@ -135,7 +143,7 @@ async def test_slack_message_uses_dispatch_model_and_sends_plain_reply(monkeypat
     )
 
     assert sent == ["Plain Slack reply"]
-    assert tracker.calls[0][0] == "slack:U1"
+    assert tracker.calls[0][0] == "slack:C1:user:U1"
     assert tracker.calls[0][1] == "非英語の依頼"
     assert tracker.calls[0][2]["model_client"] is service.model_client
     assert tracker.registration.waited
@@ -219,7 +227,7 @@ async def test_slack_message_forwards_dispatch_decision_to_runtime_bridge(monkey
     async def no_attachments(*args, **kwargs):
         return []
 
-    def fake_handle_result(service, ingress, *, turn_dispatch_decision=None):
+    def fake_handle_result(service, ingress, *, turn_dispatch_decision=None, **kwargs):
         captured.append(turn_dispatch_decision)
         return SimpleNamespace(reply="Plain Slack reply", delivery_contract=None)
 
@@ -253,7 +261,7 @@ async def test_slack_message_does_not_emit_working_ack_from_tool_activity(monkey
         return []
 
     def fake_handle_result(service, ingress, *, activity_callback=None, **kwargs):
-        assert ingress.operator_chat_id == "slack:U1"
+        assert ingress.operator_chat_id == "slack:C1:user:U1"
         assert kwargs["turn_dispatch_decision"] is tracker.registration.decision
         activity_callback({"id": "tool-email_search", "tool_name": "email_search"})
         return SimpleNamespace(reply="Email summary", delivery_contract=None)
@@ -294,7 +302,7 @@ async def test_slack_message_suppresses_delivery_when_active_turn_was_revised(mo
     monkeypatch.setattr(
         slack_app,
         "handle_messaging_ingress_result",
-        lambda service, ingress: SimpleNamespace(reply="Stale active turn reply", delivery_contract=None),
+        lambda service, ingress, **kwargs: SimpleNamespace(reply="Stale active turn reply", delivery_contract=None),
     )
 
     service = SimpleNamespace(model_client=object())
@@ -324,7 +332,7 @@ async def test_discord_message_forwards_dispatch_decision_to_runtime_bridge(monk
     async def no_attachments(*args, **kwargs):
         return []
 
-    def fake_handle_result(service, ingress, *, turn_dispatch_decision=None):
+    def fake_handle_result(service, ingress, *, turn_dispatch_decision=None, **kwargs):
         captured.append(turn_dispatch_decision)
         return SimpleNamespace(reply="Plain Discord reply", delivery_contract=None)
 
@@ -361,7 +369,7 @@ async def test_discord_message_does_not_emit_working_ack_from_tool_activity(monk
         return []
 
     def fake_handle_result(service, ingress, *, activity_callback=None, **kwargs):
-        assert ingress.operator_chat_id == "discord:D1"
+        assert ingress.operator_chat_id == "discord:DCHAN:user:D1"
         assert kwargs["turn_dispatch_decision"] is tracker.registration.decision
         activity_callback({"id": "tool-email_read", "tool_name": "email_read"})
         return SimpleNamespace(reply="Full email body summary", delivery_contract=None)

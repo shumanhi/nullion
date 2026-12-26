@@ -19,7 +19,7 @@ def test_recent_filename_lookup_stays_read_only_without_a_new_scope_round(tmp_pa
     from nullion.tools import ToolRegistry,ToolSpec,ToolRiskLevel,ToolSideEffectClass,_build_file_search_handler,_build_file_write_handler
     from nullion.web_app import create_app
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate,text,call
-    from tests.workflow_provider_protocol import workflow_provider_reply
+    from tests.workflow_provider_protocol import turn_relationship_reply, workflow_provider_reply
     runtime=isolate(tmp_path,monkeypatch);monkeypatch.setenv('NULLION_CODE_MODE',mode)
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule('files',GLOBAL_PERMISSION_PRINCIPAL,
         BoundaryKind.FILESYSTEM_ACCESS,PolicyMode.ALLOW,str(tmp_path)+'/*','fixture',datetime.now(UTC)))
@@ -35,6 +35,7 @@ def test_recent_filename_lookup_stays_read_only_without_a_new_scope_round(tmp_pa
         def create(self,**kw):
             protocol=workflow_provider_reply(kw,completion=True)
             if protocol is not None:return protocol
+            if relation := turn_relationship_reply(kw, 'follow_up'):return relation
             if 'select_attachment_format' in {r['name'] for r in kw.get('tools',[])}:
                 return call('select_attachment_format',{'extension':None,'confidence':1})
             if not kw.get('tools'):return text('{}')

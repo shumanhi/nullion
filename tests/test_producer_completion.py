@@ -152,7 +152,7 @@ def test_explicit_source_delivery_uses_native_format_when_scope_omits_extension(
 
 
 def test_current_readonly_scope_supersedes_stale_delivery_hint():
-    from nullion.agent_orchestrator import _turn_has_artifact_delivery_contract, _required_attachment_extensions_from_turn_state
+    from nullion.agent_turn.artifacts import _turn_has_artifact_delivery_contract, _required_attachment_extensions_from_turn_state
     state={'tool_registry':SimpleNamespace(_evidence=SimpleNamespace(requested_extensions=('.pdf',))),
         'tool_flow_context':{'requires_artifact_delivery':True,'artifact_extensions':['.pdf']},
         'tool_results':[ToolResult('scope','request_tool_scope','completed',{
@@ -196,7 +196,7 @@ def test_authored_findings_survive_a_native_missing_attachment(reply):
 
 
 def test_approval_serialization_retains_native_metadata_without_review_verdicts():
-    from nullion.agent_orchestrator import _serialize_pending_tool_calls
+    from nullion.agent_turn.state import _serialize_pending_tool_calls
     from nullion.scheduled_budget import restore_result
     native={'_native_artifact_media':{'version':1,'extension':'.pdf','required':True}}
     row=ToolResult('read','record_read','failed',{'value':37},

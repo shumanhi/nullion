@@ -124,15 +124,18 @@ def test_stopped_cron_preserves_diagnostics_without_repairing_or_reporting_failu
 
 
 class DeleteCandidateClient:
-    def __init__(self, target_id, request, authorized):
+    def __init__(self, target_id, request, authorized, *, use_code_mode=False):
         self.target_id, self.request, self.authorized = target_id, request, authorized
+        self.use_code_mode = use_code_mode
         self.calls = []
+        self.authorization_calls = 0
 
     def create(self, **kwargs):
         protocol_reply = workflow_provider_reply(kwargs, completion=True)
         if protocol_reply is not None: return protocol_reply
         self.calls.append(kwargs)
         if not kwargs.get("tools"):
+            self.authorization_calls += 1
             payload = json.loads(kwargs["messages"][0]["content"][0]["text"])
             assert payload["candidate_action"] == "delete_cron"
             assert payload["user_request"] == self.request
@@ -140,9 +143,15 @@ class DeleteCandidateClient:
             return text_response(json.dumps({"authorized": self.authorized, "target_id": self.target_id,
                                              "user_evidence": self.request}))
         if len(self.calls) == 1:
+            arguments = {"id": self.target_id}
+            name = "delete_cron"
+            if self.use_code_mode:
+                assert "code_mode" in {tool["name"] for tool in kwargs["tools"]}
+                arguments = {"tool_names": [name], "code": f"call_tool({name!r}, {arguments!r})"}
+                name = "code_mode"
             return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "delete-candidate",
-                    "name": "delete_cron", "input": {"id": self.target_id}}]}
-        return text_response("削除せずに修正を続けます。")
+                    "name": name, "input": arguments}]}
+        return text_response("対象のタスクを削除しました。" if self.authorized else "削除せずに修正を続けます。")
 
 
 @pytest.mark.parametrize("user_prompt", ["The cron still produced the same html", "同じHTMLが出ました"])
@@ -184,6 +193,76 @@ def test_intentional_delete_has_named_approval_and_keeps_job_pending(tmp_path, m
     assert job.name in card and job.id in card
     assert "stops all future scheduled runs" in card
     assert crons.get_cron(job.id) is not None
+
+
+@pytest.mark.parametrize(("decision_mode", "use_code_mode", "revoke_exact_grant", "authorization_calls"), [
+    ("once", False, False, 1), ("always", False, False, 2),
+    ("once", True, False, 1), ("once", True, True, 1), ("legacy_exact", True, False, 1),
+])
+def test_delete_resume_only_reuses_exact_approval_intent(tmp_path, monkeypatch,
+        decision_mode, use_code_mode, revoke_exact_grant, authorization_calls):
+    from dataclasses import replace
+    import sqlite3
+    from nullion import crons
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.approvals import create_permission_grant
+
+    runtime, registry = runtime_and_registry(tmp_path, monkeypatch)
+    job = crons.add_cron("対象のタスク", "0 12 * * *", "価格を表示")
+    unrelated = crons.add_cron("別のタスク", "0 15 * * *", "結果を表示")
+    request = "対象のタスクを完全に削除してください。"
+    monkeypatch.setenv("NULLION_CODE_MODE", "on" if use_code_mode else "off")
+
+    client = DeleteCandidateClient(job.id, request, True, use_code_mode=use_code_mode)
+    runner = AgentOrchestrator(model_client=client)
+    principal = "telegram_chat"
+    options = {
+        "conversation_id": "telegram:123",
+        "principal_id": principal,
+        "user_message": request,
+        "tool_registry": registry,
+        "policy_store": runtime.store,
+        "approval_store": runtime.store,
+        "max_iterations": 3,
+    }
+    first = runner.run_turn(**options, conversation_history=[])
+    assert first.suspended_for_approval
+    suspended = runtime.store.get_suspended_turn(first.approval_id)
+    assert crons.get_cron(job.id) is not None
+
+    if decision_mode == "legacy_exact":
+        approval = runtime.store.get_approval_request(first.approval_id)
+        runtime.store.add_approval_request(replace(approval, context={
+            **approval.context, "tool_permission_scope": "exact_invocation",
+        }))
+    runtime.approve_approval_request(first.approval_id, principal_id=principal,
+        permissions=["tool:delete_cron"], decision_mode="always" if decision_mode == "legacy_exact" else decision_mode)
+    if revoke_exact_grant:
+        grant = next(grant for grant in runtime.store.list_permission_grants() if grant.approval_id == first.approval_id)
+        runtime.revoke_permission_grant(grant.grant_id)
+        runtime.store.add_permission_grant(create_permission_grant(
+            approval_id="standing-fixture", principal_id=principal,
+            permission="tool:delete_cron", granted_by="fixture"))
+    final = runner.resume_turn(**options, messages_snapshot=suspended.messages_snapshot,
+        suspended_tool_calls=suspended.pending_tool_calls, previous_result=first)
+
+    assert client.authorization_calls == authorization_calls
+    assert crons.get_cron(unrelated.id) is not None
+    if revoke_exact_grant:
+        assert crons.get_cron(job.id) is not None
+        assert any(result.tool_name == "delete_cron" and
+                   result.output.get("reason") == "approval_no_longer_active" for result in final.tool_results)
+        return
+    receipts = [result.output["action_receipt"] for result in final.tool_results
+                if result.tool_name == "delete_cron" and result.status == "completed"]
+    assert [receipt["object_id"] for receipt in receipts] == [job.id]
+    assert final.final_text and "対象のタスク" in final.final_text
+    assert crons.get_cron(job.id) is None
+    if decision_mode != "always":
+        with sqlite3.connect(runtime.checkpoint_path) as conn:
+            claim = conn.execute("SELECT approval_id FROM approval_resume_claims WHERE approval_id = ?",
+                ("tool-use:" + first.approval_id,)).fetchone()
+        assert claim is not None
 
 
 def test_plain_turn_latency_with_scheduler_installed_avoids_delete_classifier(tmp_path, monkeypatch):
@@ -486,7 +565,8 @@ def test_scheduled_run_continues_after_failed_search_and_browser_discovery(tmp_p
 
 @pytest.mark.parametrize('task', ['Read relevant messages, check calendar duplicates, and report obligations with uncertainty.', '関連メールを読み、カレンダーの重複を確認し、義務と不確実性を報告。'])
 @pytest.mark.parametrize('complete_report', [True, False])
-def test_email_triage_recovers_mixed_source_refs_and_delivers_report(tmp_path, monkeypatch, task, complete_report):
+@pytest.mark.parametrize('connector_draft', [False, True, 'action', 'batch', 'batch_body', 'batch_id'])
+def test_email_triage_recovers_mixed_source_refs_and_delivers_report(tmp_path, monkeypatch, task, complete_report, connector_draft):
     from types import SimpleNamespace
     import asyncio
     from datetime import UTC, datetime
@@ -507,13 +587,40 @@ def test_email_triage_recovers_mixed_source_refs_and_delivers_report(tmp_path, m
             'from':'billing@example.com','date':'2026-10-10','body':'The membership renews on November 7, 2026 for $35. Other account instructions are unchanged. Please review your membership preferences on the authenticated account page before the renewal date.'}}),
         'calendar_list':('completed',{'results':[{'id':'event-1','summary':'Membership renewal','start':{'date':'2026-11-07'}}],'result_count':1}),
     }
+    batch = connector_draft in ("batch", "batch_body", "batch_id")
+    leak = connector_draft in ("batch_body", "batch_id")
+    if batch:
+        data = responses.pop("email_read")[1]
+        data["evidence_scope"] = {"kind": "email_message"}
+        data["message"]["id"] = data["id"] = "threadreceipt927_10429"
+        responses["email_read"] = ("failed", {"result_kind": "email_message_batch",
+            "complete": False, "requested_messages": 2, "completed_messages": 1, "messages": [
+                {"id": "message-0", "status": "failed", "output": {"message": {"body": "never displayed"}}},
+                {"id": data["id"], "status": "completed", "output": data},
+            ]})
+    action = connector_draft == "action"
+    summary = "Reminder created for November 7, 2026."
+    if action:
+        responses["calendar_list"] = ("completed", {"results": [
+            {"id": "other", "summary": "Office visit", "start": {"date": "2026-11-06"}},
+        ], "result_count": 1})
+        responses["calendar_create"] = ("completed", {"action_receipt": {
+            "type": "action_receipt", "action": "created", "object_type": "calendar_event",
+            "object_id": "created-once", "summary": summary,
+        }})
     for name,(status,output) in responses.items():
         def handler(invocation,status=status,output=output):
             invoked.append(invocation.tool_name)
             return ToolResult(invocation.invocation_id,invocation.tool_name,status,output)
+        write = name == "calendar_create"
         registry.register(ToolSpec(name=name,description='External account provider',risk_level=ToolRiskLevel.LOW,
-            side_effect_class=ToolSideEffectClass.READ,requires_approval=False,timeout_seconds=2),handler)
+            side_effect_class=ToolSideEffectClass.WRITE if write else ToolSideEffectClass.READ,
+            replay_safe_after_completion=write, requires_approval=False,timeout_seconds=2),handler)
     report='**Email deadline triage**\n\n• Membership renewal: November 7, 2026, $35. Already on calendar; no duplicate created.\n\n**Coverage:** One email search timed out. Findings above were checked, but the scan is incomplete.'
+    if action:
+        report = report.replace("Already on calendar; no duplicate created.", summary)
+    elif leak:
+        report += "\n" + data["message"]["body" if connector_draft == "batch_body" else "id"]
     class Client:
         step=0
         def create(self,**kwargs):
@@ -524,17 +631,32 @@ def test_email_triage_recovers_mixed_source_refs_and_delivers_report(tmp_path, m
                 evidence=json.loads(prompt.split('Verified compact tool evidence from this run:\n')[1].split('\n\n')[0])
                 assert {'email_search','email_read','calendar_list'} <= {r.get('tool_name') for r in evidence},evidence
                 refs=[r['evidence_id'] for r in evidence]
+                if batch:
+                    record = next(row for row in evidence if row["tool_name"] == "email_read")
+                    assert record["status"] == "failed" and record["completed_children"]
+                    message, = record["items"]
+                    assert message["source_pointer"] == "/messages/1/output/message"
+                    assert "November 7" in message["evidence_excerpt"] and "never displayed" not in prompt
+                    refs = [record["evidence_id"], next(row["evidence_id"] for row in evidence
+                                                      if row["tool_name"] == "calendar_list")]
                 repairs.append(refs)
+                if action and not complete_report:
+                    from nullion.model_clients import ModelClientTimeoutError
+                    raise ModelClientTimeoutError('Writer timeout after the calendar receipt')
                 if not complete_report:
                     return text_response('{"requirements_satisfied":')
                 return text_response(json.dumps({'requirements_satisfied':complete_report,'source_state':'available','evidence_refs':refs,'report':report}))
             self.step+=1
-            if self.step <= 3:
-                name=['email_search','email_read','calendar_list'][self.step-1]
+            if self.step <= len(responses):
+                name=list(responses)[self.step-1]
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':str(self.step),'name':name,
-                    'input':{'query':'recent dated obligations','id':'message-1','start':'2026-11-06','end':'2026-11-08'}}]}
+                    'input':{'query':'recent dated obligations','id':'message-1','start':'2026-11-06','end':'2026-11-08',
+                             **({'summary': 'Membership renewal'} if name == 'calendar_create' else {})}}]}
+            if connector_draft:
+                return text_response('1件の予定\n• Office visit' if action else 'Found 1 event\n• Membership renewal')
             raise TimeoutError('External model interruption after completed account reads')
-    client=Client(); job=SimpleNamespace(id='email-triage',name='Email deadline triage',task=task,artifact_delivery_options={})
+    client=Client(); job=SimpleNamespace(id='email-triage',name='Email deadline triage',task=task,
+        artifact_delivery_options={'alert_delivery_mode': 'report_each_run'})
     class Message:
         chat=SimpleNamespace(id=123);message_id=702
         async def reply_text(self,text,**kwargs):wire.append((text,kwargs))
@@ -550,10 +672,27 @@ def test_email_triage_recovers_mixed_source_refs_and_delivers_report(tmp_path, m
         record_chat_turn=lambda j,c,ch,target,t:record_cron_delivery_chat_turn(runtime.store,j,conversation_id=c,
             delivery_channel=ch,delivery_target=target,delivered_text=t))
     outcome=run_cron_delivery_workflow(job,label='Scheduled task',callbacks=callbacks)
-    assert invoked==['email_search','email_read','calendar_list'],[(r.tool_name,r.output) for r in outcome['tool_results']]
+    assert invoked == list(responses), [(r.tool_name,r.status) for r in outcome['tool_results']]
     assert outcome['cron_delivery_status']=='sent',outcome
-    assert outcome['response_fulfilled'] is complete_report,outcome
-    # Invalid writer output delivers a failure notice, not a partial report.
+    assert outcome['response_fulfilled'] is (complete_report and not batch),outcome
+    if batch:
+        assert all("threadreceipt927_10429" not in text and "Please review your membership preferences" not in text
+                   and "never displayed" not in text for text, _ in wire)
+        if complete_report and not leak:
+            assert any("November 7" in text and "scan is incomplete" in text for text, _ in wire)
+            assert outcome.get("cron_report_partial")
+        assert not outcome.get("cron_completion_continuations")
+        return
+    if action:
+        delivered, = wire
+        assert delivered[0].count(summary) == 1 and "Office visit" not in delivered[0]
+        assert "Please review your membership preferences" not in delivered[0]
+        assert "billing@example.com" not in delivered[0]
+        if not complete_report:
+            assert outcome['cron_report_partial'] and 1 <= len(repairs) <= 2
+            assert not outcome.get('cron_completion_continuations')
+            return
+    # In the absence of any safe findings do not reconstruct a private message.
     assert not outcome.get('cron_report_partial'),outcome
     assert len(repairs)==(1 if complete_report else 2)
     if not complete_report:
@@ -867,7 +1006,7 @@ def test_batch_report_review_receives_hydrated_records_and_late_check(tmp_path, 
             if 'semantic completion reviewer' in kw.get('system',''):
                 packet = json.loads(kw['messages'][0]['content'][0]['text'])
                 records = [row for row in packet['tool_evidence'] if row['tool_name']=='record_read']
-                from nullion.agent_orchestrator import _completion_review_request_timeout
+                from nullion.agent_turn.reports import _completion_review_request_timeout
                 budget = _completion_review_request_timeout(kw['max_tokens'],
                     request_chars=len(json.dumps(packet,ensure_ascii=False)))
                 # The common deadline includes local request preparation;
@@ -899,3 +1038,235 @@ def test_batch_report_review_receives_hydrated_records_and_late_check(tmp_path, 
     from nullion.runtime_persistence import load_runtime_store
     persisted=load_runtime_store(runtime.checkpoint_path).list_conversation_events('web:batch')
     assert any(row['event_type']=='conversation.cron_run' and row['response_fulfilled'] for row in persisted)
+
+
+def test_scheduled_code_mode_follows_native_page_before_compact_report(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.cron_delivery import run_single_agent_cron_turn
+    from nullion.crons import CronJob
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.workflow_reasoning import cursor_page_evidence
+
+    runtime, _ = runtime_and_registry(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    registry = ToolRegistry()
+    checked = []
+
+    def search(invocation):
+        token = invocation.arguments.get('page_token')
+        checked.append(token)
+        next_token = 'next-exact-page' if token is None else None
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {
+            'result_count': 1, 'result': '通知A' if token is None else '通知B',
+            'source_pagination': cursor_page_evidence(scope={'query': '今月'}, cursor=token,
+                next_cursor=next_token, result_count=1),
+            'next_page_request': {'tool_name': invocation.tool_name, 'arguments': {
+                'query': '今月', 'page_token': next_token}} if next_token else None,
+        })
+
+    registry.register(ToolSpec('read_obligations', 'Read the current obligations', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 5, input_schema={'type': 'object',
+            'properties': {'query': {'type': 'string'}, 'page_token': {'type': 'string'}},
+            'required': ['query']}), search)
+
+    class Model:
+        phase = 0
+
+        def create(self, **kwargs):
+            protocol_reply = workflow_provider_reply(kwargs, completion=True)
+            if protocol_reply is not None:
+                return protocol_reply
+            self.phase += 1
+            if self.phase > 2:
+                assert checked == [None, 'next-exact-page']
+                return text_response('今月の通知を確認しました。通知Aと通知B。')
+            arguments = {'query': '今月'}
+            if self.phase == 2:
+                wrapper = next(json.JSONDecoder().raw_decode(block['content'][0]['text'])[0]
+                    for message in kwargs['messages'] if isinstance(message.get('content'), list)
+                    for block in message['content'] if block.get('type') == 'tool_result'
+                    and block.get('tool_use_id') == 'listing-1')
+                next_page, = wrapper['output']['native_source_continuations']
+                assert next_page['tool_name'] == 'read_obligations'
+                assert wrapper['output']['value'] == '通知A'
+                arguments = next_page['arguments']
+            return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': f'listing-{self.phase}',
+                'name': 'code_mode', 'input': {'tool_names': ['read_obligations'],
+                    'code': f"call_tool('read_obligations', {arguments!r})['output']['result']"}}]}
+
+    model = Model()
+    result = run_single_agent_cron_turn(
+        CronJob(id='owed', name='確認', schedule='0 * * * *', task='今月のすべての通知を確認して報告してください。'),
+        'web:typed-page', label='Manual scheduled task run', orchestrator=AgentOrchestrator(model_client=model),
+        runtime=runtime, tool_registry=registry, settings=SimpleNamespace(), model_client=model)
+    assert checked == [None, 'next-exact-page']
+    assert not result.get('cron_report_failed')
+    assert result['response_fulfilled'] is True
+    assert '通知A' in result['text'] and '通知B' in result['text']
+    from nullion.workflow_reasoning import source_pagination_summary
+
+    pages, = source_pagination_summary(result['tool_results'])
+    assert pages['complete'] is True and pages['linked_pages'] == 2
+
+
+def test_scheduled_account_coverage_uses_native_pages_and_reads_the_exact_match(tmp_path, monkeypatch):
+    from base64 import urlsafe_b64encode
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from nullion import tools
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.cron_delivery import run_single_agent_cron_turn
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.workflow_reasoning import source_pagination_summary
+
+    runtime, _ = runtime_and_registry(tmp_path, monkeypatch)
+    for kind in (BoundaryKind.OUTBOUND_NETWORK, BoundaryKind.ACCOUNT_ACCESS):
+        runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+            rule_id=f'fixture-{kind.value}', principal_id=GLOBAL_PERMISSION_PRINCIPAL, kind=kind,
+            mode=PolicyMode.ALLOW, selector='*', created_by='fixture-user', created_at=datetime.now(UTC)))
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
+    monkeypatch.setenv('NULLION_EMAIL_SEARCH_DETAIL_FETCH_LIMIT', '3')
+    monkeypatch.setattr(tools, '_connector_connection_for_invocation', lambda *_:
+        SimpleNamespace(provider_profile='https://mail.test', permission_mode='read'))
+    monkeypatch.setattr(tools, '_email_messages_endpoint_for_provider', lambda *_: 'https://mail.test/messages')
+    monkeypatch.setattr(tools, '_calendar_events_endpoint_for_provider', lambda *_: 'https://mail.test/events')
+    ids = [f'{i:016x}' for i in range(1, 71)]
+    match = ids[50]
+    pages, body_reads, calendar_reads = [], [], []
+    body = 'El aviso indica un pago de 35 USD con vencimiento el 14 de diciembre.'
+    report = 'Aviso confirmado por correo: 35 USD con vencimiento el 14 de diciembre.'
+
+    def network(invocation, *, provider_id, url, params, **kwargs):
+        if url.endswith('/events'):
+            calendar_reads.append(params)
+            if params['maxResults'] < 125:
+                return {'items': [{'id': str(i), 'summary': 'Reserva'} for i in range(params['maxResults'])],
+                        'nextPageToken': 'calendar-next'}
+            return {'items': [{'id': str(i), 'summary': 'Reserva'} for i in range(125)]}
+        if url.endswith('/messages'):
+            pages.append(params)
+            if params['q'] == 'subject:"Aviso del día 14" newer_than:7d "pago recibido"':
+                return {'resultSizeEstimate': 0}
+            offset = int(params.get('pageToken', 0))
+            end = offset + params['maxResults']
+            return {'messages': [{'id': item, 'threadId': item} for item in ids[offset:end]],
+                    **({'nextPageToken': str(end)} if end < len(ids) else {}),
+                    'resultSizeEstimate': len(ids)}
+        identity = url.rsplit('/', 1)[-1]
+        payload = {'headers': [{'name': 'Subject', 'value': 'Aviso del día 14' if identity == match else 'Archivo'}]}
+        if params['format'] == 'full':
+            body_reads.append(identity)
+            assert identity == match
+            payload.update(mimeType='text/plain', body={'data': urlsafe_b64encode(body.encode()).decode()})
+        return {'id': identity, 'threadId': identity, 'payload': payload}
+
+    monkeypatch.setattr(tools, '_connector_json_request', network)
+    registry = tools.ToolRegistry()
+    tools.register_connector_plugin(registry)
+
+    def action(name, arguments, identity):
+        return {'stop_reason': 'tool_use', 'content': [
+            {'type': 'tool_use', 'name': name, 'input': arguments, 'id': identity}]}
+
+    class Model:
+        steps = 0
+
+        def create(self, **kwargs):
+            auxiliary = workflow_provider_reply(kwargs, completion=True)
+            if auxiliary:
+                return auxiliary
+            if 'Classify delivery' in str(kwargs.get('system')):
+                return text_response(json.dumps({'decision': 'send', 'reason': 'verified_match'}))
+            self.steps += 1
+            if self.steps == 1:
+                return action('email_search', {'query': 'plazo', 'limit': 50, 'provider_id': 'selected'}, 'first')
+            if self.steps == 2:
+                return action('email_search',
+                    {'query': 'plazo', 'limit': 50, 'provider_id': 'selected', 'page_token': '50'}, 'next')
+            if self.steps == 3:
+                return action('email_read', {'id': match, 'provider_id': 'selected'}, 'body')
+            if self.steps == 4:
+                assert body_reads == [match]
+                assert 'Finish those targeted checks before paging broad discovery results' in str(kwargs['messages'])
+                return action('email_search', {
+                    'query': 'subject:"Aviso del día 14" newer_than:7d "pago recibido"',
+                    'limit': 50, 'provider_id': 'selected',
+                }, 'confirmation')
+            if self.steps == 5:
+                return action('calendar_list', {'start': '2028-12-13T00:00:00Z', 'end': '2028-12-15T00:00:00Z',
+                    'max': 250, 'provider_id': 'selected'}, 'calendar')
+            assert self.steps == 6
+            return text_response(report)
+
+    job = SimpleNamespace(id='payment-proof', name='Avisos de pago',
+        task='Revisa el correo y el calendario y avisa solo si no hay confirmación posterior del pago.',
+        artifact_delivery_options={'alert_delivery_mode': 'verified_matches_only'})
+    model = Model()
+    result = run_single_agent_cron_turn(job, 'web:gmail-page-coverage', label='Scheduled task',
+        orchestrator=AgentOrchestrator(model_client=model), runtime=runtime, tool_registry=registry,
+        settings=SimpleNamespace(enabled_skill_packs=()), model_client=model)
+    assert pages == [
+        {'q': 'plazo', 'maxResults': 50},
+        {'q': 'plazo', 'maxResults': 50, 'pageToken': '50'},
+        {'q': 'subject:"Aviso del día 14" newer_than:7d "pago recibido"', 'maxResults': 50},
+    ]
+    assert body_reads == [match] and model.steps == 6
+    assert len(calendar_reads) == 1 and calendar_reads[0]['maxResults'] == 250
+    assert result['response_fulfilled'] and result['text'] == report, result
+    assert result['cron_alert_delivery_decision'] == 'send'
+    chains = source_pagination_summary(result['tool_results'])
+    discovery, confirmation = [chain for chain in chains if chain['tool_name'] == 'email_search']
+    calendar, = [chain for chain in chains if chain['tool_name'] == 'calendar_list']
+    assert calendar['complete'] and calendar['linked_result_count'] == 125
+    assert discovery['complete'] and discovery['linked_pages'] == 2 and discovery['linked_result_count'] == 70
+    assert confirmation['complete'] and confirmation['linked_result_count'] == 0
+    assert [r.output['preview_count'] for r in result['tool_results'] if r.tool_name == 'email_search'] == [3, 3, 0]
+    diagnostics = runtime.store.list_conversation_events('web:gmail-page-coverage')
+    assert any(event.get('event_type') == 'conversation.research_budget'
+               and event.get('cron_run_id') == result['cron_run_id'] for event in diagnostics)
+
+    from nullion.cron_delivery import (
+        _apply_cron_alert_delivery_policy, CronRunDeliveryCallbacks, cron_delivery_block_reason, run_cron_delivery_workflow,
+    )
+    from nullion.crons import CronJob
+    from nullion.request_outcomes import apply_scope
+    from tests.e2e.test_scheduled_report_completion import telegram_boundary
+
+    received, send = telegram_boundary(monkeypatch)
+    delivery_job = CronJob('verified-payment-notice', job.name, '0 * * * *', job.task,
+        delivery_channel='telegram', delivery_target='123', artifact_delivery_options=job.artifact_delivery_options)
+    read, = [receipt for receipt in result['tool_results'] if receipt.tool_name == 'email_read']
+    calendar_read, = [receipt for receipt in result['tool_results'] if receipt.tool_name == 'calendar_list']
+    outcomes = apply_scope({}, {
+        'required_outcomes': [{'id': 'due', 'kind': 'fact', 'description': 'Vencimiento actual'}],
+        'outcome_updates': [{'id': 'due', 'status': 'verified', 'evidence': [
+            {'invocation_id': read.invocation_id, 'json_pointer': '/message/body', 'value': body},
+            {'invocation_id': calendar_read.invocation_id, 'json_pointer': '/window_complete', 'value': True},
+        ]}],
+    }, result['tool_results'])
+
+    class AlertModel:
+        def create(self, **kwargs):
+            prompt = kwargs['messages'][0]['content'][0]['text']
+            block = prompt.split('Exact source fields selected during this run', 1)[1]
+            exact = json.loads(block.split('\n', 1)[1].split('\n\nVerified compact tool evidence', 1)[0])
+            confirmed = {row['tool_name']: row for row in exact}
+            assert confirmed['email_read']['value'] == body
+            assert confirmed['calendar_list']['source']['window_complete'] is True
+            return text_response(json.dumps({'decision': 'send', 'reason': 'verified_match'}))
+
+    def produce(*args, **kwargs):
+        payload = {'text': report, 'response_fulfilled': True, 'tool_results': result['tool_results']}
+        _apply_cron_alert_delivery_policy(
+            delivery_job, payload, model_client=AlertModel(), workflow_checkpoint={'outcomes': outcomes})
+        return payload
+
+    delivered = run_cron_delivery_workflow(delivery_job, label='Scheduled task', callbacks=CronRunDeliveryCallbacks(
+        effective_channel=lambda job: job.delivery_channel, delivery_target=lambda job, channel: job.delivery_target,
+        run_agent_turn=produce, block_reason=cron_delivery_block_reason, record_event=lambda *args, **kwargs: None,
+        save_web_delivery=lambda *args: None, send_platform_delivery=send, health_store_path=runtime.checkpoint_path))
+    assert delivered['cron_delivery_status'] == 'sent'
+    message, = received
+    assert report in message['text'] and body not in message['text']

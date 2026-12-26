@@ -396,7 +396,6 @@ async def test_telegram_task_status_does_not_keep_platform_typing_alive(tmp_path
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.telegram_app import (
         _send_or_edit_telegram_task_status_message,
-        _telegram_task_status_has_active_work,
     )
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
@@ -439,19 +438,6 @@ async def test_telegram_task_status_does_not_keep_platform_typing_alive(tmp_path
 
     active_text = "→ Working on 1 task:\n  ◐ Find data"
     done_text = "→ Working on 1 task:\n  ☑ Find data"
-    terminal_with_activity_text = (
-        "Planner: Sequential mission\n"
-        "→ Working on 2 tasks:\n"
-        "  ✕ Search mail\n"
-        "  ✕ Decide whether to report\n\n"
-        "Activity\n"
-        "✓ Search mail tools\n"
-        "  ✓ browser_extract_text"
-    )
-    assert _telegram_task_status_has_active_work(active_text)
-    assert not _telegram_task_status_has_active_work(done_text)
-    assert not _telegram_task_status_has_active_work(terminal_with_activity_text)
-
     await _send_or_edit_telegram_task_status_message(
         bot,
         status_messages,

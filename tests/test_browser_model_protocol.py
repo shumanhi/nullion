@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict
 
 @pytest.mark.parametrize('response_kind', ['native', 'json_text', 'invalid_native', 'incomplete'])
 def test_browser_model_uses_native_schema_without_an_extra_request(monkeypatch, response_kind):
-    from nullion.plugins.browser_plugin.browser_use_adapter import NullionBrowserModel
+    from tests.browser_sdk_comparison import NullionBrowserModel
     for name in ['browser_use', 'browser_use.llm', 'browser_use.llm.views']:
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     sys.modules['browser_use.llm.views'].ChatInvokeCompletion = lambda **kwargs: SimpleNamespace(**kwargs)

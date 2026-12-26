@@ -210,3 +210,28 @@ def test_empty_named_section_is_complete_without_borrowing_another_sections_item
                 'total_items':0,'returned_items':0,'complete':True}]
             assert out['coverage']['truncated'] is False
         browser.close()
+
+
+def test_linked_heading_is_local_visible_and_unambiguous():
+    from hypothesis import given, settings, strategies as st
+    from playwright.sync_api import sync_playwright
+    from nullion.plugins.browser_plugin.browser_tools import _browser_extract_items_script
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+
+        @settings(deadline=None, max_examples=15)
+        @given(st.sampled_from(["現代美術展", "Économie", "القاهرة"]), st.integers(0, 2))
+        def verify(title, count):
+            headings = "".join(f"<h3>{title}{i}</h3>" for i in range(count))
+            page.set_content(f"""<main><article><h2>Otra historia</h2>
+                <a href="https://museum.test/news/a" aria-label="Crédito 123">
+                    <div>写真 2026</div><h3 hidden>Invisible</h3>{headings}<p>Descripción 45</p>
+                </a></article></main>""")
+            row = page.evaluate(_browser_extract_items_script())["items"][0]
+            assert row["title"] == (title + "0" if count == 1 else "Crédito 123")
+            assert row["url"] == "https://museum.test/news/a"
+
+        verify()
+        browser.close()

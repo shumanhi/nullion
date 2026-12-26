@@ -35,7 +35,7 @@ def test_sdk_deadline_preserves_completed_results_and_exceptions():
 
 
 def test_sdk_timeout_wrappers_use_exception_facts_not_error_wording():
-    from nullion.plugins.browser_plugin.browser_use_adapter import _sdk_timeout_error
+    from tests.browser_sdk_comparison import _sdk_timeout_error
     try:
         try:raise TimeoutError('接続')
         except TimeoutError:raise RuntimeError('Conexión sin respuesta')

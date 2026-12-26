@@ -28,9 +28,10 @@ sys.path.insert(0, sys.argv[1])
 sys.path.extend(json.loads(sys.argv[2]))
 import browser_use
 from playwright.async_api import async_playwright
-from nullion.plugins.browser_plugin.browser_tab_lease import BrowserTabLease, owned_browser_type
+from tests.browser_sdk_comparison import BrowserTabLease, owned_browser_type
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask, run_browser_task
+from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
+from tests.browser_sdk_comparison import run_browser_task
 from types import SimpleNamespace
 
 async def main():
@@ -150,7 +151,7 @@ asyncio.run(main())
     env["ANONYMIZED_TELEMETRY"] = "false"
     env["NULLION_HOME"] = str(tmp_path / "home")
     result = subprocess.run([worker, "-c", script,
-        str(Path(__file__).resolve().parents[2] / "src"), json.dumps(site.getsitepackages()),
+        str(Path(__file__).resolve().parents[2] / "src"), json.dumps([str(Path(__file__).resolve().parents[2]), *site.getsitepackages()]),
         str(tmp_path), scenario], env=env, capture_output=True, text=True, timeout=50)
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -169,7 +170,8 @@ sys.path.insert(0, sys.argv[1]); sys.path.extend(json.loads(sys.argv[2]))
 import browser_use
 from playwright.async_api import async_playwright
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask, run_browser_task, _browser_context_parameters
+from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
+from tests.browser_sdk_comparison import run_browser_task, _browser_context_parameters
 from cdp_use import CDPClient
 
 class Source(BaseHTTPRequestHandler):
@@ -265,7 +267,7 @@ asyncio.run(main())
     else:
         env['NULLION_BROWSER_HEADLESS'] = headless_env
     result = subprocess.run([worker, "-c", script,
-        str(Path(__file__).resolve().parents[2] / "src"), json.dumps(site.getsitepackages()), str(tmp_path)],
+        str(Path(__file__).resolve().parents[2] / "src"), json.dumps([str(Path(__file__).resolve().parents[2]), *site.getsitepackages()]), str(tmp_path)],
         env=env, capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -282,8 +284,8 @@ import browser_use
 from cdp_use import CDPClient
 from playwright.async_api import async_playwright
 from browser_use.browser.events import TabCreatedEvent,NavigateToUrlEvent
-from nullion.plugins.browser_plugin.browser_tab_lease import BrowserTabLease,owned_browser_type
-from nullion.plugins.browser_plugin.browser_use_adapter import _browser_context_parameters,_cleanup_browser_attachment
+from tests.browser_sdk_comparison import BrowserTabLease, owned_browser_type
+from tests.browser_sdk_comparison import _browser_context_parameters, _cleanup_browser_attachment
 class Source(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -395,7 +397,7 @@ asyncio.run(main())
     env=os.environ.copy();env['ANONYMIZED_TELEMETRY']='false';env['NULLION_HOME']=str(tmp_path/'home')
     try:
         result=subprocess.run([worker,'-c',script,str(Path(__file__).resolve().parents[2]/'src'),
-            json.dumps(site.getsitepackages()),str(tmp_path)],env=env,capture_output=True,text=True,timeout=50)
+            json.dumps([str(Path(__file__).resolve().parents[2]), *site.getsitepackages()]),str(tmp_path)],env=env,capture_output=True,text=True,timeout=50)
     except subprocess.TimeoutExpired as error:
         pytest.fail('Native shared-state probe timed out: '+str(error.stdout)+str(error.stderr))
     assert result.returncode==0,result.stdout+result.stderr
@@ -409,7 +411,6 @@ def test_browser_worker_closes_created_tabs_and_preserves_concurrent_user_tab(tm
     from nullion.plugins.browser_plugin import register_browser_tools
     from nullion.plugins.browser_plugin.browser_config import nullion_runtime_home
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.stagehand_setup import browser_launch_flags, prepare_extension
     from nullion.preferences import save_preferences
     from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
     from nullion.tools import ToolRegistry
@@ -421,12 +422,11 @@ def test_browser_worker_closes_created_tabs_and_preserves_concurrent_user_tab(tm
     runtime = isolate(tmp_path, monkeypatch)
     save_preferences({"outbound_request_mode": "allow_all"})
     home = nullion_runtime_home()
-    prepare_extension(home)
     port = _free_port()
     endpoint = f"http://127.0.0.1:{port}"
     for key, value in {"NULLION_CODE_MODE": "on", "NULLION_BROWSER_BACKEND": "cdp",
             "NULLION_BROWSER_CDP_URL": endpoint, "NULLION_BROWSER_USE_CDP_URL": endpoint,
-            "NULLION_STAGEHAND_PYTHON": sys.executable, "NULLION_BROWSER_BLOCK_PRIVATE": "false"}.items():
+            "NULLION_BROWSER_WORKER_PYTHON": sys.executable, "NULLION_BROWSER_BLOCK_PRIVATE": "false"}.items():
         monkeypatch.setenv(key, value)
     class Source(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -481,7 +481,7 @@ def test_browser_worker_closes_created_tabs_and_preserves_concurrent_user_tab(tm
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch_persistent_context(str(tmp_path/"profile"), headless=True, channel="chromium",
-                args=[f"--remote-debugging-port={port}", *browser_launch_flags(home)],
+                args=[f"--remote-debugging-port={port}"],
                 ignore_default_args=["--disable-extensions"])
             try:
                 original = browser.pages[0]
