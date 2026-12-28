@@ -97,3 +97,21 @@ def test_a_worker_that_already_ran_never_starts_again():
 
 def test_an_action_never_comes_through_here():
     assert _operate_named_site(_turn([LIBRARY], [(LIBRARY, LIBRARY)]), {'o': {**OPEN['o'], 'kind': 'action'}}, wanted=True) is None
+
+
+@pytest.mark.parametrize(('request_text', 'chosen', 'start'), [
+    # Two sites opened and a third was never tried, so no code can know which one is meant. The writer says it.
+    ('本はありますか', LIBRARY + 'haus', LIBRARY + 'haus'), ('本はありますか', OTHER + 'a', OTHER + 'a'), ('本はありますか', '', None),
+    # A page that nobody opened, or one of search results, is never a start.
+    ('本はありますか', 'https://fremd.example/', None), ('本はありますか', SEARCH, None),
+    # Only a website that the person named counts then.
+    ('example.org 本はありますか', LIBRARY + 'haus', LIBRARY + 'haus'), ('example.edu 本はありますか', LIBRARY + 'haus', None),
+])
+def test_the_writer_says_which_opened_site_it_means(monkeypatch, request_text, chosen, start):
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://www.google.com/search?q={searchTerms}')
+    turn = _turn([LIBRARY, THIRD], [(SEARCH, SEARCH), (LIBRARY + 'haus', LIBRARY + 'haus'), (OTHER + 'a', OTHER + 'a')], request=request_text)
+    turn['tool_results'][1].output['documents'] = [{'url': url, 'text': '本', 'links': []} for url in (SEARCH, OTHER + 'a', LIBRARY + 'haus')]
+    step = _operate_named_site(turn, OPEN, wanted=True, part='本', page=chosen)
+    assert (step and [call['input']['url'] for call in step['pending_tool_batch'][1:]]) == (start and [start])
+    # Without its wish no page starts the worker.
+    assert _operate_named_site(turn, OPEN, page=chosen) is None

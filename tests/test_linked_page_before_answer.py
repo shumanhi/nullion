@@ -54,6 +54,14 @@ def test_the_writer_asks_for_what_is_missing_only_before_it_writes(draft, asks, 
     assert not any(_written({'find_on_site_first': nothing}, ('site',))[0].asks_first for nothing in ('', ' ', True, None, ['Preis']))
 
 
+def test_the_writer_names_the_site_by_a_page_it_was_shown():
+    evidence, form = _written({'find_on_site_first': 'Preis', 'site_page': 'P1'}, ('site',))
+    assert evidence.site_page == 'https://bahn.test/preise' and form['properties']['site_page']['enum'] == ['P1', '']
+    for draft in ({'find_on_site_first': 'Preis', 'site_page': 'P9'}, {'find_on_site_first': 'Preis', 'site_page': ['P1']}, {'site_page': 'P1'}):
+        assert _written(draft, ('site',))[0].site_page == ''
+    assert 'site_page' not in _written({}, ('link',))[1]['properties']
+
+
 @pytest.mark.parametrize('asks, links, told', [(('link', 'site'), True, True), (('site',), True, False), (('link', 'site'), False, False)])
 def test_a_shown_link_comes_before_the_website(asks, links, told):
     """Only while a link can still be asked for. Without one, using the website is the way that is left."""

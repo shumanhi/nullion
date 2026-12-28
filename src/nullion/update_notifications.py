@@ -10,18 +10,20 @@ from dataclasses import asdict, dataclass
 import json
 import logging
 from pathlib import Path
+import re
 import subprocess
 import time
 from uuid import uuid4
 
 from nullion import updater
-from nullion.chat_text import UserMessage, render_user_message
+from nullion.chat_text import finish_chat_reply
 from nullion.delivery_acknowledgement import send_error_replay_safety
 from nullion.sqlite_connections import sqlite_connection
 
 logger = logging.getLogger(__name__)
 CHECK_INTERVAL = 3600
 POLL_INTERVAL = 60
+RELEASE_TAG = re.compile(r'v\d+\.\d+\.\d+')
 
 
 @dataclass(frozen=True)
@@ -105,11 +107,38 @@ def check_available_update(runtime, *, now=None) -> UpdateAvailability:
     return result
 
 
-def update_notice_text(availability: UpdateAvailability, *, channel: str) -> str:
+RELEASE_NOTES = 'https://github.com/shumanhi/nullion/releases/tag/'
+
+# What each message about an update says: the kind that chooses its emoji, a bold first line, and what follows from it.
+_UPDATE_MESSAGES = {
+    'available': ('update_available', 'Nullion {latest} is available', 'You have {current}. Send {command} to install it.'),
+    'checking': ('update_check', '', 'Checking for updates…'),
+    'waiting': ('update_wait', '{latest} is ready', 'Nullion installs it as soon as your running job is finished.'),
+    'installing': ('update_install', 'Installing {latest}', 'Nullion restarts by itself when it’s done.'),
+    'running': ('update_wait', 'An update is already running', 'Nullion restarts by itself when it’s done.'),
+    'done': ('success', 'Nullion is back on {latest}', '[What’s new]({notes})'),
+    'current': ('up_to_date', 'You’re up to date', '{current}'),
+    'busy': ('warning', 'The update didn’t start', 'A job is still running. You’re on {current}. Send {command} again later.'),
+    'failed': ('warning', 'The update didn’t work', 'You’re still on {current}, and everything keeps running.'),
+    'unclear': ('error', 'The update didn’t finish', 'Send {restart}. If Nullion doesn’t answer after that, open Nullion on your computer.'),
+}
+
+
+def update_text(step: str, *, current='', latest='', channel='telegram', detail='') -> str:
+    """The one place for the words of an update, on every chat platform and in the web chat."""
     from nullion.operator_commands import operator_command_invocation
-    command = operator_command_invocation('/update', platform=channel)
-    return render_user_message(UserMessage(summary=f'Nullion {availability.latest} is available.',
-        paragraphs=(f'Send `{command}` to update when you’re ready.',), kind='update_available'))
+    kind, heading, body = _UPDATE_MESSAGES[step]
+    if step == 'done' and not RELEASE_TAG.fullmatch(latest):
+        body = ''  # A version between two releases has no notes.
+    values = {'current': current.removesuffix('-dirty'), 'latest': latest, 'notes': RELEASE_NOTES + latest,
+              'command': operator_command_invocation('/update', platform=channel),
+              'restart': operator_command_invocation('/restart', platform=channel)}
+    lines = ((f'**{heading}**' if heading else '').format(**values), body.format(**values), detail)
+    return finish_chat_reply('\n'.join(line for line in lines if line), message_kind=kind)
+
+
+def update_notice_text(availability: UpdateAvailability, *, channel: str) -> str:
+    return update_text('available', latest=availability.latest, channel=channel, current=updater._version_label())
 
 
 def _claim_notice(runtime, release, channel, target, now):
@@ -145,7 +174,7 @@ async def deliver_update_notice(runtime, *, channel, target, send, now=None,
     if not await asyncio.to_thread(_claim_notice, runtime, available.release, channel, target, now):
         return False
     try:
-        sent = await send(target, update_notice_text(available, channel=channel))
+        sent = await send(target, await asyncio.to_thread(update_notice_text, available, channel=channel))
         status = 'sent' if sent else 'unknown'
     except asyncio.CancelledError:
         # The server may have accepted the notice. Keep its claim on shutdown.

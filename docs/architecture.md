@@ -232,6 +232,8 @@ and reads the reply.
   title. `usable_headline` refuses one with a web address or more than 90
   characters. A list without a usable headline gets the plain one from `RESEARCH_LABELS`. A written
   answer has one only if the writer gave it. The emoji in front follows the saved emoji setting.
+- `update_text` in `update_notifications.py` holds the words of every message about an update, on every chat platform. The
+  code that updates only names the step.
 - `finish_chat_reply` in `chat_text.py` gives every finished chat reply the emoji of its kind, also a short one
   without a headline. `run_platform_chat_request` calls it once for all clients, with the kind that `reply_kind`
   reads from the turn's receipts. Texts that a client sends itself, such as after an approval, call it where they
@@ -256,6 +258,13 @@ and reads the reply.
 - No round starts if every missing detail already has a partial answer from its page. The
   item's saved wording without a confirmed value shows that, not the diagnostic counts.
 - A list that is still missing items isn't limited by this rule, only by the call limits.
+- One exception is a list after a visit to a website (`_only_doubts_after_visit`). An item whose
+  open conditions are only partly shown counts as found there. If enough items are shown and every open
+  detail was read on an opened page and marked as partly shown, the answer goes out with those marks.
+  A condition that is partly shown for every item gets one more opened page after the visit first. An
+  item of another day doesn't count. A detail that no page gave, that is for other days or people
+  (`other_scope`), or that only a list of search results showed, is still looked up. The rule covers every
+  list of the question, also one that the visit was not about.
 - `reusable_text_pages` in `browser_reads.py` knows a page by the address asked for and by the
   address it landed on, so a redirect doesn't open the page again. A direct read of that
   address, even a failed one, always wins.
@@ -265,6 +274,8 @@ and reads the reply.
   base model never lends its price to another version. On the item's own page the first price and the first
   rating under its name are its own. Currencies are compared too. A price worked out from two quoted ones,
   such as "$4 more", is allowed. What happens in doubt is said below.
+  A limit from the request, as in $447 of at most $600, is no price of the page. It passes
+  only beside a price that the quote shows, never alone, so an asked price never comes back as a confirmed one.
 - The items can be places that offer the same thing, such as stores, airlines or booking sites. Then the price stands
   beside the thing, not beside the place. The writer names that thing as the page writes it (`of` in `PageFact`), and `is_site_of`
   tells from the site's address or title whether the page is that place's own. The same `Values` rules then apply to the
@@ -458,7 +469,9 @@ A reply from pages read earlier in the conversation has no form, so its instruct
 Only these options are numbered then, so a number as a reply means one of them. The runtime turns the marks into source links. If a quote is
 not on its page, that outcome stays open. The answer is still delivered, with one line that says so. A price in the answer
 that no page shows is named. The writer names an open part in its answer
-and copies that sentence into `still_open`. If the answer lacks it, `_prose_reply` adds it. Only required outcomes count. `writer.prose_pages` turns this on. The older packet of excerpts and
+and copies that sentence into `still_open`. If the answer lacks it, `_prose_reply` adds it. Only required outcomes count. `writer.prose_pages` turns this on.
+After a visit to a website, `PageEvidence.left_open_message` gives the writer the points that the visit could not settle, as its words and not as page text. A list doesn't get them, because it keeps its own account of missing details.
+The older packet of excerpts and
 `llama_research_writer.py` remain for turns that read no page, scheduled reports, file deliveries,
 required actions, and answers bound to sections of given addresses.
 
@@ -470,7 +483,7 @@ that part open. In a written answer, the open part can then bring one more page 
 that says what a gap may still bring: linked pages (at most `LINKED_ROUNDS` times), one round of searches, and use of the
 one website of the request. The writer asks in the first fields of its form with an empty answer (`open_first`,
 `search_first`, `find_on_site_first`), for everything it misses at once, and `ask_first` reads it in one step. For the website it
-names the one missing part. The pages already read are searched for that part first (`PageEvidence.places_of`). If a passage has at
+names the one missing part and a page of the site it means (`site_page`), because only the writer knows which of the opened sites that is. The pages already read are searched for that part first (`PageEvidence.places_of`). If a passage has at
 least half of its words, and two if it has more than one, the writer sees those places (`missing_part`) and the website stays closed. If the writer names a part again,
 or no page has such a place, the worker looks for that part only. If nothing new can be read, only the writer runs again. Nothing is
 read again because of a written answer. One request names up to `MAX_LINKS` pages, because several named things can each need
@@ -758,7 +771,10 @@ across required targets. Extended and Exhaustive scale the Standard call limits.
 An action that was only partly done keeps a completed receipt with `not_done` rows, and its
 goal is recorded as blocked with those rows, unless a later step finished them. A goal that
 is opened again for this carries the reason in `reopened_because`. So does any goal whose
-proof no longer holds when it is read again (`refresh`). The timing record of `request_tool_scope` holds what each goal update
+proof no longer holds when it is read again (`refresh`). A fact goal that was closed only because pages did not come opens
+again when a later read or visit brings content from such a website (`_site_opened_since`), so the writer gets that content.
+Another website never counts, because it can't say what stands on a page that the person named.
+A goal that waits for the person, such as a sign-in, an action, and a goal of an alert job stay blocked. The timing record of `request_tool_scope` holds what each goal update
 asked for: its status, the tools and the first field names, never a value (`outcome_updates`, `outcome_refusals`).
 What delivery notes on a result (`DELIVERY_NOTES`) is not part of the evidence, so it never opens a proven goal again.
 One request also has a total, `QUESTION_LIMITS` in `research_budget.py`: 22 model
@@ -769,6 +785,11 @@ Before a limit ends the reading, the request goes on by itself if it got somewhe
 half of its allowance, and `MOST_ALLOWANCE` (2) times the allowance is the end. Getting somewhere means a read with
 new text, whatever it read, an action not done before, or a goal closed. The same page read again, a failed step and a repeated action
 do not count. A turn also keeps enough steps for its answer.
+Opening text that was already read (`inspect_retained_evidence`) does not count either. After five steps in a row that did only
+that (`looks_in_a_row`, `_LOOKS_IN_A_ROW`), the next step cannot open more. It has to act or answer, and after another step
+saved text can be opened again. A refused step and a repeated read are no other step. Each look outside a program is
+recorded with counts only (`look_counts`): what it asked for, how many places it showed, and how many of them had been opened before. The token limit of a job also counts
+after its reading has ended: then only the answer is left. A job that still owes a file or an action keeps its tools for that.
 At the end the request delivers what it has (`_reply_at_a_limit`): the answer, or else the proven findings, and what is
 still missing. An action that was not done is named in the first line. If a change ran but its goal was never closed, the
 line says that it is not confirmed. With several open actions nothing tells which one ran, so it says "Not done or not
@@ -889,6 +910,11 @@ snapshots; other processes refresh just this inventory before listing or polling
 These commits do not wait for the Python/full-snapshot file locks used while
 encoding history and making backups. SQLite still serializes the short writes.
 
+Several processes save to one database. A save first takes over what the others changed, also their tasks and
+the current task of each chat (`_merge_tasks` in `runtime_persistence.py`). Each store remembers which tasks it
+last read or wrote, so a task that is missing here was either removed here or is new to this process.
+A state file in the older JSON format has no such merge of tasks.
+
 The checkpoint audit also covers operator/button cancellation, display-setting
 events, memory-use reinforcement, tracker-notice history and generic messaging
 finalization. Display settings use a durable conversation write; secondary
@@ -975,12 +1001,14 @@ then (`_empty_alert_answer`). A step that is still open and isn't a finding keep
 A scheduled report over mail remembers which messages it has dealt with. Only message ids and
 dates are kept, in `job_mail_memory` of the runtime database, never text. Its searches leave those
 messages out and say how many. A message behind a reported item is opened in every run until its
-date is over. Two reports in a row settle a message that they leave out. At most 20 second looks
+date is over. It counts as reported if the answer rests on it or shares a
+day after today with the report, then until that day. Two reports in a row settle a message that they leave out. At most 20 second looks
 at messages without a coming day go into one run, so they never take the lookups of new mail. A
 message with a day ahead never waits for its second look, and a settled one is opened once more in
 the three days before a day that it names. Only written dates count. A cut text or an attachment
 leaves the days unknown, and such a message never waits either. A new reply is a new message. Only
-a report that arrived counts, and an edited job starts over. Alerts judge every message anew and
+a report that arrived counts. An edited job looks at every message again and keeps only the messages behind open dates,
+because its search may not reach back to them. Alerts judge every message anew and
 keep no such memory.
 
 If a confirmed passage of a message names a day still ahead and the report shows no such day,
@@ -1103,13 +1131,17 @@ A command that a plan names as a way to make a file is not required any more onc
 (`_unused_commands`). A plan with a goal of another kind, such as an action or a calculation, keeps it required,
 and so does a scheduled task.
 
-Unquoted, vague follow-ups do not amend the only running request by default.
-The shared admission graph uses its existing structured relationship decision
-to ask which request is meant, with numbered running/recent request choices.
+A message sent while a request runs belongs to the newest running request that fits, unless it is a request of its own.
+An unclear target is no reason to ask (`settled_without_asking`): if only that one request fits, the effect the model
+named applies. With several, also finished ones, or a low confidence, the message waits and gets its own result, so nothing is stopped by a
+guess. A new result that builds on the only finished request that fits is linked to it. If other finished requests fit, or the check names nothing that the message would do to another request, it runs on its
+own at once. A message that says by itself what it wants never waits, also when it resembles the running one, unless it takes back, corrects or limits something there. Asked with numbered choices are only an unclear wish to stop, a
+bare "continue" of a finished request, and a message whose check failed. The check and the question see a running request
+with what it goes on from (`_taken_up_by`), because its own message can be just the number of an option.
 The check sees the newest request of each earlier subject in the chat (`other_recent_requests`), not only the last one,
 because people move between subjects. When nothing is running and the target is still unclear, nobody is asked at this
 point: the request itself gets the recent chat with its files, finds what is meant, and asks only if several things fit.
-A wish to stop something still asks. A bare "continue" is left to the request in the same way, unless a request that may
+With nothing running, an unclear wish to stop something still asks. A bare "continue" is left to the request in the same way, unless a request that may
 be meant, or an earlier step of it, may have changed something or waits for its card. Only the request that asked something can be linked without being named. An older one
 has to be named by the message, before anything about it changes. An open question never pulls an unrelated message to a
 finished request. A short message is checked in this one place. The check in `_chat_ambiguity_classifier` is left for a
@@ -1118,8 +1150,7 @@ A bare continuation links to the last request without asking when nothing is
 running, one request fits, and its receipts prove it only read or changed
 nothing. A request that sent, booked, or may have changed anything still asks.
 The link adds context. It never repeats an action or counts as an approval.
-No cancellation token or publication gate is revoked until the user selects a
-validated target. Choices retain the original message, survive restart, expire,
+While a question is open, no cancellation token or publication gate is revoked. Choices retain the original message, survive restart, expire,
 and cannot cross conversations, resets or explicit replies to another message.
 The user picks only the request. The model names the effect with its question,
 so a value that replaces an earlier one changes the picked request, and a value
@@ -1188,11 +1219,18 @@ worker; adapter-created trackers share the same instance database. Structured
 polls do not call the agent model. Optional semantic evaluation has no tools
 and requires evidence from the current observations. See
 [Live tracking](live-tracking.md) for limits and failure behavior.
+Before the app saves a prepared tracker with a page recipe, `trial_read` reads its
+sources through the same code as a check. Presses in a saved recipe run only in a
+check, with the `view` watch of `press_guard`: it takes no confirmation and stops
+forms, other links, new windows and sending requests, but not a GET or a WebSocket.
 New agent/API trackers default to `stop_after_match=false`: each new matching
 check gets its own durable outbox identity and the tracker stays active until
 the deadline. Snapshot/structured conditions re-arm against the previous check,
 while record-based monitors retain durable identity deduplication. Explicit and
-legacy one-shot jobs retain their first-match behavior. Expiration renewal and
+legacy one-shot jobs retain their first-match behavior. A new one-shot tracker whose
+condition is already met isn't started: `create_live_tracker` returns `already_met` with
+the current result. That proves the action and its preparation (`trackers_already_met`),
+and the reply gives the current result. Expiration renewal and
 three-failure pauses remain independent of match delivery.
 
 ## Ownership and durability
@@ -1650,6 +1688,10 @@ label or the source hostname and keeps the captured destination intact.
 Identical adjacent citations collapse within a line. A cited passage links to its
 own page and a cited listing record links to its target. A marker without a source is
 removed with its brackets, and so is a source name that stands alone behind a sentence.
+A visit that ends below `/.well-known/`, where sites put their robot checks, is a page that was not shown: its read fails, and
+the address is left out, because it can name the visitor. If such an address still reaches an answer, `ground_research_links`
+links the start page of that site instead. An address of this kind that was asked for stays, and so does a file that moved there
+under its own name, such as `/security.txt`. `sent_to_service_address` decides this for the read and for the link.
 While an answer is built, "(not opened)" stands beside such a link. At the end of a chat
 turn `name_unopened_pages_once` replaces it with one sentence below the answer.
 `page_answer._with_sources` is the one place that turns the page marks of a written answer into links, also when the model
@@ -2174,6 +2216,21 @@ updater during its first upgrade. New updater parents use a conservative outer b
 probe timeouts and process startup errors enter the same failed-health rollback path
 as an unsuccessful check.
 
+An update never leaves the running program on replaced files. A program loads some of its modules only when it needs
+them, so it would mix old and new code. `run_update` decides this for chat, Web and the command line. Before it changes a
+file, it puts a hold row into the lease table of the scheduler, so no job starts, and waits up to ten minutes for running
+jobs and for requests that its own process answers. If they take longer, it changes nothing and says so. Afterwards it
+compares the program files with those from before. If they differ, also after a rollback, it gives requests that came in
+during the installation two more minutes and starts `update_restart.py`.
+
+That is a process of its own, because the program that runs the update ends in the restart. It loads all its code first
+and keeps the update lock and the hold. It restarts the services, waits until each program that ran before runs again
+with a new process, and says in chat which version is online. If one doesn't start, it brings back the snapshot and
+restarts again. A web app that runs and still waits for its key counts as started. The step never undoes local changes or
+another version, and says every fault of its own in chat. Updaters up to v0.13.1 know nothing of this, so the
+migration step, the first new code that they run, starts it for them. Requests that another process answers are not
+known, and a restart cuts them off, as `/restart` does.
+
 A launchd job restarting itself uses `kickstart -k`, preserving its registration.
 It must never unload itself before attempting to bootstrap its replacement.
 
@@ -2217,6 +2274,10 @@ sent. With OpenAI's Responses API and the ChatGPT sign-in:
   again. A complete view is worth more than a reused one.
 - The newest results that programs of the model returned keep their full size within half
   the room for older results. The model would otherwise lose its own summary and build it again.
+- The findings of a task that worked through a site (`source_observations`) have room of their own, 16,000 characters
+  for all such tasks of a request, the newest first (`task_findings`). The first 40 findings of a task keep their proof
+  marks. The pages that the task read get no part of it and stay available by ID. If every finding is shown, only the pages
+  are named as left out.
 
 A service that refuses a part gets the plain request, and the rest of that question stays
 plain, so a question repeats at most one request for this. A part that the service

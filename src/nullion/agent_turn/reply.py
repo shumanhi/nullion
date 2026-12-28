@@ -825,11 +825,12 @@ class _ResearchReply:
 
         turn = self.prepared.turn
         reads = ask_first({**turn.state, "tool_results": turn.results, "tool_registry": turn.registry},
-                          pages.open_first, pages.search_first, turn.budget, site=pages.site_first,
+                          pages.open_first, pages.search_first, turn.budget, site=pages.site_first, page=pages.site_page,
                           saved=bool(pages.site_first and pages.places_of(pages.site_first)), outcomes=turn.checkpoint.outcomes)
         batch = reads.pop("pending_tool_batch", None)
         self._record("conversation.research_next_step", next_step="saved_pages" if reads.get("missing_part") else "ask_first",
-                     proposed_reads=sum(len(call["input"].get("pages") or ()) for call in batch or ()))
+                     proposed_reads=sum(len(call["input"].get("pages") or ()) for call in batch or ()),
+                     asked=[name for name in ("open_first", "search_first", "site_first", "site_page") if getattr(pages, name)])
         if not batch:
             # Only the writer goes on. Without this, the calls of the step before would run once more.
             return {**self._progress(), **reads, "completion_recovery_pending": True}

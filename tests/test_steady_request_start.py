@@ -4,7 +4,7 @@ import json
 import re
 from types import SimpleNamespace as NS
 
-from hypothesis import given, settings, strategies as st
+from hypothesis import example, given, settings, strategies as st
 import pytest
 
 from nullion import model_clients
@@ -399,6 +399,8 @@ def test_a_shortened_result_stays_unchanged_while_everything_fits():
 
 
 @settings(max_examples=40, deadline=None)
+@example(sizes=[1, 1, 1, 1, 9, 62, 2, 76], limit=16_000)
+@example(sizes=[31, 10, 81, 46, 39, 3, 69, 2, 92], limit=32_000)
 @given(sizes=st.lists(st.integers(1, 120), min_size=1, max_size=9), limit=st.sampled_from([16_000, 32_000, 64_000]))
 def test_remembering_results_never_exceeds_the_earlier_limit_or_hides_a_result(sizes, limit):
     def size(view):
@@ -408,7 +410,8 @@ def test_remembering_results_never_exceeds_the_earlier_limit_or_hides_a_result(s
     for step, (view, earlier) in enumerate(zip(steady, plain)):
         assert result_texts(view).keys() == result_texts(earlier).keys()
         assert result_texts(view)[f"r{step}"] == result_texts(earlier)[f"r{step}"]
-        assert size(view) <= max(size(earlier), limit) + 1_000
+        # The limit is for the results. Each one and the index also have a wrapper of about 400 characters.
+        assert size(view) <= max(size(earlier), limit) + 400 * (step + 2)
         for use, text in result_texts(view).items():
             shown = json.loads(text)
             if "retained_evidence" in shown:

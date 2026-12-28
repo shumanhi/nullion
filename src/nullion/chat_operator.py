@@ -27809,9 +27809,9 @@ def handle_chat_operator_message(
                 **({"shared_location": shared_location} if shared_location is not None else {}),
             )
     else:
-        if conversation_ingress_id and _normalize_command_head(message) == "/restart":
-            # Include this receipt in the restart command's checkpoint. The
-            # service manager may replace this process before the reply returns.
+        if conversation_ingress_id and _normalize_command_head(message) in {"/restart", "/update"}:
+            # Include this receipt in the command's checkpoint. Both can replace
+            # this process before the reply returns, and neither may run twice.
             runtime.store.add_conversation_ingress_id(_conversation_id_for_chat(chat_id), conversation_ingress_id)
         from nullion.users import personal_details_allowed
         if _normalize_command_head(message) == "/memory" and not personal_details_allowed(

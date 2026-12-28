@@ -104,6 +104,18 @@ def test_an_unclear_message_gets_an_answer_and_no_menu(chat, web, later):
     assert chat.parent() is None and chat.checks == 1
 
 
+@pytest.mark.parametrize("fitting", [("a",), ("a", "b")])
+def test_a_new_result_is_linked_only_if_one_finished_request_fits(fitting):
+    from nullion.turn_dispatch_choices import settled_without_asking
+    from nullion.turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
+
+    unclear = TurnDispatchDecision(TurnDispatchPolicy.PARALLEL, reason="ambiguous_dispatch_target", model_confidence=0.8,
+        model_effect="background_follow_up", clarification_targets=tuple((each, each) for each in fitting))
+    settled = settled_without_asking(None, "chat:1", unclear, "prüf das nach", active_ids=("running",), files_by_id={},
+                                     files={}, question=None, edited=False)
+    assert settled.dependency_turn_ids == (fitting if len(fitting) == 1 else ()) and not settled.clarification_targets
+
+
 def test_the_last_request_is_marked_as_the_one_that_asked(chat):
     chat.say("340 kronen in euro")
     chat.say("sag bei schnee bescheid", "Wie lange?" + MENU)

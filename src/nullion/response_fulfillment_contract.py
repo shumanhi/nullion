@@ -2393,10 +2393,12 @@ def operation_failure_reply(tool_results: Iterable[ToolResult], *, required_tool
         return "Some selected messages could not be read."
     browser_failures = [result for result in failures if result.tool_name.startswith("browser_")]
     if browser_failures:
-        from nullion.request_outcomes import _accepted_tracker_preparation
+        from nullion.request_outcomes import _accepted_tracker_preparation, trackers_already_met
 
         if _accepted_tracker_preparation(tool_results):
-            return "The tracker was created. A separate browser check could not be verified."
+            return (("No tracker was started, because the condition is already met." if trackers_already_met(tool_results)
+                     else "The tracker was created.")
+                    + " A separate browser check could not be verified.")
         reasons = {result.output.get("reason") for result in browser_failures
                    if isinstance(result.output, dict) and isinstance(result.output.get("reason"), str)}
         if "handler_timeout" in reasons:

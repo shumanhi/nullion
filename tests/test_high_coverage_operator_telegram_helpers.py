@@ -16036,7 +16036,7 @@ def test_operator_commands_cover_builder_memory_models_and_misc_routes(tmp_path,
     monkeypatch.setattr(operator_commands, "_render_codebase", lambda rt: "codebase summary")
     monkeypatch.setattr(operator_commands, "_render_system_context", lambda rt: "system context")
     monkeypatch.setattr(operator_commands, "_runtime_settings", lambda rt: settings)
-    monkeypatch.setattr(operator_commands, "_run_update_flow", lambda **kwargs: SimpleNamespace(success=True, from_version="1", to_version="2", steps=[]))
+    monkeypatch.setattr(operator_commands, "_run_update_flow", lambda **kwargs: SimpleNamespace(success=True, from_version="1", to_version="2", restart_needed=True, steps=[]))
     monkeypatch.setattr(operator_commands, "_do_restart", lambda *args, **kwargs: "restart")
     monkeypatch.setattr(operator_commands, "current_runtime_config", lambda model_client=None: SimpleNamespace(provider="openai", model="gpt", admin_forced_model=None, memory_enabled=True, web_access=True, browser_enabled=True, file_access=True, terminal_enabled=True, telegram_configured=True))
     monkeypatch.setattr(operator_commands, "_read_credentials", lambda: {"provider": "openai", "keys": {"openai": "sk"}, "models": {"openai": "gpt,gpt-mini"}})
@@ -16089,7 +16089,7 @@ def test_operator_commands_cover_builder_memory_models_and_misc_routes(tmp_path,
     )
     assert "Delivery receipts" in operator_commands.handle_operator_command(runtime, "/deliveries")
     assert "telegram:123" in operator_commands.handle_operator_command(runtime, "/deliveries all")
-    assert "Updated successfully" in operator_commands.handle_operator_command(runtime, "/update --force")
+    assert "Installing 2" in operator_commands.handle_operator_command(runtime, "/update --force")
     assert operator_commands.handle_operator_command(runtime, "/ping") == "Pong."
     assert operator_commands.handle_operator_command(runtime, "/unknown").startswith("Unknown command.")
 

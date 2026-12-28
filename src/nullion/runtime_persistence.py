@@ -449,6 +449,35 @@ def mark_doctor_action_announced(path: str | Path, action_id: str, announced_at:
                          (payload, "doctor_actions", action_id))
 
 
+def _saved_tasks(store: RuntimeStore, target: Path) -> tuple[set[str], dict[str, str]]:
+    """The tasks, and the current task of each chat, that this process last read from or wrote to this database."""
+    path = str(target.resolve())
+    if store._saved_tasks is None or store._saved_tasks[0] != path:
+        store._saved_tasks = (path, set(), {})
+    return store._saved_tasks[1:]
+
+
+def _remember_saved_tasks(store: RuntimeStore, target: Path, frame_ids, current: dict[str, str]) -> None:
+    store._saved_tasks = (str(target.resolve()), set(frame_ids), dict(current))
+
+
+def _merge_tasks(store: RuntimeStore, previous: RuntimeStore, target: Path) -> None:
+    """Keep the tasks that other processes started, changed or removed since this one last read or wrote them."""
+    known, known_current = _saved_tasks(store, target)
+    saved, own_current = previous.task_frames, dict(store.active_task_frames)
+    for frame_id in known - saved.keys():
+        store.remove_task_frame(frame_id)
+    for frame_id, frame in saved.items():
+        own = store.task_frames.get(frame_id)
+        if own is None and frame_id not in known or own is not None and frame.updated_at > own.updated_at:
+            store.add_task_frame(frame)
+    # The current task of a chat has no time of its own. A change made here counts, otherwise the saved one does.
+    for conversation_id in {*own_current, *previous.active_task_frames, *known_current}:
+        if own_current.get(conversation_id) == known_current.get(conversation_id):
+            frame_id = previous.active_task_frames.get(conversation_id)
+            store.set_active_task_frame_id(conversation_id, frame_id if frame_id in store.task_frames else None)
+
+
 def _merge_previous_checkpoint_records(store: RuntimeStore, previous: RuntimeStore, path: Path) -> None:
     from nullion.approval_resume import request_is_over, resume_claim_saved
 
@@ -659,6 +688,8 @@ _MERGED_SQLITE_COLLECTIONS = (
     "boundary_policy_rules",
     "mini_agent_runs",
     "missions",
+    "task_frames",
+    "active_task_frames",
     "events",
     "audit_records",
     "doctor_signals",
@@ -2795,6 +2826,7 @@ def _commit_runtime_store_sqlite(
                     previous_store._user_memory_collection_for_kind(entry.kind)[entry.entry_id] = entry
             _merge_previous_checkpoint_records(store, previous_store, target)
             _merge_doctor_actions(store, previous_store, _known_doctor_actions(store, target))
+            _merge_tasks(store, previous_store, target)
             merged_previous = True
         except Exception:
             merge_failed = True
@@ -2916,6 +2948,9 @@ def _commit_runtime_store_sqlite(
                             if len(measured) == len(_SQLITE_HISTORY_COLLECTIONS) else None)
     store._merge_owed = merge_failed
     _remember_doctor_actions(store, target, (row["action_id"] for row in payload.get("doctor_actions", ())))
+    if not merge_failed:
+        _remember_saved_tasks(store, target, (row["frame_id"] for row in payload.get("task_frames", ())),
+                              {row["conversation_id"]: row["frame_id"] for row in payload.get("active_task_frames", ())})
     sqlite_write_ms = (perf_counter() - sqlite_write_started_at) * 1000
     record_count = sum(
         len(rows) if isinstance(rows, list) else 0
@@ -3744,6 +3779,7 @@ def checkpoint_runtime_conversation_events(
             ("format_version", str(RUNTIME_STORE_FORMAT_VERSION)),
         )
         changed_event_keys = set()
+        written_tasks, written_current = set(), {}
         if encoded_rows:
             existing_rows = {
                 str(item_key): str(row_payload)
@@ -3784,6 +3820,10 @@ def checkpoint_runtime_conversation_events(
                 if previous is None or not same_chat_row(target, previous[0], encoded):
                     conn.execute(f"INSERT OR REPLACE INTO {table} (collection,item_key,payload,updated_at) VALUES (?,?,?,?)",
                                  (collection, identity, encoded, now))
+                if collection == "task_frames":
+                    written_tasks.add(payload["frame_id"])
+                elif collection == "active_task_frames":
+                    written_current[conversation_id] = payload["frame_id"]
             if store.active_task_frames.get(conversation_id) is None:
                 resets = [row for row in rows if row.get("event_type") in {"conversation.session_reset", "conversation.session_stopped"}
                           and row.get("conversation_id") == conversation_id and row.get("created_at")]
@@ -3801,6 +3841,10 @@ def checkpoint_runtime_conversation_events(
                     if not frame or (updated_at is not None and updated_at <= reset_at):
                         conn.execute(f"DELETE FROM {table} WHERE collection=? AND item_key=?",
                                      ("active_task_frames", conversation_id))
+                        written_current[conversation_id] = None
+    known, known_current = _saved_tasks(store, target)
+    known.update(written_tasks)
+    known_current.update(written_current)
     _log_runtime_sqlite_timing("conversation-event-save", started_at, target, records=len(rows))
     return target
 
@@ -3907,6 +3951,7 @@ def _load_runtime_store_sqlite(path: str | Path) -> RuntimeStore:
             name: mark._replace(last_item=getattr(store, name)[-1] if mark.position else None)
             for name, mark in saved.items()})
     _remember_doctor_actions(store, Path(path), (row["action_id"] for row in store.doctor_actions))
+    _remember_saved_tasks(store, Path(path), store.task_frames, store.active_task_frames)
     store._memory_checkpoint_path = Path(path)
     return store
 
@@ -3923,7 +3968,10 @@ def _load_runtime_store_sqlite_collections(
         timing_operation="load-merge",
         matching_history=matching_history,
     )
-    return _runtime_store_from_payload(payload)
+    store = _runtime_store_from_payload(payload)
+    if {"task_frames", "active_task_frames"} <= set(collections):
+        _remember_saved_tasks(store, Path(path), store.task_frames, store.active_task_frames)
+    return store
 
 
 

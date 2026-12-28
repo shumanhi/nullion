@@ -125,3 +125,47 @@ def test_verified_cron_upload_survives_contended_terminal_status(tmp_path, monke
     finally:
         allow_status.set()
         thread.join(timeout=5)
+
+
+def test_a_finished_answer_is_sent_after_a_slow_write_by_another_job(tmp_path, monkeypatch):
+    from nullion import crons
+    from nullion.cron_delivery import CronRunDeliveryCallbacks, cron_delivery_block_reason, run_cron_delivery_workflow
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    deliveries, send = telegram_boundary(monkeypatch)
+    job = crons.CronJob("busy-disk", "Noticias", "0 6 * * *", "Resume las noticias.",
+                        delivery_channel="telegram", delivery_target="123",
+                        next_run=(datetime.now(UTC) - timedelta(minutes=1)).isoformat())
+    crons.save_crons([job])
+    timers = []
+
+    def answer(*args, **kwargs):
+        # Another job's write takes longer than one attempt to read the claim.
+        writer = sqlite3.connect(runtime.checkpoint_path, isolation_level=None, check_same_thread=False)
+        writer.execute("BEGIN EXCLUSIVE")
+        timers.append(threading.Timer(2.5, writer.close))
+        timers[0].start()
+        return {"text": "Dos noticias nuevas.", "artifacts": [], "tool_results": [], "response_fulfilled": True}
+
+    def fire(current):
+        return run_cron_delivery_workflow(current, label="Scheduled task", callbacks=CronRunDeliveryCallbacks(
+            effective_channel=lambda job: job.delivery_channel, delivery_target=lambda job, channel: job.delivery_target,
+            run_agent_turn=answer, record_event=lambda *args, **kwargs: None, block_reason=cron_delivery_block_reason,
+            save_web_delivery=lambda *args: pytest.fail("Expected Telegram"), send_platform_delivery=send,
+            health_store_path=runtime.checkpoint_path))
+
+    scheduler = crons.CronScheduler(fire, store_path=runtime.checkpoint_path)
+    scheduler._tick()
+    thread = scheduler._running[job.id][0]
+    thread.join(timeout=30)
+    timers[0].join()
+    assert not thread.is_alive()
+    assert ["Dos noticias nuevas." in str(sent) for sent in deliveries] == [True]
+    deadline = time.monotonic() + 10
+    while True:
+        with sqlite3.connect(runtime.checkpoint_path) as inspection:
+            health = inspection.execute("SELECT status FROM cron_tracker_runs").fetchall()
+        if health == [("succeeded",)]:
+            break
+        assert time.monotonic() < deadline, health
+        time.sleep(.05)

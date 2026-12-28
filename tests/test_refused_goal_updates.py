@@ -232,3 +232,69 @@ def test_a_note_about_found_files_leaves_the_proof_of_a_command_alone(tmp_path, 
     command.output["exit_code"] = 1
     refresh(goals, [command])
     assert goals["g"]["status"] == "pending"
+
+
+def _closed(identity, address, tool="browser_run_task", reason="source_timeout", **output):
+    return ToolResult(identity, tool, "failed", {"result_kind": "browser_page_collection", "failure_reason": reason, "pages": [
+        {"status": "failed", "requested_url": address, "failure_reason": reason, "read_kind": "text"}], **output}, "not read")
+
+
+def _opened(identity, address, text="Zimmer 120 €", **output):
+    return ToolResult(identity, "browser_run_task", "completed", {
+        "result_kind": "source_observations", "page_url": address, "goal_status": "answered", "report_status": "partial",
+        "observations": [{"value": text, "quote": text, "source_url": address}] if text else [], **output})
+
+
+def _close(*failed, before=()):
+    refs = [{"invocation_id": row.invocation_id, "json_pointer": "/failure_reason", "value": row.output["failure_reason"]} for row in failed]
+    return apply_scope(apply_scope({}, GOAL, []), {"outcome_updates": [{"id": "g", "status": "blocked", "evidence": refs}]}, [*before, *failed])
+
+
+HOTELS = "https://www.example.com/"
+FAILED = _closed("f1", HOTELS), _closed("f2", HOTELS + "liste", "browser_read_pages", "source_error")
+
+
+@pytest.mark.parametrize("later, opens", [
+    (_opened("v", HOTELS + "haus/1"), True),
+    (_opened("v", "https://booking.example.com/haus/1"), True),
+    (_opened("v", "https://example.org/"), False),  # Not the website that was asked for.
+    (replace(_opened("v", HOTELS), tool_name="web_search"), False),
+    (replace(_opened("v", HOTELS), tool_name="chat_history_search"), False),
+    (_opened("v", HOTELS, text=""), False),
+    (_opened("v", HOTELS, goal_status="blocked", report_status="blocked"), False),
+    (_opened("v", HOTELS, requires_user_choice=True), False),
+    (replace(_opened("v", HOTELS), response_requirements={"_retained_observation": True}), False),
+    (_closed("v", HOTELS), False),
+])
+def test_a_goal_closed_by_failed_reads_opens_when_the_website_delivers(later, opens):
+    goals = _close(*FAILED)
+    refresh(goals, FAILED)
+    assert goals["g"]["status"] == "blocked"
+    goals = json.loads(json.dumps(goals))  # A resumed turn reads it from its saved state.
+    refresh(goals, [*FAILED, later])
+    assert goals["g"]["status"] == ("pending" if opens else "blocked")
+    assert ("reopened_because" in goals["g"]) is opens and "_blocked_after" not in json.dumps(snapshot(goals))
+    if opens:
+        # Closed again with the later visit known, it stays closed.
+        again = apply_scope(goals, {"outcome_updates": [{"id": "g", "status": "blocked", "evidence": [
+            {"invocation_id": "f1", "json_pointer": "/failure_reason", "value": "source_timeout"}]}]}, [*FAILED, later])
+        refresh(again, [*FAILED, later])
+        assert again["g"]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("failed", [
+    _closed("f1", HOTELS, reason="source_authentication_required"), _closed("f1", HOTELS, reason="search_check"),
+    _closed("f1", HOTELS, terminal_user_action_required=True),
+    ToolResult("f1", "web_search", "failed", {"failure_reason": "source_error"}, "no search"),
+])
+def test_a_goal_that_waits_for_the_person_or_names_no_page_stays_closed(failed):
+    goals = _close(failed)
+    refresh(goals, [failed, _opened("v", HOTELS)])
+    assert goals["g"]["status"] == "blocked"
+
+
+def test_a_visit_known_before_the_goal_was_closed_does_not_open_it():
+    visit = _opened("v", HOTELS)
+    goals = _close(*FAILED, before=(visit,))
+    refresh(goals, [visit, *FAILED])
+    assert goals["g"]["status"] == "blocked"

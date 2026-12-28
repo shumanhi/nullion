@@ -1073,6 +1073,7 @@ def browser_snapshot_from_events(events, conversation_id, workspace_id, max_age,
                 if not any(row.get("semantic_role") in {"entity", "attribute"} for row in records):
                     return {"reason": "latest_browser_lookup_incomplete"}
                 snapshot["report_status"] = "partial"
+            if output.get("report_status") == "partial" or output.get("unknowns"):
                 snapshot["unknowns"] = [str(item)[:300] for item in (output.get("unknowns") or ())[:8]]
             page = output.get("retained_result_page")
             if isinstance(page, dict):

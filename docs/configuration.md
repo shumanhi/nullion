@@ -312,7 +312,8 @@ saved, and a scheduled job still keeps the timings of its own run.
 
 `nullion update` follows the latest release; `nullion update --hash` follows
 repository head, which may include unreleased behavior. Health checks and
-rollback protect updates but do not replace backing up your data. Before an update,
+rollback protect updates but do not replace backing up your data. An update waits for
+running scheduled tasks and restarts Nullion by itself when it is done. Before an update,
 Nullion saves a copy of `runtime.db` and keeps up to three such copies. Recovery
 commands and troubleshooting are in [Support](support.md).
 

@@ -153,14 +153,14 @@ def test_telegram_update_shows_progress_until_the_terminal_reply(environment, tm
             SimpleNamespace(update_id=60, message=Message()), SimpleNamespace(bot=None)))
         try:
             async with asyncio.timeout(6):
-                while "Checking for an update" not in await updates.get():
+                while "Checking for updates" not in await updates.get():
                     pass
             assert not task.done()
             assert len([operation for operation, _ in operations if operation == "send"]) == 1
         finally:
             allow_fetch.set()
             await asyncio.wait_for(task, timeout=15)
-        assert any(operation == "send" and "Already up to date: v1.0.0" in text
+        assert any(operation == "send" and "You’re up to date" in text and "v1.0.0" in text
                    for operation, text in operations)
         assert operations[-1] == ("delete", "")
 

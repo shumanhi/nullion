@@ -16,14 +16,13 @@ from tests.workflow_provider_protocol import workflow_provider_reply
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker E2E")
 
 
-def changing_model(change, first, second, calls, *, after_question=False):
+def changing_model(change, first, second, calls, *, named=True):
     class Model:
         def create(self, **kwargs):
             context = json.dumps(kwargs.get("messages", []), ensure_ascii=False)
             if "allowed_target_indexes" in context:
-                target = ({"relationship": "ambiguous", "plausible_target_indexes": [0, 1]} if after_question
-                          else {"relationship": "follow_up", "target_index": 0, "target_is_explicit": True})
-                return {"content": [{"type": "text", "text": json.dumps({"effect": "revise", "confidence": .94, **target})}]}
+                return {"content": [{"type": "text", "text": json.dumps({"effect": "revise", "confidence": .94,
+                    "relationship": "follow_up", "target_index": 0, "target_is_explicit": named})}]}
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol is not None:
                 return protocol
@@ -40,15 +39,15 @@ def changing_model(change, first, second, calls, *, after_question=False):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["For tomorw", "Für morgen", "明日"])
-@pytest.mark.parametrize("after_question", [False, True])
-async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, after_question):
+@pytest.mark.parametrize("named", [True, False])
+async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, named):
     from nullion import request_progress
 
     monkeypatch.setattr(request_progress, "STOPPED_STATUS_SECONDS", 1)
     first, second = threading.Event(), threading.Event()
     calls = []
 
-    model = changing_model(change, first, second, calls, after_question=after_question)
+    model = changing_model(change, first, second, calls, named=named)
     _, runtime, _db = setup(tmp_path, monkeypatch, model)
     settings = load_settings(env={"NULLION_TELEGRAM_OPERATOR_CHAT_ID": "42", "NULLION_TELEGRAM_CHAT_ENABLED": "true",
         "NULLION_TASK_PLANNER_FEED_MODE": "off"})
@@ -100,20 +99,15 @@ async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, a
         return [shown.text for shown in screen if shown.owner == owner]
 
     try:
-        if after_question:
+        if not named:
             await asyncio.wait_for(send("こんにちは", 9), 30)
         trains = send("今日の列車", 10)
         await until(lambda: calls and of(10))
         changed = send(change, 11)
-        if after_question:
-            await asyncio.wait_for(changed, 30)
-            assert "1." in of(11)[0] and change not in of(10)[0]
-            changed = send("1" if "列車" in of(11)[0].split("2.")[0] else "2", 12)
         # At once: the model call of the old request has not even returned yet.
         await until(lambda: change in of(10)[0])
         assert not first.is_set()
-        owner = 12 if after_question else 11
-        await until(lambda: True in calls and of(owner))
+        await until(lambda: True in calls and of(11))
         second.set()
         await asyncio.wait_for(asyncio.gather(trains, changed), 30)
         # Then the old notice goes, and only the changed request is left.
@@ -121,7 +115,7 @@ async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, a
     finally:
         first.set()
         second.set()
-    assert any("NEW_ANSWER" in text for text in of(owner))
+    assert any("NEW_ANSWER" in text for text in of(11))
     assert not any("OLD_ANSWER" in shown.text for shown in screen)
 
 

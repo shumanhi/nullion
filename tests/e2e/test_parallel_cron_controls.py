@@ -59,6 +59,9 @@ def test_parallel_runs_deliver_and_plain_chat_stays_fast(tmp_path,monkeypatch,re
             from cron_scheduler_helpers import finish_scheduler
             finish_scheduler(app.state.cron_scheduler)
             for job in jobs:
+                # A busy database defers the saved result and never holds up the job.
+                deadline=time.monotonic()+15
+                while crons.get_cron(job.id).last_result=='running' and time.monotonic()<deadline:time.sleep(.02)
                 assert crons.get_cron(job.id).last_result=='ok'
                 assert client.patch('/api/crons/'+job.id,json={'enabled':False}).json()['ok']
         history=get_chat_store().load_messages('web:parallel-proof',limit=30)

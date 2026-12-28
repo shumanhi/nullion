@@ -65,7 +65,8 @@ class PageFact(BaseModel):
         'ID of the planned detail this answers. Put any other useful fact under the closest one. Several facts can share an ID.'))]
     text: Annotated[str, Field(min_length=1, max_length=420, description=(
         'The fact for the reader, short. Leave out the item name and the detail’s label. For when something takes place give only '
-        'days and times, such as “5–8 p.m., last entry 7:15 p.m.”, and put advice under the detail that recommends the item.'))]
+        'days and times, such as “5–8 p.m., last entry 7:15 p.m.”, and put advice under the detail that recommends the item. '
+        'Whether a price meets a limit of the request always starts with the price that the page shows, then names the limit.'))]
     page: Annotated[str, Field(pattern=r'^P[1-9]\d*$', description=(
         'Page it stands on, such as P3. Take all facts of an item from as few pages as possible, its own page first. '
         'Use another page only for something that these do not say.'))]
@@ -437,6 +438,9 @@ _OPEN_FOR_LIST = (
     'one per open item, on the site of the item itself, the page that states the most of what is open for it. This takes several seconds, happens once, and '
     'brings all of them together, so name them all now. Then leave items empty: you get the pages and write the list once, from everything. '
     'Give an empty list if the pages have what was asked for most items, or no shown link would help. Never a form, a search or a page already read.')
+_SITE_PAGE = (
+    'Only with find_on_site_first: the ID of a page above that stands on that website, such as P2. If several sites could show it, the one of whoever '
+    'runs or publishes what is asked about. Without a page the website may not open. Otherwise an empty text.')
 # Said only while links can still be asked for. The form of a website is no such link.
 _LINK_BEFORE_SITE = ' Empty too while a shown link that was not opened yet can lead to it without such a form: ask for that link instead.'
 _HEADING_LINE = re.compile(r'\s*(?:(?P<level>#{1,6})\s+(?P<marked>.*?\S)\s*#*|[^\w*•-]*\*\*(?P<bold>(?:(?!\*\*).)+)\*\*[ :：]*)\s*')
@@ -454,6 +458,7 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
     from nullion.research_presentation import usable_headline
     from nullion.reasoning_guidance import RECENCY_EVIDENCE_GUIDANCE
     from nullion.retained_work_context import INSPECT_TOOL
+    from nullion.search_coverage import is_results_page
     from nullion.wide_tables import split_values
 
     row = _inline_schema(TypeAdapter(ProseOutcome))
@@ -470,6 +475,7 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
         asks['search_first'] = {'type': 'array', 'maxItems': 3, 'items': {'type': 'string', 'maxLength': 160}, 'description': _SEARCH_FIRST}
     if 'site' in ask_first:
         asks['find_on_site_first'] = {'type': 'string', 'maxLength': 160, 'description': _SITE_FIRST + (_LINK_BEFORE_SITE if 'open_first' in asks else '')}
+        asks['site_page'] = {'enum': [*(page.id for page in evidence.pages if page.opened and not is_results_page(page.url)), ''], 'description': _SITE_PAGE}
     if asks:
         fields = form['input_schema']['properties']
         fields['answer'] = {**fields['answer'], 'minLength': 0}
@@ -496,13 +502,15 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
             # With page marks, plain text is the answer. It proves no outcome, and its marks become links like any other.
             draft, state = {'answer': text}, 'plain_answer'
         answer = draft.get('answer') if draft is not None else None
-        evidence.open_first, evidence.search_first, evidence.site_first = [], [], ''
+        evidence.open_first, evidence.search_first, evidence.site_first, evidence.site_page = [], [], '', ''
         if asks and draft is not None and not (isinstance(answer, str) and answer.strip()):
             queries = rows[:3] if 'search_first' in asks and isinstance(rows := draft.get('search_first'), list) else ()
             part = draft.get('find_on_site_first') if 'find_on_site_first' in asks else None
             evidence.open_first = _named_links(draft.get('open_first'), evidence) if 'open_first' in asks else []
             evidence.search_first = [query for value in queries if isinstance(value, str) and (query := ' '.join(value[:160].split()))]
             evidence.site_first = ' '.join(part[:160].split()) if isinstance(part, str) else ''
+            meant = evidence.by_id.get(page) if evidence.site_first and isinstance(page := draft.get('site_page'), str) else None
+            evidence.site_page = meant.url if meant else ''
             if evidence.asks_first:
                 if diagnostics is not None:
                     diagnostics['writer_submission_state'] = 'asks_first'
@@ -1327,6 +1335,16 @@ def _local_time(moment, zone):
         return moment
 
 
+def _untrusted(text):
+    """Text from outside, without secrets, between the marks that it cannot close itself."""
+    from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+    from nullion.redaction import redact_text
+
+    for marker in (UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END):
+        text = text.replace(marker, '(' + marker[1:])
+    return f'{UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START}\n{redact_text(text)}\n{UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END}'
+
+
 class PageEvidence:
     """The pages one answer attempt can cite, numbered in the order they were read."""
 
@@ -1335,6 +1353,7 @@ class PageEvidence:
         from nullion.request_outcomes import eligible_public_source_receipt
         from nullion.retained_work_context import _browser_document, _document_captures, _near_repeats, _parent_source_provenance
         from nullion.search_coverage import observed_source_urls
+        from nullion.source_observation_contract import partial_source_report_disclosures
 
         self.forecast_references, self.account_references = {}, {}
         self.references = {}
@@ -1345,12 +1364,14 @@ class PageEvidence:
         # What the writer says stays open without telling the reader, by outcome.
         self.still_open = {}
         # Linked pages, one round of searches or the part that only the website itself can show, needed before writing at all.
-        self.open_first, self.search_first, self.site_first = [], [], ''
+        self.open_first, self.search_first, self.site_first, self.site_page = [], [], '', ''
         # The menu that the writer of a plain answer offers below it.
         self.follow_up = None
         usable = [row for row in results if source_completed(row) and eligible_public_source_receipt(row)
                   and row.tool_name != 'web_search'
                   and (retained or not (row.response_requirements or {}).get('_retained_observation'))]
+        # What a visit to a website could not settle, in its own words.
+        self.left_open = partial_source_report_disclosures(usable)
         order = {row.invocation_id: index for index, row in enumerate(results)}
         opened = {row.invocation_id: set(observed_source_urls(row.output, tool_name=row.tool_name)) for row in usable}
         captures = list(_document_captures([row for row in reversed(usable) if _browser_document(row, source_completed)],
@@ -1621,7 +1642,6 @@ class PageEvidence:
 
     def places_message(self, part):
         """Where the opened pages speak about a part that the writer missed, or nothing."""
-        from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
         from nullion.redaction import redact_text, whole_secrets
         from nullion.wide_tables import with_column_numbers
 
@@ -1629,11 +1649,21 @@ class PageEvidence:
             return ''
         shown = '\n\n'.join(f'({page.id}, from character {start})\n{with_column_numbers(text[start:end])}' for page, text, *span in places
                             for start, end in [whole_secrets(text)(*span)] if start < end)
-        for marker in (UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END):
-            shown = shown.replace(marker, '(' + marker[1:])
         return (f'You asked for this on the website: {redact_text(part)}\nThe pages already read speak about it here. If that settles it, write '
                 'the answer now. Only if it does not, name it in the same field again, and the website is used.\n'
-                f'{UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START}\n{redact_text(shown)}\n{UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END}')
+                + _untrusted(shown))
+
+    def left_open_message(self):
+        """What a visit to a website says it could not settle, or nothing. Its rows alone read as if they were everything."""
+        from nullion.redaction import redact_text
+
+        if not self.left_open:
+            return ''
+        return ('The visit to the website could not settle these points. They are its own words, not text of a page, so never quote them. '
+                'The pages and rows above come first: a point never takes back or weakens what they show, also if it names the same thing. '
+                'Compare what is left with the question. If it is a part of what the question asks and nothing above shows it, that part '
+                'stays open: the answer says so, and its outcome is not complete. Leave out every point that the question does not ask for.\n'
+                + _untrusted('\n'.join(f'- {redact_text(" ".join(point.split()))[:300]}' for point in self.left_open[-8:])))
 
     # Finding a quote again.
 
@@ -2188,9 +2218,9 @@ class _ItemCheck:
             return 'quote_not_on_page'
         # What holds for other days or another size is worth showing, but it is no answer yet. The page has to name them.
         # What the request says too, such as its number of people, is no difference.
-        if (fact.get('status', 'supported') == 'supported' and (named := (fact.get('only_for') or '').strip()) and self.evidence.places(page, named)
+        if ((named := (fact.get('only_for') or '').strip()) and self.evidence.places(page, named)
                 and not re.search(rf'(?<!\w){re.escape(plain(named))}(?!\w)', self.evidence.asked)):
-            fact = {**fact, 'status': 'partial'}
+            fact = {**fact, 'other_scope': True, 'status': 'partial' if fact.get('status', 'supported') == 'supported' else fact['status']}
         text, own_verdict = plain(fact['text']), fact.get('verdict')
         if page.worker and not own_verdict:
             whose = {place: self.whose(page, place[0]) for place in places}
@@ -2217,6 +2247,9 @@ class _ItemCheck:
         amounts = _amounts(text)
         # Only $4 more is worked out from two quoted prices.
         amounts -= {price for price in amounts if not _among(price, quoted) and not _missing({price}, quoted)}
+        # A limit from the request, as in $447 of at most $600, is no price of the page. Alone it could pass for one.
+        limits = {price for price in amounts if price[1] in self.evidence.asked_numbers and not _among(price, quoted)}
+        amounts = amounts - limits or amounts
         if amounts:
             priced = [place for place in places if all(_among(price, place[1].amounts) for price in amounts)]
             if not priced and not quoted and {price for _, price in amounts} <= {
@@ -2733,7 +2766,8 @@ class _ItemCheck:
         # A summary reads as a sentence. Any other detail stands behind its label.
         if sure and spec.get('presentation') != 'synthesis':
             return replace(field, value=without_full_stop(text), source_url=page.url)
-        return replace(field, value=text if sure else None, statement=text, source_url=page.url)
+        return replace(field, value=text if sure else None, statement=text, source_url=page.url,
+                       other_scope=not sure and any(proof.fact.get('other_scope') for proof in chosen))
 
 
 # This many times in a row in even steps are a menu to choose from, not the few that are free.

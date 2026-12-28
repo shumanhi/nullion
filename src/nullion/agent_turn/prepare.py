@@ -232,6 +232,7 @@ def _source_context(turn: _ModelRequest) -> _SourceContext:
         producer_context,
         protected_action_receipt,
         research_document_context,
+        task_findings,
     )
 
     focused_artifact = _is_focused_artifact_model_registry(source.registry)
@@ -409,10 +410,12 @@ def _source_context(turn: _ModelRequest) -> _SourceContext:
     opened_chars = opened_text_chars(
         turn.results, turn.state.get("completion_requirement_contract_cache"),
         lambda result: protected_action_receipt(result, turn.registry))
-    history_chars += opened_chars
+    # So do the findings of a task that worked through a site. They would push out everything else, or be cut themselves.
+    own_room = opened_chars + sum(task_findings(turn.results).values())
+    history_chars += own_room
     if remaining is not None:
-        source.evidence_budget += opened_chars
-        remaining += opened_chars
+        source.evidence_budget += own_room
+        remaining += own_room
     # A step that writes now gets the pages themselves, below.
     last_step = turn.budget is not None and (turn.budget.job_can_open_nothing() or _must_write_now(turn))
     source.messages, source.inspection_available = producer_context(
@@ -787,8 +790,12 @@ def _assess_captured_sources(turn, source, checkpoint, current_results, current_
     return progress
 
 
+# After this many steps in a row that only opened saved text, the next step has to use it.
+_LOOKS_IN_A_ROW = 5
+
+
 def _limit_unproductive_inspections(turn, source, progress=None):
-    from nullion.retained_work_context import inspection_progress
+    from nullion.retained_work_context import inspection_progress, looks_in_a_row
 
     # A compact packet can expose inspection later in this same attempt.
     # Keep progress even when the initial menu has no inspection tool.
@@ -796,6 +803,15 @@ def _limit_unproductive_inspections(turn, source, progress=None):
         progress = inspection_progress(turn.results, source.metadata)
         source.repeated_without_new_evidence = progress.repeated >= 2
     if not source.inspection_available:
+        return
+    if looks_in_a_row(turn.results, source.metadata) >= _LOOKS_IN_A_ROW:
+        source.inspection_available = False
+        source.advise(
+            "The last steps only opened saved results. Use what they showed now: take the next step the request needs, "
+            "or answer with the findings and their limits. Record supported outcomes in that same reply, unless it "
+            "holds a code_mode program. Text opened earlier may no longer be shown in full. Do not guess what it said: "
+            "say what you could not check. Saved results can be opened again after another step."
+        )
         return
     # A fresh window advances inspection, while only checkpoint updates
     # close requirements. Keep inspection available for genuine omissions.

@@ -27,10 +27,13 @@ from nullion.live_tracking import (
     validate_plan,
     validate_prepared_observations,
     evaluate_semantic,
+    trial_read,
+    evaluate_structured,
     observation_preparation,
     prepared_record_identity_keys,
     observation_problem,
     EVALUATION_TIMEOUT_SECONDS,
+    SOURCE_TRIAL_SECONDS,
 )
 from nullion.tools import (
     ToolInvocation,
@@ -38,6 +41,7 @@ from nullion.tools import (
     ToolSpec,
     ToolRiskLevel,
     ToolSideEffectClass,
+    tool_execution_remaining_seconds,
     _action_receipt,
 )
 
@@ -253,11 +257,13 @@ def _conversation(invocation):
     return conversation
 
 
-def register_live_tracker_tools(registry, *, model_client_getter=None):
+def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_store_getter=None):
     # Entry points may attach the current model after core tools are registered.
     # Existing handlers must see that binding too; re-registration is idempotent.
     if model_client_getter is not None:
         registry.live_tracker_model_client_getter = model_client_getter
+    if runtime_store_getter is not None:
+        registry.live_tracker_runtime_store_getter = runtime_store_getter
 
     def validate_selected_history(matcher):
         # New model-authored conditions must choose comparison semantics. Keep
@@ -490,7 +496,48 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                     except ValueError as exc:
                         raise LiveTrackerPlanError(str(exc), code='source_replay_required',
                             step=index, tool_name=step['tool_name']) from exc
+                # Carry only trusted runtime session state. Tool arguments and
+                # user text cannot choose another conversation's browser handle.
+                source_refresh = args.get("source_refresh", DEFAULT_SOURCE_REFRESH)
+                if source_refresh not in {"reuse", "navigate"}:
+                    raise LiveTrackerPlanError("Choose a registered source refresh mode", code="invalid_source_refresh", allowed=["reuse", "navigate"])
+                probe_contexts = []
+                for step, observed, setup in zip(probe, observations, setups, strict=True):
+                    source_context = {
+                        key: context[key]
+                        for key in ("browser_session_scope", "browser_session_owner", "browser_session_id")
+                        if isinstance(context.get(key), str) and context[key]
+                    }
+                    schema = registry.get_spec(step["tool_name"]).input_schema or {}
+                    if (source_context and "session_id" in schema.get("properties", {})
+                            and isinstance(observed, dict) and isinstance(observed.get("session_id"), str)
+                            and observed["session_id"]):
+                        source_context["browser_session_id"] = observed["session_id"]
+                    if setup:
+                        # A creator's physical tab is process-local. Bind the
+                        # recipe, not the creator's handle, to the worker.
+                        source_context = {"observation_setup": setup, "observation_refresh": source_refresh}
+                    probe_contexts.append(source_context)
+                runtime_store = getattr(registry, "live_tracker_runtime_store_getter", None)
+                if any(setups) and prepared is not None and callable(runtime_store):
+                    # The creator's tab can show a view that its address alone does not open.
+                    trial = trial_read({"probe": probe, "probe_contexts": probe_contexts, "matcher": matcher,
+                                        "principal_id": invocation.principal_id,
+                                        "conversation_id": _conversation(invocation)},
+                                       registry=registry, runtime_store=runtime_store())
+                    if "outputs" not in trial:
+                        raise LiveTrackerPlanError(
+                            "Opened again in a new tab, the source could not be read like the prepared read. Open it "
+                            "again, show the wanted part only by pressing visible tabs or buttons, fill nothing in, wait "
+                            "for text that stands only in that part, and read it again. Or use another source. If "
+                            "neither works, tell the user that this page cannot be tracked and no tracker was created.",
+                            code="source_not_repeatable", problem=observation_problem(trial["outcome"]))
+                    observations = trial["outputs"]
+                    validate_prepared_observations(probe, matcher, {
+                        json.dumps(step, ensure_ascii=False, sort_keys=True, default=str): output
+                        for step, output in zip(probe, observations, strict=True)})
                 evaluator = getattr(registry, "live_tracker_model_client_getter", None)
+                check = None
                 initial_snapshot = None
                 initial_record_keys = None
                 if matcher["kind"] == "semantic" and prepared is not None and callable(evaluator):
@@ -518,28 +565,23 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                         initial_snapshot = dict(check.comparison_snapshot)
                     elif matcher.get('history_mode', 'records') == 'records':
                         initial_record_keys = prepared_record_identity_keys(outputs)
-                # Carry only trusted runtime session state. Tool arguments and
-                # user text cannot choose another conversation's browser handle.
-                source_refresh = args.get("source_refresh", DEFAULT_SOURCE_REFRESH)
-                if source_refresh not in {"reuse", "navigate"}:
-                    raise LiveTrackerPlanError("Choose a registered source refresh mode", code="invalid_source_refresh", allowed=["reuse", "navigate"])
-                probe_contexts = []
-                for step, observed, setup in zip(probe, observations, setups, strict=True):
-                    source_context = {
-                        key: context[key]
-                        for key in ("browser_session_scope", "browser_session_owner", "browser_session_id")
-                        if isinstance(context.get(key), str) and context[key]
-                    }
-                    schema = registry.get_spec(step["tool_name"]).input_schema or {}
-                    if (source_context and "session_id" in schema.get("properties", {})
-                            and isinstance(observed, dict) and isinstance(observed.get("session_id"), str)
-                            and observed["session_id"]):
-                        source_context["browser_session_id"] = observed["session_id"]
-                    if setup:
-                        # A creator's physical tab is process-local. Bind the
-                        # recipe, not the creator's handle, to the worker.
-                        source_context = {"observation_setup": setup, "observation_refresh": source_refresh}
-                    probe_contexts.append(source_context)
+                if matcher["kind"] == "structured" and prepared is not None:
+                    check = evaluate_structured(matcher, observations, None)
+                if (check is not None and check.status == "matched" and args.get("stop_after_match", False)
+                        and matcher.get("history_mode", "current") == "current"):
+                    # A tracker that stops at its first match would only repeat this answer at once.
+                    summary = "No tracker was started, because the condition is already met."
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+                        "state": "already_met", "current_result": check.summary,
+                        "source_preparation": {"status": "verified", "admitted_probe_count": len(probe)},
+                        "message": summary + " Give the user the current result as the answer.",
+                        "action_receipt": _action_receipt(
+                            action="unchanged", object_type="live_tracker", object_name=str(args.get("name") or ""),
+                            summary=summary, delivery_required=True)})
+                if (remaining := tool_execution_remaining_seconds()) is not None and remaining < 1:
+                    # The call is about to be reported as failed, so nothing may be saved after that.
+                    raise LiveTrackerPlanError("Preparing this tracker took too long. No tracker was created.",
+                                               code="preparation_timed_out")
                 now = utcnow()
                 if initial_snapshot is not None:
                     initial_snapshot['plan_binding'] = snapshot_plan_binding(probe, probe_contexts)
@@ -792,6 +834,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
             "ask the user to choose numbered live-versus-recurring options before creating anything. Prepare and test a narrow source probe first. "
             "When the user explicitly requests creation and supplies the lifetime and check frequency, that instruction authorizes creation "
             "subject to the current permission policy. Verify the source and create the tracker; do not add a redundant confirmation question. "
+            "Call it even if the source already shows the condition as met. A one-shot tracker is then not started, and the current result is returned. "
             "To amend active timing use update_live_tracker; never stop and recreate a valid saved source merely to correct its duration or cadence. "
             "For continuation of an existing saved tracker, use list_live_trackers and resume_live_tracker with its id and a user-selected new duration or expires_at; "
             "reuse its stored probe instead of creating a duplicate or preparing the source again. Request that scope when needed. "
@@ -826,7 +869,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None):
                 requires_approval=name == "delete_live_tracker",
                 permission_scope="exact_invocation" if name == "delete_live_tracker" else "global",
                 handler_managed_approval=name == "delete_live_tracker",
-                timeout_seconds=EVALUATION_TIMEOUT_SECONDS + 5 if name == "create_live_tracker" else 10,
+                timeout_seconds=EVALUATION_TIMEOUT_SECONDS + SOURCE_TRIAL_SECONDS + 5 if name == "create_live_tracker" else 10,
                 action_review_context=creation_review_context if name == 'create_live_tracker' else None,
                 capability_tags=("live_tracking", "scheduler_inventory") if name == 'list_live_trackers' else ("live_tracking",),
                 replay_safe_after_completion=name != "list_live_trackers",

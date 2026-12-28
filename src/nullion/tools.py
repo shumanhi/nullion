@@ -1778,6 +1778,9 @@ class ToolSpec:
     # Adapter-declared READ prerequisites for replaying a prepared observation
     # in another process. Tool output alone never grants this authority.
     observation_setup_tools: tuple[str, ...] = ()
+    # Arguments that only a saved recipe can hold. The model never sees them, and
+    # replay passes them in the flow context, never as call arguments.
+    observation_setup_arguments: dict[str, object] | None = None
     observation_requires_setup: bool = False
     observation_repair_parameters: tuple[str, ...] = ()
     context_argument_bindings: tuple[tuple[str, str], ...] = ()
@@ -22491,7 +22494,11 @@ def _build_run_cron_handler(cron_runner: Callable[..., str | dict[str, object] |
         result_store_path = _runtime_db_path()
         stamp = begin_manual_run(result_store_path, job)
         if stamp is None:
-            from nullion.cron_scheduler_state import leases, lease_owner_alive
+            from nullion.cron_scheduler_state import leases, lease_owner_alive, update_running
+            if update_running(result_store_path):
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                    {"id": job.id, "reason": "update_running", "execution_started": False},
+                    "Nullion is being updated. The task was not started. It can be started again after the restart.")
             token = leases(result_store_path).get(job.id)
             if token:
                 owner_state = "live" if lease_owner_alive(token) is True else "unknown"

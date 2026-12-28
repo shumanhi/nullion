@@ -23,6 +23,7 @@ import uuid
 logger = logging.getLogger(__name__)
 _local=threading.local()
 LEASE_SECONDS=120
+_UNCLAIMED_READ_SECONDS = 2
 _STATUS_WRITE_SECONDS = .1
 # After an approved action, the caller waits this long for a busy database. A result that waits only
 # in memory is lost if Nullion stops, and the job would still say that it needs an approval.
@@ -162,11 +163,58 @@ def _waiting_to_publish_web_match(path, job):
     return web_cron_publication_pending(path, job_id=job.id, matches_only=True) is not False
 
 
+# An update holds this row in the lease table while it replaces the code, so that no job starts on half old and half new code.
+UPDATE_HOLD = 'nullion:update'
+# An update can take this long. After a finished one, the restart gets the shorter time.
+_UPDATE_SECONDS, _RESTART_SECONDS = 1800, 120
+
+
+def _update_holds(conn):
+    return conn.execute('SELECT 1 FROM cron_execution_leases WHERE cron_id=?', (UPDATE_HOLD,)).fetchone() is not None
+
+
+def begin_update(path):
+    """Let no further job start. False if an update in another process has the hold already."""
+    token = f'manual:{os.getpid()}:{uuid.uuid4().hex}'
+    with connection(path) as conn:
+        _prune_execution_leases(conn, path, now().isoformat())
+        until = (now() + timedelta(seconds=_UPDATE_SECONDS)).isoformat()
+        taken = conn.execute('INSERT OR IGNORE INTO cron_execution_leases VALUES (?,?,?)', (UPDATE_HOLD, token, until)).rowcount
+    return taken == 1
+
+
+def end_update(path, *, restart_follows):
+    """Let jobs start again after the update of this process. If a restart follows, the hold ends with this process, or
+    after a short time if the restart never comes."""
+    until = now() + timedelta(seconds=_RESTART_SECONDS if restart_follows else 0)
+    with connection(path) as conn:
+        conn.execute('UPDATE cron_execution_leases SET expires_at=? WHERE cron_id=? AND token LIKE ?',
+                     (until.isoformat(), UPDATE_HOLD, f'manual:{os.getpid()}:%'))
+
+
+def take_over_update(path):
+    """Continue the hold of the update that started this process, or begin one."""
+    token = f'manual:{os.getpid()}:{uuid.uuid4().hex}'
+    with connection(path) as conn:
+        conn.execute('INSERT INTO cron_execution_leases VALUES (?,?,?) ON CONFLICT(cron_id) DO UPDATE SET '
+                     'token=excluded.token, expires_at=excluded.expires_at',
+                     (UPDATE_HOLD, token, (now() + timedelta(seconds=_UPDATE_SECONDS)).isoformat()))
+
+
+def update_running(path):
+    return UPDATE_HOLD in leases(path)
+
+
+def running_jobs(path):
+    return [job_id for job_id in leases(path) if job_id != UPDATE_HOLD]
+
+
 def claim_scheduled(path,job,limit):
     from nullion.crons import CronJob,_CRON_COLLECTION,_compute_job_next_run,_payload_is_deleted
     with connection(path) as conn:
         stamp=now().isoformat()
         _prune_execution_leases(conn, path, stamp)
+        if _update_holds(conn):return None
         if conn.execute('SELECT 1 FROM cron_execution_leases WHERE cron_id=?',(job.id,)).fetchone():return None
         if _waiting_to_publish_web_match(path, job):
             return None
@@ -243,6 +291,8 @@ def begin_manual_run(path, job):
             return None
         data = json.loads(row[0])
         reclaimed = _prune_execution_leases(conn, path, now().isoformat())
+        if _update_holds(conn):
+            return None
         if _waiting_to_publish_web_match(path, job):
             return None
         if conn.execute('SELECT 1 FROM cron_execution_leases WHERE cron_id=? AND expires_at>?',
@@ -518,6 +568,13 @@ def current_execution_token():
     return getattr(_local, "token", None)
 
 
+def _until_deadline(deadline, sleep):
+    """Try again while another writer keeps the database busy, but never past the deadline."""
+    return Retrying(retry=retry_if_exception(is_storage_busy), sleep=sleep,
+                    wait=wait_random_exponential(multiplier=.1, max=1),
+                    stop=stop_before_delay(max(0, deadline - time.monotonic())), reraise=True)
+
+
 @dataclass
 class _Lease:
     path: Path
@@ -533,12 +590,19 @@ class _Lease:
         """Check at a write or delivery boundary, never on every model token."""
         if self.cancelled():
             return False
-        try:
+
+        def read():
+            if self.cancelled():
+                return None
             with sqlite_connection(Path(self.path).resolve().as_uri() + "?mode=ro",
                                    uri=True, timeout=1) as conn:
-                owned = conn.execute("SELECT 1 FROM cron_execution_leases "
+                return conn.execute("SELECT 1 FROM cron_execution_leases "
                     "WHERE cron_id=? AND token=? AND expires_at>?",
                     (self.job_id, self.token, now().isoformat())).fetchone()
+
+        try:
+            # A busy database says nothing about the claim. Nobody else can take it before the deadline.
+            owned = _until_deadline(self.deadline, self.lost.wait)(read)
         except sqlite3.Error:
             logger.warning("Scheduled lease could not be read for %s", self.job_id, exc_info=True)
             return False
@@ -553,6 +617,14 @@ _active_lease: ContextVar[_Lease | None] = ContextVar("cron_active_lease", defau
 def owns_current_execution():
     lease = _active_lease.get()
     return lease is None or lease.owns_claim()
+
+
+def read_while_claimed(read):
+    """Read, and try again while the database is busy: for as long as the claim is certain, or for a moment without one."""
+    lease = _active_lease.get()
+    if lease is None:
+        return _until_deadline(time.monotonic() + _UNCLAIMED_READ_SECONDS, time.sleep)(read)
+    return _until_deadline(lease.deadline, lease.lost.wait)(read)
 
 
 def execution_cancellation_checker(checker):
@@ -577,11 +649,8 @@ def _lease_heartbeat(done, path, job_id, token, lease=None):
             lease.deadline = started + LEASE_SECONDS
             return True
 
-        retry = Retrying(retry=retry_if_exception(is_storage_busy), sleep=done.wait,
-                         wait=wait_random_exponential(multiplier=.1, max=1),
-                         stop=stop_before_delay(max(0, lease.deadline - time.monotonic())), reraise=True)
         try:
-            if retry(attempt):
+            if _until_deadline(lease.deadline, done.wait)(attempt):
                 continue
         except Exception:
             logger.exception("Scheduled run could not renew its lease for %s", job_id)
@@ -602,7 +671,7 @@ def execution_lease(path,job_id,*,timeout_seconds=None):
         token='manual:'+str(os.getpid())+':'+uuid.uuid4().hex
         with connection(path, timeout_seconds=timeout_seconds) as conn:
             _prune_execution_leases(conn, path, now().isoformat())
-            acquired=conn.execute('INSERT OR IGNORE INTO cron_execution_leases VALUES (?,?,?)',(job_id,token,expiry())).rowcount==1
+            acquired=not _update_holds(conn) and conn.execute('INSERT OR IGNORE INTO cron_execution_leases VALUES (?,?,?)',(job_id,token,expiry())).rowcount==1
         if not acquired:
             yield False;return
     elif not renew(path,job_id,token):

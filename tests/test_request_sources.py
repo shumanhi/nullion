@@ -280,3 +280,12 @@ def test_a_program_that_only_repeats_a_read_is_not_listed_beside_it():
     copied = page('one', 'Der Tarif kostet 5 Euro.')
     results = [copied, program(copied.output, value_reference={'invocation_id': 'one', 'json_pointer': ''})]
     assert {source.invocation_id for source in request_sources(results)} == {'one'}
+
+
+def test_empty_table_rows_are_only_a_gap():
+    """Quote pages leave rows of empty cells before a table. They ended the whole run."""
+    gap = "\t\t\n" * 3
+    assert table_blocks(f"Quotes\n{gap}Next line") == table_blocks(gap) == []
+    text = f"Quotes\n{gap}Name\tPrice\tChange\nAcme\t12\t1\n{gap}Bolt\t7\t2\nNext line"
+    (start, end), = table_blocks(text)
+    assert text[start:end].startswith("Quotes") and text[start:end].endswith("Bolt\t7\t2\n")

@@ -414,16 +414,18 @@ def link_script(address: str) -> str:
 
 
 def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mapping | None = None, details: bool = False,
-               held_url: str | None = None, new_page: bool = False) -> str:
+               held_url: str | None = None, new_page: bool = False, view: bool = False) -> str:
     """Watch the next press on this page. With `script`, only events and requests that the given script makes.
 
     A yes (`allowed`) covers only the press that was held before (`confirmed`): the same site and words, and no
     price that was not there. With `details`, the page holds personal details, so every button counts.
     `held_url` is the page of a held press, which a script cannot act on. With `new_page`, this runs in a page that
-    replaces the watched one, where no yes counts.
+    replaces the watched one, where no yes counts. With `view`, a saved recipe shows another part of the page. Until
+    this page is left, its forms, other links, new windows and requests that send are stopped. A GET request and an
+    open WebSocket are not.
     """
     return "(() => {" + _JUDGE + """
-      const only = """ + json.dumps(script) + """, newPage = """ + json.dumps(new_page) + """;
+      const only = """ + json.dumps(script) + """, newPage = """ + json.dumps(new_page) + """, view = """ + json.dumps(view) + """;
       if (newPage && window.top !== window) return;
       const known = """ + json.dumps(dict(confirmed) if allowed and confirmed else None) + """, heldUrl = """ + json.dumps(held_url) + """;
       const details = """ + json.dumps(details) + """, here = location.href.split('#')[0];
@@ -433,8 +435,18 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
       }
       const key = Symbol.for('nullion.press');
       window[key]?.off();
-      const state = window[key] = {held: null, used: false, unsent: false, reached: null, newPage, settled: false, off: null, settle: null};
+      const state = window[key] = {held: null, used: false, unsent: false, changed: false, reached: null, newPage, settled: false, off: null, settle: null};
       const restore = [];
+      // Whether a script changed what the page shows, or what is filled in.
+      const filled = () => JSON.stringify([...document.querySelectorAll('input,select,textarea')].map(el => [el.value, el.checked]));
+      const before = only && !newPage ? filled() : '';
+      const seenChanges = only && !newPage ? new MutationObserver(records => { state.changed ||= records.length > 0; }) : null;
+      seenChanges?.observe(document, {subtree: true, childList: true, characterData: true, attributes: true});
+      state.finish = () => {
+        if (!seenChanges) return;
+        state.changed ||= seenChanges.takeRecords().length > 0 || filled() !== before;
+        seenChanges.disconnect();
+      };
       let openURL = '';
       try { openURL = new URL(known?.url || '').origin; } catch {}
       const sameTerms = found => !!known && openURL === location.origin && (found.control || '') === (known.control || '')
@@ -471,10 +483,14 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         const box = frame.getBoundingClientRect();
         return event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
       });
+      // An address can act too, and it can lead back to this page. Showing another view needs neither a link nor a form.
+      const leaves = (event, at) => event.type === 'submit'
+          || event.type === 'click' && (link => link && link.protocol !== 'javascript:' && link.href.split('#')[0] !== here)(composedClosest(at, 'a[href]'));
       const watch = event => {
         // requestSubmit() makes a trusted event. After the script, such an event can be the person's own.
         if (only && event.isTrusted && (event.type !== 'submit' || state.settled)) return;
         if (only && !fromScript(watch, !event.isTrusted)) return;
+        if (only) state.changed = true;
         // Playwright can lose the receipt of a press. This says whether the page got it.
         if (event.isTrusted && event.type !== 'submit')
             state.reached = ['click', 'keydown'].includes(event.type) ? 'whole' : state.reached || 'part';
@@ -498,6 +514,7 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         let found = state.held;
         try {
           found ||= event.type === 'keydown' ? mayCommitByEnter(at) : mayCommit(at)
+            || (view && leaves(event, at) ? {why: 'leaves_the_view', control: label(at).slice(0, 80)} : null)
             || (details && !sendsNothing(at) ? {why: 'filled_details', control: label(composedClosest(at, buttonParts) || textAround(at) || at).slice(0, 80), amounts: amountsBy(at)} : null);
         } catch {
           // A page that cannot be judged does not get the press.
@@ -520,22 +537,26 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         owner[name] = made;
         restore.push(() => { if (owner[name] === made) owner[name] = original; });
       };
-      if (only) {
+      if (only || view) {
         // submit() sends without an event, and a request needs no control at all.
         replace(HTMLFormElement.prototype, 'submit', original => function submit() {
-          if (!fromScript(submit, true)) return original.call(this);
+          if (!view && !fromScript(submit, true)) return original.call(this);
           const button = partsOf(this).find(el => el.type === 'submit') || this;
-          if (!hold(mayCommit(button) || (methodOf(this) === 'post' && !searches(this) ? {why: 'sends_a_form', control: ''} : null)))
+          if (!hold(mayCommit(button) || (view || methodOf(this) === 'post' && !searches(this) ? {why: 'sends_a_form', control: ''} : null)))
             return original.call(this);
         });
         const reads = method => ['GET', 'HEAD', 'OPTIONS'].includes(String(method || 'GET').toUpperCase());
         // What the page sends by itself, or after a harmless press of the script, goes on.
-        const unsent = skip => fromScript(skip, true) && !(harmless && window.event === harmless) && (state.unsent = true);
+        // A press that only shows another view never sends, however the page starts it.
+        const unsent = skip => (view || fromScript(skip, true) && !(harmless && window.event === harmless)) && (state.unsent = true);
+        if (view) replace(window, 'open', () => function open() { hold({why: 'leaves_the_view', control: ''}); return null; });
         replace(window, 'fetch', original => function send(input, init) {
+          if (only && fromScript(send, false)) state.changed = true;
           if (!reads(init?.method || input?.method) && unsent(send)) return Promise.reject(new Error('Held for confirmation'));
           return original.apply(this, arguments);
         });
         replace(XMLHttpRequest.prototype, 'open', original => function open(method) {
+          if (only && fromScript(open, false)) state.changed = true;
           if (!reads(method) && unsent(open)) throw new Error('Held for confirmation');
           return original.apply(this, arguments);
         });
@@ -543,14 +564,20 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
       }
       // The page's own requests go on once the script is done. Its later clicks stay watched until the next press.
       // Ten seconds later the page is as before, so that a person's own use of it is never held.
-      state.settle = () => { state.settled = true; while (restore.length > (only ? 1 : 0)) restore.pop()(); setTimeout(() => state.off(), 10000); };
+      // A saved view is only read, so its watch stays: a page can repeat a refused request much later.
+      state.settle = () => {
+        state.settled = true;
+        if (view) return;
+        while (restore.length > (only ? 1 : 0)) restore.pop()();
+        setTimeout(() => state.off(), 10000);
+      };
       state.off = () => {
         for (const name of events) window.removeEventListener(name, watch, {capture: true});
         while (restore.length) restore.pop()();
       };
       // A press can try for several seconds. The verdict normally ends the watch right after it.
-      if (newPage) setTimeout(() => state.off(), 60000);
-      return {armed: true};
+      if (newPage && !view) setTimeout(() => state.off(), 60000);
+      return {armed: true, url: location.href};
     })()"""
 
 
@@ -579,10 +606,11 @@ def verdict_script(*, keep: bool = False) -> str:
     return """(() => {
       const state = window[Symbol.for('nullion.press')];
       if (!state) return {gone: true};
+      state.finish();
       """ + ("state.settle();" if keep else "state.off();") + """
       // A press inside a frame shows only as focus.
       return {held: state.held, unsent: state.unsent, reached: state.reached, gone: state.newPage,
-              used: state.used || document.activeElement?.tagName === 'IFRAME'};
+              changed: state.changed, url: location.href, used: state.used || document.activeElement?.tagName === 'IFRAME'};
     })()"""
 
 

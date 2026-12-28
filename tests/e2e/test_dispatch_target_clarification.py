@@ -11,7 +11,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason
 
 @pytest.mark.parametrize("message", ["Fix it", "Corrígelo", "修正して"])
 @pytest.mark.parametrize("late_result", [False, True])
-def test_unquoted_ambiguous_message_asks_before_touching_running_request(tmp_path, monkeypatch, message, late_result):
+def test_message_whose_check_failed_asks_before_touching_running_request(tmp_path, monkeypatch, message, late_result):
     from fastapi.testclient import TestClient
     from nullion import web_app
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -33,8 +33,7 @@ def test_unquoted_ambiguous_message_asks_before_touching_running_request(tmp_pat
             encoded = json.dumps(kwargs.get("messages", []), ensure_ascii=False)
             if "allowed_target_indexes" in encoded:
                 self.classifications += 1
-                return {"content": [{"type": "text", "text": json.dumps({"relationship": "ambiguous",
-                    "effect": "revise", "confidence": 1})}]}
+                return {"content": []}
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol is not None:
                 return protocol

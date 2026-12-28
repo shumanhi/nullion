@@ -1047,7 +1047,10 @@ _HTML = r"""<!DOCTYPE html>
     border-radius: 50%; object-fit: cover;
   }
   .header-subtitle { color: var(--muted); font-size: 12px; margin-left: 2px; }
-  .header-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .header-right { margin-left: auto; min-width: 0; display: flex; align-items: center; gap: 8px; }
+  .header-right > * { flex-shrink: 0; }
+  /* The names of the provider and the model give way first, so that every button stays on screen. */
+  .header-right > .model-switcher { flex-shrink: 1; min-width: 0; }
   #status-dot {
     width: 8px; height: 8px; border-radius: 50%;
     background: var(--muted); transition: background 0.3s;
@@ -1069,6 +1072,7 @@ _HTML = r"""<!DOCTYPE html>
     -webkit-appearance: none;
     max-width: 190px;
     min-width: 0;
+    text-overflow: ellipsis;
     height: 24px;
     border: none;
     outline: none;
@@ -4119,8 +4123,9 @@ _HTML = r"""<!DOCTYPE html>
     #send-btn { grid-column: 4 / 5; grid-row: 2 / 3; height: 42px; align-self: end; }
   }
   /* Every button stays on screen in a narrow window. Its name is still in the tooltip and for screen readers. */
-  @media (max-width: 720px) {
+  @media (max-width: 900px) {
     .status-pill { padding: 0 8px; }
+    .update-version { display: none; }
     #status-label, #settings-btn span {
       position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
     }
@@ -4135,6 +4140,9 @@ _HTML = r"""<!DOCTYPE html>
   @media (max-width: 480px) {
     header h1 { display: none; }
     .header-icon-btn, #settings-btn { width: 34px; height: 34px; }
+  }
+  @media (max-width: 360px) {
+    .brand-mark { display: none; }
   }
   .bubble .message-heading { font-size: 1em; line-height: inherit; margin: 0.6em 0 0.3em; font-weight: 650; }
 </style>
@@ -4161,7 +4169,7 @@ _HTML = r"""<!DOCTYPE html>
     <button id="browser-btn" class="header-icon-btn" title="Open agent browser" aria-label="Open agent browser" data-tooltip="Open agent browser" onclick="launchAgentBrowser()">🌐</button>
     <button id="allhistory-btn" class="header-icon-btn" title="All channels history" aria-label="All channels history" data-tooltip="All channels history" onclick="openAllHistory()" style="font-size:15px">📋</button>
     <button id="history-btn" class="header-icon-btn" title="Chat history" aria-label="Chat history" data-tooltip="Chat history" onclick="openHistory()">🗂</button>
-    <button id="update-btn" title="Update Nullion" aria-label="Update Nullion" data-tooltip="Update Nullion" onclick="openUpdate()">Update</button>
+    <button id="update-btn" style="display:none" title="Update Nullion" aria-label="Update Nullion" data-tooltip="Update Nullion" onclick="openUpdate()">Update</button>
     <button id="settings-btn" title="Settings" aria-label="Settings" data-tooltip="Settings" onclick="openSettings()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/><circle cx="18" cy="17" r="2.5"/><line x1="7" y1="4" x2="7" y2="7"/><line x1="14" y1="4" x2="14" y2="7"/></svg><span>Settings</span></button>
   </div>
 </header>
@@ -11947,34 +11955,30 @@ async function startUpdate() {
       document.getElementById('update-running').style.display = 'none';
       document.getElementById('update-done').style.display = 'block';
       if (d.success) {
-        const alreadyCurrent = d.from_version === d.to_version;
+        const alreadyCurrent = !d.restarting;
         setUpdateResult(
           'success',
           alreadyCurrent ? 'Already up to date' : 'Update installed',
           alreadyCurrent
             ? 'This runtime is already on the latest available version.'
-            : 'Restart Nulliøn when you are ready to run the new code.',
+            : 'Nulliøn restarts by itself. Waiting for it to come back online.',
           {
             showVersions: true,
             fromVersion: d.from_version || 'current',
             toVersion: d.to_version || 'latest'
           }
         );
-        if (!alreadyCurrent) {
-          document.getElementById('update-restart-btn').style.display = 'inline-flex';
-        }
       } else {
         setUpdateResult(
           d.rolled_back ? 'warning' : 'error',
-          d.rolled_back ? 'Update rolled back' : 'Update failed',
+          d.rolled_back ? 'Update rolled back' : d.nothing_changed ? 'Update not started' : 'Update failed',
           d.rolled_back
-            ? `The health check failed, so Nulliøn restored ${d.from_version || 'the previous version'}. ${d.error || ''}`.trim()
-            : 'Rollback did not complete. Check ~/.nullion/logs/ before restarting.',
-          d.rolled_back
-            ? { showVersions: false }
-            : { showVersions: false }
+            ? `Nulliøn restored ${d.from_version || 'the previous version'}. ${d.error || ''}`.trim()
+            : d.nothing_changed ? d.error : 'Rollback did not complete. Check ~/.nullion/logs/ before restarting.',
+          { showVersions: false }
         );
       }
+      if (d.restarting) waitForNewProcess(d.old_pid, null, '', 420);
       return;
     }
     const isWarn = d.ok && d.message.startsWith('⚠️');
@@ -12021,13 +12025,19 @@ async function restartAfterUpdate() {
     /* server going down is expected */
   }
   setUpdateResult('success', 'Restart requested', 'Waiting for the new process to come online.');
-  const deadline = Date.now() + 45000;
+  waitForNewProcess(oldPid, oldStartedAt, browserRestartWarning, 45);
+}
+
+function waitForNewProcess(oldPid, oldStartedAt, restartWarning, seconds) {
+  const btn = document.getElementById('update-restart-btn');
+  const deadline = Date.now() + seconds * 1000;
   const poll = setInterval(async () => {
     if (Date.now() > deadline) {
       clearInterval(poll);
       btn.disabled = false;
+      btn.style.display = 'inline-flex';
       btn.textContent = 'Try restart again';
-      setUpdateResult('warning', 'Still waiting', 'Restart was requested, but the web app did not come back within 45 seconds. Check Settings > Logs or start Nulliøn from Terminal.');
+      setUpdateResult('warning', 'Still waiting', `Restart was requested, but the web app did not come back within ${seconds} seconds. Check Settings > Logs or start Nulliøn from Terminal.`);
       return;
     }
     try {
@@ -12039,7 +12049,7 @@ async function restartAfterUpdate() {
       if ((oldPid && newPid && newPid !== oldPid) || (oldStartedAt && newStartedAt && newStartedAt !== oldStartedAt)) {
         clearInterval(poll);
         const warnings = [...(health.startup_warnings || [])];
-        if (browserRestartWarning) warnings.push(browserRestartWarning);
+        if (restartWarning) warnings.push(restartWarning);
         if (warnings.length) {
           setUpdateResult('warning', 'Restart complete', warnings.join(' · '));
           setTimeout(() => location.reload(), 4000);
@@ -15331,7 +15341,7 @@ async function checkForUpdates() {
     const v = await API('/api/version');
     const btn = document.getElementById('update-btn');
     if (v.has_update) {
-      btn.textContent = `Update (${v.latest})`;
+      btn.innerHTML = `Update <span class="update-version">(${escHtml(v.latest)})</span>`;
       btn.style.display = 'flex';
     } else {
       btn.style.display = 'none';
@@ -15498,6 +15508,9 @@ async function saveConfig() {
       _lastConfigPayload = null;
       _lastHeaderConfigPayload = null;
       _clearMediaSelections = new Set();
+      // Refresh first: Settings cannot be closed before this is done, so the check mark comes last.
+      fb.textContent = 'Saved. Loading the settings again...';
+      await refreshSettingsBaseline({force: true});
       if (data.live_swap_error) {
         fb.textContent = '✗ Saved, but the new model could not start: ' + data.live_swap_error; fb.className = 'err';
       } else {
@@ -15506,7 +15519,6 @@ async function saveConfig() {
       setTimeout(() => {
         if (fb.textContent === '✓ Saved') fb.textContent = '';
       }, 8000);
-      await refreshSettingsBaseline({force: true}); // refresh to show updated status and reset unsaved-change warning
     } else {
       fb.textContent = '✗ ' + (data.error || 'Save failed'); fb.className = 'err';
     }
@@ -16734,7 +16746,7 @@ function renderLiveTrackers(jobs) {
     <div class="cron-meta">${j.last_checked_at ? 'Last check '+escHtml(formatUserTime(j.last_checked_at)) : 'Waiting for first check'} · ${Number(j.checks)} checks</div>
     ${j.last_outcome === 'no_match' && j.state === 'active' ? '<div class="cron-meta">No match yet</div>' : ''}
     ${j.last_problem ? `<div class="cron-meta">${escHtml(j.last_problem.message)}</div>` : ''}
-    ${j.last_problem && j.state === 'blocked' ? `<div class="cron-meta">How to fix it: ${escHtml(j.last_problem.remedy)}</div>` : ''}
+    ${j.last_problem && j.state === 'blocked' ? `<div class="cron-meta">What you can do: ${escHtml(j.last_problem.remedy)}</div>` : ''}
     ${j.state === 'active' && j.last_problem ? `<div class="cron-meta">Next retry ${escHtml(formatUserDateTime(j.next_check_at))}</div>` : ''}
     ${j.notification_status === 'retrying' ? '<div class="cron-meta">Alert delivery is retrying</div>' : ''}
     ${j.notification_status === 'undelivered' ? '<div class="cron-meta">Alert could not be delivered before it became stale</div>' : ''}</div>
@@ -22370,7 +22382,8 @@ def create_app(runtime, orchestrator, registry):
     from nullion.live_tracking_tools import register_live_tracker_tools
     _live_store = LiveTrackerStore(tracker_health_path or (Path(os.environ.get("NULLION_HOME", str(Path.home() / ".nullion"))) / "runtime.db"))
     registry.live_tracker_store_path = _live_store.path
-    register_live_tracker_tools(registry, model_client_getter=lambda: getattr(orchestrator, "model_client", None))
+    register_live_tracker_tools(registry, model_client_getter=lambda: getattr(orchestrator, "model_client", None),
+                                runtime_store_getter=lambda: runtime.store)
 
     def _deliver_live_tracker(job, text, notice_id):
         from nullion.events import make_event
@@ -26909,7 +26922,11 @@ def create_app(runtime, orchestrator, registry):
                     result = await run_update(emit=emit, web_port=request.url.port or 8742,
                                               env_path=os.environ.get("NULLION_ENV_FILE"), checkpoint_path=getattr(runtime, "checkpoint_path", None))
                     event = {"step": "complete", "success": result.success, "rolled_back": result.rolled_back,
-                             "from_version": result.from_version, "to_version": result.to_version, "error": result.error}
+                             "from_version": result.from_version, "to_version": result.to_version, "error": result.error,
+                             "nothing_changed": result.nothing_changed, "restarting": result.restart_needed, "old_pid": os.getpid()}
+                    if result.restart_needed:
+                        from nullion.service_control import restarts_by_manager
+                        event["restarts_itself"] = not await asyncio.to_thread(restarts_by_manager, "web")
                 except asyncio.CancelledError:
                     # run_update waits for its shielded installer graph before
                     # propagating cancellation, so observation can now terminate.
@@ -26920,6 +26937,8 @@ def create_app(runtime, orchestrator, registry):
                     logger.exception("Update operation failed")
                     event = {"step": "complete", "success": False, "rolled_back": False, "error": str(exc)}
                 update_operations.append(operation_id, event, complete=True)
+                if event.get("restarts_itself"):
+                    _schedule_process_restart(delay_seconds=3.0)
             task = asyncio.create_task(execute_update())
             update_tasks.add(task)
             task.add_done_callback(update_tasks.discard)
@@ -28323,11 +28342,11 @@ def create_app(runtime, orchestrator, registry):
                         await send_thinking_event(result.get("thinking"))
                     if not result.get("mini_agent_dispatch"):
                         await send_activity_event({"id": "respond", "label": "Writing response", "status": "done"})
-                await send_websocket_event(turn_payload({
-                    "type": "done",
-                    "text": "" if (result.get("reply_already_sent") or task_status_reply_sent) else reply,
-                    "artifacts": result.get("artifacts", []),
-                }))
+                    await send_websocket_event(turn_payload({
+                        "type": "done",
+                        "text": "" if (result.get("reply_already_sent") or task_status_reply_sent) else reply,
+                        "artifacts": result.get("artifacts", []),
+                    }))
                 return
 
             # Commands and ordinary turns share execution, approvals and the

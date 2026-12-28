@@ -43,6 +43,7 @@ MAX_SEMANTIC_PACKET_CHARS = 3 * MAX_PROBE_OUTPUT_CHARS + 1600
 # all when inherited from a high-effort chat client.
 EVALUATION_MAX_TOKENS = 2048
 EVALUATION_TIMEOUT_SECONDS = 30
+SOURCE_TRIAL_SECONDS = 40
 _MISSING = object()
 STRUCTURED_OPERATORS = ("exists", "equals", "not_equals", "greater_than", "less_than", "in", "not_in", "changed")
 
@@ -334,7 +335,7 @@ def validate_prepared_observations(plan, matcher, observations, preparations=Non
                     code='source_readiness_unverified', step=index,
                     supported_parameters=receipt.get('supported_parameters', []))
             if receipt.get('status') == 'needs_source_replay':
-                raise LiveTrackerPlanError('The read has no verified way to reopen its source. Open the verified source and read it again, or choose a source that can be checked automatically.',
+                raise LiveTrackerPlanError('The read has no verified way to reopen its source. Open the source again, show the wanted part only by pressing visible tabs or buttons, fill nothing in, and read it again. Or choose a source that can be checked automatically.',
                     code='source_replay_required', step=index, tool_name=step['tool_name'],
                     supported_parameters=receipt.get('supported_parameters', []))
             if receipt.get("status") == "needs_narrower_source":
@@ -620,85 +621,67 @@ def _semantic_evidence_findings(rows, outputs):
 def observation_problem(outcome):
     """Display only runtime-owned diagnostics, never raw source/provider errors."""
     messages = {
-        "field_missing": "A required field was missing from the source response.",
-        "field_type": "A required numeric field had an incompatible value type.",
-        "evaluator_unavailable": "The model used to evaluate the condition is unavailable.",
-        "evaluation_timeout": "The condition evaluator timed out.",
-        "evaluation_truncated": "The condition evaluator exhausted its response budget before completing its answer.",
-        "evaluation_error": "The condition evaluator returned an error.",
-        "evaluation_invalid": "The condition evaluator did not return a valid decision.",
-        "evidence_invalid": "The proposed match did not include valid evidence from the current source.",
-        "missing_data": "The source was read, but information needed to evaluate the condition was missing.",
-        "coverage_incomplete": "The source read did not include the complete section needed to rule out a match.",
-        "source_readiness_unverified": "The saved read has no verified condition for waiting until the source results have rendered.",
-        "source_not_ready": "The saved results-readiness landmark did not appear before the source-check deadline.",
-        "source_replay_required": "The browser could not verify which page produced the source text.",
-        "stale_data": "The source was read, but its information was too old to evaluate the condition.",
-        "ambiguous_data": "The source was read, but its information was ambiguous.",
-        "condition_unknown": "The source was read, but it did not provide enough information to evaluate the condition.",
-        "approval_required": "Source access needs approval.",
-        "access_denied": "Source access was denied. Review the source permissions before resuming.",
-        "probe_contract": "The saved source tool no longer meets the live-check contract.",
-        "source_error": "The saved source check returned an error.",
-        "source_scope_missing": "The section selected for this source check was no longer present or visible.",
-        "source_timeout": "The source check timed out.",
-        "browser_connection_unavailable": "The browser connection used for this source is unreachable.",
-        "invalid_output": "The source returned data that could not be evaluated.",
-        "observation_history_limit": "This tracker reached its saved observation history limit.",
+        "field_missing": "The page or service answered, but a detail this tracker needs was missing.",
+        "field_type": "The value this tracker compares was not a number this time.",
+        "evaluator_unavailable": "The model that checks your condition could not be reached.",
+        "evaluation_timeout": "The source was read, but checking your condition took too long.",
+        "evaluation_truncated": "The source was read, but the check of your condition was cut off.",
+        "evaluation_error": "The source was read, but the check of your condition failed.",
+        "evaluation_invalid": "The source was read, but the check of your condition gave no usable answer.",
+        "evidence_invalid": "The source seemed to show a match, but it could not be confirmed there.",
+        "missing_data": "The source was read, but what is needed to check your condition was not on it.",
+        "coverage_incomplete": "Only part of the list could be read, so a match could have been missed.",
+        "source_readiness_unverified": "The page was opened, but it was not clear whether it had finished loading.",
+        "source_not_ready": "The page was opened, but the part this tracker watches did not appear.",
+        "source_replay_required": "The page this tracker watches could not be opened again.",
+        "stale_data": "The source was read, but its information was too old.",
+        "ambiguous_data": "The source was read, but it did not clearly say whether your condition is met.",
+        "condition_unknown": "The source was read, but it did not say enough to check your condition.",
+        "approval_required": "Opening this source needs your approval.",
+        "access_denied": "This source refused access.",
+        "probe_contract": "The way this tracker reads its source no longer works in this version.",
+        "source_error": "The source could not be read.",
+        "source_scope_missing": "The part of the page this tracker watches is no longer there.",
+        "source_timeout": "The source took too long to answer.",
+        "browser_connection_unavailable": "The browser could not be reached.",
+        "invalid_output": "The source gave an answer that could not be read.",
+        "observation_history_limit": "This tracker has seen as many entries as it can remember.",
     }
     code = outcome.reason or ("condition_unknown" if outcome.status == "unknown" else
                              "approval_required" if outcome.status == "source_access" else "source_error")
     message = messages.get(code, messages["source_error"])
     details = outcome.diagnostics or {}
     if code in {"observation_too_large", "evaluation_too_large"}:
-        message = (f"The {'source response' if code == 'observation_too_large' else 'combined evidence'} "
-                   f"contained {details['observed_chars']:,} characters, exceeding the "
-                   f"{details['limit_chars']:,}-character live-check limit.")
-    if code == "evaluation_timeout" and type(details.get("timeout_seconds")) is int:
-        message = ("The source was read, but the condition evaluator did not finish "
-                   f"within {details['timeout_seconds']} seconds.")
+        message = "The source holds more text than one check can read."
     remedies = {
-        "observation_too_large": "Ask me to narrow the saved source read, then resume this tracker.",
-        "evaluation_too_large": "Ask me to narrow the saved evidence, then resume this tracker.",
-        "coverage_incomplete": "Ask me to narrow the saved read to the relevant section and verify its heading and items before resuming.",
-        "source_readiness_unverified": "Ask me to inspect the rendered results and repair the saved read with an observed readiness landmark before resuming.",
-        "source_not_ready": "Ask me to inspect the current results page and repair its saved readiness landmark, then resume tracking.",
-        "source_replay_required": "Ask me to verify the current source page before resuming tracking.",
-        "source_scope_missing": "Ask me to inspect the current page and repair the saved section selector before resuming.",
-        "field_missing": "Ask me to recheck the source and update this tracker's condition before resuming.",
-        "field_type": "Ask me to update the saved condition to match the source's current data, then resume.",
+        "observation_too_large": "Ask me to watch a smaller part of the page.",
+        "evaluation_too_large": "Ask me to watch a smaller part of the page.",
+        "coverage_incomplete": "Ask me to watch a smaller part of the page.",
+        "source_readiness_unverified": "Ask me to look at the page and set this tracker up again.",
+        "source_not_ready": "Ask me to look at the page and set this tracker up again.",
+        "source_replay_required": "Ask me to look at the page and set this tracker up again.",
+        "source_scope_missing": "Ask me to look at the page and set this tracker up again.",
+        "field_missing": "Ask me to look at the page and set this tracker up again.",
+        "field_type": "Ask me to look at the page and set this tracker up again.",
         "evaluator_unavailable": "Check the model connection in Settings, then resume this tracker.",
-        "evaluation_timeout": "Resume this tracker to retry. If it pauses again, ask me to inspect the evaluator timing and model connection.",
-        "evaluation_truncated": "Ask me to review the evaluator response budget, then resume this tracker.",
+        "evaluation_timeout": "Resume this tracker to try again. If it pauses again, check the model connection in Settings.",
+        "evaluation_truncated": "Resume this tracker to try again. If it pauses again, ask me to make the condition simpler.",
         "evaluation_error": "Check the model connection in Settings, then resume this tracker.",
-        "evaluation_invalid": "Resume to retry the evaluation. If this repeats, ask me to review the model response.",
-        "evidence_invalid": "Ask me to recheck the source and repair the saved condition before resuming.",
-        "approval_required": "Review the pending access request, then resume this tracker.",
-        "access_denied": "Restore the source permissions, then resume this tracker.",
-        "probe_contract": "Ask me to rebuild this tracker's source check before resuming.",
+        "evaluation_invalid": "Resume this tracker to try again. If it pauses again, ask me to make the condition simpler.",
+        "evidence_invalid": "Ask me to look at the page and set this tracker up again.",
+        "approval_required": "Answer the open approval, then resume this tracker.",
+        "access_denied": "Check that you are signed in and may open it, then resume this tracker.",
+        "probe_contract": "Ask me to look at the page and set this tracker up again.",
         "browser_connection_unavailable": "Ask me to reconnect the browser, then resume this tracker.",
-        "observation_history_limit": "Ask me to narrow the source or start a new tracking window with a fresh baseline.",
+        "observation_history_limit": "Ask me to start a new tracker for this.",
     }
-    remedy = remedies.get(code, "Ask me to recheck the source and repair this tracker's source check, then resume it.")
+    remedy = remedies.get(code, "Ask me to look at the page and set this tracker up again.")
     recovery = details.get("source_recovery")
-    recovery_states = {
-        "model_unavailable": "Automatic source repair could not run because the model connection is unavailable.",
-        "not_admitted": "This source adapter does not permit automatic changes to the saved observation.",
-        "invalid_response": "Automatic source repair did not produce a valid change to the saved observation.",
-        "no_change": "Automatic source repair proposed the same failed observation.",
-        "repair_unavailable": "Automatic source repair could not finish.",
-        "retry_failed": "A fresh source read still failed after automatic repair.",
-        "unrecognized_contract": "The source adapter did not provide a valid automatic repair contract.",
-        "evidence_too_large": "The repair evidence exceeded the bounded repair context.",
-        "budget_exhausted": "The automatic source repair budget was exhausted.",
-        "requires_user_action": "Automatic source repair needs user action before it can continue.",
-        "cancelled": "Automatic source repair was cancelled.",
-    }
     recovery_detail = {}
-    if isinstance(recovery, dict) and recovery.get("status") in recovery_states:
+    if isinstance(recovery, dict) and recovery.get("status"):
         recovery_detail = {"source_recovery": {"status": recovery["status"]}}
-        message += " " + recovery_states[recovery["status"]]
         if recovery["status"] == "model_unavailable":
+            message += " I could not repair this tracker myself, because the model could not be reached."
             remedy = "Restore the configured model connection in Settings, then resume this tracker."
         if recovery.get("stop_reason") == "max_tokens":
             recovery_detail["source_recovery"]["stop_reason"] = "max_tokens"
@@ -1901,7 +1884,7 @@ class LiveTrackerStore:
                         sections=(ReplySection('Reason', paragraphs=(job['last_problem']['message'],)),
                                   ReplySection('What happens now', paragraphs=(
                                       f"Tracking stays on and checks every {round(delay / 60)} minutes until a check gives a clear answer. "
-                                      "Ask me to recheck the source and repair this tracker if you don't want to wait.",))),
+                                      "Ask me to look at the page and set this tracker up again if you don't want to wait.",))),
                         footer=f"The original deadline is {local_time(job['expires_at'])}. "
                             'A match may have been missed during these checks.'),
                     now,
@@ -1915,11 +1898,11 @@ class LiveTrackerStore:
                     "blocked",
                     UserMessage(title=f"Live tracking paused: {job['name']}",kind='warning',
                         summary='Source access needs attention.' if outcome.status == 'source_access' else
-                            'The last three checks could not determine whether your condition was met.',
+                            'The last three checks failed.',
                         sections=(ReplySection('Reason', paragraphs=(job['last_problem']['message'],)),
-                                  ReplySection('How to fix it', paragraphs=(job['last_problem']['remedy'],))),
+                                  ReplySection('What you can do', paragraphs=(job['last_problem']['remedy'],))),
                         footer=f"Tracking is paused until you resume it. The original deadline is {local_time(job['expires_at'])}. "
-                            'No new matching result was confirmed by these failed checks.'),
+                            'These checks found no match, but one may have been missed.'),
                     now,
                 )
             self._save(db, job)
@@ -2100,6 +2083,29 @@ class _ProbeState(TypedDict, total=False):
     outputs: list
     outcome: Observation
     probe_repairs: list[dict]
+
+
+class _PlannedTracker:
+    """A tracker that is not saved yet, for one trial read."""
+
+    def __init__(self, job):
+        self.job = job
+
+    def get(self, ident):
+        return self.job
+
+
+def trial_read(job, *, registry, runtime_store):
+    """Read the sources of a planned tracker in fresh tabs, exactly as its checks will."""
+    job = {**job, "id": "trial-" + uuid4().hex, "state": "active",
+           "expires_at": timestamp(utcnow() + timedelta(seconds=SOURCE_TRIAL_SECONDS))}
+    try:
+        return LiveTrackerEngine(_PlannedTracker(job), registry=registry, runtime_store=runtime_store,
+                                 deliver=lambda *_: False)._observe({"job": job})
+    finally:
+        cleanup = getattr(registry, "run_cleanup_hooks", None)
+        if callable(cleanup):
+            cleanup(scope_id="live-tracker:" + job["id"])
 
 
 class LiveTrackerEngine:

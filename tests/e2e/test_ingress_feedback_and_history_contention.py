@@ -172,7 +172,7 @@ def test_busy_secondary_history_does_not_replace_real_http_clarification(tmp_pat
     class Model:
         def create(self, **kwargs):
             if 'allowed_target_indexes' in json.dumps(kwargs.get('messages', [])):
-                return text(json.dumps({'relationship':'ambiguous','effect':'continue','confidence':1}))
+                return {'content': []}  # Only a failed check still asks.
             protocol = workflow_provider_reply(kwargs,completion=True)
             return protocol if protocol is not None else fixture.model.create(**kwargs)
     app = create_app(fixture.runtime,AgentOrchestrator(model_client=Model()),fixture.registry)

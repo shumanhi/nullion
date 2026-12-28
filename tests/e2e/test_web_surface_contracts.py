@@ -285,6 +285,11 @@ def _open_page(base_url: str, *, configure_page=None):
 
 
 def _wait_for_settings_tab_loaded(page, tab_name: str):
+    # A form that is still loading can put its saved value beside the typed one. Wait for the
+    # app's own sign that its values are there, before a test types anything.
+    page.wait_for_function("""(tab) => settingsSnapshotReady
+        && document.getElementById('save-feedback').textContent !== 'Loading settings...'
+        && (tab !== 'Profile' || window.__nullionProfileLoaded === true)""", arg=tab_name)
     if tab_name in {"Preferences", "Security"}:
         # A visible form can still be awaiting its real preferences response.
         # Wait for hydration before editing; no sleeps or mocked UI state.
@@ -2591,6 +2596,8 @@ def test_browser_ui_workspace_folder_button_opens_configured_root(tmp_path: Path
             workspace_box = page.locator("#workspace-folder-btn").bounding_box()
             browser_box = page.locator("#browser-btn").bounding_box()
             assert workspace_box is not None
+            # The button shows its own status for a moment, which the end of the connecting would replace.
+            expect(page.locator("#status-label")).to_have_text("Connected")
             if browser_box is not None:
                 assert workspace_box["width"] == browser_box["width"]
                 assert workspace_box["height"] == browser_box["height"]
@@ -3539,6 +3546,7 @@ def test_browser_ui_settings_modal_can_navigate_tabs_and_render_feedback(tmp_pat
         try:
             page.locator("#settings-btn").click()
             expect(page.locator("#settings-overlay")).to_be_visible()
+            _wait_for_settings_tab_loaded(page, "")
             expect(page.locator("#tab-general")).to_have_class(re.compile(r"\bactive\b"))
             page.locator(".settings-nav button", has_text="Model").click()
             expect(page.locator("#tab-model")).to_have_class(re.compile(r"\bactive\b"))
@@ -3562,6 +3570,7 @@ def test_browser_ui_settings_general_exposes_memory_bucket_caps(tmp_path: Path) 
         try:
             page.locator("#settings-btn").click()
             expect(page.locator("#settings-overlay")).to_be_visible()
+            _wait_for_settings_tab_loaded(page, "")
             expect(page.locator("#tab-general")).to_have_class(re.compile(r"\bactive\b"))
             expect(page.locator("#tab-general")).to_contain_text("Memory & Learning")
             assert page.locator("#cfg-memory-enabled").count() == 1
@@ -3921,6 +3930,14 @@ def test_browser_ui_settings_profile_tab_persistence(tmp_path: Path, monkeypatch
             page.locator("#cfg-profile-address").fill("101 E2E Road")
             page.locator("#cfg-profile-notes").fill("Focus on deterministic test delivery")
 
+            # A slow refresh after the save: as soon as "Saved" shows, the window must close.
+            page.evaluate("""() => {
+                const send = window.fetch;
+                window.fetch = async (url, options) => {
+                    if (!options?.method || options.method === 'GET') await new Promise(done => setTimeout(done, 700));
+                    return send(url, options);
+                };
+            }""")
             _close_settings_tab_after_save(page, "Profile")
             expect(page.locator("#cfg-profile-name").first).to_have_value("E2E Operator")
             expect(page.locator("#cfg-profile-email")).to_have_value("operator@example.com")
@@ -4361,6 +4378,7 @@ def test_browser_ui_settings_users_tab_member_crud_and_toggle(tmp_path: Path, mo
             _close_settings_tab_after_save(page, "Users")
             expect(page.locator("#users-list")).to_contain_text("Ada L", timeout=5000)
 
+            page.wait_for_function("() => usersTabLoaded && connectionsTabLoaded")
             reloaded_card = page.locator(".user-card").filter(has_text="Ada L")
             expect(reloaded_card.locator("input[id^='user-name-']")).to_have_value("Ada L")
             expect(reloaded_card.locator("input[id^='user-identity-']")).to_have_value("987654321")
@@ -4838,6 +4856,7 @@ def test_browser_ui_settings_discard_unsaved_changes_prompt(tmp_path: Path) -> N
         try:
             page.locator("#settings-btn").click()
             expect(page.locator("#settings-overlay")).to_be_visible()
+            _wait_for_settings_tab_loaded(page, "")
 
             page.locator("#cfg-data-dir").fill("/tmp/nullion-test")
             page.locator("#settings-overlay .modal-close").click()
@@ -4864,6 +4883,7 @@ def test_browser_ui_model_test_requires_model_input(tmp_path: Path) -> None:
         try:
             page.locator("#settings-btn").click()
             page.locator(".settings-nav button", has_text="Model").click()
+            _wait_for_settings_tab_loaded(page, "Model")
             page.locator("#cfg-model-provider").select_option("custom")
             while page.locator("#chat-model-list .chat-model-remove-btn").count():
                 page.locator("#chat-model-list .chat-model-remove-btn").first.click()
@@ -4894,6 +4914,7 @@ def test_browser_ui_model_settings_save_is_persisted_and_reloaded(tmp_path: Path
         try:
             page.locator("#settings-btn").click()
             page.locator(".settings-nav button", has_text="Model").click()
+            _wait_for_settings_tab_loaded(page, "Model")
 
             page.locator("#cfg-model-provider").select_option("groq")
             expect(page.locator("#cfg-model-provider")).to_have_value("groq")
@@ -4910,6 +4931,7 @@ def test_browser_ui_model_settings_save_is_persisted_and_reloaded(tmp_path: Path
 
             page.locator("#settings-btn").click()
             expect(page.locator("#settings-overlay")).to_be_visible()
+            _wait_for_settings_tab_loaded(page, "")
             page.locator(".settings-nav button", has_text="Model").click()
             expect(page.locator("#cfg-model-provider")).to_have_value("groq", timeout=5000)
             expect(page.locator("#cfg-model-name")).to_have_value("llama-3.1-e2e")
@@ -4936,6 +4958,7 @@ def test_browser_ui_chat_models_can_be_added_defaulted_and_deleted(tmp_path: Pat
         try:
             page.locator("#settings-btn").click()
             page.locator(".settings-nav button", has_text="Model").click()
+            _wait_for_settings_tab_loaded(page, "Model")
             page.locator("#cfg-model-provider").select_option("codex")
 
             while page.locator("#chat-model-list .chat-model-remove-btn").count():
@@ -4967,6 +4990,7 @@ def test_browser_ui_chat_models_can_be_added_defaulted_and_deleted(tmp_path: Pat
             expect(page.locator("#settings-overlay")).not_to_be_visible()
             page.locator("#settings-btn").click()
             expect(page.locator("#settings-overlay")).to_be_visible()
+            _wait_for_settings_tab_loaded(page, "")
             page.locator(".settings-nav button", has_text="Model").click()
             page.locator("#cfg-model-provider").select_option("codex")
             expect(page.locator("#chat-model-list")).to_contain_text("gpt-5.5-e2e")
@@ -4993,6 +5017,7 @@ def test_browser_ui_media_models_can_be_added_defaulted_and_deleted(tmp_path: Pa
         try:
             page.locator("#settings-btn").click()
             page.locator(".settings-nav button", has_text="Model").click()
+            _wait_for_settings_tab_loaded(page, "Model")
             page.locator("#cfg-model-provider").select_option("openai")
             page.locator("#cfg-api-key").fill("sk-openai-e2e")
 
@@ -5032,6 +5057,7 @@ def test_browser_ui_media_models_can_be_added_defaulted_and_deleted(tmp_path: Pa
 
             page.locator("#settings-btn").click()
             page.locator(".settings-nav button", has_text="Model").click()
+            _wait_for_settings_tab_loaded(page, "Model")
             expect(page.locator("#cfg-audio-transcribe-provider")).to_have_value("")
             expect(page.locator("#cfg-audio-transcribe-model")).to_have_value("")
             expect(page.locator("#cfg-image-ocr-provider")).to_have_value("model")
@@ -5297,7 +5323,8 @@ def test_browser_ui_model_tab_oauth_disconnect_and_ui_refresh(tmp_path: Path, mo
 
             page.locator("#tab-model button", has_text="Disconnect").click()
             expect(page.locator("#confirm-overlay")).to_be_visible()
-            page.locator("#confirm-ok").click()
+            with page.expect_response("**/api/config/oauth/disconnect"):
+                page.locator("#confirm-ok").click()
 
             expect(page.locator("#oauth-status-hint")).to_have_text("Click Re-authenticate to sign in with ChatGPT.", timeout=5000)
 
@@ -5382,10 +5409,12 @@ def test_browser_ui_dashboard_task_kill_actions_cover_frame_and_mini_agent(tmp_p
             expect(page.locator("#tasks-list .task-card").first).to_be_visible(timeout=10000)
 
             page.locator("#tasks-list .task-card").first.locator("button", has_text="Kill").click()
-            page.locator("#confirm-ok").click()
+            with page.expect_response("**/api/tasks/frame/*/kill"):
+                page.locator("#confirm-ok").click()
 
             page.locator("#tasks-list .task-card").nth(1).locator("button", has_text="Kill").click()
-            page.locator("#confirm-ok").click()
+            with page.expect_response("**/api/tasks/mini-agent/*/kill"):
+                page.locator("#confirm-ok").click()
 
             assert sorted(called_kills) == ["frame", "mini-agent"]
             assert not errors

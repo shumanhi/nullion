@@ -414,6 +414,7 @@ def _record_agent_tool_timing(
     artifact_count: int,
     execution_id: str | None = None,
     stage: str | None = None,
+    look: Mapping[str, int] | None = None,
 ) -> None:
     if (budget := current_budget()) is not None:
         reading = invocation.tool_name in budget.source_names
@@ -439,7 +440,7 @@ def _record_agent_tool_timing(
         else {}
     )
     recovery = output.get("browser_session_recovery") if isinstance(output, Mapping) else None
-    diagnostics = {}
+    diagnostics = {"look": dict(look)} if look else {}
     if invocation.tool_name == "web_search" and isinstance(output, Mapping):
         from nullion.public_search_batch import query_diagnostics
 

@@ -537,3 +537,21 @@ def test_websocket_stop_cancels_active_session_turns_without_waiting(tmp_path, m
         and event.get("text") == "Stopped 3 active tasks in this session."
         for event in events
     )
+
+
+def test_planned_request_that_waits_for_an_approval_does_not_fail(tmp_path, monkeypatch) -> None:
+    from nullion import platform_chat, web_app
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setattr(platform_chat, "run_platform_chat_request", lambda *_, **__: platform_chat.PlatformChatResponse(
+        text="", suspended_for_approval=True, approval_id="approval-1"))
+    app = web_app.create_app(bootstrap_persistent_runtime(tmp_path / "runtime.db"), orchestrator=object(), registry=ToolRegistry())
+
+    with TestClient(app) as client, client.websocket_connect("/ws/chat") as websocket:
+        for turn_id, text in (("turn:planned", "/planner Send the report"), ("turn:next", "/new")):
+            websocket.send_json({"text": text, "conversation_id": "web:planned", "turn_id": turn_id, "stream": False})
+            events = []
+            while not events or events[-1]["type"] not in {"approval_required", "done", "error"}:
+                events.append(websocket.receive_json())
+            assert events[-1]["type"] == ("approval_required" if turn_id == "turn:planned" else "done")

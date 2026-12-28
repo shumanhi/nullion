@@ -131,7 +131,8 @@ def test_unavailable_prerequisite_is_recoverable(missing, available):
     names = ('load', 'wait', 'inspect')
     spec = SimpleNamespace(observation_setup_tools=names, side_effect_class=ToolSideEffectClass.READ,
         delegated_tools=(), source_artifact_extensions=(), source_artifact_only=False,
-        requires_approval=False, timeout_seconds=5, input_schema={}, observation_repair_parameters=())
+        requires_approval=False, timeout_seconds=5, input_schema={}, observation_repair_parameters=(),
+        observation_setup_arguments={})
 
     def lookup(name):
         if not available and name == names[missing]:

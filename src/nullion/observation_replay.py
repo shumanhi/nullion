@@ -39,7 +39,10 @@ def validated_observation_setup(registry, source_tool, output):
                 or not 0 < spec.timeout_seconds <= 30):
             raise ValueError('Observation prerequisites must be bounded dedicated READ tools')
         try:
-            validate(step['arguments'], spec.input_schema or {'type': 'object'})
+            schema = spec.input_schema or {'type': 'object'}
+            if spec.observation_setup_arguments:
+                schema = {**schema, 'properties': {**schema.get('properties', {}), **spec.observation_setup_arguments}}
+            validate(step['arguments'], schema)
         except (ValidationError, SchemaError) as exc:
             raise ValueError('Observation prerequisite arguments violate the registered schema') from exc
     return deepcopy(steps)
@@ -105,8 +108,12 @@ def replay_observation_setup(registry, invocation, steps, runtime_store, *, comp
         key = identity(step, context)
         if key in completed:
             continue
+        only_saved = registry.get_spec(step['tool_name']).observation_setup_arguments or {}
+        arguments = {name: value for name, value in step['arguments'].items() if name not in only_saved}
+        saved = {name: value for name, value in step['arguments'].items() if name in only_saved}
         prerequisite = ToolInvocation('setup-' + uuid4().hex, step['tool_name'], invocation.principal_id,
-            step['arguments'], capsule_id=invocation.capsule_id, flow_context=dict(invocation.flow_context or {}))
+            arguments, capsule_id=invocation.capsule_id,
+            flow_context={**context, **({'observation_setup_arguments': saved} if saved else {})})
         result = invoke_tool_with_boundary_policy(runtime_store, prerequisite, registry=registry)
         if normalize_tool_status(result.status) != 'completed':
             return result

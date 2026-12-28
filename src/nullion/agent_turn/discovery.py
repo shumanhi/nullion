@@ -531,7 +531,45 @@ def _partly_answered(items):
 SECOND_LOOK_SEARCHES = 3
 
 
-def _second_round(items, outcomes, budget, gaps=None):
+def _only_doubts_after_visit(items, outcomes, results, gaps):
+    """Whether a visit to a website left only details that the writer read on an opened page and marked as partly shown.
+
+    Such an item counts as found here, because reading on does not settle a doubt about what the page says. A condition that is
+    partly shown for every item of its list still gets one opened page after the visit. An item of another day does not count, and a
+    detail that no page gave, that is for other days or people, or that only a list of search results showed, stays open like any other.
+    """
+    from nullion.search_coverage import is_results_page, observed_source_urls
+
+    done = [row for row in _current_completed_receipts(results) if isinstance(row.output, Mapping)]
+    visit = max((at for at, row in enumerate(done) if row.tool_name == "browser_run_task" and row.output.get("goal_status") != "blocked"),
+                default=None)
+    if visit is None:
+        return False
+    shown = [item for item in items if (item.eligible or item.publishable and fits_only_in_part(item)) and not any(
+        _itemized_field_qualifies(spec) and not field.confirmed and (field.outside_date_window or field.other_day)
+        for spec, field in zip(item.review.plan["fields"], item.presentation.fields, strict=True))]
+    found = Counter(item.outcome_id for item in shown)
+    if any(plan.get("minimum", 1) > found[key] for key, row in outcomes.items()
+           if row.get("required") and row.get("status") == "pending" and (plan := row.get("itemized"))):
+        return False
+    opened = [{url for url in observed_source_urls(row.output, tool_name=row.tool_name) if not is_results_page(url)} for row in done]
+    pages = set().union(*opened)
+    doubts = {}
+    for item in shown:
+        read = {spec["id"] for spec, field in zip(item.review.plan["fields"], item.presentation.fields, strict=True)
+                if field.source_url in pages and not field.other_scope}
+        doubts.update({(item.outcome_id, spec["id"], item.search_gap_id(spec["id"])): spec
+                       for spec in partly_answered(item) if spec["id"] in read})
+    marked = {gap_id for _, _, gap_id in doubts}
+    # The count of a short list has no subject. The items above already make it up.
+    if not all(gap["gap_id"] in marked for gap in gaps if gap["subject"] is not None or gap.get("source_url")):
+        return False
+    everywhere = Counter((outcome, field) for (outcome, field, _), spec in doubts.items() if _itemized_field_qualifies(spec))
+    return (any(urls and browser_page_collection(row) for row, urls in zip(done[visit + 1:], opened[visit + 1:]))
+            or not any(count == found[outcome] for (outcome, _), count in everywhere.items()))
+
+
+def _second_round(items, outcomes, budget, gaps=None, results=()):
     """Whether every requested item is found, and whether that answer is final.
 
     One round may improve a full list: a second look at the captured text, one
@@ -540,15 +578,16 @@ def _second_round(items, outcomes, budget, gaps=None):
     """
     if gaps is None:
         gaps = _missing_itemized_search_plan(items, outcomes)
+    lists_only = all(row.get("itemized") for row in outcomes.values() if row["required"] and row["status"] == "pending")
     complete = bool(
         any(item.eligible for item in items)
-        and all(row.get("itemized") for row in outcomes.values() if row["required"] and row["status"] == "pending")
+        and lists_only
         and not _shortlist_shortfalls(outcomes, items, open_only=False)
         # A gap without a source is a requested item that nothing answers yet.
         and all(gap.get("source_url") for gap in gaps)
     )
     if not complete:
-        return False, False
+        return False, bool(gaps and lists_only) and _only_doubts_after_visit(items, outcomes, results, gaps)
     partial = _partly_answered(items)
     return True, budget.second_round_step >= ROUND_LOOKED_UP or bool(gaps) and all(gap["gap_id"] in partial for gap in gaps)
 
@@ -581,15 +620,16 @@ def may_ask_first(turn, scope, *, itemized=False):
     asks = {"link": looks.count("link") < LINKED_ROUNDS,
             # The words of a search can be private, and a search engine would see them.
             "search": "search" not in looks and not budget.second_round_over() and _only_public_results(turn.results),
-            "site": "site" not in looks and _operate_named_site(
-                {**turn.state, "tool_results": turn.results, "tool_registry": turn.registry}, turn.checkpoint.outcomes, wanted=True)}
+            "site": "site" not in looks and any(_operate_named_site(
+                {**turn.state, "tool_results": turn.results, "tool_registry": turn.registry}, turn.checkpoint.outcomes, wanted=True, page=page)
+                for page in ("", *_opened_sites(turn.results)))}
     return tuple(ask for ask, open_ in asks.items() if open_)
 
 
-def ask_first(turn, urls, queries, budget, *, site="", saved=False, outcomes=None):
+def ask_first(turn, urls, queries, budget, *, site="", page="", saved=False, outcomes=None):
     """Read what the writer asked for, all in one step. If nothing can be read, it doesn't get to ask for that again.
 
-    ``site`` is the part that only the website can show. If the pages already read have places for it (``saved``),
+    ``site`` is the part that only the website can show, and ``page`` an opened page of the website that the writer means. If the pages already read have places for it (``saved``),
     the writer sees those first, and the website is used only if it still misses the part then.
     """
     looks = tuple(turn.get("extra_looks") or ())
@@ -600,7 +640,7 @@ def ask_first(turn, urls, queries, budget, *, site="", saved=False, outcomes=Non
         return {**step, **seen, "extra_looks": (*looks, *asked)}
     if site and saved and "saved" not in looks:
         return {"extra_looks": (*looks, "saved"), "missing_part": site}
-    if site and (step := _operate_named_site(turn, outcomes, wanted=True, part=site)):
+    if site and (step := _operate_named_site(turn, outcomes, wanted=True, part=site, page=page)):
         logging.getLogger(__name__).warning("browser worker takes over reason=%s", step["pending_tool_batch"][0]["id"].split("-")[2])
         return {**step, **seen, "extra_looks": (*looks, "site")}
     return {"extra_looks": (*looks, *("link",) * (LINKED_ROUNDS if urls else 0), *(("search",) if queries else ()),
@@ -634,6 +674,16 @@ def _unmet_pages(turn, items, outcomes):
         return []
     return [page["page_url"] for row in turn["tool_results"] if browser_page_collection(row)
             for page in row.output.get("pages") or () if page.get("status") == "completed" and page.get("page_url")]
+
+
+def _opened_sites(results):
+    """One opened page of every website that was read. A page of search results is none."""
+    from nullion.evidence_alignment import publisher_key
+    from nullion.search_coverage import is_results_page
+
+    opened = [page["page_url"] for row in results if browser_page_collection(row) for page in row.output.get("pages") or ()
+              if page.get("status") == "completed" and page.get("page_url") and not is_results_page(page["page_url"])]
+    return tuple({publisher_key(url): url for url in reversed(opened)}.values())
 
 
 def _site_of_pages(pages, named=()):
@@ -740,18 +790,19 @@ def _second_look(turn, items, outcomes, unopened, budget):
     return {**updates, "pending_tool_batch": [read]}
 
 
-def _operate_named_site(turn, outcomes, *, wanted=False, part="", unmet=()):
+def _operate_named_site(turn, outcomes, *, wanted=False, part="", page="", unmet=()):
     """Let the browser worker use the one website, once, when reading its pages left the request open.
 
     The address of a site's own search can be out of date, or the answer stands behind a form that a read cannot fill in.
-    Only the writer knows whether an opened site can still hold what is missing, so it has to have ``wanted`` it.
+    Only the writer knows whether an opened site can still hold what is missing, so it has to have ``wanted`` it. With several
+    sites it also names a ``page`` of the one it means. If the request names websites, only one of those can be meant.
     The worker then looks only for the ``part`` that the writer named, not for the whole request again. A part or a goal with a
     saved detail of the person that the request lacks, such as a house number, never reaches the website. ``unmet`` pages
     show no more than a part of what is asked, so the website that most of them belong to is asked if there is no other reason for a visit.
     The scope and the worker's task go out together, like any planned read: what the worker brings,
     also after a failure, goes to the writer beside the pages, and no model plans it a second time.
     """
-    from nullion.evidence_alignment import one_publisher
+    from nullion.evidence_alignment import one_publisher, publisher_key
 
     results = turn["tool_results"]
     named = set(_named_site_pages(_publication_scope(results) or {}))
@@ -770,6 +821,10 @@ def _operate_named_site(turn, outcomes, *, wanted=False, part="", unmet=()):
     asked = "browser_run_task" in ((plan or {}).get("required_tool_names") or ()) and not (
         _publication_scope(results) or {}).get("tracking_question_deferred")
     left, site = _why_one_site_is_left(turn)
+    if wanted and page:
+        asked_for = set(map(publisher_key, _named_sites(turn)))
+        if publisher_key(page) in (asked_for or set(map(publisher_key, _opened_sites(results)))) and _worker_start(turn, page):
+            left, site = "chosen", page
     failed = read and "completed" not in read.values()
     if failed and not site and one_publisher(read):
         site = urljoin(next(iter(read)), "/")
@@ -876,7 +931,8 @@ def _worker_start(turn, site):
     ends = {doc.get("url") for doc in documents if doc.get("pdf_pages")}
     shortest = sorted((url for url in links if isinstance(url, str)), key=lambda url: (urlparse(url).path.count("/"), len(url)))
     request = (turn.get("tool_flow_context") or {}).get("current_user_request") or turn.get("user_message")
-    return next((url for url in dict.fromkeys([*(doc.get("url") for doc in documents), site, *shortest])
+    chosen = [site] if urlparse(site).path.strip("/") else []  # A page that the writer named comes first.
+    return next((url for url in dict.fromkeys([*chosen, *(doc.get("url") for doc in documents), site, *shortest])
                  if url and url not in ends and same_publisher(site, url) and not acting_address(url)
                  and (guess_type(urlparse(url).path)[0] or "text/").startswith("text/")
                  and observed_interaction_url(url, request=request, results=results)), None)
@@ -1027,7 +1083,7 @@ def _prepare_itemized_publication(state: _ItemizedPublicationState):
                   and state["scope"].get("public_source_scope") != "listed_items"
                   and not any(plan.get("allow_alternative_items") or plan.get("requested_subjects")
                               for gap in gaps if (plan := state["outcomes"][gap["outcome"]].get("itemized"))))
-    complete, settled = _second_round(items, state["outcomes"], state.get("budget"), gaps)
+    complete, settled = _second_round(items, state["outcomes"], state.get("budget"), gaps, results)
     planned = complete and state["budget"].second_round_step >= ROUND_PLANNED
     can_replan = (
         useful

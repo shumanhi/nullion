@@ -4746,7 +4746,7 @@ def _serialized_browser_operation(method):
                                 result.output["page_url"] = document_url
                                 self._read_first_policy.remember(invocation, document_url)
                                 if method.__name__ in {"browser_extract_text", "browser_extract_detail"}:
-                                    result.output['observation_setup'] = self._source_replay_recipe(invocation, document_url)
+                                    result.output['observation_setup'] = self._source_replay_recipe(invocation, session_id, document_url)
                                     result.output['observation_readiness'] = {
                                         'verified': bool(invocation.arguments.get('ready_selector') or invocation.arguments.get('ready_text')),
                                         'supported_parameters': ['ready_selector', 'ready_text']}
@@ -4784,6 +4784,10 @@ def _serialized_browser_operation(method):
     return _wrapped
 
 
+# A view that takes more presses than this is not repeated by a tracker.
+MAX_VIEW_PRESSES = 4
+
+
 class BrowserTools:
     """Sync wrappers around the async backend, registered as kernel tools."""
 
@@ -4801,6 +4805,8 @@ class BrowserTools:
         self._spent_confirmations: set[str] = set()
         # The last press per tab that waits for a yes, and the addresses of held links.
         self._held_presses: dict[str, dict] = {}
+        # What was pressed or filled in since a tab loaded its page: (address before it, target or None).
+        self._page_steps: dict[str, list[tuple]] = {}
         self._held_links: dict[tuple[str, str], dict] = {}
         self._active_session_lock = threading.Lock()
         self._active_sessions_by_principal: dict[str, tuple[str, float]] = {}
@@ -5139,6 +5145,7 @@ class BrowserTools:
             for key in stale_keys:
                 self._active_sessions_by_principal.pop(key, None)
         self._forget_page_assertion_contract(session_id)
+        self._page_steps.pop(session_id, None)
 
     @staticmethod
     def _page_assertion_scope_id(invocation: ToolInvocation) -> str:
@@ -5717,8 +5724,15 @@ class BrowserTools:
             session_id,
             scope_id=self._page_assertion_scope_id(invocation),
         )
+        self._page_steps.pop(session_id, None)
         try:
             result = _run(self._backend.navigate(session_id, navigate_url))
+            context = invocation.flow_context or {}
+            saved = context.get("observation_setup_arguments") if context.get("flow_kind") == "live_tracker" else None
+            for target in (saved or {}).get("then_press") or ():
+                shown = self._perform_browser_action(invocation, session_id, self._click_element, target, view=True)
+                if shown.status != "completed":
+                    return shown
             return _ok(invocation, {"result": result, "session_id": session_id,
                 "result_kind": "browser_navigation", "page_url": str(navigate_url),
                 "state_verification": {"navigation_completed": True, "controls_verified": False},
@@ -5874,9 +5888,41 @@ class BrowserTools:
                                                        "wait_seconds": 5}}})
         return _fail(invocation, f"{action} failed: {error}", failure)
 
+    def _remember_press(self, session_id, before, result, target=None):
+        """Without a clear result the page can have got the press, so it counts as one that no recipe can repeat."""
+        if result is not None and result.status == "completed":
+            self._remember_step(session_id, before, target(result) if target is not None else None)
+        elif result is None or result.output.get("executed") is not False:
+            self._remember_step(session_id, before)
+
+    def _remember_step(self, session_id, before, target=None):
+        self._page_steps.setdefault(session_id, []).append((before, target))
+
     @staticmethod
-    def _source_replay_recipe(invocation, url):
-        steps = [{"tool_name": "browser_navigate", "arguments": {"url": url}}]
+    def _pressed_target(perform, arguments, result):
+        """The pressed control in words that a fresh page has too. An element ID exists only in this tab."""
+        if perform.__name__ == "_click_element":
+            return arguments[0]
+        if perform.__name__ == "_click":
+            return {"selector": arguments[0]}
+        if perform.__name__ == "_click_id":
+            before = (result.output.get("result") or {}).get("before") or {}
+            label = " ".join(str(before.get("text") or "").split())
+            return {"text": label} if 0 < len(label) <= 200 else None
+        return None
+
+    def _source_replay_recipe(self, invocation, session_id, url):
+        """How a fresh tab gets to what this read shows, or nothing if that cannot be repeated."""
+        presses = []
+        for before, target in reversed(self._page_steps.get(session_id, ())):
+            if before is not None and before != url:
+                break  # That press opened this address, so the address alone is enough.
+            if target is None:
+                return []  # Something was filled in, chosen or confirmed.
+            presses.insert(0, target)
+        if len(presses) > MAX_VIEW_PRESSES:
+            return []
+        steps = [{"tool_name": "browser_navigate", "arguments": {"url": url, **({"then_press": presses} if presses else {})}}]
         for key, argument in (("ready_selector", "selector"), ("ready_text", "text")):
             if invocation.arguments.get(key):
                 steps.append({"tool_name": "browser_wait_for", "arguments": {argument: invocation.arguments[key]}})
@@ -5947,27 +5993,35 @@ class BrowserTools:
         with self._cleanup_lock:
             return None if confirmation in self._spent_confirmations else confirmation
 
-    def _watched_press(self, invocation, session_id, act, *, script=False, details=()):
+    def _watched_press(self, invocation, session_id, act, *, script=False, details=(), view=False, target=None):
         """Run one action while the page watches what it really presses. See press_guard.
 
         `details` names the personal details that the page holds. A press that can send them needs a yes too.
+        `view` is a press from a saved recipe that only shows another part of the page. It has no confirmation.
+        `target` returns how a fresh page can repeat the press, from its result.
         """
         from nullion.plugins.browser_plugin.press_guard import arm_script, verdict_script
         from nullion.tools import begin_tool_action
 
         run_js = getattr(self._backend, "run_js", None)
         if run_js is None:
-            return act()
-        confirmation = None if script else self._open_confirmation(invocation)
+            if view:
+                return self._page_not_checked(invocation, session_id, RuntimeError("no page script"))
+            result = None
+            try:
+                return (result := act())
+            finally:
+                self._remember_press(session_id, None, result)
+        confirmation = None if script or view else self._open_confirmation(invocation)
         held_before = self._held_presses.get(session_id)
         stop_watching = None
         try:
             if (watch := getattr(self._backend, "watch_new_pages", None)) is not None:
                 # The page can change between this check and the press.
-                stop_watching = _run(watch(session_id, arm_script(script=script, details=bool(details), new_page=True)), timeout_seconds=5)
+                stop_watching = _run(watch(session_id, arm_script(script=script, details=bool(details), new_page=True, view=view)), timeout_seconds=5)
             armed = _run(run_js(session_id, arm_script(
                 allowed=bool(confirmation), script=script, confirmed=held_before, details=bool(details),
-                held_url=(held_before or {}).get("url"))), timeout_seconds=5)
+                held_url=(held_before or {}).get("url"), view=view)), timeout_seconds=5)
             if not isinstance(armed, dict) or not (armed.get("armed") or armed.get("refused")):
                 raise RuntimeError("The page did not answer the check.")
         except Exception as error:
@@ -5981,12 +6035,12 @@ class BrowserTools:
             self._stop_watching(stop_watching)
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                 {"reason": "request_cancelled", "executed": False})
-        seen = {}
+        seen, result = {}, None
         try:
             result = act()
         finally:
             try:
-                seen = _run(run_js(session_id, verdict_script(keep=script)), timeout_seconds=5) or {}
+                seen = _run(run_js(session_id, verdict_script(keep=script or view)), timeout_seconds=5) or {}
             except Exception:
                 logger.debug("The page changed while it was watched", exc_info=True)
                 seen = {"gone": True}
@@ -5997,13 +6051,22 @@ class BrowserTools:
                 self._field_will_change(invocation)
                 self._held_presses.pop(session_id, None)
                 self._held_links.pop(self._link_key(invocation, (held_before or {}).get("href")), None)
+            if script:
+                if seen.get("gone") or seen.get("changed") or seen.get("url") != armed.get("url"):
+                    # A script can show another view as well, and no recipe can repeat it.
+                    self._remember_step(session_id, armed.get("url"))
+            elif not isinstance(seen.get("held"), dict):
+                self._remember_press(session_id, armed.get("url"), result, None if confirmation else target)
         held = seen.get("held")
         if not isinstance(held, dict):
-            if seen.get("unsent"):
+            if view and result.status == "completed" and (seen.get("gone") or seen.get("url") != armed.get("url")):
+                return _fail(invocation, "This press opens another page, so it is not repeated.", {
+                    "reason": "press_left_the_view", "failure_reason": "source_replay_required", "session_id": session_id})
+            if seen.get("unsent") and not view:
                 result.output["request_not_sent"] = (
                     "The script tried to send data to the site. That request was stopped. Scripts here only read.")
             return result
-        if held.get("why") == "link" and not script:
+        if held.get("why") == "link" and not (script or view):
             return self._open_link(invocation, session_id, str(held.get("href") or ""))
         self._held_presses[session_id] = held
         if held.get("href"):
@@ -6058,6 +6121,7 @@ class BrowserTools:
         try:
             self._policy.check_url(url, allow_private_host=_principal_allows_private_host_navigation(invocation.principal_id))
             _run(self._backend.navigate(session_id, url))
+            self._page_steps.pop(session_id, None)
         except BrowserPolicyViolation as error:
             return _fail(invocation, str(error))
         except Exception as error:
@@ -6085,7 +6149,7 @@ class BrowserTools:
             with self._cleanup_lock:
                 self._spent_confirmations.add(confirmation)
 
-    def _perform_browser_action(self, invocation, session_id, perform, *arguments):
+    def _perform_browser_action(self, invocation, session_id, perform, *arguments, view=False):
         details = self._details_on_page(invocation, session_id, perform, arguments)
         if isinstance(details, ToolResult):
             return details
@@ -6094,7 +6158,8 @@ class BrowserTools:
             return self._held_press(invocation, session_id, held_because="frame")
 
         def action(*args):
-            return self._watched_press(invocation, session_id, lambda: perform(*args), details=details)
+            return self._watched_press(invocation, session_id, lambda: perform(*args), details=details, view=view,
+                                       target=lambda result: self._pressed_target(perform, arguments, result))
 
         plan = invocation.arguments.get("observe_after")
         if plan is None:
@@ -6337,7 +6402,7 @@ class BrowserTools:
                 **({"page_url":page_url} if isinstance(page_url,str) else {}),
                 "observation_readiness": {"verified": readiness_verified, "supported_parameters": ["ready_selector", "ready_text"],
                     **({"reason": "source_not_ready"} if readiness_requested and not readiness_verified else {})},
-                **({"observation_setup": self._source_replay_recipe(invocation, page_url)}
+                **({"observation_setup": self._source_replay_recipe(invocation, session_id, page_url)}
                    if isinstance(page_url, str) and urlparse(page_url).scheme in {"http", "https"} else {})}
             if prefer_content_controls:
                 from nullion.browser_capture_contract import native_control_tools
@@ -6464,7 +6529,7 @@ class BrowserTools:
                 # The adapter records the actual rendered URL, never a model
                 # guess. The background runner validates this declared READ
                 # prerequisite and uses its own persistent tab/profile.
-                **({"observation_setup": self._source_replay_recipe(invocation, page["url"])}
+                **({"observation_setup": self._source_replay_recipe(invocation, session_id, page["url"])}
                    if isinstance(page["url"], str) and page["url"].startswith(("https://", "http://")) else {}),
                 "observation_readiness": {
                     "verified": has_ready_collection or bool(
@@ -6587,6 +6652,8 @@ class BrowserTools:
         session_id = self._session_id(invocation)
         self._remember_session(invocation, session_id)
         self._field_will_change(invocation)
+        steps = list(self._page_steps.get(session_id, ()))
+        self._remember_step(session_id, None)
         try:
             result = _run(self._backend.run_js(session_id, _browser_type_id_script(element_id, text, clear=clear)))
             if not (isinstance(result, dict) and result.get("ok") and result.get("verified")):
@@ -6604,6 +6671,7 @@ class BrowserTools:
                     })
                 elif reason in {"element_disabled", "element_not_found", "element_not_editable", "element_not_visible"}:
                     output.update(self._control_refresh(invocation, reason, {session_id}))
+                    self._page_steps[session_id] = steps  # Nothing was typed.
                 return _fail(invocation, f"Type failed: {reason}", output)
             return _ok(invocation, {"result": result, "typed": len(text), "session_id": session_id})
         except Exception as e:

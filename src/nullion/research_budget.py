@@ -378,6 +378,9 @@ class ResearchBudget:
             self.reason = ('focused_limit' if self.effort == 'focused' and not self.approved_limits
                            and reason in _PAUSE_REASONS else reason)
             self.writing_started = time.monotonic()
+        elif reason == JOB_TOKEN_LIMIT and not self.answer_only():
+            # Reading ended for another reason, and the steps after it used up the tokens.
+            self.reason = reason
 
     @property
     def reached_call_limit(self):

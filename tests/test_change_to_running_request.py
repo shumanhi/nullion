@@ -2,6 +2,7 @@
 import asyncio
 import json
 import threading
+from dataclasses import replace
 
 import pytest
 
@@ -10,7 +11,9 @@ from nullion.request_progress import RequestProgressDelivery, replaced_request_s
 from nullion.runtime_store import RuntimeStore
 from nullion.tools import (ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec,
     tool_execution_cancellation_scope)
-from nullion.turn_dispatch_graph import REQUEST_ALREADY_ACTS, AsyncTurnDispatchTracker, RunningWork
+from nullion.turn_dispatch_choices import dispatch_choice_question, record_dispatch_choice
+from nullion.turn_dispatch_graph import (REQUEST_ALREADY_ACTS, AsyncTurnDispatchTracker, RunningWork, TurnDispatchDecision,
+    TurnDispatchPolicy)
 from tests.test_turn_dispatch_choices import add_target
 
 
@@ -116,11 +119,13 @@ async def test_pick_changes_or_adds_as_the_message_said(effect, stopped):
     store = RuntimeStore()
     add_target(store, "trains", "列車 今日")
     add_target(store, "mail", "メール")
-    model = Relationship(relationship="ambiguous", effect=effect, plausible_target_indexes=[0, 1])
-    tracker, trains, question, notice, end = await running_and_message(store, model, "明日")
+    tracker, trains, later, notice, end = await running_and_message(store, Relationship(relationship="separate"), "明日")
+    await later.finish()
     # The question alone changes nothing.
-    assert question.decision.clarification_targets and not trains.is_cancelled()
-    await question.finish()
+    record_dispatch_choice(store, "chat:1", "later", "明日", TurnDispatchDecision(TurnDispatchPolicy.PARALLEL,
+        reason="ambiguous_dispatch_target", clarification_targets=(("trains", "列車 今日"), ("mail", "メール")),
+        clarification_effect=Disposition(effect or "continue"), model_effect=effect))
+    assert not trains.is_cancelled()
     store.add_conversation_event({"event_type": "conversation.chat_turn", "conversation_id": "chat:1", "turn_id": "later"})
     pick = await tracker.register("chat:1", "1", turn_id="pick", runtime_store=store)
     assert pick.decision.dependency_turn_ids == ("trains",) and pick.decision.resolved_message == "明日"
@@ -132,6 +137,133 @@ async def test_pick_changes_or_adds_as_the_message_said(effect, stopped):
     if not stopped:
         assert notice.shown[-1] is None
     await pick.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["And teigger it too", "Y ejecútalo", "それも実行して"])
+@pytest.mark.parametrize("answer,disposition", [
+    ({"relationship": "follow_up", "effect": "background_follow_up", "target_index": 0}, Disposition.BACKGROUND_FOLLOW_UP),
+    ({"relationship": "follow_up", "effect": "revise", "target_index": 0}, Disposition.REVISE),
+    ({"relationship": "ambiguous", "effect": "revise", "plausible_target_indexes": [0]}, Disposition.REVISE),
+    # A finished request could be meant as well, so the running one goes on and both answers come.
+    ({"relationship": "ambiguous", "effect": "revise", "plausible_target_indexes": [0, 1]}, Disposition.BACKGROUND_FOLLOW_UP),
+    ({"relationship": "ambiguous", "effect": "revise"}, Disposition.BACKGROUND_FOLLOW_UP),
+    # Too unsure to stop anything: it gets its own result afterwards.
+    ({"relationship": "ambiguous", "effect": "revise", "confidence": .3}, Disposition.BACKGROUND_FOLLOW_UP),
+])
+async def test_message_beside_one_running_request_goes_to_it_without_a_question(message, answer, disposition):
+    store = RuntimeStore()
+    add_target(store, "mail", "メール")
+    add_target(store, "trains", "列車 今日")
+    model = Relationship(**{"target_is_explicit": False, **answer})
+    _, trains, later, _, end = await running_and_message(store, model, message)
+    assert dispatch_choice_question(later.decision) is None
+    assert later.decision.dependency_turn_ids == ("trains",) and later.decision.disposition is disposition
+    assert trains.is_cancelled() is (disposition is Disposition.REVISE)
+    await end()
+    await later.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["Can u check my latest emails?", "Mira mis correos nuevos", "新着メールを確認して"])
+@pytest.mark.parametrize("targets", [None, [0], [0, 1]])
+async def test_message_that_does_nothing_to_another_request_starts_at_once(message, targets):
+    store = RuntimeStore()
+    add_target(store, "done", "昔の質問")
+    add_target(store, "trains", "列車 今日")
+    model = Relationship(relationship="ambiguous", effect=None, plausible_target_indexes=targets)
+    _, trains, later, _, end = await running_and_message(store, model, message)
+    assert dispatch_choice_question(later.decision) is None and later.decision.dependency_turn_ids == ()
+    await asyncio.wait_for(later.wait_for_dependencies(), 1)
+    assert not trains.is_cancelled()
+    await end()
+    await later.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [
+    {"relationship": "ambiguous", "confidence": .9, "plausible_target_indexes": [0]},
+    {"relationship": "follow_up", "confidence": .9, "target_index": 0, "target_is_explicit": False}])
+@pytest.mark.parametrize("photo", [True, False])
+@pytest.mark.parametrize("acting", [True, False])
+async def test_an_unclear_stop_always_asks_and_never_becomes_the_wish_for_a_photo(answer, photo, acting):
+    store, tracker = RuntimeStore(), AsyncTurnDispatchTracker()
+    add_target(store, "running", "写真" if photo else "列車 今日")
+    running = await tracker.register("chat:1", "写真", turn_id="running", runtime_store=store,
+        **({"attachments": [{"name": "a.jpg", "media_type": "image/jpeg"}], "sent_without_words": True} if photo else {}))
+    assert not acting or running.is_cancelled.begin_action()
+    later = await tracker.register("chat:1", "それを止めて", turn_id="later", runtime_store=store,
+                                   model_client=Relationship(effect="interrupt", **answer))
+    assert dispatch_choice_question(later.decision) and not running.is_cancelled()
+    await later.finish()
+    await running.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effect", ["interrupt", "revise"])
+@pytest.mark.parametrize("others", [True, False])
+async def test_a_guessed_target_stops_nothing_if_another_one_could_be_meant(effect, others):
+    store = RuntimeStore()
+    add_target(store, "tracker", "チケットを見張って")
+    model = Relationship(relationship="follow_up", effect=effect, target_index=0, target_is_explicit=False,
+                         plausible_target_indexes=[0, 1] if others else [0])
+    _, trains, later, _, end = await running_and_message(store, model, "それを変えて")
+    assert trains.is_cancelled() is (effect == "revise" and not others)
+    asked = dispatch_choice_question(later.decision)
+    assert ("1. 列車 今日" in asked and ("2. チケットを見張って" in asked) is others) if effect == "interrupt" else asked is None
+    await end()
+    await later.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effect,linked", [("background_follow_up", True), ("revise", False), ("continue", False)])
+async def test_a_new_result_keeps_the_link_to_the_only_finished_request_that_fits(effect, linked):
+    store = RuntimeStore()
+    add_target(store, "news", "ニュース")
+    model = Relationship(relationship="follow_up", effect=effect, target_index=1, target_is_explicit=False,
+                         background_reference="これ")
+    _, trains, later, _, end = await running_and_message(store, model, "これを確認して")
+    assert bool(later.decision.dependency_turn_ids) is linked and not trains.is_cancelled()
+    assert not later.dependency_tasks
+    await end()
+    await later.finish()
+
+
+@pytest.mark.asyncio
+async def test_with_two_running_requests_an_unclear_change_stops_neither():
+    store, tracker = RuntimeStore(), AsyncTurnDispatchTracker()
+    add_target(store, "trains", "列車 今日")
+    add_target(store, "mail", "メール")
+    first = await tracker.register("chat:1", "列車 今日", turn_id="trains", runtime_store=store)
+    second = await tracker.register("chat:1", "メール", turn_id="mail")
+    later = await tracker.register("chat:1", "明日", turn_id="later", runtime_store=store, model_client=Relationship(
+        relationship="ambiguous", effect="revise", plausible_target_indexes=[0, 1]))
+    assert dispatch_choice_question(later.decision) is None and later.decision.dependency_turn_ids == ("mail",)
+    assert later.decision.disposition is Disposition.BACKGROUND_FOLLOW_UP
+    assert not first.is_cancelled() and not second.is_cancelled()
+
+
+@pytest.mark.asyncio
+async def test_check_and_question_see_what_the_picked_number_stands_for():
+    store, tracker, seen = RuntimeStore(), AsyncTurnDispatchTracker(), []
+    add_target(store, "asked", "Enciende el informe")
+    store.add_conversation_event({"event_type": "conversation.chat_turn", "conversation_id": "chat:1", "turn_id": "asked",
+        "user_message": "Enciende el informe", "assistant_reply": "¿Cuál?\n1. Lima\n2. Cusco"})
+    store.add_conversation_turn(replace(store.get_conversation_turn("asked"), turn_id="pick", parent_turn_id="asked",
+        user_message="2"))
+
+    class Stop(Relationship):
+        def create(self, **kwargs):
+            seen.append(json.loads(kwargs["messages"][0]["content"][0]["text"]))
+            return super().create(**kwargs)
+
+    await tracker.register("chat:1", "2", turn_id="pick")
+    later = await tracker.register("chat:1", "déjalo", turn_id="later", runtime_store=store,
+        model_client=Stop(relationship="ambiguous", effect="interrupt"))
+    running = seen[0]["active_requests"][0]
+    assert running["latest_message"] == "2" and "Cusco" in running["reply_before_it"]
+    # Only an unclear wish to stop is asked about, and the question names the request instead of repeating the number.
+    assert "1. Enciende el informe" in dispatch_choice_question(later.decision)
 
 
 @pytest.mark.asyncio

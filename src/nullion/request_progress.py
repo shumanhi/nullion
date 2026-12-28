@@ -270,8 +270,8 @@ def replaced_request_status(message):
 
     words = ' '.join(message.split())
     words = words if len(words) <= 80 else words[:79].rstrip() + '…'
-    return render_user_message(UserMessage(kind='update', summary='Stopped. ' + (
-        f'Now working on your change: “{words}”' if words else 'Now working on your new message.')))
+    return render_user_message(UserMessage(kind='update', summary='Stopped.' + (
+        f' Your new message: “{words}”' if words else '')))
 
 
 def approval_resume_progress(activity_callback, registry):

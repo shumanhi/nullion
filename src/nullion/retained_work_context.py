@@ -42,6 +42,8 @@ ARCHIVED_RESEARCH_RESULT_CHARS = 2_000
 # Below this size a shortened result keeps its shape but loses every value.
 ARCHIVED_OUTLINE_CHARS = 1_000
 ARCHIVED_OUTLINE_FLOOR_CHARS = 600
+# The findings of tasks that worked through a site by themselves, together. About 25 facts with their addresses.
+TASK_FINDINGS_CHARS = 16_000
 RESEARCH_INSPECTION_CARRYOVER_CHARS = 8_000
 RESEARCH_INSPECTION_REFERENCE_CHARS = 4_800
 DOCUMENT_PASSAGE_CHARS = 1_800
@@ -258,6 +260,10 @@ def _archive_source_findings(result, output, *, max_chars):
         candidate = None
     if candidate == result.output:
         return candidate, [], []
+    if (candidate and candidate.get('result_kind') == 'source_observations'
+            and candidate.get('observations') and not candidate.get('omitted_observation_count')):
+        # Every finding is shown. Called a preview, they would all be opened again.
+        return candidate, [['captured_documents']] if result.output.get('captured_documents') else [], []
     pointers = []
     for path in paths[:4]:
         pointer = '/' + '/'.join(escape(str(part)) for part in path)
@@ -532,6 +538,14 @@ def _cached_read(result):
             and reuse.get("same_request") is True and reuse.get("external_read_executed") is False)
 
 
+def _brought_nothing(result):
+    """Whether this was refused before it ran, or answered with what the request already had."""
+    return (any((result.response_requirements or {}).get(marker)
+                for marker in ("_native_reused_observation", "_retained_observation"))
+            or (result.status in {"failed", "denied", "skipped"} and isinstance(result.output, dict)
+                and result.output.get("executed") is False))
+
+
 class InspectionProgress(NamedTuple):
     """Trailing model rounds, counting each Code Mode program only once."""
 
@@ -564,11 +578,7 @@ def inspection_progress(results, invocation_metadata, *, interleaved_source_name
             inspections[result.invocation_id] = (False, True)
             rounds.append((result.invocation_id, (False, True), iteration, True))
             continue
-        if result.tool_name in interleaved_source_names and (
-                any((result.response_requirements or {}).get(marker)
-                    for marker in ("_native_reused_observation", "_retained_observation"))
-                or (result.status in {"failed", "denied", "skipped"} and isinstance(output, dict)
-                    and output.get("executed") is False)):
+        if result.tool_name in interleaved_source_names and _brought_nothing(result):
             unchanged_sources.add(result.invocation_id)
             continue
         progress = (False, False)
@@ -640,6 +650,54 @@ def inspection_progress(results, invocation_metadata, *, interleaved_source_name
         with_cached_read=len(stale) if any(row[0] in cached_sources for batch in stale for row in batch) else 0,
         cached_only=sum(1 for _ in takewhile(cached, active)),
     )
+
+
+def look_counts(arguments, output, results):
+    """What one look asked for and what it brought, as counts. `results` are those before this look."""
+    requests = arguments.get("requests")
+    requests = [row for row in requests if isinstance(row, dict)] if isinstance(requests, list) else []
+    earlier = {}
+    for _, window in _completed_inspection_windows(results):
+        _add_inspection_span(earlier.setdefault((window["invocation_id"], window["json_pointer"]), []), window)
+    shown = [window for window in output.get("windows") or () if window.get("shown_chars")]
+    opened_before = sum(any(start < window["offset"] + window["shown_chars"] and window["offset"] < end
+                            for start, end, _ in earlier.get((window["invocation_id"], window["json_pointer"]), ()))
+                        for window in shown)
+    by_id, searches = sum("id" in row for row in requests), sum("search" in row and "id" not in row for row in requests)
+    return {"requests": len(requests), "by_id": by_id, "searches": searches, "fields": len(requests) - by_id - searches,
+            "places": len(shown), "places_opened_before": opened_before, "new_window_chars": output.get("new_window_chars") or 0}
+
+
+def looks_in_a_row(results, invocation_metadata):
+    """How many model steps in a row, up to the latest, only opened text that was already read.
+
+    Choosing tools in between changes nothing, and neither does a step that was refused before it ran or only
+    repeated a read. A new read, an action or a program that did something else ends the series.
+    """
+    steps, inside = set(), set()
+    nothing = {result.invocation_id for result in results
+               if result.tool_name != INSPECT_TOOL and _brought_nothing(result)}
+    for result in reversed(results):
+        if result.tool_name == "request_tool_scope" or result.invocation_id in nothing:
+            continue
+        if result.tool_name == "code_mode":
+            output = result.output if isinstance(result.output, dict) else {}
+            operations = [op for op in output.get("operations") or () if isinstance(op, dict)]
+            if result.status == "failed" and not operations:
+                continue  # It stopped before its first step.
+            asked = [op for op in operations if op.get("invocation_id") not in nothing]
+            if operations and not asked:
+                continue
+            if not asked or any(op.get("tool_name") != INSPECT_TOOL for op in asked):
+                break
+            inside.update(op.get("invocation_id") for op in asked)
+        elif result.tool_name != INSPECT_TOOL:
+            break
+        elif result.invocation_id in inside:
+            continue  # Its program already counted.
+        step = invocation_metadata.get(result.invocation_id, {}).get("model_iteration")
+        steps.add(result.invocation_id if step is None else step)
+    return len(steps)
 
 
 def words(value):
@@ -3244,6 +3302,32 @@ def research_document_context(results, source_completed, *, max_chars=None, incl
         diagnostics.update(packet_status="incomplete_projection", projected_document_count=0)
 
 
+def task_findings(results, *, max_chars=TASK_FINDINGS_CHARS):
+    """The room that the findings of each such task need, by result, the newest task first.
+
+    A task that worked through a site returns what it found, not a page. Cut like a page, it loses every finding
+    one step later, and the model collects them again piece by piece. Its pages stay out of this room.
+    """
+    from nullion.source_observation_contract import compact_source_observations, with_source_observation_refs
+
+    room, left = {}, max_chars
+    for result in reversed(results):
+        output = result.output
+        if (result.invocation_id in room or not isinstance(output, dict)
+                or (result.response_requirements or {}).get("_retained_observation")  # From an earlier question.
+                or output.get("result_kind") != "source_observations" or not output.get("observations")):
+            continue
+        view = compact_source_observations(
+            with_source_observation_refs(result, {key: value for key, value in output.items() if key != "captured_documents"}),
+            max_chars=left)
+        if not view or not view.get("observations"):
+            continue
+        # The view keeps some space for what it leaves out.
+        room[result.invocation_id] = needed = min(left, len(json.dumps(view, ensure_ascii=False, default=str)) + 200)
+        left -= needed
+    return room
+
+
 def _whole_program_results(archived, by_use, sizes, room):
     """Name the older results that keep their full size, the newest first.
 
@@ -3486,7 +3570,12 @@ def producer_context(messages, results, invocation_metadata, *, include_unmapped
     # tell what it already found, and looks the same thing up again. Repeated
     # excerpts give up this space first.
     outline_floor = min(ARCHIVED_OUTLINE_FLOOR_CHARS, history_chars // 4 // len(archived)) if archived else 0
-    outline_reserve = sum(min(sizes[use], outline_floor) for use in archived)
+    # Three quarters at most, so that something of every other result stays when the caller gave no room for them.
+    task_room = task_findings(tuple(owned.values()), max_chars=min(TASK_FINDINGS_CHARS, remaining_context * 3 // 4))
+    findings = {use: min(sizes[use], task_room[by_use[use].invocation_id])
+                for use in archived if use not in repeated and by_use[use].invocation_id in task_room}
+    needs = sizes | findings
+    outline_reserve = sum(findings.get(use) or min(sizes[use], outline_floor) for use in archived)
     remaining_context = max(0, remaining_context - outline_reserve)
     inspection_budget = max(0, min(history_chars // 2 - protected_chars, remaining_context))
     adjacent_starts = {(identity, pointer, start) for identity, pointer, start, _ in fresh_windows if type(start) is int}
@@ -3520,8 +3609,8 @@ def producer_context(messages, results, invocation_metadata, *, include_unmapped
     # Reuse the inspection allocator. When all receipts fit, their unused
     # space is never a new ceiling. Keep stable order for remainder characters.
     space = remaining_context + outline_reserve - retained_chars - 400 * len(archived)
-    whole = _whole_program_results(archived, by_use, sizes, space // 2)
-    archive_lengths = _archived_lengths(archived, whole, sizes, space)
+    whole = _whole_program_results(archived, by_use, sizes, (space - sum(findings.values())) // 2) | findings.keys()
+    archive_lengths = _archived_lengths(archived, whole, needs, space)
     kept = {}
     if shortened is not None:
         # Keep a result as it was only while every result has about the room it would get
@@ -3530,7 +3619,7 @@ def producer_context(messages, results, invocation_metadata, *, include_unmapped
                  and shortened[use][1]["invocation_id"] == by_use[use].invocation_id}
         waiting = [use for use in archived if use not in known]
         left = space - sum(_packet_size(payload["output"]) for _, payload in known.values())
-        beside = _lengths_beside_kept(waiting, whole, sizes, archive_lengths, left)
+        beside = _lengths_beside_kept(waiting, whole, needs, archive_lengths, left)
         if known and beside is not None and all(room >= archive_lengths[use] * _KEPT_ROOM
                                                 for use, (room, _) in known.items()):
             kept = {use: payload for use, (_, payload) in known.items()}
@@ -3589,7 +3678,9 @@ def producer_context(messages, results, invocation_metadata, *, include_unmapped
                     from nullion.agent_turn.context import _compact_tool_output_for_model_context
                     result_share = min(sizes[use], max(64, outline_floor, archive_lengths[use]))
                     result_budget = min(result_share, ARCHIVED_RESULT_CHARS)
-                    if use in research_archive:
+                    if use in findings:
+                        result_budget = result_share
+                    elif use in research_archive:
                         result_budget = min(result_budget, ARCHIVED_RESEARCH_RESULT_CHARS)
                     # Do not send a fitting, already visible result through a
                     # repair summary. Rebuild shortened views from the host
@@ -3599,6 +3690,10 @@ def producer_context(messages, results, invocation_metadata, *, include_unmapped
                     if result.tool_name == 'code_mode' and sizes[use] > result_budget:
                         from nullion.code_mode import archived_read_output
                         raw = archived_read_output(raw)
+                    elif use in findings:
+                        # Without its proof mark a finding is opened again just to cite it.
+                        from nullion.source_observation_contract import with_source_observation_refs
+                        raw = with_source_observation_refs(result, raw)
                     projected = redact_value(raw if sizes[use] <= result_budget and visible == raw
                         else _compact_tool_output_for_model_context(result.tool_name, raw))
                     if result.tool_name in {'email_read', 'code_mode'}:
@@ -3618,7 +3713,7 @@ def producer_context(messages, results, invocation_metadata, *, include_unmapped
                         elif (omitted and result_budget < ARCHIVED_OUTLINE_CHARS and not keeps_every_field(output, projected)
                               and (outline := evidence_outline(redact_value(raw), max_chars=result_budget))):
                             output, omitted = {"values_by_json_pointer": outline}, [[]]
-                    if projected != result.output:
+                    if source_archive is None and projected != result.output:
                         omitted = [[], *omitted]
                 payload = {"invocation_id": result.invocation_id, "status": result.status,
                     "error": result.error, "output": output,

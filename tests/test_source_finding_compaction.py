@@ -132,7 +132,9 @@ def test_archived_findings_are_literal_or_remain_in_owned_receipt(budget):
     assert len(json.dumps(output, ensure_ascii=False)) <= budget
     direct = ToolResult('owned-source', 'browser_run_task', 'completed', original['value']['selected_b'])
     view, _, direct_pointers = _archive_source_findings(direct, direct.output, max_chars=budget)
-    assert direct_pointers == ['/observations']
+    # The place of the findings is only named when some of them are missing.
+    whole = view is not None and len(view['observations']) == len(direct.output['observations'])
+    assert direct_pointers == ([] if whole else ['/observations'])
     if view is not None:
         assert view['observations']
         assert all(row['quote'] in {r['quote'] for r in direct.output['observations']} for row in view['observations'])

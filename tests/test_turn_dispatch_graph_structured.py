@@ -530,6 +530,23 @@ def test_reasoning_budget_preserves_complete_structured_followup(message):
 
 
 
+@pytest.mark.parametrize("message,reference,linked", [
+    ("can i mix ant or all of those", "any or all of those", True),
+    ("¿puedo mezlar todos esos?", "mezclar todos esos", True),
+    ("それを全部まぜてもいいですか", "それを全部混ぜてもいいですか", True),
+    ("Find a vegan restaurant near the old theatre in short order, please", "those", False),
+    ("Is room 14 free as wel?", "Is room 14 free as well", True),
+    ("Is room 14 free as wel?", "Is room 12 free as well", False),
+    ("Find a vegan restaurant near me", "the earlier booking", False)])
+def test_a_reference_with_a_corrected_typo_keeps_the_named_target(message, reference, linked):
+    for named in (True, False):
+        model = StructuredDispatchModel(relationship="follow_up", effect="background_follow_up", target_index=0,
+                                        target_is_explicit=named, background_reference=reference)
+        decision = route_turn_dispatch_with_context(message, active_turn_ids=("earlier",),
+            active_turn_texts=("Which teas help you sleep?",), model_client=model)
+        assert bool(decision.dependency_turn_ids) is (linked and named)
+
+
 @pytest.mark.parametrize("reference", [None, "", "以前の予約"])
 def test_unanchored_background_request_runs_independently_when_reference_is_missing_or_invented(reference):
     model = StructuredDispatchModel(relationship="follow_up", effect="background_follow_up",

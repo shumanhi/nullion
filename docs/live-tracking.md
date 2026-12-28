@@ -49,6 +49,8 @@ There is no dedicated `/track` or `/live` slash command. The agent tools are
   saved one-shot trackers keep that policy until explicitly amended.
 - No-match checks stay silent. By default, expiry sends one closure notice;
   `notify_on_expiry=false` suppresses that notice.
+- A one-shot tracker is not started when its condition is already met. The assistant
+  gives the current result instead.
 - If the source can be read but doesn't clearly say whether your condition is met,
   tracking goes on. After three such checks in a row, Nullion checks less often, at
   least five minutes apart, and tells you once.
@@ -87,7 +89,7 @@ Matches must cite an exact value or an exact quote at a verified source JSON
 pointer. Text containing JSON is still text; invented pointers into it do not
 count as evidence.
 
-Browser item observations save a verified source URL as well as the read. The
+Browser observations save a verified source URL as well as the read. The
 background worker opens that source in its own tab. New trackers default to
 `source_refresh: navigate`: each check reloads the source in the same tab, so
 static pages can expose newly published data. This does not restart the assistant
@@ -103,6 +105,24 @@ another source's DOM on later checks. Completed prerequisites are reused only
 for the target on which they actually ran.
 Browser profiles and access
 permissions still apply; saving a URL does not grant new access.
+
+A page can show several views at one address, for example two boards behind two
+buttons. The recipe then also holds the presses that led to the view. It never
+holds typed text, a choice in a list, a confirmed press, a press without a clear
+result or a change made by a script: such a view cannot be tracked. One case is not
+noticed: a script that changes the page only after it has ended, for example with
+a timer. The tracker then watches what the address alone shows. Only a tracker's
+own check can replay the presses. In its tab, forms, other links, new windows and requests that send data
+are stopped until the page is left. Two things are not stopped: a GET request,
+and a message over a connection that the page keeps open (WebSocket).
+
+Where the app runs (Web, Telegram, Slack and Discord), the sources of a prepared
+tracker are read once in new tabs before it is saved, the way its checks will read
+them. If that read fails, no tracker is created and the assistant says so. The
+trial proves that the read can be repeated. It does not compare the two results.
+
+An older version cannot replay such presses. After going back to one, a tracker
+with presses must be set up again.
 
 Other adapters can declare bounded READ prerequisites through the same source
 replay contract. Reads without such a recipe retain their existing setup

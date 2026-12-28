@@ -116,9 +116,11 @@ async def test_telegram_restart_bypasses_model_when_a_turn_is_active(tmp_path, m
 @pytest.mark.asyncio
 async def test_telegram_update_bypasses_blocked_conversation_admission(tmp_path, monkeypatch):
     import asyncio
+    import threading
     from nullion import operator_commands, telegram_app
     from nullion.config import load_settings
     from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.update_notifications import update_text
 
     monkeypatch.setenv('NULLION_HOME', str(tmp_path))
     settings = load_settings(env={
@@ -135,7 +137,7 @@ async def test_telegram_update_bypasses_blocked_conversation_admission(tmp_path,
 
     def update_backend(**kwargs):
         updates.append(kwargs['ignore_check_failures'])
-        return SimpleNamespace(success=True, from_version='fixture', to_version='fixture', steps=[])
+        return SimpleNamespace(success=True, from_version='fixture', to_version='fixture', restart_needed=False, steps=[])
 
     async def deliver(message, reply, **kwargs):
         replies.append(reply)
@@ -148,11 +150,33 @@ async def test_telegram_update_bypasses_blocked_conversation_admission(tmp_path,
     admission = tracker._admission_locks.setdefault('telegram:42', asyncio.Lock())
     monkeypatch.setattr(operator_commands, '_run_update_flow', update_backend)
     monkeypatch.setattr(telegram_app, '_deliver_reply', deliver)
+    # Another process saved something. A large history takes seconds to reload, and the first reply waited for that.
+    runtime.checkpoint()
+    steps, checking = [], threading.Event()
+
+    def reload(path):
+        assert checking.wait(2), 'the first reply waited for the reload'
+        steps.append('reload')
+        return runtime.store
+
+    async def first_reply(text, **kwargs):
+        steps.append(text)
+        checking.set()
+        return SimpleNamespace(edit_text=first_edit, delete=first_edit)
+
+    async def first_edit(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(telegram_app, 'load_runtime_store', reload)
+    monkeypatch.setattr(telegram_app, '_CHECKPOINT_FILE_SIGNATURES', {})
+    monkeypatch.setattr(telegram_app, '_CHECKPOINT_REFRESH_ATTEMPT_AT', {})
+    runtime.last_checkpoint_file_signature = None
     message = SimpleNamespace(text='/update', caption=None, message_id=10, chat_id=42,
-        chat=SimpleNamespace(id=42), from_user=SimpleNamespace(id=42))
+        chat=SimpleNamespace(id=42), from_user=SimpleNamespace(id=42), reply_text=first_reply)
     ingress = SimpleNamespace(update_id=10, message=message)
     async with admission:
         await asyncio.wait_for(service.on_message(ingress, SimpleNamespace(bot=None)), timeout=3)
     assert not model_calls and updates == [False]
-    assert replies == ['Already up to date: fixture.']
+    assert replies == [update_text('current', current='fixture')]
+    assert 'Checking for updates' in steps[0] and steps[1] == 'reload'
     assert active.publication_gate.can_publish()

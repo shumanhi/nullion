@@ -216,6 +216,10 @@ def _complete_verified_tracker_setup(state, checkpoint):
     confirmation = _format_action_receipt(output)
     if not confirmation:
         return None
+    if output["state"] == "already_met":
+        if not output.get("current_result"):
+            return None
+        confirmation = f"{output['current_result']}\n\n{confirmation}"
     return _complete_agent_turn(
         {**state, "workflow_checkpoint": checkpoint, "tool_results": results},
         final_text=confirmation,
