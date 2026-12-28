@@ -4,12 +4,16 @@ import logging
 import os
 import sqlite3
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event
 import pytest
+
+from tests.everything_saved import everything_saved
 
 from nullion.approvals import approve, create_approval_request, create_boundary_permit, create_permission_grant
 from nullion.audit import make_audit_record
@@ -27,6 +31,7 @@ from nullion.runtime import bootstrap_persistent_runtime, bootstrap_runtime_stor
 from nullion.runtime_database_backup import backup_path_for, backup_runtime_database
 import nullion.runtime_persistence as runtime_persistence
 from nullion.runtime_persistence import (
+    checkpoint_runtime_conversation_events,
     get_latest_runtime_restore_metadata,
     list_runtime_store_backups,
     load_runtime_store,
@@ -41,6 +46,7 @@ from nullion.sentinel_escalations import EscalationStatus, SentinelEscalationArt
 from nullion.signals import SignalRoute, SignalTarget
 from nullion.skill_planner import SkillExecutionPlan
 from nullion.skills import SkillRecord, SkillRevision, SkillWorkflowSignal
+from nullion.startup_maintenance import _backup_runtime_db
 from nullion.suspended_turns import SuspendedTurn
 from nullion.task_frames import (
     TaskFrame,
@@ -98,7 +104,7 @@ def test_runtime_store_round_trips_approvals_permissions_boundaries_events_and_a
 
     checkpoint = tmp_path / "runtime-store.json"
     save_runtime_store(store, checkpoint)
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
 
     assert loaded.get_approval_request(approval.approval_id).resource == "https://example.com/*"
     assert loaded.get_permission_grant(grant.grant_id).permission == "tool:web_fetch"
@@ -120,7 +126,7 @@ def test_runtime_store_save_creates_backup_on_overwrite(tmp_path) -> None:
 
     assert checkpoint.exists()
     assert checkpoint.with_name("runtime-store.json.bak").exists()
-    loaded_actions = [record.action for record in load_runtime_store(checkpoint).list_audit_records()]
+    loaded_actions = [record.action for record in everything_saved(checkpoint).list_audit_records()]
     assert "second" in loaded_actions
 
 
@@ -149,7 +155,7 @@ def test_sqlite_save_and_restore_use_runtime_file_lock(monkeypatch, tmp_path) ->
     restore_runtime_store_backup(checkpoint)
 
     assert lock_targets == [checkpoint, checkpoint, checkpoint]
-    assert [record.action for record in load_runtime_store(checkpoint).list_audit_records()] == ["first"]
+    assert [record.action for record in everything_saved(checkpoint).list_audit_records()] == ["first"]
     assert lock_targets == [checkpoint] * 4  # load serializes memory migration too
 
 
@@ -228,7 +234,7 @@ def test_runtime_backup_listing_includes_recovered_sqlite_snapshots(tmp_path) ->
     assert recovered_record["restorable"] is True
 
     restore_runtime_store_backup(checkpoint, generation="corrupt-123")
-    restored_actions = [record.action for record in load_runtime_store(checkpoint).list_audit_records()]
+    restored_actions = [record.action for record in everything_saved(checkpoint).list_audit_records()]
     assert "second" in restored_actions
 
 
@@ -243,7 +249,7 @@ def test_sqlite_save_moves_corrupt_checkpoint_aside(tmp_path) -> None:
     recovered = list(tmp_path.glob("runtime.db.corrupt-*"))
     assert len(recovered) == 1
     assert recovered[0].read_text(encoding="utf-8") == "not a sqlite database"
-    loaded_actions = [record.action for record in load_runtime_store(checkpoint).list_audit_records()]
+    loaded_actions = [record.action for record in everything_saved(checkpoint).list_audit_records()]
     assert loaded_actions == ["recovered"]
 
 
@@ -267,7 +273,7 @@ def test_sqlite_save_merges_approval_rows_from_other_runtime_process(tmp_path) -
     second.add_audit_record(make_audit_record("web.status.refresh", "web"))
     save_runtime_store(second, checkpoint)
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
     assert loaded.get_approval_request(approval.approval_id) is not None
     assert any(record.action == "web.status.refresh" for record in loaded.list_audit_records())
 
@@ -313,7 +319,7 @@ def test_sqlite_save_merges_builder_proposals_and_skills_from_other_runtime_proc
     second.add_audit_record(make_audit_record("web.status.refresh", "web"))
     save_runtime_store(second, checkpoint)
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
     loaded_proposal = loaded.get_builder_proposal("proposal-drive")
     assert loaded_proposal is not None
     assert loaded_proposal.context_key == "connector-skill:google-drive"
@@ -339,7 +345,7 @@ def test_sqlite_save_does_not_rewrite_unchanged_rows_from_other_runtime_process(
     second.add_audit_record(second_record)
     save_runtime_store(second, checkpoint)
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
     loaded_actions = [record.action for record in loaded.list_audit_records()]
     with sqlite3.connect(checkpoint) as conn:
         first_updated_at = conn.execute(
@@ -371,7 +377,7 @@ def test_persistent_runtime_checkpoint_skips_sqlite_merge_when_file_unchanged(tm
     runtime.checkpoint(force=True)
 
     assert load_calls["count"] == 0
-    assert [record.action for record in load_runtime_store(checkpoint).list_audit_records()] == [
+    assert [record.action for record in everything_saved(checkpoint).list_audit_records()] == [
         "initial.turn",
         "followup.turn",
     ]
@@ -400,7 +406,7 @@ def test_persistent_runtime_checkpoint_merges_when_file_changed_by_another_proce
     runtime.checkpoint(force=True)
 
     assert load_calls["count"] == 1
-    loaded_actions = [record.action for record in load_runtime_store(checkpoint).list_audit_records()]
+    loaded_actions = [record.action for record in everything_saved(checkpoint).list_audit_records()]
     assert "initial.turn" in loaded_actions
     assert "external.web.turn" in loaded_actions
     assert "telegram.followup" in loaded_actions
@@ -427,8 +433,8 @@ def test_sqlite_checkpoint_compares_reused_audit_keys_by_payload(tmp_path, monke
 
     monkeypatch.setattr(runtime_persistence, "_validate_sqlite_runtime_row", validate_changed)
     runtime.checkpoint(force=True)
-    assert seen == ["report.delivered"]
-    assert [row.action for row in load_runtime_store(checkpoint).list_audit_records()] == [
+    assert seen == []  # An audit record of another process stays in the database.
+    assert [row.action for row in everything_saved(checkpoint).list_audit_records()] == [
         "report.unchanged", "report.delivered",
     ]
 
@@ -446,14 +452,14 @@ def test_sqlite_checkpoint_encodes_current_nested_history_after_merge(tmp_path, 
     assert checkpoint.stat().st_size == before.st_size
     merge = persistence._merge_previous_checkpoint_records
 
-    def update_during_merge(store, previous):
+    def update_during_merge(*arguments):
         local.details["nested"]["flag"] = 1
-        return merge(store, previous)
+        return merge(*arguments)
 
     monkeypatch.setattr(persistence, "_merge_previous_checkpoint_records", update_during_merge)
     runtime.checkpoint(force=True)
 
-    restored = load_runtime_store(checkpoint)
+    restored = everything_saved(checkpoint)
     assert type(restored.audit_records[0].details["nested"]["flag"]) is int
     assert restored.events[-1].event_type == "external"
 
@@ -471,7 +477,7 @@ def test_sqlite_checkpoint_merges_external_history_if_comparison_fails(tmp_path,
     monkeypatch.setattr(runtime_persistence, "_encode_sqlite_history_snapshot", comparison_unavailable)
     runtime.checkpoint(force=True)
 
-    assert [event.event_type for event in load_runtime_store(checkpoint).events] == ["local", "external"]
+    assert [event.event_type for event in everything_saved(checkpoint).events] == ["local", "external"]
 
 
 def test_sqlite_checkpoint_neither_creates_nor_rotates_existing_update_backups(tmp_path):
@@ -489,7 +495,7 @@ def test_sqlite_checkpoint_neither_creates_nor_rotates_existing_update_backups(t
     runtime.checkpoint(force=True)
     assert backup.read_bytes() == prior
     assert not backup_path_for(checkpoint, 1).exists()
-    assert [row.action for row in load_runtime_store(checkpoint).list_audit_records()] == [
+    assert [row.action for row in everything_saved(checkpoint).list_audit_records()] == [
         "before.update", "after.update",
     ]
 
@@ -516,7 +522,7 @@ def test_sqlite_load_quarantines_semantically_invalid_rows(tmp_path) -> None:
             ("approval_requests", "approval-bad", json.dumps(bad_approval), datetime.now(UTC).isoformat()),
         )
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
 
     assert [record.action for record in loaded.list_audit_records()] == ["valid.record"]
     assert loaded.get_approval_request("approval-bad") is None
@@ -550,7 +556,7 @@ def test_sqlite_runtime_indexes_and_timing_logs(tmp_path, monkeypatch, caplog) -
     monkeypatch.setattr(runtime_persistence, "RUNTIME_SQLITE_SLOW_MS", 0)
     with caplog.at_level(logging.WARNING, logger="nullion.runtime_persistence"):
         save_runtime_store(store, checkpoint)
-        loaded = load_runtime_store(checkpoint)
+        loaded = everything_saved(checkpoint)
 
     assert loaded.list_events()[0].event_type == "tool.invocation.completed"
     assert "runtime SQLite save took" in caplog.text
@@ -675,7 +681,7 @@ def test_sqlite_corrupt_checkpoint_rebuild_restores_auxiliary_cron_jobs(
     assert checkpoint.is_symlink() == database_alias
     assert rows and rows[0][0] == "cron-recovered"
     assert json.loads(rows[0][1])["delivery_target"] == "100001"
-    assert [record.action for record in load_runtime_store(checkpoint).list_audit_records()] == ["after.rebuild"]
+    assert [record.action for record in everything_saved(checkpoint).list_audit_records()] == ["after.rebuild"]
 
 
 def test_runtime_backup_rotation_ignores_concurrent_missing_backup(tmp_path, monkeypatch) -> None:
@@ -732,7 +738,7 @@ def test_existing_sqlite_bootstrap_imports_legacy_json_boundaries(tmp_path) -> N
     assert imported.get_approval_request(approval.approval_id).status.name == "APPROVED"
     assert imported.get_boundary_permit(permit.permit_id).selector == "*"
     assert any(event.event_type == "runtime.legacy_records_imported" for event in imported.list_events())
-    reloaded = load_runtime_store(checkpoint)
+    reloaded = everything_saved(checkpoint)
     assert reloaded.get_boundary_permit(permit.permit_id).uses_remaining == 80
 
 
@@ -763,7 +769,7 @@ def test_sqlite_merge_does_not_restore_suspended_turn_for_decided_approval(tmp_p
     decided.add_approval_request(approve(approval, decided_by="operator"))
     save_runtime_store(decided, checkpoint)
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
     assert loaded.get_approval_request(approval.approval_id).decided_by == "operator"
     assert loaded.get_suspended_turn(approval.approval_id) is None
 
@@ -892,7 +898,7 @@ def test_runtime_store_round_trips_full_workflow_surface_json_and_sqlite(tmp_pat
 
     json_path = tmp_path / "runtime.json"
     save_runtime_store(store, json_path)
-    loaded = load_runtime_store(json_path)
+    loaded = everything_saved(json_path)
 
     assert loaded.get_capsule(capsule.capsule_id).goal == "ship"
     assert loaded.get_reminder("rem").delivered_at == now
@@ -911,7 +917,7 @@ def test_runtime_store_round_trips_full_workflow_surface_json_and_sqlite(tmp_pat
 
     sqlite_path = tmp_path / "runtime.db"
     save_runtime_store(store, sqlite_path)
-    sqlite_loaded = load_runtime_store(sqlite_path)
+    sqlite_loaded = everything_saved(sqlite_path)
     assert sqlite_loaded.get_task_frame("frame").summary == "summary"
     assert sqlite_loaded.get_suspended_turn("ap").group_id == "group-1"
     assert sqlite_loaded.list_skill_execution_plans()["cap"].plan_id == "plan"
@@ -924,7 +930,7 @@ def test_runtime_store_round_trips_full_workflow_surface_json_and_sqlite(tmp_pat
     save_runtime_store(RuntimeStore(), json_path)
     assert list_runtime_store_backups(json_path)[0]["generation"] == 0
     restore_runtime_store_backup(json_path)
-    assert load_runtime_store(json_path).get_capsule(capsule.capsule_id).goal == "ship"
+    assert everything_saved(json_path).get_capsule(capsule.capsule_id).goal == "ship"
 
 
 def test_sqlite_runtime_store_encrypts_user_memory_payloads(tmp_path) -> None:
@@ -965,7 +971,7 @@ def test_sqlite_runtime_store_encrypts_user_memory_payloads(tmp_path) -> None:
     assert "Favorite color is ultraviolet" not in payload
     assert "favorite_color" not in payload
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
     [memory] = loaded.list_user_memory_entries(kind=UserMemoryKind.PREFERENCE)
     assert memory.owner == "workspace:ops"
     assert memory.key == "favorite_color"
@@ -1002,7 +1008,7 @@ def test_sqlite_checkpoint_merges_existing_conversation_session_settings(tmp_pat
     )
     save_runtime_store(stale_web_store, checkpoint)
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
     telegram_events = loaded.list_conversation_events("telegram:100001")
     assert any(
         event.get("event_type") == "conversation.session_settings"
@@ -1040,7 +1046,7 @@ def test_sqlite_conversation_events_load_in_created_at_order_for_recent_context(
     )
     save_runtime_store(store, checkpoint)
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
 
     assert [
         event["turn_id"]
@@ -1090,7 +1096,7 @@ def test_sqlite_save_preserves_existing_conversation_events_when_merge_fails(tmp
     )
 
     save_runtime_store(stale_store, checkpoint)
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
 
     assert [
         event["turn_id"]
@@ -1130,7 +1136,7 @@ def test_sqlite_memory_migration_encrypts_plaintext_rows_without_plaintext_backu
     raw_db = checkpoint.read_bytes()
     assert b"Watcher memory should be encrypted" not in raw_db
     assert b"workspace:ops:watcher" not in raw_db
-    [memory] = load_runtime_store(checkpoint).list_user_memory_entries(kind=UserMemoryKind.PREFERENCE)
+    [memory] = everything_saved(checkpoint).list_user_memory_entries(kind=UserMemoryKind.PREFERENCE)
     assert memory.value == "Watcher memory should be encrypted."
 
 
@@ -1158,7 +1164,7 @@ def test_sqlite_runtime_load_quarantines_unreadable_memory_rows(tmp_path) -> Non
             ("preferences", "bad", "fernet:v1:not-a-valid-token", now.isoformat()),
         )
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
 
     memories = loaded.list_user_memory_entries(kind=UserMemoryKind.PREFERENCE)
     assert [memory.key for memory in memories] == ["kept"]
@@ -1201,7 +1207,7 @@ def test_sqlite_runtime_load_quarantines_unreadable_non_memory_rows(tmp_path) ->
             ("approval_requests", "bad", "", now.isoformat()),
         )
 
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)
 
     assert loaded.get_approval_request(approval.approval_id) is not None
     with sqlite3.connect(checkpoint) as conn:
@@ -1425,3 +1431,70 @@ def test_quarantine_ignores_stale_snapshots_and_preserves_reused_rowids(tmp_path
             _quarantine_sqlite_runtime_row(conn, **args, payload=token)
         assert conn.execute("SELECT original_key, payload FROM memory_migration_failures ORDER BY payload").fetchall() == [
             ("row:1", "fernet:v1:bad1"), ("row:1", "fernet:v1:bad2")]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX drops the locks of a file when it is closed.")
+def test_checking_the_database_file_keeps_the_lock_of_a_running_write(tmp_path):
+    path = tmp_path / "runtime.db"
+    save_runtime_store(RuntimeStore(), path)
+    second_writer = [sys.executable, "-I", "-c",
+                     "import sqlite3, sys\n"
+                     "conn = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
+                     "conn.execute('BEGIN IMMEDIATE')", str(path)]
+    before = runtime_persistence.runtime_checkpoint_file_signature(path)
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE lock_test (value)")
+        for _ in range(2):
+            runtime_persistence.runtime_checkpoint_file_signature(path)
+        blocked = subprocess.run(second_writer, capture_output=True, text=True)
+        assert "database is locked" in blocked.stderr
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    changed = runtime_persistence.runtime_checkpoint_file_signature(path)
+    assert changed != before
+    assert subprocess.run(second_writer, capture_output=True).returncode == 0
+
+    replacement = tmp_path / "replacement.db"
+    save_runtime_store(RuntimeStore(), replacement)
+    replacement.replace(path)
+    assert runtime_persistence.runtime_checkpoint_file_signature(path) != changed
+    path.unlink()
+    assert runtime_persistence.runtime_checkpoint_file_signature(path) is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="File modes protect the database only on POSIX systems.")
+def test_a_start_keeps_the_runtime_database_and_its_copies_for_the_owner(tmp_path):
+    path = tmp_path / "runtime.db"
+    save_runtime_store(RuntimeStore(), path)
+    assert path.stat().st_mode & 0o777 == 0o600
+    older = [tmp_path / name for name in (
+        "runtime.db.bak", "runtime.db.corrupt-20260101T000000Z", ".runtime.db.backup-cut-off.tmp")]
+    for copy in older:
+        copy.write_bytes(path.read_bytes())
+    folder = tmp_path / "runtime.db.kept"
+    folder.mkdir(mode=0o755)
+    for file in (path, *older):
+        file.chmod(0o644)
+
+    bootstrap_persistent_runtime(path)
+    assert {file.stat().st_mode & 0o777 for file in (path, *older)} == {0o600}
+    assert folder.stat().st_mode & 0o100
+    # An ordinary chat save never checks the mode, and it keeps what the start has set.
+    event = {"event_id": "one", "conversation_id": "web:test", "event_type": "conversation.chat_turn",
+             "created_at": datetime.now(UTC).isoformat()}
+    checkpoint_runtime_conversation_events(RuntimeStore(), path, conversation_events=[event])
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="File modes protect the database only on POSIX systems.")
+def test_only_the_owner_can_open_new_copies_of_the_runtime_database(tmp_path):
+    path = tmp_path / "runtime.db"
+    save_runtime_store(RuntimeStore(), path)
+    path.chmod(0o644)
+    copies = [backup_runtime_database(path), _backup_runtime_db(path)]
+    assert {copy.stat().st_mode & 0o777 for copy in copies} == {0o600}
+    restore_runtime_store_backup(path)
+    assert path.stat().st_mode & 0o777 == 0o600

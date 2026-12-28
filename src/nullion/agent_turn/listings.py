@@ -25,6 +25,7 @@ from nullion.prompt_injection import (
     UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END,
     UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START,
 )
+from nullion.public_reading import only_reads_public_pages
 from nullion.response_sanitizer import sanitize_user_visible_reply
 from nullion.search_coverage import public_source_url
 from nullion.source_selection import pending_source_resolution, pending_source_selection
@@ -58,7 +59,7 @@ def _planned_native_listing(state, new_results, checkpoint):
         or not isinstance(scope := new_results[0].output, Mapping)
         or not isinstance(plan := scope.get("listing_snapshot"), Mapping)
         or set(plan) - {"url", "max_items"}
-        or set(scope.get("capabilities") or ()) != {"web"}
+        or not only_reads_public_pages(scope)
         or set(scope.get("required_tool_names") or ()) != {"browser_read_pages"}
         or any(
             scope.get(key)
@@ -210,7 +211,7 @@ def _focused_listing_outcome_ids(state, results):
         or scope.get("research_effort") != "focused"
         or not isinstance(snapshot := scope.get("listing_snapshot"), Mapping)
         or supplied_listing_urls(state.get("user_message")) != {public_source_url(snapshot.get("url"))}
-        or set(scope.get("capabilities") or ()) != {"web"}
+        or not only_reads_public_pages(scope)
         or set(scope.get("required_tool_names") or ()) != {"browser_read_pages"}
         or checkpoint is None
         or state.get("artifacts")

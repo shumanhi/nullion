@@ -1711,6 +1711,26 @@ def _completed_source_reads(results, budget):
     return observed_urls, other_reads, observed_urls_by_receipt, captured_documents
 
 
+_DRAFT_CHARS = 12_000
+
+
+def _unfinished_report_program(state):
+    """The code of the last program, if a Python error ended it before it called a tool. It may hold the finished report."""
+    from nullion.code_mode import TOOL_NAME
+
+    program = next((row for row in reversed(state.get("tool_results") or ()) if row.tool_name == TOOL_NAME), None)
+    if (
+        program is None
+        or not isinstance(program.output, Mapping)
+        or program.output.get("reason") not in {"code_mode_python_error", "code_mode_python_recovery_exhausted"}
+        or program.output.get("operations")
+    ):
+        return None
+    metadata = (state.get("invocation_metadata") or {}).get(program.invocation_id) or {}
+    code = (metadata.get("arguments") or {}).get("code")
+    return code if isinstance(code, str) and code.strip() and len(code) <= _DRAFT_CHARS else None
+
+
 def _scheduled_artifact_recovery_update(
     state,
     *,
@@ -1723,6 +1743,7 @@ def _scheduled_artifact_recovery_update(
 
     `over_limit` means the run used up its calls and cannot ask for more proof.
     """
+    from nullion.code_mode import write_outcome_open
     from nullion.completion_pipeline import remaining_execution_calls
     from nullion.request_outcomes import terminal_stdout_observed
     from nullion.research_budget import current_budget
@@ -1748,7 +1769,7 @@ def _scheduled_artifact_recovery_update(
         if (
             pending_source_selection(results)
             or pending_source_resolution(results)
-            or any((row.response_requirements or {}).get("_unconfirmed_write") for row in results)
+            or any(write_outcome_open(row) for row in results)
         ):
             return None
         terminal_evidence = any(terminal_stdout_observed(row) for row in _current_completed_receipts(results))
@@ -1849,6 +1870,7 @@ def _scheduled_artifact_recovery_update(
     )
     budget.finish_research(handoff_reason)
     iterations = int(state.get("iterations") or 0)
+    draft = _unfinished_report_program(state)
     messages = [
         *state.get("messages", ()),
         {
@@ -1857,6 +1879,7 @@ def _scheduled_artifact_recovery_update(
                 {
                     "type": "text",
                     "text": "Finish only the missing scheduled files from verified material already captured in this run. "
+                    "This phase has three steps in all. Write the files as soon as the evidence allows it. "
                     "Use retained receipt inspection when needed. Preserve existing files and select them alongside any "
                     "newly completed files. No new source searches or message sends are part of this phase. "
                     + (
@@ -1872,13 +1895,24 @@ def _scheduled_artifact_recovery_update(
                         else ""
                     )
                     + (
+                        "Your last program ended with an error before it wrote anything. If its text below holds the "
+                        "report, correct it against the evidence and pass the finished content to the file tool. "
+                        "It is a draft, not a source. "
+                        if draft
+                        else ""
+                    )
+                    + (
                         "These parts of the task are not done. Say so in the files and the message, and never "
                         "describe them as done: " + json.dumps(undone, ensure_ascii=False) + ". "
                         if undone
                         else ""
                     )
                     + json.dumps(
-                        {"missing_deliverables": list(missing), "existing_candidates": artifacts},
+                        {
+                            "missing_deliverables": list(missing),
+                            "existing_candidates": artifacts,
+                            **({"unfinished_program": draft} if draft else {}),
+                        },
                         ensure_ascii=False,
                     ),
                 }

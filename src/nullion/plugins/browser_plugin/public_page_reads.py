@@ -20,7 +20,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .browser_policy import BrowserPolicyViolation, _is_private_host
-from .browser_reads import LISTING_EXTRACTION_TIMEOUT_SECONDS, browser_read_expression
+from .browser_reads import LISTING_EXTRACTION_TIMEOUT_SECONDS, browser_read_expression, pdf_document
 from .crawl4ai_records import RenderedDetailSchema, RenderedItemSchema
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,7 @@ class ReadTab:
     # A committed main document, including a reload of the same address.
     documents: int = 0
     navigating: object = None
+    http_status: int | None = None
 
     def watch(self, page):
         page.on('response', self.record_response)
@@ -504,28 +505,24 @@ class PublicReadBackend:
                 raise BrowserPolicyViolation('The page redirected to a blocked destination.') from exc
             raise
         self.policy.check_url(tab.page.url, allow_private_host=self.allow_private)
+        tab.http_status = response.status if response is not None else None
         # Playwright resolves goto even for an HTTP error document. Only the
         # final main response determines whether this navigation succeeded.
         if response is not None and response.status >= 400:
             raise HTTPError(tab.page.url, response.status, 'Public page request failed', None, None)
 
-    async def captured_pdf(self, session, url, limit):
-        from nullion.tools import _extract_pdf_text
+    def http_status(self, session):
+        """The status of the page's last navigation, for an engine that accepts a search without answering it."""
+        return self.tabs[session].http_status
 
+    async def captured_pdf(self, session, url, limit):
         tab = self.tabs[session]
         if not tab.pdf or tab.denied_navigation or tab.page.url != url or tab.pdf[0] != url:
             return None
         _, data = tab.pdf
         tab.pdf = None
-        try:
-            spans = []
-            text, pages, _ = await asyncio.to_thread(_extract_pdf_text, data, limit=limit + 1, page_spans=spans)
-        except Exception as exc:
-            logger.info('Public PDF extraction failed (%s)', type(exc).__name__)
-            return None
-        if not text or tab.page.url != url or tab.denied_navigation:
-            return None
-        return {'url': url, 'text': text, 'links': [], 'pdf_pages': pages, 'pdf_page_spans': spans}
+        document = await pdf_document(url, data, limit)
+        return document if tab.page.url == url and not tab.denied_navigation else None
 
     async def run_js(self, session, script):
         expression = browser_read_expression(script)
@@ -595,11 +592,10 @@ class PublicReadBackend:
             deadline = time.monotonic() + timeout
             with suppress(PlaywrightTimeout):
                 await tab.page.wait_for_load_state('load', timeout=timeout * 1000)
-            # Load does not include fetch/XHR. Wait only for the current
-            # same-origin batch, never for future polling or global idleness.
-            origin = urlsplit(tab.page.url)[:2]
-            pending = [done for request, done in tab.pending_data.items()
-                       if urlsplit(request.url)[:2] == origin]
+            # Load does not include fetch/XHR. Wait only for the batch that runs now, also from another host of
+            # the same site, such as its price service. Never wait for future polling, other sites or global idleness.
+            from nullion.evidence_alignment import same_publisher
+            pending = [done for request, done in tab.pending_data.items() if same_publisher(tab.page.url, request.url)]
             if pending and (remaining := deadline - time.monotonic()) > 0:
                 await asyncio.wait(pending, timeout=remaining)
             await tab.select_section()
@@ -609,7 +605,7 @@ class PublicReadBackend:
             # explicitly busy. Share the existing deadline with load and XHR.
             from .browser_observation import wait_for_document
             ready = await wait_for_document(tab.document, deadline - time.monotonic())
-            if not ready and tab.section is None and (tab.navigating is not None or tab.documents != seen):
+            if tab.section is None and (tab.navigating is not None or not ready and tab.documents != seen):
                 # A blank page that forwards by script used the allowance.
                 # The page it leads to gets half of it once more, so a
                 # capture still fits in the time that is left.
@@ -664,8 +660,8 @@ async def execute_public_page_reads(job, result_path, *, playwright=None):
 
     enter_phase(phase)
     try:
-        # Leased public tabs can overlap each other. An exclusive interaction
-        # still takes precedence within the existing deadline.
+        # Leased public tabs can overlap each other and an interaction in its
+        # own tab. Browser maintenance takes precedence within this deadline.
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {'batch_result': unavailable_batch(batch, args['reused_pages'],

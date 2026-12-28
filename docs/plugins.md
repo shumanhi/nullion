@@ -97,9 +97,10 @@ Recommended defaults:
   for GPU-backed installs.
 - Image OCR: `tesseract` as the lightweight default; PaddleOCR or docTR for
   heavier multilingual/structured OCR.
-- Image generation: local ComfyUI/Stable Diffusion wrapper when installed, or a
-  model-provider adapter only if the configured provider explicitly supports
-  image generation and the user enables it.
+- Image generation: a model you choose under **Settings → Setup → Image
+  generation**, or a local ComfyUI/Stable Diffusion wrapper. With the ChatGPT sign-in, your plan can create
+  pictures without an API key. A picture uses up the plan faster than an ordinary
+  question.
 
 Provider-backed plugins declare explicit bindings:
 
@@ -153,11 +154,16 @@ Use shared credentials only for service accounts or intentionally shared
 provider accounts. Personal mail and calendar providers should normally remain
 workspace-specific.
 
+Search works without a key. A search API key makes it faster and more reliable,
+because search engines sometimes turn browsers away. Providers can charge for it.
+When that costs an answer and no search API is set up, the admin sees one tip below
+it, at most every two weeks. The Setup tips switch turns it off.
+
 Search provider options:
 
 ```bash
-# Recommended: Brave Search API. Create a key at
-# https://api-dashboard.search.brave.com/app/keys for faster live search.
+# Brave Search API. Create a key at
+# https://api-dashboard.search.brave.com/app/keys.
 NULLION_PROVIDER_BINDINGS=search_plugin=brave_search_provider
 NULLION_BRAVE_SEARCH_API_KEY=...
 
@@ -167,7 +173,8 @@ NULLION_BRAVE_SEARCH_API_KEY=...
 NULLION_BROWSER_ENABLED=true
 NULLION_BROWSER_BACKEND=auto
 
-# Google Custom Search JSON API. Requires a Programmable Search Engine ID.
+# Google Custom Search JSON API. Requires a Programmable Search Engine ID. Google
+# no longer accepts new customers for it and ends it on January 1, 2027.
 NULLION_PROVIDER_BINDINGS=search_plugin=google_custom_search_provider
 NULLION_GOOGLE_SEARCH_API_KEY=...
 NULLION_GOOGLE_SEARCH_CX=...

@@ -36,6 +36,7 @@ _SWITCHES = {
     "planner_feed": ("Planner feed", "NULLION_TASK_PLANNER_FEED_MODE", True),
     "activity_display": ("Activity display default", "NULLION_ACTIVITY_TRACE_ENABLED", False),
     "chat_streaming": ("Telegram chat streaming default", "NULLION_TELEGRAM_CHAT_STREAMING_ENABLED", True),
+    "setup_tips": ("Setup tips", "NULLION_SETUP_TIPS_ENABLED", True),
 }
 _CAPACITY = "live_tracker_concurrency"
 _WRITABLE = (*_SWITCHES, _CAPACITY)
@@ -59,7 +60,8 @@ def _env_lock(path: Path, *, timeout=3):
         yield
 
 
-def _write_env_locked(path: Path, updates: dict[str, str]) -> None:
+def _write_env_locked(path: Path, updates: dict[str, str | None]) -> None:
+    """Change these lines and keep the others. None removes a line."""
     from dotenv.parser import parse_stream
 
     # Keep comments and unrelated multiline bindings intact in one atomic write.
@@ -73,14 +75,18 @@ def _write_env_locked(path: Path, updates: dict[str, str]) -> None:
                     chunks.append(binding.original.string)
                     continue
                 remaining.pop(key, None)
-                chunks.append(f"{key}={json.dumps(updates[key], ensure_ascii=False)}\n")
+                if updates[key] is not None:
+                    chunks.append(f"{key}={json.dumps(updates[key], ensure_ascii=False)}\n")
     if chunks and not chunks[-1].endswith("\n"):
         chunks.append("\n")
-    chunks.extend(f"{key}={json.dumps(value, ensure_ascii=False)}\n" for key, value in remaining.items())
+    chunks.extend(f"{key}={json.dumps(value, ensure_ascii=False)}\n" for key, value in remaining.items()
+                  if value is not None)
     with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as temporary:
         temp_path = Path(temporary.name)
         try:
             temporary.writelines(chunks)
+            temporary.flush()
+            os.fsync(temporary.fileno())
             temporary.close()
             os.replace(temp_path, path)
         finally:
@@ -89,8 +95,10 @@ def _write_env_locked(path: Path, updates: dict[str, str]) -> None:
 
 def write_env_updates(path: Path, updates: dict[str, str]) -> None:
     path = path.resolve()
+    from nullion.env_secrets import store_updates
+
     with _env_lock(path):
-        _write_env_locked(path, updates)
+        _write_env_locked(path, store_updates(path, updates))
         for _, key, _ in _SWITCHES.values():
             if key in updates:
                 os.environ[key] = updates[key]
@@ -140,6 +148,10 @@ def _switch_value(setting: str, values) -> bool:
     if setting == "planner_feed" and not raw:
         raw = values.get("NULLION_TASK_PLANNER_FEED_ENABLED")
     return _enabled(raw, default)
+
+
+def setup_tips_enabled() -> bool:
+    return _switch_value("setup_tips", os.environ)
 
 
 def settings_switch_env(setting: str, value: bool) -> tuple[str, str]:
@@ -426,7 +438,7 @@ def register_admin_settings_tools(registry):
         code_mode_allowed=False, input_schema={"type": "object", "additionalProperties": False,
             "properties": {"settings": {"type": "array", "items": {"enum": list(_READABLE)}}}}), run)
     registry.register(ToolSpec("settings_update",
-        "Propose one admin setting change for exact one-time approval. planner_feed, activity_display and chat_streaming take booleans. live_tracker_concurrency takes an integer from 1 to 16.",
+        "Propose one admin setting change for exact one-time approval. planner_feed, activity_display, chat_streaming and setup_tips take booleans. live_tracker_concurrency takes an integer from 1 to 16.",
         ToolRiskLevel.LOW, ToolSideEffectClass.WRITE, True, 8, permission_scope="exact_invocation",
         capability_tags=("settings", "explicit_scope_only"), code_mode_allowed=False, handler_managed_approval=True,
         input_schema={"type": "object", "additionalProperties": False, "required": ["setting", "value"],

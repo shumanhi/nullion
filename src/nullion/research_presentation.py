@@ -10,6 +10,7 @@ from mistune.renderers.markdown import MarkdownRenderer
 
 from nullion.artifacts import literal_attachment_text
 from nullion.chat_text import ReplySection, UserMessage, render_user_message
+from nullion.item_values import without_full_stop
 from nullion.redaction import redact_text
 
 
@@ -119,10 +120,12 @@ def _item_heading(item, width=180):
 
 
 def _item_headings(items):
-    """Shop names can fill several lines. Shorten each, unless two items would then look the same."""
+    """Shop names can fill several lines. Shorten each, unless two items would then look the same.
+
+    A news headline is one sentence. It is only a little longer than the short form, so it stays whole."""
     from collections import Counter
 
-    short = [_item_heading(item, 80) for item in items]
+    short = [_item_heading(item, 80 if len(item.title) > 110 else 110) for item in items]
     seen = Counter(short)
     return [name if seen[name] == 1 else _item_heading(item) for item, name in zip(items, short, strict=True)]
 
@@ -177,6 +180,7 @@ RESEARCH_LABELS = {
     "pending": "Still open",
     "older": "Not new, dated",
     "no_items": "I found no picks from",
+    "fewer": "Found",
     "unsure": "I couldn’t confirm this on the page",
     "no_clock": "Start time not listed",
     "unchecked": "not opened",
@@ -257,28 +261,45 @@ def _reading_policy(captions):
                      else lambda day: format_readable_date(day, policy['date_format'], today=today)}
 
 
-def _schedule_parts(field, policy):
-    """(day, clock times) of canonical starts in venue time. Quoted intervals stay intact and have no day of their own."""
+def _several_days(starts, policy, most=4):
+    """Every day with its own times, such as Sat, Dec 26, 12:00 PM · Sun, Dec 27, 2:00 PM. Days with the same times share them."""
+    days = {}
+    for start in starts:
+        clocks = days.setdefault(date.fromisoformat(start[:10]), [])
+        if len(start) > 10:
+            clocks.append(_clock_text(datetime.fromisoformat(start), policy))
+    same = {}
+    for day, clocks in list(days.items())[:most]:
+        same.setdefault(', '.join(clocks), []).append(policy['day'](day))
+    parts = [', '.join(filter(None, (' & '.join(shown), clocks))) for clocks, shown in same.items()]
+    return ' · '.join([*parts, *(['…'] if len(days) > most else [])])
+
+
+def _clock_text(start, policy):
     from nullion.preferences import format_clock_time
 
+    return (format_clock_time(start.hour, start.minute, time_format=policy['time_format'])
+            + (f' {start.tzname()}' if start.tzinfo else ''))
+
+
+def _schedule_parts(field, policy):
+    """(day, clock times) of canonical starts in venue time. A listed interval names its first and last day and has no day of its own."""
     if not field.value or not field.confirmed:
         return None, field.value
+    if len({start[:10] for start in (field.occurrence, *field.additional_starts) if start}) > 1:
+        return None, _several_days((field.occurrence, *field.additional_starts), policy)
+    if field.listed_interval:
+        return None, ' – '.join(policy['day'](date.fromisoformat(day)) for day in field.value.split(' – '))
     if field.source_day and (field.day_only or field.schedule_note and field.note_has_time):
         return field.source_day, ''
     if len(field.value) == 10:
         return (field.source_day, '') if field.source_day and field.value == field.source_day.isoformat() else (None, field.value)
-    if field.listed_interval:
-        return None, field.value
     try:
         starts = ([datetime.fromisoformat(t) for t in (field.occurrence, *field.additional_starts)]
                   if field.additional_starts else [datetime.fromisoformat(field.value)])
     except ValueError:
         return None, field.value
-    if any(t.date() != starts[0].date() for t in starts):
-        return None, field.value
-    clocks = [format_clock_time(t.hour, t.minute, time_format=policy['time_format'])
-              + (f' {t.tzname()}' if t.tzinfo else '') for t in starts]
-    return starts[0].date(), ', '.join(clocks)
+    return starts[0].date(), ', '.join(_clock_text(start, policy) for start in starts)
 
 
 def _schedule_text(field, policy, copy, shared_day=None):
@@ -511,6 +532,7 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
                           unavailable_details: tuple[str, ...] = (),
                           partial_gaps: tuple[tuple[str, int, int], ...] = (),
                           empty_sources: tuple[str, ...] = (),
+                          fewer_than_asked: tuple[tuple[int, int], ...] = (),
                           missing_subjects: tuple[tuple[str, tuple[str, ...]], ...] = (),
                           unanswered: tuple[str, ...] = (), captions=None, headline: str | None = None,
                           page_titles=None) -> str:
@@ -583,6 +605,18 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
             if open_names(field) and (key := shared_passage(item, field)) in shared_statements:
                 shared_labels.setdefault(key, {})[field.label] = None
     shared_names = {name for labels in shared_labels.values() for name in labels}
+
+    # A mark that would stand in every item is one line below the list.
+    def labels_with_a_mark(item):
+        return {field.label for field in item.fields if field.unclear or field.kind != 'source_link' and field.value is None
+                and field.statement and not field.special_day and not field.ordering_year}
+
+    unsure_everywhere = [label for label in dict.fromkeys(field.label for field in items[0].fields)
+                         if label not in shared_names and all(label in labels_with_a_mark(item) for item in items)] if len(items) > 1 else []
+
+    # So is the page that such a detail comes from in every item.
+    marked_pages = [{field.source_url for field in item.fields if field.label in unsure_everywhere and field.source_url} for item in items]
+    shared_pages = set.intersection(*marked_pages) - {item.source_url for item in items} if unsure_everywhere else set()
 
     laid_out = []
     for item, heading in zip(items, headings, strict=True):
@@ -687,7 +721,8 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
                     labels[label] = field.requested_kind
         for field in item.fields:
             for text, url in field.unclear:
-                ordered_rows.append((order[id(field)], _row(_inline(field.label), _inline(text.rstrip('.')), copy['unsure'])))
+                ordered_rows.append((order[id(field)], _row(_inline(field.label), _inline(without_full_stop(text)),
+                                                            '' if field.label in unsure_everywhere else copy['unsure'])))
                 if url not in cited:
                     supporting.append(url)
                     cited.add(url)
@@ -718,16 +753,30 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
             group.sort(key=lambda entry: order[id(entry)])
         for text, _, dated, group in shown:
             marks = dict.fromkeys(f'{copy["missing"]}: {_inline(field.special_day)}' if field.special_day else copy['unsure']
-                                  for field in group) if not dated else ()
+                                  for field in group if field.special_day or field.label not in unsure_everywhere) if not dated else ()
             ordered_rows.append((order[id(group[0])], _row(
                 ' / '.join(dict.fromkeys(_inline(field.label) for field in group)),
-                _inline(text.rstrip('.')), '; '.join(marks))))
+                _inline(without_full_stop(text)), '; '.join(marks))))
             named.update(name for field in group for name in open_names(field))
         facts.extend(row for _, row in sorted(ordered_rows, key=lambda entry: entry[0]))
         has_direct_page = item.direct_page in cited
         # A link to a part of the source page is the same page.
-        if (item.listed_url and item.listed_url not in cited and not has_direct_page
-                and urldefrag(item.listed_url).url != urldefrag(item.source_url).url):
+        shows_listed = (item.listed_url and item.listed_url not in cited and not has_direct_page
+                        and urldefrag(item.listed_url).url != urldefrag(item.source_url).url)
+        if len(items) > 1:
+            # In a list one link of a site is enough. What is unsure keeps the page that it stands on.
+            sites = {_site_name(url) for url in source_labels if not (below and url == item.source_url)}
+            # A page that nobody opened cannot stand in for the one that proves a detail.
+            if shows_listed and item.listed_url_opened:
+                sites.add(_site_name(item.listed_url))
+            unsure = {url for field in item.fields for _, url in field.unclear}
+            unsure.update(field.source_url for field in item.fields if field.kind != 'source_link' and field.value is None and field.statement)
+            # The item's own page speaks for its site, also when a detail named another page of it first.
+            supporting.sort(key=lambda url: url != item.listed_url)
+            supporting = [url for url in supporting if url in unsure or not (
+                _site_name(url) in sites or sites.add(_site_name(url)))]
+            supporting = [url for url in supporting if url not in shared_pages]
+        if shows_listed:
             # Beside another page of the same site, the name tells which link is the item's own page.
             site = _site_name(item.listed_url)
             shares = names[site] or site in map(_site_name, supporting) or (
@@ -737,7 +786,9 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
                          + ('' if item.listed_url_opened else f' ({copy["unchecked"]})'))
             cited.add(item.listed_url)
         links.extend(source_link(url, (numbered(_site_name(url)),)) for url in supporting)
-        links.extend(source_link(url, (copy["related"],)) for url in dict.fromkeys(item.related_links) if url not in cited)
+        # A related page proves nothing here, so it is only shown where the item has no other link.
+        links.extend(source_link(url, (copy["related"],)) for url in dict.fromkeys(item.related_links)
+                     if url not in cited and not (links and len(items) > 1))
         laid_out.append((item, heading, facts, paragraphs, links, named))
 
     # The lists of open details name what some item leaves open without a row that says so.
@@ -790,6 +841,8 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
     if not sections:
         return ''
     notes = []
+    for url in sorted(shared_pages - set(shared_sources)):
+        shared_sources[url] = (_site_name(url), True)
     for url, (name, bare) in shared_sources.items():
         # Beside links to the items' own pages on that site, the list they came from goes by its title.
         if bare and name in item_page_sites and (
@@ -807,12 +860,22 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
     if missing:
         caption = 'missing' if unavailable_links and unavailable_details else 'links' if unavailable_links else 'details'
         notes.append(_row(copy[caption], ' · '.join(map(_inline, missing))))
-    if partly := [f'{_inline(label)} ({count}/{total})' for label, count, total in partial_gaps
+    def lacking(label, count, total):
+        """Name the items that lack a detail, up to three. Otherwise give their number, as when it applies to only some items."""
+        names = [heading for item, heading, *_, named in laid_out if label not in named
+                 and (label in item.open_details or any(field.label == label for field in item.fields))
+                 and not any(field.label == label and field.confirmed for field in item.fields)]
+        return ' · '.join(names) if len(names) == count <= 3 else f'{count}/{total}'
+
+    if partly := [f'{_inline(label)} ({lacking(label, count, total)})' for label, count, total in partial_gaps
                   if not said_beside_each_item(label)]:
         notes.append(_row(copy['missing'], ' · '.join(partly)))
+    if unsure_everywhere:
+        notes.append(_row(copy['unsure'], ' · '.join(map(_inline, unsure_everywhere))))
     # One line for the whole list, however many places it is about.
     if closed := [heading for item, heading, *_ in laid_out if item.maybe_closed]:
         notes.append(_row(copy['maybe_closed'], ' · '.join(closed)) if len(closed) < len(laid_out) else copy['maybe_closed'])
+    notes.extend(_row(copy['fewer'], f'{shown}/{asked}') for shown, asked in fewer_than_asked)
     if empty_sources:
         notes.append(_row(copy['no_items'], ' · '.join(map(_inline, empty_sources))))
     notes.extend(_row(copy['pending'], _inline(description)) for description in unanswered)

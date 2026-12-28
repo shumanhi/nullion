@@ -434,9 +434,15 @@ def prepare_research(options, definition, *, diagnostics=None) -> PublicationReq
         # Guide the provider to send a proof for each claimed result. Retain the
         # original receiver schema so one malformed claim cannot erase siblings.
         updates = fields['outcome_updates']['items']
-        updates.update(required=['id', 'status', 'evidence'])
-        updates['properties']['status'] = {'enum': ['verified']}
-        updates['properties']['evidence']['minItems'] = 1
+        if 'minItems' in fields['outcome_updates']:
+            # This form asks about every open goal, so it must take "pending" too. A list that names fewer still counts.
+            updates['properties']['status'] = {'enum': ['verified', 'pending']}
+            properties = {**properties, 'outcome_updates': {
+                key: value for key, value in properties['outcome_updates'].items() if key != 'minItems'}}
+        else:
+            updates.update(required=['id', 'status', 'evidence'])
+            updates['properties']['status'] = {'enum': ['verified']}
+            updates['properties']['evidence']['minItems'] = 1
     options = {**options, 'tools': [offer if tool['name'] == name else tool for tool in options['tools']]}
     instruction = str(options.get('system') or '')
     if any(tool['name'] == INSPECT_TOOL for tool in options['tools']):

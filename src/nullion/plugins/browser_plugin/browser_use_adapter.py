@@ -16,17 +16,19 @@ import os
 import sys
 import shutil
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from functools import cache
+from itertools import accumulate
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urldefrag, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from nullion.artifacts import artifact_path_for_generated_workspace_file, artifact_output_descriptor, normalize_artifact_extensions
-from nullion.captured_rows import ANOTHER, THIS, UNCLEAR, in_list, list_start, names_another, next_row, owner, page_marks, row_of, same_item, text_spans
+from nullion.captured_rows import ANOTHER, PART, THIS, UNCLEAR, heads_list, in_list, list_start, names_another, next_row, owner, page_marks, row_of, same_item, text_spans
 from nullion.plugins.browser_plugin.browser_citations import cited, places_of, shows_value, value_span
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
 from nullion.source_observation_contract import browser_preflight_interrupted
@@ -43,9 +45,14 @@ NAME_THE_OTHER_SITE = ("These results come from read_on, which started_on led to
 LINE_OVERHEAD = 26
 # The rest of a list goes to the model as plain numbered lines, so it is read in one look where possible.
 LIST_VIEW_CHARACTERS, NUMBERED_LINE_OVERHEAD = 24000, 8
+# One report view of a page that was read in parts.
+READ_AGAIN_CHARACTERS = 40000
+# A page search shows the whole marked row around a hit up to this size. A larger one is a wrapper.
+SEARCH_ROW_CHARACTERS = 1500
 # Names of kept items that each decision shows. The newest pages come first.
 MAX_ITEMS_LISTED = 60
-_NO_MARKS = {"marks": (), "columns": (), "broken": (), "words": (), "subject": None}
+MAX_PAGES_OFFERED = 4
+_NO_MARKS = {"marks": (), "columns": (), "broken": (), "words": (), "subject": None, "links": (), "again": ()}
 
 
 async def _bounded_sdk_await(awaitable, timeout):
@@ -160,9 +167,15 @@ class BrowserUserInput(BrowserInputQuestion):
 
 
 class BrowserReport(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # A report without the count still reads, but the model is asked to count every time.
+    model_config = ConfigDict(extra="forbid", json_schema_extra=lambda schema: schema["required"].append("results_missing"))
     observations: list[BrowserObservation] = Field(default_factory=list, max_length=50, description="Useful requested page facts, or exact captured evidence of a concrete blocker. For blocked outcomes, quote the displayed error or disabled requested control here with source_id/control_index, and explain it in blocker. The runtime marks these as blocker evidence, never available inventory. To check whether a field is absent, quote the complete captured main-document text with an exact displayed value such as its title; do not invent a value or quotation saying No. The parent can assess absence within that captured document. Do not put claims about your own actions, permissions or file operations here: the runtime audits those separately, and they are not page quotes.")
-    unknowns: list[str] = Field(default_factory=list, max_length=30, description="Requested facts or constraints for the current structured browser step that were not established. The parent checks the combined full request. Exclude browser implementation details, URL truncation, screenshot paths and delivery state. A blocked entry point is not an unresolved requirement if another source answered it. Do not turn your chosen navigation steps into extra user requirements.")
+    unknowns: list[str] = Field(default_factory=list, max_length=30, description="Requested facts or constraints for the current structured browser step that were not established. The parent checks the combined full request. The address behind a reported item's own link on the page is kept with it, so it is not open. Exclude browser implementation details, URL truncation, screenshot paths and delivery state. A blocked entry point is not an unresolved requirement if another source answered it. Do not turn your chosen navigation steps into extra user requirements.")
+    results_missing: int = Field(default=0, ge=0, le=50, description="When the task asks for a number of results, such as three "
+        "options or two places: how many of them are still missing. Count only a result that meets every requirement. A candidate "
+        "that turned out unavailable, sold out or unsuitable is not one of them. 0 when the task asks for no number, when it names "
+        "the subject itself, such as one restaurant, and when the page proves that no more results exist within its place, date "
+        "and conditions.")
     blocker: str | None = Field(default=None, description="For a blocked outcome, explain the exact failed lookup and captured restriction. A blocked page is not proof of zero available results.")
     goal_status: Literal["answered", "partial", "blocked"] = Field(description="Status of the current structured browser step, not page loading or the parent's whole request. An error/access/challenge page is blocked even if its error text can be quoted. Partial requires useful requested facts, such as actual listings or prices with some constraints unshown. Answered requires the step's requested result and relevant selected control state. Incidental address, opening hours or a provider link do not answer availability, price or inventory requests.")
     next_action: Literal["report", "alternative_source", "user_input"] = Field(description="Use user_input with grounded user_input fields when a required selection cannot be resolved from supplied request/profile values; do not keep browsing under a mismatched selection. Use alternative_source while distinct safe research can obtain remaining evidence. Use report after this step is answered or safe alternatives are exhausted. Preserve completed findings.")
@@ -244,7 +257,8 @@ def _browser_task_objective(task: BrowserTask) -> str:
         "unavailable optional details. For an open-ended search for suitable options, another verified option "
         "may replace an inaccessible candidate; never replace a subject or source explicitly required by the user. "
         "An explicit location, date, subject, or result-scope constraint is binding. When the page proves "
-        "there is no result within that scope, record that negative evidence and stop. Do not expand to "
+        "there is no result within that scope, record that negative evidence and stop. A search that does not know "
+        "your wording is no such proof. Do not expand to "
         "different locations or constraints, or research prices for out-of-scope alternatives, unless the "
         "original request permits them. "
         "Preserve any explicit alternative outcome allowed by the user, including reporting a specific "
@@ -332,6 +346,142 @@ def _visible_batch(records, limit):
     return list(next(batches, ()))
 
 
+def _menu_lines(lines, controls):
+    """Lines that only repeat the options of a captured dropdown. Its control has them already, with the chosen one."""
+    texts = [" ".join(line.split()) for line in lines]
+    filled = [index for index, text in enumerate(texts) if text]
+    menus = set()
+    for control in controls:
+        options = [text for option in control.get("options") or () if (text := " ".join(str(option.get("text") or "").split()))]
+        if control.get("tag") != "SELECT" or len(options) < 5:
+            continue
+        for start, index in enumerate(filled):
+            run = filled[start:start + len(options)]
+            if index not in menus and texts[index] == options[0] and [texts[at] for at in run] == options:
+                menus.update(run)
+                break
+    return menus
+
+
+def _set_differently(page, shown):
+    """Whether a field, choice or filter that both views show had another value, or their address asks for something else."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    def settings(page):
+        address, found = urlsplit(page["url"]), {}
+        for name, value in parse_qsl(address.query, keep_blank_values=True):
+            found.setdefault((address.netloc, address.path, name), []).append(value)
+        for row in page.get("controls") or ():
+            # A button can be the date field. Its numbers are then the date, and its other words are its name.
+            words = row.get("label") or row.get("text") or ""
+            if name := row.get("id") or row.get("name") or re.sub(r"\d+", "#", words).strip():
+                state = row.get("value"), row.get("checked"), row.get("selected"), re.findall(r"\d+", f"{row.get('label') or ''} {row.get('text') or ''}")
+                found.setdefault((row.get("tag"), name), []).append(state)
+        return found
+    then, now = settings(page), settings(shown)
+
+    def openers(page):
+        # A date field without a name of its own opens something. Its whole text changes with the date, the weekday or month too.
+        return {text for row in page.get("controls") or () if not (row.get("id") or row.get("name")) and (row.get("opens") or row.get("expanded") is not None)
+                and re.search(r"\d", text := f"{row.get('label') or ''} {row.get('text') or ''}")}
+    before, after = openers(page), openers(shown)
+    # One more of them, such as a filter that appears with the results, changes nothing yet.
+    if not (before <= after or after <= before):
+        return True
+    # Buttons that differ only in their numbers, such as free times, are choices and no setting.
+    return any(then[key] != now[key] and (len(then[key]) == len(now[key]) == 1 or "#" not in key[1])
+               for key in then.keys() & now.keys())
+
+
+_PRIVATE_ATTRIBUTE = re.compile(r"auth|credential|csrf|nonce|password|secret|session|token|api[-_]?key", re.I)
+
+
+def _is_private_address(value):
+    """Whether this address carries a user name, or a value that looks like a sign-in."""
+    address = urlsplit(value)
+    return "@" in address.netloc or any(
+        _PRIVATE_ATTRIBUTE.search(key) for part in (address.query, address.fragment.rpartition("?")[2])
+        for key, _ in parse_qsl(part, keep_blank_values=True))
+
+
+def _names_item(shown, name, items):
+    """Whether a link that shows this text has a line of its own that is the item's name, and one item has that name.
+
+    A longer line can name something else, such as the larger model of the same phone.
+    """
+    def words(text):
+        return " ".join(text.casefold().split())
+    return bool(name) and list(map(words, items)).count(words(name)) == 1 and words(name) in map(words, shown.splitlines())
+
+
+def _own_address(cite, name, items):
+    """The address of the item's own link on its page, or None if several addresses or none go by its name.
+
+    A page can show an item once more, such as below the list with an address of its own. Then the link counts that
+    stands in the cited lines. If no link shows the name, the only address in the item's own card counts.
+
+    An address that also belongs to another item, or that is this page, is not the item's own. Neither is one that can
+    do something when it is opened, such as put the item into a basket.
+    """
+    from nullion.redaction import redact_value
+    from .press_guard import acting_address
+
+    def place(url):  # An application can name its place behind the "#". Otherwise that is a part of the same page.
+        return url if urlsplit(url).fragment.startswith(("/", "!")) else urldefrag(url).url
+
+    page = cite.page
+    links = [(place(url), span) for shown, url, span in page.get("addresses") or () if _names_item(shown, name, items)]
+    if len({url for url, _ in links}) > 1:
+        cited = (cite.control_place,) if cite.control_place else cite.spans
+        links = [(url, span) for url, span in links if span and any(start < span[1] and span[0] < end for start, end in cited)]
+    if not links and name:
+        # A card can have one link over all of it, which shows no name. It counts when every link of the card leads to one address.
+        text = page.get("visible_text") or ""
+        rows = {row_of({**_NO_MARKS, **page}, (start + at[0], start + at[1])) for start, end in cite.spans
+                if (at := value_span(text[start:end], name))}
+        row = rows.pop() if len(rows) == 1 else None
+        if row and not any(places_of(text[slice(*row)], item) for item in items if item != name):
+            # An address that also stands outside this card, such as that of the whole list, is not about the item.
+            inside, outside = [], set()
+            for _, url, span in page.get("addresses") or ():
+                inside.append((place(url), span)) if span and row[0] <= span[0] and span[1] <= row[1] else outside.add(place(url))
+            links = [link for link in inside if link[0] not in outside] if len({url for url, _ in inside}) == 1 else []
+    found = {url for url, _ in links}
+    url = found.pop() if len(found) == 1 else None
+    if not url or url == place(page.get("url") or "") or _is_private_address(url) or acting_address(url) or redact_value(url) != url:
+        return None
+    others = [item for item in items if item != name]
+    shared = any(place(address) == url and _names_item(shown, other, items) for shown, address, _ in page["addresses"] for other in others)
+    return None if shared else url
+
+
+def _is_link_of(place, name, items):
+    """Whether this is the address of the item's own link."""
+    if isinstance(place, str) or place.kind != "captured_dom_attribute":
+        return False
+    return _names_item(place.page["attributes"][place.location[1]].get("of", ""), name, items)
+
+
+def _rows_around(page, line_indexes):
+    """The lines of the marked row around each of these lines, as large as a view can still show it whole."""
+    text, marks = page.get("visible_text") or "", page.get("marks") or ()
+    if not marks:
+        return []
+    starts = [0, *accumulate(len(line) for line in text.splitlines(keepends=True))]
+    rows = []
+    for index in line_indexes:
+        line = page["text_lines"][index]
+        place = starts[index] + len(line) - len(line.lstrip()), starts[index] + len(line.rstrip())
+        around = [mark[:2] for mark in marks
+                  if mark[3] != PART and mark[0] <= place[0] and place[1] <= mark[1] and mark[1] - mark[0] <= SEARCH_ROW_CHARACTERS]
+        if around:
+            start, end = max(around, key=lambda row: row[1] - row[0])
+            row = range(bisect_right(starts, start) - 1, bisect_left(starts, end))
+            if row not in rows:
+                rows.append(row)
+    return rows
+
+
 def _browser_decision_page_view(state):
     """Give the model exact references with a bounded automatic preview."""
     view = {key: state[key] for key in ("source_id", "source_url", "title", "frames", "same_text_since_source_id") if key in state}
@@ -367,8 +517,11 @@ class PageEvidence:
         # For each kept fact: what it cites, where its value can stand, and which report it came from.
         self._cites: dict[int, tuple] = {}
         self._reports = 0
+        self.results_missing = 0  # As the latest report counts them.
         # What was read and reported before this capture belongs to another list.
         self._list_from = 0
+        # How often the task chose or typed something. A sort order, filter or date makes the same address another list.
+        self._choices_made = 0
         self.retained_evidence_paths: list[str] = []
         self.rejected = 0
         self.evidence_value_repairs = 0
@@ -379,6 +532,8 @@ class PageEvidence:
         self.refused_details: list[dict[str, str]] = []
         self._confirmed: set[tuple[str, str]] = set()
         self._pressed: dict[str, str] = {}
+        self._failures: list[set[str]] = []  # How the site has shown a failure in this run.
+        self._address_room = 12_000  # Characters for the links of items.
         self.blocker: str | None = None
         self.next_action = "report"
         self.pending_controls: list[dict[str, Any]] = []
@@ -388,12 +543,15 @@ class PageEvidence:
         self._user_input_request = None
         self._view: dict[int, set[int]] = {}
         self._lines_reviewed: dict[int, set[int]] = {}
+        self._offered: dict[int, set[int]] = {}
         self._seen: dict[int, set[tuple[str, int]]] = {}
         self.source_failed = None
         # The site refused some of the current page's own scripts.
         self.page_code_refused = False
         # Where the task began, unless that was a page of search results. A site can lead to another one.
         self.start_url = None
+        # The steps of this task, once its first page is read.
+        self.trail = None
         self._resources = ExitStack()
         self._capture_root = None
 
@@ -405,7 +563,7 @@ class PageEvidence:
         controls = []
         frames = []
         viewport = None
-        marks, control_places, control_around, alternatives, pager = {}, [], [], (), ()
+        marks, control_places, control_around, alternatives, pager, addresses = {}, [], [], (), (), ()
         if self.text_capture is not None:
             try:
                 captured = await _bounded_sdk_await(self.text_capture(),5)
@@ -415,11 +573,15 @@ class PageEvidence:
                     frames = captured.get("frames") or []
                     viewport = captured.get("viewport")
                     places = captured.get("text_places") or {}
+                    if places.get("failed"):
+                        logging.getLogger(__name__).warning("Browser row marks unavailable for this page")
                     marks = page_marks(visible_text, places)
                     alternatives = places.get("alternatives") or ()
                     control_places = text_spans(visible_text, places.get("controls") or ())
                     control_around = text_spans(visible_text, places.get("around") or ())
                     pager = places.get("pager") or ()
+                    links = places.get("addresses") or ()
+                    addresses = [(shown, url, span) for (shown, url, _), span in zip(links, text_spans(visible_text, [row[2] for row in links]))]
             except Exception:
                 pass
         png = base64.b64decode(state.screenshot, validate=True) if state.screenshot else b""
@@ -440,9 +602,9 @@ class PageEvidence:
         previous = self.pages[-1] if self.pages else None
         self.pages.append({"source_id": len(self.pages), "url": state.url, "title": state.title,
             "text": dom, "visible_text": visible_text,
-            "text_lines": (visible_text or dom).splitlines(), "controls": controls, "frames": frames,
+            "text_lines": (text_lines := (visible_text or dom).splitlines()), "menu_lines": _menu_lines(text_lines, controls), "controls": controls, "frames": frames,
             "viewport": viewport, **marks, "control_places": control_places, "control_around": control_around,
-            "alternatives": alternatives, "pager": pager, "list_from": self._list_from, "path": path, "step": step, "captured_at": time.time(), "digest": digest})
+            "alternatives": alternatives, "pager": pager, "addresses": addresses, "list_from": self._list_from, "choices_made": self._choices_made, "path": path, "step": step, "captured_at": time.time(), "digest": digest})
 
         # Advisory only. A new capture still owns its controls and source ID.
         if previous and visible_text and previous.get("visible_text") == visible_text:
@@ -466,15 +628,27 @@ class PageEvidence:
         return {(kind, row[index]) for kind, index in (("text_lines", "index"), ("controls", "control_index"))
                 for row in view.get(kind, ()) if row.get("text") or kind == "controls"}
 
-    def unread_part(self, source_id):
-        """This page from the first line that the model has not seen, or else has not reported from."""
-        lines = self.pages[source_id].get("text_lines", ())
-        page = self._same_text(source_id)
-        seen = {index for kind, index in self._seen.get(page, ()) if kind == "text_lines"}
-        reviewed = set().union(*(rows for key, rows in self._lines_reviewed.items() if self._same_text(key) == page))
-        start = next((index for known in (seen, reviewed) for index, line in enumerate(lines)
-                      if line.strip() and index not in known), 0)
-        return self.page_state(source_id=source_id, start_line=start)
+    def read_again(self, source_id):
+        """What the model read of this page in several looks, and then the rest of it, in one view.
+
+        Each decision shows only the latest look. Without the earlier ones, their facts cannot be reported.
+        """
+        page = self.pages[source_id]
+        seen = {index for kind, index in self._seen.get(self._same_text(source_id), ()) if kind == "text_lines"}
+        lines = {index: line for index, line in enumerate(page["text_lines"])
+                 if line.strip() and index not in page.get("menu_lines", ())}
+        kept, size = {}, 0
+        for index in sorted(lines, key=lambda index: (index not in seen, index)):
+            size += len(lines[index]) + NUMBERED_LINE_OVERHEAD
+            if size > READ_AGAIN_CHARACTERS:
+                if not kept:  # A page can put all its text on one line.
+                    kept[index] = {"index": index, "text": lines[index][:READ_AGAIN_CHARACTERS], "truncated": True}
+                break
+            kept[index] = {"index": index, "text": lines[index]}
+        return {**self.page_state(source_id=source_id), "read_again": True,
+                "text_lines": [kept[index] for index in sorted(kept)],
+                **({"part_of_what_you_read_is_missing": True} if seen.intersection(lines) - set(kept) else {}),
+                "next_start_line": next((index for index in sorted(lines) if index not in kept), None)}
 
     def _list_page(self):
         """The last capture of the reported list, or None."""
@@ -488,11 +662,12 @@ class PageEvidence:
         last = self._list_page()
         return next((pager for pager in (last or {}).get("pager") or () if pager["more"]), None)
 
-    def note_action(self, target, method=None):
+    def note_action(self, target, method=None, *, chooses=False):
         """The task is about to act. Anything but the page numbers of the list can change what the list is for."""
         pagers = self.pages[-1].get("pager") or () if self.pages else ()
         if method not in {"scroll", "hover"} and not any(target in pager.get("controls", ()) for pager in pagers):
             self._list_from = len(self.pages)
+            self._choices_made += chooses
 
     def _this_list(self, now):
         """The captures since the last action that did more than turn the page of the list on this one."""
@@ -532,16 +707,65 @@ class PageEvidence:
         return without_repeats(self.observations, {index: row[0] for index, row in known.items()},
                                {index: row[1] for index, row in known.items()}, {index: row[2] for index, row in known.items()})
 
+    def _mark_applied_filters(self):
+        """Say on a kept filter that it applies to the results, when the page proves it for every item read there."""
+        from .browser_repeats import applies_to_list
+
+        entities = [(row["source_url"], index) for index, row in enumerate(self.observations)
+                    if row.get("semantic_role") == "entity" and row.get("evidence_kind") != "source_blocker"]
+        waiting = {(row["source_id"], row["control_index"]) for row in self.pending_controls}
+        for row in self.observations:
+            state = row.get("control_state")
+            if not state or state.get("observed_property") not in {"checked", "selected", "value"}:
+                continue
+            row.pop("applies_to_results", None)
+            here = [index for url, index in entities if url == row["source_url"]]
+            places = [self._item_places.get(index) for index in here]
+            if (row["source_id"], row["control_index"]) in waiting or not all(place and place.spans for place in places):
+                continue
+            starts = [(self.observations[index]["source_id"], list_start({**_NO_MARKS, **place.page}, place.spans[0])) for index, place in zip(here, places)]
+            if all(start is not None for _, start in starts) and applies_to_list(self.pages, row["source_id"], row["control_index"], starts):
+                row["applies_to_results"] = True
+
+    def pages_without_a_report(self):
+        """The latest captures of this website that show something no kept fact comes from, newest first.
+
+        A table or a panel can open on the page itself, so the text counts and not the address. What the report was
+        written from is left out: the model had it in front of it. So is a view with another date, number of people or
+        filter than now, because its prices and times would look like the answer.
+        """
+        from nullion.evidence_alignment import same_publisher
+
+        def text(page):
+            return {line for index, line in enumerate(page.get("text_lines", ())) if line.strip() and index not in page.get("menu_lines", ())}
+        used = {row["source_id"] for row in self.observations} | (set(self._view) or {len(self.pages) - 1})
+        known = set().union(*(text(self.pages[index]) for index in used if index < len(self.pages)))
+        offered, later = [], set()
+        for index in range(len(self.pages) - 1, 0, -1):
+            page, new = self.pages[index], text(self.pages[index]) - known
+            # A few other lines, such as a counter or an open menu, are the same page again.
+            if index in used or len(new - later) < 3 or not same_publisher(page["url"], self.pages[-1]["url"]) \
+                    or _set_differently(page, self.pages[-1]):
+                continue
+            later |= new
+            first = [line.strip() for line in page["text_lines"] if line in new][:3]
+            offered.append({"source_id": index, "title": page["title"], "shows": " / ".join(first)[:120]})
+            if len(offered) == MAX_PAGES_OFFERED:
+                break
+        return offered
+
     def reported_so_far(self, *, correcting=False):
         """The items that are kept for the list on this page. The model sees one page at a time and no earlier report."""
         from .browser_repeats import page_number
 
         here = self._this_list(self.pages[-1]) if self.pages else ()
+        # Going back to a capture shows the same text once more, so what was reported from it is still true there.
+        again = [self.pages[index] for index in self._view if index < len(self.pages) - 1]
         items, listed = {}, set()
-        rows, now = self._once() if here else ((), {})
+        rows, now = self._once() if here or again else ((), {})
         for index, at in now.items():
             # An item counts for the list on which it was reported, also when the result lists it with an earlier one.
-            if at not in listed and rows[at].get("evidence_kind") != "source_blocker" and any(self._cites[index][0].page is page for page in here):
+            if at not in listed and rows[at].get("evidence_kind") != "source_blocker" and any(self._cites[index][0].page is page for page in (*here, *again)):
                 listed.add(at)
                 items.setdefault(self.observations[index]["source_id"], []).append(" ".join(rows[at]["value"].split())[:60])
         if not items:
@@ -579,20 +803,40 @@ class PageEvidence:
 
     def note_reported(self):
         """The model reported with these lines in front of it, so a row it left out was a decision."""
-        for source_id, lines in self._view.items():
-            self._lines_reviewed.setdefault(source_id, set()).update(lines)
+        for view in (self._view, self._offered):
+            for source_id, lines in view.items():
+                self._lines_reviewed.setdefault(source_id, set()).update(lines)
+        self._offered = {}
 
-    def shows_failure(self, report):
-        """Whether the current page really shows the failure this report names."""
+    def note_offered(self, view):
+        """The model gets these lines of a list to decide on. They count with its next report, even if it looks elsewhere first."""
+        self._offered = {view["source_id"]: {row["index"] for row in view["text_lines"] if not row.get("truncated")}}
+
+    def failure_shown(self, report):
+        """The texts of the current page that this report cites for a failure. Empty if the page doesn't show them."""
         if not report.source_failed or report.goal_status == "answered" or not self.pages:
-            return False
+            return []
         page = " ".join((self.pages[-1].get("visible_text") or self.pages[-1].get("text", "")).split())
-        quotes = [" ".join(row.quote.split()) for row in report.observations if row.quote]
         lines = self.pages[-1]["text_lines"]
-        quotes += [" ".join(" ".join(lines[row.text_selection.start_line:row.text_selection.end_line + 1]).split())
-                   for row in report.observations
-                   if row.text_selection and row.text_selection.source_id == len(self.pages) - 1]
-        return any(quote and quote in page for quote in quotes)
+        cited = [row.quote.splitlines() for row in report.observations if row.quote]
+        cited += [lines[row.text_selection.start_line:row.text_selection.end_line + 1] for row in report.observations
+                  if row.text_selection and row.text_selection.source_id == len(self.pages) - 1]
+        return [text for text in cited if (shown := " ".join(" ".join(text).split())) and shown in page]
+
+    def note_failure(self, cited):
+        """Remember how this site shows a failure, once the same address opened without it.
+
+        The report also cites things such as the route. Lines that stand on any other page of this run say nothing.
+        """
+        failed = self.pages[-1]["url"]
+        others = [self.pages[-1], *(page for page in self.pages if page["url"] != failed)]
+        usual = {" ".join(line.split()) for page in others for line in page["text_lines"]}
+        self._failures += [look for text in cited if (look := {" ".join(line.split()) for line in text} - usual - {""})]
+
+    def shows_known_failure(self):
+        """Whether the current page shows a failure that this site has shown before in this run."""
+        shown = {" ".join(line.split()) for line in self.pages[-1]["text_lines"]}
+        return any(look <= shown for look in self._failures)
 
     def note_refused(self, http_status):
         """The site answered the visit with an error status and no decision came from its page."""
@@ -608,8 +852,11 @@ class PageEvidence:
         # The same text captured again keeps what was already reviewed.
         first = {source_id: page.get("same_text_since_source_id", source_id) for source_id, page in pages.items()}
 
+        @cache
         def text(source_id):
-            return pages[source_id].get("text_lines", ())
+            # The lines of a closed menu are never shown, so they are no rows that anyone could still read.
+            page = pages[source_id]
+            return tuple("" if index in page.get("menu_lines", ()) else line for index, line in enumerate(page.get("text_lines", ())))
 
         @cache
         def reviewed(source_id):
@@ -635,6 +882,7 @@ class PageEvidence:
                 continue
             seen.add(first[other])
             line = next((line for source_id, rows in sources.items() if (
+                pages[source_id].get("choices_made") == pages[other].get("choices_made")) and (
                 line := unreported_page(text(source_id), text(other), rows, reviewed(other))) is not None), None)
             if line is not None:
                 covered.append({"source_id": other, "next_unread_line": line, "another_page_of_the_list": True})
@@ -655,8 +903,8 @@ class PageEvidence:
         limit, overhead = (LIST_VIEW_CHARACTERS, NUMBERED_LINE_OVERHEAD) if rest_of_list else (14000, LINE_OVERHEAD)
         for index in range(start_line, len(page["text_lines"])):
             text = page["text_lines"][index]
-            if not text.strip():
-                end = index + 1  # A blank line carries nothing, and would use up the window.
+            if not text.strip() or index in page.get("menu_lines", ()):
+                end = index + 1  # A blank line or a closed menu carries nothing, and would use up the window.
                 continue
             # A list of short lines, such as times and prices, fits whole. The index beside each line counts too.
             if size + len(text) + overhead > limit:
@@ -727,6 +975,9 @@ class PageEvidence:
         line_indexes.extend(index for _, hits, _ in matches for index in hits[1:5])
         line_indexes.extend(index for _, hits, _ in matches for hit in hits[:5]
                             for index in range(max(start_line, hit - 3), min(len(text_lines), hit + 4)))
+        # A price can stand far below the name in its row, so each hit also brings the rest of its own marked row.
+        rows = _rows_around(page, [hit for _, hits, _ in matches for hit in hits])
+        line_indexes.extend(index for row in rows for index in row if index >= start_line)
         lines = {}
         remaining = 10000
         for index in dict.fromkeys(line_indexes):
@@ -856,10 +1107,13 @@ class PageEvidence:
             return [cite.control_place] if cite.control_place else [one[0] if len(one := spots(place, name)) == 1 else place for place in cite.spans]
 
         items = places(target)
-        if not items and (subject := page.get("subject")):
-            # A page about one item shows its name as the main heading.
-            name = (report.observations[target].value or item.shown).split()
-            items = [subject[0]] if text[slice(*subject[0])].split() == name else []
+        if (subject := page.get("subject")) and subject[0] not in items and not in_list({**_NO_MARKS, **page}, items):
+            # A page about one item shows its name as the main heading. It can also stand in the path above.
+            # The line below it, such as the author of a book, is often cited with it.
+            name, heading = (report.observations[target].value or item.shown).split(), text[slice(*subject[0])].split()
+            with_next_line = any(place[0] == subject[0][0] and text[slice(*place)].split() == name
+                                 and len([line for line in text[slice(*place)].splitlines() if line.strip()]) == 2 for place in items)
+            items += [subject[0]] if heading == name or with_next_line else []
         others = [place for index, row in enumerate(report.observations)
                   if row.semantic_role == "entity" and index != target and not isinstance(cites[index], str)
                   for place in places(index)]
@@ -873,6 +1127,11 @@ class PageEvidence:
                 len(found := spots(place, name)) > 1 and names_another({**_NO_MARKS, **page}, place, found) for place in item.spans):
             return UNCLEAR
         return answer
+
+    def _heads_list(self, field, item, value):
+        """Whether a shared detail, such as a heading, stands right above the list that holds this item."""
+        return item.page is field.page and not (field.control_place or item.control_place) and len(item.spans) == 1 \
+            and all(heads_list({**_NO_MARKS, **field.page}, item.spans[0], span) for span in self._value_places(field, value or field.shown))
 
     def _bind_report(self, report: BrowserReport, accepted: dict[int, int], answers, cites, apart) -> None:
         """Link the fields of this report to their items, as ids that stay valid in later steps."""
@@ -889,6 +1148,7 @@ class PageEvidence:
                 if links := {accepted[t] for t in row.entity_indices or () if accepted.get(t) in items
                              and t not in apart.get(position, ()) and self.observations[accepted[t]]["source_id"] == item["source_id"]}:
                     item["native_entity_indices"] = sorted(links.union(item.get("native_entity_indices", ())))
+                    item.pop("not_confirmed_for", None)
                 elif position in apart and apart[position]:
                     item["not_confirmed_for"] = ", ".join(report.observations[t].value or getattr(cites[t], "shown", "")
                                                           for t in sorted(apart[position]))
@@ -994,6 +1254,7 @@ class PageEvidence:
     def retain(self, report: BrowserReport) -> int:
         before = len(self.observations)
         self._reports += 1
+        self.results_missing = report.results_missing
         self.last_rejections, self.refused_details = [], []
         # Worker pages are append-only. Legacy snapshots use the same
         # capture-local IDs already exposed to the controller.
@@ -1001,9 +1262,14 @@ class PageEvidence:
         accepted = {}
         earlier = frozenset(self._confirmed)
         cites = [cited(row, self.pages, blocked=report.goal_status == "blocked") for row in report.observations]
+        # An item can be cited by its line alone, which is then its name. Several lines hold more than a name.
+        names = [row.value or (shown if len((shown := (getattr(cite, "shown", None) or "").strip()).splitlines()) == 1 else "")
+                 for row, cite in zip(report.observations, cites)]
+        items = [name for row, name in zip(report.observations, names) if row.semantic_role == "entity"]
         answers, open_owner = {}, set()
         for position, targets in self._owners(report):
-            found = {target: self._answer(report, cites, position, target) for target in targets}
+            found = {target: THIS if _is_link_of(cites[position], names[target], items)
+                     else self._answer(report, cites, position, target) for target in targets}
             owned = [target for target, answer in found.items() if answer == THIS]
             if len(targets) == 1 or len(owned) == 1:
                 target, = owned or targets
@@ -1014,7 +1280,8 @@ class PageEvidence:
         # The marks can still show that it is in the row of something else.
         apart = {position: {target for target in row.entity_indices or () if target < len(cites)
                             and report.observations[target].semantic_role == "entity"
-                            and self._answer(report, cites, position, target) in {ANOTHER, UNCLEAR}}
+                            and self._answer(report, cites, position, target) in {ANOTHER, UNCLEAR}
+                            and not self._heads_list(cites[position], cites[target], row.value)}
                  for position, row in enumerate(report.observations) if row.semantic_role == "context"} if self._counted(report) else {}
         for position, (observation, place) in enumerate(zip(report.observations, cites)):
             reason = place if isinstance(place, str) else None
@@ -1031,11 +1298,11 @@ class PageEvidence:
                 reason = "cited_text_is_in_another_row"
             elif reason is None and self._is_only_offered(observation, place):
                 reason = "choice_is_offered_but_not_selected"
-            item_name = report.observations[answers[position][0]].value or "" if position in answers else ""
+            item_name = names[answers[position][0]] if position in answers else ""
             claim = {"owner": item_name, "label": observation.label, "value": observation.value,
                      "place": observation.text_selection and tuple(observation.text_selection.model_dump().values())}
             # A corrected report can use another label for the same fact.
-            stated = {item_name, *(report.observations[target].value or "" for target in observation.entity_indices or ()
+            stated = {item_name, *(names[target] for target in observation.entity_indices or ()
                                    if role == "context" and target < len(cites))}
             self._unconfirmed = [row for row in self._unconfirmed if row["owner"] not in stated or not any(
                 row[key] and row[key] == claim[key] for key in ("label", "value", "place"))]
@@ -1055,13 +1322,13 @@ class PageEvidence:
                     **observation.model_dump(include={"control_index", "control_property"}, exclude_none=True)})
                 continue
             # The value is on the page. The page does not show that it belongs to this item.
-            unproven = [report.observations[target].value or "" for target in sorted(apart.get(position, ()))]
+            unproven = [names[target] for target in sorted(apart.get(position, ()))]
             if position in open_owner or position in answers and answers[position][1] != THIS:
                 unproven = [item_name]
             if unproven:
                 head = (place.page.get("subject") or [None])[0]
                 heading = head and place.page["visible_text"][slice(*head)].split()
-                self._unconfirmed += [{**claim, "owner": name, "on_own_page": bool(name) and name.split() == heading}
+                self._unconfirmed += [{**claim, "owner": name, "on_own_page": place.page["url"] if name and name.split() == heading else None}
                                       for name in unproven if (name, observation.label) not in earlier]
             else:
                 self._confirmed.add((item_name, observation.label))
@@ -1077,6 +1344,10 @@ class PageEvidence:
                 item['attribute_name'] = page['attributes'][observation.attribute_index]['attribute']
             if report.goal_status == "blocked":
                 item["evidence_kind"] = "source_blocker"
+            if role == "entity" and (url := _own_address(place, names[position], items)) and self._address_room >= len(url):
+                # The person gets this link with the item. The model need not look for it.
+                item["own_url"] = url
+                self._address_room -= len(url)
             if place.setting:
                 item['semantic_role'] = 'interface_control'
             elif role is not None:
@@ -1132,7 +1403,7 @@ class PageEvidence:
             if control.get('disabled') is False:
                 pending.append(reference.model_dump())
         # The page has to show the failure. A claim without a captured quote keeps the ordinary route.
-        self.source_failed = report.source_failed if self.user_choice is None and self.shows_failure(report) else None
+        self.source_failed = report.source_failed if self.user_choice is None and bool(self.failure_shown(report)) else None
         if self.source_failed:
             pending = []
             self.next_action = 'alternative_source'
@@ -1146,9 +1417,10 @@ class PageEvidence:
         snapshot = copy.copy(self)
         snapshot.last_rejections = list(self.last_rejections)
         snapshot.unknowns = list(self.unknowns)
-        return snapshot.result(error="The browser task stopped before it finished. These findings were saved before it stopped. "
-                                     "A later action on the page may have gone through, so check the page before repeating one.",
-                               elapsed=elapsed, steps=steps, done=False, allow_continuation=False, release=False)
+        return {**snapshot.result(error="The browser task stopped before it finished. These findings were saved before it stopped. "
+                                        "A later action on the page may have gone through, so check the page before repeating one.",
+                                  elapsed=elapsed, steps=steps, done=False, allow_continuation=False, release=False),
+                "may_have_submitted": True}
 
     def result(self, *, error: str | None, elapsed: float, steps: int, done: bool,
                shared_read: bool = False, allow_continuation: bool = True, release: bool = True,
@@ -1193,21 +1465,30 @@ class PageEvidence:
                     note += " listing_coverage shows the first row after the reported ones. In a sorted list it can lie past what was asked."
                 self.goal_status = "partial" if self.goal_status == "answered" else self.goal_status
                 self.unknowns = list(dict.fromkeys([*self.unknowns, note]))
+        if status != "blocked" and self.results_missing:
+            self.goal_status = "partial" if self.goal_status == "answered" else self.goal_status
+            self.unknowns = list(dict.fromkeys([*self.unknowns, (
+                f"The task asks for {self.results_missing} more result{'s' if self.results_missing > 1 else ''} than were found.")]))
         if self.page_code_refused and (self.unknowns or self.goal_status != "answered"):
             self.unknowns = list(dict.fromkeys([*self.unknowns, PAGE_CODE_REFUSED]))
         if status == "completed" and self.unknowns:
             status = "partial"
         # The item stays. The reader learns which of its details the page did not confirm.
         # A page headed with the item's name can still show other items, so that is said and proves nothing more.
-        headed: dict[str, list[str]] = {}
+        headed: dict[tuple, list[str]] = {}
         for row in self._unconfirmed:
-            if row.get("on_own_page"):
-                headed.setdefault(row["owner"], []).append(row["label"])
+            if url := row.get("on_own_page"):
+                alone = all(" ".join(item["value"].split()) == " ".join(row["owner"].split()) for item in self.observations
+                            if item.get("semantic_role") == "entity" and item["source_url"] == url)
+                headed.setdefault((row["owner"], alone), []).append(row["label"])
         unknowns = list(dict.fromkeys([*self.unknowns, *(
             f"Not confirmed on the page: {row['label']}" + (f" ({row['owner']})" if row["owner"] else "")
             for row in self._unconfirmed if not row.get("on_own_page")), *(
-            f'Shown on the page headed "{name}", but the page does not mark that it belongs to {name}: '
-            + ", ".join(dict.fromkeys(labels)) for name, labels in headed.items())]))
+            (f'Read on the page whose main heading is "{name}", where no row ties them to it: ' if alone else
+             f'Shown on the page headed "{name}", but the page does not mark that it belongs to {name}: ')
+            + ", ".join(dict.fromkeys(labels)) + (
+                f". If you give them, say that they stand on that page, and do not state them as a fact about {name}." if alone else "")
+            for (name, alone), labels in headed.items())]))
         if status == "completed" and unknowns:
             status = "partial"
         continuation = None
@@ -1235,6 +1516,7 @@ class PageEvidence:
                 continuation.update(reason="browser_interaction_stalled", preserve_session=True,
                     source_readiness_required=True,
                     tool_names=["browser_read_pages", "browser_navigate", "browser_extract_text", "browser_extract_items"])
+        self._mark_applied_filters()
         other_sites = list(dict.fromkeys(site for row in self.observations if row.get("semantic_role") != "interface_control" and row.get("evidence_kind") != "source_blocker"
                                          and (site := self.another_site(row.get("source_url"))))) if status != "blocked" else []
         return {"backend": "crawl4ai", "result_kind": "source_observations", "goal_status": self.goal_status,
@@ -1282,7 +1564,7 @@ def _completed_browser_read_metadata(output):
     return {'_native_completed_reads': {'tool_names': names, 'read_only': True}}
 
 
-def cdp_resource_lease(cdp_url: str | None, *, timeout: float = 0, shared_read: bool = False):
+def cdp_resource_lease(cdp_url: str | None, *, timeout: float = 0, shared_read: bool = False, name: str = ""):
     if not cdp_url:
         return nullcontext()
     from portalocker import Lock, LockFlags
@@ -1291,32 +1573,44 @@ def cdp_resource_lease(cdp_url: str | None, *, timeout: float = 0, shared_read: 
     cdp_url = local_desktop_resource(cdp_url) or cdp_url
     root = nullion_runtime_home() / "browser-use-locks"
     root.mkdir(parents=True, exist_ok=True)
-    name = hashlib.sha256(cdp_url.encode()).hexdigest() + ".lock"
-    # Only independent public workers with their own target leases can
-    # coexist. Profile changes, restarts and interaction retain exclusive use.
+    name = hashlib.sha256(cdp_url.encode()).hexdigest() + name + ".lock"
+    # Workers with their own target leases can coexist, page reads as well as
+    # one interaction. Profile changes and restarts retain exclusive use.
     mode = LockFlags.SHARED if shared_read else LockFlags.EXCLUSIVE
     return Lock(str(root / name), mode="a+b", timeout=timeout, flags=mode | LockFlags.NON_BLOCKING)
 
 
 @asynccontextmanager
 async def interaction_lease(resource):
-    """Wait for exclusive use inside the worker deadline without blocking the event loop."""
+    """Wait inside the worker deadline without blocking the event loop.
+
+    Interactions wait for each other. Page reads of other chats go on beside one,
+    because every worker opens, uses and closes only its own tabs.
+    """
     from portalocker import AlreadyLocked
     from nullion.tools import tool_execution_cancelled
 
-    lock = cdp_resource_lease(resource)
-    while True:
-        if tool_execution_cancelled():
-            raise InterruptedError
-        try:
-            lock.acquire(fail_when_locked=True)
-            break
-        except AlreadyLocked:
-            await asyncio.sleep(lock.check_interval)
+    async def acquire(lock):
+        while True:
+            if tool_execution_cancelled():
+                raise InterruptedError
+            try:
+                return lock.acquire(fail_when_locked=True)
+            except AlreadyLocked:
+                await asyncio.sleep(lock.check_interval)
+
+    # Always in this order, so two interactions cannot wait for each other in a circle.
+    turn = cdp_resource_lease(resource, name="-interaction")
+    await acquire(turn)
     try:
-        yield
+        browser = cdp_resource_lease(resource, shared_read=True)
+        await acquire(browser)
+        try:
+            yield
+        finally:
+            browser.release()
     finally:
-        lock.release()
+        turn.release()
 
 
 def _read_opened(url, output):
@@ -1356,6 +1650,31 @@ _EMPTY_PAGE_GUIDANCE = (
     "address. Do not repeat this call. Find the official site for the same place or service with browser_read_pages, "
     "then use the address it shows."
 )
+
+
+_OTHER_SITE_GUIDANCE = (
+    "Only a text read ran, and no worker opened, because the address led to another site. The url here is the one that "
+    "opened. If it is the site the user means, call browser_run_task again with this url, the whole task, max_steps and "
+    "interaction_reason. Do not click through the page yourself. If it asks the user to sign in, tell the user instead. "
+    "Otherwise find the right site with browser_read_pages."
+)
+
+
+def _other_site_opened(url, output):
+    """The address of the page that opened, when the one asked for led to a different host."""
+    from urllib.parse import urlsplit
+
+    pages = output.get("pages") or ()
+    page = pages[0] if len(pages) == 1 else {}
+    if page.get("status") != "completed" or page.get("requested_url") != url or page.get("followed_link"):
+        return None
+    opened = page.get("page_url")
+    try:
+        parts = urlsplit(opened or "")
+        same = (parts.hostname or "").removeprefix("www.") == (urlsplit(url).hostname or "").removeprefix("www.")
+    except ValueError:
+        return None
+    return opened if parts.scheme in {"http", "https"} and parts.hostname and not same else None
 
 
 def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPolicy, *,
@@ -1441,6 +1760,10 @@ def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPol
                                  and not browser_preflight_interrupted(native_read.output))
                     if continues and planned_steps == "when_read":
                         continues = _read_opened(task.url, native_read.output)
+                        state = (native_read.output.get("strategy") or {}).get("continuation")
+                        if not continues and state and (opened := _other_site_opened(task.url, native_read.output)):
+                            state.pop("native_step", None)
+                            state.update(url=opened, guidance=_OTHER_SITE_GUIDANCE)
                     # Some pages show nothing until a real browser runs them.
                     if task.execution_kind == "adaptive_interaction" and _page_came_back_empty(native_read):
                         continues = planned_steps == "supplied"

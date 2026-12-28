@@ -5,6 +5,7 @@ import time
 import pytest
 
 from nullion.runtime import bootstrap_persistent_runtime
+from tests.everything_saved import everything_saved
 from nullion.runtime_persistence import _runtime_store_file_lock
 from nullion.runtime_receipts import checkpoint_runtime_receipts
 
@@ -78,7 +79,7 @@ def test_failed_conversation_receipt_rolls_back_admission_events_and_audit(tmp_p
         patch.setattr(runtime_persistence, "_conversation_checkpoint_state_rows", fail_after_writing_receipts)
         with pytest.raises(ValueError, match="Fixture state serialization failed"):
             save()
-    restored = runtime_persistence.load_runtime_store(runtime.checkpoint_path)
+    restored = everything_saved(runtime.checkpoint_path)
     assert not restored.events and not restored.audit_records and not restored.conversation_events
     assert save()
     with sqlite3.connect(runtime.checkpoint_path) as connection:
@@ -88,7 +89,7 @@ def test_failed_conversation_receipt_rolls_back_admission_events_and_audit(tmp_p
         assert connection.execute("SELECT DISTINCT updated_at FROM runtime_events").fetchall() == [
             ("already committed",),
         ]
-    restored = runtime_persistence.load_runtime_store(runtime.checkpoint_path)
+    restored = everything_saved(runtime.checkpoint_path)
     assert len(restored.events) == len(restored.audit_records) == len(admission.admission_events)
     assert restored.get_conversation_turn(admission.turn.turn_id) is not None
 
@@ -108,7 +109,7 @@ def test_background_memory_diagnostic_does_not_checkpoint_full_runtime(tmp_path,
         runtime, conversation_id="web:fixture", owner="workspace:fixture",
         source="chat_no_tool_turn", status="skipped",
     )
-    restored = load_runtime_store(runtime.checkpoint_path)
+    restored = everything_saved(runtime.checkpoint_path)
     assert restored.conversation_events[-1]["event_type"] == "conversation.memory_capture"
     assert restored.conversation_events[-1]["status"] == "skipped"
 
@@ -144,7 +145,7 @@ def test_stale_full_checkpoint_preserves_newer_head_turn_status_and_ingress(tmp_
     stale.store.add_committed_idempotency_key(conversation_id, "other-commit")
     stale.checkpoint(force=True)
 
-    restored = load_runtime_store(checkpoint)
+    restored = everything_saved(checkpoint)
     assert restored.get_conversation_turn(first.turn.turn_id).status == "completed"
     assert restored.get_conversation_turn(latest.turn.turn_id) is not None
     assert restored.get_conversation_head(conversation_id)["active_turn_id"] == latest.turn.turn_id
@@ -176,7 +177,7 @@ def test_queued_receipt_retries_a_transient_nonbusy_sqlite_error(tmp_path, monke
     assert not checkpoint_runtime_receipts(runtime, conversation_events=(event,))
     assert runtime_receipts.wait_runtime_receipts(runtime, timeout=3)
     assert len(attempts) == 3
-    restored = load_runtime_store(runtime.checkpoint_path)
+    restored = everything_saved(runtime.checkpoint_path)
     assert restored.conversation_events == [event]
 
 
@@ -202,7 +203,7 @@ def test_learning_is_atomic_when_audit_storage_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "_write_runtime_event_rows", broken)
     with pytest.raises(sqlite3.OperationalError):
         runtime.learn_builder_skill(_proposal("資料整理", "資料を読む"))
-    for store in (runtime.store, db.load_runtime_store(runtime.checkpoint_path)):
+    for store in (runtime.store, everything_saved(runtime.checkpoint_path)):
         assert not store.builder_proposals and not store.skills
         assert not any(x.event_type.startswith("builder.") for x in store.events)
 
@@ -217,7 +218,7 @@ def test_newer_workflow_signals_survive_a_stale_full_checkpoint(tmp_path):
         first.skill_id, replacement_summary=first.summary, replacement_trigger=first.trigger,
         replacement_steps=first.steps, failed_workflow_summary="旧", successful_workflow_summary="新")
     stale.checkpoint(force=True)
-    restored = load_runtime_store(runtime.checkpoint_path)
+    restored = everything_saved(runtime.checkpoint_path)
     assert any("新" in signal.summary for signal in restored.skills[first.skill_id].workflow_signals)
 
 
@@ -296,7 +297,7 @@ def test_surface_timing_receipts_are_bound_and_drained(surface):
                 if busy:
                     assert not wait_runtime_receipts(runtime, timeout=.12)
             assert wait_runtime_receipts(runtime, timeout=4)
-            disk = load_runtime_store(path)
+            disk = everything_saved(path)
             rows = [row for row in disk.list_conversation_events()
                     if row.get("event_type") == "conversation.latency_timing"]
             events = [e for e in disk.list_events() if e.event_type == f"{surface}.turn_timing"]

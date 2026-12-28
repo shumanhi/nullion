@@ -63,8 +63,12 @@ def format_reminder_due_at(due_at: datetime | None, *, timezone_name: str | None
     if due_at.tzinfo is None:
         due_at = due_at.replace(tzinfo=UTC)
     from nullion.preferences import format_user_datetime
-    return format_user_datetime(due_at, timezone_name=timezone_name, date_style='day_month',
-        include_timezone=False).replace(', ', ' at ', 1)
+    zone = reminder_timezone(timezone_name)
+    this_year = due_at.astimezone(zone).year == datetime.now(zone).year
+    # Another year is named, so a slip in the year can be noticed.
+    shown = format_user_datetime(due_at, timezone_name=timezone_name,
+                                 date_style='day_month' if this_year else 'day_month_year', include_timezone=False)
+    return shown.replace(', ', ' at ', 1)
 
 
 def reminder_due_at_output(due_at: datetime, *, timezone_name: str | None = None) -> dict[str, str]:

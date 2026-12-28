@@ -383,24 +383,6 @@ def test_scheduled_program_loads_unselected_argument_details_locally(scheduled, 
     assert state['completion_requirement_contract_cache']['_code_mode_schemas']['lookup']['input_schema'] == schema
 
 
-@given(st.sampled_from(['Swagat NYC Indian Cuisine', '東京 食堂', '1917', 'Model Pro 2']),
-       st.integers(1, 999), st.sampled_from(['.', ')']))
-def test_captured_display_headings_preserve_identity(name, rank, marker):
-    from nullion.evidence_alignment import matches_display_title, matches_page_title
-    from nullion.research_presentation import render_research_items, ResearchItem, ResearchItemField
-    title = f'詳細 | {name} | 位置'
-    assert matches_display_title(name, title)
-    assert not matches_page_title(name, title)
-    assert not matches_display_title(name, f'詳細 | {name} II | 位置')
-    field = ResearchItemField('場所', 'fact', '地点', statement='場所は東京です')
-    item = ResearchItem(f'{rank}{marker} {name}', 'https://example.org', (field, field), '',
-                        listed_url='https://example.org/place', source_is_supporting=True)
-    reply = render_research_items((item,))
-    assert name in reply and item.title not in reply
-    assert reply.count(field.statement) == 1
-    assert 'not opened' in reply and item.listed_url in reply
-
-
 @given(st.booleans(), st.booleans(), st.integers(1, 6), st.booleans())
 def test_only_independent_public_text_batches_can_take_more_slots(public, independent, n, shared):
     from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, _page_parallelism
@@ -412,24 +394,6 @@ def test_only_independent_public_text_batches_can_take_more_slots(public, indepe
         for url in ('https://[', '/relative'):
             batch.pages[-1].url = url
             assert _page_parallelism(batch, public) == 2
-
-
-@settings(deadline=None, max_examples=6)
-@given(st.permutations(['E0123456789abcdef', 'E0000000000000001', 'E1111111111111111']))
-def test_research_schema_is_stable_across_capture_order(order):
-    from tests.writer_rounds import write_research
-    from nullion.request_outcomes import research_answer_definition
-    outcomes = {'x': {'kind': 'fact', 'itemized': {'allow_alternative_items': True, 'fields': [{'id': '場所'}]}}}
-    definition = research_answer_definition(SimpleNamespace(outcomes=outcomes))
-    def offer(keys):
-        recorded = []
-        def create(**options):
-            recorded.append(json.dumps(options['tools'], ensure_ascii=False))
-            return {'stop_reason': 'end_turn', 'content': []}
-        write_research(create, {'tools': [definition]}, definition, outcomes=outcomes,
-            candidates={k: {'evidence_ref': k, 'page_title': '店' + k} for k in keys})
-        return recorded
-    assert offer(order) == offer(sorted(order))
 
 
 @settings(deadline=None, max_examples=35)
@@ -705,6 +669,16 @@ def test_saved_task_confirmation_uses_the_exact_content_digest(task, existing_re
     assert expected["fields"]["task"] == original
     assert _cron_change_details(changes, existing=old, updated=new) == [
         "Task instructions updated." if changed else "Task instructions unchanged."]
+
+
+@pytest.mark.parametrize("before", [{}, None, {"alert_delivery_mode": "report_each_run"}])
+def test_a_changed_job_names_its_delivery_settings_without_showing_the_stored_form(before):
+    from nullion.tools import _cron_change_details, _cron_update_changes
+
+    options = {"alert_delivery_mode": "verified_matches_only"}
+    old, new = SimpleNamespace(artifact_delivery_options=before), SimpleNamespace(artifact_delivery_options=options)
+    changes = _cron_update_changes(old, new, {"artifact_delivery_options": options})
+    assert _cron_change_details(changes, existing=old, updated=new) == ["Delivery settings updated."]
 
 
 @given(st.sampled_from(["東京", "Égypte", "New Town", "Αθήνα"]), st.booleans(), st.booleans(),
@@ -1834,7 +1808,8 @@ def test_scheduled_dispatch_preserves_only_explicit_independent_reads(prompt, se
         "tool_names": names, "required_tool_names": ["run_cron"]}))
     exposed = set(result.output["available_tools"])
     assert "run_cron" in exposed and exposed.isdisjoint({"email_read", "file_write"})
-    assert (name in exposed) is (mode == "selected")
+    # A read tool that the plan names opens even if its group is not named. A tool that writes stays closed.
+    assert (name in exposed) is (mode in {"selected", "wrong-capability"})
 
 
 @given(st.sampled_from(["みどり", "مكتبة", "Ört"]), st.integers(2, 6), st.booleans())

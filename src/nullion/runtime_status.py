@@ -9,6 +9,7 @@ from nullion.approval_context import approval_trigger_flow_label
 from nullion.approval_display import approval_display_from_request
 from nullion.approvals import ApprovalRequest, ApprovalStatus, PermissionGrant, is_permission_grant_active
 from nullion.doctor_actions import PENDING
+from nullion.doctor_notices import needs_you
 from nullion.intent import IntentCapsule, IntentState
 from nullion.mini_agent_runs import MiniAgentRunStatus, mini_agent_run_summary
 from nullion.mission_status import build_mission_snapshot
@@ -630,7 +631,9 @@ def build_runtime_status_snapshot(
                 for run in mini_agent_runs
                 if run.status in {MiniAgentRunStatus.PENDING, MiniAgentRunStatus.RUNNING}
             ),
-            "pending_doctor_actions": sum(1 for action in doctor_actions if action["status"] == PENDING),
+            "pending_doctor_actions": sum(
+                1 for action in doctor_actions if action["status"] == PENDING and needs_you(action)
+            ),
             "open_sentinel_escalations": sum(
                 1
                 for escalation in sentinel_escalations

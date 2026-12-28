@@ -118,8 +118,7 @@ def test_table_selection_uses_one_durable_claim_across_stale_runtimes_and_store_
     assert reloaded.store.latest_conversation_event_after_reset(conversation, scope.event_type())["status"] == "delivered"
 
 
-@pytest.mark.parametrize("replacement", ["conversation.chat_turn", "conversation.session_reset"])
-def test_table_offer_and_unquoted_selection_reject_newer_durable_conversation(tmp_path, replacement):
+def test_table_offer_and_unquoted_selection_reject_a_reset_by_another_process(tmp_path):
     from nullion.runtime import bootstrap_persistent_runtime
 
     database = tmp_path / "runtime.db"
@@ -136,7 +135,7 @@ def test_table_offer_and_unquoted_selection_reject_newer_durable_conversation(tm
         request_id="offer", message_id="53")
     settle_table_delivery(owner, offer, receipt)
     stale = bootstrap_persistent_runtime(database)
-    owner.store.add_conversation_event({"event_type": replacement, "conversation_id": conversation,
+    owner.store.add_conversation_event({"event_type": "conversation.session_reset", "conversation_id": conversation,
         "turn_id": "newer", "created_at": datetime.now(UTC).isoformat()})
     owner.checkpoint_conversation_events(conversation_id=conversation)
 

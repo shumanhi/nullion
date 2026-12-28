@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import hashlib
 import json
+import math
 import logging
 import os
 import re
@@ -27,6 +28,7 @@ from nullion.credential_store import (
 )
 from nullion.health_probes import ModelHealthSource, observe_model_call
 from nullion.http_transport import SharedHttpClient, http_pool_limits
+from nullion.secure_storage import KeyStorageError
 from nullion.turn_performance import measure_model_usage
 
 try:  # pragma: no cover - import guard
@@ -186,6 +188,32 @@ def _load_codex_auth_json_tokens() -> CodexTokenRefresh | None:
     return None
 
 
+def _borrowed_codex_home() -> Path | None:
+    """Another Nullion on this computer whose ChatGPT sign-in this one uses.
+
+    A refresh token works once, so two installs that both renew sign each other out. Only the owner renews.
+    This one reads the owner's current access token and never saves, renews or falls back to a sign-in of its own.
+    """
+    if not (configured := os.environ.get("NULLION_CODEX_SIGN_IN_HOME", "").strip()):
+        return None
+    from nullion.credential_store import _credentials_db_path
+
+    home = Path(configured).expanduser()
+    # Its own folder means its own sign-in, or nobody would renew it anymore.
+    return None if home.resolve() == _credentials_db_path().parent.resolve() else home
+
+
+def _load_borrowed_codex_tokens(home: Path) -> CodexTokenRefresh | None:
+    from nullion.credential_store import read_other_install_credentials
+
+    creds = read_other_install_credentials(home) or {}
+    keys = creds.get("keys") if isinstance(creds.get("keys"), dict) else {}
+    for token in (keys.get("codex"), creds.get("api_key")):
+        if isinstance(token, str) and _extract_chatgpt_account_id(token.strip()):
+            return CodexTokenRefresh(access_token=token.strip(), refresh_token=None)
+    return None
+
+
 def _load_persisted_codex_tokens() -> CodexTokenRefresh | None:
     """Load the most recently persisted Codex token pair, if available.
 
@@ -229,6 +257,9 @@ def _shared_codex_token_sources(*, own_refresh: bool) -> tuple[CodexTokenRefresh
     Refresh tokens are single-use. Renewing the app's would sign the app out, so
     only its current access token is ever used, and never its refresh token.
     """
+    if home := _borrowed_codex_home():
+        borrowed = _load_borrowed_codex_tokens(home)
+        return (borrowed,) if borrowed else ()
     if saved := _load_persisted_codex_tokens():
         return (saved,)
     app = None if own_refresh else _load_codex_auth_json_tokens()
@@ -303,11 +334,10 @@ def _codex_token_refreshable_response(detail: str) -> bool:
 
 
 def _persist_codex_oauth_tokens(access_token: str, refresh_token: str | None = None) -> None:
-    """Best-effort persistence for refreshed Codex OAuth credentials."""
-    try:
-        from nullion.credential_store import load_encrypted_credentials, save_encrypted_credentials
+    """Save a renewed sign-in. The old refresh token no longer works, so a failure must be visible."""
+    from nullion.credential_store import _credentials_db_path, _merge_encrypted_row
 
-        creds = load_encrypted_credentials() or {}
+    def change(creds):
         provider = str(creds.get("provider") or "").strip().lower()
         current_api_key = creds.get("api_key")
         if (
@@ -326,9 +356,12 @@ def _persist_codex_oauth_tokens(access_token: str, refresh_token: str | None = N
             keys = {}
         keys["codex"] = access_token
         creds["keys"] = keys
-        save_encrypted_credentials(creds)
+        return creds
+
+    try:
+        _merge_encrypted_row(_credentials_db_path(), change)
     except Exception:
-        logger.debug("Could not persist refreshed Codex OAuth credentials", exc_info=True)
+        logger.exception("The renewed Codex sign-in could not be saved. After a restart, a new sign-in may be needed.")
 
 
 def _refresh_codex_oauth_with_recovery(
@@ -343,12 +376,22 @@ def _refresh_codex_oauth_with_recovery(
     so a stale environment variable cannot pin the runtime to an
     already-consumed credential.
     """
+    if _borrowed_codex_home():
+        refresh_tokens = ()
     own_refresh = any(isinstance(token, str) and token.strip() for token in refresh_tokens)
     expected_account_id = _extract_chatgpt_account_id(current_access_token) or None
     with _codex_refresh_guard():
         shared = _latest_usable_shared_codex_tokens(current_access_token, own_refresh=own_refresh)
         if shared is not None:
             return shared
+
+        # A refresh token usually works once. Without its row, the renewed one could not be saved.
+        try:
+            from nullion.credential_store import require_readable_credentials
+
+            require_readable_credentials()
+        except KeyStorageError as exc:
+            raise ModelClientConfigurationError(f"The Codex sign-in was not renewed. {exc}") from exc
 
         shared_sources = _shared_codex_token_sources(own_refresh=own_refresh)
         candidates = tuple(
@@ -421,6 +464,20 @@ def _codex_usage_limit(detail: str) -> ModelUsageLimitError | None:
         if type(value) in (int, float) and now <= start + value <= now + 366 * 86_400:
             return ModelUsageLimitError(start + value)
     return ModelUsageLimitError()
+
+
+def _used_allowance(headers) -> dict[str, float]:
+    """How much of the plan's limits is used, if the reply says so. Only these numbers are kept, for the timing record."""
+    used = {}
+    for limit in ("primary", "secondary"):
+        for field in ("used_percent", "window_minutes"):
+            try:
+                value = float(headers.get(f"x-codex-{limit}-{field.replace('_', '-')}"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                used[f"{limit}_{field}"] = value
+    return used
 
 
 def usage_limit_notice(resets_at: float | None) -> str:
@@ -600,6 +657,8 @@ class _PromptBinding:
 
 
 _prompt_context: ContextVar[_PromptBinding | None] = ContextVar("nullion_prompt", default=None)
+# How long a streamed answer may stay silent before the call counts as stuck. None leaves only the time of the whole call.
+_silence_limit: ContextVar[float | None] = ContextVar("nullion_model_silence", default=None)
 _profile_secret = os.urandom(32)
 
 
@@ -617,6 +676,16 @@ def model_prompt_context(principal, *, workspace=None, profile=None, completed_h
         yield
     finally:
         _prompt_context.reset(token)
+
+
+@contextmanager
+def model_silence_limit(seconds):
+    """End a call that sends nothing for this long, and let one that is still writing use its whole time."""
+    token = _silence_limit.set(seconds)
+    try:
+        yield
+    finally:
+        _silence_limit.reset(token)
 
 
 def _prompt_profile(provider, model, system, tools, *, account=None):
@@ -910,6 +979,13 @@ def _anthropic_uses_legacy_thinking(model: str) -> bool:
     return any(name in model.strip().lower() for name in _LEGACY_THINKING_MODELS)
 
 
+def _anthropic_default_max_tokens(model: str) -> int:
+    """Room for thinking and the answer together, within what the SDK sends without streaming."""
+    if "claude-3" in model.strip().lower():
+        return 4096
+    return 8192 if _anthropic_uses_legacy_thinking(model) else 16000
+
+
 def _anthropic_thinking_kwargs(effort: str | None, max_tokens: int, model: str = "") -> dict[str, Any]:
     effort = _normalize_reasoning_effort(effort)
     if effort is None:
@@ -950,9 +1026,6 @@ def parse_tool_arguments(arguments: Any) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ToolArgumentsDecodeError("expected_object", arguments)
     return parsed
-
-
-_parse_tool_arguments = parse_tool_arguments
 
 
 def _tool_use_block(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
@@ -1516,7 +1589,7 @@ class AnthropicMessagesModelClient(ModelHealthSource):
         *,
         messages,
         tools,
-        max_tokens: int = 4096,
+        max_tokens: int | None = None,
         system: str | None = None,
         timeout: float | None = None,
         text_delta_callback: Callable[[str], None] | None = None,
@@ -1526,7 +1599,8 @@ class AnthropicMessagesModelClient(ModelHealthSource):
         extracted_system, serialized_messages = self._serialize_messages(_model_history(messages))
         system_text = "\n\n".join(dict.fromkeys(text for text in (system, extracted_system) if text))
         final_max_tokens = self.max_tokens if max_tokens is None else max_tokens
-        effective_max_tokens = 4096 if not isinstance(final_max_tokens, int) else max(final_max_tokens, 0)
+        effective_max_tokens = (max(final_max_tokens, 0) if isinstance(final_max_tokens, int)
+                                else _anthropic_default_max_tokens(self.model))
         if effective_max_tokens and not _anthropic_uses_legacy_thinking(self.model):
             effective_max_tokens = max(effective_max_tokens, _REASONING_OUTPUT_FLOOR)
         kwargs: dict[str, Any] = {
@@ -1576,6 +1650,7 @@ class CodexResponsesModelClient(ModelHealthSource):
     """
 
     provider: ClassVar[str] = "codex"
+    ends_when_silent: ClassVar[bool] = True  # Follows model_silence_limit.
 
     api_key: str          # Codex OAuth JWT
     account_id: str       # chatgpt_account_id from the JWT
@@ -1623,6 +1698,96 @@ class CodexResponsesModelClient(ModelHealthSource):
         if refreshed.refresh_token:
             self.refresh_token = refreshed.refresh_token
         return True
+
+    def _renew_or_raise(self, resp, *, may_renew: bool) -> None:
+        """Return after renewing an expired sign-in, so the request can be sent again. Raise any other refusal."""
+        detail = " ".join(resp.read().decode("utf-8", errors="replace").split())
+        if (resp.status_code == 401 and may_renew and _codex_token_refreshable_response(detail)
+                and self._refresh_access_token_after_401()):
+            logger.info("Recovered Codex OAuth credentials after an authentication error; retrying request once")
+            return
+        if resp.status_code == 429 and (used_up := _codex_usage_limit(detail)):
+            raise used_up
+        if len(detail) > 500:
+            detail = detail[:497].rstrip() + "..."
+        error_type = CodexSignInError if resp.status_code == 401 else ModelClientConfigurationError
+        error = error_type(f"Codex Responses request failed with HTTP {resp.status_code}: {detail or resp.reason_phrase}")
+        error.status_code = resp.status_code
+        raise error
+
+    @measure_model_usage
+    def create_image(self, *, messages: list[dict[str, Any]], size: str | None = None, output_format: str = "png",
+                     timeout: float = 110.0) -> dict[str, Any]:
+        """Make one picture with the plan's own image tool. The chat model only passes the request on.
+
+        Nothing is sent twice, because every picture uses up part of the plan. Only an expired sign-in,
+        which OpenAI turns down before any work, is renewed and asked again.
+        """
+        if _httpx is None:  # pragma: no cover
+            raise ModelClientConfigurationError("httpx package is not installed")
+        tool = {"type": "image_generation", "output_format": output_format, **({"size": size} if size else {})}
+        body = {"model": self.model, "store": False, "stream": True, "tools": [tool],
+                "tool_choice": {"type": "image_generation"}, "input": self._to_input(messages),
+                "instructions": "Make exactly the picture the person describes, or the change they ask for."}
+        deadline = _time.monotonic() + timeout
+        for attempt in range(2):
+            client = self._http.get(lambda: _httpx.Client(timeout=timeout, limits=http_pool_limits()))
+            with client.stream("POST", self._ENDPOINT, json=body, headers=self._headers(),
+                               timeout=max(0.1, deadline - _time.monotonic())) as resp:
+                if resp.status_code >= 400:
+                    self._renew_or_raise(resp, may_renew=attempt == 0)
+                    continue
+                return self._read_image(_deadline_response_lines(resp, deadline))
+        raise ModelClientResponseError("empty_response")  # pragma: no cover - the second pass returns or raises
+
+    def _read_image(self, lines: Iterator[str]) -> dict[str, Any]:
+        image, texts, final = None, [], {}
+
+        def keep(item) -> None:
+            nonlocal image
+            if item.get("type") == "image_generation_call" and item.get("result"):
+                image = item["result"]
+            elif item.get("type") == "message":
+                texts.extend(part["text"] for part in item.get("content") or () if part.get("text"))
+
+        for line in lines:
+            if not line.startswith("data:") or (data := line[5:].strip()) == "[DONE]":
+                continue
+            try:
+                event = json.loads(data)
+            except ValueError:
+                continue
+            kind = event.get("type")
+            if kind == "response.output_item.done":
+                keep(event.get("item") or {})
+            elif kind == "error":
+                final = {"status": "failed", "error": event}
+            elif kind in {"response.completed", "response.incomplete", "response.failed", "response.cancelled"}:
+                final = {"status": kind.split(".", 1)[1], **(event.get("response") or {})}
+            if final:
+                break
+        if image is None and (output := final.get("output")):
+            # Some streams bring the finished items only with their last event. It repeats any sentence before it.
+            texts.clear()
+            for item in output:
+                keep(item)
+        completion = self._completion_metadata(final)
+        if image is None:
+            code = str(completion.get("error_code") or "")
+            if code == "usage_limit_reached":
+                raise ModelUsageLimitError()
+            error = final.get("error")
+            told = error.get("message") if isinstance(error, dict) else None
+            if reason := " ".join(" ".join(texts or [str(told or "")]).split())[:300]:
+                raise ModelClientConfigurationError(f"OpenAI made no picture: {reason}")
+            raise ModelClientResponseError(code or "no_image")
+        usage = completion.setdefault("usage", {})
+        drawn = ((final.get("tool_usage") or {}).get("image_gen") or {})
+        for key in ("input_tokens", "output_tokens", "total_tokens"):
+            # The picture's own tokens are reported apart from the chat model's.
+            if type(usage.get(key)) is int and type(drawn.get(key)) is int:
+                usage[key] += drawn[key]
+        return {"image": base64.b64decode(image), "completion": completion}
 
     @staticmethod
     def _to_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1873,6 +2038,11 @@ class CodexResponsesModelClient(ModelHealthSource):
             return remaining
 
         received_output = False
+        silence = _silence_limit.get()
+
+        def read_timeout():
+            remaining = remaining_budget()
+            return remaining if silence is None else _httpx.Timeout(remaining, read=min(silence, remaining))
 
         def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
             nonlocal received_output
@@ -1893,36 +2063,23 @@ class CodexResponsesModelClient(ModelHealthSource):
                 if key:
                     headers["session-id"] = key
                     payload = {**payload, "prompt_cache_key": key}
-                with client.stream("POST", self._ENDPOINT, json=payload, headers=headers, timeout=remaining_budget()) as resp:
+                with client.stream("POST", self._ENDPOINT, json=payload, headers=headers, timeout=read_timeout()) as resp:
                     bound = _prompt_context.get()
                     if bound and bound.profile is not None:
                         length = getattr(getattr(resp, "request", None), "headers", {}).get("content-length")
                         if isinstance(length, str) and length.isdecimal():
                             bound.profile["payload_bytes"] = int(length)
+                        if used := _used_allowance(getattr(resp, "headers", {})):
+                            bound.profile["allowance"] = used
                     if resp.status_code >= 400:
-                        detail = resp.read().decode("utf-8", errors="replace")
-                        detail = " ".join(detail.split())
-                        if (
-                            resp.status_code == 401
-                            and attempt == 0
-                            and _codex_token_refreshable_response(detail)
-                            and self._refresh_access_token_after_401()
-                        ):
-                            logger.info("Recovered Codex OAuth credentials after an authentication error; retrying request once")
-                            continue
-                        if resp.status_code == 429 and (used_up := _codex_usage_limit(detail)):
-                            raise used_up
-                        if len(detail) > 500:
-                            detail = detail[:497].rstrip() + "..."
-                        error_type = CodexSignInError if resp.status_code == 401 else ModelClientConfigurationError
-                        error = error_type(
-                            f"Codex Responses request failed with HTTP {resp.status_code}: {detail or resp.reason_phrase}"
-                        )
-                        error.status_code = resp.status_code
-                        raise error
+                        self._renew_or_raise(resp, may_renew=attempt == 0)
+                        continue
                     resp.raise_for_status()
+                    last_event = _time.monotonic()
                     for raw_line in _deadline_response_lines(resp, request_deadline):
                         line = raw_line.strip() if isinstance(raw_line, str) else raw_line.decode().strip()
+                        if silence is not None and _time.monotonic() - last_event >= silence:
+                            raise ModelClientTimeoutError("Codex Responses request sent nothing for too long.")
                         if not line.startswith("data:"):
                             continue
                         data_str = line[5:].lstrip()
@@ -1934,6 +2091,8 @@ class CodexResponsesModelClient(ModelHealthSource):
                             continue
 
                         etype = ev.get("type", "")
+                        if etype.startswith("response."):
+                            last_event = _time.monotonic()  # A sign that the connection is open is no progress.
                         if (first_output_ms is None and etype in {
                                 "response.output_text.delta", "response.function_call_arguments.delta",
                         } and isinstance(ev.get("delta"), str) and ev["delta"]):
@@ -2054,8 +2213,11 @@ class CodexResponsesModelClient(ModelHealthSource):
 
         transient = _httpx_transient_exception_types()
 
+        def went_silent(exc):
+            return silence is not None and isinstance(exc, _httpx.ReadTimeout)
+
         def retry_before_output(exc):
-            return (isinstance(exc, transient) and not received_output
+            return (isinstance(exc, transient) and not received_output and not went_silent(exc)
                     and _time.monotonic() < request_deadline)
 
         def send(request):
@@ -2071,6 +2233,8 @@ class CodexResponsesModelClient(ModelHealthSource):
                 # Tenacity will not start another attempt after the deadline.
                 # Keep an exhausted deadline distinct from a transport failure.
                 remaining_budget()
+                if went_silent(exc):
+                    raise ModelClientTimeoutError("Codex Responses request sent nothing for too long.") from exc
                 raise ModelClientConfigurationError(
                     "Codex Responses request failed while waiting for model response."
                 ) from exc
@@ -2120,6 +2284,15 @@ def build_model_client_from_settings(
         codex_token = "" if raw_codex_token.startswith("sk-") else raw_codex_token
         refresh_token = getattr(model_cfg, "codex_refresh_token", None) if model_cfg is not None else None
         refresh_token = refresh_token.strip() if isinstance(refresh_token, str) else ""
+        if home := _borrowed_codex_home():
+            # A sign-in or key of this install is never used beside the borrowed one.
+            borrowed = _load_borrowed_codex_tokens(home)
+            raw_codex_token = codex_token = borrowed.access_token if borrowed else ""
+            refresh_token = ""
+            if not borrowed:
+                raise ModelClientConfigurationError(
+                    "This Nullion uses the ChatGPT sign-in of another Nullion, which has none it can read. "
+                    "Sign in again in the other Nullion.")
         if raw_codex_token.startswith("sk-") and not refresh_token:
             raise ModelClientConfigurationError(
                 "Codex OAuth is selected, but no Codex OAuth access or refresh token is configured. "
@@ -2160,7 +2333,7 @@ def build_model_client_from_settings(
                     )
 
                     _creds = _read_credentials_json() or {}
-                    if _creds.get("provider") == "codex":
+                    if _creds.get("provider") == "codex" and not _borrowed_codex_home():
                         _creds["api_key"] = codex_token
                         if refreshed.refresh_token:
                             _creds["refresh_token"] = refreshed.refresh_token
@@ -2236,6 +2409,8 @@ def build_model_client_from_settings(
                 reasoning_effort=getattr(model_cfg, "reasoning_effort", None),
             )
 
+    if provider == "custom" and not (isinstance(api_key, str) and api_key.strip()):
+        api_key = "local"  # A self-hosted endpoint often needs no key, but the SDK asks for one.
     if isinstance(api_key, str) and api_key.strip():
         api_key = api_key.strip()
 
@@ -2274,6 +2449,13 @@ def build_model_client_from_settings(
             reasoning_effort=getattr(model_cfg, "reasoning_effort", None),
         )
 
+    if provider is None:
+        from nullion.credential_store import require_readable_credentials
+
+        try:
+            require_readable_credentials()
+        except KeyStorageError as exc:
+            raise ModelClientConfigurationError(str(exc)) from exc
     raise ModelClientConfigurationError(
         "No LLM provider configured. Run `nullion-auth` to set one up."
     )

@@ -1,13 +1,4 @@
-"""Builder observer — extracts structured signals from completed turns.
-
-Every time a turn completes, the observer runs in the background, extracts
-a TurnSignal from what just happened, and appends it to a rolling window.
-The Pattern Detector then reads this window to find repeating workflows.
-
-This is the data collection layer for Builder's self-improvement loop:
-
-    Turn → Observer → TurnSignal → Pattern Detector → Skill Inducer
-"""
+"""A compact, structured record of one completed turn, for background learning."""
 
 from __future__ import annotations
 
@@ -53,19 +44,6 @@ class TurnSignal:
     conversation_id: str
 
 
-@dataclass(slots=True)
-class PatternSignal:
-    """A detected pattern — N turns that share the same tool sequence."""
-    pattern_id: str
-    tool_sequence: tuple[str, ...]    # canonical tool names in order
-    category: TaskCategory
-    occurrence_count: int             # how many times seen
-    first_seen_at: datetime
-    last_seen_at: datetime
-    example_user_messages: tuple[str, ...]   # up to 3 representative prompts
-    confidence: float                 # 0-1, grows with occurrences
-
-
 _TOOL_CATEGORY_MAP: dict[str, TaskCategory] = {
     "web_fetch": TaskCategory.FETCH,
     "fetch_url": TaskCategory.FETCH,
@@ -98,15 +76,6 @@ def _category_for_tools(tool_names: Sequence[str]) -> TaskCategory:
     return TaskCategory.MIXED
 
 
-def _canonical_tool_sequence(tool_names: Sequence[str]) -> tuple[str, ...]:
-    """Deduplicate consecutive identical tools (e.g. fetch, fetch → fetch) for pattern matching."""
-    seen: list[str] = []
-    for name in tool_names:
-        if not seen or seen[-1] != name:
-            seen.append(name)
-    return tuple(seen)
-
-
 def extract_turn_signal(
     *,
     signal_id: str,
@@ -134,54 +103,9 @@ def extract_turn_signal(
     )
 
 
-def detect_patterns(
-    signals: Sequence[TurnSignal],
-    *,
-    min_occurrences: int = 2,
-    window: int = 50,
-) -> list[PatternSignal]:
-    """Scan the most recent `window` signals and find repeated tool sequences."""
-    recent = list(signals)[-window:]
-    tool_turns = [s for s in recent if s.tool_count > 0 and s.outcome is TurnOutcome.SUCCESS]
-
-    # Group by canonical tool sequence
-    groups: dict[tuple[str, ...], list[TurnSignal]] = {}
-    for signal in tool_turns:
-        key = _canonical_tool_sequence(signal.tool_names)
-        if not key or len(set(key)) < 2:
-            continue
-        groups.setdefault(key, []).append(signal)
-
-    patterns: list[PatternSignal] = []
-    for tool_seq, group in groups.items():
-        if len(group) < min_occurrences:
-            continue
-        sorted_group = sorted(group, key=lambda s: s.recorded_at)
-        example_messages = tuple(
-            s.user_message for s in sorted_group[-3:]
-        )
-        # Confidence: starts at 0.5 at 2 occurrences, approaches 1.0 asymptotically
-        raw_confidence = 1.0 - (1.0 / (len(group) * 0.8))
-        confidence = min(0.95, max(0.5, raw_confidence))
-        patterns.append(PatternSignal(
-            pattern_id=f"pattern-{'_'.join(tool_seq[:3])}",
-            tool_sequence=tool_seq,
-            category=_category_for_tools(tool_seq),
-            occurrence_count=len(group),
-            first_seen_at=sorted_group[0].recorded_at,
-            last_seen_at=sorted_group[-1].recorded_at,
-            example_user_messages=example_messages,
-            confidence=confidence,
-        ))
-
-    return sorted(patterns, key=lambda p: p.confidence, reverse=True)
-
-
 __all__ = [
-    "PatternSignal",
     "TaskCategory",
     "TurnOutcome",
     "TurnSignal",
-    "detect_patterns",
     "extract_turn_signal",
 ]

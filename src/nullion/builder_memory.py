@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -79,6 +80,7 @@ MAX_MEMORY_VALUE_CHARS = 240
 MIN_MEMORY_CONFIDENCE = 0.62
 MAX_VOLATILE_DIGIT_RUN = 9
 MIN_VOLATILE_HEX_TOKEN = 8
+_STRAIGHT_QUOTES = str.maketrans("\u2018\u2019\u201a\u201c\u201d\u201e\u00ab\u00bb", "'''\"\"\"\"\"")
 
 _VOLATILE_MEMORY_KEY_PARTS = frozenset(
     {
@@ -275,8 +277,13 @@ Rules:
 - Each value must be 240 characters or less.
 - Use kind "preference", "fact", or "environment_fact".
 - Use durable_memory for lasting preferences, including consent and safety preferences.
-- Set applies_to to "this_request" for how to handle the current request only, such as a limit on what to send, change,
-  book or delete while doing it. A lasting preference needs the user to state it for later requests too.
+- applies_to is "later_requests" only when the user clearly means it beyond this request. It is "this_request" for the
+  request itself and how to handle it, such as what to look for, how to answer, or a limit on what to send, change, book
+  or delete while doing it. Lasting facts about the user, such as a home, family, an allergy or something they own, are
+  "later_requests" even when mentioned in passing. When in doubt about a rule, use "this_request". It is not saved.
+- Every entry except worked_page needs source_quote, copied exactly from the user message. Never save a preference or
+  fact that only the assistant, a tool or a page stated.
+- What a scheduled job, reminder or tracker does is kept with that job. Do not save it.
 - Use temporary_memory for context stated by the user that has future value for a limited period.
   Use kind fact when useful for up to a week, such as a selected document, an upcoming deadline, or a decision for this week.
   Use kind environment_fact when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
@@ -323,8 +330,13 @@ Rules:
 - A saved fact with kept_until ends on that day. When the user corrects it for the same period, use temporary_memory with
   the same key. Otherwise use durable_memory.
 - Use durable_memory for lasting preferences, including consent and safety preferences.
-- Set applies_to to "this_request" for how to handle the current request only, such as a limit on what to send, change,
-  book or delete while doing it. A lasting preference needs the user to state it for later requests too.
+- applies_to is "later_requests" only when the user clearly means it beyond this request. It is "this_request" for the
+  request itself and how to handle it, such as what to look for, how to answer, or a limit on what to send, change, book
+  or delete while doing it. Lasting facts about the user, such as a home, family, an allergy or something they own, are
+  "later_requests" even when mentioned in passing. When in doubt about a rule, use "this_request". It is not saved.
+- Every entry except worked_page needs source_quote, copied exactly from the user message. Never save a preference or
+  fact that only the assistant, a tool or a page stated.
+- What a scheduled job, reminder or tracker does is kept with that job. Do not save it.
 - Use temporary_memory for context stated by the user that has future value for a limited period.
   Use kind fact when useful for up to a week, such as a selected document, an upcoming deadline, or a decision for this week.
   Use kind environment_fact when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
@@ -1160,14 +1172,13 @@ def _parse_turn_memory_entries(
             kind = UserMemoryKind.FACT
         content_type = str(item.get("content_type") or "").strip().lower()
         # A page that worked for this request is saved because it helps later ones.
-        if str(item.get("applies_to") or "").strip().lower() == "this_request" and content_type != "worked_page":
+        if content_type != "worked_page" and str(item.get("applies_to") or "").strip().lower() != "later_requests":
             continue
         grounded = ""
         if content_type == "temporary_memory":
-            quote = " ".join(str(item.get("source_quote") or "").split())
+            quote = _quote_from_message(item.get("source_quote"), user_message)
             if (
-                kind is UserMemoryKind.PREFERENCE or not quote or not re.search(r"\w", quote)
-                or quote not in " ".join(user_message.split()) or value not in quote
+                kind is UserMemoryKind.PREFERENCE or not re.search(r"\w", quote) or _plain_quotes(value) not in quote
                 or _SECRET_OR_TOKEN_RE.search(f"{key} {quote}")
             ):
                 continue
@@ -1181,12 +1192,12 @@ def _parse_turn_memory_entries(
         elif content_type not in {"", "durable_memory"}:
             continue
         else:
-            quote = " ".join(str(item.get("source_quote") or "").split())
-            said = (len(quote) >= 8 and quote in " ".join(user_message.split())
-                    and not _SECRET_OR_TOKEN_RE.search(f"{key} {value} {quote}")
-                    and _is_structurally_durable_memory(key, quote, stated=True))
-            stated = said and _value_comes_from_quote(value, quote)
-            if stated and _is_structurally_durable_memory(key, value, stated=True):
+            # Only the user's own words can become a lasting fact or rule.
+            quote = _quote_from_message(item.get("source_quote"), user_message)
+            if (len(quote) < (6 if quote.isascii() else 4) or _SECRET_OR_TOKEN_RE.search(f"{key} {value} {quote}")
+                    or not _is_structurally_durable_memory(key, quote, stated=True)):
+                continue
+            if _value_comes_from_quote(value, quote) and _is_structurally_durable_memory(key, value, stated=True):
                 grounded = STATED_SOURCE
             elif not _is_structurally_durable_memory(key, value):
                 continue
@@ -1197,7 +1208,7 @@ def _parse_turn_memory_entries(
             entry["temporary"] = True
         if grounded:
             entry["source"] = grounded
-        if content_type == "temporary_memory" or content_type in {"", "durable_memory"} and said:
+        if content_type != "worked_page":
             entry["quote"] = quote
         if search_words := _clean_search_words(item.get("search_words"), value):
             entry["search_words"] = search_words
@@ -1207,6 +1218,18 @@ def _parse_turn_memory_entries(
         if len(normalized) >= policy.total_limit:
             break
     return normalized
+
+
+def _quote_from_message(quote: object, user_message: str) -> str:
+    """The user's exact words the model points to, or nothing when the user did not write them."""
+    words = _plain_quotes(str(quote or ""))
+    found = re.search(re.escape(words), _plain_quotes(user_message), re.IGNORECASE) if words else None
+    return found.group() if found else ""
+
+
+def _plain_quotes(text: str) -> str:
+    # An accent can be saved as one character or as two. NFC makes them the same.
+    return " ".join(unicodedata.normalize("NFC", text).translate(_STRAIGHT_QUOTES).split())
 
 
 def _value_comes_from_quote(value: str, quote: str) -> bool:
@@ -1302,10 +1325,6 @@ def _normalize_memory_key(value: str) -> str:
     from nullion.memory import _slug_key
 
     return _slug_key(value)
-
-
-def _dt_for_payload(value: datetime | None) -> str:
-    return value.isoformat() if value is not None else ""
 
 
 def _trim_text(value: str, limit: int) -> str:

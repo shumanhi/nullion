@@ -72,10 +72,11 @@ def test_telegram_plain_turns_persist_without_full_snapshot_even_under_lock(tmp_
     turn_ids={turn['turn_id'] for turn in turns}
     assert turn_ids <= restored.conversation_turns.keys()
     assert restored.get_conversation_head('telegram:77')['active_turn_id'] == turns[-1]['turn_id']
-    assert {row.payload['turn_id'] for row in restored.events
-            if row.event_type=='conversation.message_received'} == turn_ids
-    assert {row.details['turn_id'] for row in restored.audit_records
-            if row.action=='conversation.turn_recorded'} == turn_ids
+    from nullion.saved_history import saved_events
+    from tests.saved_records import saved_audit_records
+    assert {row.payload['turn_id'] for row in saved_events(restored, 'conversation.message_received')} == turn_ids
+    assert {row['details']['turn_id'] for row in saved_audit_records(runtime.checkpoint_path)
+            if row['action']=='conversation.turn_recorded'} == turn_ids
     assert wire.texts == ['確認しました。']*3
     assert len(restored.list_conversation_ingress_ids('telegram:77'))==3
     record_property('mean_complete_handler_seconds',sum(samples)/len(samples))

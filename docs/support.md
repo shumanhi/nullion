@@ -105,10 +105,11 @@ If you use your ChatGPT account, choose **Codex (OAuth)** as the provider:
 
 ### An answer stopped early
 
-A question has a limit for model calls, tokens and model time. At the limit,
-Nullion answers with what it found and asks whether to continue or stop. Choose
-`1` to continue with one more portion, or `2` to stop. A narrower question often
-needs no second portion. See
+A question has a limit for model calls, tokens and model time. Nullion goes on by
+itself while it makes progress, up to twice that limit. Then it answers with what it
+found and names what is missing, for example "Found: 14/24". Ask about the missing
+part in a new message, or ask a narrower question. If Nullion has nothing useful to
+show, it asks whether to continue (`1`) or stop (`2`). See
 [Limits for one question](configuration.md#limits-for-one-question).
 
 ### Nullion remembers something wrong
@@ -290,6 +291,20 @@ NULLION_PROVIDER_BINDINGS=search_plugin=perplexity_search_provider
 NULLION_PERPLEXITY_API_KEY=...
 ```
 
+### A search engine turns Nullion away
+
+Nullion lets that engine rest for 15 minutes and uses the next one: your browser's
+own engine, Google, Bing, then DuckDuckGo. With a search API key, Nullion asks
+that service instead. To use other engines, see `NULLION_BROWSER_SEARCH_ENGINES` in
+[Configuration](configuration.md#capabilities-and-visibility).
+
+### Nullion can't read an attached file
+
+Nullion reads text files, PDFs, Word (`.docx`), PowerPoint (`.pptx`) and Excel
+(`.xlsx`, `.xlsm`) files. Save older formats such as `.doc`, `.ppt` or `.xls` in the
+newer format first. Pictures, audio and video need a suitable model or local tool, see
+[Plugins](plugins.md#configure-plugins).
+
 ### Email or calendar is unavailable
 
 Email and calendar are preview capabilities. They require all of:
@@ -381,7 +396,9 @@ required. See [Live tracking](live-tracking.md).
 Check whether it expired, was stopped, or paused because the source could not
 be read. No-match observations are successful checks; an unreadable or missing
 field is unknown. Verify the website login, page, permissions and model access
-(if semantic evaluation is used) before resuming. Resume cannot extend an
+(if semantic evaluation is used) before resuming. A tracker that can read its source
+but can't tell whether your condition is met doesn't pause. It checks less often and
+tells you once. Resume cannot extend an
 expired deadline. The Web service must be running even for Telegram alerts.
 
 ### Checks are late or queued
@@ -521,8 +538,9 @@ saved task's permitted data alternatives and current execution clock. Historical
 task context does not establish current obligations. Do not rewrite a user's
 saved task or its date rule without authorization.
 
-When a scheduled run exhausts its execution budget with known work remaining,
-Doctor offers numbered choices for more budget or denial. Approving continues
+When a scheduled run reaches its limit with work remaining, it sends what it found
+and names what it could not check. Only if nothing could be delivered does Doctor
+offer numbered choices for more budget or denial. Approving continues
 the saved run in the background, including its evidence, prepared files and
 successful action receipts. It does not restart the lookup or change the recurring
 schedule. A newer run or a changed task, workspace, or destination supersedes the

@@ -183,9 +183,13 @@ def run_chat_startup_warmup(
         """The language data that the first public search would otherwise wait for, in small parts."""
         from nullion.research_dates import listing_schedule, load_date_languages, parse_research_date
 
+        from nullion.stated_values import stated_fields
+
         yield from load_date_languages()
         today = datetime.now(UTC).date().isoformat()
         parse_research_date(today)
+        yield
+        stated_fields("4 de marzo", {})
         yield
         listing_schedule(f"{today} 19:30\nResearch", "Research")
         yield

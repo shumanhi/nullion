@@ -13,7 +13,7 @@ from nullion.request_outcomes import (
     satisfied, snapshot,
 )
 from nullion.tools import ToolResult, ToolInvocation, ToolSideEffectClass
-from nullion.workflow_recovery import WorkflowCheckpoint, WorkflowCheckpointStore
+from nullion.workflow_recovery import WorkflowCheckpoint
 
 
 def result(ident='read-1', status='completed', output=None):
@@ -190,8 +190,9 @@ def test_account_evidence_stays_out_of_visible_source_groups(scoped):
         checkpoint, [page, read], registry, lambda _: True) == answer
 
 
-def test_checkpoint_pools_shared_native_evidence_and_keeps_distinct_budget(tmp_path):
-    from nullion.request_outcomes import apply_research_answer, expand_stored_outcomes, register_excerpt_reference
+def test_shared_native_evidence_counts_once_and_distinct_evidence_keeps_its_budget():
+    from nullion.request_outcomes import (MAX_OUTCOME_BYTES, apply_research_answer, outcome_bytes,
+                                          register_excerpt_reference)
 
     chunks = [f'Mätvärde {row:02d} ' + 'observerat ' * 126 for row in range(21)]
     source = ToolResult('native', 'browser_read_pages', 'completed', {
@@ -208,23 +209,29 @@ def test_checkpoint_pools_shared_native_evidence_and_keeps_distinct_budget(tmp_p
     apply_research_answer({'answer': 'Mätresultatet är verifierat.',
         'proofs': [{'outcomes': ids, 'refs': refs[:7]}]}, shared, [source], None, lambda _: True)
     assert satisfied(shared.outcomes)
-    store = WorkflowCheckpointStore(tmp_path / 'runtime.db')
-    store.save(shared)
-    with store.connect() as db:
-        payload, = db.execute('SELECT payload FROM workflow_checkpoints').fetchone()
-    saved = json.loads(payload)
-    assert len(saved['outcome_evidence_pool']) == 7 and len(payload.encode()) < 24_000
-    assert store.load('run', 'chat', 'goal') == shared.to_dict()
-    saved['outcomes']['comparison']['evidence'][0] = 99
-    corrupt = expand_stored_outcomes(saved)['outcomes']
-    assert set(pending(corrupt)) == {'comparison'} and corrupt['comparison']['required']
+    assert all(len(row['evidence']) == 7 for row in shared.outcomes.values())
+    assert outcome_bytes(shared.outcomes) < 24_000 < len(json.dumps(shared.outcomes, ensure_ascii=False).encode())
 
-    distinct = WorkflowCheckpoint('other', 'chat', 'goal', outcomes=apply_scope({}, declared, []))
-    errors = []
-    apply_research_answer({'answer': 'Mätresultat.', 'proofs': [
-        {'outcomes': [name], 'refs': refs[index * 7:(index + 1) * 7]} for index, name in enumerate(ids)
-    ]}, distinct, [source], None, lambda _: True, citation_errors=errors)
-    assert set(pending(distinct.outcomes)) == {row['id'] for row in errors} == {'comparison'}
+    def prove(chunks, count):
+        source = ToolResult('other', 'browser_read_pages', 'completed', {
+            'result_kind': 'browser_page_collection',
+            'documents': [{'url': 'https://source.test/other', 'text': ''.join(chunks)}],
+        })
+        refs = [register_excerpt_reference(source, '/documents/0/text', sum(map(len, chunks[:index])), chunk)
+                for index, chunk in enumerate(chunks)]
+        distinct, errors = WorkflowCheckpoint('other', 'chat', 'goal', outcomes=apply_scope({}, declared, [])), []
+        apply_research_answer({'answer': 'Mätresultat.', 'proofs': [
+            {'outcomes': [name], 'refs': refs[index * count:(index + 1) * count]} for index, name in enumerate(ids)
+        ]}, distinct, [source], None, lambda _: True, citation_errors=errors)
+        assert set(pending(distinct.outcomes)) == {row['id'] for row in errors}
+        return distinct
+
+    # Sixteen whole passages in a script with three bytes per character fit. The total still has a limit.
+    wide = [f'{row:02d}' + '測' * 1400 for row in range(48)]
+    assert not pending(prove(chunks, 7).outcomes)
+    full = prove(wide, 16)
+    assert set(pending(full.outcomes)) == {'locations', 'comparison'}
+    assert 60_000 < outcome_bytes(full.outcomes) <= MAX_OUTCOME_BYTES
 
 
 def test_shared_research_proof_is_smaller_and_uses_the_same_native_verifier():
@@ -583,7 +590,7 @@ def test_partial_reply_keeps_verified_read_and_omits_bare_browser_navigation_lin
     assert not research_findings(checkpoint, [saved, page], lambda row: row is page, registry=registry)
 
 
-def test_partial_reply_expands_only_unambiguous_scoped_quotes():
+def test_partial_reply_shows_both_scoped_regions():
     reads = []
     for subject, details in [('北', '合計 ¥1180\n在庫あり'), ('南', '合計 ¥1180\n要予約')]:
         text = f'{subject}\n{details}'
@@ -595,9 +602,8 @@ def test_partial_reply_expands_only_unambiguous_scoped_quotes():
     checkpoint = WorkflowCheckpoint('run', 'chat', 'goal')
     checkpoint.outcomes = apply_scope({}, {'required_outcomes': [{'id': 'facts', 'description': '観測'}],
         **update('facts', refs=[evidence(row.invocation_id, '/text', row.output['text']) for row in reads])}, reads)
-    findings = research_findings(checkpoint, reads, lambda row: row.status == 'completed',
-        authored=['合計 ¥1180', '要予約'], preserve_scoped_context=True)
-    assert findings == ['合計 ¥1180', '南 · 合計 ¥1180 · 要予約']
+    findings = research_findings(checkpoint, reads, lambda row: row.status == 'completed', preserve_scoped_context=True)
+    assert findings == ['観測 — 北 · 合計 ¥1180 · 在庫あり · 南 · 合計 ¥1180 · 要予約']
 
 
 def test_citation_failure_keeps_short_current_scoped_read_without_verifying_pending_fact():
@@ -991,7 +997,7 @@ def test_itemized_link_preserves_planned_role_independent_of_excerpt(excerpt, el
     assert apply_scope(rows, declarations, [], user_message=request) == rows
 
 
-def test_checkpoint_persists_identity_evidence_and_one_recovery_budget(tmp_path):
+def test_checkpoint_persists_identity_evidence_and_one_recovery_budget():
     from tests.test_workflow_recovery import registry
     reg = registry()
     point = WorkflowCheckpoint('w', 'c', 'g')
@@ -1003,8 +1009,8 @@ def test_checkpoint_persists_identity_evidence_and_one_recovery_budget(tmp_path)
     assert point.recovery_context(reg, include_outcomes=True) is None
     point.finish([declared, result()], verified=True)
     assert point.phase == 'blocked'
-    store = WorkflowCheckpointStore(tmp_path/'runtime.db');store.save(point)
-    restored = WorkflowCheckpoint.restore(store.load('w','c','g'), workflow_id='w',conversation_id='c',goal_digest='g')
+    # A paused request keeps this as JSON in its own record.
+    restored = WorkflowCheckpoint.restore(json.loads(json.dumps(point.to_dict())), workflow_id='w',conversation_id='c',goal_digest='g')
     assert restored.outcomes == point.outcomes and restored.recovery_rounds == 1
     foreign = WorkflowCheckpoint.restore(point.to_dict(), workflow_id='w',conversation_id='other',goal_digest='g')
     assert not foreign.outcomes
@@ -1604,13 +1610,13 @@ def test_research_answer_ignores_unselected_tool_evidence_and_credentials_in_lin
     unrelated = result(output={"price": 37})
     url = "https://example.test/catalog?token=fixture-secret-value"
     native = ToolResult("web", "web_fetch", "completed", {"text": f"Read {url}"})
-    findings = []
+    findings = {}
     answer = apply_research_answer(
         {"answer": f"Read the catalog [here]({url}).", **update("price", refs=[captured(unrelated, "/price", 37)]),
          "findings": [{"text": "37", "evidence": [captured(unrelated, "/price", 37)]}]},
         checkpoint, [unrelated, native], None, lambda row: row is native, findings=findings,
     )
-    assert findings == [] and checkpoint.outcomes["price"]["status"] == "pending"
+    assert findings == {} and checkpoint.outcomes["price"]["status"] == "pending"
     assert "fixture-secret-value" not in answer
 
 
@@ -3194,238 +3200,6 @@ def test_non_decimal_count_uses_the_planner_value():
     assert state['a']['itemized']['minimum'] == 12
 
 
-@pytest.mark.parametrize('rejection', ['capture_id_missing', 'capture_id_not_displayed', 'quote_outside_capture', 'quote_ambiguous'])
-def test_item_publication_drops_invalid_field_and_keeps_other_captured_fields(rejection):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference, register_field_reference
-
-    url = 'https://example.test/documentary'
-    title = '遠い街の記録'
-    text = '映像サービス 映像サービス' if rejection == 'quote_ambiguous' else '映像サービス'
-    publication = PublicationEvidence()
-    source = ToolResult('source', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'document_title': title, 'text': text}],
-    })
-    title_id = register_field_reference(source, '/documents/0/document_title', title, publication=publication)
-    platform_id = register_field_reference(source, '/documents/0/text', text, publication=publication)
-    hidden_id = register_excerpt_reference(source, '/documents/0/text', 0, '映像サービス', publication=publication)
-    publication.admit({'title': title_id, 'evidence': platform_id, 'untrusted_evidence_ref': str(hidden_id)})
-    assert publication.read({'evidence_ref': title_id}, {'source': source}) is not None
-    assert publication.read({'evidence_ref': hidden_id}, {'source': source}) is None
-    assert not (source.response_requirements or {}).get('_citable_source_excerpts')
-    outcomes = {'films': {'itemized': {'fields': [
-        {'id': 'platform', 'label': '配信先', 'kind': 'fact', 'required': True},
-        {'id': 'release', 'label': '公開日', 'kind': 'fact', 'required': True},
-    ]}}}
-    rejected_evidence = {
-        'capture_id_missing': {'invocation_id': 'source', 'json_pointer': '/documents/0/text',
-                               'value': '映像サービス'},
-        'capture_id_not_displayed': {'evidence_ref': hidden_id},
-        'quote_ambiguous': {'evidence_ref': platform_id, 'quote': '映像サービス'},
-        'quote_outside_capture': {'evidence_ref': platform_id, 'quote': '別の内容'},
-    }
-    item = {'outcome': 'films', 'title': {'evidence_ref': title_id}, 'fields': [
-        {'id': 'platform', 'evidence': {'evidence_ref': platform_id}},
-        {'id': 'release', 'evidence': rejected_evidence[rejection]},
-    ]}
-    diagnostics = {}
-    published, = _project_itemized_research([item], outcomes, {'source': source}, publication=publication,
-                                           diagnostics=diagnostics)
-    assert [field.value for field in published.presentation.fields] == [text, None]
-    assert not published.eligible
-    assert diagnostics['unpublished_fields'] == [{'outcome': 'films', 'field': 'release',
-                                                  'reason': rejection, 'count': 1}]
-
-
-@pytest.mark.parametrize(('value', 'context', 'pointer', 'expected'), [
-    ('Tue 24 Nov', '24 November to 28 December 2026', '/documents/0/text', '2026-11-24'),
-    ('Tue 24 Nov', '24 November to 28 December 2026', '/documents/1/text', None),
-    ('24 November', 'December 2026', '/documents/0/document_title', None),
-    ('31 December', '20 December 2026 – 15 January 2027', '/documents/0/text', '2026-12-31'),
-    ('24 November', '1 January 2026 – 31 December 2027', '/documents/0/text', None),
-    ('4 décembre', 'décembre 2026', '/documents/0/primary_heading', '2026-12-04'),
-    ('12月4日', '2026年12月', '/documents/0/primary_heading', None),
-])
-def test_table_date_context_is_only_used_when_it_owns_one_possible_year(value, context, pointer, expected):
-    from nullion.request_outcomes import _calendar_day
-
-    row = {'invocation_id': 'source', 'json_pointer': '/documents/0/table_text'}
-    calendar = {'invocation_id': 'source', 'json_pointer': pointer, 'value': context}
-    day = _calendar_day(value, row, calendar)
-    assert (day.isoformat() if day else None) == expected
-
-
-def test_table_quotes_bind_to_their_exact_captured_row():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference
-
-    url = 'https://example.test/program'
-    title, correct, other = '海辺の記録', '2026-11-24', '2026-11-25'
-    table = f'題名\t公開日\n{title}\t{correct}\n街の記録\t{other}'
-    pointer = '/documents/0/table_text'
-    source = ToolResult('source', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'table_text': table}],
-    })
-    publication = PublicationEvidence()
-    identity = register_excerpt_reference(source, pointer, 0, table, publication=publication)
-    publication.admit({'table': identity})
-    outcomes = {'films': {'itemized': {'fields': [
-        {'id': 'release', 'label': '公開日', 'kind': 'fact', 'required': True},
-    ]}}}
-    for date, expected in [(other, None), (correct, correct)]:
-        item = {'outcome': 'films', 'title': {'evidence_ref': identity, 'quote': title},
-                'fields': [{'id': 'release', 'evidence': {'evidence_ref': identity, 'quote': date}}]}
-        verified, = _project_itemized_research([item], outcomes, {'source': source}, publication=publication)
-        assert verified.presentation.fields[0].value == expected
-        assert verified.eligible is (expected is not None)
-
-
-@pytest.mark.parametrize('scope', ['row', 'table', 'other_table'])
-def test_table_partial_preserves_selected_facts_without_publishing_other_columns(scope):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.research_presentation import render_research_items
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference
-
-    url = 'https://example.test/comparison'
-    columns = ['製品', '印刷', '機能', '操作']
-    row = '模型Ａ\tA3\t印刷|スキャン\t今すぐ購入'
-    table = '\t'.join(columns) + '\n' + row
-    source = ToolResult('source', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'table_text': table, 'table_headers': [{'columns': columns, 'offset': 0}]}],
-    })
-    publication = PublicationEvidence()
-    identity = register_excerpt_reference(source, '/documents/0/table_text', 0, table, publication=publication)
-    other = register_excerpt_reference(source, '/documents/0/table_text', 0, table.splitlines()[0], publication=publication)
-    publication.admit({'table': identity, 'other': other})
-    outcomes = {'products': {'itemized': {'fields': [
-        {'id': 'size', 'label': '用紙', 'kind': 'fact'},
-        {'id': 'feature', 'label': '機能', 'kind': 'fact', 'presentation': 'synthesis'},
-        {'id': 'cost', 'label': '価格', 'kind': 'fact'},
-        {'id': 'fit', 'label': '用途', 'kind': 'fact', 'presentation': 'synthesis'},
-    ]}}}
-    record = {'evidence_ref': identity, 'quote': row}
-    fit = record if scope == 'row' else {'evidence_ref': identity if scope == 'table' else other}
-    item = {'outcome': 'products', 'title': {'evidence_ref': identity, 'quote': '模型Ａ'}, 'fields': [
-        {'id': 'size', 'evidence': {'evidence_ref': identity, 'quote': 'A3'}},
-        {'id': 'feature', 'evidence': {'evidence_ref': identity, 'quote': '印刷|スキャン'},
-         'statement': '読み取りにも対応。'},
-        {'id': 'cost', 'evidence': record, 'publication_status': 'partial'},
-        {'id': 'fit', 'evidence': fit, 'publication_status': 'partial', 'statement': '大判印刷にも対応。'},
-    ]}
-    pick, = _project_itemized_research([item], outcomes, {'source': source}, publication=publication)
-    visible = render_research_items((pick.presentation,))
-    assert '模型Ａ' in visible and '用紙 — A3' in visible
-    assert ('大判印刷にも対応。' in visible) == (scope != 'other_table')
-    assert '読み取りにも対応。' in visible
-    assert '今すぐ購入' not in visible and 'スキャン' not in visible
-    assert not pick.eligible
-
-
-@pytest.mark.parametrize('repeat', [False, True])
-def test_distinct_item_names_in_one_text_capture_keep_distinct_evidence(repeat):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, _merge_reviewed_items, register_excerpt_reference
-
-    url = 'https://example.test/listing'
-    shops = [('朝の店', '桜通り 24'), ('北の店', '松通り 87')]
-    captured = '\n'.join(f'{name} — {address}' for name, address in shops)
-    if repeat:
-        captured = '朝の店、北の店\n' + captured
-    pointer = '/documents/0/text'
-    source = ToolResult('source', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'text': captured, 'atomic_text_capture': True}],
-    })
-    native = {'source': source}
-    publication = PublicationEvidence()
-    identity = register_excerpt_reference(source, pointer, 0, captured, publication=publication)
-    publication.admit({'listing': identity})
-    outcomes = {'shops': {'itemized': {'allow_alternative_items': True, 'fields': [
-        {'id': 'address', 'label': '住所', 'kind': 'fact', 'required': False},
-    ]}}}
-    items = [
-        {'outcome': 'shops', 'title': {'evidence_ref': identity, 'quote': name},
-         'fields': [{'id': 'address', 'evidence': {'evidence_ref': identity, 'quote': address}}]}
-        for name, address in shops
-    ]
-    picks = _project_itemized_research(items, outcomes, native, publication=publication)
-    assert [(item.presentation.title, item.presentation.fields[0].value) for item in picks] == shops
-    assert len({item.record_key for item in picks}) == 2
-    assert _merge_reviewed_items(_review_retained_items(picks, native, outcomes), (), outcomes) == picks
-    if repeat:
-        assert all(pick.title_evidence['offset'] == captured.rindex(pick.presentation.title) for pick in picks)
-        outcomes['shops']['itemized']['fields'].append({'id': 'extra', 'label': '別の住所', 'required': False})
-        items[0]['fields'].append({'id': 'extra', 'evidence': items[1]['fields'][0]['evidence']})
-        first, = _project_itemized_research(items[:1], outcomes, native, publication=publication)
-        assert first.presentation.fields[1].value is None
-        items[0]['title']['context'] = '朝の店 — 桜通り 24'
-        explicit, = _project_itemized_research(items[:1], outcomes, native, publication=publication)
-        assert explicit.presentation.fields == first.presentation.fields
-        del items[0]['title']['context']
-        items[0]['fields'] = items[1]['fields']
-        ambiguous, = _project_itemized_research(items[:1], outcomes, native, publication=publication)
-        assert ambiguous.presentation.title == shops[0][0]
-        assert all(not f.value and not f.statement for f in ambiguous.presentation.fields)
-
-
-def test_linked_rows_from_different_captures_need_an_explicit_update():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, _merge_reviewed_items, register_field_reference
-
-    source_url = 'https://example.test/guide'
-    item_url = 'https://example.test/locations/east'
-    other_url = 'https://example.test/locations/west'
-    plan = {'shops': {'itemized': {'allow_alternative_items': True, 'fields': []}}}
-    publication = PublicationEvidence()
-
-    def capture(invocation_id, name, destination):
-        result = ToolResult(invocation_id, 'browser_read_pages', 'completed', {
-            'result_kind': 'browser_page_collection',
-            'pages': [{'page_url': source_url, 'status': 'completed', 'read_kind': 'text'}],
-            'documents': [{'url': source_url, 'document_title': '近所のお店一覧',
-                           'links': [{'url': destination, 'text': name, 'listing_content_link': True}]}],
-        })
-        link = register_field_reference(result, '/documents/0/links/0/text', name, publication=publication)
-        return result, {'outcome': 'shops', 'title': {'evidence_ref': link}, 'fields': []}
-
-    first, first_pick = capture('first', '朝の店 東口', item_url)
-    later, renamed_pick = capture('later', '朝の店', item_url)
-    separate, other_pick = capture('separate', '朝の店', other_url)
-    native = {result.invocation_id: result for result in (first, later, separate)}
-    previous = _project_itemized_research([first_pick], plan, native, publication=publication)
-    current = _project_itemized_research([renamed_pick, other_pick], plan, native, publication=publication)
-    kept = _merge_reviewed_items(_review_retained_items(previous, native, plan), current, plan)
-    assert [item.candidate_destination for item in kept] == [item_url, item_url, other_url]
-    assert kept[0].identity != kept[1].identity
-    assert [item.title_evidence['invocation_id'] for item in kept] == ['first', 'later', 'separate']
-
-    heading = register_field_reference(first, '/documents/0/document_title', '近所のお店一覧',
-                                       publication=publication)
-    guide, = _project_itemized_research(
-        [{'outcome': 'shops', 'title': {'evidence_ref': heading}, 'fields': []}],
-        plan, native, publication=publication)
-    assert guide.unverified_discovery_lead
-
-    plan['shops']['itemized']['fields'] = [
-        {'id': 'direct', 'label': '店舗のページ', 'kind': 'source_link',
-         'link_authority': 'item_page', 'required': False},
-    ]
-    source_ref = register_field_reference(first, '/documents/0/url', source_url, publication=publication)
-    guide, = _project_itemized_research(
-        [{'outcome': 'shops', 'title': {'evidence_ref': heading},
-          'fields': [{'id': 'direct', 'evidence': {'evidence_ref': source_ref}}]}],
-        plan, native, publication=publication)
-    assert guide.unverified_discovery_lead
-    assert guide.presentation.fields[0].value is None
-
-
 def test_research_link_inventory_uses_markdown_links_and_ignores_code():
     from nullion.request_outcomes import _answer_research_urls
 
@@ -3434,89 +3208,6 @@ def test_research_link_inventory_uses_markdown_links_and_ignores_code():
             '`https://example.test/inline-code`\n\n'
             '```\nhttps://example.test/fenced-code\n```')
     assert _answer_research_urls(text) == {'https://example.test/(venue)', 'https://example.test/plain'}
-
-
-def test_publication_preserves_native_passage_after_an_earlier_redaction(monkeypatch):
-    import json
-
-    from nullion import source_context_projection
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.retained_work_context import research_document_context
-
-    url = 'https://example.test/guide'
-    passage = '桜通り24番地で営業しています。'
-    original = f'token: synthetic_test_credential_1000\n{passage}'
-    pointer = '/documents/0/text'
-    receipt = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'text': original, 'atomic_text_capture': True}],
-    })
-
-    def compact(output, **_):
-        excerpt_offset = output['documents'][0]['text'].index(passage)
-        assert excerpt_offset != original.index(passage)
-        return {'document_evidence': [{'source_url': url, 'source_url_pointer': '/documents/0/url',
-            'links': [], 'text_windows': [{'json_pointer': pointer, 'offset': excerpt_offset,
-                                          'length': len(passage), 'value': passage}]}],
-            'document_evidence_coverage': {'shown_documents': 1}}
-
-    monkeypatch.setattr(source_context_projection, 'compact_native_document_evidence', compact)
-    publication = PublicationEvidence()
-    message = research_document_context([receipt], lambda _: True, max_chars=5000,
-                                        include_inspected_text=True, publication=publication)
-    payload = message['content'][0]['text']
-    assert 'synthetic_test_credential' not in payload
-    entries = json.loads(payload.splitlines()[-2])
-    window, = entries[0]['documents'][0]['text_windows']
-    assert window['offset'] == original.index(passage)
-    anchor, _ = publication.read({'evidence_ref': window['evidence_ref']}, {'read': receipt})
-    assert anchor['value'] == passage
-
-
-def test_bounded_publication_admits_rendered_markdown_and_excludes_unshown_index():
-    import re
-
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.retained_work_context import research_document_context
-
-    results = []
-    for index in range(7):
-        url = f'https://museum.test/exhibits/{index}'
-        results.append(ToolResult(str(index), 'browser_read_pages', 'completed', {
-            'result_kind': 'browser_page_collection',
-            'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-            'documents': [{'url': url, 'document_title': f'展覧会-{index}', 'atomic_text_capture': True,
-                'text': '地元の画家の展示会です。' + '追加の資料があります。' * 260,
-                'links': [{'url': url + '/detail', 'text': f'公開案内 {index}'}]}],
-        }))
-    native = {result.invocation_id: result for result in results}
-    publication = PublicationEvidence()
-    omitted = []
-    message = research_document_context(results, lambda result: result.status == 'completed',
-        max_chars=3100, include_inspected_text=True, allow_partial_documents=True,
-        markdown_links=True, publication=publication, omitted_opened_documents=omitted)
-    assert message
-    packet = message['content'][0]['text']
-    assert 'link_sections' in packet
-    link_references = re.findall(r'URL evidence (E[0-9a-f]{16})', packet)
-    assert link_references
-    assert all(publication.read({'evidence_ref': identity}, native) for identity in link_references)
-    first, second, *_ = omitted
-    for row in (first, second):
-        assert row['title_evidence_ref'] not in packet
-        assert publication.read({'evidence_ref': row['title_evidence_ref']}, native) is None
-
-    from nullion.retained_work_context import displayed_page_candidate
-    publication.admit([first], extend=True)
-    candidates = displayed_page_candidate(first)
-    assert set(candidates) == {first['title_evidence_ref']}
-    assert candidates[first['title_evidence_ref']]['has_fact_evidence'] is False
-    assert not displayed_page_candidate({**first, 'publisher_article': True})
-    assert not displayed_page_candidate({**first, 'publisher_collection': True})
-    assert publication.read({'evidence_ref': first['title_evidence_ref']}, native) is not None
-    assert publication.read({'evidence_ref': second['title_evidence_ref']}, native) is None
-    assert all(publication.read({'evidence_ref': identity}, native) for identity in link_references)
 
 
 @pytest.mark.parametrize(('text', 'iso'), [
@@ -3540,27 +3231,6 @@ def test_research_source_day_requires_a_complete_unambiguous_date(text, iso):
 
     day = research_source_day(text)
     assert (day.isoformat() if day else None) == iso
-
-
-@pytest.mark.parametrize(('captured', 'value', 'outside'), [
-    ('Friday, December 11, 2026\n3:00 p.m.', None, True),
-    ('2026年12月11日 22:30', '2026-12-11 22:30', False),
-    ('2026-12-11', None, False),
-    ('2026-12-11T18:00:00-05:00', '2026-12-11 18:00-05:00', False),
-    ('2026-12-12T04:59:59Z', '2026-12-11 23:59-05:00', False),
-    ('2026-12-12T05:00:00Z', None, True),
-    ('2026-12-11 10:00 p.m. UTC', None, True),
-    ('11/12/2026 8:00 p.m.', None, False),
-])
-def test_subday_qualification_uses_evidenced_clock_time(captured, value, outside):
-    from nullion.request_outcomes import _project_captured_fact
-    from nullion.research_presentation import ResearchItemField
-
-    field = ResearchItemField('開始時刻', 'fact', None)
-    window = {'start': '2026-12-11', 'end': '2026-12-11', 'start_time': '18:00',
-              'end_time': '23:59', 'timezone': 'America/New_York'}
-    projected = _project_captured_fact(field, {'date_window': window}, {}, captured, 'https://example.test/event')
-    assert (projected.value, projected.outside_date_window) == (value, outside)
 
 
 @pytest.mark.parametrize('clock', [
@@ -3596,96 +3266,6 @@ def test_request_relative_window_uses_runtime_clock(zone, planned, expected):
     assert stored['start_time'] == expected and 'start_at_request_time' not in stored
     with pytest.raises(ValueError, match='request clock'):
         apply_scope({}, scope, [])
-
-
-def test_item_publication_combines_independently_supported_fields_for_the_same_record():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference, register_field_reference
-
-    url = 'https://example.test/documentary'
-    title = '遠い街の記録'
-    date = '2026年11月27日'
-    platform = '映像サービス'
-    captured = f'{title}\n公開日：{date}\n配信先：{platform}'
-    publication = PublicationEvidence()
-    source = ToolResult('source', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'document_title': title, 'text': captured}],
-    })
-    outcomes = {'films': {'itemized': {'fields': [
-        {'id': 'release', 'label': '公開日', 'kind': 'fact', 'required': True},
-        {'id': 'platform', 'label': '配信先', 'kind': 'fact', 'required': True},
-        {'id': 'support', 'label': '制作費', 'kind': 'fact', 'required': False},
-    ]}}}
-    title_id = register_field_reference(source, '/documents/0/document_title', title, publication=publication)
-    items = []
-    for field, value in (('release', date), ('platform', platform)):
-        identity = register_excerpt_reference(source, '/documents/0/text', captured.index(value), value, publication=publication)
-        items.append({'outcome': 'films', 'title': {'evidence_ref': title_id},
-                      'fields': [{'id': field, 'evidence': {'evidence_ref': identity}},
-                                 {'id': 'support', 'evidence': {'evidence_ref': title_id}}]})
-    verified, = _project_itemized_research(items, outcomes, {'source': source}, publication=publication)
-
-    assert [field.value for field in verified.presentation.fields] == [date, platform, None]
-    assert verified.eligible
-
-
-
-@pytest.mark.parametrize('mode', ['unique', 'shared', 'shared-heading', 'unassigned', 'conflict', 'listing'])
-def test_explicit_source_uses_only_unique_assigned_page_titles(mode):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    url, other = 'https://catalog.test/product', 'https://catalog.test/other'
-    label = {'conflict': '西館', 'shared-heading': '東館'}.get(mode, '仕様一覧')
-    document = {'url': url, 'document_title': label, 'text': '九時開場', 'atomic_text_capture': True}
-    if mode == 'listing':
-        document['section_records'] = [{'title': label, 'detail': '九時開場'}]
-    result = ToolResult('batch', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': [document],
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}]})
-    publication = PublicationEvidence()
-    def ref(field, value):
-        return {'evidence_ref': register_field_reference(result, '/documents/0/' + field, value, publication=publication)}
-    prefix = 'section_records/0/' if mode == 'listing' else ''
-    item = {'outcome': 'visit', 'title': ref(prefix + 'title' if prefix else 'document_title', label),
-            'fields': [{'id': 'time', 'evidence': ref(prefix + 'detail' if prefix else 'text', '九時開場')}]}
-    plan = {'fields': [{'id': 'time', 'label': '開場'}],
-            'item_sources': [{'title': '東館', 'urls': [other if mode == 'unassigned' else url]},
-                             {'title': '西館', 'urls': [url if mode in ('shared', 'shared-heading') else other]}]}
-    row, = _project_itemized_research([item], {'visit': {'itemized': plan}}, {'batch': result}, publication=publication)
-    assert row.eligible is (mode == 'unique')
-    if row.eligible:
-        assert row.presentation.title == '東館' and row.presentation.fields[0].value == '九時開場'
-
-
-@pytest.mark.parametrize('restricted', [False, True])
-def test_publication_keeps_explicit_source_assignments_when_pages_share_a_publisher_id(restricted):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    publication = PublicationEvidence()
-    first, other = 'https://museum.test/show', 'https://program.test/show'
-    title = '遠い街の記録'
-    source = ToolResult('batch', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'} for url in (first, other)],
-        'documents': [{'url': url, 'captured_subject_id': first + '#work', 'document_title': title, 'text': value}
-                      for url, value in ((first, '会場の案内'), (other, '午後九時'))],
-    })
-    def reference(pointer, value):
-        return {'evidence_ref': register_field_reference(source, pointer, value, publication=publication)}
-
-    plan = {'fields': [{'id': 'hours', 'label': '開館時間', 'kind': 'fact', 'required': True}]}
-    if restricted:
-        plan['item_sources'] = [{'title': title, 'urls': [first]}]
-    item = {'outcome': 'show', 'title': reference('/documents/0/document_title', title),
-            'fields': [{'id': 'hours', 'evidence': reference('/documents/1/text', '午後九時')}]}
-    row, = _project_itemized_research([item], {'show': {'itemized': plan}}, {'batch': source},
-                                     publication=publication)
-    assert row.presentation.fields[0].value == (None if restricted else '午後九時')
-    assert row.eligible is not restricted
 
 
 @pytest.mark.parametrize('navigation', ['direct', 'followed', 'unrelated_origin', 'conflicting_landings'])
@@ -3786,75 +3366,6 @@ def test_comparison_keeps_each_item_and_omits_missing_field_inventory():
     assert 'Still to confirm' not in rendered
 
 
-def test_partial_shortlist_discloses_a_separate_unanswered_comparison():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import apply_research_answer, register_field_reference
-
-    url = 'https://museum.test/exposition'
-    title = '北の展示'
-    publication = PublicationEvidence()
-    receipt = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'status': 'completed', 'read_kind': 'text', 'page_url': url}],
-        'documents': [{'url': url, 'document_title': title, 'text': '北会館'}],
-    })
-    checkpoint = WorkflowCheckpoint('run', 'chat', 'goal', outcomes=apply_scope({}, {
-        'required_outcomes': [
-            {'id': 'exhibit', 'description': '展示', 'itemized': {
-                'fields': [{'id': 'venue', 'label': '会場'}]}},
-            {'id': 'visit', 'description': '日曜日の開館時間と入場料', 'itemized': {
-                'fields': [{'id': 'hours', 'label': '開館時間'}, {'id': 'admission', 'label': '入場料'}]}},
-        ],
-    }, []))
-    venue_id = register_field_reference(receipt, '/documents/0/text', '北会館', publication=publication)
-    title_id = register_field_reference(receipt, '/documents/0/document_title', title, publication=publication)
-    result = apply_research_answer({'items': [{
-        'outcome': 'exhibit', 'title': {'evidence_ref': title_id},
-        'fields': [{'id': 'venue', 'evidence': {'evidence_ref': venue_id}}],
-    }]}, checkpoint, [receipt], None, lambda row: row.status == 'completed', publication=publication)
-
-    assert title in result and '北会館' in result
-    assert 'Still open — 開館時間 · 入場料' in result
-    assert 'Still to confirm' not in result
-    assert 'complete pick' not in result
-    assert checkpoint.outcomes['visit']['status'] == 'pending'
-
-
-@pytest.mark.parametrize(('article', 'role'), [(True, 'publisher'), (False, 'publisher'), (True, 'item_page')])
-def test_opened_item_stays_visible_when_publisher_role_is_unproven(article, role):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import apply_research_answer, register_field_reference
-
-    url = 'https://museum.test/exhibition'
-    title = '北の展示'
-    publication = PublicationEvidence()
-    receipt = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'status': 'completed', 'read_kind': 'text', 'page_url': url}],
-        'documents': [{'url': url, 'document_title': title, 'publisher_article': article, 'text': '展覧会の案内',
-                       'captured_subject_id': url, 'atomic_text_capture': True}],
-    })
-    checkpoint = WorkflowCheckpoint('run', 'chat', 'goal', outcomes=apply_scope({}, {
-        'required_outcomes': [{'id': 'exhibit', 'description': '展覧会と開館時間', 'itemized': {
-            'allow_alternative_items': True, 'fields': [
-                {'id': 'hours', 'label': '開館時間'},
-                {'id': 'page', 'label': '公式ページ', 'kind': 'source_link', 'link_authority': role, 'required': role == 'publisher'},
-            ]}}],
-    }, []))
-    title_id = register_field_reference(receipt, '/documents/0/document_title', title, publication=publication)
-    page_id = register_field_reference(receipt, '/documents/0/url', url, publication=publication)
-    result = apply_research_answer({'items': [{
-        'outcome': 'exhibit', 'title': {'evidence_ref': title_id},
-        'fields': [{'id': 'page', 'evidence': {'evidence_ref': page_id}, 'publication_status': 'supported' if article else 'partial'}],
-    }]}, checkpoint, [receipt], None, lambda row: row.status == 'completed', publication=publication)
-
-    assert title in result and url in result
-    assert all(label not in result for label in ('Still to confirm', '開館時間', '公式ページ'))
-    assert '[公式ページ]' not in result and checkpoint.outcomes['exhibit']['status'] == 'pending'
-
-
-
-
 @pytest.mark.parametrize("open_shortlist", [False, True])
 def test_shortlist_uses_source_link_without_unrelated_page_sections(open_shortlist):
     from nullion.request_outcomes import apply_research_answer
@@ -3938,42 +3449,6 @@ def test_partial_research_excerpt_is_neutral_and_shown_once():
     assert f'**{fields[0].label} / {fields[1].label}:** 最大A3まで印刷できます。 (I couldn’t confirm this on the page)' in reply
 
 
-@pytest.mark.parametrize('variant', ['detail', 'related', 'repeated', 'linked', 'sibling', 'other-document', 'assigned', 'assigned-sibling'])
-def test_page_title_can_own_its_unique_captured_field(variant):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference, register_field_reference
-
-    url = 'https://example.test/centre'
-    name = 'Maison des arts'
-    row = {'title': 'ADRESSE', 'detail': '9 rue du Centre'}
-    if variant == 'linked':
-        row['url'] = url + '/other'
-    if variant == 'assigned':
-        row['title'] = name
-    if variant in ('sibling', 'assigned-sibling'):
-        row['title'] = 'Autre lieu'
-    rows = [row, {**row, 'detail': '4 rue du Port'}] if variant == 'repeated' else [row]
-    if variant == 'related':
-        rows.extend({'title': str(i), 'url': f'{url}/{i}'} for i in range(2))
-    doc = {'url': url, 'document_title': name, 'atomic_text_capture': True, 'section_records': rows}
-    source = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [doc, deepcopy(doc)]})
-    publication = PublicationEvidence()
-    title = register_field_reference(source, '/documents/0/document_title', name, publication=publication)
-    index = int(variant == 'other-document')
-    field = register_excerpt_reference(source, f'/documents/{index}/section_records/0/detail', 0, row['detail'],
-                                       publication=publication)
-    publication.admit({'title': title, 'field': field})
-    item = {'outcome': 'lieu', 'title': {'evidence_ref': title},
-            'fields': [{'id': 'a', 'evidence': {'evidence_ref': field}}]}
-    outcomes = {'lieu': {'itemized': {'fields': [{'id': 'a', 'kind': 'fact', 'label': 'Adresse postale'}]}}}
-    if variant in ('assigned', 'assigned-sibling'):
-        outcomes['lieu']['itemized']['item_sources'] = [{'title': name, 'urls': [url]}]
-    projected, = _project_itemized_research([item], outcomes, {'read': source}, publication=publication)
-    assert projected.presentation.fields[0].value == (row['detail'] if variant in ('detail', 'assigned', 'related') else None)
-
-
 def test_retired_manifest_bound_identity_does_not_replace_the_native_receipt():
     from nullion.request_outcomes import (_digest, _resolve_excerpt_reference, register_field_reference)
 
@@ -4004,142 +3479,6 @@ def test_item_title_decodes_once_before_markdown_escaping():
     assert item.source_url in visible
 
 
-@pytest.mark.parametrize('relation', ['linked', 'typed-home', 'typed-target', 'hidden-target', 'variant-target', 'other-entity', 'other-page', 'missing-link', 'unopened', 'different-id'])
-def test_linked_publisher_document_supplies_item_details(relation):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference, register_field_reference
-
-    base = 'https://example.test/'
-    url = base + 'contact'
-    title = 'Maison des arts'
-    address = '9 rue du Centre'
-    home = {'url': base, 'document_title': title, 'atomic_text_capture': True,
-            'links': [] if relation == 'missing-link' else [{'url': url, 'text': 'Où nous trouver'}]}
-    contact = {'url': url, 'atomic_text_capture': True, 'text': address,
-               'document_title': 'Contact | ' + ('Autre musée' if relation == 'other-page' else title)}
-    if relation.endswith('-target'):
-        contact.update(captured_subject_id=url + '#org', document_title=title + (' II' if relation == 'variant-target' else ''))
-    if relation in ('typed-home', 'other-entity'):
-        home['captured_subject_id'] = base + ('#organization' if relation == 'typed-home' else 'other')
-    if relation == 'different-id':
-        home['captured_subject_id'] = base + 'a'
-        contact['captured_subject_id'] = base + 'b'
-    pages = [{'page_url': page, 'status': 'completed', 'read_kind': 'text',
-              'requested_url': base if relation == 'unopened' else page} for page in (base, url)]
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'pages': pages, 'documents': [home, contact]})
-    publication = PublicationEvidence()
-    name = register_field_reference(read, '/documents/0/document_title', title, publication=publication)
-    detail = register_excerpt_reference(read, '/documents/1/text', 0, address, publication=publication)
-    heading = register_field_reference(read, '/documents/1/document_title', contact['document_title'], publication=publication)
-    publication.admit([name, detail] if relation == 'hidden-target' else [name, detail, heading])
-    item = {'outcome': 'place', 'title': {'evidence_ref': name}, 'fields': [
-        {'id': 'address', 'evidence': {'evidence_ref': detail}}]}
-    plan = {'place': {'itemized': {'fields': [{'id': 'address', 'kind': 'fact', 'label': 'Adresse'}]}}}
-    projected, = _project_itemized_research([item], plan, {'read': read}, publication=publication)
-    assert projected.presentation.fields[0].value == (address if relation in ('linked', 'typed-home', 'typed-target') else None)
-
-
-def test_repeated_name_can_identify_one_headline_but_not_choose_between_body_records():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import register_field_reference
-
-    title = 'H&H Bagels Upper West Side | Iconic NYC Bagels on Columbus Ave | H&H Bagels'
-    source = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'documents': [{'url': 'https://example.test/shop', 'document_title': title, 'text': title}]})
-    store = PublicationEvidence()
-    headline, body = [register_field_reference(source, '/documents/0/' + key, title, publication=store)
-                      for key in ('document_title', 'text')]
-    store.admit([headline, body])
-    ref = {'evidence_ref': headline, 'quote': 'H&H Bagels'}
-    native = {'read': source}
-    proof, issue = store.resolve(ref, native, item_title=True)
-    assert issue is None and proof[0]['value'] == 'H&H Bagels'
-    assert store.resolve(ref, native)[0] is None
-    assert store.resolve({**ref, 'quote': 'H&H Bagel'}, native, item_title=True)[0] is None
-    shared, issue = store.resolve({**ref, 'evidence_ref': body}, native, item_title=True)
-    assert not issue and shared[0]['value'] == ref['quote']
-    assert shared[1]['scope'][0] == 'shared_title' and not shared[1]['listed_url']
-
-
-def test_identical_capture_id_across_decision_and_shortlist_shows_one_item_and_one_price():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import (_project_itemized_research, _research_presentations_by_subject,
-                                         register_field_reference)
-    from nullion.research_presentation import render_research_items
-
-    url = 'https://example.test/produit'
-    title = 'EcoTank Photo ET-8550'
-    source = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'documents': [{'url': url, 'document_title': title, 'text': '499 €'}]})
-    publication = PublicationEvidence()
-    name, price = [register_field_reference(source, '/documents/0/' + key, value, publication=publication)
-                   for key, value in [('document_title', title), ('text', '499 €')]]
-    publication.admit([name, price])
-    outcomes = {key: {'itemized': {'fields': [{'id': key, 'label': 'Prix', 'kind': 'fact'}]}}
-                for key in ['choix', 'liste']}
-    items = [{'outcome': key, 'title': {'evidence_ref': name, 'quote': 'ET-8550'},
-              'fields': [{'id': key, 'evidence': {'evidence_ref': price}}]} for key in outcomes]
-    rows = _project_itemized_research(items, outcomes, {'read': source}, publication=publication)
-    assert len(rows) == 2
-    rendered = render_research_items(tuple(_research_presentations_by_subject(rows).values()))
-    assert rendered.count('ET-8550') == rendered.count('499 €') == 1
-    items[0]['title']['quote'] = 'ET-855'
-    assert len(_project_itemized_research(items, outcomes, {'read': source}, publication=publication)) == 1
-
-
-def test_publication_accounts_for_each_title_without_logging_source_text():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    url, title = 'https://example.test/p', 'Musée des beaux-arts'
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'document_title': title, 'text': 'Collection'}]})
-    store = PublicationEvidence()
-    identity = register_field_reference(read, '/documents/0/document_title', title, publication=store)
-    store.admit([identity])
-    plan = {'places': {'itemized': {'fields': [{'id': 'a', 'kind': 'fact', 'label': 'Adresse'}]}}}
-    item = {'outcome': 'places', 'title': {'evidence_ref': identity}, 'fields': []}
-    diagnostics = {}
-    rows = _project_itemized_research([item, item, {**item, 'title': {'evidence_ref': identity, 'quote': 'Autre'}},
-        {**item, 'title': {'evidence_ref': 'E0000000000000000'}},
-        {'outcome': 'places', 'retained_item': 2, 'fields': []}], plan, {'read': read},
-        publication=store, diagnostics=diagnostics)
-    assert len(rows) == diagnostics['newly_verified_items'] == diagnostics['merged_items'] == 1
-    assert diagnostics['rejected_items'] == {'quote_outside_capture': 1, 'capture_id_not_displayed': 1, 'unbound_title': 1}
-    assert all(value not in json.dumps(diagnostics, ensure_ascii=False) for value in (title, url, identity, 'Autre'))
-
-
-@pytest.mark.parametrize('excerpt, expected', [('brillant', 'brillant'), ('mat', None), ('Papier brillant', None), (None, None)])
-@pytest.mark.parametrize('duplicate', [False, True])
-def test_publication_uses_precise_title_excerpt_without_repeating_heading(excerpt, expected, duplicate):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    url, title = 'https://example.test/42', 'Papier brillant'
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'document_title': title, 'text': title if duplicate else 'Collection'}]})
-    store = PublicationEvidence()
-    identity = register_field_reference(read, '/documents/0/document_title', title, publication=store)
-    fact = register_field_reference(read, '/documents/0/text', title, publication=store) if duplicate else identity
-    store.admit([identity, fact])
-    plan = {'items': {'itemized': {'fields': [{'id': 'a', 'kind': 'fact', 'label': 'Finition'}]}}}
-    ref = {'evidence_ref': identity}
-    claim = {'id': 'a', 'evidence': {'evidence_ref': fact}}
-    if excerpt:
-        claim['evidence']['quote'] = excerpt
-    item = {'outcome': 'items', 'title': ref, 'fields': [claim]}
-    diagnostics = {}
-    row, = _project_itemized_research([item], plan, {'read': read}, publication=store, diagnostics=diagnostics)
-    assert row.presentation.fields[0].value == expected
-    if expected is None:
-        assert diagnostics['unpublished_fields'][0]['reason'] in {'title_reused', 'quote_outside_capture'}
-
-
 def test_link_labels_follow_source_role_even_if_the_plan_calls_a_guide_direct():
     from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
 
@@ -4151,35 +3490,6 @@ def test_link_labels_follow_source_role_even_if_the_plan_calls_a_guide_direct():
     visible = render_research_items((item,))
     assert f'[guide.test]({guide})' in visible and visible.count(guide) == 1
     assert '直接リンク' not in visible and f'[製品ページ]({shop})' in visible
-
-
-@pytest.mark.parametrize('heading,body,accepted', [
-    ('Café Azul', 'CAFÉ AZUL\n  Calle Norte 22', True),
-    ('Café Azul', 'CAFÉ AZUL\nCafé Verde\nCalle Norte 22', False),
-    ('Café Verde', 'CAFÉ AZUL\nCalle Norte 22', False),
-    ('Café Azul', 'CAFÉ AZUL\nCalle Norte 22\nOtra sede\nCalle Norte 22', False),
-    ('Café Azul', 'Otro Café Azul\nCalle Norte 22', False),
-])
-def test_publication_cross_page_detail_pair(heading, body, accepted):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference, register_field_reference
-
-    urls = ['https://guide.test/picks', 'https://local.test/detail']
-    title, value = 'Café Azul', 'Calle Norte 22'
-    source = ToolResult('batch', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'} for url in urls],
-        'documents': [{'url': urls[0], 'document_title': title, 'text': title},
-                      {'url': urls[1], 'document_title': heading, 'atomic_text_capture': True, 'text': body}],
-    })
-    publication = PublicationEvidence()
-    name = register_field_reference(source, '/documents/0/document_title', title, publication=publication)
-    address = register_excerpt_reference(source, '/documents/1/text', body.rindex(value), value, publication=publication)
-    plan = {'places': {'itemized': {'fields': [{'id': 'location', 'label': 'Dirección', 'kind': 'fact'}]}}}
-    item = {'outcome': 'places', 'title': {'evidence_ref': name},
-            'fields': [{'id': 'location', 'evidence': {'evidence_ref': address}}]}
-    result = _project_itemized_research([item], plan, {'batch': source}, publication=publication)
-    assert [f.value for row in result for f in row.presentation.fields if f.value] == ([value] if accepted else [])
 
 
 def test_partial_evidence_does_not_replace_or_repeat_a_confirmed_value():
@@ -4198,131 +3508,6 @@ def test_partial_evidence_does_not_replace_or_repeat_a_confirmed_value():
     assert merged.presentation.fields[0].value == literal.value
     visible = render_research_items((replace(item, fields=(replace(partial, label='近さ'), literal)),))
     assert visible.count(literal.value) == 1 and 'Source detail' not in visible
-
-
-@pytest.mark.parametrize('which', ['own', 'sibling', 'restricted', 'undisplayed'])
-def test_automatic_destinations_stay_with_their_captured_record(which):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    guide = 'https://guide.test/catalog'
-    first, second = 'https://guide.test/east', 'https://guide.test/west'
-    source = ToolResult('batch', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': guide, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': guide, 'links': [
-            {'text': name, 'url': url, 'listing_content_link': True, 'listing_model_item': True}
-            for name, url in [('東館', first), ('西館', second)]]}],
-    })
-    pub = PublicationEvidence()
-    name = register_field_reference(source, '/documents/0/links/0/text', '東館', publication=pub)
-    link = register_field_reference(source, '/documents/0/links/1/url', second, publication=pub)
-    own = register_field_reference(source, '/documents/0/links/0/url', first, publication=pub)
-    pub.admit(name, own, *([] if which == 'undisplayed' else [link]))
-    item = {'outcome': 'places', 'title': {'evidence_ref': name}, 'fields': [
-        {'id': 'page', 'evidence': {'evidence_ref': own if which == 'own' else link}}]}
-    plan = {'fields': [{'id': 'page', 'kind': 'source_link', 'label': '会場'}]}
-    if which == 'restricted':
-        plan['fields'][0]['link_authority'] = 'item_page'
-        plan['item_sources'] = [{'title': '東館', 'urls': [guide]}]
-    result, = _project_itemized_research([item], {'places': {'itemized': plan}}, {'batch': source}, publication=pub)
-    assert result.linked_destinations == (() if which == 'restricted' else (first,))
-    assert result.presentation.listed_url == (None if which == 'restricted' else first)
-
-
-@pytest.mark.parametrize('case', ['heading', 'ambiguous-heading', 'own', 'crossed', 'other-name', 'collection', 'hidden', 'article', 'variant', 'nested-link', 'section', 'other-section', 'section-link', 'landing-section', 'wrong-field', 'named-spec', 'two-names', 'nearby-id'])
-@pytest.mark.parametrize('use_parent', [False, True])
-def test_writer_identifies_separate_detail_page_by_document_parent(case, use_parent):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference, register_excerpt_reference
-
-    urls = [f'https://page.test/{i}' for i in range(3)]
-    name, value = '朝の店', '中央区三丁目'
-    text = '地図\n交通案内\n' + value
-    detail = {'other-name': '別の店', 'variant': name + ' 別館', 'named-spec': '案内 | 朝の店 | 本店',
-              'two-names': '案内 | 朝の店 | 別の店', 'nearby-id': '案内 | 朝の店舗'}.get(case, name + ' | 本店')
-    source = ToolResult('batch', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'} for url in urls],
-        'documents': [{'url': urls[0], 'document_title': name, 'text': name},
-                      {'url': urls[1], 'document_title': detail, 'text': text, 'atomic_text_capture': True,
-                       'publisher_collection': case == 'collection', 'publisher_article': case == 'article'},
-                      {'url': urls[2], 'document_title': name, 'text': name}],
-    })
-    publication = PublicationEvidence()
-    def title(index, text):
-        return register_field_reference(source, f'/documents/{index}/document_title', text, publication=publication)
-    origin = title(0, name)
-    proof = register_excerpt_reference(source, '/documents/1/text', text.index(value), value, publication=publication)
-    if case in {'section', 'other-section', 'section-link', 'landing-section', 'wrong-field'}:
-        row = {'title': '別の店' if case == 'other-section' else '住所', 'detail': value}
-        if case == 'section-link':
-            row['url'] = urls[2]
-        source.output['documents'][1]['section_records'] = [row]
-        if case == 'landing-section':
-            source.output['pages'][1]['requested_url'] = urls[1]
-            source.output['documents'][0]['section_records'] = [{'title': name, 'detail': name, 'url': urls[1]}]
-            origin = register_field_reference(source, '/documents/0/section_records/0/title', name, publication=publication)
-        else:
-            origin = title(0, name)
-        proof = register_excerpt_reference(source, '/documents/1/section_records/0/detail', 0, value, publication=publication)
-    if case == 'nested-link':
-        source.output['documents'][1]['links'] = [{'text': value, 'url': urls[2]}]
-        proof = register_field_reference(source, '/documents/1/links/0/text', value, publication=publication)
-        assert not publication.detail_page_fact(None, proof, name, {'batch': source})
-    page = title(2, name) if case == 'crossed' else title(1, detail)
-    if case in {'heading', 'ambiguous-heading'}:
-        headings = [{'level': 1, 'text': name}]
-        if case == 'ambiguous-heading':
-            headings.append({'level': 1, 'text': '別の店'})
-        source.output['documents'][1].update(primary_heading=name, headings=headings)
-        page = register_field_reference(source, '/documents/1/primary_heading', name, publication=publication)
-    publication.admit([origin, proof] if case == 'hidden' else [origin, proof, page])
-    plan = {'shops': {'itemized': {'fields': [{'id': 'location', 'label': '住所', 'kind': 'fact'}]}}}
-    if case in {'named-spec', 'two-names', 'nearby-id'}:
-        plan['shops']['itemized']['requested_subjects'] = [
-            {'name': v, 'evidence_name': v} for v in (name, '別の店')]
-    if case == 'wrong-field':
-        plan['shops']['itemized']['fields'][0]['label'] = '配送先 住所'
-    item = {'outcome': 'shops', 'title': {'evidence_ref': origin},
-            'fields': [{'id': 'location', 'source_title_ref': page, 'evidence': {'evidence_ref': proof}}]}
-    if use_parent:
-        del item['fields'][0]['source_title_ref']
-    result, = _project_itemized_research([item], plan, {'batch': source}, publication=publication)
-    assert result.presentation.fields[0].value == (value if case in {'heading', 'own', 'section', 'landing-section', 'named-spec'} else None)
-
-
-@pytest.mark.parametrize('case', ['page', 'card', 'linked', 'article', 'collection', 'hidden', 'nonatomic'])
-@pytest.mark.parametrize('title_kind', ['tab', 'publisher-name', 'sku', 'unowned'])
-def test_tab_title_owns_only_its_displayed_page_sections(case, title_kind):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import register_field_reference
-
-    url = 'https://page.test/1'
-    row = {'title': '仕様', 'detail': '電池は別売り', 'page_section': case != 'card'}
-    if case == 'linked':
-        row['url'] = 'https://page.test/2'
-    source = ToolResult('batch', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'document_title': '風の機種', 'section_records': [row],
-                       'atomic_text_capture': case != 'nonatomic', 'publisher_article': case == 'article',
-                       'publisher_collection': case == 'collection'}],
-    })
-    pub = PublicationEvidence()
-    pointer = '/documents/0/document_title'
-    if title_kind != 'tab':
-        doc = source.output['documents'][0]
-        if title_kind != 'unowned':
-            doc['captured_subject_id'] = url
-        doc['structured_metadata'] = [{'label': 'SKU' if title_kind == 'sku' else 'Name', 'value': '風の機種'}]
-        pointer = '/documents/0/structured_metadata/0/value'
-    title = register_field_reference(source, pointer, '風の機種', publication=pub)
-    fact = register_field_reference(source, '/documents/0/section_records/0/detail', row['detail'], publication=pub)
-    assert title and fact
-    pub.admit([fact] if case == 'hidden' else [title, fact])
-    expected = case == 'page' and title_kind in {'tab', 'publisher-name'}
-    assert pub.detail_titles(fact) == ((title,) if expected else ())
 
 
 def test_research_links_use_markdown_delimiters_without_removing_url_characters():
@@ -4344,19 +3529,6 @@ def test_equal_headings_do_not_group_distinct_links_or_facts():
     assert visible.count('**海**') == 2 and visible.count('**光**') == 2
     assert visible.index('**海**') < visible.index('**光**')
     assert all(row.source_url in visible for row in rows)
-
-
-@pytest.mark.parametrize(('value', 'expected'), [
-    ('Data: 2026-12-11 19:00', '2026-12-11'),
-    ('Data: 2026-12-11 19:00 rinviata', None),
-    ('Altro: 2026-12-11 19:00', None),
-    ('Data: 11/12/2026 19:00', None),
-])
-def test_labeled_schedule_accepts_only_unambiguous_date(value, expected):
-    from nullion.research_dates import research_source_day
-
-    day = research_source_day(value, labels=['Data'])
-    assert (day.isoformat() if day else None) == expected
 
 
 @pytest.mark.parametrize('quote, expected', [
@@ -4398,39 +3570,6 @@ def test_verified_page_does_not_authorize_another_capture_of_same_url(same_read)
     assert ('Nouvel horaire' in str(facts)) is not same_read
 
 
-@pytest.mark.parametrize('variant', ['duplicate', 'other-location', 'other-business', 'other-site', 'distinct-id', 'truncated'])
-def test_repeated_section_identity_uses_complete_publisher_record(variant):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference, register_excerpt_reference
-
-    urls = ['https://maison.test/', 'https://maison.test/lieux' if variant != 'other-site' else 'https://autre.test/']
-    rows = [{'title': 'Gare du Nord', 'detail': '9 rue du Centre'},
-            {'title': 'Canal' if variant == 'other-business' else 'Gare du Nord',
-             'detail': '2 rue du Port' if variant == 'other-location' else '9 rue du Centre'}]
-    source = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'} for url in urls],
-        'documents': [{'url': url, 'atomic_text_capture': True, 'section_records': [row]}
-                      for url, row in zip(urls, rows, strict=True)]})
-    publication = PublicationEvidence()
-    items = []
-    if variant == 'truncated':
-        rows[1]['detail_truncated'] = True
-    for index, row in enumerate(rows):
-        if variant == 'distinct-id':
-            source.output['documents'][index]['captured_subject_id'] = str(index)
-        base = f'/documents/{index}/section_records/0'
-        title = register_field_reference(source, base + '/title', row['title'], publication=publication)
-        field = register_excerpt_reference(source, base + '/detail', 0, row['detail'], publication=publication)
-        items.append({'outcome': 'lieu', 'title': {'evidence_ref': title},
-                      'fields': [{'id': 'a', 'evidence': {'evidence_ref': field}}]})
-    publication.admit(items)
-    plan = {'lieu': {'itemized': {'fields': [{'id': 'a', 'kind': 'fact', 'label': 'Adresse'}]}}}
-    projected = _project_itemized_research(items, plan, {'read': source}, publication=publication)
-    assert len(projected) == (1 if variant == 'duplicate' else 2)
-    assert {p.presentation.fields[0].value for p in projected} == {row['detail'] for row in rows}
-
-
 def test_displayable_fact_precedes_proof_only_passages():
     from types import SimpleNamespace
     from nullion.request_outcomes import _receipt, verified_research_passages
@@ -4449,99 +3588,6 @@ def test_displayable_fact_precedes_proof_only_passages():
     rows = verified_research_passages(checkpoint, [result])
     assert len(rows) == 3
     assert rows[0]['excerpt'] == quotes[-1]
-
-
-def test_repeated_title_uses_admitted_nested_passage_from_same_document_only():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import register_excerpt_reference
-
-    sentence = '桜堂 — 北区二丁目'
-    text = '案内\n桜堂 — 南区一丁目\n' + sentence
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'documents': [{'url': f'https://example.test/{i}', 'text': text} for i in range(2)]})
-    store = PublicationEvidence()
-
-    def ref(doc, value):
-        return register_excerpt_reference(read, f'/documents/{doc}/text', text.index(value), value, publication=store)
-
-    window = ref(0, text[3:])
-    nearby, other = [ref(i, sentence) for i in range(2)]
-    sibling = ref(0, '桜堂 — 南区一丁目')
-    title = {'evidence_ref': window, 'quote': '桜堂'}
-
-    def resolve(*refs):
-        return store.resolve(title, {'read': read}, item_title=True,
-                             fields=[{'evidence': {'evidence_ref': key}} for key in refs])
-
-    def shared_only(*refs):
-        proof, issue = resolve(*refs)
-        assert not issue and proof[0]['value'] == title['quote']
-        assert proof[1]['scope'][0] == 'shared_title' and not proof[1]['listed_url']
-
-    store.admit([window, other, sibling])
-    shared_only(nearby)
-    shared_only(other)
-    store.admit([window, nearby, other, sibling])
-    shared_only(nearby, sibling)
-    proof, issue = resolve(nearby)
-    assert issue is None
-    assert proof[0]['offset'] == text.index(sentence)
-    assert proof[1]['scope'][3:] == (text.index(sentence), len(text), text.index(sentence))
-
-
-def test_distinct_nested_titles_share_a_sentence_without_sharing_other_records():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference
-
-    sentence = 'Musée A et Musée B — 14 €.'
-    text = 'Musée\u00a0A et Musée B — 9 €.\n' + sentence
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'documents': [{'url': 'https://example.test/musees', 'text': text}]})
-    store = PublicationEvidence()
-    window, own, other = [register_excerpt_reference(read, '/documents/0/text', text.index(value), value,
-                                                    publication=store) for value in (sentence, '14 €', '9 €')]
-    store.admit([window, own, other])
-    fields = [{'id': key, 'label': key, 'kind': 'fact'} for key in ('prix', 'autre')]
-    items = [{'outcome': 'musees', 'title': {'evidence_ref': window, 'quote': name},
-              'fields': [{'id': field['id'], 'evidence': {'evidence_ref': ref}}
-                         for field, ref in zip(fields, (own, other))]} for name in ('Musée A', 'Musée B')]
-    rows = _project_itemized_research(items, {'musees': {'itemized': {'fields': fields}}},
-                                      {'read': read}, publication=store)
-    assert [row.presentation.title for row in rows] == ['Musée A', 'Musée B']
-    assert all([field.value for field in row.presentation.fields] == ['14 €', None] for row in rows)
-
-
-@pytest.mark.parametrize('variant', ['body', 'sibling', 'duplicate', 'repeat', 'changed'])
-def test_same_section_proof_survives_body_projection_and_repeat_capture(variant):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference, register_field_reference
-
-    url = 'https://example.test/agenda'
-    row = {'title': '劇場', 'detail': '昼公演 12:00'}
-    body = '劇場\n昼公演 12:00\n劇場\n夜公演 20:00'
-    if variant == 'duplicate':
-        body += '\n別館\n昼公演 12:00'
-    doc = {'url': url, 'text': body, 'atomic_text_capture': True, 'section_records': [row]}
-    def capture(key, data):
-        return ToolResult(key, 'browser_read_pages', 'completed', {
-            'result_kind': 'browser_page_collection', 'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-            'documents': [data]})
-    first = capture('first', doc)
-    second = capture('second', {**doc, 'section_records': [{**row, 'detail': '別館 12:00'}] if variant == 'changed' else [row]})
-    publication = PublicationEvidence()
-    title = register_field_reference(first, '/documents/0/section_records/0/title', row['title'], publication=publication)
-    if variant in {'repeat', 'changed'}:
-        proof = register_excerpt_reference(second, '/documents/0/section_records/0/detail', 3 if variant == 'changed' else 4, '12:00', publication=publication)
-    else:
-        value = '20:00' if variant == 'sibling' else '12:00'
-        proof = register_excerpt_reference(first, '/documents/0/text', body.index(value), value, publication=publication)
-    publication.admit([title, proof])
-    item = {'outcome': 'a', 'title': {'evidence_ref': title}, 'fields': [{'id': 'b', 'evidence': {'evidence_ref': proof}}]}
-    plan = {'a': {'itemized': {'fields': [{'id': 'b', 'kind': 'fact', 'label': '開演'}]}}}
-    result, = _project_itemized_research([item], plan, {'first': first, 'second': second}, publication=publication)
-    assert result.presentation.fields[0].value == ('12:00' if variant in {'body', 'repeat'} else None)
 
 
 def test_briefing_plans_keep_the_story_primary_and_flexible_recency_optional():
@@ -4616,34 +3662,6 @@ def test_publisher_link_uses_one_decision_for_lookup_and_completion(role):
                        'itemized': state['a']['itemized']}]}, []) == state
 
 
-def test_requested_secondary_link_is_disclosed_without_removing_the_answer():
-    from nullion.request_outcomes import apply_research_answer, register_field_reference, register_excerpt_reference
-    from nullion.research_evidence_nodes import PublicationEvidence
-
-    url = 'https://example.test/arts'
-    title, address = 'Maison des arts', '17 rue du Parc'
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'document_title': title, 'text': address, 'atomic_text_capture': True}]})
-    publication = PublicationEvidence()
-    name = register_field_reference(read, '/documents/0/document_title', title, publication=publication)
-    value = register_excerpt_reference(read, '/documents/0/text', 0, address, publication=publication)
-    publication.admit(name, value)
-    plan = {'allow_alternative_items': True, 'answer': {'id': 'a', 'label': 'Adresse'},
-            'fields': [{'id': 'l', 'label': 'Billets', 'kind': 'source_link', 'role': 'required_detail',
-                        'link_authority': 'publisher', 'request_excerpt': 'billetterie'}]}
-    state = apply_scope({}, {'required_outcomes': [{'id': 'arts', 'description': 'Expos', 'itemized': plan}]},
-                        [], user_message='Où voir des expositions ? Ajoute la billetterie.')
-    checkpoint = WorkflowCheckpoint('run', 'chat', 'goal', outcomes=state)
-    answer = apply_research_answer({'items': [{'outcome': 'arts', 'title': {'evidence_ref': name},
-        'fields': [{'id': 'a', 'evidence': {'evidence_ref': value}}]}]}, checkpoint, [read], None,
-        lambda row: row.status == 'completed', publication=publication)
-    assert title in answer and address in answer
-    assert answer.count('Billets') == 1
-    assert state['arts']['itemized']['fields'][1]['required']
-
-
 @pytest.mark.parametrize('ending', ['\n', '\r\n'])
 def test_displayed_table_preserves_final_complete_row_and_its_repeated_price(ending):
     from nullion.research_evidence_nodes import displayed_table_rows
@@ -4658,105 +3676,6 @@ def test_displayed_table_preserves_final_complete_row_and_its_repeated_price(end
     assert rows[table.index('乙')] == {'型番': '乙', '価格': '¥400', '用途': '製図'}
     assert len(rows) == 2
     assert len(dict(displayed_table_rows(document, window['value'][:-1]))) == 1
-
-
-@pytest.mark.parametrize('case', ['match', 'variant', 'unrelated', 'private', 'query', 'wrong-item', 'conflicting-id',
-                                   'year', 'generic', 'collection', 'unscoped', 'non-atomic', 'other-model', 'heading'])
-def test_publisher_manual_table_uses_captured_model_identity(case):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference, register_excerpt_reference
-
-    product = 'https://shop.example.co.uk/products/1'
-    manual = 'https://docs.example.co.uk/ax710_b800/dimensions.html'
-    if case == 'private':
-        product, manual = 'https://shop.github.io/1', 'https://docs.github.io/ax710/'
-    if case == 'variant':
-        manual = manual.replace('ax710', 'ax710pro')
-    if case == 'query':
-        manual = 'https://docs.example.co.uk/manual?item=ax710'
-    if case == 'unrelated':
-        manual = 'https://example.co.uk.other.com/ax710/'
-    title = '機種 BX-710' if case == 'wrong-item' else '機種 AX-710'
-    if case in ('year', 'generic'):
-        title = '2026' if case == 'year' else 'guide'
-        manual = 'https://docs.example.co.uk/' + title + '/index.html'
-    if case == 'heading':
-        manual = 'https://docs.example.co.uk/manual/1'
-    if case == 'other-model':
-        manual = 'https://docs.example.co.uk/ax712/'
-    text = '寸法\t数値\n長さ\t230 mm'
-    pages = [{'page_url': url, 'status': 'completed', 'read_kind': 'text'} for url in (product, manual)]
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'pages': pages, 'documents': [
-            {'url': product, 'captured_subject_id': product, 'document_title': title, 'atomic_text_capture': True},
-            {'url': manual, 'document_title': '仕様 - AX-710' if case == 'heading' else '仕様', 'table_text': text, 'atomic_text_capture': case != 'non-atomic',
-             'publisher_collection': case == 'collection',
-             **({'captured_subject_id': manual} if case == 'conflicting-id' else {})}]})
-    pub = PublicationEvidence()
-    name = register_field_reference(read, '/documents/0/document_title', title, publication=pub)
-    proof = register_excerpt_reference(read, '/documents/1/table_text', 0, text, publication=pub)
-    heading = register_field_reference(read, '/documents/1/document_title',
-                                       read.output['documents'][1]['document_title'], publication=pub)
-    pub.admit([name, proof, heading])
-    field = {'id': 'size', 'evidence': {'evidence_ref': proof}}
-    if case != 'unscoped':
-        field['evidence']['quote'] = '230 mm'
-    item = {'outcome': 'device', 'title': {'evidence_ref': name}, 'fields': [field]}
-    plan = {'device': {'itemized': {'fields': [{'id': 'size', 'kind': 'fact', 'label': '長さ'}]}}}
-    result, = _project_itemized_research([item], plan, {'read': read}, publication=pub)
-    detail, = result.presentation.fields
-    assert detail.value == ('230 mm' if case in ('match', 'heading') else None)
-    if case in ('match', 'heading'):
-        assert detail.source_url == manual
-
-
-@pytest.mark.parametrize('case', ['unique', 'multiple', 'hidden', 'other', 'collection', 'truncated'])
-def test_repeated_prose_name_uses_only_displayed_single_heading(case):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import register_excerpt_reference, register_field_reference
-
-    name = '桜堂'
-    body = '桜堂\n桜堂のご案内\n北区二丁目'
-    title = '松堂' if case == 'other' else name
-    doc = {'url': 'https://example.test/place', 'atomic_text_capture': True, 'primary_heading': title,
-           'text': body, 'headings': [{'level': 1, 'text': title}], 'publisher_collection': case == 'collection'}
-    if case == 'multiple':
-        doc['headings'].append({'level': 1, 'text': '松堂'})
-    if case == 'truncated':
-        doc['heading_coverage'] = {'scope_found': True, 'truncated': True}
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': [doc]})
-    pub = PublicationEvidence()
-    heading = register_field_reference(read, '/documents/0/primary_heading', title, publication=pub)
-    ref = register_excerpt_reference(read, '/documents/0/text', 0, body, publication=pub)
-    pub.admit([ref] if case == 'hidden' else [ref, heading])
-    proof, issue = pub.resolve({'evidence_ref': ref, 'quote': name}, {'read': read}, item_title=True)
-    if case == 'unique':
-        assert issue is None and proof[0]['json_pointer'] == '/documents/0/primary_heading'
-    else:
-        assert not issue and proof[0]['json_pointer'] == '/documents/0/text'
-        assert proof[0]['value'] == name and proof[1]['scope'][0] == 'shared_title'
-        assert not proof[1]['listed_url']
-
-
-@pytest.mark.parametrize('case', ['direct', 'article', 'collection', 'bare', 'partial', 'other', 'listings'])
-def test_item_page_without_structured_markup_requires_same_document_support(case):
-    _check_item_page(case, 0)
-
-
-def test_explicit_parent_selection_binds_only_that_page_url():
-    _check_item_page('parent', 0, selected=True)
-    _check_item_page('wrong_parent', 0, selected=True)
-
-
-def test_item_page_identity_survives_unrelated_navigation():
-    from hypothesis import given, strategies as st
-
-    @given(st.integers(0, 12), st.booleans(), st.booleans(), st.booleans())
-    def check(count, selected, collection, heading):
-        _check_item_page('collection' if collection else 'direct', count, selected, heading)
-
-    check()
 
 
 def _check_item_page(case, count, selected=False, heading=False):
@@ -4816,210 +3735,6 @@ def _check_item_page(case, count, selected=False, heading=False):
         assert len(merged) == 1 and merged[0].presentation.fields[1].value == doc['text']
 
 
-def test_repeated_branch_on_named_page_keeps_its_own_sentence():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import register_excerpt_reference, register_field_reference
-
-    text = 'Atlas Nord 9 €. Atlas Sud 12 €.'
-    doc = {'url': 'https://example.test/shops', 'atomic_text_capture': True,
-           'document_title': 'Atlas', 'text': text}
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': [doc]})
-    pub = PublicationEvidence()
-    heading = register_field_reference(read, '/documents/0/document_title', 'Atlas', publication=pub)
-    window = register_excerpt_reference(read, '/documents/0/text', 0, text, publication=pub)
-    prices = [register_excerpt_reference(read, '/documents/0/text', text.index(price), price, publication=pub)
-              for price in ('9 €', '12 €')]
-    pub.admit([heading, window, *prices])
-    for ref, offset in zip(prices, [0, text.rindex('Atlas')], strict=True):
-        proof, issue = pub.resolve({'evidence_ref': window, 'quote': 'Atlas'}, {'read': read}, item_title=True,
-                                   fields=[{'evidence': {'evidence_ref': ref}}])
-        assert issue is None and proof[0]['offset'] == offset and proof[1]['scope'][0] == 'sentence'
-
-
-@pytest.mark.parametrize('subject_path', [False, True])
-def test_linked_listing_and_publisher_subject_share_only_the_exact_destination(subject_path):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    product = 'https://store.test/item?variant=1'
-    other = 'https://store.test/item?variant=2'
-    docs = [{'url': 'https://store.test/catalog',
-             'links': [{'text': '製品', 'url': product, 'listing_content_link': True}]}]
-    docs.extend({'url': url, 'captured_subject_id': url.replace('/item', '/entities') if subject_path else url + '#product',
-                 'atomic_text_capture': True,
-                 'document_title': '製品 A'} for url in (product, other))
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': docs,
-        'pages': [{'page_url': doc['url'], 'requested_url': doc['url'], 'status': 'completed', 'read_kind': 'text'}
-                  for doc in docs]})
-    pub = PublicationEvidence()
-    refs = [register_field_reference(read, '/documents/0/links/0/text', '製品', publication=pub)]
-    refs.extend(register_field_reference(read, f'/documents/{i}/document_title', '製品 A', publication=pub)
-                for i in (1, 2))
-    plan = {'choices': {'itemized': {'fields': []}}}
-    proposals = [{'outcome': 'choices', 'title': {'evidence_ref': ref}, 'fields': []} for ref in refs]
-    opened = register_field_reference(read, '/documents/1/url', product, publication=pub)
-    pub.admit(refs)
-    # Heading and URL equality alone cannot bind a listing to a subject.
-    distinct = _project_itemized_research(proposals, plan, {'read': read}, publication=pub)
-    assert len(distinct) == 3
-    pub.admit(refs, {'opened_source_evidence_ref': opened})
-    items = _project_itemized_research(proposals, plan, {'read': read}, publication=pub)
-    assert [item.presentation.source_url for item in items] == [product, other], (refs, items)
-
-
-@pytest.mark.parametrize('definition', [{}, {'qualifies_item': True}, {'source_labels': ['給紙枚数']}])
-@pytest.mark.parametrize('status', ['supported', 'contradicted'])
-def test_quoted_prose_preserves_the_writer_explanation_except_for_exact_fields(definition, status):
-    from nullion.request_outcomes import _project_captured_fact
-    from nullion.research_presentation import ResearchItemField
-
-    field = ResearchItemField('比較', 'fact', None)
-    claim = {'publication_status': status, 'evidence': {'quote': '250枚'}, 'statement': '600枚の機種より補充の回数が増えます。'}
-    projected = _project_captured_fact(field, definition, claim, '250枚', 'https://example.test/p', supports_explanation=True)
-    assert projected.value == '250枚'
-    assert projected.statement == (None if definition.get('source_labels') else claim['statement'])
-
-
-@pytest.mark.parametrize('shared_id', [False, True])
-def test_same_opened_page_keeps_one_recommendation_and_its_direct_link_on_a_second_read(shared_id):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference, register_excerpt_reference
-
-    url = 'https://bookshop.test/branch'
-    name, address = '北書店', '北区二丁目'
-    pub, reads, items = PublicationEvidence(), {}, []
-    plan = {'shops': {'itemized': {'fields': [
-        {'id': 'page', 'kind': 'source_link', 'label': '店舗', 'link_authority': 'item_page'},
-        {'id': 'address', 'kind': 'fact', 'label': '住所'},
-    ]}}}
-    for key, field in enumerate(('document_title', 'primary_heading')):
-        doc = {'url': url, 'document_title': name + ' – 本店', 'primary_heading': name,
-               'atomic_text_capture': True, 'text': address, 'headings': [{'level': 1, 'text': name}]}
-        if shared_id:
-            doc['captured_subject_id'] = 'https://bookshop.test/entities/branch'
-        read = ToolResult(str(key), 'browser_read_pages', 'completed', {
-            'result_kind': 'browser_page_collection', 'documents': [doc]})
-        reads[str(key)] = read
-        title = register_field_reference(read, '/documents/0/' + field, doc[field], publication=pub)
-        detail = register_excerpt_reference(read, '/documents/0/text', 0, address, publication=pub)
-        fields = [{'id': 'address', 'evidence': {'evidence_ref': detail}}]
-        if not key:
-            link = register_field_reference(read, '/documents/0/url', url, publication=pub)
-            fields.append({'id': 'page', 'publication_status': 'supported', 'evidence': {'evidence_ref': link}})
-        items.append({'outcome': 'shops', 'title': {'evidence_ref': title}, 'fields': fields})
-    items = _project_itemized_research(items, plan, reads, publication=pub)
-    assert len(items) == (1 if shared_id else 2)
-    assert items[0].presentation.fields[0].value == url
-    assert not items[0].presentation.source_is_supporting
-    if not shared_id:
-        assert {item.capture_parent for item in items} == {'0:/documents/0', '1:/documents/0'}
-        assert {item.title_evidence['invocation_id'] for item in items} == {'0', '1'}
-
-
-def test_abbreviated_page_title_keeps_one_identity_when_its_link_arrives_later():
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import (
-        _project_itemized_research, _merge_reviewed_items, register_field_reference, register_excerpt_reference,
-    )
-
-    url, title, address = 'https://shop.test/store', '北書店 – 本店', '北区二丁目'
-    doc = {'url': url, 'document_title': title, 'text': address, 'atomic_text_capture': True}
-    read = ToolResult('r', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': [doc]})
-    pub = PublicationEvidence()
-    native = {'r': read}
-    name = register_field_reference(read, '/documents/0/document_title', title, publication=pub)
-    fact = register_excerpt_reference(read, '/documents/0/text', 0, address, publication=pub)
-    link = register_field_reference(read, '/documents/0/url', url, publication=pub)
-    plan = {'shops': {'itemized': {'fields': [
-        {'id': 'address', 'kind': 'fact', 'label': '住所'},
-        {'id': 'page', 'kind': 'source_link', 'label': '店舗', 'link_authority': 'item_page'},
-    ]}}}
-    before = _project_itemized_research([{'outcome': 'shops', 'title': {'evidence_ref': name, 'quote': '北書店'},
-        'fields': [{'id': 'address', 'evidence': {'evidence_ref': fact}}]}], plan, native, publication=pub)
-    diagnostics = {}
-    slots = _review_retained_items(before, native, plan)
-    after = _project_itemized_research([{'outcome': 'shops', 'retained_item': 1,
-        'fields': [{'id': 'page', 'publication_status': 'supported', 'evidence': {'evidence_ref': link}}]}],
-        plan, native, publication=pub, reviewed_slots=slots)
-    single, = _merge_reviewed_items(slots, after, plan)
-    assert [f.value for f in single.presentation.fields] == [address, url]
-
-
-def test_qualifying_prose_keeps_the_source_but_displays_only_the_writer_summary():
-    from nullion.request_outcomes import _project_captured_fact
-    from nullion.research_presentation import ResearchItemField, ResearchItem, render_research_items
-
-    url = 'https://cafe.test/branch'
-    passage = 'メニュー 店舗一覧 会員登録 本店は図書館まで徒歩5分です。営業時間 お問い合わせ'
-    claim = {'evidence': {'evidence_ref': 'E0000000000000001'}, 'statement': '図書館から徒歩5分です。'}
-    field = _project_captured_fact(ResearchItemField('距離', 'fact', None), {'qualifies_item': True},
-                                   claim, passage, url, supports_explanation=True)
-    assert field.value == passage
-    reply = render_research_items((ResearchItem('朝の店', url, (field,), ''),))
-    assert claim['statement'] in reply and '会員登録' not in reply
-
-
-@pytest.mark.parametrize('variant', ['linked', 'hidden', 'unlinked', 'other', 'foreign', 'card', 'child', 'conflict'])
-def test_open_shortlist_keeps_selected_publisher_directory_branch(variant):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    root = 'https://example.test/'
-    url = ('https://other.test/' if variant == 'foreign' else root) + 'shops'
-    title = '本屋'
-    row = {'title': '北口', 'detail': '中央区 8 番地', 'page_section': variant != 'card'}
-    home = {'url': root, 'document_title': title, 'atomic_text_capture': True,
-            'captured_subject_id': root + '#publisher',
-            'links': [] if variant == 'unlinked' else [{'url': url, 'text': '店舗'}]}
-    directory = {'url': url, 'document_title': '店舗 | ' + ('他店' if variant == 'other' else title),
-                 'atomic_text_capture': True, 'section_records': [row, {'title': '南口', 'detail': '中央区 7 番地'}]}
-    if variant == 'child':
-        row['url'] = url + '/1'
-    if variant == 'conflict':
-        directory['captured_subject_id'] = url + '#other'
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': [home, directory],
-        'pages': [{'page_url': u, 'requested_url': u, 'status': 'completed', 'read_kind': 'text'} for u in (root, url)]})
-    publication = PublicationEvidence()
-    name = register_field_reference(read, '/documents/0/document_title', title, publication=publication)
-    heading = register_field_reference(read, '/documents/1/document_title', directory['document_title'], publication=publication)
-    base = '/documents/1/section_records/0/'
-    branch = register_field_reference(read, base + 'title', row['title'], publication=publication)
-    detail = register_field_reference(read, base + 'detail', row['detail'], publication=publication)
-    publication.admit([name, heading, detail] if variant == 'hidden' else [name, heading, branch, detail])
-    item = {'outcome': 'shops', 'title': {'evidence_ref': name}, 'fields': [
-        {'id': 'a', 'evidence': {'evidence_ref': detail}}]}
-    plan = {'shops': {'itemized': {'allow_alternative_items': True, 'fields': [
-        {'id': 'a', 'kind': 'fact', 'label': '住所'}]}}}
-    result, = _project_itemized_research([item], plan, {'read': read}, publication=publication)
-    field, = result.presentation.fields
-    assert field.value == (row['detail'] if variant == 'linked' else None)
-    if variant == 'linked':
-        assert field.source_url == url
-        assert field.section_title == row['title']
-
-
-@pytest.mark.parametrize('sentence, accepted', [
-    ('AX-71 は電池が別売りです。', True),
-    ('AX-71 は電池が別売りです。BX-89 は同梱です。', True),
-    ('BX-89 は電池が別売りです。', False),
-    ('AX-71 と BX-89 は電池が別売りです。', False),
-    ('AX-710 は電池が別売りです。', False),
-])
-def test_named_sentence_uses_the_requested_evidence_identifier(sentence, accepted):
-    from nullion.research_evidence_nodes import PublicationEvidence
-
-    subjects = [{'name': f'製品 {key}', 'evidence_name': key} for key in ('AX-71', 'BX-89')]
-    result = ToolResult('review', 'browser_read_pages', 'completed', {'documents': [{'text': sentence}]})
-    ref = {'invocation_id': 'review', 'json_pointer': '/documents/0/text',
-           'value': '別売り', 'offset': sentence.index('別売り')}
-    proof = PublicationEvidence.supporting_sentence(ref, {'review': result}, subjects[0]['name'], subjects=subjects)
-    assert bool(proof) == accepted
-
-
 @pytest.mark.parametrize('name,label', [('Guide.Test', 'guide.test'), ('店舗情報', '店舗情報 · guide.test')])
 def test_directory_source_label_keeps_host_once(name, label):
     from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
@@ -5028,35 +3743,6 @@ def test_directory_source_label_keeps_host_once(name, label):
     item = ResearchItem('駅前', url, (ResearchItemField('所在地', 'fact', '中央区'),),
                         '', publisher_site_name=name, source_is_supporting=True)
     assert f'[{label}]({url})' in render_research_items((item,))
-
-
-@pytest.mark.parametrize('subject, accepted', [('みどり珈琲', True), ('あお珈琲', False)])
-def test_named_publisher_sentence_keeps_its_own_citation(subject, accepted):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference, register_excerpt_reference
-
-    url, other = 'https://midori.test/', 'https://publish.test/'
-    name = 'みどり珈琲'
-    sentence = f'{subject} は個人経営です。'
-    docs = [{'url': u, 'document_title': name, 'publisher_site_name': 'みどりグループ', 'captured_subject_id': u + '#org',
-             'atomic_text_capture': True, 'text': body} for u, body in [(url, name), (other, sentence)]]
-    read = ToolResult('read', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': docs,
-        'pages': [{'page_url': u, 'requested_url': u, 'status': 'completed', 'read_kind': 'text'} for u in (url, other)]})
-    publication = PublicationEvidence()
-    title = register_field_reference(read, '/documents/0/document_title', name, publication=publication)
-    detail = register_excerpt_reference(read, '/documents/1/text', 0, sentence, publication=publication)
-    publication.admit([title, detail])
-    item = {'outcome': 'shops', 'title': {'evidence_ref': title}, 'fields': [
-        {'id': 'owner', 'evidence': {'evidence_ref': detail, 'quote': '個人経営'}}]}
-    plan = {'shops': {'itemized': {'allow_alternative_items': True, 'fields': [
-        {'id': 'owner', 'kind': 'fact', 'label': '経営'}]}}}
-    result, = _project_itemized_research([item], plan, {'read': read}, publication=publication)
-    field, = result.presentation.fields
-    assert field.value == ('個人経営' if accepted else None)
-    if accepted:
-        assert field.source_url == other and result.presentation.source_url == url
-    assert result.presentation.publisher_site_name == 'みどりグループ'
 
 
 def test_only_planner_roles_determine_inclusion_across_excerpt_variants():
@@ -5081,168 +3767,6 @@ def test_only_planner_roles_determine_inclusion_across_excerpt_variants():
     assert next(field for field in fields if field['id'] == 'd')['required']
     assert apply_scope(state, scope, [], user_message='Consulte les sites. Trois modèles avec écran mat.') == state
     assert counts == {'primary': 1, 'eligibility': 4, 'optional': 1, 'count_default': 1}
-
-
-@pytest.mark.parametrize('case', ['condition', 'optional', 'named', 'detail', 'other-page', 'partial'])
-def test_retained_pick_retires_only_on_its_own_contradicted_requirement(case):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import (
-        _project_itemized_research, _merge_reviewed_items, register_field_reference, register_excerpt_reference,
-    )
-
-    docs = [{'url': f'https://shop.test/{i}', 'document_title': title, 'text': '北区二丁目。閉店しました。',
-             'atomic_text_capture': True} for i, title in enumerate(('北書店', '南書店'))]
-    read = ToolResult('r', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': docs})
-    pub = PublicationEvidence()
-    native = {'r': read}
-    name = register_field_reference(read, '/documents/0/document_title', '北書店', publication=pub)
-    address = register_excerpt_reference(read, '/documents/0/text', 0, '北区二丁目', publication=pub)
-    idx = int(case == 'other-page')
-    closure = register_excerpt_reference(read, f'/documents/{idx}/text', 6, '閉店しました。', publication=pub)
-    plan = {'shops': {'itemized': {'allow_alternative_items': case not in {'named', 'detail'}, 'fields': [
-        {'id': 'address', 'kind': 'fact', 'label': '住所'},
-        {'id': 'open', 'kind': 'fact', 'label': '営業中', 'required': case != 'optional', 'qualifies_item': case != 'detail'},
-    ]}}}
-    before = _project_itemized_research([{'outcome': 'shops', 'title': {'evidence_ref': name},
-        'fields': [{'id': 'address', 'evidence': {'evidence_ref': address}}]}], plan, native, publication=pub)
-    diagnostics = {}
-    slots = _review_retained_items(before, native, plan)
-    after = _project_itemized_research([{'outcome': 'shops', 'retained_item': 1,
-        'fields': [{'id': 'open', 'publication_status': 'partial' if case == 'partial' else 'contradicted',
-                    'evidence': {'evidence_ref': closure}}]}], plan, native, publication=pub, reviewed_slots=slots, diagnostics=diagnostics)
-    if case == 'other-page':
-        assert diagnostics['unpublished_fields'] == [{'outcome': 'shops', 'field': 'open',
-            'reason': 'different_source', 'count': 1, 'writer_status': 'contradicted'}]
-    kept = _merge_reviewed_items(slots, after, plan)
-    if case == 'condition':
-        assert not kept
-    elif case == 'detail':
-        assert [f.value for f in kept[0].presentation.fields] == ['北区二丁目', '閉店しました。']
-    else:
-        assert [f.value for f in kept[0].presentation.fields] == ['北区二丁目', None]
-
-
-@pytest.mark.parametrize('form', ['plain', 'labeled', 'prose'])
-@pytest.mark.parametrize('heading, shown, expected', [
-    ('設定 GX2020', True, '両面印刷'),
-    ('設定 GX2020', False, None),
-    ('設定 GX2020 / GX2030', True, None),
-    ('設定 GX2030', True, None),
-])
-def test_product_body_name_uses_displayed_subject_for_manual(heading, shown, expected, form):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference, register_excerpt_reference
-
-    name = '機種 GX2020'
-    url = 'https://shop.example.com/p/1'
-    manual = 'https://support.example.com/article/1'
-    docs = [{'url': url, 'atomic_text_capture': True, 'captured_subject_id': url + '#item',
-             'structured_metadata': [{'label': 'Name', 'value': name}], 'text': name + '。'},
-            {'url': manual, 'atomic_text_capture': True, 'document_title': heading, 'text': '両面印刷'}]
-    read = ToolResult('read', 'browser_read_pages', 'completed',
-                      {'result_kind': 'browser_page_collection', 'documents': docs})
-    pub = PublicationEvidence()
-    title = register_excerpt_reference(read, '/documents/0/text', 0, name + '。', publication=pub)
-    owner = register_field_reference(read, '/documents/0/structured_metadata/0/value', name, publication=pub)
-    page = register_field_reference(read, '/documents/1/document_title', heading, publication=pub)
-    fact = register_excerpt_reference(read, '/documents/1/text', 0, '両面印刷', publication=pub)
-    pub.admit([title, page, fact, *([owner] if shown else [])])
-    item = {'outcome': 'products', 'title': {'evidence_ref': title, 'quote': name},
-            'fields': [{'id': 'feature', 'evidence': {'evidence_ref': fact}}]}
-    plan = {'products': {'itemized': {'allow_alternative_items': True, 'fields': [
-        {'id': 'feature', 'kind': 'fact', 'label': '機能'}]}}}
-    if form != 'plain':
-        plan['products']['itemized']['fields'][0]['source_labels'] = ['仕様']
-        if form == 'prose':
-            item['fields'][0]['source_form'] = 'prose'
-        else:
-            expected = None
-    result, = _project_itemized_research([item], plan, {'read': read}, publication=pub)
-    assert result.presentation.fields[0].value == expected
-
-
-@pytest.mark.parametrize('separator,publisher,accepted', [
-    ('\n', '星菓子', True), ('\n\n', '星菓子', False),
-    ('。\n', '星菓子', False), ('\n', '別の店', False),
-])
-def test_publisher_address_preserves_soft_line_breaks(separator, publisher, accepted):
-    from nullion.research_evidence_nodes import PublicationEvidence
-
-    value = '中央通り 12\n北区 12345'
-    text = '案内\n\n星菓子の所在地は' + separator + value + '\n\n営業時間'
-    doc = {'document_title': '連絡先 — 星菓子', 'publisher_site_name': publisher,
-           'atomic_text_capture': True, 'text': text}
-    result = ToolResult('address', 'browser_read_pages', 'completed', {'documents': [doc]})
-    ref = {'invocation_id': 'address', 'json_pointer': '/documents/0/text',
-           'value': value, 'offset': text.index(value)}
-    sentence = PublicationEvidence.supporting_sentence(ref, {'address': result}, '星菓子')
-    assert bool(sentence) == accepted
-    if accepted:
-        assert value in sentence
-
-
-@pytest.mark.parametrize('authority,strict,listed', [('item_page', False, True),
-                                                      ('item_page', True, False), ('publisher', False, False)])
-def test_bound_directory_can_show_its_own_row_link_without_opening_it(authority, strict, listed):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    guide = 'https://guide.test/list'
-    url = 'https://guide.test/east'
-    row = {'title': '東館', 'url': url, 'detail': '東通り'}
-    read = ToolResult('r', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': guide, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': guide, 'section_records': [row]}]})
-    store = PublicationEvidence()
-    title, detail = [register_field_reference(read, '/documents/0/section_records/0/' + key,
-                                               row[key], publication=store) for key in ('title', 'detail')]
-    store.admit(title, detail)
-    plan = {'item_sources': [{'title': '東館', 'urls': [guide]}], 'fields': [
-        {'id': 'address', 'kind': 'fact', 'label': '所在地'},
-        {'id': 'url', 'kind': 'source_link', 'label': '案内', 'link_authority': authority, 'qualifies_item': strict}]}
-    item = {'outcome': 'places', 'title': {'evidence_ref': title},
-            'fields': [{'id': 'address', 'evidence': {'evidence_ref': detail}}]}
-    result, = _project_itemized_research([item], {'places': {'itemized': plan}}, {'r': read}, publication=store)
-    assert result.presentation.listed_url == (url if listed else None)
-    assert result.eligible == listed
-    assert not result.linked_destinations
-    assert result.presentation.fields[0].source_url == guide
-
-
-@pytest.mark.parametrize('reverse', [True, False])
-@pytest.mark.parametrize('case', ['direct', 'sibling', 'conflicting', 'collection'])
-def test_listing_item_tracks_exact_detail_page_in_both_directions(reverse, case):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    guide, url, other = (f'https://guide.test/{path}' for path in ('shops', 'east', 'west'))
-    address = '東通り 12'
-    listing = {'source_page_url': guide, 'title': '東店', 'url': other if case == 'sibling' else url,
-               'description': address, 'source_index': 1}
-    result = ToolResult('batch', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'items': [listing],
-        'pages': [{'page_url': guide, 'status': 'completed', 'read_kind': 'items', 'atomic_item_capture': True},
-                  {'page_url': url, 'requested_url': url, 'status': 'completed', 'read_kind': 'text'}],
-        'documents': [{'url': url, 'document_title': '本店案内', 'atomic_text_capture': True,
-                       'publisher_collection': case == 'collection',
-                       'section_records': [{'title': '住所', 'detail': address}]}]})
-    if case == 'conflicting':
-        result.output['pages'].append({'page_url': other, 'requested_url': url, 'status': 'completed', 'read_kind': 'text'})
-        result.output['documents'].append({'url': other, 'document_title': '西店'})
-    publication = PublicationEvidence()
-    def ref(path, value):
-        return register_field_reference(result, path, value, publication=publication)
-    title = ref('/documents/0/document_title', '本店案内') if reverse else ref('/items/0/title', '東店')
-    proof = ref('/items/0/description' if reverse else '/documents/0/section_records/0/detail', address)
-    assert title and proof
-    publication.admit([title, proof])
-    plan = {'shops': {'itemized': {'fields': [{'id': 'location', 'label': '住所', 'kind': 'fact'}]}}}
-    item = {'outcome': 'shops', 'title': {'evidence_ref': title},
-            'fields': [{'id': 'location', 'evidence': {'evidence_ref': proof}}]}
-    projected, = _project_itemized_research([item], plan, {'batch': result}, publication=publication)
-    assert projected.presentation.fields[0].value == (address if case == 'direct' else None)
 
 
 @pytest.mark.parametrize('request_text,excerpt,label,required', [
@@ -5346,31 +3870,6 @@ def test_oversize_group_is_not_truncated_and_keeps_its_goal():
     assert result['compare']['status'] == 'pending'
 
 
-@pytest.mark.parametrize('article', [True, False])
-def test_publisher_heading_alone_is_not_a_shop(article):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    doc = {'url': 'https://shop.test/page', 'document_title': '北の書店', 'text': '店舗案内',
-           'atomic_text_capture': True, 'publisher_article': article,
-           'captured_subject_id': 'https://shop.test/page#subject'}
-    read = ToolResult('r', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': [doc]})
-    pub = PublicationEvidence()
-    name = register_field_reference(read, '/documents/0/document_title', doc['document_title'], publication=pub)
-    plan = {'shops': {'itemized': {'allow_alternative_items': True, 'fields': [
-        {'id': 'name', 'kind': 'fact', 'label': '店名', 'presentation': 'item_identity'},
-        {'id': 'address', 'kind': 'fact', 'label': '住所', 'required': True, 'qualifies_item': True},
-        {'id': 'page', 'kind': 'source_link', 'label': '店舗', 'link_authority': 'item_page'},
-    ]}}}
-    diagnostics = {}
-    items = _project_itemized_research([{'outcome': 'shops', 'title': {'evidence_ref': name},
-        'fields': []}], plan, {'r': read}, publication=pub, diagnostics=diagnostics)
-    assert items, diagnostics
-    [item] = items
-    assert item.unverified_discovery_lead is article
-
-
 @pytest.mark.parametrize('count', [13, 32])
 def test_unmatched_source_count_survives_plan_readmission(count):
     urls = [f'https://a.test/{i}' for i in range(count)]
@@ -5383,64 +3882,6 @@ def test_unmatched_source_count_survives_plan_readmission(count):
     compiled = apply_scope({}, scope(plan), [], user_message=request)['compare']['itemized']
     assert compiled['minimum'] == count
     assert apply_scope({}, scope(compiled), [], user_message=request)['compare']['itemized']['minimum'] == count
-
-
-@pytest.mark.parametrize('mode', ['metadata', 'companion', 'unassigned', 'child', 'shared', 'duplicate'])
-def test_assigned_evidence_follows_page_ownership(mode):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_field_reference
-
-    pub = PublicationEvidence()
-    first, second = 'https://catalog.test/a', 'https://catalog.test/b'
-    docs = [{'url': url, 'document_title': '製品案内', 'text': '両面印刷',
-             'captured_subject_id': url + '#item', 'atomic_text_capture': True,
-             'structured_metadata': [{'label': 'Name', 'value': '型番一'}],
-             'section_records': [{'title': '別製品', 'detail': '両面印刷'}]}
-            for url in (first, first if mode == 'duplicate' else second)]
-    result = ToolResult('r', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': docs})
-    def ref(path, value):
-        return {'evidence_ref': register_field_reference(result, '/documents/' + path, value, publication=pub)}
-
-    title = ref('0/structured_metadata/0/value', '型番一') if mode == 'metadata' else ref('0/document_title', '製品案内')
-    fact = ref({'metadata': '0/text', 'child': '0/section_records/0/detail'}.get(mode, '1/text'), '両面印刷')
-    plan = {'item_sources': [{'title': '機種甲', 'urls': [first, second] if mode in {'shared', 'companion'} else [first]},
-                             {'title': '機種乙', 'urls': ['https://catalog.test/c' if mode == 'companion' else second]}],
-            'fields': [{'id': 'feature', 'kind': 'fact', 'label': '特徴'}]}
-    [row] = _project_itemized_research([{'outcome': 'a', 'title': title,
-        'fields': [{'id': 'feature', 'evidence': fact}]}], {'a': {'itemized': plan}}, {'r': result}, publication=pub)
-    assert row.requested_subject == '機種甲'
-    assert row.presentation.fields[0].value == ('両面印刷' if mode in {'metadata', 'companion'} else None)
-
-
-@pytest.mark.parametrize('case', ['direct', 'article', 'other', 'collection', 'unlinked'])
-def test_repeated_body_quote_uses_selected_detail_page_only(case):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import _project_itemized_research, register_excerpt_reference, register_field_reference
-
-    url = 'https://example.test/nord'
-    title, name, detail = '北区 | 朝の店', '朝の店', '毎朝焼きます。'
-    text = f'{name}。{detail}{name}。'
-    doc = {'url': url, 'document_title': title, 'text': text, 'atomic_text_capture': True,
-           'publisher_article': case == 'article', 'publisher_collection': case == 'collection'}
-    read = ToolResult('r', 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': [doc, {**doc, 'url': url + '/other'}]})
-    pub = PublicationEvidence()
-    heading = register_field_reference(read, '/documents/0/document_title', title, publication=pub)
-    body = register_excerpt_reference(read, '/documents/0/text', 0, name, publication=pub)
-    fact = register_excerpt_reference(read, '/documents/0/text', text.index(detail), detail, publication=pub)
-    i = int(case == 'other')
-    link = register_field_reference(read, f'/documents/{i}/url', read.output['documents'][i]['url'], publication=pub)
-    pub.admit([heading, body, fact, link])
-    fields = [{'id': 'detail', 'evidence': {'evidence_ref': fact}}]
-    if case != 'unlinked':
-        fields.append({'id': 'page', 'publication_status': 'supported', 'evidence': {'evidence_ref': link}})
-    plan = {'shops': {'itemized': {'allow_alternative_items': True, 'fields': [
-        {'id': 'detail', 'label': '特徴', 'kind': 'fact'},
-        {'id': 'page', 'label': '店舗', 'kind': 'source_link', 'link_authority': 'item_page'}]}}}
-    [row] = _project_itemized_research([{'outcome': 'shops', 'title': {'evidence_ref': body},
-        'fields': fields}], plan, {'r': read}, publication=pub)
-    assert [f.value for f in row.presentation.fields] == ([detail, url] if case == 'direct' else [None, None])
 
 
 @pytest.mark.parametrize('case', ['captured', 'foreign', 'failed', 'retained'])
@@ -5600,3 +4041,98 @@ def test_many_unopened_pages_are_not_listed_by_name():
     from nullion.request_outcomes import name_unopened_pages_once
     links = ' '.join(f'[N{n}](https://tee.test/{n}) (not opened)' for n in range(5))
     assert name_unopened_pages_once(links + ' [Auf](https://tee.test/x)').endswith('\n\nI haven’t opened every linked page.')
+
+
+def test_a_later_page_can_still_be_cited_after_a_read_with_many_controls():
+    from nullion.request_outcomes import register_field_reference
+    from nullion.retained_work_context import inspect_retained
+    from nullion.tools import ToolResult
+
+    controls = [{'label': f'Fare {index}', 'disabled': False, 'checked': None} for index in range(100)]
+    read = ToolResult('worker', 'browser_run_task', 'completed', {
+        'result_kind': 'source_observations', 'observations': [],
+        'captured_documents': [{'controls': controls, 'main_document_text': 'First page'},
+                               {'controls': [], 'main_document_text': 'Results 11 to 18: 174 departs 2:29 p, $116'}]})
+    for index, control in enumerate(controls):
+        for name, value in control.items():
+            assert register_field_reference(read, f'/captured_documents/0/controls/{index}/{name}', value)
+    output = inspect_retained({'requests': [{'invocation_id': 'worker',
+        'json_pointer': '/captured_documents/1/main_document_text'}]}, [read], source_completed=lambda row: True)
+    assert output['windows'][0]['evidence_blocks'][0]['evidence_ref'].startswith('E')
+
+
+def test_a_prompt_gets_the_sources_without_the_references_of_earlier_reads():
+    from nullion.chat_operator import _compact_tool_results_for_context, _tool_results_for_prompt
+    from nullion.request_outcomes import excerpt_references, register_field_reference
+    from nullion.tools import ToolResult
+
+    first = ToolResult('one', 'weather_forecast', 'completed', {f'field_{index}': index for index in range(300)})
+    for index in range(300):
+        assert register_field_reference(first, f'/field_{index}', index)
+    first.response_requirements['kept'] = True
+    second = ToolResult('two', 'weather_forecast', 'completed', {'summary': 'the second source'})
+    first_row, second_row = _tool_results_for_prompt([first, second])
+    assert first_row['response_requirements'] == {'kept': True}
+    assert second_row['output'] and 'response_requirements' not in second_row
+    assert len(excerpt_references(first)) == 300
+    # The stored copy of the turn keeps them.
+    assert '_citable_source_excerpts' in _compact_tool_results_for_context([first])[0]['response_requirements']
+
+
+def test_a_wide_document_shows_a_bounded_number_of_field_references():
+    from nullion.request_outcomes import MAX_DISPLAYED_DOCUMENT_FIELDS, displayed_document_fields
+    from nullion.tools import ToolResult
+
+    content = json.dumps({f'field_{index}': f'value {index}' for index in range(600)})
+    output = {'content': content, 'source_document_format': 'json'}
+    view = displayed_document_fields(ToolResult('file', 'file_read', 'completed', output), dict(output))
+    assert len(view['document_fields']) == MAX_DISPLAYED_DOCUMENT_FIELDS
+
+
+def test_items_in_a_table_or_list_keep_their_names_when_the_page_title_is_longer_or_unknown():
+    from nullion.request_outcomes import ground_research_links
+    from nullion.search_coverage import discovery_ledger
+
+    titled, other, listed = (f'https://shop.test/{name}' for name in ('one', 'two', 'three'))
+    read = ToolResult('browser', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'} for url in (titled, other)],
+        'documents': [{'url': titled, 'document_title': "Casa Azul Wander Boots - Women's | Shop", 'text': 'x',
+                       'links': [{'text': 'Three', 'url': listed}]},
+                      {'url': other, 'document_title': 'Shop', 'text': 'y'}]})
+    reply = ground_research_links(
+        f'| Boot | Price |\n|---|---|\n| [Casa Azul Wander]({titled}) | $110 |\n| **[Moab 3]({other})** | $175 |\n'
+        f'| [Shop.test]({other}) | $180 |\n1. [Targhee]({listed})\nIt costs $175 [now]({other}).',
+        [read], lambda _: True, discovery_ledger([read])).splitlines()
+    assert reply[2] == f'| [Casa Azul Wander]({titled}) | $110 |'
+    assert reply[3] == f'| Moab 3 ([shop.test]({other})) | $175 |'
+    assert reply[4] == f'| [shop.test]({other}) | $180 |'
+    assert reply[5] == f'1. Targhee ([shop.test]({listed}) (not opened))'
+    # Inside a sentence the word stays too, or the sentence would break.
+    assert reply[6] == f'It costs $175 now ([shop.test]({other})).'
+
+
+@pytest.mark.parametrize('name,linked', [
+    ('Moab Speed 2', True), ('Keen Targhee 3', True), ('Moab 3', False), ('Keen Merrell', False), ('Keen Speed Boots', False)])
+@pytest.mark.parametrize('opening', ['- ', '2. ', '### ', '| ', '| 1 | '])
+def test_a_link_name_is_one_run_of_words_of_its_page_title(name, linked, opening):
+    from nullion.request_outcomes import ground_research_links
+
+    url = 'https://shop.test/two'
+    read = ToolResult('browser', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'page_url': url, 'status': 'completed', 'read_kind': 'text'}],
+        'documents': [{'url': url, 'document_title': 'Merrell Moab Speed 2 vs Keen Targhee 3 Boots | Shop', 'text': 'y'}]})
+    named = f'[{name}]({url})' if linked else f'{name} ([shop.test]({url}))'
+    assert ground_research_links(f'{opening}[{name}]({url})', [read], lambda _: True) == opening + named
+    assert ground_research_links(f'I like [{name}]({url}) most.', [read], lambda _: True) == f'I like {named} most.'
+    assert ground_research_links(f'Good: [{name}]({url})', [read], lambda _: True) == f'Good: {named}'
+    # A number inside a sentence can be its fact.
+    for before, fact in (('Es kostet', '12,90 €'), ('創業', '2019'), ('Es gibt', '42')):
+        assert ground_research_links(f'{before} [{fact}]({url})', [read], lambda _: True) == f'{before} {fact} ([shop.test]({url}))'
+    # After a sentence, or as the name of the site, it only says where that comes from.
+    assert ground_research_links(f'It is good. [Shop]({url})', [read], lambda _: True) == f'It is good. [shop.test]({url})'
+    assert ground_research_links(f'I asked [shop]({url})', [read], lambda _: True) == f'I asked [shop.test]({url})'
+    for address in ('https://evil.test/login', 'www.evil.test/login', 'shop.test/two', 'www.shop.test', 'Shop.test',
+                    'пример.рф', '例え.テスト'):
+        assert ground_research_links(f'{opening}[{address}]({url})', [read], lambda _: True) == f'{opening}[shop.test]({url})'

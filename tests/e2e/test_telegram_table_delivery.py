@@ -171,3 +171,99 @@ async def test_telegram_delivers_selected_format_without_running_the_model_again
             assert "地点 23".encode() in data
             if extension == ".html":
                 assert data.count(b"<tr>") == 25
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("table_arrives", ["last", "first"])
+@pytest.mark.parametrize("selection", ["1", "2"])
+async def test_choice_reaches_its_table_although_another_request_began_meanwhile(
+    tmp_path, monkeypatch, selection, table_arrives,
+):
+    """Two requests overlap. The full answer ends with its own numbered list, which the person never sees."""
+    import json
+
+    monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path / "workspaces"))
+    rows = "確認済みの結果\n\n| 列車 | 発 | 着 | 注記 |\n|---|---|---|---|\n" + "\n".join(
+        f"| 列車 {index:02} | 9:{index:02} | 11:{index:02} | " + "観測データ " * 24 + "|" for index in range(28)
+    ) + "\n\n1. 帰りの列車を表示\n2. 切符の買い方を説明"
+    release = {"列車": threading.Event(), "天気": threading.Event()}
+    calls = []
+
+    class Model:
+        def create(self, **kwargs):
+            context = json.dumps(kwargs.get("messages", []), ensure_ascii=False)
+            if "allowed_target_indexes" in context:
+                return {"content": [{"type": "text", "text": '{"relationship":"separate","confidence":1}'}]}
+            protocol = workflow_provider_reply(kwargs, completion=True)
+            if protocol is not None:
+                return protocol
+            subject = "天気" if "天気" in context else "列車"
+            calls.append(subject)
+            assert release[subject].wait(20)
+            return {"stop_reason": "end_turn", "content": [{"type": "text",
+                "text": rows if subject == "列車" else "晴れです。"}]}
+
+    model = Model()
+    _, runtime, _db = setup(tmp_path, monkeypatch, model)
+    settings = load_settings(env={"NULLION_TELEGRAM_OPERATOR_CHAT_ID": "42", "NULLION_TELEGRAM_CHAT_ENABLED": "true",
+        "NULLION_TASK_PLANNER_FEED_MODE": "off"})
+    service = ChatOperatorService(runtime=runtime, settings=settings, bot_token="123456:fixture",
+        operator_chat_id="42", model_client=model, agent_orchestrator=AgentOrchestrator(model_client=model))
+    actor, bot = SimpleNamespace(id=42, is_bot=False), SimpleNamespace(id=123456, is_bot=True)
+    chat = SimpleNamespace(id=42, type="private")
+    sent, documents = [], []
+
+    async def nothing(*args, **kwargs):
+        return True
+
+    chat.send_action = nothing
+
+    class Message:
+        reply_to_message = None
+
+        def __init__(self, text, identity):
+            self.text, self.message_id, self.chat, self.from_user = text, identity, chat, actor
+
+        async def reply_text(self, text, **kwargs):
+            published = SimpleNamespace(message_id=100 + len(sent), text=text, chat=chat, from_user=bot,
+                                        edit_text=nothing, delete=nothing)
+            sent.append(published)
+            return published
+
+        async def reply_document(self, document, **kwargs):
+            documents.append((Path(document.name).name, document.read()))
+            return SimpleNamespace(message_id=500 + len(documents), chat=chat, from_user=bot)
+
+    def send(text, identity):
+        return asyncio.create_task(service.on_message(SimpleNamespace(update_id=identity, message=Message(text, identity),
+            effective_chat=chat, effective_user=actor), SimpleNamespace(bot=bot)))
+
+    async def working_on(subject):
+        for _ in range(400):
+            if subject in calls:
+                return
+            await asyncio.sleep(.05)
+        pytest.fail(f"The request about {subject} never reached the model")
+
+    try:
+        trains = send("列車の一覧をお願いします。", 10)
+        await working_on("列車")
+        weather = send("天気はどうですか。", 11)
+        await working_on("天気")
+        for subject, task in ((("天気", weather), ("列車", trains)) if table_arrives == "last"
+                              else (("列車", trains), ("天気", weather))):
+            release[subject].set()
+            await asyncio.wait_for(task, 30)
+        assert any("HTML file" in message.text for message in sent)
+        assert not any("切符の買い方" in message.text for message in sent)
+        before = len(sent), len(calls)
+        await asyncio.wait_for(send(selection, 12), 30)
+    finally:
+        for event in release.values():
+            event.set()
+    assert len(calls) == before[1], "The choice is read from the saved rows, not by the model"
+    if selection == "1":
+        assert "列車 27" in "".join(message.text for message in sent[before[0]:]) and not documents
+    else:
+        (name, data), = documents
+        assert name == "results-table.html" and data.count(b"<tr>") == 29 and "列車 27".encode() in data

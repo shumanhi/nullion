@@ -66,8 +66,11 @@ def later_view(language, sizes, *, program, single=False, number=True):
 
 
 def passages(value):
-    """Every shown passage, in the short rows and in the longer view of a recent read."""
+    """Every shown passage, in the short rows, in a longer view, and in a text that is shown in full."""
     if isinstance(value, dict):
+        for block in value.get("evidence_blocks") or ():
+            yield {"text": value["body"][block["offset"]:block["offset"] + block["length"]],
+                   "evidence_ref": block["evidence_ref"]}
         if isinstance(value.get("text"), str) and "evidence_ref" in value:
             yield value
         value = list(value.values())
@@ -88,6 +91,28 @@ def test_every_total_is_still_there_with_its_proof(language, program, single, si
     for n in range(sum(sizes)):
         assert any(total(language, n) in fact["text"] and fact["evidence_ref"] in issued for fact in shown), n
     assert len(json.dumps(outputs, ensure_ascii=False)) <= limit
+
+
+@pytest.mark.parametrize("single", [False, True])
+@pytest.mark.parametrize("sizes", [[14], [10, 8], [13, 12]])
+def test_facts_in_words_stay_until_the_answer(sizes, single, monkeypatch):
+    """No amount or date marks them, so the short rows leave them out. So the texts stay while they fit."""
+    side = "Vielen Dank für Ihre Nachricht und bis bald. " * 30
+
+    def worded(language, n, *, number=True):
+        return plain_mail(n, f"{side}\nKontakt: Frau Muster{chr(65 + n) * 2}.\n{side}")
+
+    monkeypatch.setitem(globals(), "mail", worded)
+    outputs, _, limit = later_view("fr", sizes, program=True, single=single)
+    text = json.dumps(outputs, ensure_ascii=False)
+    assert all(f"Muster{chr(65 + n) * 2}." in text for n in range(sum(sizes)))
+    assert len(text) <= limit <= 96_000
+
+
+def test_one_short_mail_asks_for_no_extra_room():
+    result, = read("one", [plain_mail(0, "Hallo " * 40)])
+    assert mail_history_chars([result], {result.invocation_id: {"model_iteration": 1}}, 5,
+                              standard=RESEARCH_EVIDENCE_CHARS) < RESEARCH_EVIDENCE_CHARS
 
 
 @pytest.mark.parametrize("language", ["fr", "ja"])

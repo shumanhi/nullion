@@ -620,13 +620,13 @@ def test_temporary_memory_requires_user_evidence_and_never_promotes(tmp_path):
     project = "El proyecto del trimestre se llama Lumbre"
     proposals = [
         {"key": "資料", "value": document, "kind": "fact",
-         "source_quote": document, "content_type": "temporary_memory"},
+         "source_quote": document, "content_type": "temporary_memory", "applies_to": "later_requests"},
         {"key": "proyecto", "value": project, "kind": "environment_fact",
-         "source_quote": project, "content_type": "temporary_memory"},
+         "source_quote": project, "content_type": "temporary_memory", "applies_to": "later_requests"},
         {"key": "unsupported", "value": "invented detail", "kind": "fact",
-         "source_quote": document, "content_type": "temporary_memory"},
+         "source_quote": document, "content_type": "temporary_memory", "applies_to": "later_requests"},
         {"key": "credential", "value": "password example", "kind": "fact",
-         "source_quote": "password example", "content_type": "temporary_memory"},
+         "source_quote": "password example", "content_type": "temporary_memory", "applies_to": "later_requests"},
     ]
 
     class Model:
@@ -670,7 +670,7 @@ def test_temporary_builder_reflection_preserves_legacy_durable_facts(tmp_path):
         "runtime": runtime, "owner": owner, "existing": [durable], "user_message": statement,
         "raw_json": json.dumps({"entries": [{
             "key": "editor", "value": statement, "source_quote": statement, "kind": "fact",
-            "content_type": "temporary_memory",
+            "content_type": "temporary_memory", "applies_to": "later_requests",
         }]}),
     })["result"]
     assert result.removed == 0

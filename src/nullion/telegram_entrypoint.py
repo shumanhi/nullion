@@ -19,7 +19,7 @@ import threading
 from typing import Callable
 
 from nullion.config import ProviderBinding, load_env_file_into_environ, load_settings
-from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint
+from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint, start_when_keys_open
 from nullion.artifacts import ensure_artifact_root
 from nullion.live_model import tool_model
 from nullion.runtime_config import workspace_plugin_kwargs_from_settings as _workspace_plugin_kwargs_from_settings
@@ -626,22 +626,30 @@ def _build_runtime_service_from_settings(
 
         return cron_delivery_target(job, channel, settings=_current_service_settings())
 
-    def _notify_cron_approval_required(job, channel: str, target: str, result: dict) -> None:
-        _ = (job, channel, target)
+    def _report_unseen_cron_approval(job, approval_id: str) -> None:
+        from nullion.doctor_crons import report_unseen_approval
+
+        report_unseen_approval(runtime, job, approval_id)
+
+    def _notify_cron_approval_required(job, channel: str, target: str, result: dict) -> bool:
+        _ = (job, target)
         approval_id = str((result or {}).get("approval_id") or "").strip()
         if not approval_id:
-            return
+            return False
         try:
             from nullion.workspace_notifications import broadcast_pending_approval
 
-            broadcast_pending_approval(
+            delivered = broadcast_pending_approval(
                 runtime,
                 approval_id,
                 settings=_current_service_settings(),
                 include_origin=True,
             )
+            # The Web chat shows every pending card by itself.
+            return bool(delivered) or channel == "web"
         except Exception:
             logger.debug("Could not deliver manual cron approval request", exc_info=True)
+            return False
 
     def _run_cron_agent_turn(
         job,
@@ -874,6 +882,7 @@ def _build_runtime_service_from_settings(
                 clear_background_delivery=None,
                 silent_delivery_text=manual_cron_silent_delivery_text,
                 notify_approval_required=_notify_cron_approval_required,
+                report_unseen_approval=_report_unseen_cron_approval,
                 record_chat_turn=_record_cron_delivery_chat_turn,
                 performance_enabled=lambda conversation_id: performance_display_enabled_for_chat(
                     runtime, chat_id=conversation_id),
@@ -1225,7 +1234,8 @@ def main(
 
     # ── Initial build (fail-fast; launchd / systemd will restart us) ─────────
     try:
-        service = service_builder(checkpoint_path=checkpoint, env_path=env_path)
+        service = start_when_keys_open(lambda: service_builder(checkpoint_path=checkpoint, env_path=env_path),
+                                       checkpoint_path=checkpoint, env_path=env_path)
     except Exception:
         logger.exception(
             "Failed to start Nullion Telegram operator (checkpoint=%s, env_path=%s)",

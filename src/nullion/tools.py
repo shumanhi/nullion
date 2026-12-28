@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from nullion.reasoning_guidance import LIKELY_HOUR_GUIDANCE
 from nullion.runtime_home import feature_enabled as _env_flag, integer_setting
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +23,7 @@ from zoneinfo import ZoneInfo
 from email.message import EmailMessage
 import errno
 from enum import Enum
-from fnmatch import fnmatch
+from fnmatch import fnmatch, fnmatchcase
 import hashlib
 import glob
 import html
@@ -92,6 +93,7 @@ from nullion.approvals import (
 from nullion.audit import make_audit_record
 from nullion.events import make_event
 from nullion.policy import (
+    CONNECTOR_ADDRESS_PREFIX,
     BoundaryFact,
     BoundaryKind,
     BoundaryPolicyRequest,
@@ -899,7 +901,7 @@ _FILESYSTEM_PATH_ARGUMENTS_BY_TOOL = {
     "file_patch": ("path",),
     "image_extract_text": ("path",),
     "image_generate": ("source_path", "output_path"),
-    "image_render": ("output_path",),
+    "image_render": ("photo_path", "output_path"),
     "document_create": ("output_path",),
     "presentation_create": ("output_path",),
     "spreadsheet_create": ("output_path",),
@@ -1334,6 +1336,7 @@ def _boundary_approval_context_from_fact(fact) -> dict[str, object] | None:
         }
     if fact.kind is BoundaryKind.ACCOUNT_ACCESS:
         account_type = fact.attributes.get("account_type", "unknown")
+        one_address = fact.target.startswith(CONNECTOR_ADDRESS_PREFIX)
         return {
             "tool_name": fact.tool_name,
             "boundary_kind": fact.kind.value,
@@ -1342,7 +1345,7 @@ def _boundary_approval_context_from_fact(fact) -> dict[str, object] | None:
             "account_type": account_type,
             "selector_candidates": {
                 "allow_once": fact.target,
-                "always_allow": f"{account_type}:*",
+                "always_allow": fact.target if one_address else f"{account_type}:*",
             },
         }
     return None
@@ -1763,6 +1766,9 @@ class ToolSpec:
     input_schema: dict[str, object] | None = None
     capability_tags: tuple[str, ...] = ()
     continuation_tools: tuple[str, ...] = ()
+    # A short list of saved items, read without arguments, that a change in continuation_tools needs for its ID.
+    # The runtime reads it with the plan, so that finding the item takes no model call of its own.
+    lookup_before_change: bool = False
     source_artifact_extensions: tuple[str, ...] = ()
     source_artifact_only: bool = False
     delegated_tools: tuple[str, ...] = ()
@@ -1795,6 +1801,10 @@ class ToolSpec:
     code_mode_allowed: bool | None = None
     # New-layer efficiency precondition, declared by an adapter, never prose routing.
     code_mode_observation_tools: tuple[str, ...] = ()
+    # Where a completed output keeps what was asked for: path ("results[]") to field names. A program is written before
+    # the first receipt, so without this the model spends steps on looking at keys. Name only fields the adapter always
+    # returns when it has them; a test compares them with a real receipt.
+    output_fields: Mapping[str, tuple[str, ...]] | None = None
     # Adapter-approved native UI controls still use ordinary action policy.
     code_mode_ui_interaction: bool = False
     # Optional adapter-owned, read-only projection of retained evidence for an
@@ -1943,6 +1953,23 @@ def tool_execution_cancelled() -> bool:
     return bool(checker is not None and checker())
 
 
+def begin_tool_action() -> bool:
+    """Say that the request now sends, books or changes something. False if it was stopped just before."""
+    begin = getattr(_TOOL_EXECUTION_CANCEL_CHECK.get(), "begin_action", None)
+    return begin is None or begin()
+
+
+def _changes_something(spec: ToolSpec) -> bool:
+    """Whether stopping the request during this tool could leave something half done for the person.
+
+    A new file is only the request's own result. In the browser the press guard holds each press that could
+    buy, book, pay, cancel or send, and reports the confirmed one itself.
+    """
+    if spec.side_effect_class is ToolSideEffectClass.WRITE:
+        return not (spec.produced_artifact_extensions or spec.source_artifact_only or spec.name.startswith("browser_"))
+    return spec.side_effect_class is not ToolSideEffectClass.READ
+
+
 def tool_execution_owner() -> dict[str, str]:
     """Return only structured owner ids for internal worker diagnostics."""
     authority = _TOOL_EXECUTION_AUTHORITY.get()
@@ -2058,16 +2085,24 @@ _MAX_TERMINAL_ARTIFACT_SCAN_ENTRIES = 10000
 
 from nullion.workflow_validity import EXECUTION_WINDOW_SCHEMA
 
+# Checked before the change runs, see agent_turn/saved_items.py.
+_IDENTIFIED_BY = {
+    "type": "string", "enum": ["message", "all", "quoted_message", "previous_exchange", "unclear"],
+    "description": "How the user shows which saved item is meant. message only if the current message itself names or "
+                   "describes it, by its subject, time or place in a list. A word that only points back, such as it or that "
+                   "one, is not a description. all if it asks for every saved item. quoted_message if they replied to a message about it. "
+                   "previous_exchange if the exchange just before was about it. Otherwise unclear.",
+}
 _CRON_TOOL_PROPERTIES: dict[str, dict[str, object]] = {
     "id": {"type": "string", "description": "Cron job id. Required for update operations."},
     "name": {"type": "string", "description": "Human-readable cron name."},
     "schedule": {"type": "string", "description": "Cron expression without a timezone suffix."},
     "schedule_timezone": {"type": "string", "description": "Optional separate IANA timezone for the cron expression."},
-    "task": {"type": "string", "description": "Task instructions to run when the cron fires."},
+    "task": {"type": "string", "description": "Task instructions to run when the cron fires. A run knows its date and works out the public holidays of any country or region by itself. For a job that only skips such days, name the days, and name no calendar, website or authority to check, unless the user did."},
     "enabled": {"type": "boolean", "description": "Whether the cron is active."},
     "workspace_id": {"type": "string", "description": "Workspace id that owns the cron."},
-    "delivery_channel": {"type": "string", "description": "Delivery channel such as web, telegram, slack, or discord."},
-    "delivery_target": {"type": "string", "description": "Channel-specific delivery target."},
+    "delivery_channel": {"type": "string", "description": "web, telegram, slack or discord. Set it only when the user names where the job reports. Left out, a new job reports to the current chat and a changed job keeps its place. Leave it out too when the user means this chat."},
+    "delivery_target": {"type": "string", "description": "Channel-specific delivery target. Set it only when the user names one."},
     "html_image_delivery_mode": {
         "type": "string",
         "description": "HTML image delivery mode: linked, auto, or self_contained.",
@@ -2081,6 +2116,10 @@ _CRON_TOOL_PROPERTIES: dict[str, dict[str, object]] = {
                 "type": "string",
                 "enum": ["verified_matches_only", "report_each_run"],
                 "description": "Notification policy selected from the user request. Preserve it on updates unless the user changes the notification requirements.",
+            },
+            "fixed_message": {
+                "type": "string",
+                "description": "The exact message, if its words are the same in every run, such as a question or a reminder, also if some days are skipped. Empty only if a run has to find out what to write, such as a price, a result or news. Set it again whenever the task changes.",
             },
             "requires_attachment_delivery": {"type": "boolean"},
             "required_artifact_extensions": {"type": "array", "items": {"type": "string"}},
@@ -2115,8 +2154,11 @@ def _default_tool_schemas():
     return {
         "create_cron": {
             "type": "object",
-            "properties": copy.deepcopy(_CRON_TOOL_PROPERTIES),
-            "required": ["name", "schedule", "task"],
+            # A new job says when it sends. An update keeps what is saved.
+            "properties": {**copy.deepcopy(_CRON_TOOL_PROPERTIES), "artifact_delivery_options": {
+                **copy.deepcopy(_CRON_TOOL_PROPERTIES["artifact_delivery_options"]), "required": ["alert_delivery_mode", "fixed_message"],
+                "default": {"alert_delivery_mode": "report_each_run"}}},
+            "required": ["name", "schedule", "task", "artifact_delivery_options"],
             "additionalProperties": False,
         },
         "list_crons": {
@@ -2138,7 +2180,7 @@ def _default_tool_schemas():
         },
         "update_cron": {
             "type": "object",
-            "properties": copy.deepcopy(_CRON_TOOL_PROPERTIES),
+            "properties": {**copy.deepcopy(_CRON_TOOL_PROPERTIES), "identified_by": _IDENTIFIED_BY},
             "required": ["id"],
             "additionalProperties": False,
         },
@@ -2150,14 +2192,14 @@ def _default_tool_schemas():
         },
         "delete_reminder": {
             "type": "object",
-            "properties": {"task_id": {"type": "string", "description": "Reminder task id to delete."}},
+            "properties": {"task_id": {"type": "string", "description": "Reminder task id to delete."}, "identified_by": _IDENTIFIED_BY},
             "required": ["task_id"],
             "additionalProperties": False,
         },
         "update_reminder": {
             "type": "object",
             "properties": {
-                "task_id": {"type": "string", "description": "Reminder task id to update."},
+                "task_id": {"type": "string", "description": "Reminder task id to update."}, "identified_by": _IDENTIFIED_BY,
                 "text": {"type": "string", "description": "New reminder message. Omit to keep the current text."},
                 "due_at": {
                     "type": "string",
@@ -2174,7 +2216,7 @@ def _default_tool_schemas():
         "toggle_cron": {
             "type": "object",
             "properties": {
-                "id": {"type": "string", "description": "Single cron job id to enable or disable."},
+                "id": {"type": "string", "description": "Single cron job id to enable or disable."}, "identified_by": _IDENTIFIED_BY,
                 "ids": {
                     "type": "array",
                     "description": "Exact cron ids from list_crons to enable or disable as one bulk operation.",
@@ -3716,7 +3758,7 @@ def _terminal_shell_preflight_failure(invocation: ToolInvocation, *, execution_c
         "recovery": {"kind": "correct_arguments", "retry_tool_name": "terminal_exec",
             "approval_bypass": False, "argument_constraints": {"field": "command",
                 "filesystem_targets": "literal paths or supported selection patterns"},
-            "instruction": "The command did not execute. Resolve dynamic filesystem paths in a separate read-only step, then retry with explicit paths and supported shell syntax. Normal approvals and policy still apply."}}
+            "instruction": "The command did not execute. Resolve dynamic filesystem paths in a separate read-only step, then retry with explicit paths and plain commands. Loops, functions and eval are not supported. An if is, as long as it only shows files, such as: if [ -f /path ]; then cat /path; else echo none; fi. For anything else join plain commands with && or ||. Normal approvals and policy still apply."}}
 
 
 def _terminal_shell_tokens(command: str) -> list[str]:
@@ -4455,10 +4497,11 @@ class SubprocessTerminalExecutorBackend:
         # when Nullion itself runs in its installed virtual environment.
         # Activate that existing environment after shell profiles; never
         # rewrite scripts, install packages, or retry a command automatically.
-        runtime_env = None
+        from nullion.env_secrets import without_secrets
+
+        runtime_env = without_secrets(os.environ)
         if sys.prefix != sys.base_prefix and sys.executable:
             python_bin = str(Path(sys.executable).parent)
-            runtime_env = dict(os.environ)
             runtime_env["PATH"] = python_bin + os.pathsep + runtime_env.get("PATH", "")
             runtime_env["VIRTUAL_ENV"] = sys.prefix
             runtime_env.pop("PYTHONHOME", None)
@@ -4660,7 +4703,9 @@ class SandboxLauncherTerminalExecutorBackend:
     ) -> TerminalExecutionResult:
         del shell
         invocation = self._build_invocation(command, policy=policy)
-        env = {**os.environ, **invocation.env}
+        from nullion.env_secrets import without_secrets
+
+        env = {**without_secrets(os.environ), **invocation.env}
         try:
             if os.name == "posix":
                 completed = SubprocessTerminalExecutorBackend._run_owned_process(
@@ -5180,6 +5225,9 @@ class ToolRegistry:
         research_result = before_tool(spec, invocation)
         if research_result is not None:
             return research_result
+        if _changes_something(spec) and not begin_tool_action():
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                {"reason": "request_cancelled", "executed": False})
         result = _invoke_tool_handler_with_timeout(spec, handler, invocation)
         metadata = dict(result.response_requirements) if isinstance(result.response_requirements, dict) else {}
         metadata.pop('_native_unavailable_file_producer_formats',None)
@@ -5323,6 +5371,12 @@ def _load_sentinel_policy() -> SentinelPolicy:
         return SentinelPolicy()
 
 
+def _connector_address_message(target: str) -> str:
+    provider_id, address = target.removeprefix(CONNECTOR_ADDRESS_PREFIX).split(":", 1)
+    return (f"The connector {provider_id} has no saved address, so its key was not sent to {address}. "
+            f"Allow this address, or set the connector's Base URL in Settings > Users > Connections.")
+
+
 def _connector_access_enabled() -> bool:
     def _has_connector_configuration() -> bool:
         if str(os.environ.get("NULLION_CONNECTOR_GATEWAY") or "").strip():
@@ -5453,6 +5507,72 @@ def _unavailable_email_read_provider(invocation: "ToolInvocation") -> "ToolResul
     }, "The selected email provider is unavailable for this workspace.")
 
 
+def _unknown_connector(invocation: "ToolInvocation") -> "ToolResult | None":
+    """Name the saved connectors instead of asking for consent to one that does not exist and could only fail."""
+    if invocation.tool_name != "connector_request":
+        return None
+    provider_id = str(invocation.arguments.get("provider_id") or "").strip()
+    if not provider_id:
+        return None
+    from nullion.connections import connection_for_principal, connector_names_for_principal
+    try:
+        if connection_for_principal(invocation.principal_id, provider_id) is not None:
+            return None
+        saved = connector_names_for_principal(invocation.principal_id)
+        keys = {name: str(getattr(connection_for_principal(invocation.principal_id, name), "credential_ref", None) or "").removeprefix("env:")
+                for name in saved}
+    except Exception:
+        return None  # The registry's existing policy remains authoritative.
+    key = _saved_key_name(provider_id)
+    if own := {name: saved[name] for name in saved if key and keys[name] == key}:
+        saved = own  # The key of this name belongs to a saved connector with another name.
+    elif key:
+        try:
+            _connector_connection_for_invocation(invocation, provider_id)
+        except RuntimeError as error:  # Says what to turn on in Settings, and to a member only that it isn't connected.
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {"executed": False}, str(error))
+    if not saved:
+        return None
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+        "reason": "invalid_tool_arguments", "executed": False, "saved_connectors": saved,
+        "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name,
+            "approval_bypass": False, "argument_constraints": {"provider_id": {"enum": list(saved)}},
+            "instruction": "No connector is saved under this name. If one of saved_connectors serves the app the user means, use its exact name. "
+                           "If none does, or you cannot tell, do not try another one: say that the app is not connected and offer to set it up."},
+    }, "No connector is saved under this name for this workspace.")
+
+
+def _url_origin(url: str) -> str:
+    parsed = urlparse(url)
+    host = f"[{parsed.hostname}]" if ":" in (parsed.hostname or "") else parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    default = port == (443 if parsed.scheme == "https" else 80)
+    return f"{parsed.scheme}://{host}" + ("" if default else f":{port}")
+
+
+def connector_address_needing_consent(invocation: "ToolInvocation") -> str | None:
+    """The address a connector's key would go to, when neither its settings nor its service name it."""
+    provider_id = str(invocation.arguments.get("provider_id") or "").strip()
+    raw_url = str(invocation.arguments.get("url") or "").strip()
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None  # The request itself refuses this.
+    from nullion.connections import connection_for_principal
+    from nullion.skill_pack_catalog import catalog_provider_base_url
+
+    try:
+        address = _url_origin(raw_url)
+    except ValueError:
+        return None  # An unusable port. The request itself fails on it.
+    connection = connection_for_principal(invocation.principal_id, provider_id)
+    if connection is None or not getattr(connection, "active", True):
+        return None  # No connection, so no key to send.
+    if _connector_allowed_base_urls(connection, provider_id):
+        return None  # Only these addresses are accepted.
+    known = catalog_provider_base_url(provider_id)
+    return None if known and _url_is_under_base(raw_url, known) else address
+
+
 def _connector_request_boundary_preapproved(invocation: "ToolInvocation", fact: BoundaryFact) -> bool:
     provider_id = str(invocation.arguments.get("provider_id") or "").strip()
     if not provider_id:
@@ -5500,11 +5620,16 @@ def _connector_request_boundary_preapproved(invocation: "ToolInvocation", fact: 
             url = _connector_request_url(raw_url, invocation.arguments.get("params"), connection, provider_id)
         except Exception:
             return False
-        allowed_bases = _connector_allowed_base_urls(connection, provider_id)
+        from nullion.skill_pack_catalog import catalog_provider_base_url
+
+        known = catalog_provider_base_url(provider_id)
+        allowed_bases = _connector_allowed_base_urls(connection, provider_id) or ((known,) if known else ())
         return bool(allowed_bases) and any(_url_is_under_base(url, base_url) for base_url in allowed_bases)
     return False
 
 def _boundary_risk_score(fact: BoundaryFact) -> int:
+    if fact.target.startswith(CONNECTOR_ADDRESS_PREFIX):
+        return 9
     if fact.kind is BoundaryKind.ACCOUNT_ACCESS:
         return 7
     if fact.kind is BoundaryKind.FILESYSTEM_ACCESS:
@@ -7403,6 +7528,9 @@ class ToolExecutor:
             policy_principal = _boundary_policy_principal_for_fact(invocation.principal_id, fact)
             if fact.kind is BoundaryKind.OUTBOUND_NETWORK:
                 decision = self._network_decision(invocation, fact)
+                if (decision is PolicyDecision.REQUIRE_APPROVAL
+                        and facts[0].target.startswith(CONNECTOR_ADDRESS_PREFIX)):
+                    continue  # The first fact already allowed the key, and so the request, to go there.
             elif fact.kind is BoundaryKind.FILESYSTEM_ACCESS:
                 helper_artifact_denial = self._scheduled_task_terminal_helper_artifact_denial(invocation, fact)
                 if helper_artifact_denial is not None:
@@ -7480,7 +7608,10 @@ class ToolExecutor:
     def _boundary_refusal(self, invocation, fact, decision):
         if decision is PolicyDecision.REQUIRE_APPROVAL:
             if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
-                return self._scheduled_alert_read_permission_required(invocation)
+                refusal = self._scheduled_alert_read_permission_required(invocation)
+                if fact.target.startswith(CONNECTOR_ADDRESS_PREFIX):
+                    refusal = replace(refusal, error=_connector_address_message(fact.target))
+                return refusal
             context = _boundary_approval_context_from_fact(fact)
             if context is None:
                 return None
@@ -7488,10 +7619,13 @@ class ToolExecutor:
             if approval is None:
                 return None
             approval_context = approval.context if isinstance(approval.context, dict) else context
+            error = f"Approval required for {fact.kind.value.replace('_', ' ')} boundary policy"
+            if fact.target.startswith(CONNECTOR_ADDRESS_PREFIX):
+                error = _connector_address_message(fact.target)
             return self._deny_invocation(
                 invocation,
                 reason="approval_required",
-                error=f"Approval required for {fact.kind.value.replace('_', ' ')} boundary policy",
+                error=error,
                 output={
                     **approval_context,
                     "reason": "approval_required",
@@ -7713,7 +7847,7 @@ class ToolExecutor:
                 },
             )
 
-        if invalid_provider := _unavailable_email_read_provider(invocation):
+        if invalid_provider := _unavailable_email_read_provider(invocation) or _unknown_connector(invocation):
             return invalid_provider
         preflight_result = self._preflight_boundary_policy_result(invocation)
         if preflight_result is not None:
@@ -7945,6 +8079,22 @@ def _has_path_suffix(path: Path, suffix: tuple[str, ...]) -> bool:
     return any(parts[index : index + len(suffix)] == suffix for index in range(len(parts) - len(suffix) + 1))
 
 
+def _file_name_matcher(pattern: str | None) -> Callable[[Path, str], bool]:
+    """A pattern is a part of the name. With * or ? it can also be a wildcard for the name, or for the path if it has a slash."""
+    if pattern is None:
+        return lambda _directory, _name: True
+    wildcard = pattern
+    while wildcard.startswith("**/"):
+        wildcard = wildcard[3:]
+    if not {"*", "?"}.intersection(wildcard):
+        return lambda _directory, name: wildcard in name.lower()
+    wildcard = wildcard.replace("[", "[[]")
+    if "/" in wildcard:
+        wildcard = "*/" + wildcard.lstrip("/")
+        return lambda directory, name: fnmatchcase((directory / name).as_posix().lower(), wildcard)
+    return lambda _directory, name: pattern in name.lower() or fnmatchcase(name.lower(), wildcard)
+
+
 def _should_prune_filesystem_walk_dir(path: Path) -> bool:
     name = path.name.lower()
     if name in _FILE_WALK_PRUNED_DIR_NAMES:
@@ -8088,29 +8238,12 @@ def _build_file_read_handler(
         if path.suffix.lower() in {".docx", ".pptx"}:
             kind = "document" if path.suffix.lower() == ".docx" else "presentation"
             try:
-                if kind == "document":
-                    from docx import Document
-                    document = Document(path)
-                    blocks = [paragraph.text for paragraph in document.paragraphs]
-                    blocks.extend("\t".join(cell.text for cell in row.cells)
-                                  for table in document.tables for row in table.rows)
-                    details = {"paragraph_count": len(document.paragraphs), "table_count": len(document.tables)}
-                else:
-                    from pptx import Presentation
-                    presentation = Presentation(path)
-                    blocks = []
-                    for slide in list(presentation.slides)[:100]:
-                        for shape in slide.shapes:
-                            if shape.has_text_frame:
-                                blocks.append(shape.text)
-                            if shape.has_table:
-                                blocks.extend("\t".join(cell.text for cell in row.cells) for row in shape.table.rows)
-                    details = {"slide_count": len(presentation.slides)}
-                content = "\n".join(blocks)
+                from nullion.document_text import office_text
+
+                content, details = office_text(path, path.suffix.lower())
                 return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
                     "path": str(path), "type": kind, "media_type": media_type,
-                    "content": content[:24000], "content_available": bool(content.strip()),
-                    "truncated": len(content) > 24000 or details.get("slide_count", 0) > 100,
+                    "content": content, "content_available": bool(content.strip()),
                     "inspection_kind": "office_content", **details})
             except Exception as exc:
                 return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
@@ -8123,11 +8256,8 @@ def _build_file_read_handler(
 
                 workbook = load_workbook(path, read_only=True, data_only=False)
                 worksheets: list[dict[str, object]] = []
-                content_sections: list[str] = []
-                workbook_truncated = False
                 max_rows = 200
                 max_columns = 50
-                max_content_chars = 24_000
                 for worksheet in workbook.worksheets:
                     rows: list[list[object]] = []
                     worksheet_truncated = bool(
@@ -8160,15 +8290,10 @@ def _build_file_read_handler(
                             "truncated": worksheet_truncated,
                         }
                     )
-                    lines = [f"Sheet: {worksheet.title}"]
-                    lines.extend("\t".join("" if value is None else str(value) for value in row) for row in rows)
-                    content_sections.append("\n".join(lines))
-                    workbook_truncated = workbook_truncated or worksheet_truncated
                 workbook.close()
-                content = "\n\n".join(content_sections)
-                if len(content) > max_content_chars:
-                    content = content[:max_content_chars].rstrip() + "\n[truncated]"
-                    workbook_truncated = True
+                from nullion.document_text import office_text
+
+                content, details = office_text(path, path.suffix.lower())
             except FileNotFoundError:
                 return ToolResult(
                     invocation_id=invocation.invocation_id,
@@ -8202,16 +8327,17 @@ def _build_file_read_handler(
                     "type": "spreadsheet",
                     "media_type": media_type,
                     "content": content,
-                    "sheet_count": len(worksheets),
                     "worksheets": worksheets,
-                    "truncated": workbook_truncated,
                     "extraction_method": "openpyxl",
+                    **details,
                 },
                 error=None,
             )
         if path.suffix.lower() == ".pdf" or media_type == "application/pdf":
             try:
-                content, page_count, truncated = _extract_pdf_text(path.read_bytes())
+                from nullion.document_text import KEPT_TEXT_CHARS
+
+                content, page_count, truncated = _extract_pdf_text(path.read_bytes(), limit=KEPT_TEXT_CHARS)
             except FileNotFoundError:
                 return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, f"File not found: {path}")
             except Exception as exc:
@@ -8253,6 +8379,8 @@ def _build_file_read_handler(
         try:
             content = path.read_text(encoding="utf-8")
         except FileNotFoundError:
+            from nullion.absent_files import absent_files_receipt
+
             flow = invocation.flow_context or {}
             state_file = flow.get("scheduled_report_state_path")
             if flow.get("scheduled_task_run") is True and isinstance(state_file, str):
@@ -8263,13 +8391,13 @@ def _build_file_read_handler(
                 if (path == target and target.suffix == ".json" and target.is_relative_to(workspace.files)
                         and not target.is_symlink()):
                     return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
-                        "state_file": state_file, "state_status": "absent", "content_available": False,
+                        "state_file": state_file, "content_available": False, **absent_files_receipt([state_file], look_at=path),
                     })
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="failed",
-                output={},
+                output=absent_files_receipt([path]),
                 error=f"File not found: {path}",
             )
         except UnicodeDecodeError:
@@ -14404,8 +14532,12 @@ def _build_terminal_exec_handler(
             "shell": completed.shell,
             "timeout_seconds": timeout_seconds,
         }
-        from nullion.response_fulfillment_contract import terminal_local_files
+        from nullion.absent_files import absent_after_command
+        from nullion.response_fulfillment_contract import terminal_changed_files, terminal_local_files
 
+        output.update(absent_after_command(raw_command, command_cwd))
+        if changed_files := terminal_changed_files(raw_command, completed.stdout or "", cwd=command_cwd, started_at=started_at):
+            output["changed_files"] = changed_files
         if local_files := terminal_local_files(raw_command, completed.stdout or "", cwd=command_cwd, started_at=started_at):
             output["local_files"] = local_files
         deletion_receipt = _terminal_delete_receipt(deletion_observations)
@@ -15077,7 +15209,10 @@ def register_browser_image_collect_tool(registry: ToolRegistry) -> ToolRegistry:
             description=(
                 "Extract image asset URLs from page HTML or explicit browser/page image URLs, fetch the image bytes, "
                 "and save embeddable local image artifact files. Use this before document_create, spreadsheet_create, "
-                "presentation_create, or pdf_create when those artifacts need real content images instead of page screenshots."
+                "presentation_create, or pdf_create when those artifacts need real content images instead of page screenshots. "
+                "Use it also to send the user real pictures of a place or thing: pass page_url of a page that you read and that is about it, "
+                "and set max_images to the number of pictures they asked for, or 1. In the reply, write a line that says what each picture shows "
+                "and links its page, then its MEDIA line."
             ),
             risk_level=ToolRiskLevel.MEDIUM,
             side_effect_class=ToolSideEffectClass.WRITE,
@@ -16197,7 +16332,7 @@ def _register_access_tools(
         from nullion.image_render import build_handler as build_image_render_handler
         registry.register(ToolSpec(
             name="image_render", produced_artifact_extensions=(".png",),
-            description="Create a sharp infographic PNG locally from card_pages. Prefer this for designed text-and-data images: safe contrast, readable type and 2x resolution. No image-generation API or browser source capture is required.",
+            description="Create a sharp PNG locally: a text-and-data infographic from card_pages, with safe contrast, readable type and 2x resolution, or a picture you draw yourself from drawing_svg, also over a photo from photo_path to edit a copy of it. No image-generation API or browser source capture is required.",
             risk_level=ToolRiskLevel.MEDIUM, side_effect_class=ToolSideEffectClass.WRITE,
             requires_approval=False, timeout_seconds=30, capability_tags=("local_files",), code_mode_allowed=True),
             build_image_render_handler(workspace_root, allowed_roots=allowed_roots))
@@ -16252,10 +16387,13 @@ def _register_access_tools(
                     "Execute a local shell command with approval. Use this for local system inspection, installed software "
                     "or package-manager changes, service/process control, environment/path checks, and other computer-level "
                     "work when no safer dedicated structured tool can satisfy the task. Use dedicated structured tools and "
-                    "reusable Python-backed local tools first when they can satisfy the task. "
+                    "reusable Python-backed local tools first when they can satisfy the task. Files need no command: file_read "
+                    "reads text, PDF, Office and image files, archive_extract opens archives, file_search finds files. "
                     "For inspection, prefer indexed metadata and narrowly scoped, bounded reads; avoid whole-tree scans "
                     "and temporary files requiring cleanup. Run required observations separately from optional probes "
                     "that can fail. Pass plain commands for independent reads, using separate native calls in Code Mode. "
+                    "Keys and tokens from Nullion's settings are not available to commands. Use connector tools for a "
+                    "connected account. "
                     "Start with the default short timeout. Reuse captured output "
                     "after a failure or timeout, state incomplete coverage, and narrow any necessary follow-up instead "
                     "of repeating a broader scan. A nonzero pipeline exit does not invalidate every captured row or "
@@ -16606,6 +16744,7 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 requires_approval=False,
                 timeout_seconds=email_tool_timeout_seconds,
                 input_schema=_email_search_input_schema(supports_pagination=True),
+                output_fields={"results[]": ("id", "from", "subject", "date", "snippet"), "next_page_request": ()},
                 capability_tags=("email", "connector", "account_read"),
                 concurrent_read=True,
                 continuation_tools=("email_read",),
@@ -16637,9 +16776,13 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                 requires_approval=False,
                 timeout_seconds=email_tool_timeout_seconds,
                 input_schema=_email_read_input_schema(supports_batch=True),
+                output_fields={"message": ("id", "from", "subject", "date", "body", "links", "attachments"),
+                               "messages[]": ("id", "status", "error"),
+                               "messages[].output.message": ("id", "from", "subject", "date", "body", "links", "attachments")},
                 capability_tags=("email", "connector", "account_read"),
                 same_request_read_cache=True,
                 independent_batch=("ids", "independent_messages"),
+                concurrent_read=True,
                 reads_part_of_batch=True,
                 read_batch_reuse=_reusable_mail_messages,
                 research_followups=_email_attachment_followups,
@@ -16803,9 +16946,30 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
 
 
 def _connector_connection_for_invocation(invocation: ToolInvocation, provider_id: str):
+    """The active connection whose key a connector call may use. Without one, no key may be looked up."""
+    from .auth import _APIKEY_PROVIDERS, _OAUTH_PROVIDERS
     from .connections import require_workspace_connection_for_principal
 
-    return require_workspace_connection_for_principal(invocation.principal_id, provider_id)
+    connection = require_workspace_connection_for_principal(invocation.principal_id, provider_id)
+    model_providers = {p["id"] for p in (*_APIKEY_PROVIDERS, *_OAUTH_PROVIDERS)}
+    is_model_provider = provider_id.strip().lower() in model_providers
+    if connection is not None and getattr(connection, "active", True) and not is_model_provider:
+        return connection
+    message = f"{provider_id} is not an active connector for this workspace. No key was sent."
+    if key := _saved_key_name(provider_id):
+        message += (f" Its key is set up as {key}, but it has no active connection. Add or turn on the connection in "
+                    f"Settings > Users > Connections, with {key} as the credential reference.")
+    raise RuntimeError(message)
+
+
+def _saved_key_name(provider_id: str) -> str | None:
+    """The name of the setting that holds a connector's key, never the key itself."""
+    from .auth import _APIKEY_PROVIDERS, _OAUTH_PROVIDERS
+
+    model_providers = {p["id"] for p in (*_APIKEY_PROVIDERS, *_OAUTH_PROVIDERS)}
+    key = next((name for name in _connector_credential_candidate_names(None, provider_id)
+                if os.environ.get(name, "").strip()), None)
+    return key if key and not key.startswith(tuple(f"{_connector_provider_env_prefix(name)}_" for name in model_providers)) else None
 
 
 def _connector_credential_value(connection: object | None, provider_id: str) -> str:
@@ -17045,9 +17209,9 @@ def _gmail_decode_attachment_bytes(data: object) -> bytes:
         return b""
 
 
-_EMAIL_LINK_MAX_COUNT = 24
-_EMAIL_LINK_TEXT_MAX_CHARS = 180
-_EMAIL_LINK_URL_MAX_CHARS = 2048
+# Protects memory only. What the model sees of the links is decided by its view of the message.
+_EMAIL_LINKS_MAX_CHARS = 400_000
+_EMAIL_LINK_TEXT_MAX_CHARS = 1_000
 _EMAIL_VISIBLE_URL_RE = re.compile(r"(?i)\bhttps?://[^\s<>()\"']+")
 _EMAIL_LINK_FOLLOWUP_TOOLS = ("browser_navigate", "browser_extract_text", "web_fetch")
 
@@ -17093,7 +17257,7 @@ def _normalize_email_link_url(url: str) -> str:
     scheme = parsed.scheme.lower()
     if scheme in {"javascript", "data", "cid"}:
         return ""
-    return cleaned[:_EMAIL_LINK_URL_MAX_CHARS].rstrip()
+    return cleaned
 
 
 def _email_link_entries_from_visible_text(text: str) -> list[dict[str, str]]:
@@ -17106,19 +17270,49 @@ def _email_link_entries_from_visible_text(text: str) -> list[dict[str, str]]:
 
 
 def _email_link_entries_from_html(html_body: str) -> list[dict[str, str]]:
+    """Links with the label a reader sees. Links that share a label also get the text around them."""
     from parsel import Selector
 
     entries = []
+    # Which addresses each part of the message holds under one label.
+    held: dict[tuple[object, str], set[str]] = {}
     document = Selector(text=str(html_body or ""), type="html")
     for anchor in document.css("a[href]"):
         try:
             url = _normalize_email_link_url(anchor.attrib["href"])
         except ValueError:
             continue
-        if url:
-            label = _clean_email_link_text(" ".join(anchor.xpath(".//text()").getall()))
-            entries.append({"url": url, "text": label} if label else {"url": url})
-    return entries
+        if not url:
+            continue
+        # A button can be an image. Its alternative text is the label then.
+        seen = " ".join(anchor.xpath(".//text() | .//img/@alt").getall())
+        label = next(filter(None, map(_clean_email_link_text, (
+            seen, anchor.attrib.get("aria-label", ""), anchor.attrib.get("title", "")))), "")
+        entries.append((anchor.root, url, label))
+        for part in anchor.root.iterancestors():
+            held.setdefault((part, label), set()).add(url)
+
+    def surroundings(node, label):
+        around = None
+        for part in node.iterancestors():
+            if len(held[part, label]) > 1:
+                break
+            around = part
+        text = "" if around is None else _clean_email_link_text(
+            " ".join(Selector(root=around, type="html").xpath(
+                ".//text()[not(ancestor::style or ancestor::script)] | .//img/@alt").getall()))
+        return text if text != label else ""
+
+    rows = []
+    for node, url, label in entries:
+        row = {"url": url}
+        if label:
+            row["text"] = label
+            root = node.getroottree().getroot()
+            if len(held.get((root, label), ())) > 1 and (context := surroundings(node, label)):
+                row["context"] = context
+        rows.append(row)
+    return rows
 
 
 def _gmail_message_attachments(message: dict[str, object], *, limit: int = 25) -> list[dict[str, object]]:
@@ -17200,32 +17394,27 @@ def _gmail_message_body_text(candidates: list[tuple[str, str]]) -> str:
     return plain if plain and (not html or _email_text_signal_score(plain) >= 12) else html
 
 
-def _gmail_message_links(parts: list[tuple[str, str]], snippet: object, *, limit: int = _EMAIL_LINK_MAX_COUNT) -> list[dict[str, str]]:
-    entries: list[dict[str, str]] = []
+def _gmail_message_links(parts: list[tuple[str, str]], snippet: object) -> tuple[list[dict[str, str]], int]:
+    """Every link once with its whole address, those with a label first, and how many had no room."""
+    entries = sorted((entry for mime, value in parts if mime == "text/html" for entry in _email_link_entries_from_html(value)),
+                     key=lambda entry: "text" not in entry)
+    # Plain text often repeats the same links under other tracking addresses, so it comes last.
     for mime, value in parts:
-        if mime == "text/html":
-            entries.extend(_email_link_entries_from_html(value))
-            entries.extend(_email_link_entries_from_visible_text(_plain_text_from_email_html(value)))
-        else:
-            entries.extend(_email_link_entries_from_visible_text(value))
+        entries.extend(_email_link_entries_from_visible_text(
+            _plain_text_from_email_html(value) if mime == "text/html" else value))
     if isinstance(snippet, str):
         entries.extend(_email_link_entries_from_visible_text(snippet))
-
-    deduped: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
+    unique: dict[str, dict[str, str]] = {}
     for entry in entries:
-        url = _normalize_email_link_url(str(entry.get("url") or ""))
-        if not url or url in seen_urls:
-            continue
-        seen_urls.add(url)
-        cleaned_entry = {"url": url}
-        text = _clean_email_link_text(str(entry.get("text") or ""))
-        if text:
-            cleaned_entry["text"] = text
-        deduped.append(cleaned_entry)
-        if len(deduped) >= limit:
-            break
-    return deduped
+        unique.setdefault(entry["url"], entry)
+    kept, room = [], _EMAIL_LINKS_MAX_CHARS
+    for entry in unique.values():
+        # A cut address opens nothing, so a link is kept whole or counted as missing.
+        size = sum(map(len, entry.values()))
+        if size <= room:
+            kept.append(entry)
+            room -= size
+    return kept, len(unique) - len(kept)
 
 
 def _email_links_include_http_url(links: Iterable[dict[str, str]]) -> bool:
@@ -17276,7 +17465,9 @@ def _compact_gmail_message(message: dict[str, object], *, include_body: bool = F
                 compact["body_is_preview"] = True
                 if payload_body:
                     compact["body_payload"] = payload_body
-        links = _gmail_message_links(parts, snippet)
+        links, missing = _gmail_message_links(parts, snippet)
+        if missing:
+            compact["links_omitted"] = missing
         if links:
             compact["links"] = links
             if _email_links_include_http_url(links):
@@ -17801,6 +17992,7 @@ def _build_connector_request_handler() -> ToolHandler:
             headers = _connector_request_headers(connection, provider_id)
             headers.update(payload_headers)
             message = invocation.arguments.get("json")
+            truncated = False
             if method == "POST" and is_mcp_message(message):
                 mcp_session = _connector_read_binding(
                     (invocation.principal_id, *_connector_connection_identity(connection)), headers, url, (url,))
@@ -17811,7 +18003,11 @@ def _build_connector_request_handler() -> ToolHandler:
                 headers=headers,
                 method=method,
             )
-            request._nullion_allowed_base_urls = _connector_allowed_base_urls(connection, provider_id)
+            allowed_bases = _connector_allowed_base_urls(connection, provider_id)
+            request._nullion_allowed_base_urls = allowed_bases
+            if not allowed_bases:
+                # Consent covered this address only, so a redirect may not take the key elsewhere.
+                request._nullion_redirect_allowed = lambda target, origin=_url_origin(url): _url_origin(target) == origin
             request._nullion_web_fetch_resolution = resolution
             request._nullion_connector_read = connector_read
             opener = _build_web_fetch_opener()
@@ -17821,7 +18017,9 @@ def _build_connector_request_handler() -> ToolHandler:
                 if mcp_session is not None and content_type == "text/event-stream" and "id" in message:
                     body = json.dumps(read_mcp_event_stream(response, message, timeout=20))
                 else:
-                    body = response.read(1_000_000).decode("utf-8", "ignore")
+                    raw_body = response.read(1_000_001)
+                    truncated = len(raw_body) > 1_000_000
+                    body = raw_body[:1_000_000].decode("utf-8", "ignore")
                 response_headers = response.headers
             output: dict[str, object] = {
                 "url": url,
@@ -17833,7 +18031,12 @@ def _build_connector_request_handler() -> ToolHandler:
             try:
                 output["json"] = json.loads(body)
             except Exception:
-                output["text"] = body[:20000]
+                from nullion.document_text import kept_text
+
+                output["text"], cut = kept_text(body)
+                truncated = truncated or cut["truncated"]
+            if truncated:
+                output["truncated"] = True
             if mcp_session is not None:
                 remember_mcp_session(message, mcp_session, response_headers, output.get("json"))
             return ToolResult(
@@ -18015,42 +18218,39 @@ def _email_attachment_safe_filename(value: object, *, mime_type: str = "") -> tu
     return filename, stem, suffix
 
 
-def _email_attachment_text_preview(data: bytes, *, mime_type: str, filename: str, limit: int = 6000, metadata=None) -> str:
+def _email_attachment_text(data: bytes, *, mime_type: str, filename: str) -> tuple[str, dict[str, object]]:
+    """The whole text of an attachment, and what its receipt says about it. Rows and lines stay as they are."""
+    from nullion.document_text import KEPT_TEXT_CHARS, OFFICE_SUFFIXES, kept_text, office_text
+
     normalized_type = mime_type.split(";", 1)[0].strip().lower()
     suffix = Path(filename).suffix.lower()
-    if normalized_type == "application/pdf" or suffix == ".pdf":
-        try:
-            text, pages, truncated = _extract_pdf_text(data, limit=limit)
-            if text and metadata is not None:
-                metadata.update(page_count=pages, text_extraction_method="pypdfium2", text_preview_truncated=truncated)
-        except Exception:
-            return ""
-        return text
+    try:
+        if normalized_type == "application/pdf" or suffix == ".pdf":
+            text, pages, truncated = _extract_pdf_text(data, limit=KEPT_TEXT_CHARS)
+            return text, {"page_count": pages, "text_extraction_method": "pypdfium2", "truncated": truncated}
+        if suffix in OFFICE_SUFFIXES:
+            return office_text(data, suffix)
+    except Exception:
+        # The file itself is saved, so it can still be sent or opened.
+        logger.info("No text could be read from an email attachment", exc_info=True)
+        return "", {"text_unreadable": True}
     if normalized_type in {"text/plain", "text/csv", "text/html", "text/calendar", "application/json"} or suffix in {
-        ".txt",
-        ".csv",
-        ".html",
-        ".htm",
-        ".ics",
-        ".json",
-        ".md",
-        ".xml",
-    }:
+            ".txt", ".csv", ".html", ".htm", ".ics", ".json", ".md", ".xml"}:
         from email.message import Message
         from nullion.artifacts import decode_html_document
+        from nullion.html_source_reads import visible_text
 
         if normalized_type == "text/html" or suffix in {".html", ".htm"}:
-            text = _plain_text_from_email_html(decode_html_document(data, content_type=mime_type, errors="replace"))
+            text = visible_text(decode_html_document(data, content_type=mime_type, errors="replace"), exclude_svg=True)
         else:
             message = Message()
             message["Content-Type"] = mime_type
             try:
-                decoded = data.decode(message.get_content_charset() or "utf-8-sig", errors="replace")
+                text = data.decode(message.get_content_charset() or "utf-8-sig", errors="replace")
             except (LookupError, UnicodeError):
-                decoded = data.decode("utf-8-sig", errors="replace")
-            text = _clean_email_body_text(decoded)
-        return text[:limit]
-    return ""
+                text = data.decode("utf-8-sig", errors="replace")
+        return kept_text(_strip_email_invisible_text(text).strip())
+    return "", {}
 
 
 def _build_connector_email_attachment_read_handler() -> ToolHandler:
@@ -18138,9 +18338,9 @@ def _build_connector_email_attachment_read_handler() -> ToolHandler:
                     )
                 ],
             }
-            text_preview = _email_attachment_text_preview(data, mime_type=mime_type, filename=filename, metadata=output)
-            if text_preview:
-                output["text_preview"] = text_preview
+            text, details = _email_attachment_text(data, mime_type=mime_type, filename=filename)
+            # The field name is older than the whole text.
+            output.update(details, **({"text_preview": text} if text else {}))
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
@@ -18891,6 +19091,7 @@ def _build_connector_email_send_handler() -> ToolHandler:
             headers = _connector_request_headers(connection, provider_id)
             headers["Content-Type"] = "application/json"
             request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+            request._nullion_allowed_base_urls = _connector_allowed_base_urls(connection, provider_id)
             request._nullion_web_fetch_resolution = resolution
             opener = _build_web_fetch_opener()
             with opener.open(request, timeout=20) as response:
@@ -19253,6 +19454,9 @@ def _build_file_search_handler(
             limit = min(raw_limit, 500)
 
         pattern = raw_pattern.lower() if raw_pattern else None
+        name_matches = _file_name_matcher(pattern)
+        # Text inside a file holds no wildcards.
+        text_pattern = pattern.strip("*") if pattern else pattern
         ranked = sort_by != "discovery"
         search_contents = bool(invocation.arguments.get("search_contents"))
         max_entries = integer_setting("NULLION_FILE_SEARCH_MAX_ENTRIES", 25_000, minimum=1)
@@ -19315,7 +19519,7 @@ def _build_file_search_handler(
                         break
                     if extension and not filename.lower().endswith("." + extension):
                         continue
-                    filename_match = pattern is None or pattern in filename.lower()
+                    filename_match = name_matches(current_path, filename)
                     if ranked and not filename_match and not search_contents:
                         continue
                     candidate_file = current_path / filename
@@ -19333,10 +19537,10 @@ def _build_file_search_handler(
                         continue
                     scanned_files += 1
                     content_match = False
-                    if not filename_match and search_contents:
+                    if not filename_match and search_contents and text_pattern:
                         content_match = _file_contains_pattern(
                             resolved_path,
-                            pattern,
+                            text_pattern,
                             max_bytes=max_content_bytes,
                         )
                     if not filename_match and not content_match:
@@ -19448,6 +19652,7 @@ def register_search_plugin(
                     search_billing_provider=getattr(web_searcher, "billing_provider", None),
                     same_request_read_cache=True,
                     input_schema=_default_input_schema_for_tool("web_search"),
+                    output_fields={"results[]": ("title", "url", "snippet")},
                     independent_batch=("queries", "independent_queries"),
                     continuation_tools=(
                         "web_fetch",
@@ -19501,6 +19706,7 @@ def register_email_plugin(
             requires_approval=False,
             timeout_seconds=20,
             input_schema=_email_search_input_schema(),
+            output_fields={"results[]": ("id", "from", "subject", "date")},
             capability_tags=("email", "connector", "account_read"),
             continuation_tools=("email_read",),
         ),
@@ -19521,6 +19727,7 @@ def register_email_plugin(
                 requires_approval=False,
                 timeout_seconds=20,
                 input_schema=_email_read_input_schema(),
+                output_fields={"message": ("id", "from", "subject", "date", "body")},
                 capability_tags=("email", "connector", "account_read"),
                 same_request_read_cache=True,
             ),
@@ -19870,7 +20077,7 @@ def _image_generation_http_failure(error: BaseException) -> dict[str, object]:
         seen.add(id(current))
         response = getattr(current, "response", None)
         status = current.code if isinstance(current, HTTPError) else (
-            response.status_code if isinstance(response, httpx.Response) else None
+            response.status_code if isinstance(response, httpx.Response) else getattr(current, "status_code", None)
         )
         if type(status) is int and 400 <= status < 600:
             facts = {"http_status_code": status, "retryable": status in {408, 429} or status >= 500}
@@ -19984,14 +20191,17 @@ def _build_image_generate_handler(
             else:
                 payload = image_generator(raw_prompt, output_path, raw_size)
         except Exception as exc:  # pragma: no cover - provider guard
-            from nullion.model_clients import is_model_timeout_error
+            from nullion.model_clients import is_model_timeout_error, model_failure_notice
+            # A used-up plan or a lost sign-in: another try in this request fails too.
+            notice = model_failure_notice(exc)
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="failed",
                 output={"reason": "handler_timeout" if is_model_timeout_error(exc) else "generation_failed",
-                    "failure_scope": "invocation", **_image_generation_http_failure(exc)},
-                error=str(exc),
+                    "failure_scope": "invocation", **_image_generation_http_failure(exc),
+                    **({"failure_scope": "tool", "terminal_user_action_required": True} if notice else {})},
+                error=notice or str(exc),
             )
         return completed(payload)
 
@@ -20155,6 +20365,7 @@ def register_workspace_plugin(
                 name="file_search",
                 description=(
                     "Search for local files inside the configured workspace or allowed roots. "
+                    "The pattern is a part of the file name, or a wildcard such as *.pdf. "
                     "Use root to target an allowed folder and search_contents for text inside files. "
                     "For file recency, set extension and sort_by to created_at or modified_at with a small limit. "
                     "Read the returned path with file_read. Report partial ranking when coverage is incomplete."
@@ -20323,9 +20534,7 @@ def _build_set_reminder_handler(runtime, *, default_chat_id: str | None) -> Tool
                         object_name=text.strip(),
                         summary=f"Reminder scheduled: {text.strip()}",
                         details=[
-                            f"Reminder text: {_receipt_value_summary(text.strip())}.",
-                            f"Delivery chat: {str(chat_id)}.",
-                            f"Due at: {reminder_due_at_output(due_at).get('due_at_display') or reminder_due_at_output(due_at).get('due_at')}.",
+                            f"Due at: {reminder_due_at_output(due_at).get('due_at_display') or reminder_due_at_output(due_at).get('due_at')}",
                         ],
                     ),
                 },
@@ -20479,8 +20688,7 @@ def _build_delete_reminder_handler(runtime) -> ToolHandler:
                         object_name=reminder.text,
                         summary=f"Reminder deleted: {reminder.text}",
                         details=[
-                            f"Reminder text: {_receipt_value_summary(reminder.text)}.",
-                            f"Due at: {due_at_display}.",
+                            f"Due at: {due_at_display}",
                         ],
                     ),
                 },
@@ -20625,8 +20833,7 @@ def _build_update_reminder_handler(runtime) -> ToolHandler:
                     object_name=new_text,
                     summary=f"Reminder updated: {new_text}",
                     details=[
-                        f"Reminder text: {_receipt_value_summary(new_text)}.",
-                        f"Due at: {due_at_display}.",
+                        f"Due at: {due_at_display}",
                     ],
                 ),
             },
@@ -20658,6 +20865,7 @@ def register_reminder_tools(
                 "'in 2 minutes', "
                 "or due_at as an ISO 8601 datetime with timezone offset for absolute requests. "
                 "If due_at has no offset, it is interpreted in the user's configured timezone. "
+                + LIKELY_HOUR_GUIDANCE +
                 "Optional: chat_id (defaults to operator chat)."
             ),
             risk_level=ToolRiskLevel.LOW,
@@ -20704,6 +20912,7 @@ def register_reminder_tools(
             timeout_seconds=10,
             capability_tags=("scheduler", "reminder", "scheduler_inventory"),
             continuation_tools=("delete_reminder", "update_reminder"),
+            lookup_before_change=True,
             input_schema={
                 "type": "object",
                 "properties": dict(CHANGE_PERIOD_PROPERTIES),
@@ -20717,7 +20926,8 @@ def register_reminder_tools(
             name="delete_reminder",
             description=(
                 "Delete or cancel a pending one-off reminder by task_id. "
-                "Use list_reminders first when the task_id is not already known."
+                "Use list_reminders first when the task_id is not already known. "
+                "The returned receipt shows what was saved, so no second list is needed to confirm it."
             ),
             risk_level=ToolRiskLevel.LOW,
             side_effect_class=ToolSideEffectClass.WRITE,
@@ -20727,7 +20937,7 @@ def register_reminder_tools(
             input_schema={
                 "type": "object",
                 "properties": {
-                    "task_id": {"type": "string", "description": "Reminder task id to delete."},
+                    "task_id": {"type": "string", "description": "Reminder task id to delete."}, "identified_by": _IDENTIFIED_BY,
                 },
                 "required": ["task_id"],
                 "additionalProperties": False,
@@ -20741,7 +20951,8 @@ def register_reminder_tools(
             description=(
                 "Update a pending one-off reminder by task_id. "
                 "Use list_reminders first when the task_id is not already known. "
-                "Provide text to change the message and either due_in_seconds or due_at to change the time."
+                "Provide text to change the message and either due_in_seconds or due_at to change the time. "
+                "The returned receipt shows what was saved, so no second list is needed to confirm it."
             ),
             risk_level=ToolRiskLevel.LOW,
             side_effect_class=ToolSideEffectClass.WRITE,
@@ -20751,7 +20962,7 @@ def register_reminder_tools(
             input_schema={
                 "type": "object",
                 "properties": {
-                    "task_id": {"type": "string", "description": "Reminder task id to update."},
+                    "task_id": {"type": "string", "description": "Reminder task id to update."}, "identified_by": _IDENTIFIED_BY,
                     "text": {"type": "string", "description": "New reminder message. Omit to keep the current text."},
                     "due_at": {
                         "type": "string",
@@ -20975,7 +21186,7 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
             if "schedule_timezone" in args:
                 updates["schedule_timezone"] = args["schedule_timezone"]
             if artifact_options is not None:
-                updates["artifact_delivery_options"] = {**dict(existing.artifact_delivery_options or {}), **artifact_options}
+                updates["artifact_delivery_options"] = {**_saved_delivery_options(existing, args), **artifact_options}
             try:
                 job = update_cron(existing.id, _current=existing, **updates)
             except Exception as exc:
@@ -21009,12 +21220,12 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
             changed_labels = [str(change.get("label")) for change in changes if change.get("changed") is not False]
             if changed_labels:
                 update_message = (
-                    f"Existing cron updated: '{job.name}' (id={job.id}). "
+                    f"Scheduled job updated: '{job.name}'. "
                     f"Changed: {', '.join(changed_labels)}."
                 )
             else:
                 update_message = (
-                    f"Existing cron matched: '{job.name}' (id={job.id}). "
+                    f"Scheduled job matched: '{job.name}'. "
                     "No values changed; the requested fields were already set."
                 )
             return ToolResult(
@@ -21046,13 +21257,12 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                         object_type="cron",
                         object_id=job.id,
                         object_name=job.name,
-                        summary=update_message,
+                        summary=_cron_update_summary(job, changed_labels),
                         details=[
                             *_cron_change_details(changes, existing=existing, updated=job),
                             f"Schedule: {schedule_description}.",
                             *( [f"Next run: {next_description}."] if next_description else [] ),
-                            f"Workspace: {job.workspace_id}.",
-                            f"Delivery: {job.delivery_channel or '(default)'}{(':' + job.delivery_target) if job.delivery_target else ''}.",
+                            *( [f"Sent to: {job.delivery_channel}."] if job.delivery_channel else [] ),
                         ],
                         changes=changes,
                     ),
@@ -21088,7 +21298,7 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
         next_description = display["next_run_description"]
         next_info = f" Next run: {next_description}." if next_description else ""
         create_message = (
-            f"Cron created: '{job.name}' in workspace {job.workspace_id}. "
+            f"Scheduled job created: '{job.name}'. "
             f"Schedule: {schedule_description}.{next_info}"
         )
         return ToolResult(
@@ -21119,12 +21329,11 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
                     object_type="cron",
                     object_id=job.id,
                     object_name=job.name,
-                    summary=create_message,
+                    summary=f"Scheduled job created: '{job.name}'.",
                     details=[
                         f"Schedule: {schedule_description}.",
                         *( [f"Next run: {next_description}."] if next_description else [] ),
-                        f"Workspace: {job.workspace_id}.",
-                        f"Delivery: {job.delivery_channel or '(default)'}{(':' + job.delivery_target) if job.delivery_target else ''}.",
+                        *( [f"Sent to: {job.delivery_channel}."] if job.delivery_channel else [] ),
                         f"Status: {'enabled' if job.enabled else 'disabled'}.",
                     ],
                 ),
@@ -21383,7 +21592,15 @@ _CRON_RECEIPT_FIELD_LABELS = {
     "delivery_target": "Delivery target",
     "workspace_id": "Workspace",
     "html_image_delivery_mode": "HTML image delivery mode",
+    "artifact_delivery_options": "Delivery settings",
+    "execution_window": "Time window",
 }
+
+
+def _saved_delivery_options(existing, args: dict[str, object]) -> dict[str, object]:
+    """The options that an update keeps. New instructions can need other words, so the fixed message does not carry over."""
+    return {key: value for key, value in dict(existing.artifact_delivery_options or {}).items()
+            if key != "fixed_message" or "task" not in args}
 
 
 def _cron_update_changes(existing: object | None, updated: object, updates: dict[str, object]) -> list[dict[str, object]]:
@@ -21392,7 +21609,8 @@ def _cron_update_changes(existing: object | None, updated: object, updates: dict
         label = _CRON_RECEIPT_FIELD_LABELS.get(field, field.replace("_", " ").title())
         before = getattr(existing, field, None) if existing is not None else None
         after = getattr(updated, field, None)
-        if field == "task":
+        if field == "task" or isinstance(before, dict) or isinstance(after, dict):
+            # Saved settings are data for Nullion, not something to read.
             changes.append({"field": field, "label": label, "changed": before != after})
             continue
         before_text = _receipt_value_summary(before)
@@ -21409,6 +21627,11 @@ def _cron_update_changes(existing: object | None, updated: object, updates: dict
     return changes
 
 
+def _cron_update_summary(job, changed_labels) -> str:
+    return (f"Scheduled job updated: '{job.name}'." if changed_labels
+            else f"Scheduled job '{job.name}' already had these values. Nothing changed.")
+
+
 def _cron_change_details(changes: list[dict[str, object]], *, existing, updated) -> list[str]:
     from nullion.crons import cron_display_fields
 
@@ -21417,7 +21640,8 @@ def _cron_change_details(changes: list[dict[str, object]], *, existing, updated)
         label = str(change.get("label") or "Field")
         before = str(change.get("before") or "(blank)")
         after = str(change.get("after") or "(blank)")
-        if change.get("field") == "task":
+        # A task is long, and a place is only an internal id.
+        if "before" not in change or change.get("field") in {"delivery_target", "workspace_id"}:
             details.append(f"{label} updated." if change["changed"] else f"{label} unchanged.")
             continue
         if change.get("field") == "schedule":
@@ -21478,16 +21702,14 @@ def _build_delete_cron_handler():
                 "name": getattr(job, "name", ""),
                 "workspace_id": getattr(job, "workspace_id", ""),
                 "admin_cross_workspace": admin_cross_workspace,
-                "message": f"Cron deleted: '{getattr(job, 'name', cron_id)}' (id={cron_id}).",
+                "message": f"Scheduled job deleted: '{getattr(job, 'name', cron_id)}'.",
                 "action_receipt": _action_receipt(
                     action="deleted",
                     object_type="cron",
                     object_id=cron_id,
                     object_name=str(getattr(job, "name", "") or ""),
-                    summary=f"Cron deleted: '{getattr(job, 'name', cron_id)}' (id={cron_id}).",
-                    details=[
-                        f"Workspace: {getattr(job, 'workspace_id', '') or '(unknown)'}.",
-                    ],
+                    summary=f"Scheduled job deleted: '{getattr(job, 'name', cron_id)}'.",
+                    details=[f"Workspace: {job.workspace_id}."] if admin_cross_workspace else [],
                 ),
             },
             error=None,
@@ -21584,7 +21806,7 @@ def _build_update_cron_handler():
                     return ToolResult(invocation.invocation_id, invocation.tool_name, "denied", {},
                                       "A guarded browser action must be configured by the operator.")
             if field == "artifact_delivery_options" and existing is not None:
-                value = {**dict(existing.artifact_delivery_options or {}), **value}
+                value = {**_saved_delivery_options(existing, args), **value}
             updates[field] = value
         if "workspace_id" in updates:
             denial = _cron_workspace_access_denial(invocation, str(updates["workspace_id"]))
@@ -21636,12 +21858,12 @@ def _build_update_cron_handler():
         changed_labels = [str(change.get("label")) for change in changes if change.get("changed") is not False]
         if changed_labels:
             update_message = (
-                f"Cron updated: '{job.name}' (id={job.id}). "
+                f"Scheduled job updated: '{job.name}'. "
                 f"Changed: {', '.join(changed_labels)}."
             )
         else:
             update_message = (
-                f"Cron update checked: '{job.name}' (id={job.id}). "
+                f"Scheduled job checked: '{job.name}'. "
                 "No values changed; the requested fields were already set."
             )
         return ToolResult(
@@ -21671,7 +21893,7 @@ def _build_update_cron_handler():
                     object_type="cron",
                     object_id=job.id,
                     object_name=job.name,
-                    summary=update_message,
+                    summary=_cron_update_summary(job, changed_labels),
                     details=_cron_change_details(changes, existing=existing, updated=job),
                     changes=changes,
                 ),
@@ -22500,6 +22722,7 @@ def register_cron_tools(
                 "Required args: name (human-readable label), schedule (5-field cron expression, "
                 "e.g. '0 9 * * 1-5' for weekdays at 9 AM), task (the natural-language instruction "
                 "Nullion will execute when the cron fires). "
+                + LIKELY_HOUR_GUIDANCE +
                 "Optional: enabled (bool, default true), workspace_id, delivery_channel, delivery_target, "
                 "html_image_delivery_mode (linked|auto|self_contained). "
                 "Set artifact_delivery_options.alert_delivery_mode explicitly from the user's notification requirements. "

@@ -1,7 +1,5 @@
-from datetime import UTC, datetime
-
-from nullion.builder_observer import PatternSignal, TaskCategory, TurnOutcome, extract_turn_signal, detect_patterns
-from nullion.builder_reflector import reflect_on_pattern, reflect_on_turn
+from nullion.builder_observer import TurnOutcome, extract_turn_signal
+from nullion.builder_reflector import reflect_on_turn
 
 
 class ExplodingModel:
@@ -29,42 +27,6 @@ def test_turn_reflection_requires_two_distinct_tools():
 
     assert not result.should_propose
     assert result.proposal is None
-
-
-def test_pattern_reflection_requires_two_distinct_tools():
-    pattern = PatternSignal(
-        pattern_id="pattern-web-search",
-        tool_sequence=("web_search",),
-        category=TaskCategory.SEARCH,
-        occurrence_count=3,
-        first_seen_at=datetime(2026, 5, 2, tzinfo=UTC),
-        last_seen_at=datetime(2026, 5, 2, tzinfo=UTC),
-        example_user_messages=("weather tomorrow",),
-        confidence=0.9,
-    )
-
-    result = reflect_on_pattern(model_client=ExplodingModel(), pattern=pattern)
-
-    assert not result.should_propose
-    assert result.proposal is None
-
-
-def test_pattern_detector_ignores_single_tool_sequences():
-    signals = [
-        extract_turn_signal(
-            signal_id=f"sig-{index}",
-            user_message=f"weather {index}",
-            assistant_reply="Forecast.",
-            tool_names=["web_search"],
-            tool_error_count=0,
-            outcome=TurnOutcome.SUCCESS,
-            conversation_id="web:test",
-            recorded_at=datetime(2026, 5, 2, index, tzinfo=UTC),
-        )
-        for index in range(1, 4)
-    ]
-
-    assert detect_patterns(signals) == []
 
 
 def test_browser_skill_binds_model_selected_id_to_completed_source_receipt():

@@ -45,7 +45,9 @@ def test_a_plain_answer_has_one_headline_and_options_by_number(tmp_path, monkeyp
     registry = ToolRegistry()
     registry.register(ToolSpec('browser_read_pages', 'Pages', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 3,
         capability_tags=('web',), independent_batch=('pages', 'independent_pages'), input_schema=page_read_batch_schema()), read)
-    requests = []
+    requests, decisions = [], []
+    # A writer that misses a part asks for the linked page before it writes. A written answer reads nothing again.
+    answered = 3 if partial else 2
 
     @dataclass
     class Model:
@@ -57,18 +59,23 @@ def test_a_plain_answer_has_one_headline_and_options_by_number(tmp_path, monkeyp
                 return reply
             if is_tool_scope_request(options):
                 # A reply by number works from the page that was read.
-                return text('{"capabilities":[],"confidence":1' + (',"evidence_policy":"retained"' if len(requests) > 1 else '') + '}')
+                decisions.append(len(requests))
+                return text('{"capabilities":[],"confidence":1' + (',"evidence_policy":"retained"' if len(requests) >= answered else '') + '}')
             if not options.get('tools'):
                 return text('[]')
             requests.append(options)
             if len(requests) == 1:
-                return call('request_tool_scope', {**({'tracking_mode': 'clarify'} if tracked else {}), 'capabilities': ['browser'], 'evidence_policy': 'fresh',
+                return call('request_tool_scope', {**({'tracking_mode': 'clarify', 'tracked_fact_id': 'shops'} if tracked else {}), 'capabilities': ['browser'], 'evidence_policy': 'fresh',
                     'tool_names': ['browser_read_pages'], 'required_tool_names': ['browser_read_pages'],
                     'initial_public_pages': [HOME], 'required_outcomes': [
                         {'id': 'shops', 'kind': 'fact', 'description': 'Teeläden', 'required': True}]})
-            if len(requests) == 2:
+            if len(requests) <= answered:
                 form, = (tool for tool in options['tools'] if tool['name'] == 'present_research_answer')
                 assert 'follow_up' in form['input_schema']['required']
+                if partial and len(requests) == 2:
+                    assert 'open_first' in form['input_schema']['properties']
+                    return call('present_research_answer', {'open_first': ['P1-1'], 'answer': '', 'outcomes': [
+                        {'id': 'shops', 'complete': False, 'evidence': [], 'still_open': 'Öffnungszeiten'}]})
                 return call('present_research_answer', {
                     'headline': 'Teeläden nahe der Lindenstraße',
                     'answer': '**🧋 Teeläden nahe der Lindenstraße**\n\n1. **[Perle](P1-1)**, Lindenstraße 5 [P1]\n2. **Kugel**, Marktplatz 2 [P1]' + ('\n\nDie Öffnungszeiten stehen dort nicht.' if partial else ''),
@@ -82,7 +89,7 @@ def test_a_plain_answer_has_one_headline_and_options_by_number(tmp_path, monkeyp
             return client.post('/api/chat', json={'conversation_id': 'web:operator:tee', 'text': words}).json()['text']
 
         reply = ask('Teeläden in der Nähe?')
-        assert len(requests) == 2 and reply.count('Teeläden nahe') == 1 and 'Perle' in reply and 'Marktplatz 2' in reply, reply
+        assert len(requests) == answered and reply.count('Teeläden nahe') == 1 and 'Perle' in reply and 'Marktplatz 2' in reply, reply
         # The name is the link, and one sentence below the answer tells what nobody opened.
         assert f'[Perle]({HOME}perle)' in reply and 'not opened' not in reply, reply
         assert reply.count(f'I haven’t opened this page: Perle.') == 1, reply
@@ -98,11 +105,13 @@ def test_a_plain_answer_has_one_headline_and_options_by_number(tmp_path, monkeyp
             # Only the options are numbered, so a number means one of them.
             assert reply.count('1. ') == 1 and reply.endswith(f'Was passt besser?\n\n1. {OPTIONS[0]}\n2. {OPTIONS[1]}'), reply
             ask('2')
-            assert OPTIONS[1] in json.dumps(requests[2]['messages'], ensure_ascii=False, default=str)
+            assert OPTIONS[1] in json.dumps(requests[answered]['messages'], ensure_ascii=False, default=str)
             # A reply from the earlier page has no form. Its instructions ask for the menu, and its numbers work too.
-            assert 'end it with a question about what the person could want next' in str(requests[2]['system'])
+            assert 'end it with a question about what the person could want next' in str(requests[answered]['system'])
             seen = len(requests)
             ask('1')
-            assert 'Preise vergleichen' in json.dumps(requests[seen]['messages'][-3:], ensure_ascii=False, default=str)
+            assert 'Selected option 1:\\nPreise vergleichen' in json.dumps(requests[seen]['messages'], ensure_ascii=False, default=str)
+            # After an answer from pages nobody asks for the scope first, and the menu is still asked for.
+            assert not [at for at in decisions if at >= answered], decisions
         else:
             assert f'1. **[Perle]({HOME}perle)**' in reply and reply.endswith('this page: Perle.'), reply

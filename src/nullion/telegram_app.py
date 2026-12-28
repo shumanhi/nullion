@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 from nullion.agent_turn_limits import (
     AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND,
     SCHEDULED_LIMIT_MULTIPLIERS,
+    is_older_scheduled_card,
     is_scheduled_limit_request,
     limit_extension_mode_for_multiplier,
     multiplier_for_limit_extension_action,
@@ -53,7 +54,7 @@ from nullion.chat_attachments import (
 )
 from nullion.latency_phases import record_surface_latency_timing, threshold_ms, timing_recorder
 from nullion.config import NullionSettings, web_session_allow_duration_label, web_session_allow_expires_at
-from nullion.doctor_playbooks import doctor_reason_fields as _doctor_reason_fields, execute_doctor_playbook_command
+from nullion.doctor_playbooks import execute_doctor_playbook_command
 from nullion.health_action_notices import health_action_notice
 from nullion.messaging_adapters import (
     DeliveryContract,
@@ -78,13 +79,14 @@ from nullion.messaging_delivery_contract import (
 from nullion.shared_location import SharedLocation
 from nullion.table_delivery import (
     TableDeliveryScope,
+    replace_answer_with_offer,
     settle_table_delivery,
     table_delivery_contract,
     table_offer_source_is_current,
     table_offer_was_saved,
 )
 from nullion.telegram_turn_graph import plan_telegram_post_run_delivery
-from nullion.turn_dispatch_graph import AsyncTurnDispatchTracker, TurnDispatchDecision, TurnPublicationGate
+from nullion.turn_dispatch_graph import REQUEST_ALREADY_ACTS, AsyncTurnDispatchTracker, TurnDispatchDecision, TurnPublicationGate
 from nullion.conversation_runtime import ConversationTurnDisposition
 from nullion.turn_relationship_evidence import has_structured_turn_relationship_evidence
 from nullion.chat_streaming import (
@@ -97,7 +99,6 @@ from nullion.doctor_actions import (
     CANCELLED as DOCTOR_ACTION_CANCELLED,
     COMPLETED as DOCTOR_ACTION_COMPLETED,
     FAILED as DOCTOR_ACTION_FAILED,
-    PENDING as DOCTOR_ACTION_PENDING,
 )
 from nullion.platform_activity import (
     PlatformTaskCardStore,
@@ -125,9 +126,8 @@ from nullion.operator_commands import (
     telegram_bot_command_menu,
 )
 from nullion.session_stop import stop_session_async, stop_session_reply
-from nullion.remediation import remediation_buttons_for_recommendation_code
 from nullion.tools import ToolInvocation
-from nullion.users import resolve_messaging_user
+from nullion.users import is_owner_chat, resolve_messaging_user
 from nullion.model_clients import (
     ModelClientConfigurationError,
     build_model_client_from_settings,
@@ -352,9 +352,9 @@ def _approval_callback_for_numeric_reply(message, *, bot_id: object) -> str | No
     buttons = [button for row in (getattr(markup, "inline_keyboard", ()) or ()) for button in row]
     callbacks = [getattr(button, "callback_data", None) for button in buttons]
     parsed = [_parse_callback_data(data) for data in callbacks]
-    if not parsed or any(item is None or item[0] != "approval" for item in parsed):
+    if not parsed or any(item is None or item[0] not in {"approval", "doctor"} for item in parsed):
         return None
-    if len({item[2] for item in parsed}) != 1:
+    if len({(item[0], item[2]) for item in parsed}) != 1:
         return None
     index = int(text) - 1
     return callbacks[index] if 0 <= index < len(callbacks) else None
@@ -833,6 +833,17 @@ async def _edit_message_text_or_caption_with_plain_fallback(
     )
 
 
+async def _deliver_reminder_action_result(message, action: str, reply: str) -> None:
+    """Answer below the message. The buttons sit on a reply whose text must stay readable."""
+    if action == "cancel":
+        try:
+            await message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            # The buttons may be gone already. The answer still has to arrive.
+            logger.debug("Could not remove the buttons of a cancelled reminder", exc_info=True)
+    await _deliver_reply(message, reply, quote_reply=False)
+
+
 async def _deliver_callback_action_result(message, acknowledgement: str, reply: str) -> None:
     """Update callback cards without losing oversized action output."""
     formatted_reply, reply_kwargs = format_telegram_text(reply)
@@ -1097,7 +1108,6 @@ def _operator_visible_error(exc: BaseException) -> str:
 class DecisionSnapshot:
     pending_approval_ids: frozenset[str]
     pending_builder_proposal_ids: frozenset[str]
-    pending_doctor_action_ids: frozenset[str]
 
 
 @dataclass(slots=True)
@@ -1116,17 +1126,10 @@ _CLOSED_DOCTOR_ACTION_STATUSES = {
     DOCTOR_ACTION_FAILED,
 }
 _TELEGRAM_NOTIFIED_BUILDER_PROPOSAL_IDS: set[str] = set()
-_TELEGRAM_NOTIFIED_DOCTOR_ACTION_IDS: set[str] = set()
-_TELEGRAM_DOCTOR_NOTIFICATION_SEVERITIES = frozenset({"medium", "high", "critical"})
 
 
 def _approval_status_value(status: object) -> str:
     return str(getattr(status, "value", status) or "").strip().lower()
-
-
-def _should_notify_telegram_doctor_action(action: dict[str, object]) -> bool:
-    severity = str(action.get("severity") or "").strip().lower()
-    return severity in _TELEGRAM_DOCTOR_NOTIFICATION_SEVERITIES
 
 
 def _capture_decision_snapshot(runtime: PersistentRuntime) -> DecisionSnapshot:
@@ -1139,11 +1142,6 @@ def _capture_decision_snapshot(runtime: PersistentRuntime) -> DecisionSnapshot:
         pending_builder_proposal_ids=frozenset(
             proposal.proposal_id
             for proposal in runtime.list_pending_builder_proposals()
-        ),
-        pending_doctor_action_ids=frozenset(
-            str(action["action_id"])
-            for action in runtime.store.list_doctor_actions()
-            if str(action.get("status")) == DOCTOR_ACTION_PENDING
         ),
     )
 
@@ -1251,15 +1249,6 @@ def _build_decision_markup(
     return InlineKeyboardMarkup(rows)
 
 
-def _doctor_decision_actions(action: dict[str, object]) -> tuple[tuple[str, str], ...]:
-    remediation_actions = remediation_buttons_for_recommendation_code(
-        str(action.get("recommendation_code") or "")
-    )
-    if remediation_actions:
-        return remediation_actions + (("Mark resolved", "complete"), ("Dismiss", "cancel"))
-    return (("Mark in progress", "start"), ("Mark resolved", "complete"), ("Dismiss", "cancel"))
-
-
 def _builder_proposal_card_text(record) -> str:
     proposal = record.proposal
     summary = str(getattr(proposal, "summary", "") or "").strip()
@@ -1290,13 +1279,13 @@ def _telegram_truthy_builder_event_value(value: object) -> bool | None:
 
 
 def _latest_builder_proposal_event_payload(runtime: PersistentRuntime, proposal_id: str) -> dict[str, object] | None:
-    list_events = getattr(getattr(runtime, "store", None), "list_events", None)
-    if not callable(list_events):
+    from nullion.saved_history import saved_events
+
+    store = getattr(runtime, "store", None)
+    if not callable(getattr(store, "list_events", None)):
         return None
-    for event in reversed(list_events()):
-        event_type = str(getattr(event, "event_type", "") or "")
-        if event_type not in {"builder.proposal_accepted", "builder.proposal_duplicate_skipped"}:
-            continue
+    events = [*saved_events(store, "builder.proposal_accepted"), *saved_events(store, "builder.proposal_duplicate_skipped")]
+    for event in sorted(events, key=lambda event: event.created_at, reverse=True):
         payload = getattr(event, "payload", None)
         if not isinstance(payload, dict):
             continue
@@ -1667,113 +1656,20 @@ def _approval_request_card_text(approval) -> str:
     return "\n".join(lines)
 
 
-def _doctor_detail_text(action: dict[str, object]) -> str:
-    fields = _doctor_reason_fields(action)
-    detail = (
-        fields.get("detail")
-        or fields.get("backend_detail")
-        or fields.get("error")
-        or str(action.get("error") or "").strip()
+def _doctor_notice_card(action: dict[str, object], notice) -> DecisionCard:
+    """Show one Doctor notice. Its buttons and its numbers are the same choices."""
+    from nullion.doctor_notices import CLOSE_COMMAND, notice_text
+
+    return DecisionCard(
+        text=notice_text(notice),
+        reply_markup=_build_decision_markup(
+            kind="doctor",
+            record_id=str(action["action_id"]),
+            actions=tuple((label, "cancel" if command == CLOSE_COMMAND else command)
+                          for label, command, _effect in notice.choices),
+        ),
+        supplemental=True,
     )
-    source = (fields.get("source") or "").replace("_", " ")
-    issue = (fields.get("issue_type") or "").replace("_", " ")
-    stage = (fields.get("stage") or "").replace("_", " ")
-    parts = [part for part in (source, issue, stage) if part]
-    context = " · ".join(parts)
-    if detail and context:
-        return f"{detail} — {context}"
-    return detail or context or str(action.get("summary") or "Doctor action")
-
-
-def _doctor_title_text(action: dict[str, object]) -> str:
-    detail = _doctor_detail_text(action)
-    detail_l = detail.lower()
-    code = str(action.get("recommendation_code") or "").lower()
-    reason = str(action.get("reason") or action.get("source_reason") or "").lower()
-    from nullion.health_probes import recorded_model_error_details
-    if recorded_model_error_details(action).get("category") == "quota" or "insufficient_quota" in detail_l or "exceeded your current quota" in detail_l:
-        return "Model quota exhausted"
-    if "chat backend" in detail_l or "agent orchestrator error" in detail_l:
-        return "Chat backend unavailable"
-    if "telegram typing indicator" in detail_l:
-        return "Telegram typing indicator failed"
-    if code == "monitor_manual_cron":
-        return "Manual scheduled task still running"
-    if code == "investigate_timeout" or "timeout" in reason:
-        return "Workflow timed out"
-    if code == "investigate_stall" or "stalled" in reason:
-        return "Stalled workflow detected"
-    if code == "repair_missing_capsule_reference" or "missing_capsule" in reason:
-        return "Missing task reference"
-    raw_title = str(action.get("summary") or action.get("title") or action.get("action_id") or "Health item")
-    if re.search(r"routed health issue", raw_title, flags=re.IGNORECASE) and detail:
-        return detail.split(" — ", 1)[0].strip() or raw_title
-    return raw_title
-
-
-def _doctor_diagnosis_text(action: dict[str, object]) -> str:
-    detail = _doctor_detail_text(action)
-    detail_l = detail.lower()
-    code = str(action.get("recommendation_code") or "").lower()
-    reason = str(action.get("reason") or action.get("source_reason") or "").lower()
-    from nullion.health_probes import recorded_model_error_details
-    if recorded_model_error_details(action).get("category") == "quota" or "insufficient_quota" in detail_l or "exceeded your current quota" in detail_l:
-        return "The configured model provider rejected the request because the account has no available quota."
-    if "chat backend" in detail_l or "agent orchestrator error" in detail_l:
-        return "Nullion could not get a model response from the chat backend."
-    if "telegram typing indicator" in detail_l:
-        return "Nullion tried to send a Telegram typing indicator and Telegram rejected or timed out the request."
-    if code == "monitor_manual_cron":
-        return "A manually triggered scheduled task has been running longer than expected. Doctor is monitoring it instead of stopping it."
-    if code == "investigate_timeout" or "timeout" in reason:
-        return "A workflow ran longer than expected and crossed the timeout threshold."
-    if code == "investigate_stall" or "stalled" in reason:
-        return "A workflow stopped reporting progress, so Doctor marked it as stalled."
-    if code == "repair_missing_capsule_reference" or "missing_capsule" in reason:
-        return "A scheduled task points at a capsule that no longer exists."
-    return detail or str(action.get("summary") or "Doctor found a health issue that needs a decision.")
-
-
-def _doctor_suggestion_text(action: dict[str, object]) -> str:
-    detail_l = _doctor_detail_text(action).lower()
-    code = str(action.get("recommendation_code") or "").lower()
-    reason = str(action.get("reason") or action.get("source_reason") or "").lower()
-    from nullion.health_probes import recorded_model_error_details
-    if recorded_model_error_details(action).get("category") == "quota" or "insufficient_quota" in detail_l or "exceeded your current quota" in detail_l:
-        return "Wait for the provider allowance to reset or switch Nullion to a configured model provider with available quota, then retry the request."
-    if "chat backend" in detail_l or "agent orchestrator error" in detail_l:
-        return "Review the backend error, confirm the configured model works, then retry the chat request."
-    if code == "monitor_manual_cron":
-        return "Let the run continue if progress is still expected, or inspect the run before deciding whether to cancel or retry."
-    if code == "investigate_timeout" or "timeout" in reason:
-        return "Inspect recent run activity and logs, then retry only after the timeout cause is understood."
-    if code == "investigate_stall" or "stalled" in reason:
-        return "Review the stalled run, identify the blocking step, and choose a safe retry or cleanup."
-    if code == "repair_missing_capsule_reference" or "missing_capsule" in reason:
-        return "Repair the schedule by selecting a valid capsule or remove the stale scheduled task."
-    return "Ask Doctor to explain the evidence and suggest the safest repair path."
-
-
-def _doctor_card_text(action: dict[str, object]) -> str:
-    status = str(action.get("status") or "pending").replace("_", " ")
-    severity = str(action.get("severity") or "unknown")
-    meta = f"{status} · {severity} severity"
-    lines = [
-        f"Doctor: {_doctor_title_text(action)}",
-        meta,
-        "",
-        "What Doctor saw",
-        _doctor_diagnosis_text(action),
-        "",
-        "Suggested fix",
-        _doctor_suggestion_text(action),
-    ]
-    detail = _doctor_detail_text(action)
-    if detail and detail != _doctor_diagnosis_text(action):
-        if len(detail) > 260:
-            detail = detail[:257].rstrip() + "..."
-        lines.extend(["", "Details", detail])
-    return "\n".join(lines)
 
 
 def _build_reminder_confirmation_card(reminder) -> "DecisionCard | None":
@@ -1798,10 +1694,14 @@ def _build_reminder_confirmation_card(reminder) -> "DecisionCard | None":
     return DecisionCard(text=card_text, reply_markup=markup)
 
 
-def _check_new_reminder_card(runtime: "PersistentRuntime", reminder_ids_before: frozenset) -> "DecisionCard | None":
-    """Return a reminder confirmation card if a new reminder was just created."""
-    new_ids = set(runtime.store.reminders.keys()) - reminder_ids_before
-    if not new_ids:
+def _check_new_reminder_card(
+    runtime: "PersistentRuntime", reminder_ids_before: frozenset, *, chat_id: str | None = None,
+) -> "DecisionCard | None":
+    """Return a confirmation card for a reminder that was just created in this chat, not in someone else's."""
+    new_ids = {task_id for task_id, reminder in tuple(runtime.store.reminders.items())
+               if task_id not in reminder_ids_before and (chat_id is None or reminder.chat_id.removeprefix("telegram:") == chat_id)}
+    if len(new_ids) != 1:
+        # One pair of buttons cannot say which of several reminders it changes. The reply names them all.
         return None
     task_id = next(iter(new_ids))
     reminder = runtime.store.get_reminder(task_id)
@@ -1822,7 +1722,10 @@ def _approval_decision_card(approval) -> DecisionCard:
     )
 
 
-def _new_decision_card(runtime: PersistentRuntime, before: DecisionSnapshot, *, reply: str | None = None) -> DecisionCard | None:
+def _new_decision_card(
+    runtime: PersistentRuntime, before: DecisionSnapshot, *, reply: str | None = None, for_owner: bool = True,
+) -> DecisionCard | None:
+    """The card for a decision that came up during this turn. Only the owner's chat shows Builder suggestions."""
     marker = split_tool_approval_marker(reply) if isinstance(reply, str) else None
     marked_approval_id = marker.approval_id if marker is not None and marker.approval_id else None
     pending_approvals = {
@@ -1833,6 +1736,8 @@ def _new_decision_card(runtime: PersistentRuntime, before: DecisionSnapshot, *, 
     new_approval_ids = sorted(set(pending_approvals) - set(before.pending_approval_ids))
     if marked_approval_id in new_approval_ids:
         return _approval_decision_card(pending_approvals[marked_approval_id])
+    if not for_owner:
+        return None
 
     pending_builder_proposals = {
         proposal.proposal_id: proposal
@@ -1862,39 +1767,19 @@ def _new_decision_card(runtime: PersistentRuntime, before: DecisionSnapshot, *, 
             supplemental=True,
         )
 
-    pending_doctor_actions = {
-        str(action["action_id"]): action
-        for action in runtime.store.list_doctor_actions()
-        if str(action.get("status")) == DOCTOR_ACTION_PENDING
-        and _should_notify_telegram_doctor_action(action)
-    }
-    new_doctor_action_ids = sorted(set(pending_doctor_actions) - set(before.pending_doctor_action_ids))
-    new_doctor_action_ids = [
-        action_id for action_id in new_doctor_action_ids if action_id not in _TELEGRAM_NOTIFIED_DOCTOR_ACTION_IDS
-    ]
-    if new_doctor_action_ids:
-        action = pending_doctor_actions[new_doctor_action_ids[0]]
-        action_id = str(action["action_id"])
-        _TELEGRAM_NOTIFIED_DOCTOR_ACTION_IDS.add(action_id)
-        return DecisionCard(
-            text=_doctor_card_text(action),
-            reply_markup=_build_decision_markup(
-                kind="doctor",
-                record_id=action_id,
-                actions=_doctor_decision_actions(action),
-            ),
-            supplemental=True,
-        )
-
     return None
 
 
 def _promote_reminder_card_to_primary(
     decision_card: DecisionCard | None,
     reminder_card: DecisionCard | None,
+    *,
+    reply: str | None = None,
 ) -> tuple[DecisionCard | None, DecisionCard | None]:
+    """Put the reminder's buttons below the reply, which may answer more than the reminder. Its own text is for no reply."""
     if decision_card is None and reminder_card is not None:
-        return reminder_card, None
+        answer = strip_tool_approval_marker(reply) if reply else None
+        return (replace(reminder_card, text=answer) if str(answer or "").strip() else reminder_card), None
     return decision_card, reminder_card
 
 
@@ -3478,8 +3363,9 @@ def _report_runner_health_issue(
             "source": "telegram_app",
             "stage": stage,
             "issue_type": issue_type.value,
-            "message_text": text,
             "detail": detail,
+            # Each lost message is a loss of its own, also in the same chat.
+            **({} if stage == "typing_indicator" else {"occurred_at": datetime.now(UTC).isoformat()}),
         },
     )
 
@@ -3623,12 +3509,14 @@ def _approval_decision_messages(approval, action: str) -> tuple[str, str]:
         context = getattr(approval, "context", None)
         if isinstance(context, dict) and context.get("approved_multiplier") in SCHEDULED_LIMIT_MULTIPLIERS:
             multiplier = context["approved_multiplier"]
-        if not is_scheduled_limit_request(approval):
+        if not is_older_scheduled_card(approval):
             return "Continuing", decided("✅", "Continuing with one more portion...")
         return (
             f"Doctor approved {multiplier}x tool budget",
             decided("✅", f"Doctor approved {multiplier}x tool budget. Continuing..."),
         )
+    if action in {"deny", "reject"} and is_scheduled_limit_request(approval) and not is_older_scheduled_card(approval):
+        return "Stopped.", finish_chat_reply("Stopped.", message_kind="success")
     if getattr(approval, "request_kind", None) == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND and action in {"deny", "reject"}:
         return (
             "Denied Doctor continuation",
@@ -3690,6 +3578,7 @@ async def _deliver_approval_resume_reply(
                 if rendered is not None and state is None:
                     reply = rendered.text or reply
                 elif state is not None and table_offer_source_is_current(runtime, state):
+                    replace_answer_with_offer(runtime.store, state, rendered.text)
                     receipts: list[PlatformDeliveryReceipt] = []
                     await _deliver_reply(message, rendered.text, **delivery, turn_id=state.source_turn_id,
                         delivery_contract=table_delivery_contract(state), receipt_callback=receipts.append)
@@ -3926,6 +3815,7 @@ def _execute_decision_action(
     if kind == "reminder":
         # record_id = task_id of the reminder
         if action == "cancel":
+            saved = service.runtime.store.get_reminder(record_id)
             cancel = getattr(service.runtime, "cancel_reminder", None)
             if callable(cancel):
                 removed = cancel(record_id)
@@ -3935,7 +3825,9 @@ def _execute_decision_action(
                 service.runtime.checkpoint()
             _cache_runtime_checkpoint_signature(service.runtime)
             if removed:
-                return "Cancelled", finish_chat_reply("Reminder cancelled.", message_kind="scheduled")
+                return "Cancelled", finish_chat_reply(
+                    f"Reminder cancelled: {saved.text}" if getattr(saved, "text", None) else "Reminder cancelled.",
+                    message_kind="scheduled")
             return "Not found", "This reminder has already been removed."
         if action == "edit_time":
             reminder = service.runtime.store.get_reminder(record_id)
@@ -3976,10 +3868,10 @@ def _execute_doctor_command(service: "ChatOperatorService", *, command: str, act
 
 def _natural_overlap_ack(prompt: str, *, dispatch_decision: TurnDispatchDecision | None = None) -> str:
     if dispatch_decision is not None and dispatch_decision.should_wait:
-        if dispatch_decision.disposition is ConversationTurnDisposition.REVISE:
-            return "Got it — I’ll update the current request with that."
-        if dispatch_decision.disposition is ConversationTurnDisposition.INTERRUPT:
-            return "Got it — I’ll replace the current request with that."
+        if dispatch_decision.disposition in {ConversationTurnDisposition.REVISE, ConversationTurnDisposition.INTERRUPT}:
+            return ""  # The progress notice of the stopped request says it.
+        if dispatch_decision.reason == REQUEST_ALREADY_ACTS:
+            return "The current request is in the middle of a step I shouldn’t cut off, so I’ll finish it first and then take care of this."
         return "Got it — I’ll continue from the current request."
     return ""
 
@@ -4081,6 +3973,7 @@ class ChatOperatorService:
     _live_media_signature_cache: str | None = None
     _codex_retry_at: float = field(default=0.0, init=False, repr=False)
     _codex_retry_delay: float = field(default=0.0, init=False, repr=False)
+    _secrets_retry_at: float = field(default=0.0, init=False, repr=False)
     _status_messages: dict[tuple[str, str], int | PlatformStatusMessageParts] = field(default_factory=dict)
     _status_texts: dict[tuple[str, str], str] = field(default_factory=dict)
     _status_locks: dict[tuple[str, str], threading.Lock] = field(default_factory=dict)
@@ -4271,9 +4164,20 @@ class ChatOperatorService:
             return False
 
         from nullion.config import load_env_file_into_environ, load_settings
+        from nullion.env_secrets import SecretsUnavailable, load_secrets
 
         env_path_raw = os.environ.get("NULLION_ENV_FILE")
         env_path = Path(env_path_raw).expanduser() if env_path_raw else None
+        if env_path is not None:
+            if not force and time.monotonic() < self._secrets_retry_at:
+                return False
+            try:
+                load_secrets(env_path)
+            except SecretsUnavailable as exc:
+                # Without them the bot would lose its token. The old signature stays, so the change is taken over later.
+                self._secrets_retry_at = time.monotonic() + 60
+                logger.error("%s This service keeps its settings and tries again in a minute.", exc)
+                return False
         os.environ.setdefault("NULLION_CHECKPOINT_PATH", str(self.runtime.checkpoint_path))
         os.environ.setdefault("NULLION_HOME", str(self.runtime.checkpoint_path.parent))
         if env_path is not None:
@@ -5120,6 +5024,7 @@ class ChatOperatorService:
         own_paths = {item.get("path") for item in telegram_attachments if item.get("path")}
         telegram_attachments.extend(item for item in quoted_attachments if not item.get("path") or item["path"] not in own_paths)
         text_override_for_handler = access_text_override
+        sent_without_words = False
         if text_for_ack is None and telegram_attachments:
             voice_transcript = _voice_instruction_transcript(
                 telegram_attachments,
@@ -5132,6 +5037,7 @@ class ChatOperatorService:
                 telegram_attachments = []
             else:
                 text_for_ack = "Please analyze the attached file(s)."
+                sent_without_words = True
         _mark_timing("attachments_downloaded")
 
         inflight_key = chat_id_text or "default"
@@ -5178,6 +5084,17 @@ class ChatOperatorService:
             _log_turn_timing(turn_outcome)
             return
 
+        edited_turn = None
+        if getattr(update, "edited_message", None) is not None and conversation_id is not None:
+            from nullion.turn_dispatch_choices import request_of_message
+
+            edited_turn = request_of_message(self.runtime.store, conversation_id, message_id)
+            if edited_turn is not None and edited_turn.user_message.strip() == str(text_for_ack or "").strip():
+                # Telegram also reports changes that are not in the text. The answer stays the same.
+                turn_outcome = "edited_message_unchanged"
+                _log_turn_timing(turn_outcome)
+                return
+
         busy_ack = None
         busy_ack_sent = False
         active_turn_followup_evidence = (
@@ -5194,6 +5111,9 @@ class ChatOperatorService:
             active_turn_followup_evidence=active_turn_followup_evidence,
             finish_after_processing=False,
             runtime_store=self.runtime.store,
+            attachments=telegram_attachments,
+            sent_without_words=sent_without_words,
+            edited_turn_id=edited_turn.turn_id if edited_turn is not None else None,
         )
         turn_registration_local = turn_registration
         _mark_timing("turn_registered")
@@ -5265,7 +5185,7 @@ class ChatOperatorService:
         progress_delivery = RequestProgressDelivery(loop=telegram_loop,
             send=send_progress, edit=edit_progress, remove=remove_progress,
             delay=0 if command_head == "/update" else 2.5,
-            can_publish=turn_registration.publication_gate.can_publish,
+            publication_gate=turn_registration.publication_gate,
             on_published=lambda fact: _mark_timing('progress_'+fact['operation']+'_'+fact['phase_id']))
 
         def _emit_activity_with_tool_ack(event: dict[str, str]) -> None:
@@ -5520,14 +5440,18 @@ class ChatOperatorService:
                         _mark_runtime_checkpoint_signature_stale(self.runtime)
                     ingress_checkpoint_deferred = True
                 if handler_error is None:
-                    decision_card = _new_decision_card(self.runtime, decision_snapshot, reply=reply)
+                    decision_card = _new_decision_card(
+                        self.runtime, decision_snapshot, reply=reply,
+                        for_owner=is_owner_chat(chat_id_text, self.settings))
                     if decision_card is None:
                         decision_card = _existing_pending_approval_card(self.runtime, reply)
                     # UX-16: detect newly-created reminders for a confirmation card.
-                    _new_reminder_card = _check_new_reminder_card(self.runtime, _reminder_ids_before)
+                    _new_reminder_card = _check_new_reminder_card(
+                        self.runtime, _reminder_ids_before, chat_id=chat_id_text)
                     decision_card, _new_reminder_card = _promote_reminder_card_to_primary(
                         decision_card,
                         _new_reminder_card,
+                        reply=None if suppress_primary_reply_delivery else reply,
                     )
                 reply_activity_phase = classify_run_activity_phase(reply=reply)
                 keep_typing_until_delivery = True
@@ -5740,15 +5664,12 @@ class ChatOperatorService:
 
             if text_streamer.has_sent_message:
                 await text_streamer.discard()
-            message = getattr(update, "message", None)
+            # An edited message has no `message`. Its answer goes out like any other.
+            message = getattr(update, "message", None) or getattr(update, "effective_message", None)
             if message is None:
-                message = getattr(update, "effective_message", None)
-                text = _message_text_or_caption(message)
-                if message is None:
-                    effective_chat = getattr(update, "effective_chat", None)
-                    effective_message = getattr(update, "effective_message", None)
-                    chat_id = None if effective_chat is None else getattr(effective_chat, "id", None)
-                    text = _message_text_or_caption(effective_message)
+                effective_chat = getattr(update, "effective_chat", None)
+                chat_id = None if effective_chat is None else getattr(effective_chat, "id", None)
+                text = None
                 _report_runner_health_issue(
                     self.runtime,
                     issue_type=HealthIssueType.ISSUE,
@@ -6009,7 +5930,10 @@ class ChatOperatorService:
                 callback_reply = reply
                 if kind == "approval" and getattr(message, "document", None) and not getattr(message, "caption", None):
                     callback_reply = acknowledgement
-                await _deliver_callback_action_result(message, acknowledgement, callback_reply)
+                if kind == "reminder":
+                    await _deliver_reminder_action_result(message, action, callback_reply)
+                else:
+                    await _deliver_callback_action_result(message, acknowledgement, callback_reply)
             except Exception:
                 if not should_resume_approval:
                     raise
@@ -6218,6 +6142,32 @@ class ChatOperatorService:
         if hasattr(application, "add_error_handler"):
             application.add_error_handler(self._ptb_error_handler)
 
+    def _admin_private_chat(self) -> str:
+        chat_id = str(self.operator_chat_id or "").strip()
+        private = bool(self.bot_token) and chat_id.isdecimal() and _is_admin_telegram_identity(chat_id, self.settings)
+        return chat_id if private else ""
+
+    def _send_doctor_notice(self, action, notice) -> bool:
+        """Send a Doctor notice to the admin's own chat, never into a group or another person's chat."""
+        chat_id = self._admin_private_chat()
+        if not chat_id:
+            raise RuntimeError("The admin has no private Telegram chat.")
+        from nullion.telegram_entrypoint import _send_operator_telegram_delivery
+        from nullion.telegram_transport import telegram_send_error_replay_safety
+        from nullion.workspace_notifications import _run_delivery
+
+        card = _doctor_notice_card(action, notice)
+        try:
+            return _run_delivery(_send_operator_telegram_delivery(
+                self.bot_token, chat_id, card.text, reply_markup=card.reply_markup, suppress_link_preview=True))
+        except UnconfirmedDelivery:
+            # It probably arrived. Sending it again would repeat it.
+            return True
+        except Exception as exc:
+            if telegram_send_error_replay_safety(exc) == "rejected":
+                return False
+            raise
+
     def _build_health_monitor(self, application):
         """Create a HealthMonitor with probes for the model API and Telegram bot."""
         try:
@@ -6226,7 +6176,15 @@ class ChatOperatorService:
         except ImportError:
             logger.debug("Health monitor dependencies not available — skipping")
             return None
-        monitor = HealthMonitor(runtime=self.runtime, settings=self.settings)
+        from nullion.doctor_notices import DoctorAnnouncer
+        from nullion.runtime_persistence import RUNTIME_SQLITE_SUFFIXES
+
+        announce = None
+        checkpoint = getattr(self.runtime, "checkpoint_path", None)
+        if (checkpoint is not None and Path(checkpoint).suffix.lower() in RUNTIME_SQLITE_SUFFIXES
+                and self._admin_private_chat()):
+            announce = DoctorAnnouncer(checkpoint, settings=self.settings, send=self._send_doctor_notice).run
+        monitor = HealthMonitor(runtime=self.runtime, settings=self.settings, announce=announce)
         monitor.watch_model(lambda: self.model_client)
         monitor.register_probe(make_telegram_probe(application))
         return monitor

@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 _choice_lock = Lock()
 _NUMBERED_FORMATS = ("chat", "html", "csv", "xlsx", "pdf")
 _CHOICE_LIFETIME = timedelta(hours=1)
+_OFFER_EVENTS = "conversation.table_delivery."
 
 
 class TableChoiceAlreadyHandled(RuntimeError):
@@ -36,7 +37,7 @@ class TableDeliveryScope:
 
     def event_type(self) -> str:
         digest = hashlib.sha256(repr(self).encode()).hexdigest()
-        return f"conversation.table_delivery.{digest}"
+        return f"{_OFFER_EVENTS}{digest}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,35 +93,94 @@ def propose_table_delivery(
     return TableDeliveryState(scope, conversation_id, uuid4().hex, source_turn_id, markdown, request_id)
 
 
-def _latest_choice(store, scope, conversation_id):
-    latest = getattr(store, "latest_conversation_event_after_reset", None)
-    return latest(conversation_id, scope.event_type()) if callable(latest) else None
+def replace_answer_with_offer(store, state: TableDeliveryState, prompt: str) -> None:
+    """Save that the person gets this question instead of the full answer, before it is sent.
+
+    The saved answer can end with a numbered list of its own. Nobody saw that list, so no number may pick from it.
+    """
+    store.add_conversation_event({
+        "event_type": state.scope.event_type(), "conversation_id": state.conversation_id,
+        "event_id": uuid4().hex, "offer_id": state.offer_id, "source_turn_id": state.source_turn_id,
+        "shown_text": prompt, "status": "prepared", "created_at": datetime.now(UTC).isoformat()})
 
 
-def _choice_source(store, conversation_id, source_turn_id):
-    latest = store.latest_conversation_event_after_reset(conversation_id, "conversation.chat_turn")
-    if not latest or latest.get("turn_id") != source_turn_id:
+def _offers(store, conversation_id, scope=None):
+    """The present state of each offer since the last reset, in the order in which the person got them."""
+    read = getattr(store, "list_recent_conversation_events_after_reset", None)
+    if not callable(read):
+        return []
+    offers = {}
+    for event_type in ((scope.event_type(),) if scope is not None
+                       else store.conversation_event_types(conversation_id, _OFFER_EVENTS)):
+        for event in read(conversation_id, event_type=event_type, limit=50):
+            before = offers.get(event.get("offer_id"), {})
+            offers[event.get("offer_id")] = {
+                **event, "shown_text": event.get("shown_text") or before.get("shown_text"),
+                "offered_at": before.get("offered_at") or event.get("offered_at") or (
+                    event["created_at"] if event.get("status") != "prepared" else None)}
+    return sorted(offers.values(), key=lambda offer: offer["offered_at"] or offer["created_at"])
+
+
+def _offer(store, scope, conversation_id, offer_id):
+    return next((offer for offer in _offers(store, conversation_id, scope) if offer["offer_id"] == offer_id), None)
+
+
+def text_shown_instead(store, conversation_id, turn_id):
+    """The question the person got in place of this answer, until they chose to see its rows in the chat."""
+    offer = next((offer for offer in reversed(_offers(store, conversation_id))
+                  if offer.get("source_turn_id") == turn_id), None)
+    if offer is None or offer.get("status") == "delivered" and offer.get("extension") == "chat":
         return None
-    head = store.get_conversation_head(conversation_id)
-    if head is not None and head.get("active_turn_id") not in {None, source_turn_id}:
+    return offer["shown_text"]
+
+
+def _expired(offer):
+    try:
+        return datetime.fromisoformat(offer["expires_at"]) <= datetime.now(UTC)
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
+def _newest_offer(offers, store, conversation_id, text):
+    """The newest offer, unless a later reply takes this number."""
+    from nullion.turn_dispatch_choices import number_belongs_to_later_reply
+
+    offer = offers[-1] if offers else None
+    if offer is None or number_belongs_to_later_reply(store, conversation_id, text, offer):
         return None
-    turn = store.get_conversation_turn(source_turn_id)
-    return {"turn_id": source_turn_id, "created_at": latest["created_at"],
-            "started_at": turn.created_at.isoformat() if turn else latest["created_at"]}
+    return offer
+
+
+def is_table_choice(store, conversation_id, text) -> bool:
+    """Whether this message picks a format, so that nobody has to be asked which request it belongs to."""
+    if not table_delivery_selection(text):
+        return False
+    offer = _newest_offer(_offers(store, conversation_id), store, conversation_id, text)
+    return offer is not None and (offer["status"] == "prepared" or offer["status"] == "offered" and not _expired(offer))
+
+
+def _offer_source(store, conversation_id, source_turn_id):
+    """The answered request, if the chat was not reset since. Other requests may have started or ended meanwhile."""
+    return next((row for row in reversed(store.list_recent_conversation_events_after_reset(
+        conversation_id, event_type="conversation.chat_turn", limit=50)) if row.get("turn_id") == source_turn_id), None)
 
 
 def table_offer_source_is_current(runtime, state: TableDeliveryState) -> bool:
-    return _choice_source(runtime.store, state.conversation_id, state.source_turn_id) is not None
+    return _offer_source(runtime.store, state.conversation_id, state.source_turn_id) is not None
 
 
 def table_offer_was_saved(runtime, state: TableDeliveryState) -> bool:
-    current = _latest_choice(runtime.store, state.scope, state.conversation_id)
-    return current is not None and current.get("offer_id") == state.offer_id
+    current = _offer(runtime.store, state.scope, state.conversation_id, state.offer_id)
+    return current is not None and current["status"] != "prepared"
 
 
 def _reply_matches(choice, reply_context):
     return (reply_context.get("reply_to_own_bot") is True
             and str(reply_context.get("reply_to_message_id") or "") == choice["message_id"])
+
+
+def _sent_offers(store, scope, conversation_id):
+    return [offer for offer in _offers(store, conversation_id, scope) if offer["status"] != "prepared"]
 
 
 def claim_table_delivery(
@@ -139,44 +199,33 @@ def claim_table_delivery(
         pending[0].wait()
     with _choice_lock:
         store = runtime.store
-        choice = _latest_choice(store, scope, conversation_id)
-        slack_root_reply = False
-        if choice is None and scope.channel == "slack" and scope.topic_id:
-            root_scope = replace(scope, topic_id=None)
-            root = _latest_choice(store, root_scope, conversation_id)
-            if root and root.get("message_id") == scope.topic_id:
-                choice = root
-                slack_root_reply = True
+        offers = _sent_offers(store, scope, conversation_id)
+        if reply_context:
+            choice = next((offer for offer in offers if _reply_matches(offer, reply_context)), None)
+        elif offers or scope.channel != "slack" or not scope.topic_id:
+            choice = _newest_offer(offers, store, conversation_id, text)
+        else:
+            # The first reply in a Slack thread answers the message that the thread hangs on.
+            choice = next((offer for offer in _sent_offers(store, replace(scope, topic_id=None), conversation_id)
+                           if offer["message_id"] == scope.topic_id), None)
         if not choice:
             return None
         if choice.get("request_id") == request_id:
             raise TableChoiceAlreadyHandled
-        try:
-            if datetime.fromisoformat(choice["expires_at"]) <= datetime.now(UTC):
-                return None
-        except (KeyError, TypeError, ValueError):
+        if _expired(choice):
             return None
-        source = None
-        if reply_context:
-            if not _reply_matches(choice, reply_context):
-                return None
-        elif not slack_root_reply:
-            source = _choice_source(store, conversation_id, choice["source_turn_id"])
-            if not source:
-                return None
         if choice.get("status") == "sending":
             raise TableChoiceAlreadyHandled
         if choice.get("status") != "offered":
             return None
         fields = {**choice, "event_id": uuid4().hex, "status": "sending", "request_id": request_id,
-                  "created_at": datetime.now(UTC).isoformat()}
+                  "extension": extension, "created_at": datetime.now(UTC).isoformat()}
         if getattr(runtime, "checkpoint_path", None) is None:
             store.add_conversation_event(fields)
     from nullion.runtime_persistence import ConversationEventConflict
 
     try:
-        _commit_choice(runtime, fields, expected_previous=choice, allow_pending_previous=True,
-            expected_source=source)
+        _commit_choice(runtime, fields, expected_previous=choice, allow_pending_previous=True)
     except ConversationEventConflict:
         raise TableChoiceAlreadyHandled from None
     except (OSError, RuntimeError, sqlite3.Error):
@@ -206,7 +255,9 @@ def _remember_committed_choice(runtime, record):
     with _choice_lock:
         store = runtime.store
         conversation_id = str(record["conversation_id"])
-        latest = store.latest_conversation_event_after_reset(conversation_id, str(record["event_type"]))
+        latest = next((event for event in reversed(store.list_recent_conversation_events_after_reset(
+            conversation_id, event_type=str(record["event_type"]), limit=50))
+            if event.get("offer_id") == record["offer_id"]), None)
         if latest and (latest.get("event_id") == record["event_id"]
                         or str(latest.get("created_at") or "") > record["created_at"]):
             return
@@ -237,14 +288,13 @@ def settle_table_delivery(runtime, state: TableDeliveryState | None, receipt) ->
             if (receipt is None or receipt.status != "succeeded" or not receipt.text_delivered
                     or not receipt.message_id):
                 return
-            source = _choice_source(store, state.conversation_id, state.source_turn_id)
-            if not source:
-                return
-            current = _latest_choice(store, state.scope, state.conversation_id)
-            if current and current.get("offer_id") == state.offer_id:
+            source = _offer_source(store, state.conversation_id, state.source_turn_id)
+            if not source or table_offer_was_saved(runtime, state):
                 return
             expected = None
+            prepared = _offer(store, state.scope, state.conversation_id, state.offer_id)
             event = {
+                "shown_text": prepared["shown_text"] if prepared else None,
                 "event_type": state.scope.event_type(),
                 "conversation_id": state.conversation_id,
                 "offer_id": state.offer_id,
@@ -260,8 +310,7 @@ def settle_table_delivery(runtime, state: TableDeliveryState | None, receipt) ->
             if not expected:
                 return
             if getattr(runtime, "checkpoint_path", None) is None:
-                latest = store.latest_conversation_event_after_reset(
-                    state.conversation_id, str(expected["event_type"]))
+                latest = _offer(store, state.scope, state.conversation_id, state.offer_id)
                 if not latest or latest.get("event_id") != expected["event_id"]:
                     return
             event = dict(expected)
@@ -289,6 +338,9 @@ def settle_table_delivery(runtime, state: TableDeliveryState | None, receipt) ->
         return
     except (OSError, RuntimeError, sqlite3.Error):
         logger.warning("Unable to settle acknowledged table delivery", exc_info=True)
+        if expected is None:
+            # The person already sees the question. Its numbers work until a restart, and the pick saves it again.
+            _remember_committed_choice(runtime, record)
     finally:
         if pending:
             with _choice_lock:

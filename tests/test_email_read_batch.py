@@ -48,6 +48,28 @@ def test_independent_email_read_retains_partial_and_stops_dispatch_at_deadline(m
     assert window['content'] == 'Due 2027-07-14' and window['complete']
 
 
+@pytest.mark.parametrize('refusals, status, completed', [(1, 429, 5), (2, 429, 4), (1, 403, 4)])
+def test_a_message_refused_for_too_many_requests_gets_one_more_try(monkeypatch, refusals, status, completed):
+    monkeypatch.setattr('nullion.email_read_batch.random', lambda: 0)
+    monkeypatch.setattr(tools, 'tool_execution_remaining_seconds', lambda: 20)
+    calls = []
+    invocation = tools.ToolInvocation('batch', 'email_read', 'web:fixture', {
+        'ids': [f'inbox-record-{i}' for i in range(5)], 'provider_id': 'fixture', 'independent_messages': True})
+
+    def read(child):
+        identifier = child.arguments['id']
+        calls.append(identifier)
+        if identifier == 'inbox-record-1' and calls.count(identifier) <= refusals:
+            return tools.ToolResult(child.invocation_id, child.tool_name, 'failed',
+                {'reason': 'email_read_failed', 'http_status': status}, 'Refused')
+        return tools.ToolResult(child.invocation_id, child.tool_name, 'completed', {'id': identifier})
+
+    result = read_independent_messages(invocation, read)
+    assert result.output['completed_messages'] == completed
+    assert [row['id'] for row in result.output['messages']] == invocation.arguments['ids']
+    assert calls.count('inbox-record-1') == (2 if status == 429 else 1) and len(set(calls)) == 5
+
+
 def test_oversized_mail_batch_enters_vm_in_order_with_exact_retained_pointer():
     from nullion.code_mode import _bounded_native_payload
 
@@ -308,8 +330,10 @@ def test_single_and_batch_cache_use_matching_account_and_native_id(change, misma
             assert batch.output["messages"][1]["reused_from"] == {"invocation_id": "one", "json_pointer": ""}
 
 
-@pytest.mark.parametrize("used, reuse, opened", [(0, 0, 10), (3, 0, 9), (3, 1, 10), (4, 1, 9), (11, 0, 1), (12, 0, 0)])
-def test_a_group_larger_than_the_reads_left_opens_the_first_that_fit(monkeypatch, used, reuse, opened):
+# Without a result yet, a request stays inside its 12 reads. With one, it goes on by itself, here with half as many again.
+@pytest.mark.parametrize("used, reuse, opened, limit", [
+    (0, 0, 10, 12), (3, 0, 9, 12), (3, 1, 10, 12), (4, 1, 10, 18), (10, 1, 9, 18), (11, 0, 1, 12), (12, 0, 0, 12)])
+def test_a_group_larger_than_the_reads_left_opens_the_first_that_fit(monkeypatch, used, reuse, opened, limit):
     from nullion.research_budget import research_context
 
     ids = [f"message-record-{i}" for i in range(10)]
@@ -338,7 +362,8 @@ def test_a_group_larger_than_the_reads_left_opens_the_first_that_fit(monkeypatch
         budget.activate()
         budget.native_calls = used
         result = registry.invoke(tools.ToolInvocation("group", "email_read", "web:first", {"ids": ids, **shared}))
-        assert budget.native_calls <= 12
+        assert budget.limits()["native_calls"] == limit
+        assert budget.native_calls <= limit
     rows = result.output.get("messages", [])
     read = [row["id"] for row in rows if row["status"] == "completed"]
     assert len(read) == opened and len(calls) == len(set(calls))

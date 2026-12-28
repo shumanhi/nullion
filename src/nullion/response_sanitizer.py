@@ -53,7 +53,9 @@ _SENSITIVE_STRUCTURED_KEYS = {
 }
 
 _LOCAL_POSIX_PATH_RE = re.compile(
-    r"(?P<path>/(?:Users|home)/[^/\s`\"'<>:)]+/[^\s`\"'<>)]*)"
+    # A public web address is stepped over whole, because its page may be called "/home/...". All else is hidden.
+    r"https?://(?!localhost|127\.|\[)[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9._~%!$&+=@/-]*"
+    r"|(?P<path>/(?:Users|home)/[^/\s`\"'<>:)]+/[^\s`\"'<>)]*)"
 )
 _LOCAL_WINDOWS_PATH_RE = re.compile(
     r"(?P<path>[A-Za-z]:\\Users\\[^\\\s`\"'<>:)]+\\[^\s`\"'<>)]*)"
@@ -113,14 +115,6 @@ _SCHEDULER_ACTION_TOOLS = frozenset(
     }
 )
 _SCHEDULER_READ_TOOLS = frozenset({"list_crons", "list_reminders"})
-_ACTION_RECEIPT_REPLY_EXCLUDED_TOOLS = frozenset({"terminal_exec"})
-_BROWSER_FORM_INPUT_TOOLS = frozenset(
-    {
-        "browser_type_field",
-        "browser_type_id",
-        "browser_select_combobox",
-    }
-)
 _BROWSER_DOM_DETAIL_SCHEMA_VERSION = 1
 _BROWSER_DOM_DETAIL_KIND = "browser_dom_detail"
 _BROWSER_DOM_DETAIL_ORIGIN = "runtime_owned_dom_extractor"
@@ -1314,10 +1308,10 @@ def _result_is_deferred_background_receipt(result: ToolResult) -> bool:
     return str(output.get("delivery_status") or output.get("cron_delivery_status") or "").strip() == "deferred"
 
 
-def _reply_contains_action_receipt(text: str, receipt_text: str) -> bool:
+def _reply_contains_action_receipt(text: str, receipt_text: str, *, enough=any) -> bool:
     normalized_reply = _normalized_reply_text(text)
     normalized_receipt = _normalized_reply_text(receipt_text)
-    if normalized_receipt and normalized_receipt in normalized_reply:
+    if normalized_receipt and normalized_receipt in normalized_reply or _receipt_line(receipt_text) in text:
         return True
     first_line = receipt_text.splitlines()[0] if receipt_text else ""
     normalized_first = _normalized_reply_text(first_line)
@@ -1329,7 +1323,7 @@ def _reply_contains_action_receipt(text: str, receipt_text: str) -> bool:
         ]
         if not detail_lines:
             return True
-        return any(_normalized_reply_text(detail) in normalized_reply for detail in detail_lines)
+        return enough(_normalized_reply_text(detail) in normalized_reply for detail in detail_lines)
     return False
 
 
@@ -1367,8 +1361,26 @@ def _required_action_receipt_reply(text: str, results: list[ToolResult]) -> str 
     return "\n\n".join(receipts)
 
 
+def _receipt_line(receipt: str) -> str:
+    """A receipt in a single line, for below an answer. A receipt that lists several objects stays as it is."""
+    summary, _, details = receipt.partition("\n\nDetails:\n")
+    rows = [row.removeprefix("- ").rstrip(".") for row in details.splitlines()]
+    return " · ".join([summary.rstrip("."), *rows]) if rows and "\n" not in summary else receipt
+
+
+def _describes_other_scheduler_calls(text: str, results: list[ToolResult]) -> bool:
+    """Whether the answer only copies a list read earlier, or names a scheduler tool that didn't run."""
+    reply = _normalized_reply_text(text)
+    if any(result.tool_name in _SCHEDULER_READ_TOOLS and isinstance(result.output, dict)
+           and isinstance(message := result.output.get("message"), str) and message.strip()
+           and _normalized_reply_text(message) == reply for result in results):
+        return True
+    ran = {result.tool_name for result in results}
+    return any(re.search(rf"\b{name}\b", text) for name in _SCHEDULER_ACTION_TOOLS - ran)
+
+
 def _action_receipt_reply_over_drift(text: str, results: list[ToolResult]) -> str | None:
-    scheduler_receipts: list[str] = []
+    scheduler_receipts: dict[str, str] = {}
     for result in results:
         if result.status != "completed" or result.tool_name not in _SCHEDULER_ACTION_TOOLS:
             continue
@@ -1378,49 +1390,27 @@ def _action_receipt_reply_over_drift(text: str, results: list[ToolResult]) -> st
             continue
         formatted = _format_action_receipt(result.output)
         if formatted:
-            scheduler_receipts.append(formatted)
+            scheduler_receipts[formatted] = str(result.output.get("message") or "").strip()
     if scheduler_receipts:
-        missing_receipts = [
-            receipt for receipt in scheduler_receipts
-            if not _reply_contains_action_receipt(text, receipt)
-        ]
-        if missing_receipts:
-            if text.strip() and (any(map(unfinished_parts, results)) or uncreated_scheduler_names(results)) and not is_raw_tool_payload_reply(
-                reply=text, tool_results=results
-            ):
-                # The answer explains what was left out. The receipts add the exact list.
-                return "\n\n".join([text.strip(), *missing_receipts])
+        missing = [row for row in scheduler_receipts if not _reply_contains_action_receipt(text, row, enough=all)]
+        if missing and (not text.strip() or is_raw_tool_payload_reply(reply=text, tool_results=results)
+                        or _describes_other_scheduler_calls(text, results)):
             return "\n\n".join(scheduler_receipts)
-
-    receipt_text = ""
-    receipt_tool_name = ""
-    for result in reversed(results):
-        if result.status != "completed" or not isinstance(result.output, dict):
-            continue
-        if _result_foreground_reply_suppressed(result) or _result_is_deferred_background_receipt(result):
-            continue
-        if result.tool_name in _ACTION_RECEIPT_REPLY_EXCLUDED_TOOLS:
-            continue
-        formatted = _format_action_receipt(result.output)
-        if formatted:
-            receipt_text = formatted
-            receipt_tool_name = result.tool_name
-            break
-    if not receipt_text or _reply_contains_action_receipt(text, receipt_text):
-        return None
-
-    normalized_reply = _normalized_reply_text(text)
-    if receipt_tool_name not in _SCHEDULER_ACTION_TOOLS:
-        return None
-    for result in results:
-        if result.status != "completed" or result.tool_name not in _SCHEDULER_READ_TOOLS:
-            continue
-        output = result.output if isinstance(result.output, dict) else {}
-        message = output.get("message")
-        if isinstance(message, str) and message.strip() and _normalized_reply_text(message) == normalized_reply:
-            return receipt_text
-    if not normalized_reply:
-        return receipt_text
+        if missing:
+            # The answer may hold more than the change, such as a second thing that was asked for. Only the receipt
+            # shows for certain what was saved: no check of the words can tell "set" from "not set".
+            answer, below = text.strip(), []
+            for row in missing:
+                # The answer may already use the short sentence of the change. Then the full line takes its place.
+                # A sentence that goes on is another one, as in "call mom" and "call mom and dad".
+                said = next((found for words in (scheduler_receipts[row], row.partition("\n")[0]) if words and
+                             (found := re.search(re.escape(words) + r"(?:[.!?。]?(?=[ \t]*(?:\n|$))|(?:(?<=[.!?。])|[.!?。])(?=\s))",
+                                                 answer))), None)
+                if said:
+                    answer = answer[:said.start()] + _receipt_line(row) + answer[said.end():]
+                else:
+                    below.append(_receipt_line(row))
+            return "\n\n".join([answer, *below])
     return None
 
 
@@ -1477,9 +1467,6 @@ _CURRENCY_AMOUNT_RE = re.compile(
     r"(?<![\w])(?:[$€£₹]\s?\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s?(?:USD|EUR|GBP))(?![\w])",
     flags=re.IGNORECASE,
 )
-_QUOTE_PAGE_TITLE_RE = re.compile(r"^(?P<name>.+?)\s+\((?P<symbol>[A-Z][A-Z0-9.]{1,7})\)\s*$")
-_QUOTE_PAGE_SYMBOL_EXCHANGE_RE = re.compile(r"^(?P<symbol>[A-Z][A-Z0-9.]{1,7})\s*:\s*[A-Z][A-Z0-9.]{1,10}$")
-_QUOTE_PAGE_PRICE_RE = re.compile(r"^\d{1,4}(?:,\d{3})*(?:\.\d{1,4})?$")
 
 
 @lru_cache(maxsize=1)
@@ -3150,24 +3137,6 @@ def _browser_detail_records_for_latest_verified_assertion(
     return _browser_verified_records_prefer_latest(
         record for _result_index, record in bindings
     )
-
-
-_SCHEDULER_PUBLIC_RECEIPT_LABELS = {
-    "create_cron": ("Cron", "created"),
-    "update_cron": ("Cron", "updated"),
-    "delete_cron": ("Cron", "deleted"),
-    "toggle_cron": ("Cron", "updated"),
-    "run_cron": ("Scheduled task", "started"),
-    "set_reminder": ("Reminder", "created"),
-    "create_reminder": ("Reminder", "created"),
-    "update_reminder": ("Reminder", "updated"),
-    "delete_reminder": ("Reminder", "deleted"),
-}
-
-
-_BROWSER_COMBINED_STRUCTURED_READ_TOOLS = frozenset(
-    {"calendar_list", "email_search", "email_read", "email_attachment_read", "file_search"}
-)
 
 
 def _browser_post_assertion_mutation_blocker(
@@ -5109,21 +5078,6 @@ def browser_tool_evidence_is_unfulfilled(
         ):
             return True
     return False
-
-
-_QUOTE_PAGE_NAME_SKIP_LINES = frozenset(
-    {
-        "|",
-        "add",
-        "add to list",
-        "home",
-        "finance",
-        "beta",
-        "check_indeterminate_small",
-        "check indeterminate small",
-        "arrow_back",
-    }
-)
 
 
 def _browser_verified_scoped_text_reply(extracted_text: str | None, results: list[ToolResult]) -> str | None:
@@ -7342,34 +7296,6 @@ def _structured_tool_evidence_replacement_candidates(
     return list(dict.fromkeys(candidates))
 
 
-def is_safe_connector_payload_summary_reply(
-    *,
-    reply: str | None,
-    tool_results: Iterable[ToolResult | Mapping[str, Any] | object] | None = None,
-) -> bool:
-    """Return true when a reply is a deterministic connector summary."""
-
-    if reply is None:
-        return False
-    results = _coerce_tool_results(tool_results)
-    if not results:
-        return False
-    actual = _normalized_reply_text(reply)
-    if not actual:
-        return False
-    return any(
-        actual == _normalized_reply_text(summary)
-        for summary in (
-            _connector_request_payload_summary(results, parsed_payload=None),
-            *(
-                _connector_request_payload_summary([result], parsed_payload=None)
-                for result in results
-            ),
-        )
-        if summary
-    )
-
-
 def _requested_source_local_paths(tool_results) -> frozenset[str]:
     """Preserve requested path details only when actual local reads support them."""
     results = _coerce_tool_results(tool_results)
@@ -7386,7 +7312,7 @@ def _requested_source_local_paths(tool_results) -> frozenset[str]:
             value = row.output.get(key)
             if isinstance(value, str):
                 for pattern in (_LOCAL_POSIX_PATH_RE, _LOCAL_WINDOWS_PATH_RE):
-                    paths.update(match.group("path").rstrip(".,;:") for match in pattern.finditer(value))
+                    paths.update(match.group("path").rstrip(".,;:") for match in pattern.finditer(value) if match["path"])
     return frozenset(paths)
 
 
@@ -7455,6 +7381,8 @@ def _coerce_tool_results(
 
 
 def _local_posix_path_display(match: re.Match[str]) -> str:
+    if not match["path"]:
+        return match[0]
     path = match.group("path").rstrip(".,;:")
     if path in _LOCAL_PATH_DETAIL_EVIDENCE.get():
         return match.group(0)

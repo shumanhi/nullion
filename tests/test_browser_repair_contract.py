@@ -186,3 +186,28 @@ def test_invalid_item_projection_is_a_correctable_argument_error(fields):
     tools=BrowserTools(SimpleNamespace(BACKEND_NAME='cdp'),BrowserSessionPool(),BrowserPolicy())
     result=tools.browser_extract_items(ToolInvocation('read','browser_extract_items','operator',{'fields':fields}))
     assert result.status=='failed' and tool_repair_kind(result)=='correct_arguments'
+
+
+@pytest.mark.parametrize("read_again, same_control, ends_at", [(True, False, 4), (False, False, 2), (True, True, 2)])
+def test_a_page_that_redraws_its_controls_gets_a_few_more_tries(read_again, same_control, ends_at):
+    from nullion.agent_turn.execution import _record_repeated_tool_failure
+
+    ended = []
+    batch = SimpleNamespace(state={"enable_repeated_failure_guard": True, "repeated_failure_limit": 2,
+                                   "code_mode_active": True}, results=[], failure_fingerprints={}, registry=None,
+                            recovery_scopes=[], failed=lambda text, **_: ended.append(text))
+    for number in range(1, 6):
+        if read_again:
+            batch.results.append(ToolResult(f"read-{number}", "browser_snapshot", "completed", {"session_id": "tab"}))
+        miss = ToolResult(f"click-{number}", "browser_click_id", "failed", {
+            "reason": "invalid_tool_arguments", "executed": False, "session_id": "tab",
+            "target": {"element_id": "n-1" if same_control else f"n-{number}"}, "validation": {"code": "element_not_found"},
+            "recovery": {"kind": "correct_arguments", "required_tool_names": ["browser_snapshot"],
+                         "retry_tool_name": "browser_click_id", "approval_bypass": False,
+                         "argument_constraints": {"session_id": {"enum": ["tab"]}}}}, error="gone")
+        batch.results.append(miss)
+        _record_repeated_tool_failure(batch, SimpleNamespace(result=miss, name=miss.tool_name, call_id=miss.invocation_id,
+                                                              signature=str(number), safe_read_failure=False))
+        if ended:
+            break
+    assert number == ends_at

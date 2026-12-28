@@ -49,6 +49,11 @@ cannot run on a checkout or on a page with a held press.
 A link that says "book" is not clicked: its address is opened instead. A link
 that says "confirm" or "cancel" is held, and so is opening its address in
 another way. Search forms, choices, cookie notices and other links go through.
+A dialog whose title or first heading asks to commit holds all its buttons. In a
+long panel, one section with such a name and switches of its own, like the
+booking options among search filters, holds only its own buttons. A section
+named after a last step, like "Cancel booking", or a button that sends a form
+keeps the whole dialog held.
 A menu entry and a button inside a choice are judged by their words. The native tools and the
 browser worker use the same check. A chat then asks with the card. A saved job
 and the worker cannot ask, so the press is not made. `presses_left_note` puts
@@ -336,10 +341,13 @@ Several steps on a live page belong to code, so they work the same with any conf
   scripts (401, 403, 429 or a server error), from the page's own host, the model is told in each decision. An answer that lacks
   something then says so too, because such a page can show an empty list. A finished answer
   gets no note. Scripts from other hosts and scripts that never answer are not counted.
+- **Pages that never got filled** (`filled_capture` in `browser_reads.py`, for page reads). A page with scripts, little text
+  and nothing but links to its own place is looked at again for up to `DOCUMENT_READY_SECONDS`. If only such a link stays,
+  as "skip to content" does, the read fails with `source_empty`. A sentence that stays is kept, so the answer can say what
+  the site reported about itself. A note to wait that never goes away can't be told from that, so it is kept too.
 - **Which item a value belongs to** (`captured_rows.py`, the only owner of this decision).
   It uses only what the live page marks: table and list rows, cards, the columns of a table
-  with one header row, and the text under the one main heading up to the next
-  heading. The text alone never decides, because in a plain list the next item's price looks the same. The same marked row
+  with one header row, the one main heading, and links to other pages of the site. The text alone never decides, because in a plain list the next item's price looks the same. The same marked row
   links the value to the item. Another row of the same list rejects it when that row names
   another reported item, and the model can correct it. Everything else is unclear: the value
   stays, without a link, and is named as not confirmed for that item (`not_confirmed_for`).
@@ -352,9 +360,24 @@ Several steps on a live page belong to code, so they work the same with any conf
   unclear too, because it can hold two items. A text without a class has the nearest class around it.
   A value that names none of several reported items is also open. A shared detail,
   such as the date above a list, needs no row, but it never links from a row beside the item's own.
+  A line right above the item's list, such as the title of one of two lists, is about every row of that list (`heads_list`),
+  if no other list and no other title like it stands in between.
+  Two limits: where the page marks no part around two lists, or where the upper list is empty and its title looks
+  different from the next one, a wrong title that the worker names is not refused. Stricter rules would also drop right
+  details, such as a date and a number of guests side by side above a list.
+  A line right above the item's list, such as the title of one of two lists, is about every row of that list (`heads_list`),
+  if no other list and no other title like it stands in between.
+  A shared detail that stays open is shown to the writer as belonging to nothing yet. Naming only the items that it
+  is not confirmed for would read as if it held for all the others.
   The label of a button counts only when the button is in the item's own row.
-  When the main heading is the item's name, the answer says that the values are on that page.
-  The heading alone never links them, because such a page can also show similar items.
+  When the item is the whole main heading of the page, what stands further down is its own too, such as the price, the
+  stock or the times of a detail page. Not linked are places in a link to another page of the site, and places after
+  another reported item. A card or row with others of its kind beside it is another item as soon as it has a link to any
+  other address, also one below this page, with another query or on another site. Neighbours of one class but with
+  different parts count as such cards when each has a link to an address of its own. Only a card that shows the item's own
+  name again may have such links, for example its address with a map. In any other part of the page, the closest links
+  decide: with fewer than three, or one before the value, it is about something else. What stands above a whole list,
+  such as the number of results, belongs to the page. Without any link to another page below the heading, nothing is linked.
   Limits, where a wrong value can still count: two items in one card or row whose names look
   different, when only one of them is reported, two cards wrapped differently whose names have
   no class of their own, a related product inside the item's own card, or under the main heading
@@ -364,7 +387,7 @@ Several steps on a live page belong to code, so they work the same with any conf
   first row of the list or in a merged cell stays unconfirmed, and so does a detail in a row
   where another text looks like the name, such as a stopover code beside an airline, or a price
   with the same tag and classes as the name. Page numbers of a list without marked rows are not
-  seen. Times under a later heading of a detail page stay unconfirmed.
+  seen. A similar product with neither a link nor a row counts as the page's item.
 - **Selected choices** (`_is_only_offered`). A date or option that a page offers is no proof
   that the results are for it. It counts when the page marks it as selected, or when this
   run pressed it on the same site and the page then changed. A later press of the same kind
@@ -415,6 +438,10 @@ Several steps on a live page belong to code, so they work the same with any conf
   unnoticed: a strip of days that is the only navigation element and shows plain numbers, such
   as 25, 26 and 27, looks like page numbers, and a site can change a choice while it turns the
   page without any other sign of it.
+  Captures count as pages of one list only if nothing was chosen or typed between them (`choices_made`). A sort order or
+  a filter makes a new list, also at the same address. Known limits: a site that
+  turns its pages with a choice, or a checkbox pressed between two pages, loses the reminder about the page before. A sort
+  order chosen with a plain link or button isn't seen, so the list from before can still be offered.
 - **A refused detail** (`browser_use_adapter.py`). When a detail does not stand in its cited
   lines, the next decision learns which detail of which item it was, and may name that item again.
   When the task asks for one choice and a later part of the list has a better one, both stay in
@@ -427,6 +454,9 @@ Several steps on a live page belong to code, so they work the same with any conf
 - **Each item once** (`browser_repeats.py`). The model sees one page at a time, so each decision
   shows the names of the items already kept for this list, up to 60, and the numbers of the
   list pages read.
+  They also come back with an earlier capture that the model opens again, but never with a new view
+  of the site after another step, where the same names can stand under another date. The list of
+  steps (`browser_trail.py`) has each report in its place, with what it left open.
   When an item is reported again anyway, the result lists it once with the details of all
   reports. Two reports name one item only when they cite the same marked row. On two captures,
   the text from the top of the page to the end of that row and the fields and chosen options in
@@ -437,8 +467,22 @@ Several steps on a live page belong to code, so they work the same with any conf
   marks a chosen date only by a class can show the same rows for two dates. The rows then
   become one item, and each date that was reported stays linked to it. Within one report, two
   items always stay two. An item moves with all of its facts or not at all.
-- **Reading again.** After two lookups in a row that show nothing new, the model gets the
-  part of the page it has not read and has to report from it.
+- **Too few results** (`_more_results`). When a task asks for a number of results, the model says in its report how many
+  are still missing (`results_missing`). A candidate that turned out unavailable does not count. The worker then goes on
+  to the next candidate, up to four times and only while each report adds a fact. It starts from the page that led to the
+  last candidate, which is opened again by its address, never after a form was submitted. A task that ends short is
+  `partial` and says how many results are missing. A task that names its subject counts no missing results.
+- **Filters that count for the results.** A kept filter gets `applies_to_results: true` only when the page proves it.
+  It is on in every view that the items came from, stands above their list with no other list between, and waits for no
+  other press. If this run switched it on, the rows changed with it and nothing else did, except other boxes ticked in the
+  same panel. Without the field, nothing is said either way.
+  Known limits, both while a ticked box still waits for its button: a row goes away by itself, such as an advert, or this
+  run moves a slider that applies at once. Sliders aren't compared, because their ends also follow the results.
+- **Reading again.** After two lookups in a row that show nothing new, the model gets
+  everything it read of this page in one view (`read_again`), then the rest as far as it fits, and has to report from it.
+  Each decision shows only the latest look, so facts from earlier looks could not be reported without this.
+  When those looks went to an earlier page and nothing was reported from the page that is open now, that one comes
+  first (`_open_page_first`), and the earlier page after it if something is still missing.
 - **Reports with a broken part** (`BrowserReport.read`). Only the broken optional part is
   dropped, never a fact. A later report cannot remove facts or open questions from an
   earlier one.
@@ -455,6 +499,15 @@ Several steps on a live page belong to code, so they work the same with any conf
   for up to `MAX_PANELS_PASSED` panels. If something lies over a control, `_covering` names it and nothing is clicked.
   Text and keys go to whatever has the focus, so `_open_the_way_for_keys` first moves it to the control and sends nothing
   if a panel that was already open keeps it.
+- **A link that takes no pointer.** Some lists lay a named link over each card and let the pointer fall through to the text
+  below (`pointer-events: none`). Such a link is meant for the keyboard, so the worker focuses it and presses Enter
+  (`_under_a_keyboard_link`). The check of a press judges the link, then what a click would really hit there, and then
+  the key itself. A link that the page blocks as a whole, that an open panel covers, or that has another control in its middle, stays
+  covered.
+- **An item's own link.** The capture keeps the text and address of each visible link. A reported item gets `own_url`
+  (`_own_address`), so the answer can link each hotel or flight itself and not the list. It is the one address that goes
+  by the item's name on that page. If several do, the one in the cited lines counts. If no link shows the name, the
+  address counts to which every link of its card leads. The item gets none if another item has the same address, or if the address is private or can do something.
 - **A site that leads to another one.** The worker compares the page's publisher with the one where the task
   began (`another_site`), unless it began on a page of search results. On a different one it is told to go on and report
   there instead of calling that a blocker, without signing in, entering personal details or booking. The result then has
@@ -463,8 +516,11 @@ Several steps on a live page belong to code, so they work the same with any conf
 - **Failed pages.** The model names a failure with `source_failed`, and the current page has
   to show the text it quotes. The worker opens a page with a site error once more, by GET,
   and does not repeat the control that led there. It never does so after personal details
-  were typed, after anything was submitted by another method, also in the background or in a frame, or when
-  access was refused. The
+  were typed, after anything was submitted by another method, also in the background or in a frame, when the
+  address itself can do something (`acting_address`), or when access was refused. `open_failed_again` holds all of
+  these conditions. If the page then works, `PageEvidence` remembers the quoted lines that no other page shows. When the
+  site shows them again after another control, the page is opened again without asking the model, each address
+  once and at most `MAX_FAILED_PAGES_OPENED` in one task. The
   handoff then names the failed address, the kind of failure, and asks for a different site.
   The main model keeps the site and page tools directly on its menu for that next visit
   (`_only_public_reads` in `agent_turn/prepare.py`). `_next_site_step` there is the only place that
@@ -475,12 +531,58 @@ Several steps on a live page belong to code, so they work the same with any conf
   final reply, so it does not depend on what the model writes. That holds for every kind of request, also when the visit brought facts
   or a later one succeeded. It costs something: a plain search on a site that sends its form by POST
   looks the same as a booking, so it also ends after one failure. If its answer does not get through, code names the
-  sites that were tried and what happened. The fields of a failed page are never an answer.
+  sites that were tried and what happened, and so it does for any answer that stays incomplete (`_name_failed_sites`). The fields of a failed page are never an answer.
   If the page itself was refused (HTTP 403, 429 and similar) and the model gives no usable
   report, code makes the same handoff.
 - **Typing** is not an uncertain action. A control that takes no text is refused before
-  anything is typed, and a failed fill returns to the model with a fresh capture. A click or
-  key press without a receipt still ends the task.
+  anything is typed, and a failed fill returns to the model with a fresh capture. When
+  a click or key press loses its receipt, the watch of `press_guard.py` says whether the page got
+  it. The watch stays on, because a busy page can get the press late. A click that never arrived can
+  be tried again, once for each control. For a key press that is not enough, since a page can hide it. One that arrived in full counts as done, and
+  the next capture shows what followed. If only a part of it arrived, or the page cannot say, the
+  task ends. The result then names the kind of error and where it happened (`stopped_by`), without
+  its text. Only for a page that could not be read does it hold the browser's first line, without addresses or quoted parts.
+- **Pages that build themselves up.** A new page often shows an empty frame first and replaces it once its scripts
+  run. After a step that leads to another address, the capture waits up to 3 seconds for the page to go quiet. If the
+  chosen text field has been replaced since the capture, `_same_field` takes the only one with the same kind, name,
+  heading and row at the same address. A press is never carried over: a new button with the same name can belong to
+  another item or to the next step, so it goes back to the model.
+- **Pages that move on.** A site can send the browser through several addresses. Each new document ends a read that is
+  under way, so `_capture_ready_page` reads again for up to 8 seconds before the page counts as unreadable.
+- **A question one website left open** (`_operate_named_site` in `agent_turn/discovery.py`). Reading a page is tried
+  first. If a required part is still open, the worker is asked once. A plan that asked for the worker and a
+  named site whose pages all failed get there without being asked for. In every other case only the writer brings it in
+  and names the missing part, which is then all that the worker looks for. That works when one website is left (`_why_one_site_is_left`): the request names it, or the
+  plan holds only that one ready, also if nobody tried it. One of several planned sites counts when every page that was
+  tried is on it, when all the others were tried and failed, or when every search hit that was opened led there. A site
+  that refused never gets there. The log says which of these reasons brought the worker in.
+- **The pages of a blocked visit** (`pages_of_blocked_visit` in `source_observation_contract.py`). A visit that ends
+  blocked is no evidence, whatever it says. The pages it read are, so they get a receipt of their own, as an ordinary page
+  read, placed before the visit's. The last state of each address counts. The visit stays the latest step and stays blocked.
+  There is no such receipt when the user has to act, when the site refused the visit, when the open page asks for a password,
+  when something may already have been submitted (`may_have_submitted`, also if the site itself did not fail), in a program,
+  or when the request is for an action. An earlier page that asks for a password is left out alone. A press that was left
+  to the user is no reason to hold the pages back: what they say is true without it.
+  A page can be from an account of the user. A chat therefore keeps the addresses of these pages and never their text
+  (`visit_pages_for_history`), as for the other pages of a visit.
+- **A card with something over it** (`_open_spot`). The link of a card often lies below the card's own picture. The click
+  then goes to the part that is free, as a person would do it. What an open panel covers stays covered, and so does a card
+  whose only free part is another button. `press_guard.py` still judges the press.
+- **An address that leads to another site** (`_other_site_opened`). No worker opens there on its own. The result names
+  the address that opened, and the main model may call `browser_run_task` again with it.
+- **Links that run a script.** Older sites write a button as a link with a `javascript:` address. The worker presses it
+  like a button. `press_guard.py` judges its words and also what the scripts in its address and its `onclick` are called. Any other address that is not
+  http or https stays refused.
+- **Closed menus** (`_menu_lines`). The text of a page also holds every option of its dropdowns. They fill the first
+  view with times and numbers, so those lines are left out there. The control beside it lists the options and the
+  chosen one. Line numbers stay as they are.
+- **Steps so far** (`browser_trail.py`). The model sees one page at a time. Each decision also gets
+  the steps this task has taken, with the text typed, the option picked and what followed: another
+  page, a change, nothing, or a view it had before. A view is compared by address, text, control
+  states and field values, not by control ids, so a menu that opens and closes counts as the same
+  view. Code only names a repeat. The model decides what to do about it.
+  Names are cut here. If the pressed row says more than that, such as the times of a flight, the step has `read_on` with
+  the capture and the control that show all of it, because the page that opens often does not repeat it.
 
 Several calls in one reply run in order. An identical call that directly repeats another one
 runs once, and the receipt counts it in `identical_repeats_not_run`.
@@ -525,6 +627,11 @@ them. Nested browser performance records retain model/capture time, call count,
 reported usage and the count of calls with reported usage. Missing usage is
 unknown rather than zero; these measurements do not imply a provider quota
 percentage or billing estimate.
+
+To find out why a browser task failed, a developer can create the folder `browser-step-log` in
+Nullion's home. While it exists, `_keep_step` writes one private file for each decision, with what
+the model saw and what it chose, without screenshots. Known key formats are redacted, but the files hold page text and typed
+values, so use it only with made-up tasks and remove the folder afterwards. Nullion never creates it.
 
 **A browser that starts slowly**
 

@@ -28,7 +28,6 @@ def test_the_part_whose_search_was_refused_is_still_answered(tmp_path, monkeypat
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
     monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", " ".join(f"{engine}{{searchTerms}}" for engine in ENGINES))
     monkeypatch.setattr(browser_config, "_refused_until", {})
-    monkeypatch.setattr(browser_config, "_refusal_waits", {})
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule("read", GLOBAL_PERMISSION_PRINCIPAL,
         BoundaryKind.OUTBOUND_NETWORK, PolicyMode.ALLOW, "*", "fixture", datetime.now(UTC)))
     own = {f"https://hall{n}.test/show": {"url": f"https://hall{n}.test/show", "document_title": name,

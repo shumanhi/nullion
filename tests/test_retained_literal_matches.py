@@ -27,7 +27,8 @@ def test_each_name_reaches_its_own_entry():
     for number, window in enumerate(windows):
         assert f"Entry {number} says" in window["content"]
         # The mention in the introduction stays reachable.
-        assert window["other_match_offsets"] == [5 + INTRO.index(NAMES[number])]
+        other, = window["other_matches"]
+        assert NAMES[number] in other["line"] and other["offset"] <= 5 + INTRO.index(NAMES[number])
 
 
 def test_a_name_without_an_entry_shows_the_introduction_once():
@@ -91,7 +92,7 @@ def test_a_shown_name_does_not_hide_the_rest_of_its_entry():
     assert "costs 12" in second["content"]
     # Once all of it was shown, a skipped place is still named.
     third, = look(source, ["Bravo"], length=2000, prior=[ToolResult("look", INSPECT_TOOL, "completed", {"windows": [second]})])["windows"]
-    assert 0 in third["other_match_offsets"] or third["offset"] == 0
+    assert 0 in [other["offset"] for other in third["other_matches"]] or third["offset"] == 0
 
 
 @settings(max_examples=60, deadline=None)
@@ -145,3 +146,12 @@ def test_every_window_is_exact_and_contains_its_phrase(names, length, gap):
         assert window["content"] == text[at:at + window["shown_chars"]]
         assert name.casefold() in window["content"].casefold()
         assert window["shown_chars"] <= max(length, len(name))
+
+
+def test_the_line_of_every_other_place_is_shown():
+    tables = "\n".join(f"Table {number}\n" + "x " * 400 + f"\n5|Garland|{number} 10|-|{number} 45\n" for number in range(4))
+    source = ToolResult("page", "browser_read_pages", "completed", {"documents": [{"text": tables}]})
+    window, = look(source, ["Garland"], length=300)["windows"]
+    lines = {other["line"]: other["offset"] for other in window["other_matches"]}
+    assert len(lines) == 3
+    assert all(tables[at:].startswith(line) and line.startswith("5|Garland|") for line, at in lines.items())

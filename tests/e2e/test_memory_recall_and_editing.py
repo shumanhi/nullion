@@ -34,6 +34,17 @@ def facts(world):  # noqa: F811
     return world
 
 
+@pytest.fixture
+def many_facts(facts):
+    """More stated facts than go with every question, so the others have to match."""
+    from nullion.memory_recall import STATED_FACT_CHARS
+
+    entry = add(facts.runtime, "newest", "m" * (STATED_FACT_CHARS - len("newest") - 3))
+    facts.runtime.store.add_user_memory_entry(replace(entry, updated_at=datetime(2099, 1, 1, tzinfo=UTC)))
+    facts.runtime.checkpoint()
+    return facts
+
+
 def web(world):  # noqa: F811
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.web_app import create_app
@@ -49,14 +60,16 @@ def saved(runtime):
 
 @pytest.mark.parametrize("question,matches", [
     ("my tooth hurts", True), ("me duele la muela", True), ("hi", False), ("how tall is a lighthouse", False)])
-def test_a_question_carries_the_rules_and_only_matching_facts(facts, question, matches):
+def test_a_question_carries_the_rules_and_only_matching_facts(many_facts, question, matches):
+    facts = many_facts
     seen = facts.ask("telegram", "2222", prompt=question)
     assert CONSENT in seen
     assert ("Dr Vellum" in seen) is matches
     assert "zubrin" not in seen
 
 
-def test_no_more_than_five_facts_match(facts):
+def test_no_more_than_five_facts_match(many_facts):
+    facts = many_facts
     for number in range(9):
         add(facts.runtime, f"bike_{number}", f"velodrome part{number}")
     facts.runtime.checkpoint()
@@ -82,7 +95,8 @@ def test_other_people_get_none_of_it(facts):
     assert "Dr Vellum" not in seen and CONSENT not in seen
 
 
-def test_an_edit_and_a_delete_change_the_next_question(facts):
+def test_an_edit_and_a_delete_change_the_next_question(many_facts):
+    facts = many_facts
     client = web(facts)
     entry_id = f"{OWNER}:dentist"
     edited = client.patch(f"/api/memory/{entry_id}", json={
@@ -145,12 +159,15 @@ def save(world, *entries, message="", results=()):  # noqa: F811
 
 
 def item(key, value, **extra):
-    return {"key": key, "value": value, "kind": "fact", "content_type": "durable_memory", "confidence": 0.95, **extra}
+    return {"key": key, "value": value, "kind": "fact", "content_type": "durable_memory", "confidence": 0.95,
+            "applies_to": "later_requests", **extra}
 
 
 def test_saving_one_fact_keeps_every_other(facts):
     before = saved(facts.runtime)
-    result, _ = save(facts, item("new_bike", "Rides a green Tavrin", search_words="cycling bicycle"))
+    said = "I ride a green Tavrin"
+    result, _ = save(facts, item("new_bike", "Rides a green Tavrin", search_words="cycling bicycle", source_quote=said),
+                     message=said)
     after = saved(facts.runtime)
     assert (result.written, result.removed) == (1, 0)
     assert after.pop("new_bike").search_words == "cycling bicycle"
@@ -162,7 +179,8 @@ def test_full_memory_refuses_a_new_fact_and_deletes_nothing(facts, monkeypatch, 
     monkeypatch.setenv("NULLION_MEMORY_SMART_CLEANUP_ENABLED", cleanup)
     monkeypatch.setenv("NULLION_MEMORY_SHORT_TERM_LIMIT", limit)
     before = saved(facts.runtime)
-    result, _ = save(facts, item("new_bike", "Rides a green Tavrin"))
+    said = "I ride a green Tavrin"
+    result, _ = save(facts, item("new_bike", "Rides a green Tavrin", source_quote=said), message=said)
     assert (result.written, result.skipped) == (0, "memory_full")
     assert saved(facts.runtime) == before
 
@@ -339,7 +357,8 @@ def test_search_words_survive_a_restart(facts):
     assert saved(again)["dentist"].search_words == "tooth teeth checkup muela"
 
 
-def test_the_app_shows_edits_and_deletes_saved_facts(facts):
+def test_the_app_shows_edits_and_deletes_saved_facts(many_facts):
+    facts = many_facts
     from nullion.web_app import create_app
     from playwright.sync_api import expect
     from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page
@@ -351,7 +370,7 @@ def test_the_app_shows_edits_and_deletes_saved_facts(facts):
         try:
             page.locator("button", has_text="View all memories").click()
             row = page.locator(".memory-row", has_text="Dr Vellum")
-            expect(page.locator(".memory-row")).to_have_count(39)
+            expect(page.locator(".memory-row")).to_have_count(40)
             expect(row).to_contain_text("Used when it matches your question")
             expect(row).to_contain_text("tooth teeth checkup muela")
             expect(page.locator(".memory-row", has_text=CONSENT)).to_contain_text("Always included")
@@ -375,11 +394,11 @@ def test_the_app_shows_edits_and_deletes_saved_facts(facts):
             page.evaluate("refreshDashboard()")
             expect(page.locator(".memory-row", has_text="5000")).to_contain_text("Replaced: Mi taquilla es la 4182")
             page.locator(".memory-row", has_text="5000").get_by_role("button", name="Bring back").click()
-            expect(page.locator(".memory-row")).to_have_count(40)
+            expect(page.locator(".memory-row")).to_have_count(41)
             expect(page.locator(".memory-row", has_text="Replaced:")).to_have_count(0)
             changed.get_by_role("button", name="Delete").click()
             page.locator("#confirm-ok").click()
-            expect(page.locator(".memory-row")).to_have_count(39)
+            expect(page.locator(".memory-row")).to_have_count(40)
             assert "dentist" not in saved(facts.runtime)
             assert not errors
         finally:
@@ -448,9 +467,10 @@ def test_what_the_user_asks_to_remember_stays_until_deleted(facts, monkeypatch, 
 
 
 @pytest.mark.parametrize("kind", ["fact", "preference"])
-def test_an_end_date_the_user_gave_is_kept_shown_and_applied(facts, monkeypatch, kind):
+def test_an_end_date_the_user_gave_is_kept_shown_and_applied(many_facts, monkeypatch, kind):
     from datetime import timedelta
 
+    facts = many_facts
     day = (datetime.now(UTC) + timedelta(days=20)).date()
     receipt = remember(facts, "Mi taquilla es la 4182", kind=kind, keep_until=day.isoformat())
     ends = datetime.fromisoformat(receipt.output["expires_at"])

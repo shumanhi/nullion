@@ -8,6 +8,7 @@ from typing import Any, Callable, Literal, Mapping, NamedTuple, TypedDict
 from nullion.agent_turn.artifacts import _turn_has_artifact_delivery_contract
 from nullion.agent_turn.policy import _state_is_scheduled_task_run
 from nullion.agent_turn.state import _AgentTurnGraphState, _ControlHandoff, _ItemizedSearchGap, _ListingSelection
+from nullion.public_reading import only_reads_public_pages
 from nullion.research_budget import ResearchBudget
 from nullion.tools import ToolRegistry, ToolResult
 
@@ -208,7 +209,7 @@ class _ModelAnswer:
     errors: list = field(default_factory=list)
     accepted: bool = False
     choices: tuple = ()
-    findings: list = field(default_factory=list)
+    unconfirmed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,7 +244,7 @@ def _committed_public_findings(
 ):
     if (
         checkpoint is None
-        or set(source.scope.get("capabilities") or ()) != {"web"}
+        or not only_reads_public_pages(source.scope)
         or source.scope.get("evidence_policy") != "fresh"
         or any(
             source.scope.get(key)

@@ -94,7 +94,8 @@ def test_calendar_answer_has_no_empty_brackets(tmp_path, monkeypatch, surface):
             if "Baazi" not in seen:
                 return (call("calendar_list", {}) if "calendar_list" in names and "request_tool_scope-id" in seen else
                         call("request_tool_scope", {"capabilities": ["calendar"], "tool_names": ["calendar_list"],
-                             "required_tool_names": ["calendar_list"], "required_outcomes": [
+                             "required_tool_names": ["calendar_list"], "source_user_requested": True,
+                             "source_evidence": "予定", "connector_app_ids": ["google-calendar"], "required_outcomes": [
                                  {"id": "week", "kind": "fact", "description": "予定", "required": True}]}))
             refs = list(dict.fromkeys(re.findall(r"\bE[0-9a-f]{16}\b", seen)))[:3]
             first = refs[0]
@@ -151,7 +152,8 @@ def test_an_answer_that_cites_too_much_still_arrives(tmp_path, monkeypatch):
             if "Baazi" not in seen:
                 return (call("calendar_list", {}) if "calendar_list" in names and "request_tool_scope-id" in seen else
                         call("request_tool_scope", {"capabilities": ["calendar"], "tool_names": ["calendar_list"],
-                             "required_tool_names": ["calendar_list"], "required_outcomes": [
+                             "required_tool_names": ["calendar_list"], "source_user_requested": True,
+                             "source_evidence": "予定", "connector_app_ids": ["google-calendar"], "required_outcomes": [
                                  {"id": "week", "kind": "fact", "description": "予定", "required": True}]}))
             refs = list(dict.fromkeys(re.findall(r"\bE[0-9a-f]{16}\b", seen)))
             cited.append(refs)

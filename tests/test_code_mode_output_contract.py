@@ -136,3 +136,20 @@ def test_only_native_available_history_references_receive_early_file_receipts():
         'availability':'available', 'role':'reference'}
     assert receipts[0]['inspection_reference'] == {'invocation_id':'history', 'json_pointer':'/matches/0/artifact_refs/0'}
     assert code_mode._native_artifact_receipts([ToolResult('external', 'read_page', 'completed', output)]) == ([], 0)
+
+
+@pytest.mark.parametrize('code, shown', [
+    ("{'b', 'a'}", ['a', 'b']),
+    ('import datetime\n[datetime.date(2026, 12, 27)]', ['2026-12-27']),
+    ("{(1, 2): 'x', 3: 'y'}", {'(1, 2)': 'x', '3': 'y'}),
+    ("[ValueError('x'), str]", None),
+])
+def test_no_final_value_ends_a_program_that_worked(code, shown):
+    from pydantic_monty import Monty
+
+    from nullion.code_mode import _program_result_value
+
+    with Monty(max_processes=1) as pool, pool.checkout() as session:
+        value = session.feed_start(code, print_callback=lambda *_: None, skip_type_check=True).output
+    passed_on = json.loads(json.dumps(_program_result_value(value), ensure_ascii=False))
+    assert passed_on == shown if shown is not None else len(passed_on) == 2

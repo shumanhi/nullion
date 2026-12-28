@@ -7,8 +7,9 @@ Permissions and adapter support still apply. Telegram group commands can include
 
 There is no live-tracker or cron-management slash-command family. Ask in chat or
 use **Settings → Crons**. Agent tool names such as `create_live_tracker` and
-`create_cron` are not slash commands. `/stop` cancels active session work; it
-does not mean “delete every schedule or stop every persistent tracker.”
+`create_cron` are not slash commands. `/stop` cancels active session work, also
+while an answer is being written; it does not mean “delete every schedule or
+stop every persistent tracker.”
 
 ## Chat requests without slash commands
 
@@ -21,9 +22,15 @@ a chosen format, Nullion can offer numbered choices for a chat table or an
 export. Available formats depend on the conversation's delivery support.
 Reply with the option number.
 
-When a question reaches its limit, Nullion shows what it found so far with two
-choices: `1` Continue or `2` Stop. Continue allows one more portion of the same
-size. Nothing runs until you choose. See
+You can correct a request while it is running, for example with "Make the train
+search for tomorrow instead". Nullion stops the old search and starts the new one.
+If a short message could belong to more than one request, it asks which one you mean. In Telegram, you can also
+edit your message.
+
+When a question reaches its limit, Nullion goes on by itself while it still makes
+progress, up to twice the normal amount. Then it answers with what it found and
+names what is missing. Only if it has nothing useful to show does it ask: `1`
+Continue or `2` Stop. See
 [Limits for one question](configuration.md#limits-for-one-question).
 
 An authenticated admin can ask to read supported settings or request a change.

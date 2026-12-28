@@ -4,12 +4,13 @@ import random
 from nullion.captured_rows import ANOTHER, BLOCK, CARD, LIST_ROW, PART, TABLE_ROW, THIS, UNCLEAR, owner, page_marks, same_item
 
 
-def page(text, marks=(), columns=(), subject=None):
+def page(text, marks=(), columns=(), subject=None, links=()):
     def place(words):
         return [text.index(words), text.index(words) + len(words)]
     return page_marks(text, {"marks": [[*place(words), group, kind] for words, group, kind in marks],
                              "columns": [[place(head), [place(cell) for cell in cells]] for head, cells in columns],
-                             "subject": subject and [*place(subject[0]), *place(subject[1])]})
+                             "subject": subject and [*place(subject[0]), *place(subject[1])],
+                             "links": [[*place(link[0]), link[1], *(link[2:] or [0])] for link in links]})
 
 
 def ask(text, item, field, marked, others=()):
@@ -63,6 +64,57 @@ def test_columns_and_the_main_heading():
     # A list under the heading can be other items.
     listed = page("Dune\nEmma\n$9", [("Emma\n$9", 1, LIST_ROW)], subject=("Dune", "\nEmma\n$9"))
     assert ask("Dune\nEmma\n$9", "Dune", "$9", listed) is None
+
+
+def test_a_page_about_one_thing_owns_what_leads_nowhere_else():
+    text = "メニュー\nカップ\n色\n¥500\n4.7\n在庫あり\n19:00\n20:00\n類似\n皿\n¥900\n鉢\n¥700\nお茶\n¥300\n12件\n棚A\n棚B\n棚C"
+    marks = [("¥500\n4.7", 1, BLOCK), ("19:00", 2, CARD), ("20:00", 2, CARD), ("皿\n¥900", 3, CARD), ("鉢\n¥700", 3, CARD),
+             ("12件\n棚A\n棚B\n棚C", 4, BLOCK), *((row, 5, LIST_ROW) for row in ("棚A", "棚B", "棚C"))]
+    # The similar products, one companion whose whole card is a link, and each row of a list have a page of their own.
+    links = [("皿", 1), ("鉢", 2), ("お茶\n¥300", 3), ("棚A", 4), ("棚B", 5), ("棚C", 6)]
+    marked = page(text, marks, subject=("カップ", "\n色"), links=links)
+    for field in ("¥500", "在庫あり", "19:00", "20:00", "12件"):
+        assert ask(text, "カップ", field, marked) == THIS, field
+    for field in ("¥900", "¥700", "¥300", "棚A", "棚B"):
+        assert ask(text, "カップ", field, marked) is None, field
+    # Another name on the page, another reported item before the field, and a text above the heading prove nothing.
+    assert ask(text, "皿", "¥500", marked) != THIS and ask(text, "カップ", "12件", marked, others=["皿"]) is None
+    assert ask(text, "カップ", "メニュー", marked) is None
+    # A name that is only a part of the heading, such as one of two compared, has no page of its own.
+    both = page("A9 / B7\n色\n¥900\n鉢", subject=("A9 / B7", "\n色\n"), links=[("鉢", 1)])
+    assert ask("A9 / B7\n色\n¥900\n鉢", "A9", "¥900", both) is None and ask("A9 / B7\n色\n¥900\n鉢", "A9 / B7", "¥900", both) == THIS
+    # Without the links of the page, nothing would show where another item starts.
+    assert ask(text, "カップ", "在庫あり", page(text, marks, subject=("カップ", "\n色"))) is None
+
+
+def test_a_card_beside_its_like_with_any_link_is_another_item():
+    text = "カップ\n色\n¥9\n皿\n工房\n¥7\n鉢\n工房B\nお茶\n店\n連絡\n通り 5\n地図"
+    cards = [("¥9\n皿\n工房", 1, CARD), ("¥7\n鉢\n工房B", 1, CARD)]
+    def shown(kind, own, menu=True):
+        links = [("皿", 1, own), ("鉢", 2, own), ("工房B", 3, own), *([("お茶", 4, 0)] if menu else [])]
+        return page(text, [(*card[:2], kind) for card in cards], subject=("カップ", "\n色"), links=links)
+    # The price stands before the links. They lead to pages below this one, to the same page with another query or to
+    # another site, or to a page of their own.
+    for own in (0, 1):
+        assert ask(text, "カップ", "¥9", shown(CARD, own)) is None and ask(text, "カップ", "¥7", shown(LIST_ROW, own)) is None
+    assert ask(text, "カップ", "¥9", shown(BLOCK, 0)) is None
+    # With other parts, such as a badge, the cards are only blocks. The link stands inside a block or is the whole block.
+    for left, right in (("皿", "鉢"), (cards[0][0], cards[1][0])):
+        blocks = [(*card[:2], BLOCK) for card in cards]
+        def beside(second):
+            return page(text, blocks, subject=("カップ", "\n色"), links=[(left, 1, 1), *second, ("お茶", 4, 0)])
+        assert ask(text, "カップ", "¥9", beside([(right, 2, 1)])) is None
+        # Reviews in one block, or the same address in both, are about this item.
+        assert ask(text, "カップ", "¥9", beside([])) == THIS and ask(text, "カップ", "¥9", beside([(right, 1, 1)])) == THIS
+    # Links that can be about this item are no sign of where another one starts.
+    assert ask(text, "カップ", "店", shown(CARD, 1)) == THIS and ask(text, "カップ", "店", shown(CARD, 1, menu=False)) is None
+    # The item's own address is such a card too, with its map and the name once more.
+    again = "カップ\n色\n電話\nサイト\n住所\nカップ\n通り 5\n地図\nお茶"
+    name = again.index("\nカップ") + 1
+    for own, answer in ((1, THIS), (0, None)):
+        marked = page_marks(again, {"marks": [[7, 13, 1, CARD], [14, len(again) - 3, 1, CARD]], "words": [[0, 3, 1], [name, name + 3, 2]],
+                                    "subject": [0, 3, 3, 5], "links": [[again.index("地図"), again.index("地図") + 2, 1, own], [len(again) - 2, len(again), 2, 0]]})
+        assert ask(again, "カップ", "通り 5", marked) == answer
 
 
 def test_lines_that_only_a_line_break_separates_are_plain_text():
@@ -139,3 +191,26 @@ def test_a_neighbour_with_a_text_like_the_name_is_another_item():
     # One box with both and no block of their own can be either item's.
     marked["marks"] = marked["marks"][:2]
     assert ask(text, "Bowl", "$5", marked) == ask(text, "Bowl", "$9", marked) == UNCLEAR
+
+
+def test_a_citation_of_the_whole_card_names_the_same_item_as_its_title():
+    # The title stands in a block of its own beside the price, so the smallest marks around the two citations differ.
+    text = "Photo\nHome\nMill\n2 beds\n$5 total\nPhoto\nFlat\nLoft\n1 bed\n$9 total"
+    first, second = text.split("\nPhoto\nFlat")[0], "Photo\nFlat" + text.split("Photo\nFlat")[1]
+    marks = [(first, 1, CARD), (second, 1, CARD), ("Home\nMill\n2 beds", 2, BLOCK), ("$5 total", 2, BLOCK)]
+
+    def at(words):
+        return text.index(words), text.index(words) + len(words)
+
+    def look(*names):
+        return {**page(text, marks), "words": [(*at(name), 7) for name in names]}
+
+    title, card, both = at("Mill"), at("Home\nMill\n2 beds\n$5 total"), (0, at("Loft")[1])
+    assert same_item(look("Mill", "Loft"), [title], [card]) and same_item(look("Mill", "Loft"), [card], [title])
+    # Two places of the name: its own title, and a mention inside the card of another item.
+    mention = at("1 bed")
+    plain = {**look("Mill", "Loft"), "marks": []}
+    plain["words"].append((*mention, 8))
+    assert not same_item(plain, [title, mention], [at(second)])
+    # A longer citation with a second title names two items, and without the look of the title nothing is known.
+    assert not same_item(look("Mill", "Loft"), [title], [both]) and not same_item(look(), [title], [card])

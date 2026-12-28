@@ -10,7 +10,7 @@ SCOPE = {"name": "request_tool_scope", "input_schema": {"type": "object", "prope
 ANSWER = {"name": "present_research_answer", "input_schema": {"properties": {"answer": {}, "outcome_updates": {}}}}
 
 
-def offered(*rows, results=("completed",), recovery_rounds=0, **state):
+def offered(*rows, results=("completed",), recovery_rounds=0, more_tools=(), **state):
     from nullion.agent_turn.request import (
         _ModelAttempt, _ModelPrompt, _ModelProvider, _ModelRequest, _PreparedModel, _SourceContext,
         _WriterEvidence, _WriterPlan)
@@ -24,7 +24,7 @@ def offered(*rows, results=("completed",), recovery_rounds=0, **state):
     turn.checkpoint = checkpoint
     plan = _PreparedModel(turn, _SourceContext(), _ModelPrompt(), _WriterPlan(tool=ANSWER), _ModelProvider())
     attempt = _ModelAttempt(evidence=_WriterEvidence(), phase="research",
-                            options={"tools": [SCOPE, {"name": "calendar_list"}], "system": ""})
+                            options={"tools": [SCOPE, {"name": "calendar_list"}, *more_tools], "system": ""})
     return {tool["name"]: tool for tool in _research_tools(plan, attempt)}
 
 
@@ -36,6 +36,11 @@ def test_only_the_answer_takes_proof_when_it_can_prove_everything(kind):
     assert set(tools["request_tool_scope"]["input_schema"]["properties"]) == {"capabilities"}
     assert "outcome_updates" in tools["present_research_answer"]["input_schema"]["properties"]
     assert "outcome_updates" in SCOPE["input_schema"]["properties"]
+
+
+def test_a_job_keeps_the_same_form_in_every_step():
+    tools = offered(("fact", True, "pending"), tool_flow_context={"scheduled_task_run": True})
+    assert tools["request_tool_scope"] == SCOPE and "present_research_answer" in tools
 
 
 @pytest.mark.parametrize("kind", ["artifact", "source_checks", "action"])
@@ -67,3 +72,29 @@ def test_a_finished_browser_report_that_hit_a_blocker_can_be_recorded(blocked):
              "quote": "選択してください", "semantic_role": "context", "evidence_kind": "source_blocker"}]})
     tools = offered(("fact", True, "pending"), results=("completed", report))
     assert ("outcome_updates" in tools["request_tool_scope"]["input_schema"]["properties"]) is blocked
+
+
+def _row(name, output=None):
+    return ToolResult(name, name, "completed", output or {})
+
+
+READ = _row("browser_read_pages", {"result_kind": "browser_page_collection", "pages": []})
+WORKER = {"name": "browser_run_task"}
+
+
+def _plan(*names):
+    return _row("request_tool_scope", {"required_tool_names": list(names)})
+
+
+@pytest.mark.parametrize("results", [
+    (_plan("browser_read_pages"), READ, _plan("browser_read_pages", "browser_run_task")),
+    (_plan("browser_read_pages", "browser_run_task"),),
+    (_plan("browser_read_pages", "browser_run_task"), READ),
+    (READ, _plan("browser_read_pages")),
+    (READ, _row("browser_run_task"), _plan("browser_run_task")),
+])
+def test_a_planned_site_visit_stays_beside_the_answer(results):
+    """The menu forces no visit. If the answer leaves something open, code starts the planned one (`_operate_named_site`)."""
+    tools = offered(("fact", True, "pending"), results=results, more_tools=(WORKER,))
+    assert {"browser_run_task", "present_research_answer"} <= set(tools)
+    assert "browser_run_task" not in offered(("fact", True, "pending"), results=results)

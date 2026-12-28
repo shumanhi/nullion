@@ -261,6 +261,20 @@ def test_looking_around_forgets_nothing(method, kept):
     assert bool(evidence.reported_so_far()) == kept
 
 
+
+def test_going_back_to_an_earlier_capture_shows_what_was_reported_from_it():
+    evidence = read_two_pages(controls=[FIELD])
+    evidence.note_action('a7')
+    add(evidence, ONE, number=1, controls=[{**FIELD, 'value': '26.12.'}])
+    assert evidence.reported_so_far() == {}  # The same trains on another date are new.
+    evidence.note_shown(evidence.page_state(source_id=1))
+    told = evidence.reported_so_far()['already_reported']
+    assert [(page['source_id'], page['items']) for page in told['pages']] == [(1, ['Zug 61', 'Zug 63'])]
+    assert told['pages_of_the_list_read'] == [1]  # Still the list that is open now.
+    evidence.note_shown(evidence.page_state())
+    assert evidence.reported_so_far() == {}
+
+
 def test_other_rows_on_a_page_that_was_read_are_another_list():
     evidence = read_two_pages()
     evidence.note_action('n1')

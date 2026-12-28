@@ -88,7 +88,7 @@ jobs:
         env:
           NULLION_E2E_BATCH_FILES: "12"
           NULLION_E2E_SHARD: ${{ matrix.shard }}/6
-        run: ./scripts/e2e-docker.sh tests/e2e --maxfail=1 --tb=short -vv
+        run: ./scripts/e2e-docker.sh tests/e2e --tb=short -vv
       - uses: actions/upload-artifact@v4
         if: always()
         with:

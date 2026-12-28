@@ -2,6 +2,7 @@
 import time
 
 import pytest
+from hypothesis import given, strategies as st
 
 from nullion import code_mode
 from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
@@ -116,7 +117,8 @@ def test_compact_browser_batch_signature_keeps_argument_constraints(monkeypatch)
     signatures = json.loads(program['description'].split('Compact scoped signatures: ', 1)[1])
     description = signatures['browser_read_pages']['description']
     assert 'Set expected_heading only for read_kind=detail.' in description
-    assert 'Batch independent URLs with independent_pages=true.' in description
+    assert 'Batch independent URLs with independent_pages=true, 10 at most.' in description
+    assert 'read_kind=text returns the page text.' in description
 
 
 def test_real_monty_composes_and_retains_receipts(monkeypatch):
@@ -1261,7 +1263,7 @@ def test_bounded_shell_helpers_match_cpython_without_evaluating_content(monkeypa
 
 
 def test_generator_compatibility_repair_reuses_the_completed_native_read(monkeypatch):
-    program="data=call_tool('read', {})['output']['number']\nnext(x for x in [data] if x>0)"
+    program="data=call_tool('read', {})['output']['number']\nfound=(x for x in [data] if x>0)\nnext(found)"
     state=run(program,monkeypatch)
     failure=state['tool_results'][-1]
     assert failure.status=='failed'
@@ -1542,3 +1544,118 @@ def test_the_reread_note_leaves_programs_that_act_alone(monkeypatch, write):
             'input': {'tool_names': ['read', 'write'], 'code': code}}], execute=execute)
         seen.append('next_step' in state['tool_results'][-1].output)
     assert seen == ([False] * 4 if write else [False, False, True, True])
+
+
+_LISTING = 'https://verein.test/termine'
+
+
+def _page_read(identity, rows, *, text=None, url=_LISTING, status='completed'):
+    return ToolResult(identity, 'browser_read_pages', status, {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'status': 'completed', 'page_url': url, 'read_kind': 'items'}],
+        'items': [{'title': title, 'url': f'{url}/{key}', 'compact_text': words, 'source_page_url': url, 'source_index': index}
+                  for index, (key, title, words) in enumerate(rows)],
+        'documents': [{'url': url, 'text': text, 'atomic_text_capture': True}] if text else []})
+
+
+def _proven(value, results):
+    return code_mode._returned_text_references(value, results, known=set(), max_chars=2798)
+
+
+def test_a_list_that_a_program_returns_brings_the_proof_of_each_row(monkeypatch):
+    """The answer needs a proof for each row. Without it, the rows were opened again one by one."""
+    from nullion.request_outcomes import _evidence
+
+    rows = [(1, 'Herbstlauf', 'Herbstlauf 3. Okt. 2027 Köln'), (2, '春祭り', '春祭り 2027年4月2日 東京都台東区')]
+    everything = (3, 'Mehr', 'Alle Termine: ' + ' '.join(words for _, _, words in rows))
+    monkeypatch.setenv('NULLION_CODE_MODE', 'read_only')
+    page = _page_read('page', [*rows, everything])
+    state = {'tool_registry': registry(), 'messages': [], 'principal_id': 'test', 'tool_results': [page]}
+    code_mode.offer_code_mode(state['tool_registry'].list_tool_definitions(), state['tool_registry'], state=state)
+    result = code_mode.execute_if_selected(state, [{'type': 'tool_use', 'name': 'code_mode', 'id': 'p', 'input': {
+        'tool_names': [], 'code': repr([[title, words] for _, title, words in [*rows, everything]])}}], execute=execute)['tool_results'][-1]
+    proven = result.output['native_evidence_refs']
+    assert [row['quote'] for row in proven] == [words for _, _, words in [*rows, everything]]
+    checked = _evidence([{'evidence_ref': row['evidence_ref']} for row in proven], 'verified', [page])
+    assert [(row['json_pointer'], row['value']) for row in checked] == [
+        (f'/items/{index}/compact_text', words) for index, (_, _, words) in enumerate([*rows, everything])]
+
+
+def test_words_that_two_rows_share_prove_neither():
+    words = 'Offenes Training Dienstag 18 Uhr'
+    assert _proven([words], [_page_read('page', [(1, 'A', words), (2, 'B', words)])]) == []
+    assert _proven([words], [_page_read('page', [(1, 'A', words)], status='failed')]) == []
+
+
+def test_a_cut_row_never_gets_the_mark_of_its_neighbour():
+    words = 'Offenes Training Dienstag 18 Uhr'
+    north, south = (1, 'Halle Nord', words), (2, 'Halle Süd', f'{words} (fällt aus)')
+    returned = [['Halle Süd', south[2][:32]]]
+    assert _proven(returned, [_page_read('page', [north, south])]) == []
+    # The longer text can also stand on another page, or only in the text of the same one.
+    other = _page_read('other', [], text=f'Halle Süd: {words} (fällt aus)', url='https://example.test/sued')
+    assert _proven(returned, [_page_read('page', [north]), other]) == []
+    assert _proven(returned, [_page_read('page', [north], text=f'Nord: {words}. Süd: {words} (fällt aus)')]) == []
+    assert len(_proven([words], [_page_read('page', [north], text=f'Nord: {words}.')])) == 1
+
+
+def test_equal_rows_without_a_place_of_their_own_prove_neither():
+    words = 'Offenes Training Dienstag 18 Uhr'
+    page = _page_read('page', [(1, 'A', words), (2, 'B', words)])
+    for row in page.output['items']:
+        row.update(url='', source_index=None)
+    assert _proven([words], [page]) == []
+
+
+def test_a_blocked_page_among_others_proves_nothing():
+    words = 'Offenes Training Dienstag 18 Uhr'
+    page = _page_read('page', [(1, 'A', words)], text=f'Heute: {words}')
+    page.output['pages'][0]['status'] = 'blocked'
+    assert _proven([words], [page]) == []
+
+
+def test_a_page_read_again_is_one_source_and_the_newest_read_stands_for_it():
+    from nullion.request_outcomes import _evidence
+
+    words = 'Offenes Training Dienstag 18 Uhr'
+    reads = [_page_read(name, [(1, 'A', words)]) for name in ('erst', 'zuletzt')]
+    [row] = _proven([words], reads)
+    [checked] = _evidence([{'evidence_ref': row['evidence_ref']}], 'verified', reads)
+    assert checked['invocation_id'] == 'zuletzt'
+
+
+@given(texts=st.lists(st.text(alphabet='abcäö京 ', min_size=12, max_size=40).map(str.strip).filter(lambda t: len(t) >= 12),
+                min_size=1, max_size=6), backwards=st.booleans())
+def test_a_proof_always_points_at_the_words_it_shows(texts, backwards):
+    from nullion.request_outcomes import _evidence
+
+    page = _page_read('page', [(index, f't{index}', words) for index, words in enumerate(texts)], text=' | '.join(texts))
+    for row in _proven(texts[::-1] if backwards else texts, [page]):
+        [checked] = _evidence([{'evidence_ref': row['evidence_ref']}], 'verified', [page])
+        assert checked['value'] == row['quote'] and texts.count(row['quote']) == 1
+
+
+def test_a_program_step_leaves_a_record_without_its_content(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.setenv('NULLION_CODE_MODE', 'read_only')
+    monkeypatch.setenv('NULLION_LATENCY_TRACE_ENABLED', 'true')
+    events = []
+    state = {'tool_registry': registry(), 'messages': [], 'principal_id': 'test', 'conversation_id': 'chat',
+             'runtime_store': SimpleNamespace(add_conversation_event=events.append)}
+    for step, code in enumerate(('{"合計": call_tool("read", {})["output"]["number"], "メモ": "秘密"}',
+                                 '{"合計": 7, "メモ": "秘密"}', '{"合計": 7, "メモ": "秘密"}', 'missing')):
+        state['iterations'] = step
+        code_mode.offer_code_mode(state['tool_registry'].list_tool_definitions(), state['tool_registry'], state=state)
+        state.update(code_mode.execute_if_selected(state, [{'type': 'tool_use', 'name': code_mode.TOOL_NAME,
+            'id': f'step-{step}', 'input': {'code': code, 'tool_names': ['read'] if step == 0 else []}}], execute=execute))
+    rows = [event for event in events if event['tool_name'] == code_mode.TOOL_NAME]
+    assert [(row['iteration'], row['status'], row['program']['calls'], row['program']['value_kind'],
+             row['program']['same_code_as_before'], row['program']['same_value_as_before']) for row in rows] == [
+        (0, 'completed', {'read': 1}, 'dict', False, False), (1, 'completed', {}, 'dict', False, True),
+        (2, 'completed', {}, 'dict', True, True), (3, 'failed', {}, 'NoneType', False, False)]
+    assert rows[3]['program']['reason'] == 'code_mode_python_error'
+    assert rows[0]['program']['value_chars'] == len('{"合計": 7, "メモ": "秘密"}')
+    written = json.dumps(rows, ensure_ascii=False)
+    assert not any(text in written for text in ('秘密', '合計', 'missing'))

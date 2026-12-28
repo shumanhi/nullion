@@ -56,13 +56,18 @@ def is_scheduled_limit_request(approval: Any) -> bool:
     return (getattr(approval, "context", None) or {}).get("execution_scope") == "scheduled_run"
 
 
+def is_older_scheduled_card(approval: Any) -> bool:
+    """A job card saved before Continue meant one more portion. It keeps its 2x, 5x and 10x choices."""
+    return is_scheduled_limit_request(approval) and not approval.context.get("one_portion")
+
+
 def is_research_pause(approval: Any) -> bool:
     return isinstance((getattr(approval, "context", None) or {}).get("research_budget"), dict)
 
 
 def limit_extension_mode_for_request(approval: Any, mode: object) -> object:
-    """A card from before this rule may still offer more. It gets one portion too."""
-    if is_scheduled_limit_request(approval) or multiplier_for_limit_extension_mode(mode) is None:
+    """A chat card from before this rule may still offer more. It gets one portion too. An older job card keeps its choices."""
+    if is_older_scheduled_card(approval) or multiplier_for_limit_extension_mode(mode) is None:
         return mode
     return limit_extension_mode_for_multiplier(CONTINUE_MULTIPLIER)
 
@@ -158,7 +163,7 @@ def tool_limit_evidence_context(result):
 
 def store_budget_approval(runtime, *, conversation_id, message, messages_snapshot,
         current_max_iterations, tool_result_count, chat_id=None, request_id=None,
-        message_id=None, requested_extensions=(), context=None, resume_state=None, doctor_reason=None):
+        message_id=None, requested_extensions=(), context=None, resume_state=None, doctor_reason=None, approval_id=None):
     """One persistence/approval mechanism for chat and scheduled continuations.
 
     Execution-specific state is opaque here. It grants budget only, never tool
@@ -174,6 +179,8 @@ def store_budget_approval(runtime, *, conversation_id, message, messages_snapsho
         context={**build_agent_turn_limit_extension_context(current_max_iterations=current_max_iterations,
             tool_result_count=tool_result_count, conversation_id=conversation_id,
             requested_extensions=requested_extensions), **(context or {})})
+    if approval_id is not None:
+        approval = replace(approval, approval_id=approval_id)
     token = {**build_agent_turn_limit_resume_token(current_max_iterations=current_max_iterations), **(resume_state or {})}
     suspended = SuspendedTurn(approval_id=approval.approval_id, conversation_id=conversation_id,
         chat_id=chat_id, message=message, request_id=request_id, message_id=message_id,
@@ -317,7 +324,6 @@ def store_hard_limit_approval(runtime, *, result, principal_id=None, **kwargs):
             "snapshot_binding": fingerprint(kwargs["messages_snapshot"]),
             "request_binding": fingerprint(kwargs["message"]),
             "execution_request": result.budget_continuation_request,
-            "findings": list(result.research_findings),
             "conversation_turn_id": resume_state.get("conversation_turn_id"),
             "base_iterations": kwargs.get("current_max_iterations") or default_agent_turn_max_iterations(),
         }
@@ -376,7 +382,6 @@ def restore_hard_limit_approval(runtime, turn, registry):
             or max_iterations_from_resume_token(turn.resume_token) != approved_iterations):
         raise ValueError("Hard limit checkpoint binding failed")
     result = restore_budget_result(checkpoint["result"], turn.messages_snapshot)
-    result.research_findings = tuple(checkpoint.get("findings", ()))
     registry = _with_personal_tools(registry, runtime, turn, checkpoint["scope"])
     return (result, restore_research_scope(registry, checkpoint["scope"], store=runtime.store, principal_id=checkpoint["principal_id"]), checkpoint["principal_id"],
             checkpoint["execution_request"])
@@ -491,7 +496,6 @@ def restore_research_budget_approval(runtime, turn, registry):
     pause = checkpoint["pause"]
     result = restore_budget_result(checkpoint["result"], turn.messages_snapshot)
     result.work_usage = approved_research_usage(result.work_usage, pause, multiplier)
-    result.research_findings = tuple(fact for fact in pause.get("findings", ()) if isinstance(fact, str))
     if browser_session := pause.get("browser_session"):
         result.research_browser_resume = (browser_session["lease_id"], browser_session["scope"])
     result.expired_browser_receipts = tuple(pause.get("expired_browser_receipts") or ())

@@ -100,7 +100,14 @@ class LiveTrackerPlanError(ValueError):
 
 
 def _encode_probe_observation(output):
-    return json.dumps(output, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    encoded = json.dumps(output, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    while len(encoded) > MAX_PROBE_OUTPUT_CHARS and (rows := _marked_items(output)[0]):
+        # The notes are extra. They never push a page over the limit that fits without them.
+        kept = rows[:len(rows) // 2]
+        output = {**output, "snapshot": {**output["snapshot"], "marked_items": kept,
+                  "marked_items_omitted": _marked_items(output)[1] + len(rows) - len(kept)}}
+        encoded = json.dumps(output, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return encoded
 
 
 def incomplete_collection_coverage(output):
@@ -414,6 +421,17 @@ def _readiness_depends_on_a_tracked_record(arguments, output):
     ready_text = arguments['ready_text'].strip().casefold()
     return bool(ready_text) and any(isinstance(item, dict) and isinstance(item.get('title'), str)
         and item['title'].strip().casefold() == ready_text for item in output.get('items') or ())
+
+
+# The page was read, but the condition could not be decided from it. That can clear up
+# by itself, unlike a broken source check or missing access.
+UNDECIDED_REASONS = frozenset({"missing_data", "stale_data", "ambiguous_data"})
+UNDECIDED_MIN_SECONDS, UNDECIDED_MAX_SECONDS = 300, 3600
+
+
+def undecided_delay(interval):
+    """Seconds until the next check of a tracker that keeps reading an undecided page."""
+    return max(interval, min(UNDECIDED_MAX_SECONDS, max(UNDECIDED_MIN_SECONDS, interval * 4)))
 
 
 @dataclass(frozen=True)
@@ -792,6 +810,62 @@ def evaluate_semantic(matcher: dict, outputs: list, model_client, previous_match
     return outcome
 
 
+def _marked_items(output):
+    """The entries a page snapshot marked in its markup, and how many of them were left out."""
+    snapshot = output.get("snapshot") if isinstance(output, dict) else None
+    rows = snapshot.get("marked_items") if isinstance(snapshot, dict) else None
+    return (rows, snapshot.get("marked_items_omitted") or 0) if isinstance(rows, list) else ([], 0)
+
+
+def _stands_in(part, text):
+    """Whether part stands in text as whole words. Scripts without letter case may write words without spaces."""
+    def joined(left, right):
+        return (left.isdigit() and right.isdigit()
+                or all(char.lower() != char.upper() for char in (left, right)))
+
+    at = text.find(part)
+    while part and at >= 0:
+        end = at + len(part)
+        if not (at and joined(text[at - 1], part[0]) or end < len(text) and joined(part[-1], text[end])):
+            return True
+        at = text.find(part, at + 1)
+    return False
+
+
+def _marked_items_show_a_match(evidence, outputs, state_condition=None):
+    """An entry of a marked list proves its state by its own control or note, not because a note is missing.
+
+    state_condition is the checker's answer to whether the condition is about such a state. A price is not.
+    """
+    if state_condition is False:
+        return True
+    prefix = "/snapshot/marked_items/"
+    named, partial, shown, listed = [], [], set(), False
+    for row in evidence:
+        step, pointer, value = row["step"], row["pointer"], row.get("value")
+        if pointer.startswith(prefix):
+            listed = True
+            index, *field = pointer[len(prefix):].split("/")
+            entry = (step, int(index))
+            named.append({entry})
+            if field[:1] in (["controls"], ["state_note"]) or not field and (value.get("controls") or value.get("state_note")):
+                shown.add(entry)
+        elif isinstance(value, str) and (value := " ".join(value.split())):
+            texts = {(step, at): " ".join(str(item.get("text") or "").split())
+                     for at, item in enumerate(_marked_items(outputs[step])[0]) if isinstance(item, dict)}
+            # A bare number, such as a day in a calendar, is named only by its place in the list.
+            texts = {entry: text for entry, text in texts.items() if any(char.isalpha() for char in text)}
+            # The entry read from the page text proves no more than the entry itself.
+            if whole := {entry for entry, text in texts.items() if _stands_in(text, value)}:
+                named.append(whole)
+            elif part := {entry for entry, text in texts.items() if _stands_in(value, text)}:
+                partial.append(part)
+    # A short value such as a price can stand in an entry by chance. It names one only if the list is the evidence.
+    if listed or state_condition is True:
+        named += partial
+    return all(entries & shown for entries in named)
+
+
 def _negative_scope_is_complete(outputs, decision):
     """A ranked sample cannot prove absence outside its returned scope.
 
@@ -891,6 +965,12 @@ def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_mat
                 "or has no qualifying confirmation is no_match, not missing_data. The condition being unfulfilled "
                 "is different from the source being unreadable or incomplete. Do not require prior observations "
                 "for an absolute condition or invent additional source/authority requirements. "
+                "marked_items compares entries of a list whose state is only in the page markup. A missing state_note proves "
+                "nothing: such an entry can still be unavailable. Match one only on a positive sign, such as its own purchase "
+                "control or a note that states the condition, and cite that control or note of the same entry as evidence. For a match on a page with marked_items, return "
+                "marked_items_state_condition=true when the condition is about such a state of an entry, for example whether it can be "
+                "bought, and false when it is only about something else, for example a price. If marked_items_omitted is above zero, "
+                "return marked_items_relevant=true when the condition depends on that list, otherwise false. "
                 "Use no_match only when the relevant source was actually checked and the condition is absent. "
                 "Use unknown for missing, stale, ambiguous or insufficient information. A match needs at least "
                 "one exact nonempty evidence value at an existing JSON pointer. Summary is a short overview in the user language. "
@@ -931,6 +1011,9 @@ def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_mat
         if decision["status"] != "matched":
             if decision["status"] == "no_match" and not _negative_scope_is_complete(outputs, decision):
                 return Observation("unknown", reason="coverage_incomplete")
+            if (decision["status"] == "no_match" and decision.get("marked_items_relevant") is not False
+                    and any(_marked_items(output)[1] for output in outputs)):
+                return Observation("unknown", reason="missing_data")
             reason = decision.get("reason") if decision.get("reason") in {"missing_data", "stale_data", "ambiguous_data"} else "condition_unknown"
             return Observation(decision["status"], reason=reason if decision["status"] == "unknown" else "")
         rows = decision.get("evidence")
@@ -971,6 +1054,9 @@ def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_mat
                 diagnostics['invalid_evidence'] = 'pointer_missing' if observed is _MISSING else 'value_mismatch'
                 return Observation("unknown", reason="evidence_invalid")
             verified_rows.append({**row, 'pointer': pointer})
+        if not _marked_items_show_a_match(verified_rows, outputs, decision.get("marked_items_state_condition")):
+            diagnostics['invalid_evidence'] = 'unmarked_entry_only'
+            return Observation("unknown", reason="ambiguous_data")
         from nullion.chat_text import structured_user_message
         summary = structured_user_message(decision, diagnostics=diagnostics)
         from nullion.chat_text import complete_verified_findings
@@ -1296,7 +1382,7 @@ class LiveTrackerStore:
                 notification_status=None,
             )
             db.execute(
-                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind='blocked' AND state IN ('pending','sending')",
+                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind IN ('blocked','undecided') AND state IN ('pending','sending')",
                 (ident,),
             )
             self._save(db, job)
@@ -1543,7 +1629,7 @@ class LiveTrackerStore:
             min(datetime.fromisoformat(job["expires_at"]), now + timedelta(seconds=60))
             if kind == "matched"
             else datetime.fromisoformat(job["expires_at"])
-            if kind == "blocked"
+            if kind in {"blocked", "undecided"}
             else now + timedelta(hours=24)
         )
         changed = db.execute(
@@ -1552,7 +1638,7 @@ class LiveTrackerStore:
                 job["id"]
                 + ":"
                 + kind
-                + (":" + str(job.get("resume_count", 0)) if kind == "blocked" else "")
+                + (":" + str(job.get("resume_count", 0)) if kind in {"blocked", "undecided"} else "")
                 + (":window:" + str(job["extension_count"]) if job.get("extension_count") else "")
                 + (':check:' + str(job['checks']) if kind == 'matched' and not job.get('stop_after_match', True) else ''),
                 job["id"],
@@ -1603,7 +1689,7 @@ class LiveTrackerStore:
                 previous = job["state"]
                 job.update(state="expired", last_outcome="expired")
                 db.execute(
-                    "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind='blocked' AND state IN ('pending','sending')",
+                    "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind IN ('blocked','undecided') AND state IN ('pending','sending')",
                     (job["id"],),
                 )
                 if job["notify_on_expiry"]:
@@ -1775,6 +1861,10 @@ class LiveTrackerStore:
                 job["seen_observation_keys"] = list(dict.fromkeys([
                     *(job.get("seen_observation_keys") or []), *outcome.observed_identity_keys]))
                 job["observation_baseline_set"] = True
+            page_undecided = outcome.status == "unknown" and outcome.reason in UNDECIDED_REASONS
+            # Failures of the check itself, in a row. A resume resets the older counter.
+            earlier = min(job.get("failed_checks", job["consecutive_errors"]), job["consecutive_errors"])
+            job["failed_checks"] = 0 if good or page_undecided else earlier + 1
             job["consecutive_errors"] = 0 if good else job["consecutive_errors"] + 1
             job["last_problem"] = None if good else {**observation_problem(outcome), "checked_at": stamp}
             if outcome.diagnostics and "evaluation_elapsed_ms" in outcome.diagnostics:
@@ -1791,12 +1881,32 @@ class LiveTrackerStore:
                     * 2 ** min(job["consecutive_errors"] - 1, 3),
                 )
             )
+            undecided = page_undecided and job["consecutive_errors"] >= 3
+            if undecided:
+                delay = undecided_delay(job["interval_seconds"])
             job["next_check_at"] = timestamp(now + timedelta(seconds=delay))
             if outcome.status == "matched":
                 job["state"] = 'matched' if job.get('stop_after_match', True) else 'active'
                 job['window_match_count'] = job.get('window_match_count', 0) + 1
                 self._match_notice(db, job, outcome, now)
-            elif outcome.status == "source_access" or job["consecutive_errors"] >= 3:
+            elif undecided:
+                from nullion.chat_text import UserMessage, ReplySection
+                # The outbox keeps one such notice until the tracker is resumed or restarted.
+                self._notice(
+                    db,
+                    job,
+                    "undecided",
+                    UserMessage(title=f"Live tracker needs a look: {job['name']}", kind='warning',
+                        summary='The last three checks read the source but could not tell whether your condition was met.',
+                        sections=(ReplySection('Reason', paragraphs=(job['last_problem']['message'],)),
+                                  ReplySection('What happens now', paragraphs=(
+                                      f"Tracking stays on and checks every {round(delay / 60)} minutes until a check gives a clear answer. "
+                                      "Ask me to recheck the source and repair this tracker if you don't want to wait.",))),
+                        footer=f"The original deadline is {local_time(job['expires_at'])}. "
+                            'A match may have been missed during these checks.'),
+                    now,
+                )
+            elif outcome.status == "source_access" or job["failed_checks"] >= 3:
                 from nullion.chat_text import UserMessage, ReplySection
                 job["state"] = "blocked"
                 self._notice(
@@ -2257,14 +2367,7 @@ class LiveTrackerEngine:
                 log.warning("Live tracker observation unresolved tracker_id=%s reason=%s diagnostics=%s",
                             job["id"], result["outcome"].reason, result["outcome"].diagnostics)
             if result.get("probe_repairs"):
-                committed = self.store.finish(job["id"], token, result["outcome"], probe_repairs=result["probe_repairs"])
-                if committed and result["outcome"].status in {"matched", "no_match"}:
-                    from nullion.workflow_recovery import persist_state
-                    for repair in result["probe_repairs"]:
-                        checkpoint = repair["checkpoint"]
-                        checkpoint.finish(repair["results"], verified=True)
-                        persist_state({"workflow_checkpoint": checkpoint,
-                            "runtime_store": self.runtime_store() if callable(self.runtime_store) else self.runtime_store})
+                self.store.finish(job["id"], token, result["outcome"], probe_repairs=result["probe_repairs"])
             else:
                 self.store.finish(job["id"], token, result["outcome"])
         except Exception:

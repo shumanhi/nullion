@@ -15,6 +15,7 @@ from nullion.agent_turn_limits import (
     is_agent_turn_limit_extension_request,
 )
 from nullion.approvals import TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND
+from nullion.policy import CONNECTOR_ADDRESS_PREFIX
 from nullion.redaction import REDACTION
 
 
@@ -230,24 +231,6 @@ def _approval_title_parts(
     if "package" in raw or "install" in raw:
         return "📦", "Install package?"
     return "🧩", "Approve action?"
-
-
-def approval_emoji_for(
-    tool_name: str,
-    *,
-    boundary_kind: str = "",
-    action: str = "",
-    request_kind: str = "",
-    side_effect: str = "",
-) -> str:
-    emoji, _title = _approval_title_parts(
-        tool_name,
-        boundary_kind=boundary_kind,
-        action=action,
-        request_kind=request_kind,
-        side_effect=side_effect,
-    )
-    return emoji
 
 
 def approval_title_for(tool_name: str, *, boundary_kind: str = "", action: str = "", request_kind: str = "", side_effect: str = "") -> str:
@@ -718,6 +701,21 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
             from nullion.chat_text import UserMessage, render_user_message
             name = _string(context.get('scheduled_task_name')) or 'Scheduled task'
             progress = _string(context.get('scheduled_progress_text'))
+            if context.get('one_portion'):
+                reached = {'native_call_limit': 'lookups', 'focused_limit': 'lookups or steps', 'model_call_limit': 'steps',
+                           'job_token_limit': 'tokens'}.get(context.get('reached_limit'), 'steps')
+                return ApprovalDisplay(label=AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
+                    title=f'Doctor: {name} reached its limit',
+                    copy=f'This run used up its {reached} with work left to do. '
+                        'Continue allows one more portion of the same size, from the saved progress. '
+                        'Stop leaves it at what was found. The schedule stays the same either way.',
+                    detail={'sent': 'Its message was sent first.',
+                            'unconfirmed': 'It is not certain that all of its message arrived.',
+                            'nothing_written': 'Its report is not finished, so nothing was sent yet.',
+                            'no_alert': 'No alert was sent, because this check is not finished.',
+                            }.get(context.get('message_state'), 'Its message could not be delivered.'),
+                    is_web_request=_conversation_source_label(context.get('conversation_id')) == 'Source: Web',
+                    choices=CONTINUE_CHOICES)
             return ApprovalDisplay(label=AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
                 title=f'Doctor: {name} needs more execution budget',
                 copy='The saved run reached its execution budget with work unfinished. '
@@ -852,6 +850,9 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
             detail = "Web request" + (f" · URL: {target}" if target else "")
         elif boundary_kind == "account_access":
             detail = "Account request" + (f" · Target: {target}" if target else "")
+            if target.startswith(CONNECTOR_ADDRESS_PREFIX):
+                provider_id, address = target.removeprefix(CONNECTOR_ADDRESS_PREFIX).split(":", 1)
+                detail = f"Send the key of {provider_id} to {address}"
         else:
             detail = "Boundary request" + (f" · Target: {target}" if target else "")
     else:

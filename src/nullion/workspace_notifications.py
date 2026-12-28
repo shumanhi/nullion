@@ -20,6 +20,7 @@ from nullion.approvals import ApprovalRequest, ApprovalStatus, is_calendar_chang
 from nullion.config import NullionSettings
 from nullion.connections import workspace_id_for_principal
 from nullion.events import make_event
+from nullion.saved_history import saved_events
 from nullion.users import messaging_delivery_targets_for_workspace
 
 log = logging.getLogger(__name__)
@@ -63,10 +64,8 @@ def approval_notification_text(approval: ApprovalRequest) -> str:
 def _approval_broadcast_event_exists(store, approval_id: str) -> bool:
     try:
         return any(
-            event.event_type == "approval.notification.broadcasted"
-            and isinstance(event.payload, dict)
-            and event.payload.get("approval_id") == approval_id
-            for event in store.list_events()
+            isinstance(event.payload, dict) and event.payload.get("approval_id") == approval_id
+            for event in saved_events(store, "approval.notification.broadcasted")
         )
     except Exception:
         return False

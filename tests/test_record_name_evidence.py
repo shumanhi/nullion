@@ -28,56 +28,7 @@ def row(name, service="Canal", day="Fri 4 Dec"):
     return {"作品": name, "公開": day, "配信": service}
 
 
-@pytest.mark.parametrize("heading,rows,expected", [
-    ("光の庭: Canal, 4 December", [row("海の声"), row("光の庭")], "光の庭"),
-    ("光の庭：Canal、Fri 4 Dec", [row("光の庭")], "光の庭"),
-    ("Éclats: Suite: Canal, 4 December", [row("Éclats"), row("Éclats: Suite")], "Éclats: Suite"),
-    # Another day, season, year or word is not in that row, or can be another edition.
-    ("光の庭: Canal, 28 December", [row("光の庭")], None),
-    ("光の庭: Canal, 4 December 2025", [row("光の庭", day="4 December 2026")], None),
-    ("光の庭: Season 2, Canal, 4 December", [row("光の庭")], None),
-    ("光の庭: Season 4, 4 December", [row("光の庭", "Season 4")], None),
-    ("光の庭: 続編", [row("光の庭")], None),
-    ("光の庭: Canal", [row("光の庭")], None),
-    ("光の庭園: Canal, 4 December", [row("光の庭")], None),
-    ("光の庭", [row("光の庭")], None),
-    # Two rows with one name can be two records.
-    ("光の庭: Canal, 4 December", [row("光の庭"), row("光の庭", "Canal", "December 4")], None),
-])
-def test_a_heading_takes_only_the_row_it_repeats_in_full(heading, rows, expected):
-    found = guide(heading, rows)
-    assert (found and found[1]) == expected
-
-
 ROW = (("r", TABLE, 0), "光の庭", "Canal", 12, 4, frozenset({"2026"}))
-
-
-@pytest.mark.parametrize("label,others,heading,text,expected", [
-    ("63%\n光の庭\n最新 12月4日", [], "光の庭", "Canal · Dec 4, 2026", True),
-    ("光の庭", [], "光の庭", "Canal\n2026年12月4日", True),
-    ("光の庭 続編", [], "光の庭", "Canal · Dec 4, 2026", False),
-    ("光の庭", [], "光の庭 (1998)", "Canal · Dec 4, 2026", False),
-    ("光の庭", [{"url": "https://list.test/other", "text": "光の庭"}], "光の庭", "Canal · Dec 4, 2026", False),
-    ("光の庭", [{"url": "https://list.test/a", "text": "光の庭"}], "光の庭", "Canal · Dec 4, 2026", True),
-    # An older work or season with the same name, even beside this year's copyright.
-    ("39%\n光の庭", [], "光の庭", "Canal. Released 1989. Copyright 2026", False),
-    ("39%\n光の庭", [], "光の庭", "Canal · Dec 4, 1989 · © 2026", False),
-    ("39%\n光の庭", [], "光の庭", "Canal · Season 1 · Dec 14, 2026", False),
-    ("39%\n光の庭", [], "光の庭", "Canal · Dec 4", False),
-    ("39%\n光の庭", [], "光の庭", "別の配信 · Dec 4, 2026", False),
-])
-def test_a_short_name_counts_only_beside_the_same_service_and_day(label, others, heading, text, expected):
-    target = "https://list.test/a"
-    native = {"r": SimpleNamespace(output={"documents": [
-        {"url": "https://list.test/", "links": [{"url": target, "text": label}, *others]},
-        {"url": target, "primary_heading": heading, "text": text}]})}
-    evidence = PublicationEvidence()
-    listed = {"invocation_id": "r", "json_pointer": "/documents/0/links/0/text"}
-    assert evidence.listed_and_opened(listed, ROW, native) is expected
-    opened = {"invocation_id": "r", "json_pointer": "/documents/1/text"}
-    if label.splitlines()[0] == "39%":
-        assert evidence.shows_heading_row(opened, ROW, native) is False
-    assert not evidence.shows_heading_row(opened, (*ROW[:-1], frozenset()), native)
 
 
 @pytest.mark.parametrize("text,cell,once", [

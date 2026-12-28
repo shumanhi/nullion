@@ -6,11 +6,17 @@ MAX_UNEXECUTED_PLAN_REVISIONS = 3
 
 
 def missing_required_arguments(schema, arguments) -> list[str]:
-    """Use the same definition of an absent argument in preflight and its repair."""
+    """Use the same definition of an absent argument in preflight and its repair.
+
+    A model is asked for every required argument. One with a default never stops a caller that leaves it out.
+    """
     missing = []
+    properties = schema.get("properties") or {}
     for raw_name in schema.get("required", ()) or ():
         name = str(raw_name)
         value = arguments.get(name)
+        if "default" in (properties.get(name) or {}):
+            continue
         if value is None or (isinstance(value, str) and not value.strip()):
             missing.append(name)
     return missing
@@ -117,6 +123,53 @@ def terminally_unavailable_tool_names(tool_results):
               and output.get('terminal_user_action_required') is True):
             unavailable.add(result.tool_name)
     return unavailable
+
+
+def sites_asking_for_sign_in(result):
+    """The sites of a page read that met nothing but their sign-in pages, or an empty set."""
+    from nullion.evidence_alignment import publisher_key
+
+    output = result.output if isinstance(result.output, Mapping) else {}
+    pages = output.get('pages')
+    pages = [page for page in pages if isinstance(page, Mapping)] if isinstance(pages, (list, tuple)) else []
+    if not all(page.get('requested_url') and page.get('failure_reason') == 'source_authentication_required' for page in pages):
+        return set()
+    return {publisher_key(page['requested_url']) for page in pages}
+
+
+def readers_stopped_by_sign_in(tool_results, *, open_goals=None):
+    """Page readers whose last try met only sign-in pages of sites that had already asked for one.
+
+    A sign-in page of another site changes nothing, because the next source may be open. When the same
+    site asks again and nothing was read in between, only the person can open the way, so an answer that
+    says so is not sent back to try again. The tools themselves stay available.
+
+    One sign-in page is enough when the only open goal is about one account of the user, because no other
+    source has that answer. Two accounts planned as one goal without naming the apps look the same here.
+    The answer then goes out after the first of them, and the turn still counts as not finished.
+    """
+    from nullion.search_coverage import PUBLIC_RESEARCH_TOOLS
+    from nullion.tools import normalize_tool_status
+
+    asked, stopped, own_account = set(), set(), False
+    for result in tool_results or ():
+        if result.tool_name == 'request_tool_scope' and isinstance(result.output, Mapping):
+            if 'connector_source_user_requested' in result.output:
+                own_account = (open_goals is not None and open_goals < 2
+                               and result.output['connector_source_user_requested'] is True
+                               and len(result.output.get('connector_app_ids') or ()) < 2)
+            continue
+        if result.tool_name not in PUBLIC_RESEARCH_TOOLS:
+            continue
+        stopped = set()
+        if normalize_tool_status(result.status) == 'completed':
+            asked = set()
+            continue
+        sites = sites_asking_for_sign_in(result)
+        if sites and (sites <= asked or own_account):
+            stopped = {result.tool_name}
+        asked |= sites
+    return stopped
 
 
 def unresolved_plan_revision_count(results, tool_name):

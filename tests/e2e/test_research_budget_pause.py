@@ -1,6 +1,7 @@
 """The public chat boundary pauses research and continues the same receipts."""
 import asyncio
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from types import SimpleNamespace
 import json
 import os
@@ -11,6 +12,14 @@ import pytest
 from nullion.research_budget import current_budget
 from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
 from tests.workflow_provider_protocol import displayed_documents, quoted_item, shown_pages, workflow_provider_reply
+
+
+@pytest.fixture(autouse=True)
+def _one_allowance(monkeypatch):
+    """These cases are about what happens at the end. Going on before it has its own file, test_going_on_at_a_limit.py."""
+    monkeypatch.setattr("nullion.research_budget.MOST_ALLOWANCE", 1)
+    # The question only comes when nothing usable came out. How it works then is what these cases show.
+    monkeypatch.setattr("nullion.agent_turn.completion._TurnCompletion._reply_at_a_limit", lambda self: None)
 
 
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker E2E")
@@ -192,13 +201,13 @@ def test_one_research_answer_saves_grounded_outcomes_and_resumes_after_restart(
             assert data["type"] == "message" and not data.get("approval_id"), data
             assert title in data["text"] and remaining in data["text"]
             assert invented not in data["text"] and unsupported_finding not in data["text"]
-            assert "1." in data["text"] and "2." in data["text"]
+            assert "1." not in data["text"], "What a limit left is delivered without a question"
             assert list(reads) == [source] and model.phases == 4
             failures = runtime.store.list_conversation_events(cid, event_types=("conversation.model_failure",))
             assert [row["error_type"] for row in failures] == ["TimeoutError"]
             return
         assert data["type"] == "approval_required", data
-        assert destination in data["tool_detail"] and "I haven’t opened the linked page." in data["tool_detail"], data
+        assert destination in data["tool_detail"] and "(not opened)" in data["tool_detail"], data
         assert invented not in data["tool_detail"] and title in data["tool_detail"]
         assert unsupported_finding not in data["tool_detail"]
         assert model.phases == 3 and list(reads) == [source]
@@ -448,8 +457,10 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
                         reply_parameters=kwargs.get("reply_parameters"))
                     sent_messages.append(sent)
                     if table_mode == "superseded" and "The results table has 24 rows" in value:
-                        runtime.process_conversation_message(conversation_id="telegram:77", chat_id="77",
-                            user_message="新しい質問", turn_id="overlapping-offer-turn", checkpoint=False)
+                        # Another request keeps the offer (test_telegram_table_delivery). A fresh start ends it.
+                        runtime.store.add_conversation_event({"conversation_id": "telegram:77",
+                            "event_type": "conversation.session_reset", "event_id": "fresh-start",
+                            "created_at": datetime.now(UTC).isoformat()})
                     return sent
 
                 async def reply_document(self, document, **kwargs):
@@ -635,7 +646,7 @@ def test_research_cap_offers_doctor_budget_and_keeps_source_results(tmp_path, mo
     ("after-text", "web"), ("after-action", "web"), ("inspect-scoped", "web"), ("recheck", "web"), ("unconfirmed", "web"),
     ("late-text", "web"),
 ])
-def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch, decision, surface):
+def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch, decision, surface, work_states):
     from dataclasses import replace
     from datetime import UTC, datetime
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -993,18 +1004,11 @@ def test_doctor_holds_the_live_chromium_tab_until_decision(tmp_path, monkeypatch
                 assert click["output"]["observation_readiness"]["reason"] == "source_not_ready"
                 assert click["output"]["session_id"] == capture["output"]["session_id"]
                 # The answer must stand on the second look, not on the unconfirmed click.
-                import sqlite3
-                from contextlib import closing
-
-                with closing(sqlite3.connect(runtime.checkpoint_path)) as db:
-                    payload, = db.execute("SELECT payload FROM workflow_checkpoints WHERE conversation_id = ?",
-                                          ("web:doctor-browser-tab",)).fetchone()
-                evidence = json.loads(payload)["outcomes"]["time"]["evidence"]
+                evidence = work_states["web:doctor-browser-tab"]["outcomes"]["time"]["evidence"]
                 assert evidence and {row["invocation_id"] for row in evidence} == {capture["invocation_id"]}
                 assert turn["response_fulfilled"] is True and len(visits) == 1
                 return
-            # The model's last words are shown, and never as confirmed.
-            assert pause["type"] == "approval_required" and "not confirmed" in pause["tool_detail"], pause
+            assert pause["type"] == "approval_required" and "窓口に着きました" not in pause["tool_detail"], pause
             approval_id = pause["approval_id"]
         assert len(visits) == 1
         saved = runtime.store.get_suspended_turn(approval_id)

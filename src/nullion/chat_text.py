@@ -197,12 +197,6 @@ REPORT_MESSAGE_SCHEMA = {
     },
 }
 
-REPORT_MESSAGE_ENVELOPE_SCHEMA = {
-    'type': 'object', 'additionalProperties': False, 'required': ['format', 'message'],
-    'properties': {'format': {'const': REPORT_MESSAGE_FORMAT}, 'message': REPORT_MESSAGE_SCHEMA,
-                   'text': {'type': 'string'}},
-}
-
 
 def report_delivery_context(*, artifact_delivery_required: bool = False) -> dict[str, str]:
     """Content scope from an existing typed delivery contract, never request prose."""

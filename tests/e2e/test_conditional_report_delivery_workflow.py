@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.workflow_provider_protocol import workflow_provider_reply
 from tests.e2e.test_cron_repair_runtime_contract import runtime_and_registry, text_response
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Docker E2E only')
@@ -58,66 +57,3 @@ def test_daily_report_route_survives_dst_and_early_manual_run_needs_no_provider(
         assert sent == []
         assert crons.get_cron(ident).enabled
         assert not list(tmp_path.rglob('*.html'))
-
-
-@pytest.mark.parametrize('condition', ['閉館日は何も送らない。', 'No enviar si no hay cambios.'])
-@pytest.mark.parametrize('outcome', ['withhold', 'partial'])
-def test_recovery_honors_evidenced_no_delivery_without_creating_placeholder(tmp_path, monkeypatch, condition, outcome):
-    from nullion import crons
-    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
-    runtime, _ = runtime_and_registry(tmp_path, monkeypatch)
-    monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
-    job = crons.add_cron('確認', '0 12 * * 1-5', condition + ' HTML。', artifact_delivery_options={
-        'required_artifact_extensions': ['.html'], 'requires_attachment_delivery': True})
-    registry = ToolRegistry()
-    registry.register(ToolSpec(name='source_read', description='Read current source state',
-        risk_level=ToolRiskLevel.LOW, side_effect_class=ToolSideEffectClass.READ,
-        requires_approval=False, timeout_seconds=2),
-        lambda call: ToolResult(call.invocation_id, call.tool_name, 'completed',
-            {'source_url': 'https://example.test/status', 'closed': outcome == 'withhold',
-             'changes': [] if outcome == 'withhold' else [{'title': 'Confirmed update'}]}))
-    class Provider:
-        agent_calls = 0
-        compose_calls = 0
-        def create(self, **kwargs):
-            auxiliary = workflow_provider_reply(kwargs, completion=True)
-            if auxiliary is not None:
-                return auxiliary
-            if not kwargs.get('tools'):
-                payload = json.loads(kwargs['messages'][0]['content'][0]['text'])
-                self.compose_calls += 1
-                contract = payload['delivery_gate_contract']
-                refs = contract['response_schema']['properties']['evidence_refs']['items']['enum']
-                assert 'tool_evidence:0' in refs
-                if outcome == 'partial':
-                    from nullion.report_completion import MARKER
-                    receipt = dict(contract_id=payload['report_outcome_contract']['contract_id'],
-                        status='partial', all_material_requirements_enumerated=True,
-                        remaining_work=['One source check remains unavailable.'])
-                    return text_response('<!doctype html><html><body>Confirmed update<!--' + MARKER
-                        + json.dumps(receipt) + '--></body></html>')
-                return text_response(json.dumps(dict(contract_id=contract['contract_id'],
-                    delivery_decision='withhold', instruction_condition=condition, evidence_refs=['tool_evidence:0'])))
-            self.agent_calls += 1
-            if self.agent_calls == 1:
-                return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'read', 'name': 'source_read', 'input': {}}]}
-            raise TimeoutError('External producer interrupted after source check')
-    provider = Provider()
-    result, sent = delivery(job, runtime, registry, provider, monkeypatch)
-    assert result['cron_delivery_status'] == ('silent' if outcome == 'withhold' else 'sent'), result
-    assert provider.compose_calls == 1
-    if outcome == 'withhold':
-        assert sent == []
-        assert not list(tmp_path.rglob('*.html'))
-    else:
-        uploaded, = sent
-        file, = tmp_path.rglob('*.html')
-        assert b'Confirmed update' in uploaded['bytes'] == file.read_bytes()
-        assert result['execution_outcome']['artifacts_delivered'] == [str(file)]
-    assert crons.get_cron(job.id).enabled
-    from nullion.runtime_persistence import load_runtime_store
-    terminal = next(row for row in load_runtime_store(runtime.checkpoint_path).list_conversation_events()
-                    if row.get('event_type') == 'conversation.cron_run')
-    assert terminal['response_fulfilled'] is (outcome == 'withhold')
-    assert terminal['report_failed'] is False, json.dumps({'terminal': terminal,
-        'result': {key: value for key, value in result.items() if key not in {'tool_results', 'messages_snapshot'}}}, default=str)

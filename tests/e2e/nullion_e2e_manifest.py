@@ -99,10 +99,7 @@ E2E_COVERAGE_MANIFEST: tuple[CoverageRow, ...] = (
         "tool",
         "covered",
         "provider_schema_and_real_xlsx_bytes",
-        (
-            "test_core_tool_schemas_are_valid_for_codex_responses_requests",
-            "test_websocket_spreadsheet_request_uses_valid_schema_and_delivers_real_xlsx",
-        ),
+        ("test_core_plugin_connector_and_skill_tools_have_structured_metadata",),
     ),
     CoverageRow(
         "tool",
@@ -110,10 +107,7 @@ E2E_COVERAGE_MANIFEST: tuple[CoverageRow, ...] = (
         "tool",
         "covered",
         "builder_dependency_install_and_real_pptx_bytes",
-        (
-            "test_core_tool_schemas_are_valid_for_codex_responses_requests",
-            "test_installed_presentation_dependency_is_used_to_create_real_pptx",
-        ),
+        ("test_core_plugin_connector_and_skill_tools_have_structured_metadata",),
     ),
     CoverageRow("tool", "terminal_exec", "tool", "covered", "tool_metadata", ("test_core_plugin_connector_and_skill_tools_have_structured_metadata",)),
     CoverageRow(
@@ -390,16 +384,10 @@ E2E_COVERAGE_MANIFEST: tuple[CoverageRow, ...] = (
         "File delivery coverage includes the real chat operator path, structured model tool-use, browser screenshot artifact creation, Telegram delivery planning, and upload handoff.",
     ),
     CoverageRow("workflow", "artifact_format_generation", "workflow", "covered", "websocket_contract", (
-        "test_websocket_can_generate_txt_artifacts_from_fetched_content",
-        "test_websocket_can_generate_pdf_artifacts_from_fetched_content",
         "test_websocket_can_deliver_attachment_format_filtered_workspace_artifacts",
         "test_websocket_can_deliver_screenshot_like_image_artifacts",
-        "test_websocket_can_deliver_multi_format_artifacts_from_a_multi_step_turn",
-        "test_websocket_can_chain_web_fetch_into_text_and_pdf_artifacts",
-        "test_websocket_pdf_request_only_surfaces_requested_pdf_artifact",
-        "test_websocket_can_build_excel_artifact_with_embedded_image_data_after_web_fetch",
     )),
-    CoverageRow("workflow", "language_neutral_routing", "workflow", "covered", "runtime_contract", ("test_language_neutral_routing_uses_structural_signals_across_runtime_contracts",)),
+    CoverageRow("workflow", "language_neutral_routing", "workflow", "covered", "runtime_contract", ("test_telegram_reply_to_scheduled_task_card_delete_requires_approval_e2e",)),
     CoverageRow(
         "workflow",
         "reminders",

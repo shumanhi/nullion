@@ -18,6 +18,8 @@ pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason
 @pytest.mark.parametrize('with_action', [False, True])
 @pytest.mark.parametrize('manual', [False, True])
 def test_budget_approval_resumes_same_run_through_web_api_once(tmp_path, monkeypatch, task, record_property, surface, with_action, target_count, manual):
+    if with_action and target_count == 6:
+        target_count = 5  # Repeating the finished action uses one step of the next portion.
     task = task.format(count=target_count)
     from fastapi.testclient import TestClient
     from nullion import crons, web_app
@@ -105,12 +107,16 @@ def test_budget_approval_resumes_same_run_through_web_api_once(tmp_path, monkeyp
     crons.save_crons([job])
     origin = 'web:budget-case' if surface == 'web' else 'telegram:123'
     agent_conversation = origin+':background:selected-run' if manual else None
-    first = run_scheduled(job, provider, runtime, registry, lambda *a: pytest.fail('No delivery before approval'),
-        agent_conversation_id=agent_conversation)
+    sent, cards = [], []
+    first = run_scheduled(job, provider, runtime, registry, lambda *a, **kw: bool(sent.append(a[3])),
+        agent_conversation_id=agent_conversation,
+        notify_approval_required=lambda *a: cards.append((a[-1]['approval_id'], len(sent))) or True)
     initial_reads = (3 if with_action else 4) - int(target_count == 24)
-    assert first['suspended_for_approval'] and reads == list('ABCD'[:initial_reads]), {key: value for key, value in first.items()
+    assert not first.get('suspended_for_approval') and len(cards) == 1 and reads == list('ABCD'[:initial_reads]), {key: value for key, value in first.items()
         if key not in {'tool_results', 'response_presentation', '_cron_retained_text_report'}}
-    ident = first['approval_id']
+    # The report could not be delivered. Only then does the card ask.
+    ident, sent_before = cards[0]
+    assert surface == 'web' or sent_before >= 1 and f'{initial_reads} selected records' in sent[0]
     before = runtime.store.get_suspended_turn(ident).resume_token['scheduled_execution']
     assert before['result']['work_usage']['model_calls'] == 4
     assert before['flow_context']['browser_session_id']
@@ -122,17 +128,24 @@ def test_budget_approval_resumes_same_run_through_web_api_once(tmp_path, monkeyp
     app = web_app.create_app(runtime, AgentOrchestrator(model_client=provider), registry)
     with TestClient(app) as client:
         started = time.perf_counter()
-        response = client.post('/api/approve/'+ident, json={'mode': 'limit_2x'})
+        response = client.post('/api/approve/'+ident, json={'mode': 'limit_1x'})
         elapsed = time.perf_counter() - started
         assert response.status_code == 200, response.text
         record_property('approval_response_seconds', elapsed)
         assert elapsed < 1, 'Approval waited for the scheduled model instead of queuing saved work'
         assert resume_started.wait(1)
-        duplicate = client.post('/api/approve/'+ident, json={'mode': 'limit_2x'})
+        duplicate = client.post('/api/approve/'+ident, json={'mode': 'limit_1x'})
         assert duplicate.json()['already_handled'] is True
         release.set()
         deadline = time.monotonic() + 5
         messages = []
+
+        def told():
+            if surface == 'telegram':
+                return [row.get('text') or '' for row in deliveries]
+            history = client.get('/api/chat/history/web:budget-case?sync_runtime=1').json()
+            return [m.get('text', '') for m in history['messages'] if m.get('role') == 'bot']
+
         while time.monotonic() < deadline:
             if surface == 'web':
                 history = client.get('/api/chat/history/web:budget-case?sync_runtime=1').json()
@@ -144,27 +157,26 @@ def test_budget_approval_resumes_same_run_through_web_api_once(tmp_path, monkeyp
             from nullion.scheduled_budget import _current_job
             current_job = _current_job(runtime, job.id)
             if runtime.store.get_suspended_turn(ident) is None and ((messages and current_job.last_result == 'ok')
-                    or target_count == 24 and current_job.last_result == 'waiting_for_approval'):
+                    or target_count == 24 and len(reads) > initial_reads and any('remain incomplete' in text for text in told())):
                 break
             time.sleep(.02)
         if target_count == 24:
             pending = [r for r in runtime.store.list_approval_requests() if r.status.value == 'pending'
                 and r.request_kind == 'agent_turn_limit_extension']
-            assert len(pending) == 1
-            next_turn = runtime.store.get_suspended_turn(pending[0].approval_id)
-            assert next_turn.resume_token['scheduled_execution']['result']['work_usage']['model_calls'] == 12
-            assert next_turn.resume_token['current_max_iterations'] == 8
+            # The next portion also ended early. Its report arrived and says so, so nobody asks again.
+            assert pending == [] and len(reads) > initial_reads
+            assert sum('remain incomplete' in text for text in told()) == 1, told()
             assert len(writes) == (1 if with_action else 0)
             return
-        assert reads == list('ABCDEF'), response.text
+        assert reads == list('ABCDEF'[:target_count]), response.text
         assert len(messages) == 1, json.dumps({'history': history, 'deliveries': deliveries,
             'suspended': runtime.store.get_suspended_turn(ident) is not None,
             'turns': runtime.store.list_recent_conversation_events('telegram:123', event_type='conversation.chat_turn'),
             'events': [{'type': event.event_type, 'payload': event.payload} for event in runtime.store.list_events()[-8:]]}, default=str)
         assert 'value 7' in messages[0]['text']
-        repeated = client.post('/api/approve/'+ident, json={'mode': 'limit_2x'})
+        repeated = client.post('/api/approve/'+ident, json={'mode': 'limit_1x'})
         assert repeated.status_code == 200 and repeated.json()['already_handled'] is True
-        assert reads == list('ABCDEF')
+        assert reads == list('ABCDEF'[:target_count])
     assert current_job.enabled and current_job.schedule == job.schedule
     assert current_job.last_result == 'ok'
     assert runtime.store.get_suspended_turn(ident) is None

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 import re
@@ -11,7 +10,7 @@ import sqlite3
 from typing import Iterable
 from urllib.parse import urlparse
 
-from nullion.recall_text import has_uncased_letters, normalize_search_text, search_tokens
+from nullion.history_index import HistoryRow, history_index
 
 from nullion.tools import ToolInvocation, ToolRegistryOverlay, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
@@ -23,10 +22,10 @@ _MAX_SNIPPET_CHARS = 900
 _MAX_TOOL_EVIDENCE_ITEMS = 4
 _MAX_BROWSER_SNAPSHOT_AGE_SECONDS = 600
 _MAX_TOOL_EVIDENCE_OUTPUT_CHARS = 1600
-_MIN_SEARCH_TOKEN_CHARS = 2
 _MATCH_CONTEXT_PREVIOUS_TURNS = 4
 _MATCH_CONTEXT_FOLLOWING_TURNS = 1
 _MAX_STRUCTURED_REFERENCES = 8
+_LATEST_TURNS_WITHOUT_MATCH = 12
 _URL_RE = re.compile(r"https?://[^\s<>()\[\]{}\"']+")
 _SCHEDULED_TASK_DELIVERY_CONTEXT_RE = re.compile(
     r"^\[Scheduled task delivery context\]\s*task=(?P<task>[^;\n]+)"
@@ -45,6 +44,8 @@ CHAT_HISTORY_SEARCH_TOOL_SPEC = ToolSpec(
         "document or project, recover its saved request and artifact references before broad "
         "filesystem discovery. References report current availability, not proof of delivery. "
         "Use ISO dates (YYYY-MM-DD) when a saved lookup specifies a date. Search replies are excerpts. "
+        "A turn's attachments are the files and photos sent with that message. Open their path with file_read to see them again. "
+        "The search finds words, not meanings. If nothing matches, latest_turns shows what this chat was about. "
         "When assistant_reply_truncated is true and missing details matter, "
         "call this tool again with read_turn_id from that match to read the exact saved reply in pages. "
         "For a follow-up about a recent browser result, use browser_snapshot_max_age_seconds "
@@ -198,11 +199,6 @@ def _structured_references_from_event(event: dict[str, object]) -> list[dict[str
             if len(refs) >= _MAX_STRUCTURED_REFERENCES:
                 return refs
     return refs
-
-
-def _tokenize(value: object) -> tuple[str, ...]:
-    return tuple(token for token in search_tokens(value)
-                 if len(token) >= _MIN_SEARCH_TOKEN_CHARS or has_uncased_letters(token))
 
 
 def _event_discovery_only(event: dict[str, object]) -> bool:
@@ -431,6 +427,35 @@ def _event_record(event: dict[str, object], *, index: int) -> dict[str, object]:
     return record
 
 
+def _with_attachments(records: list[dict[str, object]], store: object, *, workspace_id: str) -> list[dict[str, object]]:
+    """Name the files that came with each turn, so a photo from earlier can be opened again."""
+    wanted = {(record["conversation_id"], record["turn_id"]): record for record in records if record.get("turn_id")}
+    read_events = getattr(store, "read_conversation_events", None)
+    if not wanted or not callable(read_events):
+        return records
+    for event in read_events(("conversation.source_attachments",)):
+        record = wanted.get((str(event.get("conversation_id") or ""), str(event.get("turn_id") or "")))
+        if record is None or not _event_matches_workspace(event, workspace_id=workspace_id):
+            continue
+        files = [{"name": str(row.get("name") or Path(str(row["path"])).name), "path": str(row["path"]),
+                  "media_type": str(row.get("media_type") or ""),
+                  "availability": "available" if Path(str(row["path"])).is_file() else "missing"}
+                 for row in event.get("attachments") or () if isinstance(row, dict) and row.get("path")]
+        if files:
+            record["attachments"] = files[:_MAX_STRUCTURED_REFERENCES]
+    return records
+
+
+def _latest_turns(events: Iterable[dict[str, object]], conversation_id: str) -> list[dict[str, object]]:
+    """Short lines about the newest turns of this chat. They are an overview and no search result."""
+    turns = [event for event in events if event.get("conversation_id") == conversation_id
+             and event.get("source") != "chat_history"]
+    return [{"conversation_id": conversation_id, "turn_id": str(event.get("turn_id") or ""),
+             "user_message": _snippet(event.get("user_message"), max_chars=240),
+             "assistant_reply": _snippet("" if _event_discovery_only(event) else event.get("assistant_reply"), max_chars=300)}
+            for event in turns[-_LATEST_TURNS_WITHOUT_MATCH:]]
+
+
 def compact_history_search_output(output: dict[str, object], *, max_chars: int = 10_000) -> dict[str, object]:
     """Keep ranked history and artifact references typed under a context budget."""
     if output.get("result_kind") == "retained_browser_snapshot":
@@ -468,6 +493,8 @@ def compact_history_search_output(output: dict[str, object], *, max_chars: int =
         return compact
     compact = {key: output[key] for key in ("conversation_id", "workspace_id", "query", "requested_artifact_extensions", "match_count", "searched_turn_count",
                "searched_scope", "fallback_to_recent", "suppress_activity", "lookup_selection_unresolved", "artifact_descriptors", "message") if key in output}
+    if output.get("latest_turns"):
+        compact["latest_turns"] = [dict(row) for row in output["latest_turns"]]
     if isinstance(compact.get("query"), str):
         compact["query"] = _snippet(compact["query"], max_chars=500)
     original_counts = {}
@@ -500,6 +527,8 @@ def compact_history_search_output(output: dict[str, object], *, max_chars: int =
             compact[key].append(value)
     def size():
         return len(json.dumps(compact, ensure_ascii=False, sort_keys=True, default=str))
+    while size() > max_chars - 300 and len(compact.get("latest_turns", ())) > 1:
+        compact["latest_turns"].pop(0)
     while size() > max_chars - 300:
         removable = [key for key in original_counts if len(compact[key]) > 1]
         if not removable:
@@ -834,113 +863,23 @@ def _workspace_chat_turns_after_resets(
     return selected[-scan_limit:] if scan_limit is not None else selected
 
 
-_HISTORY_ISO_DATE = re.compile(r"(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])")
-
-
-def _history_dates(text):
-    dates = set()
-    for value in _HISTORY_ISO_DATE.findall(text):
-        try:
-            dates.add(date.fromisoformat(value))
-        except ValueError:
-            continue
-    return dates
-
-
-def _fts_expression(tokens, separator=" OR "):
-    return separator.join('"' + token.replace('"', '""') + '"' for token in tokens)
-
-
 def _history_search_rows(events, *, include_structured):
-    for index, event in enumerate(events):
-        artifacts = " ".join(path.name for path in _event_artifact_candidate_paths(event))
-        user = str(event.get("user_message") or "")
-        reply = "" if _event_discovery_only(event) else str(event.get("assistant_reply") or "")
+    for event in events:
         references = _structured_references_from_event(event) if include_structured else ()
-        reference_terms = " ".join(
-            str(value) for reference in references if reference.get("type") != "url"
-            for key, value in reference.items() if key != "type"
-        )
-        yield (
-            index + 1, user, reply, artifacts, reference_terms,
-            " ".join(_tokenize(" ".join((user, reply, artifacts)))),
-            " ".join(day.strftime("d%Y%m%d") for day in sorted(_history_dates(user + "\n" + reply))),
-            bool(references), _event_has_history_search_tool_result(event),
+        yield HistoryRow(
+            request=str(event.get("user_message") or ""),
+            reply="" if _event_discovery_only(event) else str(event.get("assistant_reply") or ""),
+            artifacts=" ".join(path.name for path in _event_artifact_candidate_paths(event)),
+            refs=" ".join(str(value) for reference in references if reference.get("type") != "url"
+                          for key, value in reference.items() if key != "type"),
+            structured=bool(references), recalled=_event_has_history_search_tool_result(event),
         )
 
 
-def _history_fts_matches(ordered, query, *, structured_limit):
-    if not ordered:
-        return [], []
-    # Normalize identifiers and preserve existing uncased-script segmentation
-    # for retrieval. The original fields supply excerpts and exact-turn reads.
-    query = normalize_search_text(query)
-    dates = _history_dates(query)
-    terms = _tokenize(_HISTORY_ISO_DATE.sub(" ", query) if dates else query)[:64]
-    date_filter = _fts_expression(day.strftime("d%Y%m%d") for day in sorted(dates))
-    subject_filter = _fts_expression(terms)
-    if not subject_filter and not date_filter:
-        return [], []
-    text_columns = "{request reply artifacts terms}"
-    subject_match = f"{text_columns} : ({subject_filter})" if subject_filter else f"dates : ({date_filter})"
-    with closing(sqlite3.connect(":memory:")) as index:
-        index.execute(
-            "CREATE VIRTUAL TABLE history_search USING fts5("
-            "request, reply, artifacts, refs, terms, dates, structured UNINDEXED, recalled UNINDEXED,"
-            "tokenize='unicode61 remove_diacritics 2')"
-        )
-        index.executemany(
-            "INSERT INTO history_search(rowid, request, reply, artifacts, refs, terms, dates, structured, recalled) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            _history_search_rows(ordered, include_structured=bool(structured_limit)),
-        )
-        exact_dates = set()
-        if date_filter and terms:
-            full_subject = _fts_expression(terms, separator=" AND ")
-            dated_subject = f"{text_columns} : ({full_subject}) AND dates : ({date_filter})"
-            exact_dates = {rowid for rowid, in index.execute(
-                "SELECT rowid FROM history_search WHERE history_search MATCH ?", (dated_subject,),
-            )}
-        direct = index.execute(
-            "SELECT rowid, bm25(history_search, 3, 1, 4, 0, 1, 0), recalled,"
-            "snippet(history_search, 1, '', '', ' … ', 36) "
-            "FROM history_search WHERE history_search MATCH ?", (subject_match,),
-        ).fetchall()
-        # FTS5's trigram tokenizer also locates a literal identifier inside a
-        # script run, e.g. 317 in 受付番号317. Main ranking remains Unicode BM25.
-        if len(terms) == 1 and len(terms[0]) >= 3 and query.strip() == terms[0]:
-            index.create_function("normalize_history_text", 1, normalize_search_text, deterministic=True)
-            index.execute("CREATE VIRTUAL TABLE history_literals USING fts5(body, tokenize='trigram')")
-            index.execute(
-                "INSERT INTO history_literals(rowid, body) "
-                "SELECT rowid, normalize_history_text(request || char(10) || reply || char(10) || artifacts) "
-                "FROM history_search"
-            )
-            seen = {row[0] for row in direct}
-            direct.extend((rowid, score, recalled, None)
-                          for rowid, score, recalled in index.execute(
-                              "SELECT history_literals.rowid, bm25(history_literals), history_search.recalled "
-                              "FROM history_literals JOIN history_search ON history_search.rowid = history_literals.rowid "
-                              "WHERE history_literals MATCH ?", (subject_filter,),
-                          ) if rowid not in seen)
-        structured = []
-        if structured_limit:
-            structured_query = f"({subject_match}) OR refs : ({subject_filter})" if terms else subject_match
-            structured = index.execute(
-                "SELECT rowid, bm25(history_search, 3, 1, 4, 6, 1, 0), recalled, NULL "
-                "FROM history_search WHERE history_search MATCH ? AND structured = 1", (structured_query,),
-            ).fetchall()
-
-    def ranked(rows):
-        # Keep relevance comparable for the existing positive integer score
-        # contract. An exact date within the full topic takes precedence.
-        rows.sort(key=lambda row: (row[0] not in exact_dates, row[1] / (4 if row[2] else 1), -row[0]))
-        return [
-            (max(2, round(-rank * 1000 / (4 if recalled else 1))), rowid - 1, excerpt)
-            for rowid, rank, recalled, excerpt in rows
-        ]
-
-    return ranked(direct), ranked(structured)[:structured_limit]
+def _history_fts_matches(ordered, query, *, structured_limit, index_key=None):
+    with history_index(index_key) as index:
+        index.update(_history_search_rows(ordered, include_structured=bool(structured_limit)))
+        return index.search(query, structured_limit=structured_limit)
 
 
 def _ranked_history_events(
@@ -956,7 +895,8 @@ def _ranked_history_events(
     return selected, fallback
 
 
-def _history_search_selection(events, *, query, limit, fallback_to_recent_on_no_match, structured_limit=0):
+def _history_search_selection(events, *, query, limit, fallback_to_recent_on_no_match, structured_limit=0,
+                              index_key=None):
     ordered = sorted(
         (dict(event) for event in events),
         key=lambda event: _parse_created_at(event.get("created_at")),
@@ -968,7 +908,8 @@ def _history_search_selection(events, *, query, limit, fallback_to_recent_on_no_
         ][:structured_limit] if structured_limit else []
         return ordered[-limit:], False, structured
 
-    ranked, structured_ranks = _history_fts_matches(ordered, query, structured_limit=structured_limit)
+    ranked, structured_ranks = _history_fts_matches(
+        ordered, query, structured_limit=structured_limit, index_key=index_key)
     structured = [
         {**ordered[index], "_history_match_score": score, "_history_context": "structured_reference"}
         for score, index, _ in structured_ranks
@@ -1222,7 +1163,7 @@ def _chat_history_search_result(
         if len(unique) != 1:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {"reason":"history_turn_not_found_or_ambiguous"}, error="The selected saved turn is not available in this history scope")
         event = next(iter(unique.values()))
-        record = _event_record(project(event),index=1)
+        [record] = _with_attachments([_event_record(project(event), index=1)], store, workspace_id=workspace_id)
         body = (record["assistant_reply"] if _event_discovery_only(event) else str(event.get("assistant_reply") or ""))
         if start > len(body):
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {"reason":"history_cursor_out_of_range"}, error="The cursor is past the end of the saved reply")
@@ -1241,6 +1182,9 @@ def _chat_history_search_result(
         selected, fallback_to_recent, structured_selected = _history_search_selection(
             events, query=query, limit=limit, fallback_to_recent_on_no_match=False,
             structured_limit=0 if extensions else min(_MAX_HISTORY_RETURN_LIMIT, max(limit, 12)),
+            # Only the search over everything keeps its index. Narrower ones are small.
+            index_key=(str(getattr(runtime, "checkpoint_path", "")), workspace_id)
+            if full_history and not extensions else None,
         )
     except sqlite3.OperationalError:
         return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
@@ -1262,6 +1206,8 @@ def _chat_history_search_result(
         _event_record(event, index=index)
         for index, event in enumerate(structured_selected, start=1)
     ]
+    latest = [] if records or structured_records or not query or extensions else _latest_turns(events, conversation_id)
+    _with_attachments([*records, *latest], store, workspace_id=workspace_id)
     return ToolResult(
         invocation_id=invocation.invocation_id,
         tool_name=invocation.tool_name,
@@ -1278,9 +1224,13 @@ def _chat_history_search_result(
             "suppress_activity": True,
             "matches": records,
             "structured_matches": structured_records,
+            **({"latest_turns": latest} if latest else {}),
             "message": (
                 f"Found {len(records)} saved conversation turn{'s' if len(records) != 1 else ''}."
                 if records
+                else f"No saved turn contains these words. latest_turns lists the newest turns of this chat, which may "
+                     "say it in other words or in a file. Read one fully with read_turn_id."
+                if latest
                 else "No saved conversation turns were found."
             ),
         },

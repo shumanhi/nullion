@@ -361,19 +361,6 @@ def _approval_marker_reply_if_actionable(
     return ORPHAN_APPROVAL_REQUEST_REPLY
 
 
-def _duckduckgo_result_url(url):
-    from urllib.parse import parse_qs
-
-    parsed = urlparse(url)
-    if parsed.hostname not in (None, "duckduckgo.com", "html.duckduckgo.com"):
-        return url
-    if parsed.path == "/y.js":
-        return ""
-    if parsed.path.rstrip("/") == "/l":
-        return parse_qs(parsed.query).get("uddg", [""])[0]
-    return url
-
-
 DDG_SEARCH_URL = "https://html.duckduckgo.com/html/"
 BING_SEARCH_URL = "https://www.bing.com/search"
 
@@ -393,6 +380,7 @@ def _ddg_html_search(query: str, limit: int) -> list[dict[str, object]]:
     from parsel import Selector
 
     from nullion.html_source_reads import visible_text_parts
+    from nullion.plugins.browser_plugin.browser_config import carried_result_url
 
     page = Selector(text=body, type="html")
     results = []
@@ -401,7 +389,7 @@ def _ddg_html_search(query: str, limit: int) -> list[dict[str, object]]:
         if anchor is None:
             continue
         try:
-            url = _duckduckgo_result_url(anchor.attrib["href"].strip())
+            url = carried_result_url(anchor.attrib["href"].strip())
         except ValueError:
             continue
         title = " ".join(" ".join(visible_text_parts(anchor)).split())

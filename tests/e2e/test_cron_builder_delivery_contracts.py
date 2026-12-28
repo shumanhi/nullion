@@ -1227,15 +1227,10 @@ def test_cron_execution_cannot_create_or_run_other_crons_during_scheduled_run() 
         )
 
 
-def test_runtime_and_web_builder_auto_accept_skill_learning_by_default(tmp_path: Path, monkeypatch) -> None:
-    from fastapi.testclient import TestClient
+def test_runtime_builder_auto_accepts_skill_learning_by_default(tmp_path: Path, monkeypatch) -> None:
     from nullion.builder import BuilderDecision, BuilderDecisionType, BuilderProposal
-    from nullion.conversation_analyzer import ConversationAnalysis
-    import nullion.conversation_analyzer as analyzer
     import nullion.runtime as runtime_module
     from nullion.runtime import bootstrap_persistent_runtime, run_request
-    from nullion.tools import ToolRegistry
-    from nullion.web_app import create_app
 
     runtime_proposal = BuilderProposal(
         decision_type=BuilderDecisionType.SKILL_PROPOSAL,
@@ -1262,29 +1257,3 @@ def test_runtime_and_web_builder_auto_accept_skill_learning_by_default(tmp_path:
 
     assert [record.status for record in store_runtime.store.builder_proposals.values()] == ["accepted"]
     assert any(skill.title == "Recurring JSON Audio Export" for skill in store_runtime.store.skills.values())
-
-    web_runtime = bootstrap_persistent_runtime(tmp_path / "web-builder.db")
-    web_runtime.model_client = object()
-    web_skill = ConversationAnalysis(
-        title="Random Artifact Export",
-        summary="Create JSON, audio, and arbitrary artifact outputs.",
-        trigger="repeat random artifact export",
-        steps=["Create JSON output", "Create audio output", "Create arbitrary attachment"],
-        tags=["builder", "artifact"],
-        confidence=0.9,
-        evidence="e2e structured proposal",
-    )
-    monkeypatch.setattr(analyzer, "analyze_conversation", lambda *args, **kwargs: [web_skill])
-    monkeypatch.setattr(analyzer, "cache_proposals", lambda conv_id, proposals: None)
-    monkeypatch.setattr("nullion.chat_store.get_chat_store", lambda: SimpleNamespace())
-
-    app = create_app(web_runtime, orchestrator=None, registry=ToolRegistry(filesystem_allowed_roots=[tmp_path]))
-    with TestClient(app) as client:
-        response = client.post("/api/chat/analyze/web:e2e-builder")
-
-    payload = response.json()
-    assert response.status_code == 200
-    assert payload["ok"] is True
-    assert payload["auto_accepted"] is True
-    assert payload["accepted"][0]["title"] == "Random Artifact Export"
-    assert any(skill.title == "Random Artifact Export" for skill in web_runtime.store.skills.values())

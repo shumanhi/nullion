@@ -12,6 +12,8 @@ from uuid import uuid4
 
 import httpx
 
+from nullion.chat_row_encryption import decrypt_chat_row
+
 
 def run(base_url: str, db_path: Path, document_prompt: str = 'For sf trip, do u have the pdf?') -> dict:
     if os.environ.get('NULLION_LIVE_STAGE_E2E') != '1':
@@ -41,7 +43,7 @@ def run(base_url: str, db_path: Path, document_prompt: str = 'For sf trip, do u 
                 with sqlite3.connect(db_path.resolve().as_uri()+'?mode=ro',uri=True) as conn:
                     saved=conn.execute("SELECT payload FROM conversation_events WHERE json_extract(payload,'$.event_type')='conversation.chat_turn' AND json_extract(payload,'$.turn_id')=?",(turn_id,)).fetchone()
                 if saved:
-                    event=json.loads(saved[0])
+                    event=json.loads(decrypt_chat_row(db_path,saved[0]))
                     discovered=[path for result in event.get('tool_results',[])
                         if result.get('tool_name')=='file_search' and result.get('status')=='completed'
                         for path in result.get('output',{}).get('matches',[]) if isinstance(path,str) and Path(path).suffix.lower()=='.pdf']
@@ -76,7 +78,7 @@ def run(base_url: str, db_path: Path, document_prompt: str = 'For sf trip, do u 
             placeholders=','.join('?' for _ in expected)
             rows=conn.execute(f"SELECT payload FROM conversation_events WHERE json_extract(payload,'$.event_type')='conversation.chat_turn' AND json_extract(payload,'$.turn_id') IN ({placeholders})",list(expected))
             for raw, in rows:
-                event=json.loads(raw);row=expected.pop(event['turn_id'])
+                event=json.loads(decrypt_chat_row(db_path,raw));row=expected.pop(event['turn_id'])
                 row['tools']=[{'name':r['tool_name'],'status':r['status']} for r in event.get('tool_results',[])]
                 if row.get('kind')=='document_recall':
                     assert row.get('files'),row

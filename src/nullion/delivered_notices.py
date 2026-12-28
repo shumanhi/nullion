@@ -83,6 +83,7 @@ def _scheduled_results(runtime, conversation_id, known_turns, cutoff):
     path = Path(getattr(runtime, "checkpoint_path", None) or "")
     if path.suffix.lower() not in {".db", ".sqlite", ".sqlite3"} or not path.exists():
         return
+    from nullion.chat_row_encryption import read_chat_rows
     from nullion.sqlite_connections import sqlite_connection
 
     with sqlite_connection(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1) as db:
@@ -94,8 +95,7 @@ def _scheduled_results(runtime, conversation_id, known_turns, cutoff):
                  AND json_extract(payload,'$.source')='cron'
                ORDER BY json_extract(payload,'$.created_at') DESC LIMIT ?""",
             (conversation_id, cutoff.isoformat(), _MAX_NOTICES + len(known_turns))).fetchall()
-    for (raw,) in rows:
-        event = json.loads(raw)
+    for event in read_chat_rows(path, (raw for (raw,) in rows)):
         if event.get("turn_id") not in known_turns:
             yield {"kind": "cron", "id": event.get("cron_id"), "name": event.get("cron_name"),
                    "at": _time(event.get("created_at")), "text": str(event.get("assistant_reply") or "")}

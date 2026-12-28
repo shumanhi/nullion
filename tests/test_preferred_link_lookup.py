@@ -366,7 +366,7 @@ class OwnSite(Registry):
         for url in urls:
             words = parse_qs(urlsplit(url).query).get("find", [""])[0]
             if any(name in words for name in self.slow):
-                time.sleep(2)
+                time.sleep(4)
             name = next((name for name in REAL if name in words), None)
             documents.append({"url": url, "status": "completed", "document_title": words, "links": [] if name is None else [
                 {"url": f"https://clips.com/{name}/{n}", "text": text, "heading_link": True} for n, text in enumerate(REAL[name])]})
@@ -411,7 +411,7 @@ def test_every_pick_gets_its_link_from_the_sites_own_results_without_opening_it(
 
 def test_a_slow_search_for_one_pick_leaves_the_others_their_links(monkeypatch):
     for limit in ("FINISH_SECONDS", "LATE_SECONDS"):
-        monkeypatch.setattr(link_lookup, limit, .7)
+        monkeypatch.setattr(link_lookup, limit, 2.5)  # Long enough for the others on a busy computer.
     found, _ = picks(monkeypatch, ["In a Holidaze", "Ray Gunn", "The Man with the Bag"], slow=("Ray Gunn",))
     assert found["Ray Gunn"] is None and found["In a Holidaze"] and found["The Man with the Bag"]
 

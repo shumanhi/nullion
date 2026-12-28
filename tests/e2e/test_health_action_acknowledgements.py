@@ -165,8 +165,9 @@ def test_web_repair_request_does_not_resolve_alert_and_cannot_be_enabled_by_pros
         status = client.get('/api/status?full=1').json()
         indexed = {item['action_id']: item for item in status['doctor_actions']}
         assert 'valid' in indexed, {'visible': indexed, 'stored': runtime.store.get_doctor_action('valid'), 'status_keys': list(status)}
-        assert indexed['valid']['can_try_fix'] is True
-        assert indexed['prose']['can_try_fix'] is False
+        offered = {name: [choice['command'] for choice in indexed[name]['notice']['choices']] for name in ('valid', 'prose')}
+        assert 'doctor:restart_bot' in offered['valid']
+        assert not {'repair', 'doctor:restart_bot', 'doctor:reconnect_telegram'} & set(offered['prose'])
         denied = client.post('/api/doctor/prose/repair')
         assert denied.status_code == 409
         assert requests == []
@@ -210,12 +211,12 @@ def test_web_ui_resolution_notice_keeps_doctor_context(tmp_path, monkeypatch):
             page.evaluate('refreshDashboard()')
             page.locator('#attention-chip').click()
             expect(page.locator('#attention-body .control-card')).to_have_count(1)
-            page.locator('#attention-body button', has_text='Mark resolved').click()
-            expect(page.locator('#messages')).to_contain_text('Doctor alert marked as resolved.')
-            expect(page.locator('#messages')).to_contain_text('does not verify a repair')
+            page.locator('#attention-body button', has_text='Close this notice').click()
+            expect(page.locator('#messages')).to_contain_text('Doctor alert dismissed.')
+            expect(page.locator('#messages')).to_contain_text('has not been marked as fixed')
             expect(page.locator('#messages')).not_to_contain_text('Action completed.')
             expect(page.locator('#attention-body .control-card')).to_have_count(0)
-            assert runtime.store.get_doctor_action('alert-1')['status'] == 'completed'
+            assert runtime.store.get_doctor_action('alert-1')['status'] == 'cancelled'
             assert not errors
         finally:
             browser.close()
@@ -380,7 +381,8 @@ async def test_model_warning_and_new_client_recovery_survive_sqlite(tmp_path, mo
     from nullion.health_probes import recorded_model_error_details
     from nullion.model_clients import OpenAIChatCompletionsModelClient
     from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.telegram_app import ChatOperatorService, _doctor_title_text
+    from nullion.telegram_app import ChatOperatorService
+    from nullion.doctor_notices import doctor_notice
     from nullion.health_monitor import HealthMonitor
 
     path = tmp_path / "runtime.db"
@@ -415,7 +417,9 @@ async def test_model_warning_and_new_client_recovery_survive_sqlite(tmp_path, mo
         assert recorded_model_error_details(record)["category"] == category
         assert "private-data" not in repr(record)
         assert category in _model_issue_reply_for_doctor_record(record).lower()
-        assert category in _doctor_title_text(record).lower()
+    notice = doctor_notice(alert)
+    assert {"quota": "allowance", "auth": "sign in"}[category] in notice.title and notice.needs_you
+    assert "private-data" not in repr(notice)
     seed(runtime, "old-format", code="review_doctor_route")
     legacy = runtime.store.get_doctor_action("old-format")
     legacy["reason"] = "source=telegram_chat;detail=Codex Responses request failed: token_invalidated"

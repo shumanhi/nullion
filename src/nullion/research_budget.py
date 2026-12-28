@@ -25,7 +25,11 @@ _FOCUSED_NATIVE_CALLS = 12
 _FOCUSED_MODEL_CALLS = 8
 _BROWSER_FORM_TOOLS = frozenset({'browser_select_combobox', 'browser_click_id', 'browser_type_id'})
 _PAUSE_REASONS = frozenset({'model_call_limit', 'native_call_limit'})
+# With one of these, the next call is the answer.
+_ANSWER_ONLY_REASONS = frozenset({'focused_limit', 'retained_inspection_limit', 'verified_public_outcomes',
+                                  'scope_selection_stalled', 'code_mode_stopped', 'proof_refused'})
 QUESTION_LIMIT = 'question_limit'
+JOB_TOKEN_LIMIT = 'job_token_limit'
 # Previously saved checkpoints can carry a deadline-only writing phase.
 _LEGACY_DEADLINES = {1, 2}
 _APPROVED_LIMIT_KEYS = ('native_calls', 'model_calls')
@@ -41,6 +45,10 @@ STAGE_LIMITS = {'planning': (15, 15_000), 'reading': (40, None), 'review': (15, 
 # Model calls made inside a browser tool are recorded as their own stage and left out of
 # these limits. The tool has its own for steps and time.
 QUESTION_LIMITS = {'calls': 22, 'tokens': 700_000, 'seconds': 300}
+# A request that reaches a limit goes on by itself while it still gets somewhere. Each addition is half of
+# its allowance, and MOST_ALLOWANCE times the allowance is the end.
+_ADDITION = .5
+MOST_ALLOWANCE = 2
 _MODEL_STAGES = frozenset({'planning', 'review', 'writing'})
 BROWSER_MODEL = 'browser_model'
 _ANSWERS_PAST_LIMIT = 2
@@ -49,6 +57,8 @@ _ANSWERS_PAST_LIMIT = 2
 _ALERT_STEPS_AFTER_READING = 3
 # A scheduled job may look things up as often as it may take steps before Doctor asks.
 _JOB_READS = 128
+# Model tokens one portion of a scheduled job may use. NULLION_JOB_TOKENS sets another number.
+_JOB_TOKENS = 1_500_000
 # A scheduled alert is only settled once every relevant message was read. It gets the
 # reads of Extended research. Its model calls stay those of the chosen effort.
 _ALERT_READ_SCALE = _EFFORT['extended']
@@ -62,7 +72,7 @@ _RESEARCH_USAGE_COUNTERS = frozenset({
     'research_second_round_ms', 'research_second_round_step',
     'research_tantivy_queries', 'research_native_calls', 'research_model_calls', 'research_writing_calls', 'research_cache_hits',
     'research_writing_phase', 'research_effort_scale', 'research_elapsed_ms', 'research_writing_elapsed_ms',
-    'research_model_latency_high_water_ms', 'research_focused', 'research_control_recovery',
+    'research_model_latency_high_water_ms', 'research_focused', 'research_control_recovery', 'research_additions',
     *(f'research_continued_from_{key}' for key in QUESTION_LIMITS),
     *(f'research_spent_{key}' for key in QUESTION_LIMITS),
 })
@@ -74,6 +84,10 @@ def _number(name, default):
         return max(1., value) if math.isfinite(value) else float(default)
     except (TypeError, ValueError):
         return float(default)
+
+
+def _writing_calls():
+    return int(_number('NULLION_RESEARCH_WRITING_CALLS', 8))
 
 
 def is_research_tool(spec, arguments=None, result=None):
@@ -140,7 +154,18 @@ class ResearchBudget:
     scheduled: bool = False
     # A scheduled job that only reports verified matches.
     scheduled_alert: bool = False
+    # The research model calls that this scheduled job was given for itself.
+    job_model_calls: int | None = None
     spent: dict = field(default_factory=lambda: dict.fromkeys(QUESTION_LIMITS, 0))
+    # How often the allowance was raised, and what the request had achieved by then.
+    additions: int = 0
+    progress_at_addition: int = 0
+    new_results: int = 0
+    closed_goals: int = 0
+    seen_words: set = field(default_factory=set, repr=False)
+    done_actions: set = field(default_factory=set, repr=False)
+    # The steps this turn may take at all.
+    most_steps: int | None = None
     answers_past_limit: int = 0
     finishing: bool = False
     lock: object = field(default_factory=threading.RLock, repr=False)
@@ -219,7 +244,54 @@ class ResearchBudget:
             self.started = time.monotonic()
 
     def limits(self):
+        portion = self.portion()
+        return {key: limit + int(portion[key] * _ADDITION * self.additions)
+                for key, limit in self._granted_limits().items()}
+
+    def _granted_limits(self):
         return dict(self.approved_limits) if self.approved_limits else self.portion()
+
+    def note_result(self, spec, invocation, result, *, source):
+        """Count what brought the request further: a read with new text, whatever it read, or an action not done before."""
+        if result.status != 'completed' or (result.response_requirements or {}).get('_native_reused_observation'):
+            return
+        if source or spec.side_effect_class.value == 'read':
+            if spec.code_mode_allowed is False:
+                return  # Nullion's own controls, such as choosing tools, read nothing for the request.
+            from nullion.retained_work_context import words
+
+            # The same page read again differs in a time or an id. That is not new.
+            found = words(result.output)
+            self.new_results += len(found - self.seen_words) > len(found) // 10
+            self.seen_words |= found
+        else:
+            action = (spec.name, json.dumps(invocation.arguments, sort_keys=True, default=str))
+            self.new_results += action not in self.done_actions
+            self.done_actions.add(action)
+
+    def _add_allowance(self):
+        """Raise the limits once more, if the request got somewhere since the last time."""
+        progress = self.new_results + self.closed_goals
+        if (self.writing_started is not None or progress <= self.progress_at_addition
+                or 1 + _ADDITION * (self.additions + 1) > MOST_ALLOWANCE):
+            return False
+        self.additions += 1
+        if self.most_steps and self.limits()['model_calls'] + _writing_calls() > self.most_steps:
+            self.additions -= 1  # The turn would end on its steps, without room for the answer.
+            return False
+        self.progress_at_addition = progress
+        return True
+
+    def _past(self, reached):
+        """Whether a limit is reached and the request does not go on by itself."""
+        with self.lock:
+            while reached():
+                if not self._add_allowance():
+                    return True
+            return False
+
+    def past_reads(self, units=1):
+        return self._past(lambda: self.native_calls + units > self.limits()['native_calls'])
 
     def portion(self):
         """The research calls one portion of this request may use."""
@@ -233,6 +305,8 @@ class ResearchBudget:
             native_calls = max(native_calls, int(_number('NULLION_RESEARCH_TOOL_CALLS', 48) * _ALERT_READ_SCALE))
         if self.scheduled and 'NULLION_RESEARCH_TOOL_CALLS' not in os.environ:
             native_calls = max(native_calls, _JOB_READS)
+        if self.scheduled and self.job_model_calls:
+            model_calls = self.job_model_calls
         return {'native_calls': native_calls, 'model_calls': model_calls}
 
     def record_stage(self, stage, seconds, tokens=0):
@@ -244,15 +318,29 @@ class ResearchBudget:
                     self.spent[key] += amount
 
     def question_limits(self):
-        scale = _EFFORT.get(self.effort, 1)
+        scale = _EFFORT.get(self.effort, 1) * (1 + _ADDITION * self.additions)
         if self.continued_from:
             return {key: self.continued_from[key] + limit * scale for key, limit in QUESTION_LIMITS.items()}
         approved = self.approved_limits.get('model_calls', 0) / _number('NULLION_RESEARCH_MODEL_CALLS', 16)
-        scale = max(scale, approved)
+        scale = max(scale, approved * (1 + _ADDITION * self.additions))
         return {key: limit * scale for key, limit in QUESTION_LIMITS.items()}
 
+    def past_job_tokens(self):
+        """Whether a scheduled job used up its tokens. After a Continue the next portion starts at what it had used."""
+        return self.scheduled and self._past(
+            lambda: self.spent['tokens'] - self.continued_from.get('tokens', 0)
+            >= _number('NULLION_JOB_TOKENS', _JOB_TOKENS) * (1 + _ADDITION * self.additions))
+
+    def job_portion(self):
+        """What one more portion adds to a scheduled job, and the limit that ended it. No reason if it stayed within all."""
+        if not self.scheduled or not self.active:
+            return None
+        reached = self.reason in {*_PAUSE_REASONS, 'focused_limit', JOB_TOKEN_LIMIT}
+        return {'reason': self.reason if reached else None, 'limits': self.limits(), 'portion': self.portion()}
+
     def past_question_limit(self):
-        return not self.scheduled and any(self.spent[key] >= limit for key, limit in self.question_limits().items())
+        return not self.scheduled and self._past(
+            lambda: any(self.spent[key] >= limit for key, limit in self.question_limits().items()))
 
     def stage_usage(self):
         """Time and tokens by stage. Parallel work counts once, and the rest is between stages."""
@@ -301,12 +389,14 @@ class ResearchBudget:
             if self.past_question_limit():
                 self.activate()
                 self.finish_research(QUESTION_LIMIT)
+            if self.past_job_tokens():
+                self.activate()
+                self.finish_research(JOB_TOKEN_LIMIT)
             if not self.active:
                 return False
-            limits = self.limits()
-            if self.native_calls >= limits['native_calls']:
+            if self.past_reads():
                 self.finish_research('native_call_limit')
-            elif self.model_calls + int(reserve_answer) >= limits['model_calls']:
+            elif self._past(lambda: self.model_calls + int(reserve_answer) >= self.limits()['model_calls']):
                 self.finish_research('model_call_limit')
             return self.writing_started is not None
 
@@ -316,9 +406,22 @@ class ResearchBudget:
                 self.second_round_started = time.monotonic()
             self.second_round_step = max(self.second_round_step, step)
 
+    def read_again(self, *, visit=False):
+        """Open reading once more after the planned pages, for what they left open.
+
+        A visit to a website can take longer than the whole round, so the time of the round starts when it is back.
+        """
+        with self.lock:
+            self.writing_started = self.reason = None
+            self.continue_second_round(ROUND_LOOKED_UP)
+            if visit:
+                self.second_round_started = None
+
     def second_round_remaining(self):
         if self.second_round_started is None:
-            return None
+            if not self.second_round_step:
+                return None
+            self.continue_second_round(self.second_round_step)
         return max(0., SECOND_ROUND_SECONDS - (time.monotonic() - self.second_round_started))
 
     def second_round_over(self):
@@ -338,12 +441,27 @@ class ResearchBudget:
 
     def exhausted_writer(self):
         return self.writing() and (self.answers_past_limit >= _ANSWERS_PAST_LIMIT
-                                   if self.past_question_limit() and not self.finishing else self.writing_calls >= int(_number('NULLION_RESEARCH_WRITING_CALLS', 8))
+                                   if self.past_question_limit() and not self.finishing else self.writing_calls >= _writing_calls()
                                    or self.writing_remaining() <= 0)
 
     def job_reading_closed(self):
-        """Whether a scheduled job has no lookups left. Its next step is the answer, from all that it read."""
-        return self.scheduled and self.reason in {'native_call_limit', 'focused_limit'}
+        """Whether a scheduled job has no lookups or tokens left. Its next step is the answer, from all that it read."""
+        return self.scheduled and self.reason in {'native_call_limit', 'focused_limit', JOB_TOKEN_LIMIT}
+
+    def answer_only(self, *, ahead=0):
+        """Whether a step of this phase gets no tools besides its answer, because looking and reading have ended.
+
+        `ahead` counts the step that is being prepared, before its call is counted.
+        """
+        return (self.job_reading_closed() or self.reason in _ANSWER_ONLY_REASONS
+                or self.scheduled_alert and self.reason in _PAUSE_REASONS
+                and self.writing_calls + ahead > _ALERT_STEPS_AFTER_READING)
+
+    def job_can_open_nothing(self):
+        """Whether the next step of a scheduled job has to work from what stands in front of it."""
+        return self.scheduled and self.writing(reserve_answer=True) and (
+            self.answer_only(ahead=1)
+            or self.discretionary_writing_seconds(self.writing_remaining(), None, next_attempt=True) is None)
 
     def job_writes_from_mail(self):
         """Whether this step of a scheduled job works on what was read, because its reading has closed."""
@@ -359,7 +477,7 @@ class ResearchBudget:
         return min(writing_window * .75, float(attempt_timeout or writing_window), reserve)
 
     def discretionary_writing_seconds(self, remaining, attempt_timeout, *, next_attempt=False, required_action=False):
-        if self.writing_calls + int(next_attempt) >= int(_number('NULLION_RESEARCH_WRITING_CALLS', 8)):
+        if self.writing_calls + int(next_attempt) >= _writing_calls():
             return None
         delivery_reserve = min(_DELIVERY_RESERVE_SECONDS, remaining / 4)
         available = remaining - self.answer_seconds(attempt_timeout) - delivery_reserve
@@ -386,7 +504,8 @@ class ResearchBudget:
                              'step results. A completed step counts even if its goal was never recorded.')
             if self.job_reading_closed():
                 guidance += (' This job reached its reading limit. Report every finding from all that was read, one line for'
-                             ' each with its proof, not only a status. Then say in one line what was not read or checked.')
+                             ' each with its proof, not only a status. State each finding once, with no paragraph that'
+                             ' sums them up. Say in one short sentence what was not read or checked.')
             if self.reason == QUESTION_LIMIT:
                 guidance += (' This request reached its limit. If anything it asked for is missing, say plainly that you'
                              ' stopped early and what is missing, so the person can decide whether to go on.')
@@ -407,12 +526,16 @@ class ResearchBudget:
                              ' could materially change the answer. Reuse captured passages and link receipts.'
                              ' If independent evidence is thin, report what remains uncertain without another'
                              ' round of broad searches.')
+        if (writing or phase == 'final_answer') and self.scheduled_alert:
+            guidance += (' Open the message with what was found. Leave out how it was checked and compared with '
+                         'earlier messages. Still say in one line what could not be read or checked.')
         # Text that differs in every call stops the provider from reusing all that follows it.
         # The runtime counts calls and enforces the limits itself.
         return ('\n\nRuntime research state (authoritative): ' + json.dumps({
             'phase': 'writing' if writing else 'research', 'effort': self.effort,
             **({'remaining_writing_seconds': round(self.writing_remaining(), 1)} if writing else {}),
-            'limits': self.limits(), 'required_questions': list(self.questions), 'reason': self.reason,
+            # An addition would change this text, and the provider would read everything after it anew.
+            'limits': self._granted_limits(), 'required_questions': list(self.questions), 'reason': self.reason,
             'unattempted_required_source_tools': sorted(self.required_sources - self.attempted_sources)}) + '\n' + guidance)
 
     def usage(self):
@@ -424,14 +547,15 @@ class ResearchBudget:
                 'research_writing_phase': int(self.writing()), 'research_effort_scale': _EFFORT.get(self.effort, 1),
                 'research_focused': int(self.effort == 'focused'),
                 'research_control_recovery': int(self.control_recovery),
+                'research_additions': self.additions,
                 **{f'research_continued_from_{key}': int(value) for key, value in self.continued_from.items()},
                 'research_elapsed_ms': int(((self.writing_started or time.monotonic())-self.started)*1000),
                 'research_writing_elapsed_ms': int((time.monotonic()-self.writing_started)*1000) if self.writing_started else 0,
                 'research_model_latency_high_water_ms': round(self.model_latency_high_water * 1000),
                 **{f'research_spent_{key}': int(value) for key, value in self.spent.items()},
-                **({'research_second_round_ms': max(1, int((time.monotonic() - self.second_round_started) * 1000)),
-                    'research_second_round_step': self.second_round_step}
+                **({'research_second_round_ms': max(1, int((time.monotonic() - self.second_round_started) * 1000))}
                    if self.second_round_started is not None else {}),
+                **({'research_second_round_step': self.second_round_step} if self.second_round_step else {}),
                 **{f'research_approved_{key}': value for key, value in self.approved_limits.items()}}
 
     def restore(self, usage):
@@ -443,6 +567,7 @@ class ResearchBudget:
         self.effort = ('focused' if usage.get('research_focused') == 1 else next(
             (key for key, scale in _EFFORT.items() if scale == usage['research_effort_scale']), 'standard'))
         self.approved_limits = approved_limits_from_usage(usage)
+        self.additions = max(0, int(usage.get('research_additions', 0)))
         started = {key: usage.get(f'research_continued_from_{key}') for key in QUESTION_LIMITS}
         self.continued_from = started if all(type(value) is int for value in started.values()) else {}
         self.model_latency_high_water = max(0, int(usage.get('research_model_latency_high_water_ms', 0))) / 1000
@@ -451,7 +576,7 @@ class ResearchBudget:
         self.spent = {key: max(0, int(usage.get(f'research_spent_{key}', 0))) for key in QUESTION_LIMITS}
         if second_round := max(0, int(usage.get('research_second_round_ms', 0))):
             self.second_round_started = time.monotonic() - second_round / 1000
-            self.second_round_step = max(0, int(usage.get('research_second_round_step', 0)))
+        self.second_round_step = max(0, int(usage.get('research_second_round_step', 0)))
         elapsed = max(0, int(usage.get('research_elapsed_ms', 0)))/1000
         if usage.get('research_writing_phase'):
             self.writing_started = time.monotonic()-max(0, int(usage.get('research_writing_elapsed_ms', 0)))/1000
@@ -579,6 +704,7 @@ def approved_research_usage(usage, pause, portions):
     spent = without_legacy_research_deadline(usage)
     return {**spent, **{f'research_approved_{key}': limits[key] + portion[key] * portions for key in _APPROVED_LIMIT_KEYS},
             **{f'research_continued_from_{key}': spent.get(f'research_spent_{key}', 0) for key in QUESTION_LIMITS},
+            'research_additions': 0,  # The limits it starts from include them.
             'research_writing_phase': 0, 'research_writing_elapsed_ms': 0, 'research_writing_calls': 0,
             'research_second_round_ms': 0, 'research_second_round_step': 0}
 
@@ -618,6 +744,20 @@ def current_budget():
 
 # A tool with a time limit runs in its own thread, without the request's budget. It may only add its cost there.
 _counted_in = ContextVar('nullion_browser_calls_counted_in', default=None)
+
+
+# Lookups that wait together are counted in the order the model asked for them. Set once this one was counted.
+_when_counted = ContextVar('nullion_when_counted', default=None)
+
+
+def dispatch_and_tell_when_counted(counted, dispatch, *arguments):
+    """Run a lookup and set the event `counted` once its cost is known, or once it ended without one."""
+    token = _when_counted.set(counted)
+    try:
+        return dispatch(*arguments)
+    finally:
+        _when_counted.reset(token)
+        counted.set()
 
 
 @contextmanager
@@ -692,6 +832,10 @@ def prepare_model(state):
     decision = getattr(registry, 'turn_tool_scope_decision', None)
     budget.configure(registry, decision)
     checkpoint = state.get('workflow_checkpoint')
+    budget.most_steps = state.get('max_iterations')
+    if checkpoint is not None:
+        budget.closed_goals = max(budget.closed_goals, sum(
+            row['status'] == 'verified' for row in checkpoint.outcomes.values()))
     if (getattr(decision, 'evidence_policy', None) == 'retained'
             and (state.get('tool_flow_context') or {}).get('related_observation_scope_deferred')
             and checkpoint is not None and any(row['required'] and row['status'] == 'pending'
@@ -718,6 +862,7 @@ def prepare_model(state):
     budget.scheduled = bool(flow_context.get('scheduled_task_run'))
     budget.scheduled_alert = (budget.scheduled
                               and flow_context.get('scheduled_alert_delivery_mode') == 'verified_matches_only')
+    budget.job_model_calls = flow_context.get('scheduled_research_model_calls') if budget.scheduled else None
     budget.writing()
     state.setdefault('work_usage', {}).update(budget.usage())
     return budget if budget.active else None
@@ -748,14 +893,7 @@ def prepare_model_request(kwargs, budget=None, *, production=False, protect_answ
                 # Closing focused discovery normally frees the next call
                 # for the answer. Outstanding deliverables and effects still
                 # need the ordinary writing phase with local tools available.
-                alert_reading_done = (budget.scheduled_alert and budget.reason in _PAUSE_REASONS
-                                      and budget.writing_calls > _ALERT_STEPS_AFTER_READING)
-                if (force_answer or discretionary is None
-                        or ((budget.job_reading_closed() or alert_reading_done) and not required_action)
-                        or (budget.reason in {'focused_limit', 'retained_inspection_limit',
-                                              'verified_public_outcomes', 'scope_selection_stalled',
-                                              'code_mode_stopped', 'proof_refused'}
-                            and not required_action)):
+                if force_answer or discretionary is None or budget.answer_only() and not required_action:
                     phase = 'final_answer'
                     remaining -= min(_DELIVERY_RESERVE_SECONDS, remaining / 4)
                     definitions = []
@@ -781,6 +919,14 @@ def _cache_key(spec, invocation):
 
 def before_tool(spec, invocation):
     """Return a cached/denied receipt or admit exactly one native operation."""
+    try:
+        return _count_tool(spec, invocation)
+    finally:
+        if (counted := _when_counted.get()) is not None:
+            counted.set()
+
+
+def _count_tool(spec, invocation):
     budget = current_budget()
     if budget is None:
         return None
@@ -816,6 +962,7 @@ def before_tool(spec, invocation):
             # cursor and accepts it once. Keep discovery closed and count that read.
             scheduled_page = (invocation.flow_context or {}).get('_scheduled_alert_read_existing_permissions_only') is True
             if not scheduled_page:
+                budget.past_reads(units)  # Raises the allowance first, where the request still gets somewhere.
                 outstanding = budget.source_reservation(spec.name)
                 priority_read = spec.name in budget.required_sources and spec.name not in budget.completed_sources
                 if entries and getattr(spec, 'reads_part_of_batch', False) and not budget.writing():
@@ -830,7 +977,7 @@ def before_tool(spec, invocation):
                         'reason': 'research_reserved_for_required_sources', 'executed': False,
                         'unattempted_required_source_tools': outstanding},
                         error='The remaining research allowance is reserved for required source tools that have not run.')
-                if budget.native_calls + units > budget.limits()['native_calls']:
+                if budget.past_reads(units):
                     budget.finish_research('native_call_limit')
                 if budget.writing():
                     return ToolResult(invocation.invocation_id, spec.name, 'failed', {
@@ -864,6 +1011,11 @@ def after_tool(spec, invocation, result):
         if result.status == 'failed' and output.get('executed') is False:
             # A refused group read nothing. It counts as one call, so that repeats still end.
             budget.native_calls -= charged - 1
+        else:
+            # A search engine's check shows no source, and links behind it stay closed. Other pages take their place.
+            rows = output.get('pages') if isinstance(output.get('pages'), list) else ()
+            checked = sum(isinstance(row, dict) and row.get('failure_reason') == 'search_check' for row in rows)
+            budget.native_calls -= max(0, min(checked, charged - 1))
         if invocation.read_batch_reuse is not None:
             # A candidate only becomes a hit when the adapter actually used it.
             if (result.response_requirements or {}).get('_native_reused_observation'):
@@ -898,7 +1050,9 @@ def after_tool(spec, invocation, result):
                 if budget.local_operations:
                     budget.paused_at = time.monotonic()
         budget.remember_followup_metadata(spec, invocation.principal_id, result)
-        if result.status == 'completed' and is_research_tool(spec, invocation.arguments, result):
+        source = is_research_tool(spec, invocation.arguments, result)
+        budget.note_result(spec, invocation, result, source=source)
+        if result.status == 'completed' and source:
             if spec.name in budget.conditional_sources:
                 result.response_requirements = {**(result.response_requirements or {}),
                                                 '_native_research_observation': True}
@@ -934,6 +1088,10 @@ class _FixedResearchScope:
             if getattr(self._delegate, 'scheduled_task_execution_registry', False):
                 from nullion.scheduled_artifact_contract import deliverables_schema
                 schema['properties']['artifact_deliverables'] = deliverables_schema()
+                from nullion.nothing_new import add_field, is_offered
+
+                if is_offered(self._delegate):
+                    add_field(schema['properties']['outcome_updates'])
             available = sorted(spec.name for spec in _specs(self._delegate))
             for key in ('tool_names', 'required_tool_names'):
                 schema['properties'][key]['items'] = {'type':'string', 'enum':available}
@@ -1050,13 +1208,17 @@ _MODEL_SLOW_WAIT_NOTICE_SECONDS = 10
 
 
 def call_model(create, kwargs, *, cancellation_checker=None, production=False, time_limit=None, on_slow_wait=None):
-    """Bound active research even when a provider ignores its timeout option."""
+    """Stop waiting as soon as the request is cancelled, or at the deadline of active research.
+
+    A provider may ignore its timeout option. A cancelled call can end later on its own, but nobody waits for it.
+    """
     budget = current_budget()
     active_budget = budget if budget is not None and budget.active else None
-    if active_budget is None and time_limit is None:
+    bounded = active_budget is not None or time_limit is not None
+    if not bounded and not callable(cancellation_checker):
         return create(**kwargs)
     remaining = active_budget.writing_remaining() if active_budget is not None else None
-    timeout = kwargs.get('timeout')
+    timeout = kwargs.get('timeout') if bounded else math.inf
     if timeout is None and time_limit is None:
         from nullion.agent_turn.limits import _agent_model_timeout_seconds
         timeout = _agent_model_timeout_seconds(budget.model_effort if budget is not None else None)
@@ -1065,8 +1227,16 @@ def call_model(create, kwargs, *, cancellation_checker=None, production=False, t
         limit = min(limit, remaining)
     deadline = max(.001, limit)
     started = time.monotonic()
-    done, values = threading.Event(), []
+    done, values, left = threading.Event(), [], threading.Event()
     context = copy_context()
+    if callable(emit := kwargs.get('text_delta_callback')):
+        def emit_while_awaited(delta):
+            # A call that nobody waits for anymore must not go on writing into the chat.
+            if not left.is_set() and not (callable(cancellation_checker) and cancellation_checker()):
+                emit(delta)
+
+        kwargs = {**kwargs, 'text_delta_callback': emit_while_awaited}
+
     def run():
         try:
             values.append((True, context.run(create, **kwargs)))
@@ -1079,11 +1249,13 @@ def call_model(create, kwargs, *, cancellation_checker=None, production=False, t
     while not done.wait(min(.05, max(.001, end-time.monotonic()))):
         if callable(cancellation_checker) and cancellation_checker():
             from concurrent.futures import CancelledError
+            left.set()
             raise CancelledError('request_cancelled')
         now = time.monotonic()
         if now >= end:
+            left.set()
             raise ModelAttemptDeadlineExceeded(deadline)
-        if on_slow_wait is not None and now - started >= _MODEL_SLOW_WAIT_NOTICE_SECONDS:
+        if bounded and on_slow_wait is not None and now - started >= _MODEL_SLOW_WAIT_NOTICE_SECONDS:
             notify, on_slow_wait = on_slow_wait, None
             notify()
     success, value = values[0]

@@ -95,7 +95,8 @@ def test_changed_memory_snapshot_has_bounded_pre_model_latency_and_owner_isolati
     assert wait_runtime_receipts(runtime, timeout=5)
     saved = persistence.load_runtime_store(runtime.checkpoint_path)
     assert saved.list_recent_conversation_events(cid, event_type="conversation.chat_turn")
-    assert saved.list_recent_conversation_events(cid, event_type="conversation.latency_timing")
+    from nullion.saved_history import recent_timings
+    assert any(row["conversation_id"] == cid for row in recent_timings(saved, "conversation.latency_timing", 50))
     record_property(surface+'_startup_mean_seconds',sum(samples)/len(samples))
     record_property(surface+'_startup_max_seconds',max(samples))
 
@@ -117,7 +118,8 @@ def test_background_learning_never_serializes_chat_history(tmp_path, monkeypatch
     class Provider:
         def create(self, **kwargs):
             entry = dict(kind="preference", key="tone", value="Utiliser un ton formel.",
-                         confidence=.99, content_type="durable_memory")
+                         confidence=.99, content_type="durable_memory", applies_to="later_requests",
+                         source_quote="Utiliser un ton formel.")
             return {"content": [{"type": "text", "text": json.dumps({"entries": [entry]})}]}
 
     for step in ("記事を読む", "確認する", "確認する"):

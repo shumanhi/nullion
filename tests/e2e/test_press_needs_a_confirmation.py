@@ -63,6 +63,25 @@ def pressed(html, *, path="/item", enter=False, allowed=None, script=None, **opt
     # One press, with everything already stored on the site.
     ('<button id="x">Buy now with 1-Click</button>', "/item"), ('<button id="x">Jetzt kaufen</button>', "/item"),
     ('<button id="x">受け取りを確認する</button>', "/item"), ('<button id="x">解約する</button>', "/item"),
+    # A form that only looks like a search, and a book that is no title in a library.
+    ('<form><input name="email"><button id="x">Submit</button></form>', "/item"),
+    ('<form><input name="q"><button id="x">Submit order</button></form>', "/item"),
+    ('<form><input name="q"><input type="hidden" name="item"><button id="x">Submit</button></form>', "/item"),
+    ('<form method="post"><input name="q"><button id="x">Submit</button></form>', "/item"),
+    ('<form>$5<input name="q"><button id="x">Submit</button></form>', "/item"),
+    ('<form><input name="q"><button id="x">Submit</button></form>', "/checkout"),
+    ('<form action="/unsubscribe"><input name="q"><button id="x">Submit</button></form>', "/item"),
+    ('<form><input name="q"><button id="x" formaction="/unsubscribe">Submit</button></form>', "/item"),
+    ('<form action="javascript:sent.push(1)"><input name="q"><button id="x">Submit</button></form>', "/item"),
+    ('<form><input name="q"><button id="x">Submit ყიდვა</button></form>', "/item"),
+    ('<form action="/order/confirm"><input type="search"><button id="x">Submit</button></form>', "/item"),
+    ('<form><input name="query"><button id="x">Submit</button></form>', "/item"),
+    ('<form><input name="q"><button id="x">Send</button></form>', "/item"),
+    ('<form><input name="q" placeholder="Your message"><button id="x">Submit</button></form>', "/item"),
+    ('<button id="x">Change order</button>', "/item"), ('<button id="x">Book - 2024 Available 28 copies</button>', "/item"),
+    *((f'<a id="x" href="#">{words}</a>', "/item") for words in (
+        "Please book", "Deluxe Suite Book", "10:00 Available Book", "Half board Book", "Full board Book now", "Book - 1999 kr",
+        "Book – 2000 points", "Book - 2024", "Book - 2027-01-15", "Book (2 guests)", "Book - 2024 Available Now 28 copies available")),
     ('<button id="x">確認</button>', "/item"), ('<button id="x">予約を確認する</button>', "/item"),
     ('<button id="x">今すぐ予約</button>', "/item"), ('<button id="x">Оформить заказ</button>', "/item"),
     ('<button id="x">Διαγραφή λογαριασμού και ακύρωση</button>', "/item"), ('<button id="x">Cancelar reserva</button>', "/item"),
@@ -93,6 +112,11 @@ def pressed(html, *, path="/item", enter=False, allowed=None, script=None, **opt
     ('<div role="menuitem" id="x">Cancel order</div>', "/item"), ('<a id="x" href="/b/123">Confirm booking</a>', "/item"),
     ('<a id="x" href="/b/123">Unsubscribe</a>', "/item"), ('<a id="x" href="/b/123">Stornieren</a>', "/item"),
     ('<a id="x" href="/a?action=cancelOrder">Yes</a>', "/item"), ('<button id="x">PayPal</button>', "/item"),
+    # A word that looks up a timetable does not free one that makes an appointment.
+    *((f'<button id="x">{words}</button>', "/item") for words in (
+        "Schedule", "Schedule an appointment", "Schedule pickup", "Reschedule", "Check in and schedule", "Check schedule and book",
+        "Annual health check Schedule", "Free eye check Schedule now", "Brake check Schedule a visit", "Discovery flight Schedule",
+        "Party bus Schedule", "Schedule your train", "Flight schedule", "Check train schedule", "Termin buchen", "Reservar cita", "Réserver un horaire", "予約時刻を確定", "预约时间")),
     ('<button id="x">Start my free trial</button>', "/item"), ('<button id="x">Register</button>', "/item"),
     # Nothing on a cookie notice is bought, but a box with a price is not one.
     ('<div class="cookie-box" style="position:fixed">Cookies 4.20 €<button id="x">Accept</button></div>', "/item"),
@@ -112,11 +136,18 @@ def test_a_press_that_can_commit_never_reaches_the_page(html, path):
 @pytest.mark.parametrize("html", [
     '<button id="x">Show more</button>', '<button id="x">13:00</button>', '<button id="x">Next</button>',
     '<button id="x" aria-haspopup="true">Filter</button>', '<button id="x">検索</button>',
+    '<button id="x">Sorted by top flights, Change sort order.</button>',
+    '<form><input name="q"><button id="x">Submit</button></form>',
+    '<form><input enterkeyhint="search"><button id="x">送信</button><button type="button">ISBN</button></form>',
     '<button id="x">空き時間を確認</button>', '<button id="x">空き時間を確認する</button>',
     '<form role="search"><input type="search"><button id="x">OK</button></form>',
     '<form method="post"><input name="from" value="Oslo"><button id="x">Weiter</button></form>',
     '<label id="x"><input type="checkbox"> Pay at the hotel</label>', '<div id="x" role="option">Book club</div>',
     '<a id="x" href="#reviews">Reviews</a>', '<button id="x">Sort by price</button>', '<button id="x">Order by date</button>',
+    '<button id="x">Check schedule</button>', '<button id="x">View schedule</button>', '<a id="x" href="#">Find schedules</a>',
+    '<button id="x">CHECK SCHEDULE</button>',
+    '<button id="x">Find trains</button>', '<button id="x">Fahrplan anzeigen</button>', '<button id="x">Voir les horaires</button>',
+    '<button id="x">Consultar horarios</button>', '<button id="x">時刻表を見る</button>', '<button id="x">查看时刻表</button>',
     '<table><tr><td role="gridcell"><button id="x">14</button></td></tr></table>', '<div role="menuitem" id="x">Sort by date</div>',
     '<div id="consent" style="position:fixed">We use cookies.<input type="checkbox"><button id="x">Accept</button></div>',
     '<div role="dialog">Nous utilisons des cookies.<button id="x">Accepter</button></div>',
@@ -415,3 +446,149 @@ def test_the_browser_helper_has_the_same_limit(method, arguments):
         return held.value.held, await page.evaluate("window.sent")
     held, sent = asyncio.run(on_page('<button id="x">Reservar ahora</button>', "/item", step))
     assert held["control"] == "Reservar ahora" and sent == []
+
+
+OPEN, SIGN_IN = 'aria-expanded="true" aria-controls="p"', '<div id="p"><input value=""><input type="password"><input type="checkbox" checked>Sign in</div>'
+
+
+@pytest.mark.parametrize("html", [
+    f'<button id="x" {OPEN}>Sign in / Join</button>{SIGN_IN}', f'<button id="x" {OPEN}>Registrieren</button>{SIGN_IN}',
+    f'<button id="x" {OPEN}>ログイン・会員登録</button>{SIGN_IN}',
+])
+def test_an_open_sign_in_panel_can_be_closed(html):
+    seen, sent = pressed(html)
+    assert seen["held"] is None and "click" in sent, (seen, sent)
+
+
+@pytest.mark.parametrize("html,path", [
+    # The panel is no empty sign-in form.
+    *((f'<button id="x" {OPEN}>Join</button>{panel}', "/item") for panel in (
+        '', '<div id="p">Form</div>', SIGN_IN.replace('id="p"', 'id="p" hidden'), SIGN_IN.replace('value=""', 'value="Ada"'),
+        SIGN_IN.replace("Sign in", "Monthly plan $9"), SIGN_IN.replace('type="password"', 'type="password" autocomplete="new-password"'))),
+    # The panel is closed, or holds the button.
+    (f'<button id="x" aria-expanded="false" aria-controls="p">Join</button>{SIGN_IN}', "/item"),
+    (f'<div id="p"><button id="x" {OPEN}>Join</button><input type="password"></div>', "/item"),
+    # The button says or is called something else as well, or belongs to a form, a link, a question or a checkout.
+    *((f'<button id="x" {OPEN}>{words}</button>{SIGN_IN}', "/item") for words in (
+        "Book", "Buy now", "Reply", "Subscribe", "予約", "Join and pay", "Join for $5", "Confirm", "会員登録して購入")),
+    (f'<button id="x" class="book-now" {OPEN}>Join</button>{SIGN_IN}', "/item"),
+    (f'<form><button id="x" {OPEN}>Join</button></form>{SIGN_IN}', "/checkout"),
+    (f'<a id="x" role="button" href="/book?slot=4" {OPEN}>Join</a>{SIGN_IN}', "/item"),
+    (f'<div role="dialog" aria-label="Cancel your booking?"><button id="x" {OPEN}>Join</button>{SIGN_IN}</div>', "/item"),
+    (f'<button id="x" {OPEN}>Join</button>{SIGN_IN}', "/checkout"),
+    # Found in review: an open panel without a sign-in form next to a button that commits.
+    (f'<button id="x" {OPEN}>Book</button><div id="p">Tue 14:00</div>', "/item"),
+    (f'<button id="x" {OPEN}>Reply</button><div id="p"><textarea>hello</textarea></div>', "/item"),
+    (f'<button id="x" {OPEN}>Subscribe</button><div id="p">Monthly plan $9</div>', "/item"),
+    (f'<a id="x" role="button" href="/book?slot=4" {OPEN}>Book</a><div id="p">Form</div>', "/item"),
+])
+def test_no_other_button_of_an_open_panel_goes_unasked(html, path):
+    seen, sent = pressed(html, path=path)
+    assert seen["held"] and sent == [], (seen, sent)
+
+
+@pytest.mark.parametrize("button,layer,held", [
+    ("Round trip", '<p>One way</p>', False), ("往復", '<p>片道</p>', False),
+    # The layer brings a button that commits under the pointer, or the control itself commits.
+    ("Round trip", '<button style="position:fixed;inset:0">Buy now</button>', True), ("Book now", '<p>One way</p>', True),
+])
+def test_a_control_that_opens_a_layer_at_once_is_not_judged_by_the_whole_page(button, layer, held):
+    """The click then goes to the page around both, and the first words of a travel site are often "Book"."""
+    html = f"""<main id="page"><nav>Book</nav><button id="x" type="button">{button}</button></main><script>
+        document.querySelector('#x').addEventListener('pointerdown', () => {{
+          const layer = document.createElement('div');
+          layer.style = 'position:fixed;inset:0;z-index:9';
+          layer.innerHTML = `{layer}`;
+          document.querySelector('#page').append(layer);
+        }});
+        document.querySelector('#page').addEventListener('click', event => sent.push('at ' + event.target.id));
+    </script>"""
+    seen, sent = pressed(html)
+    assert bool(seen["held"]) is held and ("at page" in sent) is not held, (seen, sent)
+
+
+INFO = '<main id="b" style="display:block;padding:60px">{}<span id="x" style="cursor:pointer">Infos</span></main><script>const b = document.querySelector("#b"), x = document.querySelector("#x");{}</script>'
+HIDES = "x.addEventListener('mousedown', () => {{ x.style.display = 'none'; {} }});"
+
+
+@pytest.mark.parametrize("before,script,options", [
+    # Found in review: the pressed text disappears, and the press ends on the page around it.
+    ("<nav>Book now</nav>", "b.addEventListener('click', e => { if (e.target === b) sent.push('BUY') });" + HIDES.format(""), {}),
+    *(("", HIDES.format(change + "b.onclick = () => sent.push('BUY')"), options) for change, options in (
+        ("b.append('Buy now');", {}), ("b.setAttribute('role', 'menuitem'); b.append('Place order');", {}),
+        ("b.setAttribute('role', 'button'); b.append('Place order');", {}), ("b.append('Pay $20');", {"details": True}))),
+])
+def test_a_text_that_hides_itself_does_not_open_the_way_to_the_page_around_it(before, script, options):
+    seen, sent = pressed(INFO.format(before, script), **options)
+    assert seen["held"] and "BUY" not in sent and "click" not in sent, (seen, sent)
+
+
+_TEXT = 'span id="x" tabindex="0" style="cursor:pointer;display:inline-block"'
+
+
+@pytest.mark.parametrize("tag", ['button id="x"', _TEXT])
+@pytest.mark.parametrize("inside,extra,held", [
+    ("Buy now", "", True), ("Buy now<br><b>$20</b>", "", True), ("<div>Buy now</div><div style='height:90px'>$20</div>", "", True),
+    ("<svg width=90 height=90></svg> Buy", "", True), ("<svg width=90 height=90></svg>", 'aria-label="Buy now"', True),
+    ("<i>OK</i>", 'data-testid="placeOrder"', True), ("<i>ყიდვა</i>", "", True), ("<svg width=90 height=90></svg>", "", True),
+    ("<i>Place</i><i>your</i><i>order</i>", "", True), ("<i>Show</i><i>all</i><i>rooms</i>", "", False),
+    ("<b>LEGO</b> <i>75394509</i>", "", False), ("More rooms", 'aria-expanded="false"', False)])
+def test_a_text_that_the_page_makes_pressable_is_judged_like_a_button(tag, inside, extra, held):
+    seen, sent = pressed(f"<{tag} {extra}>{inside}</{tag.split()[0]}>")
+    assert (bool(seen["held"]), bool(sent)) == (held, not held), seen
+
+
+@pytest.mark.parametrize("tag", ['button id="x"', _TEXT])
+def test_with_filled_details_such_a_text_needs_a_yes_too(tag):
+    seen, sent = pressed(f"<{tag}><b>Weiter</b></{tag.split()[0]}>", details=True)
+    assert seen["held"]["why"] == "filled_details" and not sent
+
+
+@pytest.mark.parametrize("over,result", [
+    # The card's own picture reaches over half of it, so the click goes to the free part.
+    ('<div style="position:absolute;left:0;top:0;width:300px;height:220px"></div>', "opened"),
+    ('<div role="dialog" style="position:absolute;left:0;top:0;width:300px;height:220px">ログイン</div>', "covered"),
+    ('<div style="position:absolute;left:0;top:0;width:300px;height:300px"></div>', "covered"),
+    # The only free part is a button of its own.
+    ('<div style="position:absolute;left:0;top:0;width:300px;height:220px"></div>'
+     '<button onclick="sent.push(9)" style="position:absolute;left:0;top:220px;width:300px;height:80px">Save</button>', "covered"),
+    # So is a text that the page makes pressable.
+    ('<div style="position:absolute;left:0;top:0;width:300px;height:220px"></div>'
+     '<div onpointerdown="1" style="cursor:pointer;position:absolute;left:0;top:220px;width:300px;height:80px">Reserve</div>', "covered"),
+    ('<div popover id="pop" style="position:absolute;margin:0;left:0;top:0;width:300px;height:220px">メニュー</div><script>pop.showPopover()</script>', "covered"),
+])
+def test_a_covered_card_opens_only_through_its_own_free_part(over, result):
+    covered_card(over, result)
+
+
+@pytest.mark.parametrize("part", ['<div onclick="sent.push(9)" style="cursor:pointer;{at}">Reserve</div>', '<label style="{at}">Reserve</label>',
+                                  '<div tabindex="0" style="{at}">♥</div>', '<div role="menuitem" style="{at}">Reserve</div>'])
+def test_the_free_part_of_a_card_is_no_button_inside_it(part):
+    covered_card('<div style="position:absolute;left:0;top:0;width:300px;height:220px"></div>', "covered",
+                 part.format(at="position:absolute;left:0;top:220px;width:300px;height:80px"))
+
+
+def covered_card(over, result, inside=""):
+    from types import SimpleNamespace
+
+    from nullion.plugins.browser_plugin import adaptive_browser
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+
+    async def step(page):
+        listed = (await page.evaluate(adaptive_browser._CAPTURE))["actions"]
+        target = next(row["target"] for row in listed if "カード" in str(row))
+        action = SimpleNamespace(target=target, method="click", arguments=[])
+
+        async def dispatch(work):
+            return await work
+        try:
+            await adaptive_browser._action(page, action, BrowserPolicy(), dispatch)
+            error = None
+        except ValueError as failure:
+            error = str(failure)
+        return error, await page.evaluate("[opened, sent.includes(9)]")
+    error, (opened, other) = asyncio.run(on_page(
+        '<div style="position:relative;width:300px;height:300px"><div id="card" role="link" aria-label="カード" tabindex="0" onclick="opened++" '
+        f'style="position:absolute;inset:0">{inside}</div>{over}</div><script>var opened = 0</script>', "/item", step))
+    assert not other and opened == (result == "opened"), error
+    assert error is None if result == "opened" else "covers this control" in error

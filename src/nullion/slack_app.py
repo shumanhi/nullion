@@ -17,7 +17,7 @@ from nullion.messaging_turn_graph import publish_approval_review
 from nullion.chat_attachments import is_supported_chat_file
 from nullion.run_activity import task_planner_feed_enabled
 from nullion.config import NullionSettings, load_settings
-from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint
+from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint, start_when_keys_open
 from nullion.latency_phases import record_surface_latency_timing, threshold_ms, timing_recorder
 from nullion.messaging_adapters import (
     VerifiedUploadChanged,
@@ -606,6 +606,8 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
             ingress.text,
             attachments=ingress.attachments,
         ),
+        attachments=ingress.attachments,
+        sent_without_words=not text and bool(ingress.attachments),
     )
     gate = turn_registration.publication_gate
     async def withdraw_sent(response):
@@ -623,14 +625,15 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
     async def send_progress(text):
         return await delivery_client.chat_postMessage(channel=working_channel, text=_format_slack_reply(text), **topic)
     async def edit_progress(sent, text):
-        return await _update_slack_message(delivery_client, channel=working_channel,
+        # The notice also tells that this request was stopped, which its own delivery no longer may.
+        return await _update_slack_message(client, channel=working_channel,
             ts=_slack_response_field(sent, 'ts'), text=_format_slack_reply(text))
     async def remove_progress(sent):
         delete = getattr(client, 'chat_delete', None)
         if callable(delete):
             await delete(channel=working_channel, ts=_slack_response_field(sent, 'ts'))
     progress_delivery = RequestProgressDelivery(loop=asyncio.get_running_loop(),
-        send=send_progress, edit=edit_progress, remove=remove_progress, can_publish=gate.can_publish,
+        send=send_progress, edit=edit_progress, remove=remove_progress, publication_gate=gate,
         on_published=lambda fact: _mark_timing('progress_'+fact['operation']+'_'+fact['phase_id']))
     text_streamer = _SlackTextDeltaStreamer(loop=asyncio.get_running_loop(), client=delivery_client,
         channel=working_channel, ts=working_ts, publication_gate=gate)
@@ -710,6 +713,10 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
                             return True
                         if _slack_response_field(response, "error") not in _SLACK_MARKDOWN_REJECTIONS:
                             return False
+                if table_state is not None:
+                    from nullion.table_delivery import replace_answer_with_offer
+
+                    replace_answer_with_offer(service.runtime.store, table_state, reply_source)
 
             text_accepted = True
 
@@ -986,7 +993,8 @@ def main(
     checkpoint_path: str | Path = _DEFAULT_CHECKPOINT_PATH,
     env_path: str | Path | None = _DEFAULT_ENV_PATH,
 ) -> None:
-    asyncio.run(run_slack_app(checkpoint_path=checkpoint_path, env_path=env_path))
+    start_when_keys_open(lambda: asyncio.run(run_slack_app(checkpoint_path=checkpoint_path, env_path=env_path)),
+                         checkpoint_path=checkpoint_path, env_path=env_path)
 
 
 def cli() -> None:

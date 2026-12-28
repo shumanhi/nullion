@@ -108,7 +108,9 @@ RENDERED_TEXT = """
       // Use the browser's whitespace mode. A preserved break separates records
       // even inside a single Text node. Ordinary source indentation does not.
       const lines = breaks ? value.split(/[\\r\\n]+/) : [value];
-      for (const [i, line] of lines.entries()) {
+      // A page's own script can replace entries() of every list, so these loops count for themselves.
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
         if (i) previous = null;
         const text = textOf(line);
         if (!text) continue;
@@ -133,7 +135,8 @@ RENDERED_TEXT = """
       // An adjacent heading and its description share an explicit DOM parent.
       // Never bridge a wrapper, another heading, a line break or a control.
       let offset = 0, serial = 0, start = 0;
-      for (const [i, block] of blocks.entries()) {
+      for (let i = 0; i < blocks.length; i++) {
+        const block = blocks[i];
         const heading = blocks[i-1];
         const end = offset + Array.from(excerpt[i]).length;  // Python character offsets
         if (heading && block.previousElementSibling === heading
@@ -355,6 +358,8 @@ CONTROL_DOM = _DOM_VISIBILITY + """
 # nothing about the data in a client-rendered main region. An empty named
 # section is a weaker signal, so cap only that wait relative to the page load.
 _DOCUMENT_READY = """controls => {
+    // The next document of a page that reloads itself starts empty.
+    if (document.readyState === 'loading') return false;
     const visible = node => !node.closest('[hidden], [inert], [aria-hidden="true"]')
         && node.getClientRects().length > 0
         && (!node.checkVisibility || node.checkVisibility({visibilityProperty: true, opacityProperty: true}));

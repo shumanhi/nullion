@@ -13,6 +13,8 @@ import re
 from html.parser import HTMLParser
 from uuid import uuid4
 
+from nullion.chat_row_encryption import decrypt_chat_row
+
 
 def run(args):
     assert os.environ.get('NULLION_LIVE_STAGE_E2E') == '1', 'Stage probe is opt-in'
@@ -26,7 +28,7 @@ def run(args):
         with urllib.request.urlopen(request,timeout=180) as response: return json.load(response)
     def records(table,field,value):
         with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as conn:
-            return [json.loads(row[0]) for row in conn.execute(
+            return [json.loads(decrypt_chat_row(db, row[0])) for row in conn.execute(
                 f'SELECT payload FROM {table} WHERE json_extract(payload,?)=? ORDER BY updated_at',(field,value))]
     identifier=uuid4().hex[:10]; conversation='web:complete-report-stage-'+identifier
     report={'lane':'stage','identifier':identifier,'plain_turns':[],'runs':[]}; owned=[]

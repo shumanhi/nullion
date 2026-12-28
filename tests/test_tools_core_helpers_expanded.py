@@ -48,7 +48,7 @@ from nullion.tools import (
     _build_connector_request_handler,
     _build_workspace_summary_handler,
     _build_terminal_exec_handler,
-    _email_attachment_text_preview,
+    _email_attachment_text,
     _connector_access_enabled,
     _connector_allowed_base_urls,
     _connector_credential_value,
@@ -873,7 +873,7 @@ def test_file_read_extracts_structured_rows_and_formulas_from_xlsx_artifact(tmp_
     assert result.output["truncated"] is False
 
 
-def test_email_attachment_text_preview_extracts_pdf_checklist_text() -> None:
+def test_email_attachment_text_extracts_pdf_checklist_text() -> None:
     data = _minimal_text_pdf_bytes(
         [
             "Document Checklist for Joint I-751",
@@ -882,7 +882,7 @@ def test_email_attachment_text_preview_extracts_pdf_checklist_text() -> None:
         ]
     )
 
-    preview = _email_attachment_text_preview(data, mime_type="application/pdf", filename="i-751-checklist.pdf")
+    preview, _ = _email_attachment_text(data, mime_type="application/pdf", filename="i-751-checklist.pdf")
 
     assert "Document Checklist for Joint I-751" in preview
     assert "Joint lease or deed" in preview
@@ -2291,7 +2291,7 @@ def test_terminal_subprocess_uses_runtime_environment_after_login_profiles(monke
         assert kwargs["env"]["VIRTUAL_ENV"] == str(runtime)
         assert "PYTHONHOME" not in kwargs["env"]
     else:
-        assert argv[-1] == command and kwargs["env"] is None
+        assert argv[-1] == command and kwargs["env"]["PATH"] == "/fixture/system-bin"
     assert tools_module.os.environ["PATH"] == "/fixture/system-bin"
     assert tools_module.os.environ["PYTHONHOME"] == "/fixture/wrong-python"
 

@@ -228,7 +228,7 @@ def test_browser_cancellation_card_uses_shared_title_and_approval_deletes_exact_
         try:
             page.locator('#user-input').fill('Create a paused sensor watcher every day at noon.')
             page.locator('#user-input').press('Enter')
-            expect(page.locator('#messages')).to_contain_text("Cron created: 'Sensor watcher'", timeout=10000)
+            expect(page.locator('#messages')).to_contain_text("Scheduled job created: 'Sensor watcher'", timeout=10000)
             job = crons.list_crons()[0]
             f.model.phase, f.model.invoked = 'cancel', False
             page.locator('#user-input').fill('Cancélalo')

@@ -40,9 +40,24 @@ class SkillWorkflowSignal:
 
 
 @dataclass(frozen=True, slots=True)
+class SiteStep:
+    """One control on the way through a website. Never what was typed or shown there."""
+    kind: str
+    name: str
+    method: str = ""
+    leads_to: str = ""  # choices, another_page or page_changed
+
+
+@dataclass(frozen=True, slots=True)
 class BrowserSkillSource:
     owner: str
     start_url: str
+    result_path: str = ""  # Path of the page where the answer stood.
+    steps: tuple[SiteStep, ...] = ()
+    obstacles: tuple[str, ...] = ()
+    last_worked_at: datetime | None = None
+    last_failed_at: datetime | None = None
+    failures: int = 0  # In a row, since it last worked.
 
 
 @dataclass(slots=True)
@@ -64,6 +79,7 @@ class SkillRecord:
 __all__ = [
     "SKILL_WRITE_DELETE_CONSENT_STEP",
     "BrowserSkillSource",
+    "SiteStep",
     "SkillRecord",
     "SkillRevision",
     "SkillWorkflowSignal",

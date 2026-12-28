@@ -2,6 +2,7 @@ import pytest
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from nullion.doctor_notices import DoctorAnnouncer
 from nullion.approvals import create_approval_request
 from nullion.builder import BuilderDecisionType, BuilderProposal
 from nullion.chat_operator import resume_approved_telegram_request
@@ -238,25 +239,34 @@ def test_telegram_doctor_callback_is_idempotent_for_closed_action(tmp_path):
     assert runtime.store.get_doctor_action("act-closed")["status"] == "cancelled"
 
 
+def _doctor_announcer(runtime):
+    """Doctor's findings no longer come with the next answer: one sender delivers each to the admin's chat."""
+    sent = []
+    announcer = DoctorAnnouncer(runtime.checkpoint_path, settings=None,
+                                send=lambda action, notice: sent.append((action["action_id"], notice)) or True)
+    runtime.checkpoint()
+    assert announcer.run() == 0
+    return announcer, sent
+
+
 def test_telegram_doctor_notification_dedupes_same_action_id(tmp_path):
     runtime = PersistentRuntime(
         store=RuntimeStore(),
         checkpoint_path=tmp_path / "runtime.db",
         started_at=datetime(2026, 5, 2, tzinfo=UTC),
     )
-    telegram_app._TELEGRAM_NOTIFIED_DOCTOR_ACTION_IDS.clear()
-    before = telegram_app.DecisionSnapshot(
-        pending_approval_ids=frozenset(),
-        pending_builder_proposal_ids=frozenset(),
-        pending_doctor_action_ids=frozenset(),
-    )
+    announcer, sent = _doctor_announcer(runtime)
+    before = telegram_app._capture_decision_snapshot(runtime)
     _add_doctor_action(runtime, action_id="act-duplicate", status="pending", severity="medium")
+    runtime.checkpoint()
 
-    first = telegram_app._new_decision_card(runtime, before)
-    second = telegram_app._new_decision_card(runtime, before)
-
-    assert first is not None
-    assert second is None
+    assert telegram_app._new_decision_card(runtime, before) is None
+    assert announcer.run() == 1
+    assert announcer.run() == 0
+    assert [action_id for action_id, _notice in sent] == ["act-duplicate"]
+    # A restart does not send it again.
+    restarted, sent_again = _doctor_announcer(runtime)
+    assert restarted.run() == 0 and sent_again == []
 
 
 def test_telegram_builder_notification_dedupes_same_proposal_id(tmp_path, monkeypatch):
@@ -280,7 +290,6 @@ def test_telegram_builder_notification_dedupes_same_proposal_id(tmp_path, monkey
     before = telegram_app.DecisionSnapshot(
         pending_approval_ids=frozenset(),
         pending_builder_proposal_ids=frozenset(),
-        pending_doctor_action_ids=frozenset(),
     )
     proposal = BuilderProposal(
         decision_type=BuilderDecisionType.SKILL_PROPOSAL,
@@ -294,6 +303,8 @@ def test_telegram_builder_notification_dedupes_same_proposal_id(tmp_path, monkey
     )
     runtime.store_builder_proposal(proposal, proposal_id="prop-builder", actor="builder_reflector")
 
+    # A member's chat never shows it, and the owner still gets it afterwards.
+    assert telegram_app._new_decision_card(runtime, before, for_owner=False) is None
     first = telegram_app._new_decision_card(runtime, before)
     second = telegram_app._new_decision_card(runtime, before)
 
@@ -333,7 +344,6 @@ def test_telegram_connector_builder_card_discloses_read_write_permissions(tmp_pa
     before = telegram_app.DecisionSnapshot(
         pending_approval_ids=frozenset(),
         pending_builder_proposal_ids=frozenset(),
-        pending_doctor_action_ids=frozenset(),
     )
     proposal = BuilderProposal(
         decision_type=BuilderDecisionType.SKILL_PROPOSAL,
@@ -474,13 +484,9 @@ def test_telegram_doctor_notification_suppresses_low_severity_actions_by_default
         checkpoint_path=tmp_path / "runtime.db",
         started_at=datetime(2026, 5, 2, tzinfo=UTC),
     )
-    telegram_app._TELEGRAM_NOTIFIED_DOCTOR_ACTION_IDS.clear()
-    before = telegram_app.DecisionSnapshot(
-        pending_approval_ids=frozenset(),
-        pending_builder_proposal_ids=frozenset(),
-        pending_doctor_action_ids=frozenset(),
-    )
+    announcer, sent = _doctor_announcer(runtime)
     _add_doctor_action(runtime, action_id="act-low", status="pending", severity="low")
+    runtime.checkpoint()
 
-    assert telegram_app._new_decision_card(runtime, before) is None
+    assert announcer.run() == 0 and sent == []
     assert runtime.store.get_doctor_action("act-low") is not None

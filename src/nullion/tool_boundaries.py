@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import ip_address
 from pathlib import Path
 import re
@@ -10,7 +10,7 @@ import shlex
 from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlparse
 
-from nullion.policy import BoundaryFact, BoundaryKind
+from nullion.policy import CONNECTOR_ADDRESS_PREFIX, BoundaryFact, BoundaryKind
 
 if TYPE_CHECKING:
     from nullion.tools import ToolInvocation
@@ -38,13 +38,32 @@ _SHELL_COMMAND_FAMILIES = {
     "zsh",
 }
 _SHELL_CONTROL_TOKENS = {";", "&&", "||", "|", "|&", "&", "(", ")"}
-_SHELL_WRAPPER_COMMANDS = {
-    "command",
-    "env",
-    "sudo",
-    "doas",
-    "xargs",
+@dataclass(frozen=True, slots=True)
+class _Runner:
+    """A program that runs the command behind its own words. An option that isn't named here makes the command unreadable."""
+    flags: str = ""  # letters without a value, which can stand together
+    valued: str = ""  # letters with a value, in the same word or the next one
+    long_flags: frozenset = frozenset()
+    long_valued: frozenset = frozenset()
+    words: int = 0  # words of its own before the command, such as a time limit
+    text: bool = False  # hands its words to a shell as one text
+
+
+_TIMEOUT = _Runner("v", "sk", frozenset({"--foreground", "--preserve-status", "--verbose"}), frozenset({"--signal", "--kill-after"}), words=1)
+_SHELL_RUNNERS = {
+    "env": _Runner(), "sudo": _Runner(), "doas": _Runner(), "nohup": _Runner(), "busybox": _Runner(), "coproc": _Runner(),
+    "timeout": _TIMEOUT, "gtimeout": _TIMEOUT, "nice": _Runner("0123456789", "n", long_valued=frozenset({"--adjustment"})),
+    "stdbuf": _Runner("", "ioe", long_valued=frozenset({"--input", "--output", "--error"})), "caffeinate": _Runner("dimsu", "tw"),
+    "ionice": _Runner("t", "cn", frozenset({"--ignore"}), frozenset({"--class", "--classdata"})),
+    "setsid": _Runner("cfw", "", frozenset({"--ctty", "--fork", "--wait"})),
+    "arch": _Runner("", "", frozenset({"-arm64", "-arm64e", "-x86_64", "-i386"}), frozenset({"-arch"})),
+    "script": _Runner("aeFkqr", "t", words=1),
+    "watch": _Runner("bcdegtwx", "nq", frozenset({"--beep", "--color", "--differences", "--errexit", "--chgexit", "--no-title", "--no-wrap",
+                                                   "--exec", "--precise"}), frozenset({"--interval", "--equexit"}), text=True),
 }
+# The shell calculates with the words of these, and a subscript can hold a command even in quotes: let 'a[$(rm x)]'.
+_SHELL_CALCULATING_COMMANDS = {"let", "test", "[", "declare", "typeset", "local", "readonly", "export", "unset", "read", "printf",
+                               "mapfile", "readarray"}
 _TERMINAL_FILESYSTEM_MUTATION_COMMANDS = {
     "cp": "write",
     "cp.exe": "write",
@@ -59,6 +78,8 @@ _TERMINAL_FILESYSTEM_MUTATION_COMMANDS = {
     "rm.exe": "delete",
     "rmdir": "delete",
     "rmdir.exe": "delete",
+    "unlink": "delete",
+    "shred": "delete",
     "touch": "write",
     "touch.exe": "write",
 }
@@ -158,6 +179,23 @@ def _shell_group_end(command: str, start: int, opening: str, closing: str) -> in
                 return index + 1
         index += 1
     raise _ShellParseError('Unterminated shell expansion or group')
+
+
+def _makes_words(token):
+    """Whether the shell makes other words of this one, as from {rm,x}."""
+    plain = re.sub(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"''', '', token.raw)
+    return re.search(r'\{[^{}]*(?:,|\.\.)', plain) is not None
+
+
+def _makes_an_option(token):
+    """Whether one of the words made here can start with a dash. A range such as {+../} can hold the dash as well."""
+    return _makes_words(token) and (token.value.startswith('-') or token.value.startswith('{') and re.search(
+        r'[{,}]-|\{.\.\.', token.value) is not None)
+
+
+def _is_calculation(expression: str) -> bool:
+    """Whether this is $((1 + 2)). In $((rm x) ) the brackets don't close together, so the shell runs it."""
+    return expression.startswith('$((') and _shell_group_end(expression, 2, '(', ')') == len(expression) - 1
 
 
 def _shell_lexemes(command: str) -> list[_ShellToken]:
@@ -266,7 +304,7 @@ def _shell_lexemes(command: str) -> list[_ShellToken]:
                 expression = command[index:end]
                 value.append(expression)
                 dynamic = True
-                if not expression.startswith('$(('):
+                if not _is_calculation(expression):
                     substitutions.append(expression[2:-1])
                 elif '$(' in expression[3:-2] or '`' in expression[3:-2]:
                     raise _ShellParseError('Nested arithmetic substitutions require explicit commands')
@@ -275,7 +313,9 @@ def _shell_lexemes(command: str) -> list[_ShellToken]:
             if command.startswith('${', index):
                 end = _shell_group_end(command, index + 1, '{', '}')
                 expression = command[index:end]
-                if '$(' in expression or '`' in expression:
+                plain = expression.replace('\\', '')
+                # ${ command; } and ${| command; } run what stands inside.
+                if '$(' in plain or '`' in plain or expression[2:3] in {' ', '\t', '\n', '|'}:
                     raise _ShellParseError('Nested parameter substitutions require explicit commands')
                 value.append(expression)
                 dynamic = True
@@ -364,37 +404,84 @@ def _shell_command_words(segment: list[_ShellToken]) -> tuple[list[_ShellToken],
 
 
 def _strip_shell_wrappers(segment):
+    """The words of the command that really runs, behind runners such as sudo and timeout."""
     stripped = list(segment)
     while stripped:
-        value = stripped[0].value if isinstance(stripped[0], _ShellToken) else stripped[0].strip("'\"")
-        command = Path(value).name.lower()
-        if command not in _SHELL_WRAPPER_COMMANDS:
-            break
-        if command == 'xargs' and isinstance(stripped[0], _ShellToken):
+        command = Path(stripped[0].value).name.lower()
+        if command in {'xargs', 'parallel'}:
             raise _ShellParseError('Input-generated arguments require an explicit target selection')
-        stripped = stripped[1:]
         if command == 'command':
-            inspect_only = False
-            while stripped:
-                option = stripped[0].value if isinstance(stripped[0], _ShellToken) else stripped[0]
+            stripped, inspect_only = stripped[1:], False
+            while stripped and stripped[0].value.startswith('-') and stripped[0].value != '-':
+                option, stripped = stripped[0].value, stripped[1:]
                 if option == '--':
-                    stripped = stripped[1:]
-                    break
-                if not option.startswith('-') or option == '-':
                     break
                 if option.startswith('--') or any(flag not in 'pVv' for flag in option[1:]):
                     raise _ShellParseError('Unsupported command builtin option')
                 inspect_only = inspect_only or any(flag in 'Vv' for flag in option[1:])
-                stripped = stripped[1:]
             if inspect_only:
                 return []  # Names are inspected; none of them is executed.
-        if command == "env":
-            while stripped:
-                value = stripped[0].value if isinstance(stripped[0], _ShellToken) else stripped[0]
-                if '=' not in value or value.startswith(('-', '/')):
-                    break
+        elif command in _SHELL_RUNNERS and not _SHELL_RUNNERS[command].text:
+            stripped = _command_after_runner(stripped[1:], command)
+            while command in {'env', 'sudo', 'doas'} and stripped and '=' in stripped[0].value and not stripped[0].value.startswith('/'):
                 stripped = stripped[1:]
+        else:
+            break
     return stripped
+
+
+def _command_after_runner(words, name):
+    """The words that a runner such as timeout runs. Its own options and words must be plain, so that none hides the command."""
+    runner, rest = _SHELL_RUNNERS[name], list(words)
+    while rest and rest[0].value.startswith('-') and rest[0].value != '-':
+        option, rest = rest[0], rest[1:]
+        if option.value == '--':
+            break
+        long, given = option.value.partition('=')[::2]
+        letters = option.value[1:]
+        last = next((at for at, letter in enumerate(letters) if letter in runner.valued), len(letters))
+        if option.dynamic or _makes_words(option):
+            raise _ShellParseError('The options of a runner require explicit words')
+        if long in runner.long_valued:
+            rest = rest if '=' in option.value else rest[1:]
+        elif long in runner.long_flags:
+            continue
+        elif option.value.startswith('--') or not letters[:last] == ''.join(x for x in letters[:last] if x in runner.flags):
+            raise _ShellParseError('Unsupported option of a command that runs another one')
+        elif last == len(letters) - 1:
+            rest = rest[1:]  # The value is the next word.
+    own, rest = rest[:runner.words], rest[runner.words:]
+    if any(map(_makes_words, own)):
+        raise _ShellParseError('The options of a runner require explicit words')
+    if any(word.dynamic for word in own) and rest and re.match(r'-|[0-9.]+[smhd]?$', rest[0].value):
+        raise _ShellParseError('The options of a runner require explicit words')
+    if name == 'coproc':
+        # A group can have a name before it.
+        opening = next((index for index, word in enumerate(rest[:2]) if word.value == '{'), -1)
+        rest = rest[opening + 1:]
+    return rest
+
+
+def _filesystem_change_in(command):
+    """Whether any word of a command names a program that changes files."""
+    return any(Path(word).name.lower() in _TERMINAL_FILESYSTEM_MUTATION_COMMANDS or word in {'-delete', 'eval'}
+               for word in _shell_syntax_tokens(command))
+
+
+def _holds_hidden_command(token):
+    """Whether quotes or backslashes keep a command in this word from being read as one, though the shell may still run it."""
+    text = token.value
+    for nested in token.substitutions:
+        text = text.replace(f'$({nested})', '', 1).replace(f'`{nested}`', '', 1)
+    while (start := text.find('$((')) >= 0:
+        try:
+            end = _shell_group_end(text, start + 1, '(', ')')
+        except _ShellParseError:
+            return True
+        if not _is_calculation(text[start:end]):
+            return True
+        text = text[:start] + text[start + 3:]
+    return '`' in text or '$(' in text
 
 
 def _shell_operands(tokens):
@@ -472,6 +559,55 @@ def _terminal_filesystem_mutation_facts(command: str, *, tool_name: str, _depth=
         return [_shell_parse_failure_fact(command, tool_name=tool_name)]
 
 
+# These only show something. Each one is written without a path, so it is the program or builtin of that name.
+_SHOWING_COMMANDS = frozenset({'cat', 'ls', 'head', 'tail', 'wc', 'stat', 'test', '[', 'echo', 'printf', 'true', 'false', ':'})
+_CONDITION_WORDS = frozenset({'if', 'then', 'elif', 'else', 'fi', '!', '{', '}'})
+_PLAIN_VARIABLE = re.compile(r'\$(?:[A-Za-z_][A-Za-z_0-9]*|\{[A-Za-z_][A-Za-z_0-9]*\}|\?)')
+_FILE_TESTS = frozenset({'-e', '-f', '-d', '-r', '-w', '-x', '-s', '-L', '-h'})
+
+
+def read_only_targets(command: str):
+    """The literal paths a command looks at if every part of it only shows something, or None.
+
+    Such a command may also stand in an `if`. Any other program, a file written by a redirect, a variable that is set, a
+    substitution, a function, a loop or a part that runs in the background makes it None.
+    """
+    tokens, targets = _shell_lexemes(command), []
+    for token in tokens:
+        if token.kind == 'operator':
+            if token.value in {'&', '(', ')'}:
+                return None
+        # Other forms of `$` can run a command or set a variable. The shell can do that with quoted or escaped text, too.
+        elif token.substitutions or any('`' in text or '$' in _PLAIN_VARIABLE.sub('', text) for text in (token.raw, token.value)):
+            return None
+    for segment in _shell_segments(tokens):
+        words, redirects = _shell_command_words(segment)
+        if any(not (_is_safe_terminal_redirect_target(redirect.target) or redirect.operator == '>&'
+                    and re.fullmatch(r'[0-9]+', redirect.target.value)) for redirect in redirects):
+            return None
+        while words and not words[0].quoted and words[0].value in _CONDITION_WORDS:
+            words.pop(0)
+        if not words:
+            continue
+        name, rest = words[0], words[1:]
+        if name.dynamic or name.quoted or name.value not in _SHOWING_COMMANDS:
+            return None
+        if name.value == 'printf' and rest and (rest[0].dynamic or rest[0].value.startswith('-')):
+            return None  # printf -v sets a variable, such as the place where programs are looked for.
+        if name.value in {'test', '['}:
+            # Other words of a test are values to compare.
+            paths = [word for option, word in zip(rest, rest[1:]) if not option.quoted and option.value in _FILE_TESTS]
+        elif name.value in {'cat', 'ls', 'wc'}:
+            paths = [word for word in rest if not word.value.startswith('-')]
+        elif name.value in {'head', 'tail', 'stat'}:
+            # A word behind an option can be its value, such as a number of lines.
+            paths = [word for before, word in zip(words, rest) if not word.value.startswith('-') and not before.value.startswith('-')]
+        else:
+            paths = []
+        targets += [word.value for word in paths if word.value and not word.dynamic and not set(word.value) & set('*?[{~')]
+    return tuple(targets)
+
+
 def _parsed_terminal_filesystem_facts(command: str, *, tool_name: str, _depth: int) -> list[BoundaryFact]:
     if _depth > 12:
         raise _ShellParseError('Shell nesting exceeds the supported inspection depth')
@@ -481,6 +617,9 @@ def _parsed_terminal_filesystem_facts(command: str, *, tool_name: str, _depth: i
     for token in tokens:
         for nested in token.substitutions:
             facts.extend(_terminal_filesystem_mutation_facts(nested, tool_name=tool_name, _depth=_depth + 1))
+    if any(before.value == after.value == '(' and before.kind == after.kind == 'operator' and before.end == after.start
+           for before, after in zip(tokens, tokens[1:])) and any(map(_holds_hidden_command, tokens)):
+        raise _ShellParseError('A calculation cannot hold a command')
     for segment in _shell_segments(tokens):
         words, redirects = _shell_command_words(segment)
         for redirect in redirects:
@@ -506,7 +645,7 @@ def _parsed_terminal_filesystem_facts(command: str, *, tool_name: str, _depth: i
         stripped = _strip_shell_wrappers(words)
         if not stripped:
             continue
-        if stripped[0].dynamic or stripped[0].value.startswith('-'):
+        if stripped[0].dynamic or _makes_words(stripped[0]) or stripped[0].value.startswith('-'):
             raise _ShellParseError('The executable must be an explicit shell word')
         command_family = Path(stripped[0].value).name.lower()
         if command_family in {'cd', 'pushd', 'popd'}:
@@ -514,8 +653,29 @@ def _parsed_terminal_filesystem_facts(command: str, *, tool_name: str, _depth: i
             continue
         if command_family in {'if', 'for', 'while', 'until', 'case', 'function', 'select', 'eval',
                 'source', '.', '[[', 'time', 'exec', 'builtin'}:
+            if command_family == 'if' and read_only_targets(command) is not None:
+                return []
             raise _ShellParseError('This shell construct requires explicit commands')
-        if command_family in {'sh', 'bash', 'zsh', 'dash', 'ksh'}:
+        if command_family in _SHELL_CALCULATING_COMMANDS and any(map(_holds_hidden_command, stripped[1:])) and (
+                command_family != 'printf' or any(word.value.startswith('-v') for word in stripped[1:])):
+            raise _ShellParseError('A command inside quoted shell arithmetic requires explicit commands')
+        if command_family in {'mapfile', 'readarray'} and any(word.value.startswith('-C') for word in stripped[1:]):
+            raise _ShellParseError('A command for each line requires explicit commands')
+        if command_family in _SHELL_RUNNERS:
+            text = ' '.join(word.value for word in _command_after_runner(stripped[1:], command_family))
+            facts.extend(_terminal_filesystem_mutation_facts(text, tool_name=tool_name, _depth=_depth + 1))
+            continue
+        if command_family == 'trap' and len(stripped) > 2:
+            # It keeps a command for later, which is read now.
+            later = next((word for word in stripped[1:-1] if not word.value.startswith('-')), None)
+            if later is not None:
+                facts.extend(_terminal_filesystem_mutation_facts(later.value, tool_name=tool_name, _depth=_depth + 1))
+            continue
+        if command_family == 'alias' and any(_filesystem_change_in(word.value.partition('=')[2]) for word in stripped[1:]):
+            raise _ShellParseError('A command that changes files requires its own name')
+        if command_family == 'su' and any(re.match(r'-\w*c|--(?:session-)?command', word.value) for word in stripped[1:]):
+            raise _ShellParseError('A command for another user requires explicit commands')
+        if command_family in {'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash'}:
             command_index = next((index + 1 for index, token in enumerate(stripped[1:], 1)
                 if token.value.startswith('-') and not token.value.startswith('--') and 'c' in token.value), None)
             if command_index is None or command_index >= len(stripped) or stripped[command_index].dynamic:
@@ -523,6 +683,8 @@ def _parsed_terminal_filesystem_facts(command: str, *, tool_name: str, _depth: i
             facts.extend(_terminal_filesystem_mutation_facts(stripped[command_index].value,
                 tool_name=tool_name, _depth=_depth + 1))
             continue
+        if command_family == 'find' and any(map(_makes_an_option, stripped[1:])):
+            raise _ShellParseError('The options of find require explicit words')
         if command_family == 'find':
             for index, word in enumerate(stripped[1:], 1):
                 if word.value not in {'-exec', '-execdir', '-ok', '-okdir'}:
@@ -816,6 +978,13 @@ def extract_boundary_facts(invocation: ToolInvocation) -> list[BoundaryFact]:
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         if not provider_id or not isinstance(raw_url, str) or not raw_url.strip():
             return []
+        from nullion.tools import connector_address_needing_consent
+
+        if address := connector_address_needing_consent(invocation):
+            # First, because it also answers whether this address may be contacted at all.
+            facts.append(_account_boundary_fact(
+                tool_name=invocation.tool_name, operation="send_key", account_type=provider_id,
+                target=f"{CONNECTOR_ADDRESS_PREFIX}{provider_id}:{address}"))
         if isinstance(raw_url, str) and raw_url:
             facts.append(
                 _network_boundary_fact(

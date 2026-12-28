@@ -31,6 +31,19 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 | Losing track of a date | “Remind me on Friday at 9 to call the plumber.” | A reminder in the chat you use |
 | Starting Monday in your inbox | “Every weekday at 8, tell me which emails need an answer today.” | A morning briefing, once you've connected your email (preview) |
 
+## New in v0.13.1
+
+- **Fuller answers.** Nullion reads whole tables, timetables and PDF pages, and each
+  item in a list keeps its own link.
+- **Change your mind midway.** Stop an answer while it's being written, or correct a
+  request while it's running.
+- **More kinds of files.** Send a Word, PowerPoint or Excel file and ask about it.
+- **Pictures without an API key.** Create images with your ChatGPT sign-in.
+- **Quieter jobs.** Scheduled jobs send what they found even when they reach a limit,
+  and Doctor writes only when there is something to know or decide.
+
+Everything else is in the [release notes](docs/releases/v0.13.1.md).
+
 ## Watch it work, in a browser you share
 
 Nullion doesn't click around on a server somewhere. With the recommended setup, it
@@ -88,8 +101,8 @@ to know.
   the aisle seat. You can read, correct and delete everything it remembers.
 - **You choose the AI behind it.** Sign in with your ChatGPT account, use a key
   from OpenAI, Anthropic, Google and others, or run a local model with Ollama.
-- **It doesn't run off on its own.** Long searches stop at a limit. You see what
-  was found and choose to continue or stop.
+- **It doesn't run off on its own.** Long searches go on only while they still find
+  something, and only up to a limit. Then you see what was found.
 - **It's yours.** The code is open and free to use. There is no Nullion account
   to create. Your AI provider may charge for its part.
 
@@ -156,9 +169,9 @@ and asks first. See [Configuration](docs/configuration.md),
 - **Everyone gets their own space.** Add family or teammates with their own memory
   and permissions. They share one browser, so they can also reach accounts that
   are signed in there.
-- **Protect the computer itself.** Nullion encrypts the chat history and protects
-  saved keys. Other local files, such as reports, logs and the browser profile,
-  can still hold private information.
+- **Protect the computer itself.** Nullion encrypts its chat history file and saved
+  provider keys. Its database isn't encrypted as a whole and can hold readable text
+  from chats and emails. Reports, logs and the browser profile can be private too.
 
 Read [Security and data handling](SECURITY.md) before you connect accounts.
 
@@ -195,7 +208,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.13.0.md) for what's new and what to
+See the [release notes](docs/releases/v0.13.1.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

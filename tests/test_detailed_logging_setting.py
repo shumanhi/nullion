@@ -3,6 +3,7 @@ import logging
 
 import pytest
 
+from tests.everything_saved import everything_saved
 from nullion.latency_phases import TurnLatencyRecorder
 from nullion.runtime import bootstrap_persistent_runtime
 from nullion.runtime_store import conversation_event_observer
@@ -36,7 +37,7 @@ def _question(tmp_path):
         tool_registry=registry, policy_store=runtime.store, approval_store=runtime.store)
     TurnLatencyRecorder(surface='web', conversation_id='web:1').finish(runtime.store, outcome='completed')
     runtime.checkpoint()
-    store = bootstrap_persistent_runtime(tmp_path / 'runtime.db').store
+    store = everything_saved(tmp_path / 'runtime.db')  # A start leaves the history in the database.
     started = [row.payload['tool_name'] for row in store.events if row.event_type == 'tool.invocation.started']
     return (result, {row['event_type'] for row in store.conversation_events} & TIMINGS, started,
             [row.event_type for row in store.events].count('tool.invocation.completed'),

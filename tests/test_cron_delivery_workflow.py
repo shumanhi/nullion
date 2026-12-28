@@ -120,6 +120,7 @@ def test_record_interrupted_cron_delivery_runs_marks_latest_active_runs_failed()
     store = EventStore()
     store.add_event(
         SimpleNamespace(
+            event_id="running-1",
             event_type="cron.delivery.agent_preflight",
             created_at=now - timedelta(minutes=5),
             payload={"cron_id": "running-cron", "cron_name": "Running cron", "delivery_channel": "telegram"},
@@ -127,6 +128,7 @@ def test_record_interrupted_cron_delivery_runs_marks_latest_active_runs_failed()
     )
     store.add_event(
         SimpleNamespace(
+            event_id="sent-1",
             event_type="cron.delivery.started",
             created_at=now - timedelta(minutes=4),
             payload={"cron_id": "sent-cron", "cron_name": "Sent cron", "delivery_channel": "telegram"},
@@ -134,6 +136,7 @@ def test_record_interrupted_cron_delivery_runs_marks_latest_active_runs_failed()
     )
     store.add_event(
         SimpleNamespace(
+            event_id="sent-2",
             event_type="cron.delivery.sent",
             created_at=now - timedelta(minutes=3),
             payload={"cron_id": "sent-cron", "cron_name": "Sent cron", "delivery_channel": "telegram"},

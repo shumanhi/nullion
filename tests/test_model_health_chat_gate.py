@@ -81,16 +81,20 @@ def test_auth_recovery_uses_provider_error_schema(payload, expected):
 @pytest.mark.parametrize('description', ['利用上限に達しました', 'Se agotó; capacidad agotada', 'تم بلوغ الحد'])
 def test_legacy_usage_limit_signal_is_quota_in_chat_and_doctor(description):
     import json
-    from nullion import chat_operator, telegram_app
+    from nullion import chat_operator
+    from nullion.doctor_notices import doctor_notice
     error = 'Codex Responses request failed with HTTP 429: ' + json.dumps({'error': {
         'type': 'usage_limit_reached', 'message': description, 'resets_in_seconds': 600}})
     record = {'recommendation_code': 'review_doctor_route', 'reason':
               'source=telegram_chat;detail=Agent orchestrator error: ' + error + ';message_text=こんにちは'}
     reply = chat_operator._model_issue_reply_for_doctor_record(record)
     assert 'quota' in reply and 'reset' in reply and 'connectivity' not in reply
-    assert telegram_app._doctor_title_text(record) == 'Model quota exhausted'
-    assert 'quota' in telegram_app._doctor_diagnosis_text(record)
-    assert 'reset' in telegram_app._doctor_suggestion_text(record)
+    # The chat had this answer, so Doctor only notes it. The model's own check is what asks for a decision.
+    noted = doctor_notice(record)
+    assert not noted.needs_you and noted.happened == 'The person was told in that chat.'
+    found = doctor_notice({'recommendation_code': 'model_api_unreachable', 'reason': 'detail=' + error})
+    assert found.needs_you and found.title == "The AI model's allowance is used up"
+    assert 'works again' in found.done and found.choices
 
 
 @pytest.mark.parametrize('failure', ['HTTP 503: upstream unavailable', 'Connection unavailable'])

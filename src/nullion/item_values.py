@@ -22,6 +22,11 @@ _MARKS_BETWEEN = re.compile(r'(?<=\w)[®™℠]+(?=\w)')
 FOUND_MARK = re.compile(r'\[Highlight (?:start|end)\]')
 
 
+def without_full_stop(text):
+    """A detail behind its label ends without a full stop. The last dot of p.m., p. m. or U.S. belongs to the word."""
+    return re.sub(r'(?<!\.[^\W\d_])(?<!\.\s[^\W\d_])\.+$', '', text)
+
+
 def plain(value):
     return ' '.join(unicodedata.normalize('NFKC', _MARKS_BETWEEN.sub(' ', FOUND_MARK.sub(' ', str(value or ''))).translate(_MARKS)).translate(_SAME).casefold().split())
 
@@ -94,12 +99,19 @@ class Card(NamedTuple):
     name: str
     url: str
 
-    def beside(self, address):
-        """Whether both addresses lie in one folder, as two products or two events of one site do."""
+    def beside(self, address, *, numbered=False):
+        """Whether both addresses lie in one folder, as two products or two events of one site do.
+
+        With `numbered`, a folder with a number belongs to the one item, as in /product/C12611/boots or /2026/12/26/concert."""
+        def folder(url):
+            parts = url.path.rstrip('/').split('/')[:-1]
+            while numbered and len(parts) > 2 and re.search(r'\d', parts[-1]):
+                parts.pop()
+            return '/'.join(parts)
         one, two = urlsplit(self.url), urlsplit(address)
-        folder = one.path.rstrip('/').rpartition('/')[0]
-        return one.hostname == two.hostname and folder == two.path.rstrip('/').rpartition('/')[0] and (
-            bool(folder) or len(_words(self.name)) > 2)
+        shared = folder(one)
+        return one.hostname == two.hostname and shared == folder(two) and (
+            bool(shared) or len(_words(self.name)) > 2)
 
 
 # Currency signs of every country, their codes and the short forms that shops write.
@@ -112,9 +124,26 @@ _CURRENCY_NAMES = {
     'huf': 'ft', 'ft': 'ft', 'try': '₺', 'tl': '₺', 'r$': 'r$', 'brl': 'r$', 'zar': 'zar', 'aed': 'aed', 'sar': 'sar', 'thb': '฿',
     'php': '₱', 'vnd': '₫', 'rub': '₽', 'руб': '₽', 'uah': '₴', 'грн': '₴',
 }
-_SCALES = {**dict.fromkeys(('k', 'thousand', 'tausend'), 3), 'lakh': 5, 'lakhs': 5, 'crore': 7, 'crores': 7, '万': 4, '億': 8, '亿': 8,
+# A label for screen readers writes the currency out, as in 330 US dollars. These are the names that browsers give, by country, so the dollars
+# of two countries stay apart. A word that is also a weight, such as pounds, counts only with its country.
+_CURRENCY_NAMES |= {f'{country} {word}': unit for countries, words, unit in (
+    (('us', 'u.s.'), ('dollar', 'dollars'), 'usd'), (('canadian',), ('dollar', 'dollars'), 'cad'), (('australian',), ('dollar', 'dollars'), 'aud'),
+    (('new zealand',), ('dollar', 'dollars'), 'nzd'), (('singapore',), ('dollar', 'dollars'), 'sgd'), (('hong kong',), ('dollar', 'dollars'), 'hkd'),
+    (('new taiwan',), ('dollar', 'dollars'), 'twd'), (('mexican',), ('peso', 'pesos'), 'mxn'), (('philippine',), ('peso', 'pesos'), '₱'),
+    (('british',), ('pound', 'pounds'), '£'), (('indian',), ('rupee', 'rupees'), '₹'), (('japanese',), ('yen',), '¥'), (('chinese',), ('yuan',), '¥'),
+    (('south korean',), ('won',), '₩'), (('swiss',), ('franc', 'francs'), 'chf'), (('swedish',), ('krona', 'kronor'), 'kr'),
+    (('norwegian', 'danish'), ('krone', 'kroner'), 'kr'), (('polish',), ('zloty', 'zlotys'), 'zł'), (('czech',), ('koruna', 'korunas'), 'kč'),
+    (('hungarian',), ('forint', 'forints'), 'ft'), (('turkish',), ('lira',), '₺'), (('brazilian',), ('real', 'reals'), 'r$'),
+    (('south african',), ('rand',), 'zar'), (('thai',), ('baht',), '฿'), (('vietnamese',), ('dong',), '₫'), (('russian',), ('ruble', 'rubles'), '₽'),
+    (('ukrainian',), ('hryvnia', 'hryvnias'), '₴'),
+) for country in countries for word in words}
+_SCALES = {**dict.fromkeys(('k', 'thousand', 'thousands', 'tausend'), 3), 'lakh': 5, 'lakhs': 5, 'crore': 7, 'crores': 7, '万': 4, '億': 8, '亿': 8,
            **dict.fromkeys(('m', 'mn', 'mio', 'million', 'millions', 'millionen', 'millones', 'milioni', 'milhões'), 6),
            **dict.fromkeys(('b', 'bn', 'mrd', 'billion', 'billions', 'milliarden', 'milliards', 'miliardi'), 9), 'trillion': 12}
+
+
+# Behind an amount with one of these, a point parts the decimals: $74.355 billion. €1.234 Mio. can be thousands.
+_ENGLISH_SCALES = {'million', 'millions', 'billion', 'billions', 'trillion', 'bn'}
 
 
 def _either(words):
@@ -122,13 +151,15 @@ def _either(words):
 
 
 _UNIT = (rf'(?:(?<![^\W\d_])(?:{_either(name for name in _CURRENCY_NAMES if name[-1] == "$")})|[{re.escape(_CURRENCY)}円元]'
-         rf'|(?<![^\W\d_])(?:{_either(name for name in _CURRENCY_NAMES if name.isalpha() and name not in "円元")})\b\.?)')
+         rf'|(?<![^\W\d_])(?:{_either(name for name in _CURRENCY_NAMES if name[-1].isalpha() and name not in "円元")})\b\.?)')
 _SCALE = rf'(?:(?P<%s>[kmb]|bn|mn)\b|\s?(?P<%s>{_either(word for word in _SCALES if len(word) > 2 or not word.isascii())})(?![^\W\d_]))?'
 _NUMBER = r"\d{1,9}(?:[.,']\d{1,3}){0,4}(?!\d)"
 _SPACED = r'\d{1,3}(?: \d{3}){1,3}(?:,\d\d)?(?!\d)'
+# A shop often sets the cents apart, as in $ 1,109 .99, which its page writes on three lines.
+_CENTS_APART = r"\d{1,9}(?:[.,']\d{3}){0,3} [.,]\d\d(?![\d.,]*\d)"
 _MONEY = re.compile(
     # Where thousands are written with a space, the sign is no dollar: $5 299 reviews is five dollars.
-    rf'(?P<before>{_UNIT})\s?(?P<first>(?<=[€£r.] )(?<!£ ){_SPACED}|(?<=€){_SPACED}|{_NUMBER}){_SCALE % ("short", "long")}'
+    rf'(?P<before>{_UNIT})\s?(?P<first>(?<=[€£r.] )(?<!£ ){_SPACED}|(?<=€){_SPACED}|{_CENTS_APART}|{_NUMBER}){_SCALE % ("short", "long")}'
     rf'(?:\s?-\s?(?P<second>{_NUMBER})(?!\s?{_UNIT}))?'
     rf'|(?<![\d.,])(?:(?P<low>{_NUMBER})\s?-\s?)?(?P<high>{_SPACED}|{_NUMBER})(?:[.,]-)?{_SCALE % ("brief", "full")}\s?(?P<after>{_UNIT})(?!\d)')
 
@@ -144,8 +175,13 @@ def _number(text):
 def _money(match):
     """The prices of one match, each with its currency."""
     unit = (match['before'] or match['after']).rstrip('.')
-    scale = 10 ** _SCALES.get(match['short'] or match['long'] or match['brief'] or match['full'], 0)
-    return {(_CURRENCY_NAMES.get(unit, unit), (_number(value) * scale).normalize())
+    word = match['short'] or match['long'] or match['brief'] or match['full']
+    scale = 10 ** _SCALES.get(word, 0)
+    def number(value):
+        if match['before'] and word in _ENGLISH_SCALES and re.fullmatch(r'\d{1,3}\.\d{3}', value):
+            return Decimal(value)
+        return _number(value)
+    return {(_CURRENCY_NAMES.get(unit, unit), (number(value) * scale).normalize())
             for value in (match['first'], match['second'], match['low'], match['high']) if value}
 
 
@@ -237,11 +273,23 @@ class Values:
 
     def __init__(self, text, names, *, cards=(), title='', address=''):
         self.text, self.names, self.address, self.title, self.linked = text, names, address, title, bool(cards)
-        self.marks = self._marks(cards)
-        self.starts = [mark.at for mark in self.marks]
-        prices = [(match.start(), frozenset(_money(match))) for match in _MONEY.finditer(text.plain)]
+        prices, end, low = [], 0, None
+        for match in _MONEY.finditer(text.plain):
+            value, start = _money(match), match.start()
+            one = next(iter(value)) if len(value) == 1 else None
+            # Both ends of a range, such as $25-$38, are one price of one item. A former price and its saving, or two
+            # cells of a table, are not.
+            if low and one and low[0] == one[0] and low[1] < one[1] and re.fullmatch(
+                    r'[ \xa0]?[-–—~][ \xa0]?', text.raw[text.places[end - 1] + 1:text.places[start]]):
+                prices[-1], low = (prices[-1][0], frozenset({low, one})), None
+            else:
+                prices.append((start, frozenset(value)))
+                low = one
+            end = match.end()
         scores = [(match.start(), _number(match[1] or match[2])) for match in _SCORE.finditer(text.plain)]
         self.kinds = {'price': prices, 'score': scores}
+        self.marks = self._without_badges(self._marks(cards), prices)
+        self.starts = [mark.at for mark in self.marks]
         self.owned, self.own, self.matched = {}, {}, {}
 
     def _before(self, at):
@@ -272,6 +320,36 @@ class Values:
                 marks.append(found[at])
                 stop = found[at].end
         return marks
+
+    def _without_badges(self, marks, prices):
+        """Drop the words of a menu link, such as Outlet or Top rated, that a list repeats in the cards of its items.
+
+        The items have links of their own, which lie together. A link from elsewhere on the site is no item if it stands
+        on a line of its own under at least two items and never has a price of its own."""
+        own = [mark.url for mark in marks if mark.name and mark.url]
+        near = {mark.url: any(Card(0, mark.label, mark.url).beside(url, numbered=True) for url in own) for mark in marks if mark.url}
+        if not any(near[mark.url] for mark in marks if mark.url and not mark.name):
+            return marks  # Without the links of the other items, those words may be all that parts them.
+        host, repeats = urlsplit(self.address).hostname, Counter(mark.label for mark in marks)
+        def can_be_badge(mark):
+            return not mark.name and mark.url and not near[mark.url] and urlsplit(mark.url).hostname == host and repeats[mark.label] > 2
+        items = [mark.at for mark in marks if mark.name or near.get(mark.url)]
+        places = [at for at, _ in prices]
+        def priced(first, last):
+            return bisect_left(places, first) < bisect_left(places, last)
+        raw, spots = self.text.raw, self.text.places
+        def alone(mark):
+            first, last = spots[mark.at], spots[mark.end - 1] + 1
+            return not raw[raw.rfind('\n', 0, first) + 1:first].strip() and not raw[last:].partition('\n')[0].strip()
+        priced_too, under = set(), {}
+        for mark in filter(can_be_badge, marks):
+            # A filter or a banner above the first item can stand among prices too.
+            index = bisect_left(items, mark.at)
+            if index and alone(mark):
+                under.setdefault(mark.label, set()).add(items[index - 1])
+            if index and priced(items[index - 1], mark.at) and priced(mark.end, items[index] if index < len(items) else len(self.text.plain)):
+                priced_too.add(mark.label)
+        return [mark for mark in marks if not can_be_badge(mark) or mark.label in priced_too or len(under.get(mark.label, ())) < 2]
 
     def _without_brand(self, name):
         """The heading of the item's own page can leave out the first word of a long name, the brand."""

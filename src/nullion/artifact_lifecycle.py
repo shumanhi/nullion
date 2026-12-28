@@ -557,21 +557,6 @@ def publication_file_digests(paths, results):
     return digests
 
 
-def artifact_review_unavailable(results) -> bool:
-    """Read diagnostic state without selecting public content."""
-    selected = delivery_manifest(results)
-    if not selected:
-        return False
-    statuses = {}
-    for manifest in _manifests(results):
-        for p in manifest.get("candidate_paths", manifest["selected_paths"]):
-            if isinstance(p, str):
-                statuses[identity(p)] = manifest.get("review_status")
-    if any(statuses.get(identity(p)) == "unavailable" for p in selected):
-        return True
-    return False
-
-
 def terminal_failure_is_reply(results):
     """Whether the recorded failure message already is the whole answer."""
     manifest = next((row for row in reversed(list(_manifests(results)))

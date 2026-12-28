@@ -135,7 +135,10 @@ def test_explicit_or_incomplete_background_echo_is_not_silently_detached(message
                                "dispatch:model_structured_follow_up", "dispatch:model_structured_unanchored_background_request", None]),
        linked=st.booleans(), topic=st.sampled_from(["今夜の催し", "ピーナッツアレルギーがあります", "ฉันแพ้ถั่ว", "Always answer in German", "¿Y mañana?"]))
 def test_only_a_request_found_separate_is_answered_without_the_earlier_answers(reason, linked, topic):
+    import json
+
     from nullion.chat_operator import _conversation_context_turns, _earlier_messages_prompt
+    from nullion.runtime_store import RuntimeStore
     from nullion.conversation_runtime import ConversationTurnDisposition
 
     thread = [{"user": topic, "assistant": "Bear Belly\n1. Bären"}, {"user": "1", "assistant": "Gorditos"}]
@@ -143,6 +146,22 @@ def test_only_a_request_found_separate_is_answered_without_the_earlier_answers(r
         disposition=ConversationTurnDisposition.CONTINUE if linked else ConversationTurnDisposition.INDEPENDENT)
     fresh = reason == "dispatch:model_structured_separate" and not linked
     assert _conversation_context_turns(SimpleNamespace(turn=turn), thread) == ([] if fresh else thread)
-    said = _earlier_messages_prompt(thread)
-    assert topic in said and "Bear" not in said and "Gorditos" not in said and '"1"' not in said
-    assert _earlier_messages_prompt(thread[1:]) is None
+    store = RuntimeStore()
+    for index, row in enumerate(thread):
+        store.add_conversation_event({"event_type": "conversation.chat_turn", "conversation_id": "chat", "turn_id": str(index),
+                                      "user_message": row["user"], "assistant_reply": row["assistant"]})
+    said = _earlier_messages_prompt(SimpleNamespace(store=store), "chat", shown=0, separate=fresh)
+    assert json.dumps(topic, ensure_ascii=False) in said and "Bear" not in said and "Gorditos" not in said and '"1"' not in said
+    assert _earlier_messages_prompt(SimpleNamespace(store=store), "chat", shown=2, separate=fresh) is None
+
+
+@given(message=st.sampled_from(["Can u check my latest emails?", "メールを確認して", "¿Qué correos recibí?"]),
+       confidence=st.sampled_from([0.54, 0.55, 0.98]), incoming=st.booleans())
+def test_the_short_answer_for_an_independent_request_decides_the_same(message, confidence, incoming):
+    from nullion.turn_dispatch_graph import _turn_relationship_tool
+
+    # The person waits for every field that is written, and only these two decide here.
+    short = {"relationship": "separate", "confidence": confidence}
+    assert set(_turn_relationship_tool()["input_schema"]["required"]) == set(short)
+    assert dispatch(short, message, incoming=incoming) == dispatch(
+        {**separate_payload(), "effect": None, "confidence": confidence}, message, incoming=incoming)

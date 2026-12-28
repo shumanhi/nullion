@@ -50,6 +50,8 @@ Before running Nullion against sensitive workspaces or connected accounts:
   before the last step, but it can't recognize that step on every website.
 - Ask about private matters in a private chat. Everyone in a Slack or Discord
   channel can read the answers there.
+- Approve shell commands with care. Nullion doesn't hand them the keys and tokens of
+  its settings, but a command can still read whatever your user account can read.
 - Scope file roots and external destinations narrowly.
 - Redact secrets before sharing logs or screenshots.
 - Rotate any token that may have been exposed.
@@ -67,13 +69,28 @@ Chat-history and provider-credential encryption keys can use:
   or Linux Secret Service.
 - `NULLION_KEY_STORAGE=keychain`: the older macOS-specific alias.
 
+New installations keep API keys, bot tokens and passwords in `.env.encrypted`,
+protected by the key for provider credentials. Older installations keep the ones
+in `.env` readable until you move them. See
+[Data and encryption](docs/configuration.md#data-and-encryption).
+
+Nullion creates a key only when none exists and nothing is encrypted yet. When a
+key is missing or its storage is locked, Nullion changes no saved data. It waits,
+tries again every 30 seconds and continues once you unlock the storage or put the
+key back. A key that was read stays in memory until Nullion stops.
+If a key is lost for good, `python -m nullion.secure_storage --replace-lost-key`
+with `memory`, `credentials` or `chat_history` makes a new one. Stop Nullion first,
+because a running one keeps saving with the old key. Data saved with the old key
+stays unreadable.
+
 Anyone who copies both an encrypted database and its local key can decrypt
 that database. System key storage reduces that portability; keep access to its
 original secret store when planning backup and restore. Never publish keys or
 raw runtime checkpoints.
 
 This is field-level encryption, not full-disk or full-directory encryption.
-Runtime/audit records, live-tracker source arguments and conditions, browser
+The runtime database `runtime.db` isn't encrypted as a whole and can hold readable
+text from chats, emails and jobs. Runtime/audit records, live-tracker source arguments and conditions, browser
 profiles, generated artifacts, configuration, logs and backups may contain
 private data. Protect the instance directory and limit access to the Web UI.
 Connected models and services receive the data required for authorized tool

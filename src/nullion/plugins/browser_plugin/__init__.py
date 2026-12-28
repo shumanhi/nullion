@@ -57,6 +57,7 @@ def _make_spec(
     independent_batch_validator=None,
     code_mode_allowed: bool | None = None,
     code_mode_observation_tools: tuple[str, ...] = (),
+    output_fields: Mapping[str, tuple[str, ...]] | None = None,
     code_mode_ui_interaction: bool = False,
     research_observation: Callable[[Mapping[str, object], ToolResult | None], bool] | None = None,
 ) -> ToolSpec:
@@ -64,6 +65,7 @@ def _make_spec(
         name=name,
         code_mode_allowed=code_mode_allowed,
         code_mode_observation_tools=code_mode_observation_tools,
+        output_fields=output_fields,
         code_mode_ui_interaction=code_mode_ui_interaction,
         description=description,
         risk_level=risk,
@@ -256,8 +258,9 @@ def register_browser_tools(
     registry.register(
         _make_spec(
             "browser_read_pages",
-            "Read rendered pages in the user's browser. Omit url for the current tab alone. "
-            "Batch independent URLs with independent_pages=true. Set expected_heading only for read_kind=detail. "
+            "Read rendered pages in the user's browser. Batch independent URLs with independent_pages=true, "
+            f"{MAX_PAGE_READ_BATCH} at most. read_kind=text returns the page text. Set expected_heading only for read_kind=detail. "
+            "Omit url for the current tab alone. "
             "Separate dependent or state-changing steps. "
             "Use read_kind=text for general reads, summaries and filtering. The default selector is body. "
             "For long pages give research_query or an observed section_heading. Inspect retained text before "
@@ -293,6 +296,9 @@ def register_browser_tools(
                 tools, arguments, principal_id),
             code_mode_allowed=True,
             input_schema=page_read_batch_schema(),
+            output_fields={"documents[]": ("url", "document_title", "text"), "documents[].links[]": ("text", "url"),
+                           "items[]": ("title", "url", "compact_text", "source_page_url"),
+                           "pages[]": ("page_url", "status", "error")},
         ),
         tools.browser_read_pages,
     )
@@ -482,6 +488,7 @@ def register_browser_tools(
             "embedded_documents provides exact URLs for visible nested frames, with active_document or declared_source provenance. "
             "Read a relevant frame URL when its contents are needed. A declared source only describes the frame's markup. "
             "Read page_text_excerpt for prerequisites and instructions before following a link to an interactive form. "
+            "marked_items lists entries whose condition the page states only in its markup. Compare state_note, state_class and controls between entries. An entry without a note is not thereby open, and marked_items_omitted counts entries left out. "
             "Ask for any missing user input as soon as the current page establishes it. "
             "For a multi-step lookup, capture the observed form, calendar, or visible control by selector instead of inspecting full-page snapshots repeatedly. "
             "Check source-reported constraints for the exact requested inputs before advancing. A disabled native choice can establish why a lookup cannot proceed. "

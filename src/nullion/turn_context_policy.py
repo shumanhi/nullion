@@ -17,12 +17,16 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from nullion import runtime_cache
 from nullion.browser_capture_contract import supplied_page_matches
+from nullion.public_reading import (
+    normalize_capability as _normalize_scope_capability, only_reads_public_pages, reads_public_pages,
+)
 from nullion.request_outcomes import saved_link_decision, scope_properties as outcome_scope_properties
 from nullion.research_budget import RESEARCH_EFFORTS
 from nullion.reasoning_guidance import CONTINUATION_ACTION_GUIDANCE, SCHEDULER_VERIFICATION_GUIDANCE
 from nullion.connector_prompt_context import (
     active_connector_provider_context_snapshot,
     cached_active_connector_app_id_providers,
+    identifier_stands_alone,
     mentioned_connector_app_ids,
 )
 from nullion.conversation_runtime import ConversationTurnDisposition
@@ -232,6 +236,13 @@ _CONNECTOR_TYPED_TOOLS = frozenset({
     "calendar_respond",
     "calendar_delete",
 })
+# Every schema that asks for the file formats needs this, also the short one of the first call.
+_CHART_FORMAT_GUIDANCE = (
+    "A chart, graph or plot asked for on its own is a picture: use .png, also when the data is a list of names or "
+    "categories that can be counted. A table or list does not replace it. A chart inside a requested file, such as "
+    "a workbook or PDF, belongs to that file and adds no format. Only when nothing can be counted or compared, leave it "
+    "out and say in one line of the answer why a chart does not fit."
+)
 _CONNECTOR_FIRST_CLASS_READ_TOOLS = frozenset({"email_search", "email_read", "email_attachment_read", "calendar_list"})
 _CONNECTOR_FIRST_CLASS_WRITE_TOOLS = frozenset({
     "email_send",
@@ -254,6 +265,8 @@ def tool_uses_external_observation(spec) -> bool:
 
 
 _SOURCE_MEDIA_TOOLS = frozenset({"audio_transcribe", "image_extract_text"})
+TRACKING_QUESTION_WAITS = ("Answer the current facts now. The app asks about tracking below your answer, so ask "
+                           "nothing about it yourself.")
 _LIVE_TRACKING_TOOLS = frozenset({"create_live_tracker", "list_live_trackers", "stop_live_tracker", "resume_live_tracker", "update_live_tracker", "delete_live_tracker"})
 _SCHEDULER_READ_TOOLS = frozenset({"list_crons", "list_reminders"})
 
@@ -277,17 +290,18 @@ _SCHEDULER_MUTATE_TOOLS = frozenset({
     "set_reminder",
     "update_reminder",
 })
+# What waits while the question how to track is open.
+TRACKING_SETUP_TOOLS = _LIVE_TRACKING_TOOLS | {"create_cron", "set_reminder"}
 _SCHEDULER_TOOLS = frozenset(_SCHEDULER_READ_TOOLS | _SCHEDULER_RUN_TOOLS | _SCHEDULER_MUTATE_TOOLS)
-_DEFAULT_REMINDER_SCOPE_TOOLS = frozenset({"set_reminder", "list_reminders", "delete_reminder", "update_reminder"})
 _SKILL_PACK_TOOLS = frozenset({"skill_pack_read"})
 _SKILL_PACK_CAPABILITY_TAGS = frozenset({"skill_pack"})
 _CONVERSATION_HISTORY_TOOLS = frozenset({"chat_history_search", "memory_search", "memory_save"})
-_CONVERSATION_HISTORY_CAPABILITY_TAGS = frozenset({"conversation_history"})
 _LOCAL_FILE_READ_TOOLS = frozenset({"file_read", "file_search", "workspace_summary"})
 _LOCAL_FILE_TOOLS = frozenset({"archive_create", "archive_extract", "file_read", "file_search", "file_write", "file_patch", "workspace_summary"})
 _LOCAL_FILE_MUTATION_TOOLS = _LOCAL_FILE_TOOLS - _LOCAL_FILE_READ_TOOLS
 _LOCAL_FILE_LISTING_TOOLS = frozenset({"file_read", "file_search", "workspace_summary"})
 _LOCAL_SHELL_TOOLS = frozenset({"terminal_exec"})
+_LOCAL_FILE_TOOLS_BESIDE_SHELL = frozenset({"file_read", "archive_extract"})
 _REUSABLE_LOCAL_TOOLS = frozenset({"local_tool_search", "local_tool_read", "local_tool_save", "local_tool_run"})
 _SCOPE_REQUEST_TOOL_NAME = "request_tool_scope"
 _PLAIN_DIRECT_SAFE_READ_TOOLS = frozenset({"market_quote", "weather_forecast", "chat_history_search", "memory_search",
@@ -326,6 +340,16 @@ _TRACKING_PLAN = (
     "on the FIRST web scope. Request only current facts and public read tools. Publish the facts first. "
     "The runtime appends the tracking question. Do not prepare a tracker or ask separately. "
 )
+
+
+def _goal_fields():
+    """The goals of a plan and their updates. Only here the run can also note what a proven goal has found out."""
+    from nullion.notebook import add_field
+
+    fields = outcome_scope_properties(validate_update_tokens=False, planner=True)
+    add_field(fields["outcome_updates"])
+    return fields
+
 
 _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
     name=_SCOPE_REQUEST_TOOL_NAME,
@@ -487,6 +511,7 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                     "Optional final artifact suffixes required by this turn, such as .xlsx, .pdf, "
                     ".pptx, or .docx. Use this only for a requested downloadable/attached artifact; "
                     "the runtime validates the suffix and exposes the matching structured artifact tool. "
+                    f"{_CHART_FORMAT_GUIDANCE} "
                     "Exclude supporting input files and archive-member formats; request their exact helper tools instead. "
                     "If the artifact itself must contain embedded media, repeat that suffix in "
                     "embedded_media_artifact_extensions instead of relying on artifact_extensions alone."
@@ -530,7 +555,7 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
             },
             "source_artifact_delivery_requested": {
                 "type": "boolean",
-                "description": "True only when the user asks to receive internal evidence files, such as navigation screenshots. False when capture is just a tool implementation detail or the user prohibits attachments.",
+                "description": "True only when the user asks to receive internal evidence files, such as navigation screenshots, or real pictures from the web. For pictures also select browser_image_collect and leave artifact_extensions empty, since a found picture keeps its own format. False when capture is just a tool implementation detail or the user prohibits attachments.",
             },
             "browser_capture_extent": {
                 "type": "string", "enum": ["auto", "viewport", "full_page"],
@@ -577,7 +602,8 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "description": (
                     "Optional explicit scheduler action for this same scope request. Use run when the turn needs "
                     "to execute an existing scheduled task now; mutate when changing saved jobs or reminders; "
-                    "inspect only for read-only inventory/status."
+                    "inspect only for read-only inventory/status. To change a job and also start it now, use mutate with "
+                    "the capabilities scheduler_mutate and scheduler_run, make the change, then request run."
                 ),
                 "enum": ["inspect", "run", "mutate"],
             },
@@ -605,7 +631,7 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "description": _RESEARCH_EFFORT_GUIDANCE},
             "research_questions": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 1200},
                 "description": "Material facts required by the original request, in the user's language. Exclude optional background, media and invented extra requirements."},
-            **outcome_scope_properties(validate_update_tokens=False, planner=True),
+            **_goal_fields(),
             "evidence_policy": {
                 "type": "string",
                 "enum": ["retained", "mixed"],
@@ -627,6 +653,15 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "description": "For browser discovery without a search tool, include independent public page URLs "
                                "ready for an immediate text read, including search result pages when necessary. Cover independent evidence requirements in parallel. Require browser_read_pages. Omit for supplied URLs, "
                                "interactive work, or when using initial_public_search. Never guess item URLs.",
+            },
+            "site_values": {
+                "type": "array", "maxItems": 8, "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "description": "Whatever the user gave that a website needs entered or chosen before it shows the answer: any text, number, "
+                               "date, place or option for its form, calendar, menu or map, such as a parcel's weight and destination for its postage. "
+                               "Without them a page shows only general details, such as a lowest price. "
+                               "Pages come first. Give these values only when the user names or links that website, or when pages "
+                               "already read in this request leave the answer open. Otherwise omit them.",
             },
             "backup_public_pages": {
                 "type": "array", "maxItems": 3, "uniqueItems": True,
@@ -654,7 +689,8 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                                "Omit for supplied sources or clarification. Use one plain query for simple lookups. "
                                "For open lists without separate fields send one plain query. Otherwise bind queries to outcome and mandatory field IDs. "
                                "Seek several qualifying facts together, then preferences. Named comparisons: one query per subject with "
-                               "exact subject name and key requested facts. Never guess domains. Restrict sites only if requested.",
+                               "exact subject name and key requested facts. Never add an answer you expect, such as a figure, or a "
+                               "shop, publisher or site that the user did not name. Never guess domains. Restrict sites only if requested.",
             },
             "listing_snapshot": {
                 "type": "object", "additionalProperties": False, "required": ["url"],
@@ -670,7 +706,14 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
             "research_refresh": {"type": "boolean", "description": "Discard same-request read snapshots only when a new observation is explicitly required. Does not reset the research allowance."},
             "tracking_mode": {"type":"string", "enum":["unspecified","live","recurring","clarify"],
                 "description":"Choose live for bounded urgent checks. For setup use action and setup_preparation, "
-                "with only creation required unless a current lookup is also requested. Choose recurring for continuing schedules. If intent or lifetime is uncertain, choose clarify. Never invent a lifetime."},
+                "with only creation required unless a current lookup is also requested. Choose recurring for continuing schedules. If intent or lifetime is uncertain, choose clarify. Never invent a lifetime. "
+                "A request to keep watching or following something is tracking, also as one part beside questions to answer now."},
+            "tracking_details_quote": {"type": "string", "maxLength": 300,
+                "description": "With live or recurring for a new tracker or schedule: copy the user's exact words that say how long "
+                "to watch, or at which times to repeat. The date of an event is neither. Omit when the user did not say."},
+            "tracked_fact_id": {"type": "string", "maxLength": 100,
+                "description": "With live, recurring or clarify beside questions to answer now: the id of the fact in required_outcomes "
+                "that states how the thing to be watched stands today. Plan that fact with the tool that reads it, such as the forecast."},
             "reason": {"type": "string", "description": "Brief structured reason for the requested scope."},
         },
         "required": ["capabilities"],
@@ -688,17 +731,6 @@ _REQUESTED_OUTCOMES = frozenset({"unspecified", "generated_media"})
 _TOOL_SCOPE_DECISION_CACHE_NAMESPACE = "tool_scope.decision"
 _TOOL_SCOPE_DECISION_CACHE_VERSION = "v63-page-output-selection"
 _TOOL_SCOPE_DECISION_CACHE_TTL_SECONDS = 24 * 60 * 60
-_SCOPE_CAPABILITY_ALIASES = {
-    "browser": "web",
-    "browser_tools": "web",
-    "browser_interaction": "web",
-}
-
-
-def _normalize_scope_capability(value: object) -> str:
-    capability = str(value or "").strip().lower()
-    return _SCOPE_CAPABILITY_ALIASES.get(capability, capability)
-
 
 def _normalize_connector_app_id(value: object) -> str:
     return str(value or "").strip().lower()
@@ -745,6 +777,28 @@ def _explicit_scope_tool_names(arguments: Mapping[str, object]) -> tuple[str, ..
         for key in ("tool_names", "required_tool_names")
         for value in (arguments.get(key) if isinstance(arguments.get(key), list) else ())
         if isinstance(value, str) and value.strip()))
+
+
+def _with_site_worker(arguments: Mapping[str, object], available: Iterable[str]) -> dict[str, object]:
+    """Values that a site needs first take the browser worker. Reading a page would show only its general details."""
+    arguments = dict(arguments)
+    values = arguments.get("site_values")
+    if not isinstance(values, list) or not any(isinstance(value, str) and value.strip() for value in values):
+        return arguments
+    if not {"browser_run_task", "browser_read_pages"}.issubset(available):
+        return arguments
+    # The worker only looks things up. An action on the site stays in one tab with the browser's own tools.
+    outcomes = arguments.get("required_outcomes")
+    if arguments.get("browser_action_confirmation") or any(
+            isinstance(row, Mapping) and row.get("kind") == "action" for row in (outcomes if isinstance(outcomes, list) else ())):
+        return arguments
+    # The reader stays at hand for the pages that the worker finds.
+    others = [name for name in _explicit_scope_tool_names(arguments) if name not in _BROWSER_INTERACTION_SCOPE_TOOLS]
+    arguments["tool_names"] = list(dict.fromkeys(["browser_run_task", "browser_read_pages", *others]))
+    arguments["required_tool_names"] = ["browser_run_task"]
+    for key in ("initial_public_search", "initial_public_pages", "backup_public_pages", "named_site_search_pages"):
+        arguments.pop(key, None)
+    return arguments
 
 
 def _validated_embedded_media_artifact_extensions(value: object) -> tuple[str, ...]:
@@ -816,8 +870,8 @@ def compact_initial_scope(tool):
         "capabilities", "tool_names", "required_tool_names", "artifact_extensions",
         "excluded_artifact_extensions", "embedded_media_artifact_extensions", "source_evidence",
         "source_user_requested", "include_local_path_details", "direct_read_complete_request", "required_outcomes",
-        "connector_app_ids", "scheduler_action", "tracking_mode", "initial_public_search", "initial_public_pages",
-        "backup_public_pages", "named_site_search_pages", "source_artifact_delivery_requested",
+        "connector_app_ids", "scheduler_action", "tracking_mode", "tracking_details_quote", "tracked_fact_id", "initial_public_search",
+        "initial_public_pages", "backup_public_pages", "named_site_search_pages", "site_values", "source_artifact_delivery_requested",
         "source_artifact_request_evidence",
         "learned_skill_id",
     }
@@ -846,7 +900,7 @@ def compact_initial_scope(tool):
         return None
     projected["artifact_extensions"] = {
         **projected["artifact_extensions"],
-        "description": "Final file suffixes including the dot, or [] when no file should be delivered.",
+        "description": f"Final file suffixes including the dot, or [] when no file should be delivered. {_CHART_FORMAT_GUIDANCE}",
     }
     # Keep discovery and citation requirements visible on the same first call
     # as plain chat. The model declares outcomes and the existing workflow
@@ -866,9 +920,9 @@ def compact_initial_scope(tool):
         )
         if "browser_run_task" in names:
             public += (
-                "Pages read this way show only what a site shows every visitor. When the answer appears only after the "
-                "user's own values are set on a site, such as dates with a route or a party size, list browser_run_task "
-                "in tool_names and required_tool_names instead, and omit the discovery fields. "
+                "Pages come first, and a website is used only for what they leave open. When the user names or links a site that shows the answer only "
+                "after something the user gave is entered or chosen there, name those values in "
+                "site_values, list browser_run_task in tool_names and required_tool_names instead, and omit the discovery fields. "
             )
     # Advertise the same registered format choices used by scope resolution.
     # This is capability information, not a file request or a tool decision.
@@ -930,6 +984,33 @@ def _exact_scope_tools_for_capability(capability: str, tool_names: Iterable[str]
     else:
         return ()
     return tuple(dict.fromkeys(tool_name for tool_name in tool_names if tool_name in capability_tools))
+
+
+def _with_named_families(arguments: Mapping[str, object]) -> Mapping[str, object]:
+    """Add the capability of a named tool when its rules hang on it: research, account consent, job actions."""
+    declared = arguments.get("capabilities")
+    declared = declared if isinstance(declared, list) else []
+    names = _explicit_scope_tool_names(arguments)
+    if set(names).intersection(value for value in declared if isinstance(value, str)):
+        return arguments
+    present = {_normalize_scope_capability(value) for value in declared if isinstance(value, str)}
+    # A saved job brings its own account access. Starting it opens none of its mail or calendar tools here.
+    runs_job = "scheduler_run" in present or arguments.get("scheduler_action") == "run"
+    families = [family for family in ("connector", "skill_pack") if family not in present
+                and not (family == "connector" and runs_job)
+                and not (family == "skill_pack" and "connector" in present)]
+    # A tracker plan names its readers as probes, not as research for the answer.
+    if not present.intersection({"web", "live_tracking"}):
+        families.append("web")
+    if (arguments.get("scheduler_action") not in {"inspect", "run", "mutate"}
+            and not present.intersection({"scheduler_read", "scheduler_run", "scheduler_mutate"})):
+        # The strongest named action decides. The checks for that action stay the same.
+        families.append("scheduler_mutate" if set(names).intersection(_SCHEDULER_MUTATE_TOOLS)
+                        else "scheduler_run" if set(names).intersection(_SCHEDULER_RUN_TOOLS) else "scheduler_read")
+    missing = [family for family in families if set(names).intersection(
+        _SKILL_PACK_TOOLS if family == "skill_pack" else _CONNECTOR_TYPED_TOOLS if family == "connector"
+        else _exact_scope_tools_for_capability(family, names))]
+    return {**arguments, "capabilities": [*declared, *missing]} if missing else arguments
 
 
 _LOCAL_ARTIFACT_SOURCE_COMPANIONS: dict[str, tuple[str, ...]] = {
@@ -1065,6 +1146,10 @@ class TurnToolEvidence:
     submitted_user_message: str | None = None
     browser_skills: tuple[SkillRecord, ...] = ()
     saved_context_available: bool = False
+    # The user replied to a message of Nullion, and the jobs and reminders of the exchange just before.
+    quoted_message: bool = False
+    recent_saved_items: tuple[str, ...] = ()
+    previous_exchange: str = ""
 
     @property
     def artifact_requested(self) -> bool:
@@ -1076,6 +1161,18 @@ class TurnToolEvidence:
 
     def has_prior_tool_scope(self, scope: str) -> bool:
         return scope in set(self.prior_tool_scopes)
+
+
+def start_waits_for_change(registry, results) -> bool:
+    """Whether a scope opens the start of a job although the change planned with it hasn't completed.
+
+    The start would run the old version of the job, which may send something. Any completed change to a job or
+    reminder counts, whichever one it was.
+    """
+    decision = getattr(registry, "turn_tool_scope_decision", None)
+    return (decision is not None and decision.scheduler_action == "run"
+            and "mutate" in decision.allowed_scheduler_actions
+            and not any(row.tool_name in _SCHEDULER_MUTATE_TOOLS and row.status == "completed" for row in results))
 
 
 def _source_quote_is_verified(evidence, quote, *, tool_names=(), registry=None, submitted_only=False):
@@ -1137,6 +1234,8 @@ class TurnToolScopeDecision:
     # discovery to reads does not discard a previously declared action, and
     # discovering object metadata never adds a new action to this contract.
     scheduler_effect_actions: tuple[str, ...] = ()
+    # Runtime-owned: the plan holds a job or reminder change and also something to find out now.
+    answers_beside_change: bool = False
     skill_pack_action: str = "none"
     connector_app_ids: tuple[str, ...] = ()
     connector_source_user_requested: bool = False
@@ -1149,6 +1248,8 @@ class TurnToolScopeDecision:
     source_artifact_extensions: tuple[str, ...] | None = None
     requested_tool_names: tuple[str, ...] = ()
     required_tool_names: tuple[str, ...] = ()
+    # Runtime-owned: tools a plan named itself. Requested tools also hold what came along with a capability.
+    named_tool_names: tuple[str, ...] = ()
     requested_artifact_extensions: tuple[str, ...] = ()
     excluded_artifact_extensions: tuple[str, ...] = ()
     required_embedded_media_extensions: tuple[str, ...] = ()
@@ -1157,6 +1258,8 @@ class TurnToolScopeDecision:
     evidence_policy: str = "fresh"
     # Runtime-owned: an earlier plan of this turn asked for new searches or pages.
     plans_new_reads: bool = False
+    # Runtime-owned: nobody has chosen between earlier and new pages yet, so a plan for fresh ones counts.
+    evidence_policy_open: bool = False
     research_effort: str = "standard"
     research_questions: tuple[str, ...] = ()
 
@@ -1621,6 +1724,12 @@ class ScopedTurnToolRegistry:
             return False
         return True
 
+    def _wants_found_pictures(self, delivery_requested, quote, tool_names) -> bool:
+        """Whether the plan proves, with the person's own words, that they want pictures from the web as such."""
+        quote = " ".join(str(quote or "").split())
+        return bool(delivery_requested is True and quote and "browser_image_collect" in tool_names
+                    and quote in " ".join(self._evidence.current_user_message.split()))
+
     def _contextual_browser_screenshot_allowed(self) -> bool:
         return self._evidence.context_linked and self._evidence.has_prior_tool_scope("web")
 
@@ -1703,9 +1812,42 @@ class ScopedTurnToolRegistry:
             return False
         return spec.side_effect_class == ToolSideEffectClass.READ and not spec.requires_approval
 
+    def _only_reads(self, name):
+        """A program only reaches the tools that this scope allows, so it can only read here too."""
+        if name in {_SCOPE_REQUEST_TOOL_NAME, "code_mode"}:
+            return True
+        try:
+            spec = self._delegate.get_spec(name)
+        except KeyError:
+            return False
+        return spec.side_effect_class == ToolSideEffectClass.READ and not spec.requires_approval
+
+    def _named_tool_opens(self, tool_name: str, *, changes_job: bool, answers_beside_change: bool = False,
+                          excluded_extensions: Iterable[str] = ()) -> bool:
+        """Whether a tool that the plan names opens, whatever the request is about.
+
+        Only what protects the person can refuse it. Jobs and accounts keep their own rules for the declared
+        action and the person's own words, and every call still passes the permission check of its tool.
+        """
+        if self._is_scheduler_tool_name(tool_name) or self._is_connector_tool_name(tool_name):
+            return False
+        try:
+            spec = self._delegate.get_spec(tool_name)
+        except KeyError:
+            return False
+        formats = set(spec.produced_artifact_extensions)
+        if formats and formats.issubset(set(excluded_extensions)):
+            return False
+        if tool_name == "file_read" and self._evidence.slash_prefixed_literal and not self._evidence.has_attachments:
+            return False
+        # While a job is set up or started, its own sending, buying and other actions must not happen here too.
+        # A question beside it may still need a site opened, where buying and booking ask for a yes of their own.
+        return (not changes_job or spec.side_effect_class is ToolSideEffectClass.READ
+                or spec.side_effect_class is ToolSideEffectClass.WRITE and bool(
+                    formats or answers_beside_change and _exact_scope_tools_for_capability("web", (tool_name,))))
+
     def _is_allowed_tool_name(self, tool_name: str) -> bool:
-        if (self.turn_tool_scope_decision.tracking_question_deferred and tool_name != _SCOPE_REQUEST_TOOL_NAME
-                and not self._public_read(tool_name)):
+        if self.turn_tool_scope_decision.tracking_question_deferred and not self._only_reads(tool_name):
             return False
         if self.turn_tool_scope_decision.public_source_scope == "supplied_only" and tool_name in _UNBOUND_READS:
             return False
@@ -1726,6 +1868,12 @@ class ScopedTurnToolRegistry:
             native_foreground_read = (decision.scheduler_action == "run"
                 and _LOCAL_FILE_READ_TOOLS.intersection(decision.required_tool_names))
             return not native_foreground_read or tool_name in decision.requested_tool_names
+        if (tool_name in _LOCAL_FILE_TOOLS_BESIDE_SHELL
+                and (self._evidence.has_attachments or self._evidence.context_linked)
+                and not self.turn_tool_scope_decision.source_artifact_retrieval_only
+                and self.turn_tool_scope_decision.scheduler_action not in {"mutate", "run"}):
+            # With only the command line in view, a file that was sent is read through it and waits for an approval.
+            return True
         if tool_name in {"chat_history_search", "memory_search"}:
             try:
                 spec = self._delegate.get_spec(tool_name)
@@ -1772,6 +1920,12 @@ class ScopedTurnToolRegistry:
                 and set(getattr(producer_spec, 'produced_artifact_extensions', ())).intersection(self.turn_tool_scope_decision.source_artifact_extensions or ())
                 and tool_name not in self.turn_tool_scope_decision.required_tool_names):
             return False
+        if tool_name in self.turn_tool_scope_decision.named_tool_names and self._named_tool_opens(
+                tool_name, changes_job=self.turn_tool_scope_decision.scheduler_action in {"run", "mutate"},
+                answers_beside_change=self.turn_tool_scope_decision.answers_beside_change,
+                excluded_extensions=self.turn_tool_scope_decision.excluded_artifact_extensions):
+            return not (self.turn_tool_scope_decision.source_artifact_retrieval_only
+                        and tool_name in (_STRUCTURED_ARTIFACT_TOOLS | _LOCAL_FILE_MUTATION_TOOLS | _LOCAL_SHELL_TOOLS))
         if (producer_spec is not None and getattr(producer_spec, "produced_artifact_extensions", ())
                 and producer_spec.side_effect_class is ToolSideEffectClass.WRITE
                 and not producer_spec.source_artifact_only
@@ -1827,7 +1981,10 @@ class ScopedTurnToolRegistry:
             )
         ):
             return False
-        if scheduler_action == "mutate" and not is_scheduler_tool:
+        if (scheduler_action == "mutate" and not is_scheduler_tool
+                and not ((self.turn_tool_scope_decision.answers_beside_change
+                          or tool_name in self.turn_tool_scope_decision.named_tool_names)
+                         and self._read_names((tool_name,)))):
             return tool_name in {"file_read", "file_search", "workspace_summary"} and self._evidence.has_attachments
         if (
             self._evidence.artifact_requested
@@ -2185,6 +2342,31 @@ class ScopedTurnToolRegistry:
             for definition in definitions
         ]
 
+    def _has_public_reading_part(self, arguments: Mapping[str, object]) -> bool:
+        """Whether the plan reads public pages now, alone or beside other work.
+
+        A scheduled run plans its own reads. What a job will read later is part of its instructions, not of this turn.
+        """
+        if only_reads_public_pages(arguments):
+            return True
+        if (not reads_public_pages(arguments)
+                or getattr(self._delegate, "scheduled_task_execution_registry", False)):
+            return False
+        changes = arguments.get("scheduler_action") in ("run", "mutate") or {
+            "scheduler_run", "scheduler_mutate"}.intersection(map(_normalize_scope_capability, arguments["capabilities"]))
+        return not changes or self._answers_beside_change(arguments)
+
+    def _answers_beside_change(self, arguments: Mapping[str, object]) -> bool:
+        """Whether the plan also holds a goal that is no change, such as the weather besides a reminder."""
+        return self.turn_tool_scope_decision.answers_beside_change or any(
+            isinstance(row, Mapping) and row.get("kind", "fact") in {"fact", "source_link", "listed_link", "read_coverage"}
+            and row.get("required") is not False for row in arguments.get("required_outcomes") or ())
+
+    def _read_names(self, names: Iterable[str]) -> tuple[str, ...]:
+        registered = {spec.name: spec for spec in self._delegate.list_specs()}
+        return tuple(name for name in names
+                     if name in registered and registered[name].side_effect_class is ToolSideEffectClass.READ)
+
     def _tool_names_for_scope_request(self, arguments: dict[str, object]) -> tuple[str, ...]:
         raw_capabilities = arguments.get("capabilities")
         capabilities = tuple(
@@ -2351,10 +2533,19 @@ class ScopedTurnToolRegistry:
                     spec = self._delegate.get_spec(name)
                     if spec.side_effect_class is ToolSideEffectClass.READ and (
                             name in _LOCAL_FILE_READ_TOOLS
+                            or capability == "connector"
                             or capability in _DIRECT_PUBLIC_READ_CAPABILITY_TAGS and capability in spec.capability_tags):
                         requested.append(name)
                 continue
             if scheduler_mutation_scope and capability not in {"scheduler_mutate", "scheduler_read"}:
+                if self._answers_beside_change(arguments):
+                    # Not a tool of the future job: the same request also asks for an answer now.
+                    requested.extend(self._read_names(self._tool_names_for_scope_request(
+                        {**arguments, "capabilities": [capability], "scheduler_action": "none"})))
+                    continue
+                if capability == "connector":
+                    # The person's own words are still checked before an account read opens.
+                    requested.extend(self._read_names(_exact_scope_tools_for_capability(capability, exact_tool_names)))
                 if capability == "local_files" and self._evidence.has_attachments:
                     requested.extend(["file_read", "file_search", "workspace_summary"])
                 continue
@@ -2376,18 +2567,6 @@ class ScopedTurnToolRegistry:
             ):
                 continue
             exact_for_capability = _exact_scope_tools_for_capability(capability, exact_tool_names)
-            if exact_for_capability:
-                exact_requested_extensions = set(self._evidence.requested_extensions).union(
-                    requested_artifact_extensions
-                )
-                exact_for_capability = tuple(
-                    tool_name
-                    for tool_name in exact_for_capability
-                    if tool_name not in _BROWSER_VISUAL_CAPTURE_TOOLS
-                    or self._browser_visual_capture_allowed(tool_name, exact_requested_extensions)
-                    or (tool_name == "browser_screenshot" and (self._evidence.has_prior_tool_scope("web")
-                        or tool_name in (arguments.get("required_tool_names") or ())))
-                )
             if exact_for_capability:
                 exact_available = tuple(tool_name for tool_name in exact_for_capability if tool_name in available)
                 if exact_available:
@@ -2451,7 +2630,8 @@ class ScopedTurnToolRegistry:
             elif capability == "market_data":
                 requested.append("market_quote")
             elif capability == "image_generation":
-                requested.append("image_generate")
+                # Without an image model the local renderer can still draw.
+                requested.append("image_generate" if "image_generate" in available else "image_render")
             elif capability == "local_files":
                 requested.extend(sorted(_LOCAL_FILE_TOOLS | _ARCHIVE_TOOLS))
                 for extension in requested_artifact_extensions:
@@ -2545,8 +2725,10 @@ class ScopedTurnToolRegistry:
             requested_artifact_extensions=tuple(requested_artifact_extensions)))
         if artifact_scope_allowed and not source_delivery_requested and not scheduler_mutation_scope and not capture_selection:
             requested.extend(sorted(production_names))
-        requested.extend(name for name in exact_tool_names
-                         if name in available and self._requires_explicit_scope(name))
+        changes_job = (scheduler_mutation_scope or scheduler_run_scope
+                       or self.turn_tool_scope_decision.scheduler_action in {"run", "mutate"})
+        requested.extend(name for name in exact_tool_names if name in available and self._named_tool_opens(
+            name, changes_job=changes_job, answers_beside_change=self._answers_beside_change(arguments)))
         # A scheduler label does not establish its persisted resource kind.
         # Once an inventory read is selected, expose related read inventories
         # by native metadata without loading their records or enabling writes.
@@ -2684,11 +2866,50 @@ class ScopedTurnToolRegistry:
         """Only a scope change within this turn inherits its authorized page media."""
         amended = ScopedTurnToolRegistry(self._delegate if delegate is None else delegate,
                                          evidence=self._evidence, tool_scope_decision=tool_scope_decision)
+        amended._asked_for_tracked_fact = getattr(self, "_asked_for_tracked_fact", False)
         if (self.turn_tool_scope_decision.public_source_scope == "supplied_only"
                 and tool_scope_decision.public_source_scope == "supplied_only"):
             amended._captured_media.update(self._captured_media)
             amended._supplied_sessions.update(self._supplied_sessions)
         return amended
+
+    def _names_a_website(self, arguments):
+        """Whether the user or the plan says on which website the worker has to do its task."""
+        return self._evidence.has_url_target or any(arguments.get(key) for key in (
+            "browser_only", "named_site_search_pages", "site_values", "browser_action_confirmation"))
+
+    def _pages_come_before_the_worker(self, arguments):
+        """Whether a plan gives the website worker several open parts and names no website.
+
+        The worker does one task on one website. Pages answer such parts together, and the worker follows once for what
+        they leave open. That second plan carries the parts as values for the site.
+        """
+        rows = arguments.get("required_outcomes") or ()
+        return ("browser_run_task" in (arguments.get("required_tool_names") or ())
+                and not self._names_a_website(arguments) and not self._evidence.has_attachments
+                and not any(arguments.get(key) for key in ("initial_public_search", "initial_public_pages"))
+                and {_normalize_scope_capability(name) for name in arguments.get("capabilities") or ()} <= {"web", "weather"}
+                and all(isinstance(row, Mapping) and row.get("kind", "fact") in {"fact", "source_link", "listed_link"} for row in rows)
+                and sum(row.get("kind", "fact") == "fact" for row in rows) > 1)
+
+    def _read_pages_instead_of_worker(self, arguments):
+        """Give a plan the page reader in the place of the website worker."""
+        if "browser_read_pages" not in {spec.name for spec in self._delegate.list_specs()}:
+            return
+        for key in ("tool_names", "required_tool_names"):
+            names = [name for name in arguments.get(key) or () if name != "browser_run_task"]
+            arguments[key] = list(dict.fromkeys([*names, "browser_read_pages"]))
+
+    def _tracking_details_missing(self, mode, names, quote):
+        """Whether a plan sets up new tracking without words of the user for how long to watch or when to repeat."""
+        settled, evidence = self.turn_tool_scope_decision, self._evidence
+        quote = " ".join(str(quote or "").split()).casefold()
+        return (mode in {"live", "recurring"} and settled.tracking_answer is None
+                and settled.tracking_mode not in {"live", "recurring"}
+                and {name for name in names if not self._only_reads(name)}.intersection(
+                    _LIVE_TRACKING_TOOLS | _SCHEDULER_MUTATE_TOOLS) <= {"create_live_tracker", "create_cron"}
+                and not (quote and any(quote in " ".join(text.split()).casefold()
+                                       for text in (evidence.current_user_message, *evidence.linked_user_messages))))
 
     def with_tracking_answer(self, answer):
         """Carry the user's answer to our tracking question; a picked mode is settled."""
@@ -2743,6 +2964,15 @@ class ScopedTurnToolRegistry:
             if delegate is not self._delegate:
                 return self._amended_scope(delegate=delegate,
                     tool_scope_decision=self.turn_tool_scope_decision).apply_scope_request(invocation)
+        web_named_only = "web" not in {_normalize_scope_capability(value) for value in args.get("capabilities") or ()
+                                       if isinstance(value, str)}
+        if (with_families := _with_named_families(args)) is not args:
+            invocation = replace(invocation, arguments=with_families)
+        if (self._evidence.has_email_address_target and not invocation.arguments.get("source_evidence")
+                and set(_explicit_scope_tool_names(invocation.arguments)) & _CONNECTOR_TYPED_TOOLS == {"email_send"}):
+            # The person typed the address to write to. Sending still needs its own approval.
+            invocation = replace(invocation, arguments={**invocation.arguments, "source_user_requested": True,
+                                                        "source_evidence": self._evidence.current_user_message})
         scope_arguments = dict(invocation.arguments)
         # The offered schema has more than one name for public web access. Every
         # later comparison uses the canonical one, or a plan that names the
@@ -2758,6 +2988,18 @@ class ScopedTurnToolRegistry:
             # follow_links uses ordinary discovery within any existing listing.
             if requested in ("supplied_only", "listed_items"):
                 source_scope = requested
+        public_part = self._has_public_reading_part(scope_arguments)
+        if source_scope != "supplied_only" and public_part:
+            others = [name for name in scope_arguments.get("required_tool_names") or ()
+                      if not only_reads_public_pages(scope_arguments) and isinstance(name, str)
+                      and not _exact_scope_tools_for_capability("web", (name,))]
+            scope_arguments = _with_site_worker(scope_arguments, self._delegate_tool_names())
+            if others:
+                # The worker replaces the web tools, never what another part of the request needs.
+                scope_arguments["required_tool_names"] = list(dict.fromkeys(
+                    [*scope_arguments["required_tool_names"], *others]))
+            invocation = replace(invocation, arguments=scope_arguments)
+            scope_arguments = dict(scope_arguments)
         browser_only = self.turn_tool_scope_decision.browser_only or scope_arguments.get("browser_only") is True
         selected = _explicit_scope_tool_names(scope_arguments)
         # Some models repeat the exact tool IDs in the capability field.
@@ -2773,7 +3015,7 @@ class ScopedTurnToolRegistry:
                         for name in selected)):
             scope_arguments["capabilities"] = ["connector"]
             invocation = replace(invocation, arguments=scope_arguments)
-        public_reader = (scope_arguments.get("capabilities") == ["web"]
+        public_reader = (public_part
             and "browser_read_pages" in self._delegate_tool_names()
             and (reader := self._delegate.get_spec("browser_read_pages")).side_effect_class is ToolSideEffectClass.READ
             and not reader.requires_approval)
@@ -2861,11 +3103,32 @@ class ScopedTurnToolRegistry:
             mode = scope_arguments["tracking_mode"] = picked
         requested_names = set(_explicit_scope_tool_names(scope_arguments))
         deferred = self.turn_tool_scope_decision.tracking_question_deferred
-        if deferred and (mode in {"live", "recurring"} or requested_names.intersection(
-                _LIVE_TRACKING_TOOLS | _SCHEDULER_MUTATE_TOOLS | _SCHEDULER_RUN_TOOLS)):
-            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
-                "reason": "tracking_question_deferred", "executed": False,
-                "message": "Answer the current facts now. Tracking awaits the user's choice."}), self
+        waits = _LIVE_TRACKING_TOOLS | _SCHEDULER_MUTATE_TOOLS | _SCHEDULER_RUN_TOOLS
+        waiting_ids = []
+        if deferred and (mode != "unspecified" or requested_names.intersection(waits)):
+            reads = {name for name in requested_names if self._only_reads(name)} - waits
+            if not reads:
+                return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                    "reason": "tracking_question_deferred", "executed": False,
+                    "message": TRACKING_QUESTION_WAITS}), self
+            # What the answer needs is opened now. The rest of this plan waits for the person's choice.
+            for key in ("tool_names", "required_tool_names"):
+                scope_arguments[key] = [name for name in scope_arguments.get(key) or () if name in reads]
+            scope_arguments["capabilities"] = sorted(
+                {_normalize_scope_capability(value) for value in scope_arguments.get("capabilities") or ()}
+                - {"live_tracking", "scheduler_mutate"})
+            if scope_arguments.get("scheduler_action") != "inspect":
+                scope_arguments["scheduler_action"] = "none"
+            scope_arguments.pop("scheduler_effect_actions", None)
+            if isinstance(rows := scope_arguments.get("required_outcomes"), list):
+                if _only_tracking_changes(name for name in requested_names if not self._only_reads(name)):
+                    waiting_ids = [row["id"] for row in rows if isinstance(row, Mapping)
+                                   and row.get("kind") == "action" and isinstance(row.get("id"), str)]
+                scope_arguments["required_outcomes"] = [
+                    row for row in rows if not (isinstance(row, Mapping) and row.get("kind") == "action")]
+            mode, requested_names = "unspecified", reads
+            scope_arguments["tracking_mode"] = mode
+            invocation = replace(invocation, arguments=scope_arguments)
         if mode == 'clarify' and 'tracking_mode' not in scope_arguments:
             # A later structured creation plan can resolve an earlier choice.
             # Visibility never grants consent or performs the mutation, and an
@@ -2883,30 +3146,55 @@ class ScopedTurnToolRegistry:
         # A selected live mutation does establish that operation's resource kind.
         if mode == "unspecified" and requested_names.intersection(_LIVE_TRACKING_TOOLS - {'list_live_trackers'}):
             mode = "live"
-        # A read-only plan can answer the current question before the user
-        # chooses a monitoring mode. Never widen a clarification to a write.
+        # The parts that only need a read are answered before the user chooses
+        # a monitoring mode. Never widen a clarification to a write.
+        # A plan can call tracking settled although the user never said how long or when. The answer comes first then too.
         defer_tracking = False
-        if mode == "clarify":
+        # A task on a named website needs the worker, which could not run while the question waits.
+        unsettled = (self._tracking_details_missing(mode, requested_names, scope_arguments.get("tracking_details_quote"))
+                     and not ("browser_run_task" in requested_names and self._names_a_website(scope_arguments)))
+        if mode == "clarify" or unsettled:
             capabilities = {_normalize_scope_capability(c) for c in scope_arguments.get("capabilities", ())}
             declarations = scope_arguments.get("required_outcomes") or ()
-            public = {name for name in requested_names if self._public_read(name)}
-            if (public and "web" in capabilities and capabilities <= {"web", "live_tracking"}
-                    and requested_names <= public | _LIVE_TRACKING_TOOLS
-                    and scope_arguments.get("scheduler_action") in (None, "none") and declarations
-                    and all(isinstance(row, Mapping) and not row.get("itemized")
+            tracking_tools = TRACKING_SETUP_TOOLS
+            reads = {name for name in requested_names if self._only_reads(name)} - tracking_tools
+            # Steps on a website wait for the answer too.
+            waiting = tracking_tools.union(_exact_scope_tools_for_capability("web", tuple(requested_names)))
+            capabilities -= {"live_tracking", "scheduler_mutate"}
+            if (reads and capabilities and requested_names <= reads | waiting
+                    and scope_arguments.get("scheduler_action") in (None, "none", "mutate") and declarations
+                    and all(isinstance(row, Mapping)
                             and row.get("kind", "fact") in {"fact", "source_link", "listed_link", "action"}
                             for row in declarations)
                     and len({row["id"] for row in declarations if isinstance(row.get("id"), str)}) == len(declarations)
                     and any(row.get("kind", "fact") == "fact" for row in declarations)):
+                facts = {row.get("id") for row in declarations if row.get("kind", "fact") == "fact"}
+                if scope_arguments.get("tracked_fact_id") not in facts and not getattr(self, "_asked_for_tracked_fact", False):
+                    self._asked_for_tracked_fact = True
+                    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+                        "reason": "tracked_fact_missing", "executed": False, "suppress_activity": True,
+                        "recovery": {"kind": "correct_arguments", "retry_tool_name": "request_tool_scope",
+                            "approval_bypass": False,
+                            "instruction": "Tracking is set up after the user chose how. Send the same plan again and let the "
+                                           "answer show how the watched thing stands today: a required fact outcome for it, its "
+                                           "read tool in tool_names, required_tool_names and capabilities, and its id in "
+                                           "tracked_fact_id. If a planned fact already states it, name that one."},
+                    }, error="The answer comes before tracking, so the plan needs the watched thing as a fact to read now."), self
                 # Narrow only the selected tools. The ordinary web scope still
                 # enforces registration, source restrictions and permissions.
                 mode = "unspecified"
                 defer_tracking = True
-                scope_arguments["capabilities"] = ["web"]
+                scope_arguments["capabilities"] = sorted(capabilities)
+                scope_arguments.pop("scheduler_action", None)
                 for key in ("tool_names", "required_tool_names"):
                     if key in scope_arguments:
-                        scope_arguments[key] = [n for n in scope_arguments[key] if n in public]
+                        scope_arguments[key] = [n for n in scope_arguments[key] if n in reads]
+                if "browser_run_task" in requested_names and "web" in capabilities:
+                    self._read_pages_instead_of_worker(scope_arguments)
                 invocation = replace(invocation, arguments=scope_arguments)
+        if self._pages_come_before_the_worker(scope_arguments):
+            self._read_pages_instead_of_worker(scope_arguments)
+            invocation = replace(invocation, arguments=scope_arguments)
         if mode == "clarify":
             from nullion.live_tracking_tools import tracking_mode_clarification
             decision = replace(self.turn_tool_scope_decision, tracking_mode="clarify", scheduler_action="none",
@@ -2975,12 +3263,21 @@ class ScopedTurnToolRegistry:
         if scope_arguments.get("source_artifact_delivery_requested") is False:
             trusted_extensions.difference_update(source_extensions)
         disallowed_source_extensions = source_extensions - trusted_extensions if not source_delivery_requested else set()
+        explicit_names = _explicit_scope_tool_names(scope_arguments)
+        wants_found_pictures = self._wants_found_pictures(source_delivery_requested, request_quote, explicit_names)
+        if wants_found_pictures:
+            # A found picture keeps its own format, so one that only the plan names would hold it back.
+            formats = {spec.name: {*spec.source_artifact_extensions, *spec.produced_artifact_extensions}
+                       for spec in self._delegate.list_specs() if spec.name in explicit_names}
+            disallowed_source_extensions = formats.pop("browser_image_collect", set()) - trusted_extensions - {
+                extension for name, others in formats.items() if name != "browser_screenshot" for extension in others}
         if disallowed_source_extensions:
             scope_arguments["artifact_extensions"] = [
                 extension for extension in _validated_artifact_extensions(scope_arguments.get("artifact_extensions"))
                 if extension not in disallowed_source_extensions
             ]
-        if (source_delivery_requested and "browser_screenshot" in _explicit_scope_tool_names(scope_arguments)
+        # Beside found pictures, a screenshot is only a step on the way.
+        if (source_delivery_requested and not wants_found_pictures and "browser_screenshot" in explicit_names
                 and not _validated_artifact_extensions(scope_arguments.get("artifact_extensions"))
                 and ".png" not in _validated_artifact_extensions(scope_arguments.get("excluded_artifact_extensions"))):
             # The native screenshot tool has one output format. Bind it from
@@ -3110,7 +3407,7 @@ class ScopedTurnToolRegistry:
             # These are alternative probe implementations. A verified tracker
             # cannot be created until its exact final probe has been tested.
             required_tool_names = tuple(name for name in required_tool_names if name not in TRACKER_PROBE_READERS)
-        elif ("web" in capabilities and not scheduler_mutation_scope and not contextual_capture
+        elif ("web" in capabilities and not web_named_only and not scheduler_mutation_scope and not contextual_capture
                 and not lifecycle_only and not recovering_tool):
             required_tool_names = tuple(
                 dict.fromkeys(
@@ -3247,7 +3544,10 @@ class ScopedTurnToolRegistry:
             and not source_delivery_requested
         ):
             artifact_extensions = ()
-            tool_names = tuple(tool_name for tool_name in tool_names if tool_name not in _STRUCTURED_ARTIFACT_TOOLS)
+            tool_names = tuple(tool_name for tool_name in tool_names if tool_name not in _STRUCTURED_ARTIFACT_TOOLS
+                               or tool_name in explicitly_requested_tools)
+            # A file maker named beside a search is within reach, but the search does not owe a new file.
+            required_tool_names = tuple(name for name in required_tool_names if name not in _STRUCTURED_ARTIFACT_TOOLS)
         if "connector" in capabilities and connector_source_user_requested:
             connector_app_ids = (
                 tuple(app_id for app_id in connector_app_ids if app_id in set(active_app_ids))
@@ -3411,6 +3711,14 @@ class ScopedTurnToolRegistry:
             )
         )
         existing = self.turn_tool_scope_decision
+        answers_beside_change = self._answers_beside_change(scope_arguments) and bool(
+            capabilities.intersection({"scheduler_run", "scheduler_mutate"})
+            or existing.scheduler_action in {"run", "mutate"})
+        if scheduler_mutation_scope:
+            # Tools named for the coming job are open, but nothing has to be done with them now.
+            needed_now = set(scope_arguments.get("required_tool_names") or ()) if answers_beside_change else set()
+            required_tool_names = tuple(name for name in required_tool_names
+                if name in _SCHEDULER_TOOLS or name in needed_now)
         scheduler_action = existing.scheduler_action
         if "scheduler_mutate" in capabilities:
             scheduler_action = "mutate"
@@ -3515,7 +3823,7 @@ class ScopedTurnToolRegistry:
         )
         web_action = (
             existing.web_action
-            if scheduler_mutation_scope
+            if scheduler_mutation_scope and not answers_beside_change
             else "live_research"
             if "web" in capabilities and existing.web_action == "none"
             else existing.web_action
@@ -3536,7 +3844,14 @@ class ScopedTurnToolRegistry:
         retained_context = (invocation.flow_context or {}).get("retained_read_context")
         requested_policy = scope_arguments.get("evidence_policy")
         selected_receipt_ids = []
-        if (evidence_policy == "fresh" and requested_policy in ("retained", "mixed")
+        if (existing.evidence_policy_open and requested_policy in (None, "fresh")
+                and only_reads_public_pages({"capabilities": capabilities})
+                and all(map(self._public_read, named := _explicit_scope_tool_names(scope_arguments)))
+                and (named or planned_queries or invocation.arguments.get("initial_public_pages"))):
+            # The schema leaves the policy out for fresh reading. Any other request may need the earlier facts.
+            # Tools that come along with the capability do not count, only those the model named.
+            evidence_policy = "fresh"
+        elif (evidence_policy == "fresh" and requested_policy in ("retained", "mixed")
                 and self._evidence.context_linked and self._evidence.retained_read_available
                 and isinstance(retained_context, Mapping)
                 and retained_context.get("evidence_policy") == "undecided"):
@@ -3550,8 +3865,10 @@ class ScopedTurnToolRegistry:
                 ))
             if selected_receipt_ids:
                 # Pages saved from an earlier question can join a plan for new reads or an action that
-                # goes on in an open page. They never replace it.
+                # goes on in an open page. They never replace it. What is missing from a page that was saved only in
+                # part has to be read again, so the readers stay available for it.
                 evidence_policy = "mixed" if (existing.plans_new_reads
+                    or any(retained_records[receipt_id].get("saved_in_part") for receipt_id in selected_receipt_ids)
                     or (invocation.flow_context or {}).get("kept_browser_page") is True) else requested_policy
         elif (evidence_policy == "retained" and requested_policy == "mixed" and self._evidence.context_linked
                 and (invocation.flow_context or {}).get("_retained_public_scope_repair") is True
@@ -3581,6 +3898,7 @@ class ScopedTurnToolRegistry:
                     "browser_capture_request_evidence": scope_arguments.get("browser_capture_request_evidence", existing.browser_capture_request_evidence),
                 }, self._evidence.current_user_message),
                 evidence_policy=evidence_policy,
+                evidence_policy_open=existing.evidence_policy_open and evidence_policy != "fresh",
                 plans_new_reads=existing.plans_new_reads or evidence_policy == "fresh" and "web" in capabilities and bool(
                     invocation.arguments.get("initial_public_search") or invocation.arguments.get("initial_public_pages")),
                 **_research_scope_values({
@@ -3591,8 +3909,11 @@ class ScopedTurnToolRegistry:
                 tracking_answer=existing.tracking_answer,
                 web_action=web_action,
                 scheduler_action=scheduler_action,
+                answers_beside_change=answers_beside_change,
                 scheduler_effect_actions=existing.allowed_scheduler_actions or (
-                    tuple(dict.fromkeys(("inspect", scheduler_action)))
+                    # A plan can change a job and also start it. A second scope opens the start, see start_waits_for_change.
+                    tuple(dict.fromkeys(("inspect", scheduler_action, *(("run",) if scheduler_action == "mutate"
+                                                                        and "run" in requested_actions else ()))))
                     if scheduler_action in {"inspect", "run", "mutate"} else ()
                 ),
                 scheduler_toggle_enabled=scheduler_toggle_enabled,
@@ -3616,6 +3937,8 @@ class ScopedTurnToolRegistry:
                     if existing.source_artifact_delivery_requested else None),
                 requested_tool_names=merged_requested_tool_names,
                 required_tool_names=merged_required_tool_names,
+                named_tool_names=tuple(dict.fromkeys([*existing.named_tool_names,
+                    *(name for name in _explicit_scope_tool_names(scope_arguments) if name in merged_requested_tool_names)])),
                 requested_artifact_extensions=tuple(
                     extension
                     for extension in dict.fromkeys([*existing.requested_artifact_extensions, *artifact_extensions])
@@ -3739,6 +4062,10 @@ class ScopedTurnToolRegistry:
             from nullion.artifacts import artifact_root_for_principal
             production_guidance["artifact_production_guidance"] = ARTIFACT_PRODUCTION_GUIDANCE
             production_guidance["artifact_output_root"] = str(artifact_root_for_principal(invocation.principal_id))
+        if "image_generation" in unavailable_capabilities and "image_render" in callable_tool_names:
+            from nullion.reasoning_guidance import LOCAL_DRAWING_GUIDANCE
+            production_guidance["image_generation_unavailable_guidance"] = LOCAL_DRAWING_GUIDANCE
+        public_part = self._has_public_reading_part({**scope_arguments, "capabilities": sorted(capabilities)})
         from nullion.research_budget import current_budget
         if (budget := current_budget()) is not None:
             budget.configure(widened, widened.turn_tool_scope_decision)
@@ -3784,35 +4111,38 @@ class ScopedTurnToolRegistry:
                     **({"selected_retained_receipt_ids": selected_receipt_ids} if selected_receipt_ids else {}),
                     "research_effort": widened.turn_tool_scope_decision.research_effort,
                     **({"initial_public_pages": scope_arguments["initial_public_pages"]}
-                       if capabilities == {"web"} and "browser_read_pages" in callable_tool_names
+                       if public_part and "browser_read_pages" in callable_tool_names
                        and source_scope != "supplied_only" and not self._evidence.has_url_target
                        and not scope_arguments.get("initial_public_search")
                        and scope_arguments.get("initial_public_pages") else {}),
                     **({"initial_public_search": scope_arguments["initial_public_search"]}
-                       if capabilities == {"web"} and "initial_public_search" in scope_arguments and (
+                       if public_part and "initial_public_search" in scope_arguments and (
                            ("web_search" in callable_tool_names and "web_search" in explicitly_requested_tools)
-                           or (planned_search and browser_discovery and "browser_read_pages" in callable_required_tool_names)
+                           or (planned_search and browser_discovery and "browser_read_pages" in (
+                               callable_required_tool_names
+                               if only_reads_public_pages({"capabilities": capabilities}) else callable_tool_names))
                        ) else {}),
                     **({"backup_public_pages": scope_arguments["backup_public_pages"][:3]}
-                       if capabilities == {"web"} and "browser_read_pages" in callable_tool_names and not source_scope
+                       if public_part and "browser_read_pages" in callable_tool_names and not source_scope
                        and not self._evidence.has_url_target and scope_arguments.get("initial_public_search")
                        and isinstance(scope_arguments.get("backup_public_pages"), list) else {}),
                     # Pages planned next to searches are read with them.
                     **({"named_site_search_pages": beside_searches[:3]}
-                       if capabilities == {"web"} and "browser_read_pages" in callable_tool_names and not source_scope
+                       if public_part and "browser_read_pages" in callable_tool_names and not source_scope
                        and not self._evidence.has_url_target and scope_arguments.get("initial_public_search")
                        and (beside_searches := list(dict.fromkeys(
                            url for key in ("named_site_search_pages", "initial_public_pages")
                            if isinstance(urls := scope_arguments.get(key), list) for url in urls if isinstance(url, str)))) else {}),
                     **({"listing_snapshot": scope_arguments["listing_snapshot"]}
-                       if capabilities == {"web"} and isinstance(scope_arguments.get("listing_snapshot"), dict)
+                       if only_reads_public_pages({"capabilities": capabilities})
+                       and isinstance(scope_arguments.get("listing_snapshot"), dict)
                        else {}),
                     "research_questions": list(widened.turn_tool_scope_decision.research_questions),
                     "tracking_mode": widened.turn_tool_scope_decision.tracking_mode,
                     **({"tracking_question_deferred": True,
                         "deferred_outcome_ids": [row["id"] for row in declarations
                                                  if row.get("kind") == "action"]}
-                       if defer_tracking else {}),
+                       if defer_tracking else {"deferred_outcome_ids": waiting_ids} if waiting_ids else {}),
                     "connector_source_user_requested": widened.turn_tool_scope_decision.connector_source_user_requested,
                     "connector_source_evidence": widened.turn_tool_scope_decision.connector_source_evidence,
                     "scheduler_toggle_enabled": widened.turn_tool_scope_decision.scheduler_toggle_enabled,
@@ -4048,6 +4378,26 @@ def should_include_prior_turn_messages(conversation_result: object | None, *, ha
     return bool(has_prior_turns and turn_is_context_linked(conversation_result))
 
 
+def supplies_page(message: str) -> bool:
+    """Whether the message gives a page to work with, by its address.
+
+    A website written as example.com only names the site, just as its plain name does. The main model
+    plans that itself, so it needs no scope decision before it."""
+    from urllib.parse import urlsplit
+
+    for token in message.split():
+        target = extract_url_target(token)
+        if target is not None:
+            address = urlsplit(target.value)
+            try:
+                port = address.port
+            except ValueError:  # Words behind a colon are no port.
+                port = None
+            if "://" in token or address.path.strip("/") or address.query or port:
+                return True
+    return False
+
+
 def build_turn_tool_evidence(
     *,
     user_message: str,
@@ -4094,7 +4444,7 @@ def build_turn_tool_evidence(
         )
     )
     return TurnToolEvidence(
-        has_url_target=extract_url_target(user_message) is not None,
+        has_url_target=supplies_page(user_message),
         has_attachments=bool(has_attachments),
         has_email_address_target=_has_email_address_target(user_message),
         requested_extensions=normalized_extensions,
@@ -4184,7 +4534,7 @@ def _research_scope_values(payload):
 
 
 _SCOPE_DECISION_ADAPTER = TypeAdapter(TurnToolScopeDecision)
-_RUNTIME_SCOPE_FIELDS = {"plans_new_reads", "tracking_answer", "scheduler_effect_actions", "source_artifact_retrieval_only"}
+_RUNTIME_SCOPE_FIELDS = {"plans_new_reads", "evidence_policy_open", "tracking_answer", "scheduler_effect_actions", "source_artifact_retrieval_only"}
 _SCOPE_TAG_DEFAULTS = {
     "requested_outcome": ("unspecified", _REQUESTED_OUTCOMES),
     "web_action": ("none", _WEB_ACTIONS),
@@ -4639,7 +4989,7 @@ def _structured_connector_tool_family_app_ids_for_message(
                 continue
             # A complete registered tool identifier is an explicit metadata
             # reference. Natural-language families/aliases need model scope.
-            if re.search(r"(?<![\w.-])" + re.escape(tool_name.casefold()) + r"(?![\w.-])", raw_text):
+            if identifier_stands_alone(raw_text, tool_name.casefold()):
                 mentioned.append(app_id)
     return tuple(mentioned)
 
@@ -4800,45 +5150,6 @@ def _connector_source_token_scope_decision(
         # action plan. Requiring every visible read would force body access
         # even when the user asks only for collection headers.
         required_tool_names=(),
-        requested_artifact_extensions=tuple(requested_artifact_extensions),
-        required_embedded_media_extensions=tuple(required_embedded_media_extensions),
-        confidence=1.0,
-        valid=True,
-    )
-
-
-def _connector_source_token_decision_can_skip_classifier(decision: TurnToolScopeDecision) -> bool:
-    requested = set(decision.requested_tool_names)
-    return bool(requested) and requested.issubset({"email_search", "email_read"})
-
-
-def _email_target_scope_decision(
-    *,
-    registry,
-    active_connector_providers: Iterable[object],
-    requested_artifact_extensions: Iterable[str] = (),
-    required_embedded_media_extensions: Iterable[str] = (),
-) -> TurnToolScopeDecision | None:
-    try:
-        available_names = {str(getattr(spec, "name", "") or "") for spec in registry.list_specs()}
-    except Exception:
-        try:
-            available_names = {str(definition.get("name") or "") for definition in registry.list_tool_definitions()}
-        except Exception:
-            available_names = set()
-    connector_tools = _connector_structured_tools_from_context(active_connector_providers).intersection(available_names)
-    if "email_send" not in connector_tools:
-        return None
-    active_app_ids = set(_active_connector_app_ids_from_context(active_connector_providers))
-    if active_app_ids and "google-mail" not in active_app_ids:
-        return None
-    app_ids = ("google-mail",) if active_app_ids else ()
-    return TurnToolScopeDecision(
-        skill_pack_action="connector",
-        connector_app_ids=app_ids,
-        connector_source_user_requested=True,
-        requested_tool_names=("email_send",),
-        required_tool_names=("email_send",),
         requested_artifact_extensions=tuple(requested_artifact_extensions),
         required_embedded_media_extensions=tuple(required_embedded_media_extensions),
         confidence=1.0,
@@ -5357,19 +5668,6 @@ def build_turn_tool_scope_decision(
         or not _registry_has_scoped_special_tools(registry)
         or (not force_model_decision and not turn_tool_evidence_needs_model_scope_decision(evidence))
     ):
-        return TurnToolScopeDecision()
-    if (
-        not force_model_decision
-        and getattr(evidence, "artifact_requested", False)
-        and not getattr(evidence, "has_url_target", False)
-        and not getattr(evidence, "has_attachments", False)
-        and len(set(getattr(evidence, "requested_extensions", ()) or ())) <= 1
-    ):
-        # Output-extension evidence is already enough for ScopedTurnToolRegistry
-        # to expose the matching artifact tools. Keep the classifier out of the
-        # pre-model path; request_tool_scope can still widen the turn from
-        # structured model output if the artifact task needs browser, connector,
-        # scheduler, shell, or source-media tools.
         return TurnToolScopeDecision()
     active_connector_providers = _active_connector_provider_context()
     if str(assistant_no_tool_draft or "").strip():
@@ -6007,6 +6305,38 @@ def turn_tool_registry_for_evidence(
     )
 
 
+def _only_tracking_changes(changes):
+    """Whether these tools only set up tracking or take steps on a website. Both wait for the tracking choice."""
+    changes = set(changes)
+    tracking = TRACKING_SETUP_TOOLS
+    return changes <= tracking.union(_exact_scope_tools_for_capability("web", tuple(changes)))
+
+
+def hold_tracking_question(registry):
+    """The registry that answers first and only reads, and whether tracking was the only change planned. None if the question waits already."""
+    decision = getattr(registry, "turn_tool_scope_decision", None)
+    if decision is None or decision.tracking_question_deferred or not hasattr(registry, "_amended_scope"):
+        return None
+    tracking = TRACKING_SETUP_TOOLS
+    changes = {name for name in (*decision.required_tool_names, *decision.named_tool_names) if not registry._only_reads(name)}
+    return registry._amended_scope(tool_scope_decision=replace(
+        decision, tracking_mode="unspecified", tracking_question_deferred=True, scheduler_action="none", scheduler_effect_actions=(),
+        requested_tool_names=tuple(name for name in decision.requested_tool_names if name not in tracking),
+        required_tool_names=tuple(name for name in decision.required_tool_names if name not in changes))), _only_tracking_changes(changes)
+
+
+def answer_before_tracking(registry, goals):
+    """The registry that answers first, with tracking no longer counted as open. None if the question waits already."""
+    if (held := hold_tracking_question(registry)) is None:
+        return None
+    registry, only_tracking = held
+    if only_tracking:
+        # The action waits for the choice, so it cannot hold up the answer.
+        for name in [name for name, row in goals.items() if row["kind"] == "action" and row["status"] == "pending"]:
+            del goals[name]
+    return registry
+
+
 def only_public_reads_requested(registry):
     """Whether tool names alone carry this scope: no source limit, file or other duty is lost."""
     decision = getattr(registry, "turn_tool_scope_decision", None)
@@ -6017,6 +6347,20 @@ def only_public_reads_requested(registry):
         or decision.required_embedded_media_extensions or decision.scheduler_action != "none"
         or decision.skill_pack_action != "none" or decision.browser_capture_extent != "auto")
         and all(public_read(name) for name in decision.required_tool_names if name not in _LIVE_TRACKING_TOOLS))
+
+
+def earlier_web_answer_registry(registry, evidence):
+    """Start a follow-up to a web answer with the pages behind it, without a model call.
+
+    The main model answers from those pages or plans new reading, which names what is still open.
+    It asks for every tool with request_tool_scope, where the usual approvals apply.
+    Returns None without a public page reader; the turn then starts like any other follow-up.
+    """
+    scoped = ScopedTurnToolRegistry(registry, evidence=evidence)
+    if not scoped._public_read("browser_read_pages"):
+        return None
+    return ScopedTurnToolRegistry(registry, evidence=evidence, tool_scope_decision=TurnToolScopeDecision(
+        evidence_policy="mixed", evidence_policy_open=True, confidence=1.0, valid=True))
 
 
 def tracking_choice_registry(registry, *, evidence, answer, prior_results, principal_id):
@@ -6044,11 +6388,7 @@ def _turn_needs_active_connector_context(
     *,
     user_message: str | None = None,
 ) -> bool:
-    if getattr(evidence, "has_email_address_target", False):
-        return True
     if getattr(evidence, "context_linked", False) and evidence.has_prior_tool_scope("connector"):
-        return True
-    if getattr(evidence, "numbered_option_selected", False) and evidence.has_prior_tool_scope("connector"):
         return True
     try:
         providers = _active_connector_app_id_providers_for_scope_decision(allow_runtime_load=True)
@@ -6073,63 +6413,26 @@ def scoped_turn_tool_registry(
     user_message: str | None = None,
     default_read_tool_names: tuple[str, ...] = (),
 ):
-    force_model_decision = False
-    mentioned_connector_app_ids_for_turn: tuple[str, ...] = ()
-    active_connector_providers = (
-        _active_connector_provider_context()
-        if _turn_needs_active_connector_context(evidence, user_message=user_message)
-        else ()
-    )
-    if not turn_tool_evidence_needs_model_scope_decision(evidence):
-        try:
-            mentioned_connector_app_ids_for_turn = _mentioned_active_connector_app_ids_for_scope(
-                user_message or "",
-                active_connector_providers,
-            )
-            connector_decision = _connector_source_token_scope_decision(
-                user_message=user_message or "",
-                registry=registry,
-                active_connector_providers=active_connector_providers,
-            )
-            if connector_decision is not None and _connector_source_token_decision_can_skip_classifier(
-                connector_decision
-            ):
-                return ScopedTurnToolRegistry(
-                    registry,
-                    evidence=evidence,
-                    tool_scope_decision=connector_decision,
-                    default_read_tool_names=default_read_tool_names,
-                )
-            force_model_decision = bool(mentioned_connector_app_ids_for_turn)
-        except Exception:
-            logger.debug("Unable to evaluate active connector app mention", exc_info=True)
-            force_model_decision = False
     decision = build_turn_tool_scope_decision(
         model_client=model_client,
         user_message=user_message or "",
         evidence=evidence,
         registry=registry,
-        force_model_decision=force_model_decision,
     )
-    if mentioned_connector_app_ids_for_turn and not getattr(decision, "allow_connector_tools", False):
-        connector_decision = _connector_source_token_scope_decision(
-            user_message=user_message or "",
-            registry=registry,
-            active_connector_providers=active_connector_providers,
-            requested_artifact_extensions=getattr(decision, "requested_artifact_extensions", ()),
-            required_embedded_media_extensions=getattr(decision, "required_embedded_media_extensions", ()),
-        )
-        if connector_decision is not None:
-            decision = connector_decision
-    if evidence.has_email_address_target and not getattr(decision, "allow_connector_tools", False):
-        email_decision = _email_target_scope_decision(
-            registry=registry,
-            active_connector_providers=active_connector_providers,
-            requested_artifact_extensions=getattr(decision, "requested_artifact_extensions", ()),
-            required_embedded_media_extensions=getattr(decision, "required_embedded_media_extensions", ()),
-        )
-        if email_decision is not None:
-            decision = email_decision
+    if not _turn_has_typed_scope_evidence(evidence):
+        try:
+            # An exact name of a connected app opens its reads. The main model selects everything else.
+            decision = _connector_source_token_scope_decision(
+                user_message=user_message or "",
+                registry=registry,
+                active_connector_providers=(
+                    _active_connector_provider_context()
+                    if _turn_needs_active_connector_context(evidence, user_message=user_message)
+                    else ()
+                ),
+            ) or decision
+        except Exception:
+            logger.debug("Unable to evaluate active connector app mention", exc_info=True)
     if evidence.context_linked and not _registry_has_scoped_special_tools(registry):
         return registry
     # Default read visibility is metadata, not a selected action plan. Keeping
@@ -6139,19 +6442,27 @@ def scoped_turn_tool_registry(
 
 
 def turn_tool_evidence_needs_model_scope_decision(evidence: TurnToolEvidence) -> bool:
+    """Whether a separate model call must settle something before the main model starts.
+
+    The main model selects its tools itself, from the same message, links, files and earlier results.
+    Only file formats named beside a source, or several at once, are still settled first: the turn is
+    held to deliver every requested format, and the source format is none of them.
+    """
+    return bool(evidence.artifact_requested and (
+        evidence.has_url_target or evidence.has_attachments or len(set(evidence.requested_extensions)) > 1))
+
+
+def _turn_has_typed_scope_evidence(evidence: TurnToolEvidence) -> bool:
     return bool(
-        (evidence.context_linked and evidence.retained_read_available)
-        or
-        getattr(evidence, "has_url_target", False)
-        or getattr(evidence, "has_attachments", False)
-        or getattr(evidence, "has_email_address_target", False)
-        or getattr(evidence, "artifact_requested", False)
-        or getattr(evidence, "numbered_option_selected", False)
+        getattr(evidence, "context_linked", False) and getattr(evidence, "retained_read_available", False)
+        or any(getattr(evidence, name, False) for name in (
+            "has_url_target", "has_attachments", "has_email_address_target",
+            "artifact_requested", "numbered_option_selected"))
     )
 
 
 def turn_tool_scope_decision_may_apply(evidence: TurnToolEvidence, *, user_message: str = "") -> bool:
-    if turn_tool_evidence_needs_model_scope_decision(evidence):
+    if _turn_has_typed_scope_evidence(evidence):
         return True
     try:
         # This helper runs on the hot path for ordinary chat. Connector app ids

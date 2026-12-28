@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from everything_saved import everything_saved
 from nullion.approvals import ApprovalStatus, create_approval_request
 from nullion.runtime import bootstrap_persistent_runtime
 from nullion.runtime_persistence import checkpoint_pending_approvals
@@ -68,18 +69,19 @@ def test_research_budget_card_commits_its_own_state_without_a_full_snapshot(tmp_
     reopened = bootstrap_persistent_runtime(runtime.checkpoint_path)
     assert reopened.store.get_approval_request(approval_id).status is ApprovalStatus.PENDING
     assert reopened.store.get_suspended_turn(approval_id).resume_token['research_execution']['fixture'] == 'observed'
+    history = everything_saved(runtime.checkpoint_path)
     sibling.checkpoint(force=True)
     after_sibling = bootstrap_persistent_runtime(runtime.checkpoint_path)
-    for store in (reopened.store, after_sibling.store):
+    for store, history in ((reopened.store, history), (after_sibling.store, everything_saved(runtime.checkpoint_path))):
         assert any(action['recommendation_code'] == 'research_budget_paused'
                    for action in store.list_doctor_actions())
         assert any(approval_id in row.reason for row in store.list_doctor_signals())
         assert any(row['recommendation_code'] == 'research_budget_paused'
                    for row in store.list_doctor_recommendations())
         assert any(row.event_type == 'doctor.signal_received' and approval_id in row.payload['reason']
-                   for row in store.list_events())
+                   for row in history.list_events())
         assert any(row.action == 'doctor.signal_received' and approval_id in row.details['reason']
-                   for row in store.list_audit_records())
+                   for row in history.list_audit_records())
 
     action, = reopened.store.list_doctor_actions()
     reopened.store.update_doctor_action({**action, 'status': 'completed'})
@@ -147,7 +149,7 @@ def test_research_decision_preserves_resume_token_and_diagnostics_against_stale_
                 other_surface.deny_approval_request(approval_id)
 
     stale_snapshot.checkpoint(force=True)
-    reopened = bootstrap_persistent_runtime(path)
+    reopened, history = bootstrap_persistent_runtime(path), everything_saved(path)
     approval = reopened.store.get_approval_request(approval_id)
     turn = reopened.store.get_suspended_turn(approval_id)
     action, = [row for row in reopened.store.list_doctor_actions()
@@ -155,9 +157,9 @@ def test_research_decision_preserves_resume_token_and_diagnostics_against_stale_
     assert approval.status.value == decision
     assert action['status'] == ('cancelled' if stop else 'completed')
     assert sum(row.event_type == f'approval.request_{decision}' and row.payload.get('approval_id') == approval_id
-               for row in reopened.store.list_events()) == 1
+               for row in history.list_events()) == 1
     assert sum(row.action == f'approval.request_{decision}' and row.details.get('approval_id') == approval_id
-               for row in reopened.store.list_audit_records()) == 1
+               for row in history.list_audit_records()) == 1
     if stop:
         assert turn is None
     else:

@@ -132,21 +132,6 @@ def markdown_fences(text: str):
                  if token.type == 'fence' and token.level == 0 and token.map)
 
 
-def markdown_link_parts(text: str):
-    """Yield Markdown link destinations and plain text outside links and code."""
-    for block in _markdown_parser().parse(text):
-        link_depth = 0
-        for token in block.children or ():
-            if token.type == 'link_open':
-                link_depth += 1
-                if href := token.attrGet('href'):
-                    yield href, ''
-            elif token.type == 'link_close':
-                link_depth -= 1
-            elif token.type == 'text' and not link_depth:
-                yield '', token.content
-
-
 @lru_cache(maxsize=1)
 def _source_inline_parser():
     parser = MarkdownIt("commonmark", {"html": False})

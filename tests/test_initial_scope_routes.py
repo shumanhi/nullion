@@ -482,6 +482,30 @@ def test_a_plain_question_keeps_its_planned_search_beside_every_reader(kinds, wo
     assert ("browser_run_task" in result.output["required_tool_names"]) is worker
 
 
+@pytest.mark.parametrize("worker", [False, True])
+@pytest.mark.parametrize("values", [None, [], [" "], ["8. bis 10. Januar", "2 personas"]])
+def test_values_that_a_site_needs_first_take_the_browser_worker(values, worker):
+    """A plan that names such values but only a page reader would report a site's general details as the answer."""
+    from nullion.tools import ToolInvocation
+    from tests.test_turn_context_policy_tool_scope import _registry, _spec
+
+    registry = _registry()
+    for name in ("browser_read_pages", *(["browser_run_task"] if worker else [])):
+        registry.register(_spec(name, ("web",)), lambda _: None)
+    scoped = policy.ScopedTurnToolRegistry(
+        registry, evidence=policy.build_turn_tool_evidence(user_message="部屋はありますか", conversation_result=None),
+        tool_scope_decision=policy.TurnToolScopeDecision(valid=True))
+    result, _ = scoped.apply_scope_request(ToolInvocation("s", "request_tool_scope", "u", {
+        "capabilities": ["browser"], "tool_names": ["browser_read_pages", "browser_type_field"],
+        "required_tool_names": ["browser_read_pages"], "initial_public_search": ["部屋"],
+        **({} if values is None else {"site_values": values}),
+        "required_outcomes": [{"id": "rooms", "kind": "fact", "description": "部屋"}]}))
+    assert result.status == "completed", result
+    operated = worker and bool(values and values[0].strip())
+    assert ("browser_run_task" in result.output["required_tool_names"]) is operated
+    assert bool(result.output.get("initial_public_search")) is not operated
+
+
 @pytest.mark.parametrize("effort, items, kept", [
     ("focused", False, True), ("standard", False, True), ("extended", False, False), ("exhaustive", False, False),
     ("extended", True, True)])
@@ -525,3 +549,27 @@ def test_a_list_keeps_its_planned_search_beside_a_search_api(plan, planned):
     assert result.output.get("initial_public_search") == (["催し", "展示"] if planned else None)
     # Without a planned search, a list that is not open still gets no search tool of its own.
     assert ("web_search" in result.output["selected_tool_names"]) is bool(planned or plan)
+
+
+@pytest.mark.parametrize("action", [
+    {"required_outcomes": [{"id": "b", "kind": "action", "description": "Reservar"}]},
+    {"browser_action_confirmation": {"question": "Formulario listo.", "continue_label": "Reservar"}}])
+def test_an_action_on_a_site_keeps_the_native_browser_tools(action):
+    native = ["browser_snapshot", "browser_click_element", "browser_type_field"]
+    plan = {"tool_names": native, "required_tool_names": native, "site_values": ["13:00", "2 personas"], **action}
+    assert policy._with_site_worker(plan, ["browser_run_task", "browser_read_pages", *native]) == plan
+
+
+@pytest.mark.parametrize("message, page", [
+    ("Auf example.com, was kostet das?", False), ("example.com/", False), ("Node.js 24?", False),
+    ("https://example.com", True), ("(example.com/seite)", True), ("example.com?q=a", True), ("example.com:8443", True),
+    ("example.com:what does it cost?", False), ("example.com:価格は", False), ("app.log:70000", False)])
+def test_a_site_name_alone_needs_no_scope_decision_before_the_main_model(message, page):
+    from nullion.chat_operator import _messaging_turn_skip_tool_scope_decision
+    from nullion.turn_context_policy import build_turn_tool_evidence
+
+    evidence = build_turn_tool_evidence(user_message=message, conversation_result=None)
+    assert evidence.has_url_target is page
+    assert _messaging_turn_skip_tool_scope_decision(
+        evidence=evidence, user_message=message, config_action=None, allow_mini_agents=False,
+        force_mini_agent_dispatch=False, turn_dispatch_decision=None) is not page

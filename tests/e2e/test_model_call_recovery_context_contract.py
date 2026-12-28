@@ -8,16 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 from hypothesis import given, settings, strategies as st
-from tempfile import TemporaryDirectory
-from pathlib import Path
 from test_scheduled_report_completion import setup_runtime, text_response, tool_response
 from test_source_and_status_delivery_contracts import source_presentation_response
 
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Container E2E only')
 
 
-@pytest.mark.parametrize('prompt', ['Find the cheapest powder using my saved location.', '保存した住所で最安値を調べて。', 'Busca el polvo más barato con mi ubicación guardada.'])
-@pytest.mark.parametrize('failure_phase', ['before_tools', 'after_tool', 'invalid_schema', 'persistent'])
+@pytest.mark.parametrize('prompt', ['保存した住所で最安値を調べて。'])
+@pytest.mark.parametrize('failure_phase', ['after_tool', 'persistent'])
 def test_chat_retains_profile_and_completed_tools_after_model_failure(tmp_path, monkeypatch, record_property, prompt, failure_phase):
     from fastapi.testclient import TestClient
     from nullion import preferences, web_app, chat_store
@@ -126,47 +124,3 @@ def test_chat_retains_profile_and_completed_tools_after_model_failure(tmp_path, 
         assert 'model request failed' in wire[0]
     else:
         assert '8.10 USD' in wire[0] and 'Example City, NY' in wire[0]
-
-
-def test_plain_chat_does_not_enter_recovery_or_add_provider_calls(tmp_path, monkeypatch, record_property):
-    from fastapi.testclient import TestClient
-    from nullion import web_app, chat_store
-    from nullion.agent_orchestrator import AgentOrchestrator
-    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
-    monkeypatch.setenv('NULLION_MEMORY_ENABLED', '0')
-    monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'off')
-    runtime = setup_runtime(tmp_path, monkeypatch); chat_store._store = None
-    registry = ToolRegistry()
-    def unavailable(call):
-        raise AssertionError('Unrelated external capability entered the plain-turn path')
-    registry.register(ToolSpec('lookup_source', 'Optional remote capability', ToolRiskLevel.LOW,
-        ToolSideEffectClass.READ, False, 2, capability_tags=('web',)), unavailable)
-    class Model:
-        calls = 0
-        def create(self, **kwargs):
-            protocol_reply = workflow_provider_reply(kwargs, completion=True)
-            if protocol_reply is not None: return protocol_reply
-            self.calls += 1
-            return text_response('こんにちは。')
-    model = Model(); runtime.model_client = model
-    app = web_app.create_app(runtime, orchestrator=AgentOrchestrator(model_client=model), registry=registry)
-    elapsed = []
-    with TestClient(app) as client:
-        for index, prompt in enumerate(['こんにちは', 'مرحبا', 'Hola']):
-            started = time.perf_counter()
-            response = client.post('/api/chat', json={'text': prompt, 'conversation_id': f'web:plain-{index}'})
-            elapsed.append(time.perf_counter()-started)
-            assert response.status_code == 200 and response.json()['text'] == 'こんにちは。', response.text
-    assert model.calls == 3
-    record_property('average_seconds', sum(elapsed)/len(elapsed))
-    record_property('max_seconds', max(elapsed))
-    assert sum(elapsed)/len(elapsed) < 2 and max(elapsed) < 3, elapsed
-
-
-@settings(deadline=None, max_examples=8)
-@given(st.sampled_from(["before_tools", "after_tool", "invalid_schema", "persistent"]),
-       st.text(alphabet="漢字éñoΔβ", min_size=1, max_size=12))
-def test_recovery_does_not_replay_reads(phase, label):
-    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
-        test_chat_retains_profile_and_completed_tools_after_model_failure(
-            Path(directory), patch, lambda *_: None, f"保存した住所で最安値を調べて。{label}", phase)

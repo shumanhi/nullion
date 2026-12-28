@@ -68,9 +68,10 @@ def _wire_responses(wire):
 
 def _recorded_delivery_events(checkpoint):
     from nullion.runtime_persistence import load_runtime_store
+    from nullion.saved_history import saved_events
 
-    return [event.event_type for event in load_runtime_store(checkpoint).list_events()
-            if event.event_type.startswith("cron.delivery.")]
+    # Events stay in the database after a start.
+    return [event.event_type for event in saved_events(load_runtime_store(checkpoint), "cron.delivery.", prefix=True)]
 
 
 @pytest.mark.parametrize("manual_status", [None, True, False], ids=["scheduled", "manual-card", "manual-fallback"])

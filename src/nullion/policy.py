@@ -81,14 +81,11 @@ class SentinelPolicy:
 
 
 OPERATOR_PERMISSION_PRINCIPAL = "global:operator"
+CONNECTOR_ADDRESS_PREFIX = "connector_address:"
 GLOBAL_PERMISSION_PRINCIPAL = OPERATOR_PERMISSION_PRINCIPAL
 _SHARED_PERMISSION_PRINCIPALS = frozenset({GLOBAL_PERMISSION_PRINCIPAL, "operator", "workspace:workspace_admin"})
 TOOL_PERMISSION_SCOPE_GLOBAL = "global"
 TOOL_PERMISSION_SCOPE_WORKSPACE = "workspace"
-
-
-def is_end_user_principal(principal_id: str | None) -> bool:
-    return str(principal_id or "").strip().startswith("user:")
 
 
 def permission_scope_principal(principal_id: str | None = None) -> str:
@@ -260,6 +257,8 @@ def _selector_specificity(rule: BoundaryPolicyRule, request: BoundaryPolicyReque
     target = request.boundary.target
     if rule.selector == target:
         return 2
+    if target.startswith(CONNECTOR_ADDRESS_PREFIX):
+        return 0  # Consent to send a connector's key covers one address. No broader rule includes it.
     if request.boundary.kind is BoundaryKind.ACCOUNT_ACCESS and rule.selector.endswith(":*"):
         base_selector = rule.selector[:-2]
         if target == base_selector or target.startswith(f"{base_selector}:"):

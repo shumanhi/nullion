@@ -1,11 +1,3 @@
-`test_compacted_artifact_evidence_integrity.py` drives the real Web route, native
-file read, retained-evidence inspection, file generation and artifact download.
-Required facts are placed in the middle of a large source; English and Japanese
-requests must inspect exact retained bytes and deliver those facts in the HTML
-without fetching the source again. `test_context_compaction_integrity.py` covers
-repeated projections, exact handles, source ownership, failed/successful producer
-attempts, image inputs, source samples and delegated fallback omission metadata.
-
 Browser form tests drive Web chat, SQLite, and the browser boundary against
 controlled HTTP pages. Adaptive and native browser observation cases verify
 on-page evidence, navigation ownership, readiness landmarks, and action
@@ -33,33 +25,13 @@ leave the list unchanged or explicitly create the completed item. Unit tests
 also preserve revision-bound corrections, concrete created/updated receipts and
 fresh SQLite initialization without a runtime snapshot.
 
-`test_alternative_artifact_method_delivery.py` creates PNG and PDF outputs through
-the real scope, producer and SQLite pipeline, then verifies Web download and
-Telegram multipart bytes. An earlier unavailable text producer remains in the
-scope receipt but must not cause a false failure after the requested format is
-produced. English and Japanese requests use the same decisions.
-`test_alternative_artifact_completion.py` keeps missing files, additional formats
-and counts, task-frame obligations, account actions, consent and source-only
-tools authoritative. The shared production prompt covers measured text wrapping
-and actual rendered-image inspection; these instructions are not a visual-quality
-certificate. Progress tests require the generic final preparation label for
-both text and attachments.
-
 `test_private_tool_progress.py` verifies one updating Web UI card across real
 history search and exact-read operations, with multilingual requests, private
 output suppression and a deliberately slow unfiltered-history dependency. It
 also measures representative plain turns to protect the fast path.
 `test_meaningful_request_progress.py` covers history and online research across
-WebSocket, HTTP, Telegram SDK, Slack and Discord delivery. The overlapping-source
-regression in `test_overlapping_evidence_retention.py` keeps previously inspected
-middle facts visible after repeated overlapping windows, without repeating the
-external read. Runtime source ownership and unchanged fingerprints remain real.
+WebSocket, HTTP, Telegram SDK, Slack and Discord delivery.
 
-`test_research_recovery_and_compact_comparison.py` exercises the real Web API
-and Telegram SDK, runtime, source recovery, exact retained inspections and final
-delivery with Spanish and Japanese requests. External source/inference fixtures
-simulate an unavailable route and a usable alternative with large records.
-Unrelated plain requests retain one primary call and measured mean/max latency.
 `test_source_context_projection.py` verifies bounded views, all-row previews,
 explicit omissions and unchanged full evidence, including composite readers.
 The opt-in Web UI checks in `test_live_stage_web_batched_research.py` also cover
@@ -74,23 +46,7 @@ queues and the shared snapshot coordinator. It verifies handler mean/max latency
 one delivered answer per input and restored history/deduplication after release.
 Its Web API probe checks compact initial context, retained profile information
 and exactly one primary model call per ordinary request with optional capabilities
-installed. `test_browser_page_reads.py` exercises explicit native batches, adjacent
-independent model calls and dependent calls through the real API/SQLite/browser;
-only independent reads overlap and all successful/failed source receipts survive.
-
-`test_source_audit_followup.py` exercises real Web and Telegram request/delivery
-boundaries with selected search and composite-read receipts. A question about a
-different source must preserve the primary answer instead of becoming a generic
-snippet warning. Successive quoted follow-ups retain observation provenance and
-do not re-execute the source read. Adapter and registry checks reject write or
-unregistered operations as read-only proof.
-
-`test_browser_read_context_reuse.py` replays the real chat API and Chromium
-through Playwright and Auto adapters. A native preflight establishes a source
-cookie, then independent reads must reuse it without repeating slow session
-setup. Three multilingual requests verify findings, links, native receipts and
-mean/max latency. Unit cases cover sibling/parent cleanup order, unrelated-task
-isolation and context inheritance through configured and headless recovery.
+installed.
 
 `test_telegram_history_mirror_latency.py` holds a real encrypted chat-history
 SQLite database under an exclusive writer while the real Telegram SDK publishes
@@ -119,42 +75,10 @@ coalescing, fast-turn suppression, slow/failing status transport, cancellation,
 shared formatting and connection-pool reuse. No live Slack/Discord account is
 used; those SDK boundaries are simulated.
 
-`test_research_artifact_handoff.py` exercises real Chromium research, scoped
-producer selection, native image creation, SQLite and final Web download or
-Telegram SDK multipart delivery. Generated-image requests must retain their
-format and receive the artifact deadline before generation; research captures
-must stay internal. Interrupted production must preserve its native timeout
-through the final delivery boundary. Unit coverage repeats the format-retention
-contract for image, PDF, HTML and spreadsheet formats and for interruptions with
-and without earlier tool results. The Telegram HTTP provider is simulated;
-live Telegram acceptance still requires a real user-sent request.
-
-`test_browser_page_reads.py` runs multilingual real chat/SQLite requests against
-Chromium with an existing cookie and user tab. Independent reads must overlap,
-retain exact links/rows, close only batch tabs and finish without an inner SDK
-model loop. A missing region preserves the other page's findings. Repeated
-requests record average/max latency bounds and fail if the slow inner-model
-dependency enters the path. Unit contracts cover explicit independence, URL
-validation, headless context leases, projection and non-forgeable READ receipts.
 `test_live_stage_web_batched_research.py` is an opt-in real-provider Web UI probe:
 plain-turn latency, live rendered research, native tool/usage evidence and an
 adjacent weather request. Its evidence records actual latency, model calls and
 available usage; a controlled fixture result alone does not establish live speed.
-
-`test_shared_client_research_policy.py` replays the same controlled model
-decisions through the real Web UI and Telegram ingress/SDK HTTP boundary in
-three languages. An initial adaptive-browser selection must return a native
-read, exact source links and the shared login without starting its inner model.
-Both surfaces check persisted task outcomes and repeated latency bounds. The
-same replay also starts independent search/page batches directly, repeats them
-across saved-history turns, checks the two-query concurrency ceiling, and keeps
-the slow adaptive dependency out of the fast path. Permissions are real and
-explicitly granted in the isolated fixture; only provider/network endpoints are
-simulated. Unit contracts preserve partial evidence on timeout/cancellation and
-all source identities and exact long URLs during context compaction. The
-Telegram transport is simulated here; real user-sent stage Telegram requests
-remain necessary for live acceptance. The opt-in Web probe also repeats the
-reported news request and records full visible-answer latency.
 
 `test_responsive_delivery.py` measures Telegram's actual SDK/HTTP delivery with
 a slow simulated external API: four multilingual runs must keep token callbacks
@@ -166,16 +90,6 @@ wait state followed by the full readable result within average/max limits.
 queue ordering and in-flight-send ownership. Browser runtime tests exercise
 controlled browser pages, shared activity delivery, and SQLite. Live stage
 probes separately record provider-backed results and end-to-end timings.
-
-`test_weather_period_answer.py` sends real sequential chat requests and uses the
-native forecast adapter with an external provider fixture. English, Japanese and
-Spanish follow-ups must return the next day's distinct forecast, preserve the
-location and keep the primary answer round even when a direct-read hint is set.
-An adjacent market-volume question must retain the requested field rather than
-being replaced with a price-only summary. `test_probe_completion_ownership.py`
-also verifies that reading an observation cannot silently finish a tracker setup.
-Browser runtime coverage exercises text-only decisions and a structured request
-for visual context, retaining actual PNG evidence in both modes.
 
 `test_shared_browser_login_handoff.py` launches a real persistent Chromium
 session with an existing synthetic login cookie. External CDP fixtures simulate
@@ -413,11 +327,7 @@ Nullion's routing, browser tools, SQLite state, worker or delivery boundary.
 `tests/e2e/test_live_stage_snapshot_tracker.py` covers a real Web-created semantic
 comparison tracker against the disposable source fixture. It verifies a successful
 baseline, no alert for clock-only changes, and a visible delivered alert after an
-existing total changes. `test_semantic_tracker_snapshot_workflow.py` exercises the
-actual Web route, browser and SQLite worker with a deterministic provider: a
-clipped source is rejected, a complete read repairs setup, and comparison plus
-delivery survive worker recreation. Unit cases cover multilingual conditions,
-failed reads preserving history, source-binding changes and resumed comparisons.
+existing total changes.
 
 `tests/e2e/test_live_stage_live_tracking.py` is an opt-in real-provider Web UI
 probe. Enable it only for an authorized stage instance with
@@ -522,12 +432,6 @@ corrected result. Long-running saved-task probes retain the owned job and record
 its ID if the renderer or observation window fails before a terminal run event;
 fixture cleanup must not turn that diagnostic failure into a user cancellation.
 
-`test_scheduled_constraint_evidence.py` runs a native batch read, calendar
-check and report through the scheduled runner, SQLite and Telegram. The primary
-agent authors the answer from its tool results; no independent citation grader
-or wording-repair verdict is required. Japanese and Spanish requests use the
-same path.
-
 `test_telegram_pending_send_and_cron_recovery.py` uses the real messaging runner
 and SQLite store with delayed Telegram SDK acknowledgements. English, Japanese,
 and Spanish replies must leave one visible message and a durable delivery receipt;
@@ -536,17 +440,6 @@ case kills a real isolated worker, restarts the app, checks that its dead-owned
 lease is reclaimed, and verifies one interruption notice through Web history and
 status APIs. These are container boundary tests, not native Telegram app or live
 stage acceptance. Live stage replays remain separately opt-in.
-
-`test_report_content_outcome.py` creates real scheduled jobs through FastAPI and
-runs the actual scheduler, SQLite persistence, fallback document producer and Web
-chat storage. Japanese and Spanish cases distinguish complete, partial and absent
-completion metadata, verify one delivered file containing source-backed values,
-and assert `ok` versus `partial_success` in the persisted job. One source read and
-one generation call are allowed; no additional grader or source replay is used.
-Unit cases cover malformed/foreign/duplicate metadata, changed requests and
-files, CSS-only delivery normalization, pending approvals, cancellation, failed
-delivery and verified-match alert boundaries. External providers are local fakes;
-these tests do not establish real-model judgement accuracy or live acceptance.
 
 `test_http_connection_reuse.py` measures accepted sockets at a real Uvicorn
 server using the production keepalive setting, real health/status routes and
@@ -568,16 +461,6 @@ the SQLite status. It also exercises the real Doctor/Sentinel FastAPI routes and
 the Web UI resolution button. Cases distinguish manual resolution, dismissal,
 in-progress status, restart requests, stale buttons, unsupported commands and
 manual-only plugin guidance. No host restart is performed.
-
-`test_request_delivery_requirement_handoff.py` uses the real chat routes and shared
-messaging runner, a deterministic external calendar/model/renderer, and actual
-Telegram HTTP delivery. English, Japanese and Arabic cases reject an unrelated
-image attempt, retain the current empty output contract, and preserve confirmed
-calendar findings when a requested PDF cannot be generated. The checks assert
-both user-visible text and backing tool/persistence evidence. Unit cases cover
-request/evidence invalidation, untrusted output payloads, compaction round trips,
-pre-scoped tools and missing write receipts. These are local container tests; live
-stage and native Telegram acceptance remain separate and must be reported honestly.
 
 ## Generated artifact protocol recovery
 
@@ -636,15 +519,13 @@ native app check; it remains pending while live stage runs are held.
 
 Primary-agent source selection uses the source receipts and tool scope it already owns. There is no independent search-coverage grader, correction loop or completion receipt requirement. Tests for a fabricated primary answer being repaired by a reviewer are retired. Keep native browser quote/schema validation, source ownership, read-only permissions, file versions, approval resumptions and actual delivery checks; their failure receipts remain visible without an AI grade.
 
-`tests/test_bounded_comparison.py` and `tests/e2e/test_bounded_comparison_boundary.py` distinguish a scoped recommendation with incidental pending listings from an unresolved ranking contender. The graph/SQLite, Web route and Telegram HTTP delivery tests prove an observed recommendation can finish with thirteen unverified discoveries retained, a credible contender receives a targeted source read, scope-only wording repair performs no further source reads, and blocked contenders keep useful facts with a specific limitation. Platform tests verify one delivered reply and persisted history. Japanese/Spanish prompts share the same typed path. Explicit exhaustive comparisons still inspect the discovered sources; unit cases also cover missing selected-source proof, requested subjects, discovery truncation, incorrect filters and legacy negative/comprehensive coverage. Provider calls and external source adapters are deterministic; no live stage/provider calls are used by these tests.
+`tests/test_bounded_comparison.py` distinguishes a scoped recommendation with incidental pending listings from an unresolved ranking contender. The graph/SQLite, Web route and Telegram HTTP delivery tests prove an observed recommendation can finish with thirteen unverified discoveries retained, a credible contender receives a targeted source read, scope-only wording repair performs no further source reads, and blocked contenders keep useful facts with a specific limitation. Platform tests verify one delivered reply and persisted history. Japanese/Spanish prompts share the same typed path. Explicit exhaustive comparisons still inspect the discovered sources; unit cases also cover missing selected-source proof, requested subjects, discovery truncation, incorrect filters and legacy negative/comprehensive coverage. Provider calls and external source adapters are deterministic; no live stage/provider calls are used by these tests.
 
 Controlled coverage pages are provided under `tests/fixtures/search_coverage/`: the discovery page links to an empty primary catalog and an independently stocked format-specific catalog. When live stage is authorized, serve those pages through the permitted test-fixture origin and generate the live case JSON with that origin, the requested fixture constraints, alternate URL and literal listing ID `COVERAGE-IMAX-007`. Do not treat these pages as real commercial inventory.
 
-Scheduled chat presentation uses the same guidance in the original producer and interruption recovery. `tests/test_scheduled_chat_presentation.py` checks that requested provenance and detailed formats remain intact. `tests/e2e/test_scheduled_chat_presentation_delivery.py` exercises the real scheduled runner, SQLite and Telegram delivery with Japanese/Spanish requests and a provider interruption: compact source metadata, reconciliation uncertainty, one delivery, and no extra presentation model pass. The external model is scripted; these tests establish instruction propagation and delivery preservation, not subjective real-model writing quality. Live stage acceptance remains a separate opt-in check.
+Scheduled chat presentation uses the same guidance in the original producer and interruption recovery. `tests/test_scheduled_chat_presentation.py` checks that requested provenance and detailed formats remain intact.
 
 `tests/e2e/test_saved_job_configuration_repairs.py` exercises actual job creation and scoped updates through FastAPI/SQLite, using Japanese and Spanish labels. It checks current-evidence task updates, disabling an expired annual alert without deleting its history, and local market-alert next-fire times in winter and summer. Unrelated settings and jobs must remain unchanged. This is configuration persistence and scheduling coverage; it does not execute real account searches or prove report writing quality.
-
-`tests/e2e/test_scheduled_review_outage.py` also reproduces an evidence inspection followed by a provider timeout. Its model-boundary clock consumes the passed timeout and requires subsequent attempts to stay within the original total allowance. The real scheduled runner, SQLite, shared report renderer and Telegram upload path must retain one concise caption and the exact HTML bytes, without a second research run or a failed-task notice. Unit cases in `test_compact_report_contract.py` cover report envelopes with attachment descriptors across HTML, PDF, Office, image, data and archive extensions, compact/detailed preference preservation, unknown trailing text, and empty media markers. The model and network remain simulated in these boundary tests; a separately recorded real-provider writing replay checks the supplied report's summary quality without repeating live research or delivery.
 
 These focused Docker checks do not replace user-authorized live stage acceptance. A lost remote acknowledgement cannot be reconstructed by a boolean send probe; do not claim exactly-once delivery or successful completion from a pending/unknown receipt. Hold broad/live runs when requested.
 
@@ -662,7 +543,7 @@ Telegram coverage additionally exercises ordinary final replies and pending
 stream creation through real SDK requests: unknown acknowledgements survive
 finalization without another message, while typed rejections retain fallback.
 
-Structured source coverage regressions also live in `tests/test_declared_source_coverage.py` and the structured-adapter cases in `tests/e2e/test_bounded_comparison_boundary.py`. They cover nested declared records with no text, parent-bound evidence aliases, empty/failed records, identity-only compaction, credentials in URLs and linked-target separation. The graph and real Web route must retain verified prices and actionable limitations. `tests/e2e/test_live_stage_bounded_comparison.py` uses the disposable `live_source_server.py` fixture and a real stage Web/provider request to exercise a scoped recommendation. `live_cdp_service.py` supplies an isolated container browser at the configured stage-only endpoint when no external stage browser is running; it never mounts a host browser profile.
+Structured source coverage regressions also live in `tests/test_declared_source_coverage.py`. They cover nested declared records with no text, parent-bound evidence aliases, empty/failed records, identity-only compaction, credentials in URLs and linked-target separation. The graph and real Web route must retain verified prices and actionable limitations. `tests/e2e/test_live_stage_bounded_comparison.py` uses the disposable `live_source_server.py` fixture and a real stage Web/provider request to exercise a scoped recommendation. `live_cdp_service.py` supplies an isolated container browser at the configured stage-only endpoint when no external stage browser is running; it never mounts a host browser profile.
 
 The live stage audit runs sequentially and stops on the first failed case. Successful plain/weather preambles with identical arguments are reused within one runner process for at most 30 minutes; affected workflow requests are always executed. A new runner or candidate revision starts fresh baseline measurements. Keep successful case node IDs when resuming an interrupted audit so that provider-funded cases are not repeated unnecessarily. Saved-task replay datasets may be explicitly bounded for the audit; record that scope rather than representing them as full mailbox or full research replays.
 
@@ -710,9 +591,7 @@ fixtures into a container-only imitation of the stage home. The launcher removes
 only that owned directory after collecting evidence. Existing-file listing and
 requested-file download checks share this setup.
 
-`test_file_lookup_completion.py` covers scoped negative filename evidence,
-non-English answers, and rejected unrequested writes against the real API or
-LangGraph/SQLite runner. `test_live_stage_web_file_lookup.py` checks the real
+`test_live_stage_web_file_lookup.py` checks the real
 stage Web result and backing tool evidence. A complete filename scan can prove
 absence within its declared roots and exclusions; denied, interrupted, truncated,
 or bounded content-prefix scans cannot prove general absence. Missing output
@@ -737,33 +616,15 @@ owned `/cart/` fixture in `live_source_server.py`. A URL query parameter on
 artifact receipt and download as a nonuniform image. A disk-only artifact cannot
 replace a missing delivery receipt.
 
-`test_scheduler_inventory_version_recovery.py` changes the selected task through
-an independent SQLite-backed writer between inventory reads. The real chat API
-must retain the failed version receipt, pass corrected arguments through compact
-context, and reread the same source successfully. Japanese and Spanish requests
-share that path. Unit coverage also verifies ID lookup, scope-preserving recovery
-arguments, and retention of failure/permission controls without verbose task prose.
-
-Source artifact handoff coverage: `tests/e2e/test_source_artifact_contract_delivery.py` drives the real chat API, Chromium, saved browser-session reuse, SQLite receipts, and downloaded PNG bytes with Japanese and Arabic requests. It also checks that an incidental research capture stays private even if an earlier tool scope overstates delivery. `tests/test_requested_source_artifacts.py` covers independent deliverable contracts, eligible producer metadata, allowed roots, current file identity, format constraints, internal roles, and ambiguous version selection.
+Source artifact handoff coverage: `tests/test_requested_source_artifacts.py` covers independent deliverable contracts, eligible producer metadata, allowed roots, current file identity, format constraints, internal roles, and ambiguous version selection.
 
 The stage Web wrapper mounts its owned ephemeral fixture directory at the same absolute path inside the container and on stage. Both artifact and archive-upload fixture roots point there. Archive and planner probes reject missing or mismatched shared roots before invoking a provider; `tests/test_live_stage_fixture_paths.py` covers that quota guard.
-
-`tests/e2e/test_generated_artifact_inspection_delivery.py` also exercises abbreviated image, PDF, and CSV inspection paths across three languages. It requires recovery to an exact retained path, one final file set with verified download bytes, and no spurious access approval. Unit coverage in `tests/test_artifact_read_references.py` checks additional formats and ensures a deliberate different-path retry retains normal access policy.
 
 The live flight correction contract permits a numbered clarification when relative dates are ambiguous. It resolves that clarification and requires a fulfilled current turn and one downloadable PDF; keeping the original comparison must preserve its exact bytes without repeating research or generation. Its longer HTTP observer budget does not relax the separate latency assertion or production limits, and a disconnected observer stops only its owned conversation. Status GETs and artifact downloads use the same explicitly configured authority header; transient read retries never replay a chat submission.
 
 `tests/e2e/test_scheduler_inventory_family_discovery.py` starts with an empty live-tracker inventory while the named record exists as a cron or reminder. Multilingual API and rendered Web tests require the actual related inventory read, a fulfilled status answer, and unchanged saved state. Representative plain turns measure average/max latency and require one provider call each. `tests/test_scheduler_inventory_scope.py` covers metadata-based visibility, read-only scope retention, later explicitly planned mutations, and reminder workspace boundaries.
 
-`test_background_setup_source_coverage.py` uses the real chat route, rendered Web,
-native tracker tools, SQLite state and a controlled HTTP source. Japanese and
-Spanish setup requests must complete once despite incidental source discovery.
-A mixed immediate-lookup request retains a real coverage assessment, and omitting
-that assessment must remain incomplete. A separate ordinary turn still uses one
-provider call. The live finite-window and numbered-clarification probes also
-require a fulfilled setup result alongside the actual persisted configuration.
-
-Compact report contracts are covered by `tests/test_compact_report_contract.py`
-and `tests/e2e/test_compact_report_delivery_contract.py`. Providers return both a
+Compact report contracts are covered by `tests/test_compact_report_contract.py`. Providers return both a
 verbose legacy fallback and a typed report; tests assert the actual scheduled,
 recovery, delegated and grouped delivery uses the shared compact renderer, retains
 all required findings, and preserves readable paragraphs. A malformed layout must
@@ -795,21 +656,10 @@ Saved-report live assertions compare the caption separately from `MEDIA:` transp
 
 Portable tracker freshness tests omit `source_refresh` and serve static HTML without an automatic update loop. Newly published records must be observed on the next poll and delivered once in the real Web UI. Explicit `reuse` fixtures stream updates into their existing DOM and must retain that behavior. Unit cases also cover older saved recipes without a refresh-policy field. The opt-in new-article acceptance can use `NULLION_LIVE_OBSERVATION_CDP_URL` to verify nonce-owned physical browser targets across polls, independently of background JavaScript timer throttling.
 
-`test_live_tracker_multiple_sources.py` prepares two independent streaming pages through native tools, persists the plan in SQLite and checks the real worker and Web alert. Both pages must remain correct after multiple polls, without reopening either page, before a combined condition can alert once. The opt-in live two-source contract first publishes on only the second feed and requires no false match, then publishes on both and verifies one visible notice and stable source targets.
-
 The controlled news fixture uses server-sent events for explicit streaming-page
 reuse. Its source pushes are covered by an actual HTTP stream test; live tests
 must not assume that background browser timers keep a page current. Static-page
 freshness coverage uses the normal navigation refresh mode instead.
-
-`test_named_existing_file_delivery.py` checks real chat/API downloads after
-editing an existing file outside managed artifact storage. The original edit,
-one exported filename and exact download bytes must agree. It includes Unicode,
-spaces and command entry. `test_named_artifact_exports.py` covers independent
-named versions across eight formats, complete attachment paths and delegated
-relative HTML/image links while excluding unselected sibling files. Live
-transformation chains stop at an unfulfilled intermediate artifact before
-spending provider calls on later transformations.
 
 HTTP and WebSocket commands use the ordinary shared result payload. Native
 attachment tests exercise both entry forms on both transports. Static-command
@@ -818,13 +668,7 @@ plain-chat latency contract still simulates a slow optional selector. The live
 command case verifies the complete Unicode filename, CSV records, one visible
 download and persisted attachment metadata across reload.
 
-Inline SVG PDF coverage: `test_inline_svg_pdf_workflow.py` drives the real chat
-API, runtime store, scope expansion, native PDF creation, and download route
-with a scripted external model. English and Japanese requests must each deliver
-one PDF in one creation call with the exact four-color illustration pixels.
-Adjacent cases cover document-level CSS, explicit SVG namespaces, and rejected
-external dependencies without network fetches or fabricated replacements.
-`test_inline_svg_media.py` covers exact Unicode/multiline source spans and
+Inline SVG PDF coverage: `test_inline_svg_media.py` covers exact Unicode/multiline source spans and
 empty, malformed, or definition-only markup. Existing SVG-file tests continue
 to exercise PDF and Office downloads.
 
@@ -848,12 +692,6 @@ request, proving a recovered evidence read cannot start a second paid case.
 Pending evidence reads are drained at case boundaries before another paid case
 can start. A delayed transport or quota result cannot leak into the next case or
 permit it to run without the synchronous provider preflight.
-
-`test_archive_followup_source_history.py` uses real API turns, SQLite history,
-native ZIP extraction, history compaction, and a downloaded CSV. It asserts that
-111 source files retain their exact extension totals despite unrelated workspace
-files, without rescanning or reextracting them. Both English and Japanese follow-ups
-exercise the same source contract, with request timings and bounded call counts.
 
 Real-provider latency acceptance records modest overruns as advisories when all
 functional checks pass. The advisory window is at most 25 percent and at most

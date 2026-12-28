@@ -860,6 +860,9 @@ def update_cron(cron_id: str, *, _current: CronJob | None = None, **kwargs) -> C
 
     identity = attrgetter(*EXECUTION_FIELDS)
     original = identity(job)
+    if kwargs.get("task", job.task) != job.task and "artifact_delivery_options" not in kwargs:
+        # New instructions can need other words.
+        job.artifact_delivery_options = {k: v for k, v in (job.artifact_delivery_options or {}).items() if k != "fixed_message"}
     for k, v in kwargs.items():
         if k in mutable:
             if k == "delivery_channel":
@@ -900,6 +903,10 @@ def _validate_tracker_options(options: object) -> None:
         limit = options.get("doctor_streak_limit",12)
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("doctor_streak_limit must be an integer from 1 to 1000")
+        if "research_model_calls" in options:
+            calls = options["research_model_calls"]
+            if type(calls) is not int or not 1 <= calls <= 128:
+                raise ValueError("research_model_calls must be an integer from 1 to 128")
 
 
 def get_cron(cron_id: str, *, refresh_next_runs: bool = True) -> CronJob | None:

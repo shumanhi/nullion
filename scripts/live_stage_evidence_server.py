@@ -33,6 +33,7 @@ def main():
     parser.add_argument('--connection-file',type=Path,required=True)
     parser.add_argument('--bind',default='127.0.0.1')
     args=parser.parse_args()
+    from nullion.chat_row_encryption import decrypt_chat_row
     database=Path.home()/'.nullion-stage/runtime.db'
     assert database.is_file()
     token=secrets.token_urlsafe(32)
@@ -158,7 +159,7 @@ def main():
                         if event_type:
                             sql+=" AND json_extract(payload,'$.event_type')=?";params.append(event_type)
                         rows=db.execute(sql+" ORDER BY json_extract(payload,'$.created_at') DESC LIMIT 1000",params).fetchall()
-                    body=json.dumps({'conversation_id':cid,'events':[json.loads(row[0]) for row in reversed(rows)]}).encode()
+                    body=json.dumps({'conversation_id':cid,'events':[json.loads(decrypt_chat_row(database,row[0])) for row in reversed(rows)]}).encode()
                 except sqlite3.DatabaseError:
                     self.send_error(503);return
                 self.send_response(200);self.send_header('Content-Type','application/json')
@@ -199,7 +200,7 @@ def main():
                         rows=db.execute("SELECT payload FROM conversation_events WHERE "
                             "json_extract(payload,'$.conversation_id')=? AND "
                             "json_extract(payload,'$.cron_run_id') IS NOT NULL ORDER BY updated_at",(cid,)).fetchall()
-                    body=json.dumps({'conversation_id':cid,'events':[json.loads(row[0]) for row in rows]}).encode()
+                    body=json.dumps({'conversation_id':cid,'events':[json.loads(decrypt_chat_row(database,row[0])) for row in rows]}).encode()
                 except sqlite3.DatabaseError:
                     self.send_error(503);return
                 self.send_response(200);self.send_header('Content-Type','application/json')
@@ -249,7 +250,7 @@ def main():
                 with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as db:
                     rows=db.execute(_CHAT_ROWS +
                         " AND json_extract(payload,'$.event_type')='conversation.chat_turn' ORDER BY updated_at LIMIT 100",(cid,)).fetchall()
-                body=json.dumps({'conversation_id':cid,'turns':[json.loads(row[0]) for row in rows]}).encode()
+                body=json.dumps({'conversation_id':cid,'turns':[json.loads(decrypt_chat_row(database,row[0])) for row in rows]}).encode()
             except sqlite3.DatabaseError:
                 self.send_error(503,'Native stage evidence read failed');return
             self.send_response(200);self.send_header('Content-Type','application/json')

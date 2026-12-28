@@ -74,31 +74,6 @@ def _media_model_selection(provider_env: str, model_env: str, enabled_env: str) 
     return None
 
 
-def _media_model_provider_configured(provider: str) -> bool:
-    provider_l = provider.strip().lower()
-    if not _provider_key_for_media(provider_l):
-        return False
-    if provider_l == "custom":
-        return bool(os.environ.get("NULLION_MEDIA_CUSTOM_BASE_URL", "").strip())
-    return True
-
-
-def image_generation_configured() -> bool:
-    if _media_capability_disabled("NULLION_IMAGE_GENERATE_ENABLED"):
-        return False
-    if os.environ.get("NULLION_IMAGE_GENERATE_COMMAND", "").strip():
-        return True
-    model_selection = _media_model_selection(
-        "NULLION_IMAGE_GENERATE_PROVIDER",
-        "NULLION_IMAGE_GENERATE_MODEL",
-        "NULLION_IMAGE_GENERATE_ENABLED",
-    )
-    if model_selection is None:
-        return False
-    provider, _model = model_selection
-    return _media_model_provider_configured(provider)
-
-
 def _provider_key_for_media(provider: str) -> str:
     provider_l = provider.strip().lower()
     media_env_names = {
@@ -1097,6 +1072,44 @@ def _xai_image_response(client, model: str, prompt: str, size: str | None, sourc
     return client.post("/images/edits", body=body, cast_to=ImagesResponse)
 
 
+def _codex_image_size(size: str | None) -> str | None:
+    """The closest of the three shapes the image tool documents. Without a wish it chooses."""
+    width, _, height = str(size or "").lower().partition("x")
+    if not (width.strip().isdecimal() and height.strip().isdecimal() and int(width) and int(height)):
+        return None
+    ratio = int(width) / int(height)
+    return "1536x1024" if ratio > 1.2 else "1024x1536" if ratio < 1 / 1.2 else "1024x1024"
+
+
+def _codex_image_generate(model: str, prompt: str, output_path: str, size: str | None,
+                          *, source_path: str | None = None) -> dict[str, object]:
+    """The chosen chat model makes the picture with the image tool of the ChatGPT plan."""
+    from nullion.config import load_settings, provider_environment
+    from nullion.credential_store import load_encrypted_credentials
+    from nullion.model_clients import build_model_client_from_settings
+
+    stored = load_encrypted_credentials() or {}
+    client = build_model_client_from_settings(load_settings(
+        env=provider_environment("codex", model, stored=stored)))
+    content: list[dict[str, object]] = [{"type": "text", "text": prompt}]
+    if source_path:
+        source = Path(source_path).expanduser()
+        content.append({"type": "image", "source": {
+            "type": "base64", "media_type": mimetypes.guess_type(str(source))[0] or "image/png",
+            "data": base64.b64encode(source.read_bytes()).decode("ascii")}})
+    output = Path(output_path).expanduser()
+    size = _codex_image_size(size)
+    try:
+        result = client.create_image(
+            messages=[{"role": "user", "content": content}], size=size,
+            output_format={".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}.get(output.suffix.lower(), "png"))
+    finally:
+        client.close()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(result["image"])
+    return {"path": str(output), "provider": f"codex:{model}", "size": size}
+
+
 def _model_image_generate(
     provider: str,
     model: str,
@@ -1107,6 +1120,9 @@ def _model_image_generate(
     source_path: str | None = None,
 ) -> dict[str, object]:
     provider_l = provider.strip().lower()
+    if provider_l == "codex":
+        # The ChatGPT sign-in, and nothing else: a refusal never turns into a paid request with an API key.
+        return _codex_image_generate(model, prompt, output_path, size, source_path=source_path)
     api_key = _provider_key_for_media(provider)
     if not api_key:
         raise RuntimeError(f"{provider} image generation requires an API key")

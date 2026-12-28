@@ -10,11 +10,11 @@ pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Doc
 ROOT=Path(__file__).resolve().parents[2]
 
 
-def launch(suite,evidence,history,*options):
+def launch(suite,evidence,history,*options,limit=('--maxfail=1',)):
     env={**os.environ,'PYTHONPATH':str(ROOT),'PYTEST_DISABLE_PLUGIN_AUTOLOAD':'1','PYTEST_ADDOPTS':'',
         'NULLION_E2E_BATCH_EVIDENCE':str(evidence),'NULLION_TEST_PERFORMANCE_DIR':str(history)}
     return subprocess.run([sys.executable,str(ROOT/'scripts/run_e2e_batches.py'),'--batch-files','1',*options,'--',
-        str(suite),'-c','/dev/null','--rootdir',str(suite),'--maxfail=1','--tb=short'],
+        str(suite),'-c','/dev/null','--rootdir',str(suite),*limit,'--tb=short'],
         env=env,cwd=ROOT,capture_output=True,text=True,timeout=30)
 
 
@@ -67,6 +67,39 @@ def test_failed_batch_retains_its_identity_and_never_runs_the_next_batch(tmp_pat
     from scripts.test_performance import history as read_history
     samples,_=read_history(history)
     assert len(samples)==1 and samples[0]['outcome']=='failed'
+
+
+def test_without_a_failure_limit_every_batch_runs_and_the_failure_is_kept(tmp_path):
+    suite=tmp_path/'suite';suite.mkdir();evidence=tmp_path/'evidence'
+    (suite/'conftest.py').write_text("pytest_plugins=['scripts.pytest_test_timings']\n")
+    (suite/'test_a.py').write_text('def test_bad():assert 37==73\ndef test_after():pass\n')
+    (suite/'test_b.py').write_text('def test_later():pass\n')
+    result=launch(suite,evidence,tmp_path/'history',limit=())
+    assert result.returncode==1,result.stdout+result.stderr
+    summary=json.loads((next(evidence.iterdir())/'results.json').read_text())
+    assert [batch['exit_code'] for batch in summary['batches']]==[1,0]
+    assert '1 failed, 1 passed' in result.stdout and '1 passed' in result.stdout
+
+
+def test_a_failed_test_is_repeated_alone_and_named_in_the_report(tmp_path,monkeypatch):
+    suite=tmp_path/'suite';suite.mkdir();evidence=tmp_path/'evidence';seen=tmp_path/'seen'
+    (suite/'conftest.py').write_text("pytest_plugins=['scripts.pytest_test_timings']\n")
+    (suite/'test_a.py').write_text('from pathlib import Path\ndef test_slow_once():\n'
+        '    seen=Path('+repr(str(seen))+');first=not seen.exists();seen.touch();assert not first\n')
+    (suite/'test_b.py').write_text('def test_fine():pass\n')
+    # These tests can themselves run inside a batch. Its files must stay as they are.
+    outer=tmp_path/'outer';outer.write_text('kept')
+    monkeypatch.setenv('NULLION_E2E_COLLECTION_MANIFEST',str(outer))
+    monkeypatch.setenv('NULLION_E2E_FAILED_TESTS',str(outer))
+    result=launch(suite,evidence,tmp_path/'history',limit=())
+    assert result.returncode==0,result.stdout+result.stderr
+    assert '::warning::' in result.stdout and 'test_slow_once failed first' in result.stdout
+    rows=json.loads((next(evidence.iterdir())/'repeated.json').read_text())
+    assert [row['passed_on_repeat'] for row in rows]==[1]
+    (suite/'test_a.py').write_text('def test_bad():assert 37==73\n')
+    result=launch(suite,tmp_path/'second',tmp_path/'history',limit=())
+    assert result.returncode==1 and '::error::' in result.stdout and 'test_bad failed 3 times' in result.stdout
+    assert outer.read_text()=='kept'
 
 
 def test_parts_run_every_module_exactly_once(tmp_path):

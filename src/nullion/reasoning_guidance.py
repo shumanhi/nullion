@@ -38,6 +38,24 @@ CONTINUATION_ACTION_GUIDANCE = (
     'Running jobs, sending messages or repeating effects needs current authorization. '
     'If unclear, inspect safely or ask a numbered clarification.'
 )
+OPEN_DETAIL_GUIDANCE = (
+    'If a request leaves a detail open and the result is easy to change later, such as a reminder, a scheduled '
+    'message to the user or a draft, do it with the reading the user most likely means. State that reading in the answer '
+    'so they can correct it. What this chat already showed, such as a date on a photo or an earlier message, settles a detail. '
+    'Ask first only if a wrong guess would cost money, reach other people, delete something or be hard to undo, '
+    'or if no reading is more likely than the others.'
+)
+RECENT_REFERENCE_GUIDANCE = (
+    'the thing there that fits everything the message says is what it means, also when it is the subject '
+    'of an earlier answer, file, reminder or scheduled task. Act on it and name it in the answer. Being recent is not '
+    'enough by itself. If several fit and the work only looks something up or makes a new answer or file, take the '
+    'likeliest and say which one it is. Ask only if none fits, or if a wrong choice would cost money, reach other '
+    'people, change a saved task, delete something or be hard to undo.'
+)
+LIKELY_HOUR_GUIDANCE = (
+    'An hour without morning or evening is not a missing detail: use the likelier one for this activity, '
+    'and state the full time in the answer. '
+)
 SCHEDULER_VERIFICATION_GUIDANCE = (
     'A request for a fresh verification of the last action does not repeat that action or execute the affected job. '
     'Use list_crons for a separate fresh verification request or when the write receipt lacks a field the user asked to verify. '
@@ -69,10 +87,22 @@ ARTIFACT_PRODUCER_SELECTION_GUIDANCE = (
     'For a necessary shell fallback, save long scripts or markup with file_write, then invoke the exact '
     'returned path with shell-appropriate argument quoting instead of nesting large scripts inside strings.'
 )
+LOCAL_DRAWING_GUIDANCE = (
+    'No image model is connected, so do the best that works here: draw the requested picture yourself, right away and without asking first. '
+    'Write it as one SVG and render it with one image_render call through drawing_svg. No shell, file_write or card is needed. '
+    'To change a photo, edit a copy the same way: give its path as photo_path, mark the area by its outline and change only that. '
+    'Recoloring, covering, cropping, marking and text work well. New realistic content does not, so do the closest edit that does. '
+    'Look at the returned preview and render again only to repair a visible fault. '
+    'Make exactly the pictures that were asked for: no second version, caption card or other layout. '
+    'In the reply, say in one short line, in the language of the user, that this is a drawing or a simple edit because no image model is connected, and what of the request it could not do.'
+)
 ARTIFACT_PRODUCTION_GUIDANCE = (
     '- For text-and-data infographic images, prefer image_render when available. It uses the shared card layout '
     'and captures HTML to a high-resolution PNG locally. Supply concise, complete facts; avoid repetitive prose. '
     'Use browser_screenshot for source captures, not as the default authoring tool. '
+    'Draw a chart with image_render through drawing_svg, never with an image model: calculate each bar, point and label '
+    'from the verified numbers in code, and show title, axis labels, units and values. '
+    'If the data has names or categories instead of numbers, chart how many there are of each. '
     'Keep generation and source capture distinct in the selected scope and final answer.\n'
     '- ' + ARTIFACT_PRODUCER_SELECTION_GUIDANCE + ' '
     'file_write is not a required intermediate step for a dedicated format producer. '
@@ -110,4 +140,38 @@ COMPARISON_GUIDANCE = (
 SOURCE_IDENTITY_GUIDANCE = (
     'Keep each item bound to its exact captured source URL. Use only supported items up to the requested count, '
     'copy their observed links, and state any unverified fields explicitly.'
+)
+# How to use links that a search or a page showed. Added to the instructions once there are any.
+DISCOVERED_SOURCE_GUIDANCE = (
+    "Discovered sources: opened or observed does not prove the user's constraints. "
+    "When the current route leaves the requested outcome unresolved, reconsider the route before finalizing. "
+    "An inaccessible provider, blank shell or unsubmitted form does not establish absence. "
+    "Use observed links, discovery tools and registered continuations to try a viable alternative entry point or provider "
+    "unless the user restricted the source. Do not repeatedly explore the same blocked route. "
+    "A listing or review page is not an availability query. When the evidence needs interaction, "
+    "use captured controls or the declared adaptive continuation to apply the requested constraints. "
+    "Do not invent query parameters; inspect real booking/search entry points, including intermediary widgets. "
+    "Different listing URLs that all lead to the same unavailable provider are not independent alternatives; "
+    "change the discovery route or controller when that is what prevents progress. "
+    "Keep completed findings and original constraints; a read-only availability check never authorizes a booking. "
+    + COMPARISON_GUIDANCE
+    + " "
+    + SOURCE_IDENTITY_GUIDANCE
+    + " "
+    "Use exact discovered links. When an opened source already establishes the requested facts, "
+    "cite it and finish; an unverified optional direct link is not a reason to keep searching. "
+    "Read a discovered destination only when a required claim depends on its current contents. "
+    "For a service's plan-specific access, prefer its own evidence of eligibility; a catalog listing "
+    "alone may describe offerings that need a separate plan. "
+    "Inspect retained evidence for clipped fields instead of reopening a page just to recover its data. "
+    "For a complete list, prefer structured extraction of all source records. If an excerpt or text capture omits "
+    "records, use a native structured or DOM read instead of repeatedly sampling overlapping excerpts. "
+    "For a table, produce one Markdown row per observed record and honor the requested columns. "
+    "Every statement about the number of displayed records must match the actual rows, not a count quoted from "
+    "a headline or introduction. When the count is uncertain, omit the number rather than guessing. "
+    "Batch independent lookups and reuse shared results across records. For concrete estimates not supplied by the "
+    "original source, obtain suitable inputs or use an appropriate source for the requested measure, then label the method. "
+    "Distinguish measured estimates from unverified approximations. Preserve the native receipt IDs and copy their exact field values "
+    "when recording evidence, even if the answer displays a filtered or reformatted version. "
+    "Preserve relevant alternatives when one source is empty."
 )

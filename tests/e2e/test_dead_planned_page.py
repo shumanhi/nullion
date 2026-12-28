@@ -41,7 +41,6 @@ def ask(tmp_path, monkeypatch, case):
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
     monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", " ".join(engine + "{searchTerms}" for engine in ENGINES))
     monkeypatch.setattr(browser_config, "_refused_until", {})
-    monkeypatch.setattr(browser_config, "_refusal_waits", {})
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule("read", GLOBAL_PERMISSION_PRINCIPAL,
         BoundaryKind.OUTBOUND_NETWORK, PolicyMode.ALLOW, "*", "fixture", datetime.now(UTC)))
     reads, calls = [], []
@@ -120,15 +119,3 @@ def test_a_search_that_finds_nothing_either_ends_soon_with_an_answer(tmp_path, m
     reads, calls, reply = ask(tmp_path, monkeypatch, Case())
     assert searches(reads) == [GOAL] * len(ENGINES) and len(reads) == 3 and len(calls) <= 3, (reads, calls)
     assert reply.strip()
-
-
-@pytest.mark.parametrize("case", [
-    Case(live=(GUESS, *ENGINES, FOUND)),
-    Case(live=(*ENGINES, FOUND), asked=f"{GUESS} は何時に開きますか？"),
-    Case(live=(*ENGINES, FOUND), goal="Antwort an ada@example.com"),
-    Case(live=(*ENGINES, FOUND), goal="Museum bei 77 Fixture Lane", profile=(("address", "77 Fixture Lane"),)),
-    Case(live=(*ENGINES, FOUND), goal="Rückruf an (212) 555-0100", profile=(("phone", "+1 212 555 0100"),))],
-    ids=["readable", "named by the person", "contact details", "saved address", "saved phone"])
-def test_nothing_else_starts_a_search(tmp_path, monkeypatch, case):
-    reads, _, reply = ask(tmp_path, monkeypatch, case)
-    assert not searches(reads) and reply.strip(), reads

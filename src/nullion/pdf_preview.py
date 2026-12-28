@@ -1,37 +1,124 @@
 """Bounded previews of exact PDF bytes, for the existing composer to inspect."""
-from contextlib import closing
+from collections import OrderedDict
+from contextlib import ExitStack, closing
 from hashlib import sha256
+import logging
 from pathlib import Path
 from threading import Lock
+
+from nullion.pdf_hidden_text import remove_hidden_text
+from nullion.pdf_tables import UNSAFE_NOTE, may_hold_table, page_tables
+
+logger = logging.getLogger(__name__)
 
 # PDFium must never run concurrently in threads, even for distinct documents.
 _pdfium_lock = Lock()
 
+# The text of the last documents, by their exact bytes. Reading the tables of a long timetable takes many seconds, and
+# a follow-up question opens the same file again. Only in memory, and used under the lock above.
+_KEPT_DOCUMENTS = 6
+_kept_texts: OrderedDict = OrderedDict()
+
+
+class _Tables:
+    """The tables of one document. It is opened with pdfplumber only when a page may hold one."""
+
+    def __init__(self, data: bytes | Path, closing_stack: ExitStack):
+        self._data, self._stack, self._document = data, closing_stack, None
+        self.failed = False
+
+    def read(self, index: int, hidden: frozenset):
+        try:
+            if self._document is None:
+                from io import BytesIO
+
+                import pdfplumber
+
+                source = BytesIO(self._data) if isinstance(self._data, bytes) else self._data
+                self._document = self._stack.enter_context(pdfplumber.open(source))
+            with closing(self._document.pages[index]) as page:
+                return page_tables(page, hidden)
+        except Exception as exc:
+            logger.info("PDF tables could not be read (%s)", type(exc).__name__)
+            self.failed = True
+            return [], False
+
+
+def _clean(text: str) -> str:
+    return text.strip().replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _text_around(text_page, size, tables) -> str:
+    """Put each table in its place. The text above, beside and below stays as it was read."""
+    width, height = size
+    parts, end = [], 0
+
+    def between(left, top, right, bottom):
+        if right - left > 1 and bottom - top > 1:
+            parts.append(_clean(text_page.get_text_bounded(left, height - bottom, right, height - top)))
+
+    for (left, top, right, bottom), text in tables:
+        between(0, end, width, top)
+        between(0, top, left, bottom)
+        parts.append(text)
+        between(right, top, width, bottom)
+        end = max(end, bottom)
+    between(0, end, width, height)
+    return "\n".join(filter(None, parts))
 
 
 def extract_pdf_text(data: bytes | Path, *, limit: int = 12000, page_spans: list | None = None,
                      max_pages: int | None = None) -> tuple[str, int, bool]:
     """Extract visible text with offsets into the joined document, under the shared PDFium lock."""
+    key = (sha256(data).digest(), limit, max_pages) if isinstance(data, bytes) else None
+    with _pdfium_lock:
+        kept = _kept_texts.get(key)
+        if kept is None:
+            *kept, complete = _read_pdf_text(data, limit, max_pages)
+            # A table can fail for a moment, such as without free memory. The next reading then tries again.
+            if key is not None and complete:
+                _kept_texts[key] = kept
+                if len(_kept_texts) > _KEPT_DOCUMENTS:
+                    _kept_texts.popitem(last=False)
+        else:
+            _kept_texts.move_to_end(key)
+    found, spans = kept
+    if page_spans is not None:
+        page_spans.extend(list(span) for span in spans)
+    return found
+
+
+def _read_pdf_text(data, limit, max_pages) -> tuple[tuple[str, int, bool], list, bool]:
+    """What extract_pdf_text returns, the place of each page, and whether every table could be tried. Needs the lock."""
     import pypdfium2 as pdfium
 
-    parts = []
+    parts, spans = [], []
     end = 0
-    with _pdfium_lock, pdfium.PdfDocument(data) as document:
+    with ExitStack() as stack, pdfium.PdfDocument(data) as document:
+        tables = _Tables(data, stack)
         total = len(document)
         count = total if max_pages is None else min(max_pages, total)
         for index in range(count):
-            with closing(document[index]) as page, closing(page.get_textpage()) as text_page:
-                text = text_page.get_text_bounded().strip().replace("\r\n", "\n").replace("\r", "\n")
+            with closing(document[index]) as page, ExitStack() as opened:
+                hidden = remove_hidden_text(page)
+                text_page = opened.enter_context(closing(page.get_textpage()))
+                text = _clean(text_page.get_text_bounded())
+                if may_hold_table(text):
+                    found, unsafe = tables.read(index, hidden)
+                    if found:
+                        text = _text_around(text_page, page.get_size(), found)
+                    if unsafe:
+                        text = f"{UNSAFE_NOTE}\n{text}"
             if not text:
                 continue
             start = end + (2 if parts else 0)
             end = start + len(text)
-            if page_spans is not None and start < limit:
-                page_spans.append([index + 1, start, end])
+            if start < limit:
+                spans.append([index + 1, start, end])
             parts.append(text)
             if end > limit:
                 break
-    return "\n\n".join(parts)[:limit].rstrip(), total, end > limit or count < total
+    return ("\n\n".join(parts)[:limit].rstrip(), total, end > limit or count < total), spans, not tables.failed
 
 
 def render_single_page_pdf_png(data: bytes, *, width: int, height: int) -> bytes:

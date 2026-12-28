@@ -30,6 +30,7 @@ def test_no_change_web_actions_skip_slow_history_merge_and_keep_external_writes(
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.events import make_event
     from nullion.audit import make_audit_record
+    from nullion.saved_history import is_saved, saved_events
     runtime=setup(tmp_path,monkeypatch)
     for i in range(2000):
         runtime.store.add_conversation_event({'event_id':str(i),'event_type':'fixture.history',
@@ -60,8 +61,9 @@ def test_no_change_web_actions_skip_slow_history_merge_and_keep_external_writes(
         runtime.checkpoint()
         assert len(calls)==1,'The next actual mutation must still merge external state'
     restored=bootstrap_persistent_runtime(runtime.checkpoint_path)
-    assert {e.event_id for e in events}.issubset({e.event_id for e in restored.store.events})
-    assert local.record_id in {a.record_id for a in restored.store.audit_records}
+    # Events and audit records stay in the database after a start.
+    assert {e.event_id for e in events} == {e.event_id for e in saved_events(restored.store, 'fixture.external')}
+    assert is_saved(restored.store, 'audit_records', local.record_id)
     assert len(restored.store.list_conversation_events('web:history'))==2000
     record_property('request_seconds',samples)
 

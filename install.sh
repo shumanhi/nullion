@@ -481,6 +481,72 @@ PY
     fi
 }
 
+# The setup questions read earlier answers from the settings file, so saved secrets are also there
+# for the time of the installation. The encrypted file stays, and every way out moves them back.
+ENV_SECRETS_LENT=false
+# An older installation still has them there. It keeps them unless somebody says yes.
+ENV_SECRETS_READABLE_BEFORE=false
+env_secrets() {
+    local output
+    if ! output="$("$VENV_DIR/bin/python" -m nullion.env_secrets "$NULLION_ENV_FILE" "$@" 2>&1)"; then
+        print_err "Keys and tokens could not be moved: ${output##*$'\n'}" >&2
+        return 1
+    fi
+    echo "$output"
+}
+return_env_secrets() {
+    if [[ "$ENV_SECRETS_LENT" == "true" ]]; then
+        ENV_SECRETS_LENT=false
+        env_secrets --move || true
+    fi
+}
+lend_env_secrets() {
+    if [[ -f "${NULLION_ENV_FILE}.encrypted" ]]; then
+        ENV_SECRETS_LENT=true
+        trap return_env_secrets EXIT
+        # Setup would ask for everything again and then save without the keys it could not read.
+        env_secrets --undo --keep >/dev/null || exit 1
+    elif [[ -f "$NULLION_ENV_FILE" && "$(env_secrets)" != "0 "* ]]; then
+        ENV_SECRETS_READABLE_BEFORE=true
+    fi
+}
+person_can_answer() {
+    [[ "${NULLION_INSTALLER_SMOKE:-false}" != "true" && -r /dev/tty ]] && { : </dev/tty; } 2>/dev/null
+}
+encrypt_env_secrets() {
+    if [[ "$ENV_SECRETS_READABLE_BEFORE" == "true" ]]; then
+        print_info "$(env_secrets)"
+        print_info "They can move to ${NULLION_ENV_FILE}.encrypted. An older version of Nullion can't read that file,"
+        print_info "so before going back to one: $VENV_DIR/bin/python -m nullion.env_secrets $NULLION_ENV_FILE --undo"
+        if ! person_can_answer || ! confirm "Move them now?"; then
+            print_info "They stay readable in $NULLION_ENV_FILE. The same command with --move moves them later."
+            return
+        fi
+    fi
+    if env_secrets --move --installed; then
+        ENV_SECRETS_LENT=false
+    fi
+}
+
+save_connector_connections() {
+    local reason
+    if ! reason="$("$VENV_DIR/bin/python" - "$NULLION_ENV_FILE" "${NULLION_INSTALL_DIR}/connections.json" 2>&1 <<'PY'
+import sys
+
+from nullion.config import load_env_file_into_environ
+from nullion.connections import save_installer_connections
+
+try:
+    load_env_file_into_environ(sys.argv[1])
+    save_installer_connections(["maton", "composio", "nango", "activepieces", "n8n", "custom"], path=sys.argv[2])
+except Exception as exc:
+    sys.exit(str(exc))
+PY
+    )"; then
+        print_err "Connector connections were not saved: ${reason##*$'\n'} Add them in Settings → Users → Workspace connections."
+    fi
+}
+
 env_value_from_file() {
     local file="$1"
     local key="$2"
@@ -601,6 +667,7 @@ values = {
     "provider": provider,
     "api_key_prefix": api_key[:8],
     "api_key": api_key,
+    "codex_key": str(keys.get("codex") or "").strip(),
     "model": str(creds.get("model") or models.get(provider) or "").strip(),
     "base_url": str(creds.get("base_url") or "").strip(),
 }
@@ -763,10 +830,16 @@ checkpoint_plugin_setup() {
     checkpoint_env_value "NULLION_PROVIDER_BINDINGS" "$provider_bindings"
 }
 
+# The ChatGPT sign-in lives in the encrypted store, which renews it. A copy here would go stale.
+# Older installers saved it only here, so it stays until the store has one.
+model_key_belongs_in_env() {
+    [[ "${MODEL_PROVIDER:-}" != "codex" || "${OPENAI_KEY:-}" == sk-* || -z "$(stored_credential_value codex_key)" ]]
+}
+
 checkpoint_provider_setup() {
     checkpoint_env_raw "NULLION_SETUP_PROVIDER_DONE" true
     checkpoint_env_value_if_set "ANTHROPIC_API_KEY" "${ANTHROPIC_KEY:-}"
-    checkpoint_env_value_if_set "OPENAI_API_KEY" "${OPENAI_KEY:-}"
+    model_key_belongs_in_env && checkpoint_env_value_if_set "OPENAI_API_KEY" "${OPENAI_KEY:-}"
     checkpoint_env_value_if_set "NULLION_MODEL_PROVIDER" "${MODEL_PROVIDER:-}"
     checkpoint_env_value_if_set "NULLION_OPENAI_BASE_URL" "${MODEL_BASE_URL:-}"
     checkpoint_env_value_if_set "NULLION_MODEL" "${MODEL_NAME:-}"
@@ -1287,6 +1360,7 @@ fi
 import PIL
 import pypdf
 import pypdfium2
+import pdfplumber
 PY
 verify_python_runtime
 
@@ -1303,6 +1377,7 @@ print_ok "Nullion installed."
 EXISTING_KEY_STORAGE="$(env_value NULLION_KEY_STORAGE)"
 choose_key_storage "$EXISTING_KEY_STORAGE"
 initialize_key_storage
+lend_env_secrets
 
 # ── Step 3: Capabilities ─────────────────────────────────────────────────
 print_header "Step 3 of 4 — Capabilities (optional)"
@@ -1629,7 +1704,7 @@ case "$PROVIDER_CHOICE" in
             OAUTH_TOKEN=""
             OAUTH_ERR=""
             OAUTH_TOKEN_FILE="$(mktemp)"
-            if PYTHONPATH="$SOURCE_DIR/src" "$VENV_DIR/bin/python" -m nullion.auth --write-codex-access-token "$OAUTH_TOKEN_FILE" 2> >(tee /tmp/nullion_oauth_err.txt >&2); then
+            if PYTHONPATH="$SOURCE_DIR/src" NULLION_KEY_STORAGE="${NULLION_KEY_STORAGE:-local}" "$VENV_DIR/bin/python" -m nullion.auth --write-codex-access-token "$OAUTH_TOKEN_FILE" 2> >(tee /tmp/nullion_oauth_err.txt >&2); then
                 OAUTH_TOKEN="$(cat "$OAUTH_TOKEN_FILE" 2>/dev/null || true)"
             fi
             rm -f "$OAUTH_TOKEN_FILE"
@@ -1899,11 +1974,10 @@ if [[ -n "${EXISTING_SEARCH_PROVIDER:-}" ]]; then
 fi
 
 if [[ "$SKIP_SEARCH_SETUP" == "false" ]]; then
-print_info "For the best web-search experience, use Brave Search API. It includes monthly free credits and is faster than browser-only research."
-print_info "Create a key at https://api-dashboard.search.brave.com/app/keys"
-print_menu_item "1" "Brave Search API" "Monthly free credits; better live search results" "[recommended]"
+print_info "Search works without a key. A search API key makes it faster and more reliable. Providers can charge for searches, so check their prices first."
+print_menu_item "1" "Brave Search API" "Fast live search results; needs an API key" "[default]"
 print_menu_item "2" "Built-in browser search (free)" "No extra key; uses the browser instead of direct fetch"
-print_menu_item "3" "Google Custom Search API" "Requires API key plus search engine ID"
+print_menu_item "3" "Google Custom Search API" "Existing customers only; Google ends it on January 1, 2027"
 print_menu_item "4" "Perplexity Search API" "Ranked AI-oriented web results"
 print_menu_item "5" "DuckDuckGo Instant Answers" "Legacy keyless adapter; browser remains the default fallback"
 echo
@@ -1920,7 +1994,7 @@ case "$SEARCH_CHOICE" in
         ;;
     2)
         SEARCH_PROVIDER="builtin_search_provider"
-        print_info "Using the built-in browser search. You can switch to Brave Search API later from Settings for faster web research."
+        print_info "Using the built-in browser search. You can add a search API key later in Settings."
         ;;
     3)
         SEARCH_PROVIDER="google_custom_search_provider"
@@ -2786,7 +2860,7 @@ fi
         echo "NULLION_DISCORD_ENABLED=false"
     fi
     [[ -n "$ANTHROPIC_KEY" ]] && echo "ANTHROPIC_API_KEY=\"$ANTHROPIC_KEY\""
-    [[ -n "$OPENAI_KEY" ]] && echo "OPENAI_API_KEY=\"$OPENAI_KEY\""
+    [[ -n "$OPENAI_KEY" ]] && model_key_belongs_in_env && echo "OPENAI_API_KEY=\"$OPENAI_KEY\""
     [[ -n "$MODEL_PROVIDER" ]] && echo "NULLION_MODEL_PROVIDER=\"$MODEL_PROVIDER\""
     [[ -n "$MODEL_BASE_URL" ]] && echo "NULLION_OPENAI_BASE_URL=\"$MODEL_BASE_URL\""
     [[ -n "$MODEL_NAME" ]] && echo "NULLION_MODEL=\"$MODEL_NAME\""
@@ -2852,6 +2926,8 @@ fi
 chmod 600 "$NULLION_ENV_FILE"
 print_ok "Configuration saved to $NULLION_ENV_FILE"
 finalize_runtime_database
+save_connector_connections
+encrypt_env_secrets
 
 # ── Step 4: Auto-start ────────────────────────────────────────────────────
 print_header "Step 4 of 4 — Auto-start"
@@ -3076,7 +3152,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${VENV_DIR}/bin/nullion-web --port ${NULLION_WEB_PORT} --checkpoint ${NULLION_INSTALL_DIR}/runtime.db
+ExecStart=${VENV_DIR}/bin/nullion-web --port ${NULLION_WEB_PORT} --checkpoint ${NULLION_INSTALL_DIR}/runtime.db --env-file ${NULLION_ENV_FILE}
 EnvironmentFile=${NULLION_ENV_FILE}
 WorkingDirectory=${NULLION_INSTALL_DIR}
 StandardOutput=append:${NULLION_LOG_DIR}/nullion.log
@@ -3142,7 +3218,7 @@ fi
 if [[ "${AUTOSTART_CONFIGURED:-false}" == "false" ]]; then
     print_info "Skipped auto-start. You can start Nullion manually any time:"
     echo
-    echo -e "    ${CYAN}source ${NULLION_ENV_FILE} && ${VENV_DIR}/bin/nullion-web --port ${NULLION_WEB_PORT} --checkpoint ${NULLION_INSTALL_DIR}/runtime.db${RESET}"
+    echo -e "    ${CYAN}source ${NULLION_ENV_FILE} && ${VENV_DIR}/bin/nullion-web --port ${NULLION_WEB_PORT} --checkpoint ${NULLION_INSTALL_DIR}/runtime.db --env-file ${NULLION_ENV_FILE}${RESET}"
     if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
         echo
         print_info "Telegram was configured but not registered for auto-start. Start it manually with:"
@@ -3191,7 +3267,7 @@ elif confirm "Open Nullion in your browser now?"; then
         # shellcheck source=/dev/null
         source "$NULLION_ENV_FILE"
         set +a
-        nohup "$VENV_DIR/bin/nullion-web" --port "${NULLION_WEB_PORT}" --checkpoint "${NULLION_INSTALL_DIR}/runtime.db" \
+        nohup "$VENV_DIR/bin/nullion-web" --port "${NULLION_WEB_PORT}" --checkpoint "${NULLION_INSTALL_DIR}/runtime.db" --env-file "$NULLION_ENV_FILE" \
             >> "$NULLION_LOG_DIR/nullion.log" \
             2>> "$NULLION_LOG_DIR/nullion-error.log" &
         WEB_PID=$!
@@ -3215,7 +3291,7 @@ elif confirm "Open Nullion in your browser now?"; then
 else
     echo
     print_info "To start manually:"
-    echo -e "    ${CYAN}source ${NULLION_ENV_FILE} && ${VENV_DIR}/bin/nullion-web --port ${NULLION_WEB_PORT} --checkpoint ${NULLION_INSTALL_DIR}/runtime.db${RESET}"
+    echo -e "    ${CYAN}source ${NULLION_ENV_FILE} && ${VENV_DIR}/bin/nullion-web --port ${NULLION_WEB_PORT} --checkpoint ${NULLION_INSTALL_DIR}/runtime.db --env-file ${NULLION_ENV_FILE}${RESET}"
     echo
     echo -e "  Then open:  ${BOLD}${GREEN}http://localhost:${NULLION_WEB_PORT}${RESET}"
     echo

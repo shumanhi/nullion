@@ -69,7 +69,7 @@ def strings(name):
     """String values a program can use, without docstrings."""
     docs = {id(node.body[0].value) for node in ast.walk(tree(name))
             if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            and isinstance(node.body[0], ast.Expr)}
+            and node.body and isinstance(node.body[0], ast.Expr)}
     return (node.value for node in ast.walk(tree(name))
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs)
 

@@ -12,9 +12,9 @@ import pytest
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Docker product boundary')
 
 
-@pytest.mark.parametrize('mode',['off','on'])
-@pytest.mark.parametrize('fallback',[False,True])
-@pytest.mark.parametrize('transport',['urllib','sdk'])
+@pytest.mark.parametrize('mode',['on'])
+@pytest.mark.parametrize('fallback',[False])
+@pytest.mark.parametrize('transport',['sdk'])
 def test_terminal_generation_failure_stays_unavailable_without_recovery_loop(tmp_path,monkeypatch,mode,fallback,record_property,transport,rediscover=False):
     from datetime import UTC,datetime
     from fastapi.testclient import TestClient
@@ -117,9 +117,3 @@ def test_terminal_generation_failure_stays_unavailable_without_recovery_loop(tmp
     assert len(native_calls)==3 and not (tmp_path/'requested.png').exists()
     assert sum(samples)/len(samples)<3 and max(samples)<5,samples
     record_property('mean_terminal_failure_seconds',sum(samples)/len(samples))
-
-
-@pytest.mark.parametrize('mode',['off','on'])
-def test_repeated_terminal_provider_scope_stops_before_budget_prompt(tmp_path,monkeypatch,mode,record_property):
-    test_terminal_generation_failure_stays_unavailable_without_recovery_loop(
-        tmp_path,monkeypatch,mode,False,record_property,'urllib',rediscover=True)

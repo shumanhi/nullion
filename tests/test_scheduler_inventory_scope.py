@@ -38,6 +38,22 @@ def test_inventory_scope_exposes_related_reads_without_queries_or_mutations(prom
     assert not calls
 
 
+def _coverage_plan(tool,whole_list,capability):
+    return {'capabilities':[capability],'tool_names':[tool],'required_tool_names':[tool],
+        'direct_read_complete_request':whole_list,
+        'required_outcomes':[{'id':'goal','kind':'read_coverage','description':'毎日のジョブ'}]}
+
+
+def test_a_file_reading_keeps_its_coverage_check_after_a_refused_scope():
+    from nullion.request_outcomes import apply_scope
+    plan=_coverage_plan('file_read',True,'local_files')
+    refused=ToolResult('scope-1','request_tool_scope','failed',{},error='refused')
+    planned=apply_scope({},plan,[],registry=ToolRegistry(),scope_receipt=refused)
+    assert (planned['goal']['kind'],planned['goal']['coverage_source'])==('read_coverage','unassigned')
+    planned=apply_scope(planned,plan,[],registry=ToolRegistry())
+    assert (planned['goal']['kind'],planned['goal']['coverage_source'])==('read_coverage','file_read')
+
+
 def test_cron_inventory_scope_survives_context_compaction():
     from nullion.scheduler_context_compaction import compact_list_crons_output_for_context
     scope={'scheduler_kind':'cron','coverage':'single_kind_only'}

@@ -437,30 +437,16 @@ def test_the_card_and_stop_both_warn_about_a_possible_submission(answer):
     from nullion.source_observation_contract import POSSIBLY_SUBMITTED, failed_sites_text
 
     warning = failed_sites_text([("a.test", POSSIBLY_SUBMITTED)])
-    turn = SimpleNamespace(research_submission={"reason": "question_limit"}, raw_tool_payload_blocked=False,
-        final_text=answer and f"{answer}\n\n{warning}", model_timed_out=False, model_response_failed=False,
-        _possible_submission_warnings=lambda: [warning])
-    _TurnCompletion._show_answer_on_limit_card(turn)
+    # A card saved by an earlier version still holds the answer.
+    turn = SimpleNamespace(research_submission={"reason": "question_limit", **(
+        {"answer": f"{answer}\n\n{warning}"} if answer else {})}, _possible_submission_warnings=lambda: [warning])
+    _TurnCompletion._warn_on_limit_card(turn)
     card = _limit_card(**{key: value for key, value in turn.research_submission.items() if key != "reason"})
     assert approval_display_from_request(card).detail.count(warning) == 1
     assert research_progress_text(card.context["research_budget"]).count(warning) == 1
 
 
 TAGGED = '<tool_request>{"tool":"request_tool_scope","data":{"tool_names":["browser_read_pages"]}}</tool_request>'
-
-
-@pytest.mark.parametrize(("text", "shown"), [(TAGGED, False), ("营业到18点。", True)])
-def test_a_written_tool_request_never_reaches_the_card(text, shown):
-    from types import SimpleNamespace
-
-    from nullion.agent_turn.completion import _TurnCompletion
-
-    turn = SimpleNamespace(research_submission={"reason": "native_call_limit"}, raw_tool_payload_blocked=False,
-        final_text=text, model_timed_out=False, model_response_failed=False, state={"research_final_text": True},
-        _possible_submission_warnings=list)
-    _TurnCompletion._show_answer_on_limit_card(turn)
-    assert (text in turn.research_submission.get("answer", "")) is shown
-    assert shown or "answer" not in turn.research_submission
 
 
 @pytest.mark.parametrize("again", [False, True])

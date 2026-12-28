@@ -27,6 +27,23 @@ def test_source_bound_partial_survives_more_reads_and_preserves_failure_diagnost
     assert state['reached_iteration_limit'] and state['response_fulfilled'] is False
 
 
+def test_the_final_state_of_the_parts_does_not_erase_retained_findings():
+    """The proven part of a job is still reported when its last rewrite failed."""
+    from nullion.request_outcomes import project_inline_terminal_scope
+    parts = {name: {'kind': 'fact', 'description': name, 'required': True, 'status': status}
+             for name, status in (('time', 'verified'), ('place', 'pending'))}
+    state = captured()
+    state['tool_results'].insert(0, ToolResult('scope', 'request_tool_scope', 'completed', {
+        'capabilities': ['web'], 'request_outcomes': {'version': 1, 'outcomes': []}}))
+    state['_cron_retained_text_report'] = replace(state['_cron_retained_text_report'],
+        evidence=tuple(delivery._cron_text_evidence_versions(state).items()),
+        read_tools=frozenset({'opaque_read', 'request_tool_scope'}))
+    assert delivery._partial_cron_report_available(None, state)
+    state['tool_results'] = project_inline_terminal_scope(state['tool_results'], SimpleNamespace(outcomes=parts))
+    assert 'terminal_request_outcomes' in state['tool_results'][0].output
+    assert delivery._partial_cron_report_available(None, state)
+
+
 def test_retaining_an_authored_answer_does_not_downgrade_completed_work():
     state = captured()
     state.update(response_fulfilled=True, reached_iteration_limit=False)

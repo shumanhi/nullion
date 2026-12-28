@@ -24,6 +24,8 @@ from nullion.markdown_tables import markdown_tables
 SLACK_MARKDOWN_LIMIT = 12_000
 _MESSAGE_ROW_LIMIT = 8
 _MESSAGE_COLUMN_LIMIT = 3
+# A few rows with more columns still read well as short blocks.
+_MESSAGE_FIELD_LIMIT = 30
 _MESSAGE_CELL_CHARS = 180
 _MESSAGE_TABLE_CHARS = 1_800
 _PREVIEW_CHARS = 160
@@ -219,7 +221,8 @@ class TableAnswer:
         if self.supports_native_table(platform):
             return False
         if (platform == 'slack' or len(self.tables) > 1 or self.row_count > _MESSAGE_ROW_LIMIT
-                or self.column_count > _MESSAGE_COLUMN_LIMIT):
+                or self.column_count > _MESSAGE_COLUMN_LIMIT
+                and self.row_count * self.column_count > _MESSAGE_FIELD_LIMIT):
             return True
         lengths = [len(cell) for table in self.tables for row in (table.headers, *table.rows) for cell in row]
         return max(lengths, default=0) > _MESSAGE_CELL_CHARS or sum(lengths) > _MESSAGE_TABLE_CHARS

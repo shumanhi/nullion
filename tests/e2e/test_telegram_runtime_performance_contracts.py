@@ -357,9 +357,10 @@ def test_plain_chat_turn_latency_budget_for_messaging_surfaces(
 
         assert wait_runtime_receipts(runtime, timeout=3)
         durable = load_runtime_store(runtime.checkpoint_path)
-        rows = [row for row in durable.list_conversation_events(conversation_id)
-                if row.get("event_type") == "conversation.latency_timing" and row.get("surface") == channel]
-        events = [e for e in durable.list_events() if e.event_type == "telegram.turn_timing"]
+        from nullion.saved_history import recent_timings, saved_events
+        rows = [row for row in recent_timings(durable, "conversation.latency_timing", 50)
+                if row.get("conversation_id") == conversation_id and row.get("surface") == channel]
+        events = saved_events(durable, "telegram.turn_timing")
         assert len(rows) == len(events) == 5
         assert {row["message_id"] for row in rows} == {e.payload["message_id"] for e in events}
 

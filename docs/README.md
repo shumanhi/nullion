@@ -11,8 +11,8 @@ fallback settings, default PDF/document skill packs, Builder-managed capability
 dependencies, browser-backed web research fallback, and cleaner activity traces. Linked follow-ups can reuse verified observations.
 Telegram accepts one-time location shares, and chat can offer a choice of
 formats for large tables. Each member has their own permissions, saved memory
-can be corrected in the app, and a question that reaches its limit asks whether
-to continue or stop.
+can be corrected in the app, and a question that reaches its limit goes on by
+itself while it makes progress, up to twice that limit.
 
 This docs folder is written for a mixed audience:
 
@@ -24,7 +24,7 @@ This docs folder is written for a mixed audience:
 - For commands and setup, use [Commands](commands.md) and
   [Configuration](configuration.md).
 - For time-sensitive monitoring, use [Live tracking](live-tracking.md).
-- For release highlights, see the [v0.13.0 release notes](releases/v0.13.0.md).
+- For release highlights, see the [v0.13.1 release notes](releases/v0.13.1.md).
 - For contributors, use [Architecture](architecture.md) and
   [Testing](e2e-testing.md).
 
@@ -46,7 +46,7 @@ Core systems:
 - Workspace-scoped grants, crons, provider connections, and delivery targets
 - Permissions per member, approved by the admin
 - Saved memory with preferences and facts that you can correct or delete
-- A limit for each question, with a choice to continue or stop
+- A limit for each question. Nullion goes on by itself while it makes progress, up to twice that limit
 - A record of changes to scheduled jobs, live trackers and reminders
 - Doctor health actions and safe recovery
 - Recovery control plane for service restart, config snapshots, runtime restore,

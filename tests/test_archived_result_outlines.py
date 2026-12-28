@@ -132,3 +132,35 @@ def test_a_short_page_read_keeps_its_own_text(text):
             "record": {"text": text, "url": "https://a.test/?" + "q" * 100}, "text": text}
     outline = evidence_outline(page, max_chars=300)
     assert outline["/text"] == text and outline["/page_url"] == page["page_url"]
+
+
+@pytest.mark.parametrize("text", [
+    "Search\nWINDOW 2026-10-14/2026-10-18; AAA-BBB; direct; Carrier Q; 09:00–12:00; USD 210",
+    "検索\n期間 2026-10-14/2026-10-18、AAA-BBB、直行便、航空会社Q、09:00–12:00、210ドル、荷物1個まで無料"])
+def test_a_short_read_is_never_cut_in_the_middle(text):
+    """'Search\\nW USD 210' reads like a fact of its own, and a cut address leads nowhere."""
+    page = {"session_id": "default-" + "7" * 30, "length": len(text), "links": [],
+            "link_coverage": {"scope_found": True, "observed_count": 0, "returned_count": 0, "truncated": False},
+            "page_url": "http://a.test/?route=AAA-BBB&window=2026-10-14&mode=direct", "document_title": "", "headings": [],
+            "heading_coverage": {"scope_found": True, "observed_count": 0, "returned_count": 0, "truncated": False}, "text": text}
+    views = 0
+    for room in range(2_000, 12_000, 250):
+        (*older, _), _ = view(lambda call: ("browser_extract_text", page) if call < 6 else files(call), 7, history_chars=room)
+        for shown in older:
+            values = (shown or {}).get("values_by_json_pointer") or {f"/{key}": item for key, item in (shown or {}).items()}
+            assert values.get("/text", text) == text and values.get("/page_url", page["page_url"]) == page["page_url"], room
+            views += "/text" in values
+    assert views
+
+
+@pytest.mark.parametrize("room", [900, 1_200, 2_000])
+def test_a_shortened_text_shows_where_something_is_missing(room):
+    from nullion.workflow_reasoning import compact_evidence_value
+
+    text = "検索 WINDOW 2026-10-14/2026-10-18; Carrier Q; 09:00–12:00; USD 210"
+    page = {"text": text, "links": [{"text": f"{n} " + "título largo " * 20} for n in range(14)]}
+    shown, omitted = compact_evidence_value(page, max_chars=room)
+    assert omitted and len(json.dumps(shown, ensure_ascii=False)) <= room
+    for value, whole in [(shown["text"], text), *zip([row["text"] for row in shown["links"]], [row["text"] for row in page["links"]])]:
+        start, mark, end = value.partition(" … ")
+        assert not value or value == whole or (mark and whole.startswith(start) and whole.endswith(end))

@@ -1,6 +1,7 @@
 """Automatic Telegram poll recovery must keep chat quiet across repeated rebuilds."""
 
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -33,7 +34,8 @@ def test_repeated_polling_failures_rebuild_without_false_online_messages(tmp_pat
 
     monkeypatch.setattr(telegram_entrypoint, '_send_operator_telegram_delivery', send)
     monkeypatch.setattr(telegram_entrypoint.signal, 'signal', lambda *_: None)
-    monkeypatch.setattr(telegram_entrypoint.time, 'sleep', delays.append)
+    # Only this module's pause is replaced. Other threads use the shared time module too.
+    monkeypatch.setattr(telegram_entrypoint, 'time', SimpleNamespace(**{**vars(time), 'sleep': delays.append}))
     with pytest.raises(KeyboardInterrupt):
         telegram_entrypoint.main(checkpoint_path=tmp_path/'runtime.db', env_path=env,
             service_builder=build, max_backoff_seconds=8)

@@ -3,6 +3,7 @@ from tests.workflow_provider_protocol import workflow_provider_reply
 import asyncio
 import json
 import os
+import re
 import threading
 from types import SimpleNamespace
 
@@ -46,6 +47,11 @@ def _runtime_fixture(tmp_path, monkeypatch, amendment):
         risk_level=ToolRiskLevel.LOW, side_effect_class=ToolSideEffectClass.READ,
         requires_approval=False, timeout_seconds=15, capability_tags=("web",),
         input_schema={"type": "object", "properties": {"url": {"type": "string"}}}), read)
+    # Every installation has the scheduler. With it each chat surface lets the model choose its tools.
+    registry.register(ToolSpec(name="list_crons", description="List scheduled jobs",
+        risk_level=ToolRiskLevel.LOW, side_effect_class=ToolSideEffectClass.READ,
+        requires_approval=False, timeout_seconds=15, capability_tags=("scheduler_read",),
+        input_schema={"type": "object"}), lambda invocation: pytest.fail("No job was asked for"))
     runtime.active_tool_registry = registry
 
     class Model:
@@ -66,6 +72,12 @@ def _runtime_fixture(tmp_path, monkeypatch, amendment):
             scopes.append(sorted(names))
             if amendment in context:
                 assert "Inspect the current departure board." in context
+                if source_marker not in context:
+                    # The model names the earlier lookup that it still needs. Only that one comes back.
+                    earlier, = set(re.findall(r'continuation:[^"\\]+', context))
+                    return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "kept",
+                        "name": "request_tool_scope", "input": {"capabilities": [], "evidence_policy": "retained", "research_effort": "standard",
+                        "retained_receipt_ids": [earlier]}}]}
                 assert source_marker in context, "Revision lost the completed source receipt"
                 text = "UPDATED_RESULT: second departure point, service-a at 11:20, platform 4."
                 return {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}
@@ -99,7 +111,7 @@ def test_accepted_revision_never_publishes_obsolete_answer_and_reuses_source(tmp
         bot_token=settings.telegram.bot_token, operator_chat_id="123", model_client=model,
         agent_orchestrator=fixture.orchestrator)
     service._turn_dispatch_tracker = AsyncTurnDispatchTracker()
-    acknowledged = None
+    acknowledged = first_notice = None
 
     class Sent:
         def __init__(self, owner, text):
@@ -108,6 +120,8 @@ def test_accepted_revision_never_publishes_obsolete_answer_and_reuses_source(tmp
         async def edit_text(self, text, **kwargs):
             self.text = text
             wire.append((self.owner, "edit", text))
+            if self.owner == 1 and amendment in text:
+                acknowledged.set()
             return self
         async def delete(self):
             wire.append((self.owner, "delete", self.text))
@@ -123,13 +137,13 @@ def test_accepted_revision_never_publishes_obsolete_answer_and_reuses_source(tmp
             pass
         async def reply_text(self, text, **kwargs):
             wire.append((self.message_id, "send", text))
-            if self.message_id == 2:
-                acknowledged.set()
+            if self.message_id == 1:
+                first_notice.set()
             return Sent(self.message_id, text)
 
     async def run():
-        nonlocal acknowledged
-        acknowledged = asyncio.Event()
+        nonlocal acknowledged, first_notice
+        acknowledged, first_notice = asyncio.Event(), asyncio.Event()
         async def deliver(text, mid):
             await service.on_message(SimpleNamespace(update_id=mid, message=Message(text, mid)), SimpleNamespace(bot=None))
         parent = asyncio.create_task(deliver("Inspect the current departure board.", 1))
@@ -137,8 +151,10 @@ def test_accepted_revision_never_publishes_obsolete_answer_and_reuses_source(tmp
             [(e.get("event_type"), e.get("assistant_reply"), e.get("tool_results"))
              for e in runtime.store.list_conversation_events("telegram:123")
              if e.get("event_type") == "conversation.chat_turn"])
+        await asyncio.wait_for(first_notice.wait(), 10)
         child = asyncio.create_task(deliver(amendment, 2))
         try:
+            # The first notice says at once that the change took over, while its lookup is still ending.
             await asyncio.wait_for(acknowledged.wait(), 10)
         finally:
             release.set()
@@ -146,6 +162,8 @@ def test_accepted_revision_never_publishes_obsolete_answer_and_reuses_source(tmp
 
     asyncio.run(run())
     assert not any("OBSOLETE_RESULT" in text for _, action, text in wire if action != "delete"), wire
+    first = [(action, text) for owner, action, text in wire if owner == 1]
+    assert first[-1][0] == "edit" and amendment in first[-1][1], first
     assert any("UPDATED_RESULT" in text for _, action, text in wire if action != "delete"), (wire, scopes,
         [e for e in runtime.store.list_conversation_events("telegram:123") if e.get("event_type") == "conversation.chat_turn"])
     assert calls == ["fixture_board_read"], "A revision must reuse completed evidence, not restart the lookup"
@@ -214,7 +232,8 @@ def test_web_browser_amendment_replaces_running_answer_and_retains_evidence(tmp_
             page.wait_for_function("() => _pendingTerminalReplyRecoveries.size === 0 && _botTurnBubbles.size === 0", timeout=5000)
             assert page.evaluate("_pendingTerminalReplyRecoveries.size") == 0
             assert page.evaluate("_botTurnBubbles.size") == 0
-            assert page.locator("#messages .msg.bot").count() == initial_bot_rows + 1, page.locator('#messages .msg.bot').all_text_contents()
+            # The first request says that the change took over, and then its row goes.
+            expect(page.locator("#messages .msg.bot")).to_have_count(initial_bot_rows + 1, timeout=10000)
             page.screenshot(path=str(tmp_path / "amended-answer.png"))
             assert not errors
         finally:
@@ -251,7 +270,7 @@ def test_web_real_route_amendment_discards_parent_and_links_successor(tmp_path, 
             revised = executor.submit(client.post, "/api/chat", json=child)
             release_when_revoked()
             old, updated = origin.result(20).json(), revised.result(20).json()
-            assert old["superseded"] is True and old["text"] == "" and old["artifacts"] == []
+            assert old["superseded"] is True and amendment in old["text"] and old["artifacts"] == []
             assert "UPDATED_RESULT" in updated["text"], updated
         else:
             with client.websocket_connect("/ws/chat") as socket:

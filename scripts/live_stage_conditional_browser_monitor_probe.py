@@ -13,12 +13,14 @@ from uuid import uuid4
 
 import httpx
 
+from nullion.chat_row_encryption import decrypt_chat_row
+
 
 def validate_recorded_run(report: dict, db: Path) -> dict:
     """Validate persisted API results without repeating external source checks."""
     with sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True) as conn:
         for row in report['plain_turns'] + [report['adjacent_scheduler'], report['manual_run_request']]:
-            saved = [json.loads(raw) for raw, in conn.execute(
+            saved = [json.loads(decrypt_chat_row(db, raw)) for raw, in conn.execute(
                 "SELECT payload FROM conversation_events WHERE json_extract(payload,'$.conversation_id')=? ORDER BY updated_at",
                 (row['conversation_id'],))]
             chat = [e for e in saved if e.get('event_type') == 'conversation.chat_turn' and e.get('source') != 'cron']
@@ -62,7 +64,7 @@ def run(job_file: Path, output: Path) -> dict:
 
     def read_events(table, field, value):
         with sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True) as conn:
-            return [json.loads(raw) for raw, in conn.execute(
+            return [json.loads(decrypt_chat_row(db, raw)) for raw, in conn.execute(
                 f"SELECT payload FROM {table} WHERE json_extract(payload, ?) = ? ORDER BY updated_at",
                 (field, value))]
 

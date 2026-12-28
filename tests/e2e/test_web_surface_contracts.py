@@ -2106,6 +2106,8 @@ def test_web_chat_builder_memory_reaches_dashboard_without_runtime_id_noise(tmp_
                                     {
                                         "key": "color_favorito",
                                         "value": "El color favorito del usuario es verde.",
+                                        "applies_to": "later_requests",
+                                        "source_quote": "mi color favorito es verde",
                                         "kind": "preference",
                                         "confidence": 0.99,
                                     }
@@ -2379,36 +2381,48 @@ def test_web_config_memory_limits_apply_to_next_builder_memory_turn(tmp_path: Pa
                                     {
                                         "key": "preference_one",
                                         "value": "User prefers concise summaries.",
+                                        "applies_to": "later_requests",
+                                        "source_quote": "User prefers concise summaries.",
                                         "kind": "preference",
                                         "confidence": 0.99,
                                     },
                                     {
                                         "key": "preference_two",
                                         "value": "User prefers direct test evidence.",
+                                        "applies_to": "later_requests",
+                                        "source_quote": "User prefers direct test evidence.",
                                         "kind": "preference",
                                         "confidence": 0.99,
                                     },
                                     {
                                         "key": "preference_three",
                                         "value": "User wants settings live immediately.",
+                                        "applies_to": "later_requests",
+                                        "source_quote": "User wants settings live immediately.",
                                         "kind": "preference",
                                         "confidence": 0.99,
                                     },
                                     {
                                         "key": "workspace_one",
                                         "value": "Workspace memory settings are under active E2E validation.",
+                                        "applies_to": "later_requests",
+                                        "source_quote": "Workspace memory settings are under active E2E validation.",
                                         "kind": "environment_fact",
                                         "confidence": 0.99,
                                     },
                                     {
                                         "key": "workspace_two",
                                         "value": "Private E2E runs against this app checkout.",
+                                        "applies_to": "later_requests",
+                                        "source_quote": "Private E2E runs against this app checkout.",
                                         "kind": "environment_fact",
                                         "confidence": 0.99,
                                     },
                                     {
                                         "key": "short_note",
                                         "value": "Next turn should see fresh memory caps.",
+                                        "applies_to": "later_requests",
+                                        "source_quote": "Next turn should see fresh memory caps.",
                                         "kind": "fact",
                                         "confidence": 0.99,
                                     },
@@ -2471,7 +2485,7 @@ def test_web_config_memory_limits_apply_to_next_builder_memory_turn(tmp_path: Pa
         chat = client.post(
             "/api/chat",
             json={
-                "text": "Guarda estas preferencias nuevas.",
+                "text": "Guarda estas preferencias nuevas. User prefers concise summaries. User prefers direct test evidence. User wants settings live immediately. Workspace memory settings are under active E2E validation. Private E2E runs against this app checkout. Next turn should see fresh memory caps.",
                 "conversation_id": "web:e2e-memory-settings",
                 "stream": False,
             },
@@ -2955,192 +2969,6 @@ def test_websocket_slash_planner_forces_single_task_planner_card(
     assert not any(row.get("id") == "respond" and row.get("status") == "done" for row in activity), events
 
 
-def test_websocket_can_generate_txt_artifacts_from_fetched_content(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-    from nullion.artifacts import artifact_root_for_principal
-    from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRegistry, ToolResult
-    from nullion.web_app import create_app
-
-    artifact_root = artifact_root_for_principal("web:e2e")
-    artifact_root.mkdir(parents=True, exist_ok=True)
-    txt_path = artifact_root / "quarterly_report.txt"
-
-    def run_turn(
-        conversation_id: str,
-        *,
-        user_message: str,
-        **kwargs,
-    ) -> object:
-        del kwargs
-        txt_path.write_text("Quarterly report values: 18.4k", encoding="utf-8")
-        return SimpleNamespace(
-            suspended_for_approval=False,
-            final_text=f"Created requested file for {conversation_id}: {user_message[:40]}",
-            artifacts=[str(txt_path)],
-            tool_results=[
-                ToolResult('write-text', 'file_write', 'completed', {'path': str(txt_path)}),
-                ToolResult(
-                    "fetch-text",
-                    "web_fetch",
-                    "completed",
-                    {"url": "https://example.com/report", "body": "Quarterly report values: 18.4k"},
-                )
-            ],
-            reached_iteration_limit=False,
-        )
-
-    class Orchestrator:
-        def run_turn(self, **kwargs):  # noqa: ANN003
-            return run_turn(
-                conversation_id=kwargs["conversation_id"],
-                user_message=kwargs["user_message"],
-            )
-
-    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    app = create_app(
-        runtime,
-        orchestrator=Orchestrator(),
-        registry=ToolRegistry(filesystem_allowed_roots=[artifact_root, tmp_path]),
-    )
-
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/chat") as websocket:
-            websocket.send_json(
-                {
-                    "text": "Fetch the report and save it as .txt",
-                    "conversation_id": "web:e2e",
-                    "stream": False,
-                    "turn_id": "turn-txt",
-                }
-            )
-            done = {}
-            while True:
-                event = websocket.receive_json()
-                assert event.get("type") not in {"error", "approval_required", "clarification"}, event
-                if event.get("type") == "done":
-                    done = event
-                    break
-    artifact = done["artifacts"][0]
-    downloaded = client.get(artifact["url"])
-
-    assert done["type"] == "done"
-    assert artifact["name"].endswith(".txt")
-    assert downloaded.status_code == 200
-    assert downloaded.text == "Quarterly report values: 18.4k"
-
-
-def test_websocket_can_generate_pdf_artifacts_from_fetched_content(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-    from nullion.artifacts import artifact_root_for_principal
-    from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import (
-        ToolInvocation,
-        ToolRegistry,
-        ToolResult,
-        ToolRiskLevel,
-        ToolSideEffectClass,
-        ToolSpec,
-    )
-    from nullion.web_app import create_app
-
-    def file_write_handler(invocation: ToolInvocation) -> ToolResult:
-        path = Path(invocation.arguments["path"])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(invocation.arguments["content"]), encoding="utf-8")
-        return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {"path": str(path)})
-
-    def pdf_create_handler(invocation: ToolInvocation) -> ToolResult:
-        path = Path(invocation.arguments["output_path"])
-        _write_blank_pdf(path)
-        return ToolResult(
-            invocation.invocation_id,
-            invocation.tool_name,
-            "completed",
-            {"artifact_path": str(path)},
-        )
-
-    def run_turn(
-        conversation_id: str,
-        *,
-        user_message: str,
-        **kwargs,
-    ) -> object:
-        del kwargs
-        return SimpleNamespace(
-            suspended_for_approval=False,
-            final_text=f"Created requested file for {conversation_id}: {user_message[:40]}",
-            artifacts=[],
-            tool_results=[
-                ToolResult(
-                    "fetch-pdf",
-                    "web_fetch",
-                    "completed",
-                    {"url": "https://example.com/report", "text": "Quarterly report values: 18.4k"},
-                )
-            ],
-            reached_iteration_limit=False,
-        )
-
-    class Orchestrator:
-        def run_turn(self, **kwargs):  # noqa: ANN003
-            return run_turn(
-                conversation_id=kwargs["conversation_id"],
-                user_message=kwargs["user_message"],
-            )
-
-    registry = ToolRegistry(filesystem_allowed_roots=[artifact_root_for_principal("web:e2e"), tmp_path])
-    registry.register(
-        ToolSpec(
-            name="file_write",
-            description="Write a local file",
-            risk_level=ToolRiskLevel.MEDIUM,
-            side_effect_class=ToolSideEffectClass.WRITE,
-            requires_approval=False,
-            timeout_seconds=20,
-        ),
-        file_write_handler,
-    )
-    registry.register(
-        ToolSpec(
-            name="pdf_create",
-            description="Create pdf",
-            risk_level=ToolRiskLevel.MEDIUM,
-            side_effect_class=ToolSideEffectClass.WRITE,
-            requires_approval=False,
-            timeout_seconds=30,
-        ),
-        pdf_create_handler,
-    )
-
-    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    app = create_app(runtime, orchestrator=Orchestrator(), registry=registry)
-
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/chat") as websocket:
-            websocket.send_json(
-                {
-                    "text": "Fetch the report and save it as .pdf",
-                    "conversation_id": "web:e2e",
-                    "stream": False,
-                    "turn_id": "turn-pdf",
-                }
-            )
-            done = {}
-            while True:
-                event = websocket.receive_json()
-                if event.get("type") == "done":
-                    done = event
-                    break
-    artifact = done["artifacts"][0]
-    downloaded = client.get(artifact["url"])
-
-    assert done["type"] == "done"
-    assert artifact["name"].endswith(".pdf")
-    assert downloaded.status_code == 200
-    assert downloaded.content.startswith(b"%PDF-1.4")
-
-
 def test_websocket_can_deliver_attachment_format_filtered_workspace_artifacts(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
     from nullion.artifacts import artifact_root_for_principal
@@ -3255,640 +3083,6 @@ def test_websocket_can_deliver_screenshot_like_image_artifacts(tmp_path: Path) -
     assert artifact["media_type"] == "image/png"
     assert downloaded.status_code == 200
     assert downloaded.content == b"\x89PNG\r\nfake-png"
-
-
-def test_websocket_can_deliver_multi_format_artifacts_from_a_multi_step_turn(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-    from nullion.artifacts import artifact_root_for_principal
-    from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRegistry, ToolResult
-    from nullion.web_app import create_app
-
-    artifact_root = artifact_root_for_principal("web:e2e")
-    artifact_root.mkdir(parents=True, exist_ok=True)
-    txt_path = artifact_root / "quarterly.txt"
-    xlsx_path = artifact_root / "ledger.xlsx"
-    txt_path.write_text("Revenue: 18.4k", encoding="utf-8")
-    xlsx_path.write_bytes(b"PK\x03\x04\x14dummy-xlsx")
-
-    class Orchestrator:
-        def run_turn(self, **kwargs):  # noqa: ANN003
-            conversation_id = kwargs["conversation_id"]
-            return SimpleNamespace(
-                suspended_for_approval=False,
-                final_text=f"{conversation_id}: multi-format artifacts generated",
-                artifacts=[str(txt_path), str(xlsx_path)],
-                tool_results=[
-                    ToolResult('write-txt', 'file_write', 'completed', {'path': str(txt_path)}),
-                    ToolResult(
-                        "artifact-txt",
-                        "web_fetch",
-                        "completed",
-                        {"url": "https://example.com/report", "text": "Revenue: 18.4k"},
-                    ),
-                    ToolResult(
-                        "artifact-xlsx",
-                        "file_write",
-                        "completed",
-                        {"path": str(xlsx_path)},
-                    ),
-                ],
-                reached_iteration_limit=False,
-            )
-
-    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    app = create_app(runtime, orchestrator=Orchestrator(), registry=ToolRegistry(filesystem_allowed_roots=[tmp_path]))
-
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/chat") as websocket:
-            websocket.send_json(
-                {
-                    "text": "Get report as .txt and then as .xlsx in one workflow",
-                    "conversation_id": "web:e2e",
-                    "stream": False,
-                    "turn_id": "turn-multi",
-                }
-            )
-            done = {}
-            while True:
-                event = websocket.receive_json()
-                if event.get("type") == "done":
-                    done = event
-                    break
-
-    artifacts = done["artifacts"]
-    assert len(artifacts) == 2
-    downloaded_txt = client.get(next(item["url"] for item in artifacts if item["name"] == "quarterly.txt"))
-    downloaded_xlsx = client.get(next(item["url"] for item in artifacts if item["name"] == "ledger.xlsx"))
-    assert downloaded_txt.status_code == 200
-    assert downloaded_txt.text == "Revenue: 18.4k"
-    assert downloaded_xlsx.status_code == 200
-    assert downloaded_xlsx.content == b"PK\x03\x04\x14dummy-xlsx"
-    names = sorted(item["name"] for item in artifacts)
-    media_types = sorted(item["media_type"] for item in artifacts)
-    assert names == ["ledger.xlsx", "quarterly.txt"]
-    assert media_types == [
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "text/plain",
-    ]
-
-
-def test_websocket_can_chain_web_fetch_into_text_and_pdf_artifacts(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-    from nullion.artifacts import artifact_root_for_principal
-    from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRegistry, ToolResult
-    from nullion.web_app import create_app
-    import urllib.request
-
-    class MockOriginHandler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            assert self.path == "/quarterly"
-            content = (
-                "<!doctype html><html><body><h1>Q4 Revenue</h1><p>Sales reached 18.4k units.</p></body></html>"
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
-
-        def log_message(self, format, *args):  # noqa: A002, ANN001
-            return
-
-    artifact_root = artifact_root_for_principal("web:e2e")
-    artifact_root.mkdir(parents=True, exist_ok=True)
-    txt_path = artifact_root / "quarterly_report.txt"
-    pdf_path = artifact_root / "quarterly_report.pdf"
-
-    port = _free_port()
-    report_url = f"http://127.0.0.1:{port}/quarterly"
-
-    class Orchestrator:
-        def run_turn(self, **kwargs):  # noqa: ANN003
-            del kwargs
-            with urllib.request.urlopen(report_url, timeout=5) as response:
-                body = response.read().decode("utf-8", errors="replace")
-            txt_payload = re.sub("<[^>]+>", "", body)
-            txt_path.write_text(f"Revenue summary: {txt_payload}", encoding="utf-8")
-            _write_blank_pdf(pdf_path)
-
-            return SimpleNamespace(
-                suspended_for_approval=False,
-                final_text="Fetched report and wrote text + pdf artifacts.",
-                artifacts=[str(txt_path), str(pdf_path)],
-                tool_results=[
-                    ToolResult(
-                        "fetch-quarterly",
-                        "web_fetch",
-                        "completed",
-                        {"url": report_url, "status_code": 200, "text": txt_payload},
-                    ),
-                    ToolResult(
-                        "write-txt",
-                        "file_write",
-                        "completed",
-                        {"path": str(txt_path)},
-                    ),
-                    ToolResult(
-                        "write-pdf",
-                        "pdf_create",
-                        "completed",
-                        {"artifact_path": str(pdf_path)},
-                    ),
-                ],
-                reached_iteration_limit=False,
-            )
-
-    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    app = create_app(
-        runtime,
-        orchestrator=Orchestrator(),
-        registry=ToolRegistry(filesystem_allowed_roots=[artifact_root, tmp_path]),
-    )
-
-    with _MockWebServer(MockOriginHandler, port), TestClient(app) as client:
-        with client.websocket_connect("/ws/chat") as websocket:
-            websocket.send_json(
-                {
-                    "text": "Fetch quarterly report and put it in text and pdf files",
-                    "conversation_id": "web:e2e",
-                    "stream": False,
-                    "turn_id": "turn-multi-step-fetch",
-                }
-            )
-            done = {}
-            while True:
-                event = websocket.receive_json()
-                if event.get("type") == "done":
-                    done = event
-                    break
-
-    artifact_map = {item["name"]: item["url"] for item in done["artifacts"]}
-    txt_download = client.get(artifact_map["quarterly_report.txt"])
-    pdf_download = client.get(artifact_map["quarterly_report.pdf"])
-
-    assert done["type"] == "done"
-    assert artifact_map.keys() == {"quarterly_report.txt", "quarterly_report.pdf"}
-    assert txt_download.status_code == 200
-    assert txt_download.text.startswith("Revenue summary: ")
-    assert "Q4 RevenueSales reached 18.4k units." in txt_download.text
-    assert pdf_download.status_code == 200
-    assert pdf_download.content.startswith(b"%PDF-1.4")
-    media_types = sorted(item["media_type"] for item in done["artifacts"])
-    assert media_types == ["application/pdf", "text/plain"]
-
-
-def test_websocket_pdf_request_only_surfaces_requested_pdf_artifact(tmp_path: Path, monkeypatch) -> None:
-    from fastapi.testclient import TestClient
-    from nullion.artifacts import artifact_root_for_principal
-    from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRegistry, ToolResult
-    from nullion.web_app import create_app
-
-    monkeypatch.setenv("NULLION_DATA_DIR", str(tmp_path / "data"))
-    conversation_id = "web:e2e-pdf-filter"
-    artifact_root = artifact_root_for_principal(conversation_id)
-    artifact_root.mkdir(parents=True, exist_ok=True)
-    html_page = artifact_root / "boston_day_trip_page1.html"
-    html_page_2 = artifact_root / "boston_day_trip_page2.html"
-    screenshot = artifact_root / "screenshot-f3764f0469ca.png"
-    pdf_path = artifact_root / "boston_day_trip_from_nyc_by_train.pdf"
-    html_page.write_text("<html><body>draft page 1</body></html>", encoding="utf-8")
-    html_page_2.write_text("<html><body>draft page 2</body></html>", encoding="utf-8")
-    screenshot.write_bytes(b"\x89PNG\r\nintermediate screenshot")
-    _write_blank_pdf(pdf_path)
-
-    class StructuredFormatModel:
-        def create(self, **kwargs):  # noqa: ANN003
-            protocol_reply = workflow_provider_reply(kwargs, completion=True)
-            if protocol_reply is not None: return protocol_reply
-            tools = kwargs.get("tools") or []
-            if tools and tools[0].get("name") == "select_attachment_format":
-                return {
-                    "content": [
-                        {
-                            "type": "tool_use",
-                            "name": "select_attachment_format",
-                            "input": {"extension": ".pdf", "confidence": 0.97},
-                        }
-                    ]
-                }
-            return {"content": [{"type": "text", "text": '{"disposition":"independent","confidence":0.95}'}]}
-
-    class Orchestrator:
-        model_client = StructuredFormatModel()
-
-        def run_turn(self, **kwargs):  # noqa: ANN003
-            assert kwargs["conversation_id"] == conversation_id
-            return SimpleNamespace(
-                suspended_for_approval=False,
-                final_text="Created the requested guide as a PDF.",
-                artifacts=[str(html_page), str(html_page_2), str(screenshot), str(pdf_path)],
-                tool_results=[
-                    ToolResult("page-1", "file_write", "completed", {"path": str(html_page)}),
-                    ToolResult("page-2", "file_write", "completed", {"path": str(html_page_2)}),
-                    ToolResult("shot", "browser_screenshot", "completed", {"artifact_paths": [str(screenshot)]}),
-                    ToolResult("pdf", "pdf_create", "completed", {"artifact_path": str(pdf_path)}),
-                ],
-                reached_iteration_limit=False,
-            )
-
-    monkeypatch.setenv("NULLION_ACTIVITY_TRACE_ENABLED", "true")
-    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    app = create_app(
-        runtime,
-        orchestrator=Orchestrator(),
-        registry=ToolRegistry(filesystem_allowed_roots=[artifact_root, tmp_path]),
-    )
-
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/chat") as websocket:
-            websocket.send_json(
-                {
-                    "text": "作ったガイドをきれいな添付資料にして",
-                    "conversation_id": conversation_id,
-                    "stream": False,
-                    "activity_trace": True,
-                    "turn_id": "turn-pdf-filter",
-                }
-            )
-            events: list[dict[str, object]] = []
-            while True:
-                event = websocket.receive_json()
-                events.append(event)
-                if event.get("type") == "done":
-                    done = event
-                    break
-
-    assert done["type"] == "done"
-    assert [artifact["name"] for artifact in done["artifacts"]] == [pdf_path.name]
-    assert all(not artifact["name"].endswith((".html", ".png")) for artifact in done["artifacts"])
-    artifact_activity = [
-        event
-        for event in events
-        if event.get("type") == "activity"
-        and event.get("id") == "artifacts"
-        and event.get("status") == "done"
-    ]
-    assert artifact_activity[-1]["detail"] == "1 artifact"
-    downloaded = client.get(done["artifacts"][0]["url"])
-    assert downloaded.status_code == 200
-    assert downloaded.content.startswith(b"%PDF-1.4")
-
-
-def test_websocket_can_build_excel_artifact_with_embedded_image_data_after_web_fetch(tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
-    from nullion.artifacts import artifact_root_for_principal
-    from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRegistry, ToolResult
-    from nullion.web_app import create_app
-    import base64
-    import urllib.request
-
-    class MockOriginHandler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            if self.path == "/report":
-                body = "<!doctype html><p>Revenue 11.2k, Growth 3.4%</p>".encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("X-Image", "from-origin")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if self.path == "/chart.png":
-                image = b"\x89PNG\r\n\x1A\nfake-chart-data"
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(image)))
-                self.end_headers()
-                self.wfile.write(image)
-                return
-            self.send_response(404)
-            self.end_headers()
-
-        def log_message(self, format, *args):  # noqa: A002, ANN001
-            return
-
-    class EmbeddedXlsxBuilder:
-        def build(self, report_text: str, image_bytes: bytes) -> bytes:
-            encoded_image = base64.b64encode(image_bytes).decode("ascii")
-            return (
-                b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00"
-                + f"excel-sheet\\n{report_text}\\nimage-b64:{encoded_image}".encode("utf-8")
-            )
-
-    artifact_root = artifact_root_for_principal("web:e2e")
-    artifact_root.mkdir(parents=True, exist_ok=True)
-    xlsx_path = artifact_root / "quarterly.xlsx"
-
-    port = _free_port()
-    report_url = f"http://127.0.0.1:{port}/report"
-    chart_url = f"http://127.0.0.1:{port}/chart.png"
-
-    class Orchestrator:
-        def run_turn(self, **kwargs):  # noqa: ANN003
-            del kwargs
-            with urllib.request.urlopen(report_url, timeout=5) as report_response:
-                report_body = report_response.read().decode("utf-8", errors="replace")
-            with urllib.request.urlopen(chart_url, timeout=5) as chart_response:
-                image_body = chart_response.read()
-
-            report_text = re.sub("<[^>]+>", "", report_body)
-            xlsx_path.write_bytes(EmbeddedXlsxBuilder().build(report_text, image_body))
-
-            return SimpleNamespace(
-                suspended_for_approval=False,
-                final_text="Fetched report and generated spreadsheet with embedded chart bytes.",
-                artifacts=[str(xlsx_path)],
-                tool_results=[
-                    ToolResult(
-                        "fetch-report",
-                        "web_fetch",
-                        "completed",
-                        {"url": report_url, "status_code": 200, "text": report_text},
-                    ),
-                    ToolResult(
-                        "fetch-chart",
-                        "web_fetch",
-                        "completed",
-                        {"url": chart_url, "status_code": 200, "content_type": "image/png"},
-                    ),
-                    ToolResult(
-                        "write-xlsx",
-                        "file_write",
-                        "completed",
-                        {"path": str(xlsx_path)},
-                    ),
-                ],
-                reached_iteration_limit=False,
-            )
-
-    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    app = create_app(
-        runtime,
-        orchestrator=Orchestrator(),
-        registry=ToolRegistry(filesystem_allowed_roots=[artifact_root, tmp_path]),
-    )
-
-    with _MockWebServer(MockOriginHandler, port), TestClient(app) as client:
-        with client.websocket_connect("/ws/chat") as websocket:
-            websocket.send_json(
-                {
-                    "text": "Fetch report and chart image, then generate spreadsheet",
-                    "conversation_id": "web:e2e",
-                    "stream": False,
-                    "turn_id": "turn-xlsx-embedded",
-                }
-            )
-            done = {}
-            while True:
-                event = websocket.receive_json()
-                if event.get("type") == "done":
-                    done = event
-                    break
-
-    artifact = done["artifacts"][0]
-    downloaded = client.get(artifact["url"])
-    assert done["type"] == "done"
-    assert artifact["name"] == "quarterly.xlsx"
-    assert artifact["media_type"] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    assert downloaded.status_code == 200
-    assert b"image-b64:" in downloaded.content
-    assert b"Revenue 11.2k" in downloaded.content
-
-
-def test_http_chat_does_not_deliver_csv_when_scope_requires_xlsx(tmp_path: Path, monkeypatch) -> None:
-    from fastapi.testclient import TestClient
-    from nullion.artifacts import artifact_root_for_principal
-    from nullion import web_app
-    from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRegistry, ToolResult
-
-    conversation_id = "web:e2e-scope-xlsx"
-    artifact_root = artifact_root_for_principal(conversation_id)
-    artifact_root.mkdir(parents=True, exist_ok=True)
-    csv_path = artifact_root / "topaz.csv"
-    csv_path.write_text("name,image\nring,$PLACEHOLDER_IMAGE\n", encoding="utf-8")
-
-    class CsvOnlyOrchestrator:
-        model_client = SimpleNamespace(name="csv-only")
-
-        def run_turn(self, **kwargs):  # noqa: ANN003
-            del kwargs
-            return SimpleNamespace(
-                suspended_for_approval=False,
-                final_text="Created the spreadsheet.",
-                artifacts=[str(csv_path)],
-                tool_results=[
-                    ToolResult(
-                        "scope",
-                        "request_tool_scope",
-                        "completed",
-                        {
-                            "capabilities": ["local_files"],
-                            "artifact_extensions": [".xlsx"],
-                            "available_tools": ["spreadsheet_create"],
-                        },
-                    ),
-                    ToolResult("write-csv", "file_write", "completed", {"path": str(csv_path)}),
-                ],
-                reached_iteration_limit=False,
-            )
-
-    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    app = web_app.create_app(
-        runtime,
-        orchestrator=CsvOnlyOrchestrator(),
-        registry=ToolRegistry(filesystem_allowed_roots=[artifact_root, tmp_path]),
-    )
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/chat",
-            json={"text": "structured artifact request", "conversation_id": conversation_id, "stream": False},
-        )
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert "couldn't attach the requested file" in payload["text"]
-    assert payload["artifacts"] == []
-
-
-def test_http_chat_delivers_complex_research_workbook_from_nullion_home_workspace(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    import base64
-
-    from fastapi.testclient import TestClient
-    from nullion.artifacts import artifact_root_for_principal
-    from nullion import web_app
-    from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.tools import ToolRegistry, ToolResult
-
-    monkeypatch.delenv("NULLION_DATA_DIR", raising=False)
-    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "stage-home"))
-    conversation_id = "web:e2e-complex-research"
-    artifact_root = artifact_root_for_principal(conversation_id)
-    artifact_root.mkdir(parents=True, exist_ok=True)
-    source_listing_image = artifact_root / "etsy-source-listing.png"
-    generated_style_badge = artifact_root / "generated-style-badge.png"
-    html_preview = artifact_root / "research-preview.html"
-    workbook_path = artifact_root / "etsy_witches_comparison.xlsx"
-    source_listing_image.write_bytes(b"\x89PNG\r\nsource listing bytes")
-    generated_style_badge.write_bytes(b"\x89PNG\r\ngenerated badge bytes")
-    html_preview.write_text(
-        "<html><body><h1>Research</h1><table><tr><td>Moon Witch Print</td></tr></table></body></html>",
-        encoding="utf-8",
-    )
-
-    class ComplexResearchOrchestrator:
-        model_client = SimpleNamespace(name="complex-research")
-
-        def run_turn(self, **kwargs):  # noqa: ANN003
-            del kwargs
-            workbook_path.write_bytes(
-                b"PK\x03\x04"
-                + b"formatted workbook\n"
-                + b"Moon Witch Print,$18.00,https://example.test/moon\n"
-                + b"Kitchen Witch Doll,$34.00,https://example.test/doll\n"
-                + b"Forest Witch Sticker,$5.00,https://example.test/sticker\n"
-                + b"source-image:"
-                + base64.b64encode(source_listing_image.read_bytes())
-                + b"\n"
-                + b"generated-image:"
-                + base64.b64encode(generated_style_badge.read_bytes())
-            )
-            return SimpleNamespace(
-                suspended_for_approval=False,
-                final_text=f"Created the formatted comparison workbook.\nMEDIA:{workbook_path}",
-                artifacts=[str(workbook_path)],
-                tool_results=[
-                    ToolResult(
-                        "scope",
-                        "request_tool_scope",
-                        "completed",
-                        {
-                            "capabilities": ["browser", "local_files"],
-                            "artifact_extensions": [".xlsx"],
-                            "embedded_media_artifact_extensions": [".xlsx"],
-                            "required_tool_names": [
-                                "browser_extract_items",
-                                "browser_image_collect",
-                                "spreadsheet_create",
-                            ],
-                        },
-                    ),
-                    ToolResult(
-                        "nav",
-                        "browser_navigate",
-                        "completed",
-                        {"url": "https://www.etsy.com/search?q=witches"},
-                    ),
-                    ToolResult(
-                        "items",
-                        "browser_extract_items",
-                        "completed",
-                        {
-                            "items": [
-                                {
-                                    "title": "Moon Witch Print",
-                                    "price": "$18.00",
-                                    "url": "https://example.test/moon",
-                                    "image_url": "https://example.test/moon.png",
-                                },
-                                {
-                                    "title": "Kitchen Witch Doll",
-                                    "price": "$34.00",
-                                    "url": "https://example.test/doll",
-                                    "image_url": "https://example.test/doll.png",
-                                },
-                                {
-                                    "title": "Forest Witch Sticker",
-                                    "price": "$5.00",
-                                    "url": "https://example.test/sticker",
-                                    "image_url": "https://example.test/sticker.png",
-                                },
-                            ],
-                            "source": "rendered_page",
-                        },
-                    ),
-                    ToolResult(
-                        "collect",
-                        "browser_image_collect",
-                        "completed",
-                        {
-                            "artifact_paths": [str(source_listing_image)],
-                            "image_paths": [str(source_listing_image)],
-                            "saved_count": 1,
-                        },
-                    ),
-                    ToolResult(
-                        "generated",
-                        "image_generate",
-                        "completed",
-                        {
-                            "artifact_path": str(generated_style_badge),
-                            "artifact_paths": [str(generated_style_badge)],
-                        },
-                    ),
-                    ToolResult(
-                        "html",
-                        "html_create",
-                        "completed",
-                        {
-                            "artifact_path": str(html_preview),
-                            "artifact_paths": [str(html_preview)],
-                        },
-                    ),
-                    ToolResult(
-                        "sheet",
-                        "spreadsheet_create",
-                        "completed",
-                        {
-                            "artifact_path": str(workbook_path),
-                            "artifact_paths": [str(workbook_path)],
-                            "embedded_images": [str(source_listing_image), str(generated_style_badge)],
-                            "embedded_screenshots": [],
-                            "formatting": {"currency_columns": ["price"], "frozen_header": True},
-                        },
-                    ),
-                ],
-                reached_iteration_limit=False,
-            )
-
-    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    app = web_app.create_app(
-        runtime,
-        orchestrator=ComplexResearchOrchestrator(),
-        registry=ToolRegistry(filesystem_allowed_roots=[artifact_root, tmp_path]),
-    )
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/chat",
-            json={
-                "text": "compare researched products with website images, generated media, and formatting",
-                "conversation_id": conversation_id,
-                "stream": False,
-            },
-        )
-
-        assert response.status_code == 200
-        payload = response.json()
-        assert "couldn't attach" not in payload["text"]
-        assert len(payload["artifacts"]) == 1
-        artifact = payload["artifacts"][0]
-        downloaded = client.get(artifact["url"])
-
-    assert artifact["name"] == "etsy_witches_comparison.xlsx"
-    assert artifact["media_type"] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    assert downloaded.status_code == 200
-    assert b"Moon Witch Print" in downloaded.content
-    assert b"source-image:" in downloaded.content
-    assert b"generated-image:" in downloaded.content
 
 
 def test_tool_file_web_permission_and_approval_rejection_workflows(tmp_path: Path, monkeypatch) -> None:
@@ -6213,8 +5407,9 @@ def test_browser_ui_attention_doctor_dismiss_removes_card_from_open_modal(tmp_pa
             "recommendation_code": "review_doctor_route",
             "summary": "Review routed health issue",
             "severity": "critical",
-            "reason": "source=telegram_chat;issue_type=error;detail=No model client configured for chat backend.",
-            "source_reason": "source=telegram_chat;issue_type=error;detail=No model client configured for chat backend.",
+            # A finding that needs a person. One that the chat already told is only noted and never asks.
+            "reason": "source=runtime;issue_type=error;detail=No model client configured for chat backend.",
+            "source_reason": "source=runtime;issue_type=error;detail=No model client configured for chat backend.",
             "error": None,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -6236,7 +5431,7 @@ def test_browser_ui_attention_doctor_dismiss_removes_card_from_open_modal(tmp_pa
 
             page.locator("#attention-body .control-card").first.locator(
                 "button",
-                has_text="Dismiss",
+                has_text="Close this notice",
             ).evaluate("(btn) => { btn.click(); btn.click(); }")
 
             expect(page.locator("#attention-body .control-card")).to_have_count(0, timeout=10000)

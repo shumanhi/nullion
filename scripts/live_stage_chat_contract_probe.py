@@ -2099,10 +2099,12 @@ def _conversation_collection_payloads(
         rows = conn.execute(query + order_by, (*params, row_limit)).fetchall()
     finally:
         conn.close()
+    from nullion.chat_row_encryption import decrypt_chat_row
+
     payloads: list[dict[str, Any]] = []
     for (raw_payload,) in reversed(rows):
         try:
-            payload = json.loads(raw_payload)
+            payload = json.loads(decrypt_chat_row(runtime_db, raw_payload))
         except Exception:
             continue
         normalized = _normalize_event_payload(payload)

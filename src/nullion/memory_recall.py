@@ -1,8 +1,9 @@
 """Choose which saved facts go with a question. Runs locally, without a model call.
 
-Preferences are always included, in a small bounded block. Other facts are included
-only when they match the question. The index is built in memory from the current
-facts each time, so an edited or deleted fact can never be found by its old text.
+Preferences are always included, in a small bounded block, and so are the facts the person
+stated while they are few. Other facts are included only when they match the question.
+The index is built in memory from the current facts each time, so an edited or deleted
+fact can never be found by its old text.
 """
 from __future__ import annotations
 
@@ -19,6 +20,9 @@ from nullion.recall_text import search_tokens
 MAX_MATCHING_FACTS = 5
 # Guessed preferences, newest first. What the person said themselves comes on top.
 PROFILE_CHARS = 6000
+# Other lasting facts the person stated, newest first. While they are few, every question gets them,
+# because no word lookup knows that a dish can touch an allergy. Beyond this they have to match.
+STATED_FACT_CHARS = 2000
 # Words found in this share of past questions, or of past replies, carry no topic.
 # This is measured from the person's own chats, so it works in any language.
 _COMMON_SHARE = 0.15
@@ -108,8 +112,9 @@ def _newest(entry: UserMemoryEntry) -> datetime:
 def split_always_included(entries: list[UserMemoryEntry]) -> tuple[list[UserMemoryEntry], list[UserMemoryEntry]]:
     """Return (always included, included only when they match). The app shows this same split."""
     now = datetime.now(UTC)
-    asked, learned, rest, used = [], [], [], 0
+    asked, learned, stated, rest, used, stated_used = [], [], [], [], 0, 0
     for entry in sorted(entries, key=_newest, reverse=True):
+        size = len(entry.key) + len(entry.value) + 3
         lasting = entry.expires_at is None or entry.source in USER_OWNED_SOURCES
         if lasting and not entry.calendar_provider and (
                 effective_memory_kind(entry, now) is UserMemoryKind.PREFERENCE):
@@ -117,13 +122,17 @@ def split_always_included(entries: list[UserMemoryEntry]) -> tuple[list[UserMemo
             if entry.source in USER_OWNED_SOURCES:
                 asked.append(entry)
                 continue
-            size = len(entry.key) + len(entry.value) + 3
             if used + size <= PROFILE_CHARS:
                 learned.append(entry)
                 used += size
                 continue
+        elif lasting and not entry.calendar_provider and entry.source in USER_OWNED_SOURCES and (
+                stated_used + size <= STATED_FACT_CHARS):
+            stated.append(entry)
+            stated_used += size
+            continue
         rest.append(entry)
-    return [*asked, *learned], rest
+    return [*asked, *learned, *stated], rest
 
 
 def memory_for_question(entries: list[UserMemoryEntry], query: str, *, past: WordCounts = _NO_COUNTS) -> list[UserMemoryEntry]:

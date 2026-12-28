@@ -275,7 +275,8 @@ def item_schema_snapshot(schema: RenderedItemSchema | RenderedDetailSchema, sele
         const container = document.createElement('div');
         const recordIds = [];
         let clipped = false;
-        for (const [index, row] of rows.slice(0, plan.limit).entries()) {
+        for (let index = 0; index < Math.min(rows.length, plan.limit); index++) {
+            const row = rows[index];
             const record = container.appendChild(document.createElement('article'));
             record.setAttribute('data-source-index', index);
             const times = capturedTimes(row, visible, {owners}).timestamps;

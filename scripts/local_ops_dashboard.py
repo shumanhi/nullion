@@ -1024,6 +1024,14 @@ def _resolve_dev_source(selection: str) -> dict[str, Any]:
     return {"ok": True, "branch": branch, "path": path, "created": True}
 
 
+def _encrypted_setting_names(instance: Instance) -> list[str]:
+    """Names of the secrets beside the settings file. Their values stay with the instance's own Nullion."""
+    if not instance.env_file.with_name(instance.env_file.name + ".encrypted").exists():
+        return []
+    result = _run([str(instance.venv_python), "-m", "nullion.env_secrets", str(instance.env_file), "--names"], timeout=15)
+    return result["stdout"].split() if result["ok"] else []
+
+
 def _env_summary(instance: Instance) -> dict[str, Any]:
     keys: dict[str, str] = {}
     if instance.env_file.exists():
@@ -1034,6 +1042,7 @@ def _env_summary(instance: Instance) -> dict[str, Any]:
             key, value = stripped.split("=", 1)
             if key.startswith("NULLION_"):
                 keys[key] = "set" if value else "empty"
+    keys.update({name: "set" for name in _encrypted_setting_names(instance) if name.startswith("NULLION_")})
     return {"path": str(instance.env_file), "exists": instance.env_file.exists(), "keys": keys}
 
 
@@ -1178,7 +1187,8 @@ def _instance_has_telegram_config(instance: Instance) -> bool:
     values = _parse_env_text(env_text)
     return (
         _truthy(values.get("NULLION_TELEGRAM_CHAT_ENABLED"))
-        and bool(values.get("NULLION_TELEGRAM_BOT_TOKEN", "").strip())
+        and (bool(values.get("NULLION_TELEGRAM_BOT_TOKEN", "").strip())
+             or "NULLION_TELEGRAM_BOT_TOKEN" in _encrypted_setting_names(instance))
         and bool(values.get("NULLION_TELEGRAM_OPERATOR_CHAT_ID", "").strip())
     )
 

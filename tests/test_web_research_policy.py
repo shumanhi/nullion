@@ -91,10 +91,9 @@ def test_web_research_guidance_distinguishes_api_search_from_browser_fallback(mo
     )
 
     assert fallback_guidance is not None
-    assert "without usable API credentials" in fallback_guidance
     assert "browser_navigate" in fallback_guidance
-    assert "💡 Setup tip:" in fallback_guidance
-    assert "selected search provider" in fallback_guidance
+    # The tip about the missing key is added below the answer, so the model never repeats it.
+    assert "setup tip" not in fallback_guidance.lower()
 
 
 @pytest.mark.parametrize(

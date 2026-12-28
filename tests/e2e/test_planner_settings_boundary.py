@@ -22,16 +22,20 @@ def test_planner_setting_round_trips_without_changing_activity(tmp_path, monkeyp
     monkeypatch.setenv('NULLION_ENV_FILE', str(env_path))
     monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'task')
     monkeypatch.setenv('NULLION_ACTIVITY_TRACE_ENABLED', 'false')
+    monkeypatch.setenv('NULLION_SETUP_TIPS_ENABLED', 'false')
     with _UvicornThread(web_app.create_app(runtime, None, ToolRegistry()), _free_port()) as server:
         pw, browser, page, _ = _open_page(server.base_url)
         try:
             page.evaluate("openSettings(); showTab('execution');")
             planner = page.locator('#cfg-planner-enabled')
             verbose = page.locator('#cfg-verbose-enabled')
+            tips = page.locator('#cfg-setup-tips')
             expect(planner).to_be_checked()
+            expect(tips).not_to_be_checked()  # Always the opposite here, so a mix-up would show.
             expect(verbose).not_to_be_checked()
             for enabled in (False, True):
                 planner.locator('..').click()
+                tips.locator('..').click()
                 assert planner.is_checked() is enabled
                 with page.expect_response(lambda response: response.url == server.base_url + '/api/config'
                         and response.request.method == 'POST') as saved:
@@ -41,11 +45,15 @@ def test_planner_setting_round_trips_without_changing_activity(tmp_path, monkeyp
                 expect(page.locator('#save-feedback')).to_have_class('ok')
                 config = page.request.get(server.base_url + '/api/config').json()
                 assert config['task_planner_feed'] is enabled
+                assert config['setup_tips'] is not enabled
                 assert config['activity_trace'] is False
                 mode = 'task' if enabled else 'off'
                 assert f'NULLION_TASK_PLANNER_FEED_MODE="{mode}"' in env_path.read_text()
+                line = next(row for row in env_path.read_text().splitlines() if row.startswith('NULLION_SETUP_TIPS_ENABLED='))
+                assert ('true' in line) is not enabled, line
                 page.evaluate('loadConfig({force: true})')
                 assert planner.is_checked() is enabled
+                assert tips.is_checked() is not enabled
                 expect(verbose).not_to_be_checked()
             invalid = page.request.post(server.base_url + '/api/config', data={'task_planner_feed': 'off'})
             assert invalid.status == 400

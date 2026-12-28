@@ -90,13 +90,13 @@ def _subprocess_cwd(preferred: Path | None = None) -> Path:
 
 def _verify_pdf_runtime_dependencies() -> None:
     result = subprocess.run(
-        [sys.executable, "-c", "import PIL; import pypdf; import pypdfium2"],
+        [sys.executable, "-c", "import PIL; import pypdf; import pypdfium2; import pdfplumber"],
         capture_output=True,
         text=True,
         cwd=_subprocess_cwd(),
     )
     if result.returncode != 0:
-        details = result.stderr.strip() or result.stdout.strip() or "missing PIL, pypdf or pypdfium2"
+        details = result.stderr.strip() or result.stdout.strip() or "missing PIL, pypdf, pypdfium2 or pdfplumber"
         raise RuntimeError(f"PDF runtime dependency check failed: {details}")
 
 
@@ -239,14 +239,6 @@ def _fetch_update_refs(cwd: Path | None = None) -> None:
     code, out = _git("fetch", "--quiet", "--prune", "--prune-tags", "--force", "origin", "refs/tags/*:refs/tags/*", cwd=cwd)
     if code != 0:
         raise RuntimeError(out or "git tag fetch failed")
-
-
-def _remote_commit(cwd: Path | None = None) -> str:
-    _fetch_update_refs(cwd=cwd)
-    code, out = _git("rev-parse", "--short", "origin/main", cwd=cwd)
-    if code != 0:
-        raise RuntimeError(out or "could not resolve origin/main")
-    return out.strip()
 
 
 def _latest_release_tag(cwd: Path | None = None) -> str:
@@ -591,6 +583,28 @@ def _restore_snapshot_requirements(req_file: Path) -> subprocess.CompletedProces
         tmp_path.unlink(missing_ok=True)
 
 
+def _secrets_are_encrypted() -> bool:
+    from nullion.env_secrets import in_use
+
+    env_path = _default_env_path()
+    return env_path is not None and in_use(env_path)
+
+
+def _return_secrets_for(commit_hash: str, source: Path | None = None) -> bool:
+    """A version without `env_secrets.py` reads keys and tokens only from the settings file."""
+    if _git("cat-file", "-e", f"{commit_hash}:src/nullion/env_secrets.py", cwd=source)[0] == 0:
+        return True
+    try:
+        from nullion.env_secrets import move_secrets
+
+        if _secrets_are_encrypted():
+            move_secrets(_default_env_path(), undo=True, apply=True)
+        return True
+    except Exception as exc:
+        log.error("Rollback aborted: the older version could not read the keys and tokens. %s", exc)
+        return False
+
+
 def rollback(snap: Path) -> bool:
     """Restore pip state and git commit from snapshot. Returns True on success."""
     try:
@@ -603,6 +617,8 @@ def rollback(snap: Path) -> bool:
                 commit_hash = _validate_commit_hash(commit_file.read_text())
             except ValueError as exc:
                 log.error("Rollback aborted: %s", exc)
+                return False
+            if not _return_secrets_for(commit_hash):
                 return False
             code, out = _git("reset", "--hard", commit_hash)
             if code != 0:
@@ -1249,6 +1265,9 @@ async def _update_apply_node(state: _UpdateWorkflowState) -> dict[str, object]:
         apply_label = "latest repository commit" if update_channel == "hash" else "latest release"
         state = {**state, "steps": steps}
         steps = _update_emit(state, "apply", f"Applying {apply_label}...")
+        # A checkout that is ahead of the shipped release goes back to it.
+        if not await _update_run_blocking(lambda: _return_secrets_for(target_ref)):
+            raise RuntimeError("the keys and tokens could not be written back for the older version. Nothing was changed.")
         code, out = await _update_run_blocking(lambda: _git("reset", "--hard", target_ref))
         if code != 0:
             raise RuntimeError(f"git reset failed: {out}")
@@ -1499,6 +1518,7 @@ async def run_update(
 
 
 async def _run_update_locked(*, emit, web_port, ignore_check_failures, env_path, checkpoint_path, update_channel):
+    encrypted_before = _secrets_are_encrypted()
     final_state = await _compiled_update_workflow_graph().ainvoke(
         {
             "emit": emit,
@@ -1513,6 +1533,12 @@ async def _run_update_locked(*, emit, web_port, ignore_check_failures, env_path,
     )
     result = final_state.get("result")
     if isinstance(result, UpdateResult):
+        if encrypted_before and not _secrets_are_encrypted():
+            note = ("Keys and tokens are readable in the settings file again, because the older version needs them there. "
+                    f"To encrypt them later: python -m nullion.env_secrets {_default_env_path()} --move")
+            result.steps = _update_emit({"emit": emit, "steps": result.steps}, "secrets", note, ok=False)
+            if not result.success:
+                result.error = f"{result.error.rstrip('.')}. {note}"
         return result
     steps = list(final_state.get("steps") or [])
     return UpdateResult(success=False, error="Update workflow did not produce a result.", steps=steps)

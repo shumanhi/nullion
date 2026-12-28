@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.saved_records import saved_audit_records
+
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("NULLION_RUN_E2E") != "1",
@@ -16,9 +18,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _audit_actions(checkpoint: Path) -> list[str]:
-    from nullion.runtime_persistence import load_runtime_store
-
-    return [record.action for record in load_runtime_store(checkpoint).list_audit_records()]
+    return [record["action"] for record in saved_audit_records(checkpoint)]
 
 
 def test_runtime_recovery_preserves_valid_data_quarantines_bad_rows_and_keeps_crons(
@@ -67,7 +67,7 @@ def test_runtime_recovery_preserves_valid_data_quarantines_bad_rows_and_keeps_cr
     loaded = load_runtime_store(checkpoint)
     loaded_crons = load_crons()
 
-    assert [record.action for record in loaded.list_audit_records()] == ["valid.runtime.record"]
+    assert [record["action"] for record in saved_audit_records(checkpoint)] == ["valid.runtime.record"]
     assert [job.id for job in loaded_crons] == [cron.id]
     assert loaded_crons[0].delivery_target == "100001"
     with sqlite3.connect(checkpoint) as conn:

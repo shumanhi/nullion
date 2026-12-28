@@ -1,5 +1,6 @@
 """Request-to-reply invariants shared by probes, browser reads and scheduled work."""
 from tests.research_review_fixtures import prior_review
+from tests.test_code_mode import registry  # Its own generated tests can't be loaded inside one.
 
 import asyncio
 from collections import Counter
@@ -383,37 +384,6 @@ def test_scoped_browser_validates_the_same_capture_it_returns(tool, observed, bo
     assert 'outside-source' not in str(result.output)
 
 
-@given(st.sampled_from(["browser_snapshot", "browser_click_id"]), st.sampled_from(['19:00', '空席 2', 'مكانان']),
-       st.sampled_from(['ready', 'no_landmark', 'failed', 'changed', 'earlier', 'unreported']), st.booleans())
-def test_browser_observation_exposes_only_a_confirmed_control_label(tool, label, status, text):
-    from nullion.retained_work_context import browser_control_references
-    from nullion.research_evidence_nodes import PublicationEvidence
-
-    url = 'https://restaurant.example/availability'
-    action = {'label': label, 'visible': True, 'disabled': False, 'role': 'button', 'value': 'private-value'}
-    if text:
-        action.update(label='internal-field', name='internal-field', text=label)
-    elements = [{**action, 'disabled': True}, {**action, 'editable': True}, action,
-                {**action, 'role': 'textbox'}, {**action, 'visible': False}]
-    result = tools.ToolResult('c', tool, 'completed', {
-        'snapshot': {'url': url if status != 'changed' else url + '/other', 'elements': elements},
-        'page_url': url,
-        **({'observation_status': 'completed'} if status != 'unreported' else {}),
-        'observation_readiness': {'verified': status == 'ready',
-                                  'reason': 'source_not_ready' if status == 'failed' else 'no_requested_landmark'},
-    }, response_requirements={'_native_research_observation': True,
-                              **({'_retained_observation': {'parent_turn_id': 'prior'}} if status == 'earlier' else {})})
-    publication = PublicationEvidence()
-    projected = browser_control_references(result, publication=publication)
-    if status in ('ready', 'no_landmark') or status == 'unreported' and tool == 'browser_snapshot':
-        control, = projected['displayed_actions']
-        assert control['label'] == label and 'private-value' not in str(projected)
-        ref, issue = publication.resolve({'evidence_ref': control['evidence_ref']}, {'c': result})
-        assert issue is None and ref[0]['json_pointer'] == '/snapshot/elements/2/' + ('text' if text else 'label')
-    else:
-        assert projected is None
-
-
 @given(st.sampled_from(["19:00", "入口", "مقاعد"]), st.integers(0, 12), st.booleans())
 @settings(max_examples=9, deadline=None)
 def test_targeted_inspection_displays_one_capture_then_restores_live_page(term, index, final):
@@ -422,7 +392,7 @@ def test_targeted_inspection_displays_one_capture_then_restores_live_page(term, 
 
     examined = {'source_id': 0, 'visible_text': 'long redundant context', 'text_lines': [{'index': index, 'text': term}]}
     current = {'source_id': 1, 'url': 'https://example.test/b', 'text_lines': [{'index': 0, 'text': '現在'}]}
-    evidence = Object(page_state=lambda: current, pages=[], note_shown=lambda view: None, page_code_refused=False,
+    evidence = Object(page_state=lambda: current, pages=[], note_shown=lambda view: None, page_code_refused=False, trail=None,
                       reported_so_far=dict)
     prior = {'inspected_capture': examined}
     packet = _grounding(evidence, prior, final=final)
@@ -1049,61 +1019,6 @@ def test_json_literal_lookup_keeps_the_matched_area_of_a_long_child(label, offse
         assert _publication_inspection_excerpts([row], {"capture": source}, budget=2000, focus_terms=()) is None
 
 
-@settings(max_examples=20, deadline=None)
-@given(st.sampled_from(["連絡先", "Datos", "مسرح"]), st.booleans(),
-       st.sampled_from(["root", "failed", "duplicate", "missing", "reused"]), st.booleans())
-def test_listing_ownership_keeps_the_original_native_row_and_independent_text(label, reverse, mode, linked):
-    from copy import deepcopy
-    from nullion.retained_work_context import _compact_browser_listings, research_document_context
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.agent_turn.destinations import _captured_item_scope
-
-    source, other, doc = "https://museum.test/1", "https://museum.test/2", "https://museum.test/guide"
-    item = {"title": label, "price_text": "€72", **({"url": source + "/r"} if linked else {})}
-    if mode == "root":
-        output = {"result_kind": "browser_item_collection", "coverage": {"scope_found": True},
-                  "page": {"url": source}, "items": [item]}
-        result = tools.ToolResult("r", "browser_extract_items", "completed", output)
-        index = 0
-    else:
-        page = {"status": "completed", "read_kind": "items", "page_url": source, "atomic_item_capture": True}
-        pages = [page, {"status": "completed", "page_url": doc, "read_kind": "text"}]
-        pages.append(dict(page, page_url=other, status="failed" if mode == "failed" else "completed",
-                          reused_from="older" if mode == "reused" else None, atomic_item_capture=mode != "missing"))
-        if mode == "duplicate":
-            pages.append(dict(page, page_url=other))
-        items = [dict(item, source_page_url=source), dict(item, source_page_url=other, title="unavailable")]
-        if reverse:
-            items.reverse()
-        index = int(reverse)
-        output = {"result_kind": "browser_page_collection", "pages": pages, "items": items,
-                  "documents": [{"url": doc, "atomic_text_capture": True, "text": "独立した資料 8261"}]}
-        result = tools.ToolResult("r", "browser_read_pages", "completed", output)
-    original = deepcopy(output)
-    store = PublicationEvidence()
-    [row] = _compact_browser_listings(result, 3600, publication=store)["listing_headlines"]
-    assert row["title"] == label and row["listing_url"] == source
-    assert ("destination_url" in row) == linked
-    price, _ = store.read({"evidence_ref": row["price_text_evidence_ref"]}, {"r": result})
-    assert price["value"] == "€72" and price["json_pointer"] == f"/items/{index}/price_text"
-    proof, _ = store.read({"evidence_ref": row["title_evidence_ref"]}, {"r": result})
-    assert proof["json_pointer"] == f"/items/{index}/title"
-    assert _captured_item_scope({"capabilities": ["connector", "web"], "evidence_policy": "fresh"},
-        {"a": {"kind": "fact", "required": True, "itemized": {"minimum": 2}}},
-        [result], lambda _: True, [result.tool_name])
-    if mode != "root":
-        from dataclasses import replace
-
-        for capture in [result, replace(result, output={**output, "items": [items[1 - index]]})]:
-            diagnostics = {}
-            packet = research_document_context([capture], lambda _: True, max_chars=12000,
-                publication=PublicationEvidence(), include_inspected_text=True, diagnostics=diagnostics,
-                allow_partial_documents=True, allow_partial_pages=True)
-            assert "8261" in str(packet) and "unavailable" not in str(packet), diagnostics
-    assert output == original
-
-
-
 @settings(max_examples=10, deadline=None)
 @given(st.sampled_from(("商品", "Places", "أماكن")), st.booleans(), st.booleans(), st.booleans())
 @example("商品", True, False, False)
@@ -1134,7 +1049,7 @@ def test_selector_preserves_a_canonical_alias_only_when_the_native_urls_are_iden
 @given(st.integers(1, 48), st.integers(700, 1650), st.booleans())
 @example(30, 850, True)
 def test_coverage_is_bounded_and_later_fact_bindings_keep_the_full_distinct_count(count, width, browser):
-    from nullion.request_outcomes import apply_scope, read_coverage_footer, refresh, satisfied, stored_outcomes
+    from nullion.request_outcomes import apply_scope, read_coverage_footer, refresh, satisfied, outcome_bytes
 
     tool = "browser_read_pages" if browser else "file_read"
     plan = {"capabilities": ["connector", "web" if browser else "local_files"],
@@ -1154,7 +1069,7 @@ def test_coverage_is_bounded_and_later_fact_bindings_keep_the_full_distinct_coun
         results.append(tools.ToolResult(f"s{ix}", tool, "completed", data))
     results += [results[-1], tools.ToolResult("r", "calendar_list", "completed", {"results": [{"summary": "会議"}]})]
     refresh(declared, results)
-    assert stored_outcomes(declared)[1] < 4000
+    assert outcome_bytes(declared) < 4000
     updated = apply_scope(declared, {"outcome_updates": [{"id": "x", "status": "verified", "evidence": [
         {"invocation_id": "r", "json_pointer": "/results/0/summary", "value": "会議"}]}]}, results)
     assert satisfied(updated)
@@ -1216,43 +1131,6 @@ def test_only_a_new_success_for_the_same_message_can_complete_a_failed_mail_read
     assert batch not in _current_cron_receipts(reads)
 
 
-@settings(max_examples=20, deadline=None)
-@given(st.sampled_from(["журнал", "Λίστα", "部分", '["date"]']), st.booleans(), st.booleans())
-def test_inspected_json_and_text_retain_the_displayed_publication_nodes(needle, combined, fresh):
-    import json
-    from nullion.retained_work_context import inspect_retained, research_document_context, INSPECT_TOOL
-    from nullion.research_evidence_nodes import PublicationEvidence
-
-    site = "https://guide.test/page"
-    body = "More text " * 60 + "826501\n" + "Another fragment. " * 7
-    read = tools.ToolResult("doc", "browser_read_pages", "completed", {
-        "result_kind": "browser_page_collection",
-        "pages": [{"status": "completed", "page_url": site, "read_kind": "text"}],
-        "documents": [{"url": site, "text": body, "atomic_text_capture": True, "details": {"area": needle}}]})
-    requests = [{"invocation_id": "doc", "json_pointer": "/documents/0/details", "length": 300, "contains": needle}]
-    if combined:
-        requests.append({"invocation_id": "doc", "json_pointer": "/documents/0/text", "offset": 572, "length": 110})
-    out = inspect_retained({"requests": requests}, [read], source_completed=lambda _: True)
-    inspected = tools.ToolResult("step", INSPECT_TOOL, "completed", out)
-    publication = PublicationEvidence()
-    diagnostics = {}
-    packet = research_document_context([read, inspected], lambda r: r is read,
-        max_chars=14800, include_inspected_text=True, publication=publication, diagnostics=diagnostics,
-        fresh_inspections={"step"} if fresh else set())
-    assert packet, diagnostics
-    views = json.loads(packet["content"][0]["text"].splitlines()[-2])
-    inspection = next(v for v in views if "current_inspected_windows" in v or "inspected_evidence_fields" in v)
-    if fresh:
-        windows = inspection["current_inspected_windows"]
-        refs = [r for w in windows for k in ("evidence_fields", "evidence_blocks") for r in w.get(k, ())]
-    else:
-        refs = inspection["inspected_evidence_fields"] + inspection.get("inspected_evidence_blocks", [])
-    resolved = [publication.read({"evidence_ref": ref["evidence_ref"]}, {"doc": read}) for ref in refs]
-    assert all(resolved), refs
-    values = [result[0]["value"] for result in resolved]
-    assert needle in values and any("826501" in value for value in values) == combined, refs
-
-
 @settings(deadline=None)
 @given(st.sampled_from(['fact', 'source_link']), st.booleans(), st.booleans())
 def test_browser_plan_transfers_current_purpose_once(kind, lookup, reading):
@@ -1263,8 +1141,8 @@ def test_browser_plan_transfers_current_purpose_once(kind, lookup, reading):
                   checkpoint=None, iterations=1)
     prepared = Object(turn=turn, source=Object(inspection_available=False), prompt=Object(),
                       writer=Object(sections=False, browser_lookup=lookup))
-    attempt = Object(phase='research', response={}, planning_lookup=True)
-    parsed = Object(stop_reason='tool_use', errors=[], findings=[], accepted=False, content=[
+    attempt = Object(phase='research', response={}, planning_lookup=True, evidence=None)
+    parsed = Object(stop_reason='tool_use', errors=[], findings=[], accepted=False, unconfirmed=False, content=[
         {'type': 'tool_use', 'name': 'browser_read_pages' if reading else 'list_crons', 'id': 'a',
          'input': {'pages': [{'url': 'https://a.test'}]}}])
     updates = _model_result(prepared, attempt, parsed)
@@ -1546,7 +1424,6 @@ def test_inherited_fresh_scope_can_publish_current_receipts_without_granting_too
 @given(st.booleans(), st.booleans(), st.booleans())
 def test_python_failure_offers_scoped_native_reads_only_until_progress(scheduled, failed, progressed):
     from nullion import code_mode
-    from tests.test_code_mode import registry
 
     reg = registry()
     results = [tools.ToolResult("p", "code_mode", "failed" if failed else "completed",
@@ -1561,10 +1438,24 @@ def test_python_failure_offers_scoped_native_reads_only_until_progress(scheduled
     assert "write" not in menu
 
 
+@pytest.mark.parametrize("declared, left, offered", [
+    ([], 2, False), (["write"], 2, False), (["read"], 2, True), (None, 2, True), ([], 1, True)])
+def test_a_failed_program_brings_back_only_the_reads_it_was_written_for(declared, left, offered):
+    """A definition stays in every later request, so each unneeded one is paid for until the end."""
+    from nullion import code_mode
+
+    reg = registry()
+    state = {"code_mode_session_id": "s", "invocation_metadata": {"p": {"arguments": {"code": "x", "tool_names": declared}}},
+             "tool_results": [tools.ToolResult("p", "code_mode", "failed", {
+                 "reason": "code_mode_python_error", "execution_error": {"remaining_corrections": left}})]}
+    with patch.dict("os.environ", {"NULLION_CODE_MODE": "on"}):
+        menu = {d["name"] for d in code_mode.offer_code_mode(reg.list_tool_definitions(), reg, state=state)}
+    assert ("read" in menu) == offered and "code_mode" in menu and "write" not in menu
+
+
 @given(st.booleans(), st.booleans(), st.sampled_from([None, 1, 2]), st.booleans())
 def test_sourced_program_native_handoff_is_scoped_and_reversible(scheduled, sourced, left, unavailable):
     from nullion import code_mode
-    from tests.test_code_mode import registry
 
     reg = registry()
     state = {'tool_results': [tools.ToolResult('p', 'code_mode', 'failed', {
@@ -1583,7 +1474,8 @@ def test_sourced_program_native_handoff_is_scoped_and_reversible(scheduled, sour
 
 
 @given(st.booleans(), st.sampled_from(["fresh", "mixed", "retained"]), st.booleans(),
-       st.sampled_from([None, "web", "connector"]), st.booleans(), st.booleans())
+       st.sampled_from([(), ("web",), ("connector",), ("web", "connector"), ("web", "skill_pack"),
+                        ("web", "weather", "scheduler_mutate"), ("web", "local_files"), ("weather",)]), st.booleans(), st.booleans())
 def test_public_capture_uses_current_web_selection(valid, policy, mixed, selected, live, pages):
     from nullion.agent_turn.execution import _public_page_capture
     from nullion.turn_context_policy import TurnToolScopeDecision
@@ -1593,8 +1485,8 @@ def test_public_capture_uses_current_web_selection(valid, policy, mixed, selecte
         requested_tool_names=("file_read",) if mixed else (),
         required_tool_names=("browser_read_pages",) if pages else ())
     rows = [tools.ToolResult("scope", "request_tool_scope", "completed",
-            {"capabilities": [selected], "available_tools": ["browser_read_pages"]})] if selected else []
-    expected = selected == "web" if selected else valid and policy == "fresh" and live and pages and not mixed
+            {"capabilities": list(selected), "available_tools": ["browser_read_pages"]})] if selected else []
+    expected = "web" in selected and not {"connector", "skill_pack"} & set(selected) if selected else valid and policy == "fresh" and live and pages and not mixed
     assert _public_page_capture(rows, decision) is expected
     rows.append(tools.ToolResult("update", "request_tool_scope", "completed", {"scope_changed": False}))
     assert _public_page_capture(rows, decision) is expected

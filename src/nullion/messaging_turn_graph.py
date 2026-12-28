@@ -28,7 +28,7 @@ from nullion.response_fulfillment_contract import (
 from nullion.artifacts import filter_source_artifact_paths
 from nullion.chat_text import preserve_markdown_tables
 from nullion.latency_phases import log_if_slow
-from nullion.table_delivery import TableDeliveryScope, TableDeliveryState
+from nullion.table_delivery import TableDeliveryScope, TableDeliveryState, replace_answer_with_offer
 from nullion.shared_location import SharedLocation
 
 
@@ -1742,23 +1742,29 @@ def run_platform_chat_request(runtime: object, request: PlatformChatRequest) -> 
     """Execute a platform chat turn through the one shared chat-operator path."""
     from nullion.chat_operator import performance_display_enabled_for_chat
     from nullion.operator_commands import normalize_operator_command_head
-    from nullion.turn_performance import measure_turn_performance
+    from nullion.turn_performance import measured_turn, with_performance
 
     principal_id = platform_chat_id(request.platform, request.conversation_id, request.chat_id)
     head = request.text.split(maxsplit=1)
     changing_setting = bool(head and normalize_operator_command_head(head[0]) == "/performance")
-    if changing_setting or not performance_display_enabled_for_chat(runtime, chat_id=principal_id):
+    if changing_setting:
         return _finished_response(runtime, request)
-    with measure_turn_performance() as measurement:
+    shown = performance_display_enabled_for_chat(runtime, chat_id=principal_id)
+    with measured_turn(
+        runtime, shown=shown, turn_id=request.turn_id,
+        conversation_id=platform_conversation_id(request.platform, principal_id, request.conversation_id),
+        earlier=getattr(request.turn_dispatch_decision, "performance", None),
+    ) as measurement:
         response = _finished_response(runtime, request)
     if response.text and not response.reply_already_sent and not response.suspended_for_approval:
-        response.text = f"{response.text.rstrip()}\n\n{measurement.footer()}"
+        response.text = with_performance(response.text, measurement.visible_footer())
     return response
 
 
 def _finished_response(runtime: object, request: PlatformChatRequest) -> PlatformChatResponse:
     """Every chat reply of every client passes here once, so this is where it gets its accent."""
-    from nullion.chat_text import finish_chat_reply
+    from nullion.chat_text import apply_presentation_preferences, finish_chat_reply
+    from nullion.web_research_policy import search_key_tip, search_rest_note
 
     response = _run_platform_chat_request(runtime, request)
     # A streamed answer is on screen already, and an approval marker or a native table has a renderer of its own.
@@ -1769,6 +1775,11 @@ def _finished_response(runtime: object, request: PlatformChatRequest) -> Platfor
                 or bool(getattr(request.turn_dispatch_decision, "clarification_targets", ())))
         response.text = finish_chat_reply(response.text, message_kind=reply_kind(
             response.tool_results, needs_input=asks, fulfilled=response.fulfilled))
+        # Styled on its own, so the tip's icon never costs the answer its accent.
+        if note := search_rest_note(response.tool_results):
+            response.text = f"{response.text.rstrip()}\n\n{note}"
+        elif tip := search_key_tip(runtime, response.tool_results, settings=request.settings):
+            response.text = f"{response.text.rstrip()}\n\n{apply_presentation_preferences(tip)}"
     return response
 
 
@@ -2091,7 +2102,10 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
             turn_id=request.turn_id, request_id=request.request_id, scope=request.table_delivery_scope,
         )
         if table_reply is not None:
-            if table_reply.table_delivery_state is not None or table_reply.native_table_markdown is not None:
+            if table_reply.native_table_markdown is not None:
+                return table_reply  # The question is only sent if the app refuses the table.
+            if table_reply.table_delivery_state is not None:
+                replace_answer_with_offer(runtime.store, table_reply.table_delivery_state, table_reply.text)
                 return table_reply
             delivery_text = table_reply.text
     delivery = prepare_reply_for_platform_delivery(

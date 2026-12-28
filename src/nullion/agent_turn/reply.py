@@ -9,10 +9,12 @@ from datetime import UTC, datetime
 from typing import Mapping
 from uuid import uuid4
 
-from nullion.agent_turn.artifacts import _turn_has_artifact_delivery_contract
+from nullion import notebook
+from nullion.agent_turn.artifacts import _is_scheduled_report, _job_report_form, _turn_has_artifact_delivery_contract
 from nullion.agent_turn.completion import (
     _cancelled_agent_turn_update,
     _complete_agent_turn,
+    _complete_empty_answer,
     _finish_itemized_research,
     offer_next_questions,
 )
@@ -25,7 +27,12 @@ from nullion.agent_turn.destinations import (
     _selected_public_destination_checks,
     _split_known_read_batch,
 )
-from nullion.agent_turn.discovery import _decide_itemized_follow_up, _ItemizedContinuation, _research_transition
+from nullion.agent_turn.discovery import (
+    _decide_itemized_follow_up,
+    _ItemizedContinuation,
+    _research_transition,
+    _one_more_look,
+)
 from nullion.agent_turn.listings import _LISTING_SELECTION_TOOL, _selected_listing_rows
 from nullion.agent_turn.native import (
     _complete_listing_selection,
@@ -52,8 +59,10 @@ from nullion.agent_turn.writer import (
     _inline_terminal_state,
     _render_captured_rows,
     _retained_research_failure,
+    answer_stands_alone,
 )
 from nullion.research_budget import ROUND_LOOKED_UP, ROUND_PLANNED
+from nullion.public_reading import only_reads_public_pages, reads_public_pages
 from nullion.research_item_review import RankingCoverage
 from nullion.search_coverage import public_source_url
 from nullion.source_selection import pending_source_resolution, pending_source_selection
@@ -366,7 +375,7 @@ def _consume_model_reply(
             turn.checkpoint,
             turn.results,
             turn.budget.source_completed,
-            authored=turn.state.get("research_findings") or (),
+            noted=True,
             registry=turn.registry,
         )
         reply = incomplete_research_reply(turn.checkpoint, facts)
@@ -428,18 +437,10 @@ def _consume_model_reply(
                 if eligible_public_source_receipt(row)
                 for url in observed_source_urls(row.output, tool_name=row.tool_name)
             }
-            if not answer_urls or not answer_urls <= verified:
-                current_state = {
-                    **turn.state,
-                    "iterations": turn.iterations,
-                    "work_usage": turn.usage,
-                    "tool_results": turn.results,
-                }
-                if turn.state.get("related_observation_scope_retried"):
-                    reply = "I couldn’t verify those source links."
-                    return _complete_agent_turn(
-                        current_state, final_text=reply, response_fulfilled=False, completion_failure_reply=reply
-                    )
+            if turn.state.get("related_observation_scope_retried"):
+                # The second answer goes out. Only a link that no page of this request showed is taken out of it.
+                _drop_unknown_links(turn, attempt, parsed, answer_urls - verified)
+            elif not answer_urls <= verified:
                 guidance = (
                     "Use the current source policy and native observations to verify links before publishing. "
                     "Open any additional sources needed for the findings. Use a grounded answer or report "
@@ -462,6 +463,25 @@ def _consume_model_reply(
                 }
 
 
+def _drop_unknown_links(turn, attempt, parsed, unverified):
+    """Keep the answer and take out the links that neither a page nor the person gave."""
+    from nullion.request_outcomes import _answer_research_urls, answer_without_links, eligible_public_source_receipt
+    from nullion.search_coverage import observed_source_urls
+
+    known = _answer_research_urls(str(turn.state.get("user_message") or "")).union(*(
+        observed_source_urls(row.output, tool_name=row.tool_name)
+        for row in turn.results if row.status == "completed" and eligible_public_source_receipt(row)))
+    if not (unknown := unverified - known):
+        return
+    parsed.content = [
+        {**block, "text": answer_without_links(str(block.get("text") or ""), unknown)}
+        if isinstance(block, Mapping) and block.get("type") == "text" else block for block in parsed.content]
+    if not any(isinstance(block, Mapping) and block.get("type") == "text" and any(map(str.isalnum, block["text"]))
+               for block in parsed.content):
+        parsed.content = [{"type": "text", "text": "I couldn’t verify those source links."}]
+    attempt.response = {**attempt.response, "content": parsed.content}
+
+
 def _partial_fact_evidence(outcomes):
     required = [row for row in outcomes.values() if row["required"]]
     facts = {row["status"] for row in required if row["kind"] == "fact"}
@@ -474,7 +494,6 @@ def _consume_research_reply(
     attempt: _ModelAttempt,
     parsed: _ModelAnswer,
 ):
-    parsed.findings = list(prepared.turn.state.get("research_findings") or ())
     if prepared.writer.tool is None or attempt.phase is None:
         return None
     try:
@@ -488,10 +507,9 @@ def _consume_research_reply(
 _LINK_KINDS = {"source_link", "listed_link"}
 
 
-def _is_scheduled_report(state) -> bool:
-    """A job that reports. An alert is decided from its own text and can stay silent."""
-    context = state.get("tool_flow_context") or {}
-    return _state_is_scheduled_task_run(state) and context.get("scheduled_alert_delivery_mode") != "verified_matches_only"
+def _one_line(fact: str) -> str:
+    """A finding as one line of a list. Its own lines stay apart."""
+    return " · ".join(filter(None, (" ".join(line.split()) for line in fact.splitlines())))
 
 
 def _already_said(fact: str, reply: str) -> bool:
@@ -521,8 +539,10 @@ class _ResearchReply:
     item_diagnostics: dict = field(default_factory=dict)
     ranking_reviews: list[RankingCoverage] = field(default_factory=list)
     items: list = field(default_factory=list)
-    findings: list[str] = field(default_factory=list)
-    verified_drafts: list[str] = field(default_factory=list)
+    # Checked sentences of this form, each with its evidence.
+    findings: dict[str, list] = field(default_factory=dict)
+    unproven_findings: list[str] = field(default_factory=list)
+    verified_drafts: dict[str, list] = field(default_factory=dict)
     fact_groups: list = field(default_factory=list)
     source_groups: list = field(default_factory=list)
     read: dict | None = None
@@ -539,13 +559,7 @@ class _ResearchReply:
         writer = self.prepared.writer
         from nullion.completion_pipeline import remaining_execution_calls
 
-        self.standalone = not (
-            writer.sections
-            or writer.required_action
-            or _state_is_scheduled_task_run(turn.state)
-            or _turn_has_artifact_delivery_contract(turn.state)
-            or _agent_turn_was_cancelled(turn.state)
-        )
+        self.standalone = answer_stands_alone(turn, writer)
         self.itemized_publication = any(row.get("itemized") for row in turn.checkpoint.outcomes.values())
         self.can_follow_up = (
             self.attempt.phase == "research"
@@ -569,16 +583,16 @@ class _ResearchReply:
     def _retained_items(self):
         return {"itemized_layout": self.layout, "retained_itemized_results": tuple(self.items)}
 
-    def _read_step(self, call, findings, draft=""):
+    def _read_step(self, *calls, draft=""):
         turn = self.prepared.turn
         return {
             **self._progress(),
-            "research_findings": findings,
             "stop_reason": "tool_use",
-            "content": [call],
+            "content": list(calls),
             "completion_recovery_pending": False,
             "public_destination_recovery_attempted": bool(
-                turn.state.get("public_destination_recovery_attempted") or call["name"] == "browser_read_pages"
+                turn.state.get("public_destination_recovery_attempted")
+                or any(call["name"] == "browser_read_pages" for call in calls)
             ),
             "destination_research_draft": draft,
             "research_evidence_incomplete": False,
@@ -623,6 +637,9 @@ class _ResearchReply:
         )
         if self.attempt.response.get("research_writer") != "llamaindex":
             submissions = []
+        pages = self.attempt.evidence.pages
+        if complete_submission and submissions and pages is not None and pages.asks_first:
+            return self._ask_first(pages)
         if complete_submission and len(submissions) == 1 and not submissions[0].get("input_error"):
             prior_outcomes = turn.checkpoint.outcomes
             if self._apply(submissions[0].get("input")):
@@ -678,6 +695,8 @@ class _ResearchReply:
                 control_review=turn.state.get("publication_after_controls") if source.publish_after_controls else None,
                 reached_call_limit=turn.budget.reached_call_limit,
                 findings=self.findings,
+                unproven_findings=self.unproven_findings,
+                cite_findings=_job_report_form(turn) in {"findings", "answer"},
                 citation_errors=self.parsed.errors,
                 fallback_finding_groups=self.fact_groups,
                 citation_diagnostics=self.diagnostics,
@@ -772,7 +791,72 @@ class _ResearchReply:
             if writer.discovery_allowed and source.scope.get("public_source_scope") != "supplied_only":
                 if step := self._itemized_follow_up():
                     return step
+        elif step := self._look_again():
+            return step
+        if step := self._write_without_items():
+            return step
         return self._finish_items(self.answer, submitted=True)
+
+    def _write_without_items(self):
+        """No single item could be proven. Let the writer answer from the whole pages instead of only naming what is missing."""
+        from nullion.agent_turn.writer import answer_from_whole_pages
+        from nullion.completion_pipeline import remaining_execution_calls
+        from nullion.workflow_recovery import unconfirmed_control_refresh
+
+        turn = self.prepared.turn
+        pages = self.attempt.evidence.pages
+        if self.prepared.source.publish_after_controls and unconfirmed_control_refresh(
+                turn.results, turn.state.get("publication_after_controls")):
+            # The page can still show what it said before the last action, so the reply names that instead.
+            return None
+        if (self.items or not self.standalone or pages is None or not pages.pages or turn.budget.past_question_limit()
+                or (turn.max_iterations is not None and turn.iterations + 1 >= turn.max_iterations)
+                or remaining_execution_calls({**turn.state, "work_usage": turn.usage}) in (0, 1)
+                or not answer_from_whole_pages(turn, self.prepared.source.scope)):
+            return None
+        self._record("conversation.research_next_step", next_step="write_from_pages")
+        turn.budget.finish_research("items_unproven")
+        return {**self._progress(), "retained_itemized_results": (), "itemized_search_plan": (),
+                "itemized_lookup_requested": False, "itemized_fact_read_ids": ()}
+
+    def _ask_first(self, pages):
+        """The writer named what it still needs, so nothing is written yet."""
+        from nullion.agent_turn.discovery import ask_first
+
+        turn = self.prepared.turn
+        reads = ask_first({**turn.state, "tool_results": turn.results, "tool_registry": turn.registry},
+                          pages.open_first, pages.search_first, turn.budget, site=pages.site_first,
+                          saved=bool(pages.site_first and pages.places_of(pages.site_first)), outcomes=turn.checkpoint.outcomes)
+        batch = reads.pop("pending_tool_batch", None)
+        self._record("conversation.research_next_step", next_step="saved_pages" if reads.get("missing_part") else "ask_first",
+                     proposed_reads=sum(len(call["input"].get("pages") or ()) for call in batch or ()))
+        if not batch:
+            # Only the writer goes on. Without this, the calls of the step before would run once more.
+            return {**self._progress(), **reads, "completion_recovery_pending": True}
+        turn.budget.read_again()
+        return {**self._read_step(*batch), **reads}
+
+    def _look_again(self):
+        """The planned reads are over, but a detail of the list is still open."""
+        from nullion.completion_pipeline import remaining_execution_calls
+
+        turn = self.prepared.turn
+        source = self.prepared.source
+        if (not self.standalone or not self.prepared.writer.discovery_allowed or turn.budget.past_question_limit()
+                or source.scope.get("public_source_scope") == "supplied_only"
+                or (turn.max_iterations is not None and turn.iterations + 1 >= turn.max_iterations)
+                or remaining_execution_calls({**turn.state, "work_usage": turn.usage}) in (0, 1)):
+            return None
+        state = {**turn.state, "tool_results": turn.results, "tool_registry": turn.registry}
+        reads = _one_more_look(state, turn.checkpoint.outcomes, turn.budget, items=self.items,
+                               unopened=source.unopened_links)
+        if not reads:
+            return None
+        batch = reads.pop("pending_tool_batch")
+        turn.budget.read_again(visit=batch[0]["name"] == "request_tool_scope")
+        self._record("conversation.research_next_step", next_step="second_look",
+                     proposed_reads=len(batch[0]["input"].get("pages") or ()))
+        return {**self._read_step(*batch), **self._retained_items(), **reads}
 
     def _itemized_follow_up(self):
         turn = self.prepared.turn
@@ -838,7 +922,7 @@ class _ResearchReply:
         if decision.get("list_complete"):
             turn.budget.continue_second_round(ROUND_LOOKED_UP if selected else ROUND_PLANNED)
         return {
-            **(self._progress() if decision.get("replan") else self._read_step(selected[0], self.parsed.findings)),
+            **(self._progress() if decision.get("replan") else self._read_step(selected[0])),
             **self._retained_items(),
             **_research_transition(turn.state, decision=decision),
             "itemized_reviewed_evidence": tuple(sorted(self.attempt.reviewed_evidence)),
@@ -856,9 +940,14 @@ class _ResearchReply:
             notes.append("I couldn’t match every statement above word for word to its source.")
         if pages.unknown_prices:
             notes.append("Not found on the pages I read: " + ", ".join(dict.fromkeys(pages.unknown_prices)) + ".")
+        if pages.split_values:
+            notes.append("Please check these in the table I read, because they don’t come from the same place there as the others: "
+                         + ", ".join(pages.split_values) + ".")
         # An open part that the writer named only in the form gets a line of its own.
         notes += dict.fromkeys(line for key, line in pages.still_open.items() if key in open_ids)
         if not open_ids:
+            if pages.search_only:
+                notes.append("A number above comes only from a search summary. I couldn’t confirm it on a page.")
             self.answer = "\n\n".join([self.answer, *notes])
             self.answer, self.parsed.choices = offer_next_questions(self.answer, pages.follow_up, self.prepared.turn.results)
             self._accept_answer()
@@ -866,7 +955,7 @@ class _ResearchReply:
         # The same menu as below a finished answer. Without one, completion offers to keep looking.
         self.partial_reply, self.parsed.choices = offer_next_questions(
             "\n\n".join([self.answer, *notes]), pages.follow_up, self.prepared.turn.results)
-        self.findings = [self.answer]
+        self.findings = {self.answer: []}
         return self._publish_partial()
 
     def _text_reply(self, prior_outcomes):
@@ -899,8 +988,8 @@ class _ResearchReply:
                 # The submission has already gone through apply_research_answer.
                 # Carry accepted findings across the read, never the raw draft.
                 supported = self.verified_drafts if self.parsed.errors else self.findings
-                findings = list(dict.fromkeys([*self.parsed.findings, *supported]))
-                step = self._read_step(inspections[0], findings, self.destination_draft)
+                notebook.keep(self.prepared.turn.checkpoint, supported)
+                step = self._read_step(inspections[0], draft=self.destination_draft)
                 step["content"] = [block for block in self.parsed.content if isinstance(block, dict)
                                    and (block.get("type") == "thinking" or block in inspections)]
                 return step
@@ -925,7 +1014,6 @@ class _ResearchReply:
                 **self._progress(),
                 "completion_recovery_pending": True,
                 "retained_public_scope_repair": "pending",
-                "research_findings": self.parsed.findings,
             }
         self.missing_links = unresolved_links_only and all(
             not row["required"] or row["kind"] in RESEARCH_ANSWER_OUTCOME_KINDS for row in outcomes.values()
@@ -949,7 +1037,7 @@ class _ResearchReply:
         turn = self.prepared.turn
         if (turn.checkpoint.recovery_rounds or not self.attempt.evidence.catalog
                 or not all(error.get("resolved_field_mismatch") for error in self.parsed.errors)
-                or set(self.prepared.source.scope.get("capabilities") or ()) != {"web"}
+                or not reads_public_pages(self.prepared.source.scope)
                 or not _partial_fact_evidence(turn.checkpoint.outcomes)):
             return None
         state = {**turn.state, **self._progress()}
@@ -957,8 +1045,8 @@ class _ResearchReply:
             "Keep verified facts and use the displayed passage IDs for missing findings and "
             "citation inventory IDs for source links. Do not combine distinct passages into a quote.", [])
         if recovery:
-            return {**self._progress(), **recovery, "completion_recovery_pending": True,
-                    "research_findings": list(dict.fromkeys([*self.parsed.findings, *self.verified_drafts]))}
+            notebook.keep(turn.checkpoint, self.verified_drafts)
+            return {**self._progress(), **recovery, "completion_recovery_pending": True}
 
     def _keep_section_excerpt(self, remaining):
         from nullion.request_outcomes import (
@@ -1017,7 +1105,8 @@ class _ResearchReply:
             and (retained_excerpts or row["source"] in draft_urls and row["excerpt"] in draft_text)
         ]
         if excerpts:
-            self.verified_drafts = list(dict.fromkeys([*self.verified_drafts, *excerpts]))
+            for excerpt in excerpts:
+                self.verified_drafts.setdefault(excerpt, ())
         publish_verified_excerpts = (
             bool(committed and self.verified_drafts)
             and all(
@@ -1078,17 +1167,23 @@ class _ResearchReply:
         ):
             # Only independent, literal findings bound to a verified same-run
             # receipt may survive a sibling error. Do not expose the raw record.
-            self.parsed.findings = list(dict.fromkeys([*self.parsed.findings, *self.verified_drafts]))
+            notebook.keep(turn.checkpoint, self.verified_drafts)
         self.parsed.accepted = not self.missing_links and not self.parsed.errors
         if self.parsed.accepted:
-            self.parsed.findings = list(dict.fromkeys([*self.parsed.findings, *self.findings]))
+            notebook.keep(turn.checkpoint, self.findings)
         reply = self.answer
-        if self.parsed.accepted and _is_scheduled_report(turn.state) and any(
+        listed = _job_report_form(turn) == "findings"
+        # The answer leaves these to the list, so one without proof is marked instead of lost.
+        unconfirmed = [f"{_one_line(fact)} (not confirmed)" for fact in dict.fromkeys(self.unproven_findings)
+                       if fact not in self.findings and not _already_said(fact, reply)] if listed else []
+        self.parsed.unconfirmed = self.parsed.accepted and bool(unconfirmed)
+        if self.parsed.accepted and (listed or _is_scheduled_report(turn.state) and any(
             row["required"] and row["status"] != "verified" and row["kind"] in RESEARCH_ANSWER_OUTCOME_KINDS
             for row in turn.checkpoint.outcomes.values()
-        ):
+        )):
             # A chat shows checked findings when it pauses. A job never pauses, so its message carries them.
-            items = [f"- {' '.join(fact.split())}" for fact in self.findings if not _already_said(fact, reply)]
+            items = [f"- {_one_line(fact)}" for fact in self.findings if not _already_said(fact, reply)]
+            items += [f"- {fact}" for fact in unconfirmed]
             reply = "\n\n".join(filter(None, (reply, "\n".join(items))))
         self.parsed.content = [{"type": "text", "text": reply}] if self.parsed.accepted else []
         self.parsed.stop_reason = "end_turn"
@@ -1106,7 +1201,7 @@ class _ResearchReply:
         indexed = self.attempt.evidence
         outcomes = turn.checkpoint.outcomes
         if self.can_follow_up and source.unopened_links:
-            if set(source.scope.get("capabilities") or ()) == {"web"}:
+            if only_reads_public_pages(source.scope):
                 self.read = _selected_public_destination_checks(
                     self.proposal, source.unopened_links, outcomes, turn.registry, turn.budget, results=turn.results
                 )
@@ -1231,7 +1326,7 @@ class _ResearchReply:
             if facts:
                 if link_rejection:
                     turn.checkpoint = partial_checkpoint
-                self.findings = facts
+                self.findings = dict.fromkeys(facts, ())
                 self.partial_reply = incomplete_research_reply(turn.checkpoint, facts)
                 self.partial_reply = append_verified_source_links(
                     self.partial_reply, turn.checkpoint, turn.results
@@ -1259,7 +1354,7 @@ class _ResearchReply:
         if native_citation_reply:
             return native_citation_reply
         if self.read:
-            return self._read_step(self.read, self.parsed.findings, self.destination_draft)
+            return self._read_step(self.read, draft=self.destination_draft)
         if self.missing_links or publish_citation_partial:
             return self._publish_findings()
         handoff = self.prepared.source.control_handoff
@@ -1272,7 +1367,7 @@ class _ResearchReply:
                 call = {"type": "tool_use", "name": "browser_snapshot", "id": "observe-" + uuid4().hex,
                         "input": {"session_id": handoff.refresh_session}}
                 return {
-                    **self._read_step(call, self.parsed.findings, self.destination_draft),
+                    **self._read_step(call, draft=self.destination_draft),
                     "publication_after_controls": {"invocation_id": handoff.invocation_id, "refresh_call_id": call["id"]},
                 }
             if self.itemized:
@@ -1297,21 +1392,29 @@ class _ResearchReply:
             and (submissions or publication_only or self.parsed.stop_reason != "tool_use")
         ):
             return self._finish_items()
-        if submissions and (step := self._correct_alert_proof()):
+        if step := self._correct_alert_proof(submissions):
             return step
         return self._unsubmitted(submissions, publication_only)
 
-    def _correct_alert_proof(self) -> dict | None:
+    def _correct_alert_proof(self, submissions: bool) -> dict | None:
         """One more submission for an alert job whose proof was refused after its reading closed.
 
         Nobody is there to ask again, and a refused reference would cost the person a match
-        that the job did read. The sources stay closed, and the second submission is final.
+        that the job did read. An answer in plain text costs it too, because it closes no goal.
+        Each of the two faults is corrected once, the text first. The sources stay closed.
         """
         turn = self.prepared.turn
-        # A form that could not be read at all leaves a diagnostic and no proposal.
-        refused = self.parsed.errors or self.diagnostics and not self.proposal
+        earlier = turn.state.get("refused_alert_proof")
+        if submissions:
+            # A form that could not be read at all leaves a diagnostic and no proposal.
+            refused = self.parsed.errors or self.diagnostics and not self.proposal
+        else:
+            refused = (self.parsed.stop_reason == "end_turn"
+                       and any(tool.get("name") == "present_research_answer" for tool in self.attempt.tools)
+                       and any(row["required"] and row["kind"] == "fact" and row["status"] == "pending"
+                               for row in turn.checkpoint.outcomes.values()))
         if (not turn.budget.scheduled_alert or not refused or self.attempt.phase == "research"
-                or turn.state.get("refused_alert_proof") or _agent_turn_was_cancelled(turn.state)
+                or earlier and not (earlier["in_plain_text"] and submissions) or _agent_turn_was_cancelled(turn.state)
                 or turn.max_iterations is not None and turn.iterations >= turn.max_iterations
                 or turn.budget.discretionary_writing_seconds(
                     turn.budget.writing_remaining(), self.prepared.prompt.options.get("timeout")) is None):
@@ -1319,9 +1422,8 @@ class _ResearchReply:
         return {
             **self._progress(),
             "completion_recovery_pending": True,
-            "research_findings": self.parsed.findings,
             "refused_alert_proof": {"outcomes": list(dict.fromkeys(error["id"] for error in self.parsed.errors)),
-                                    "reasons": list(dict.fromkeys(self.diagnostics))},
+                                    "reasons": list(dict.fromkeys(self.diagnostics)), "in_plain_text": not submissions},
         }
 
     def _ended_before_submitting(self, submissions: bool) -> bool:
@@ -1349,7 +1451,7 @@ class _ResearchReply:
             verified_findings = list(
                 dict.fromkeys(
                     [
-                        *self.parsed.findings,
+                        *notebook.kept(turn.checkpoint, turn.results),
                         *research_findings(
                             turn.checkpoint, turn.results, turn.budget.source_completed, registry=turn.registry
                         ),
@@ -1408,11 +1510,11 @@ class _ResearchReply:
             turn.checkpoint.discovered_sources,
             url_allowed=BrowserPolicy().is_allowed,
         )
+        notebook.replace(turn.checkpoint, self.findings, found=self.findings)
         return _complete_agent_turn(
             {
                 **turn.state,
                 **self._progress(),
-                "research_findings": self.findings,
                 "research_answer_applied": True,
                 **({"response_presentation": {**(turn.state.get("response_presentation") or {}),
                                               "numbered_choices": self.parsed.choices}} if self.parsed.choices else {}),
@@ -1442,14 +1544,14 @@ class _ResearchReply:
             submitted_answer=str(self.proposal.get("answer") or ""),
         )
         facts = list(
-            dict.fromkeys([*self.parsed.findings, *(finding for _, finding in self.source_groups), *facts])
+            dict.fromkeys([*notebook.kept(turn.checkpoint, turn.results), *(finding for _, finding in self.source_groups), *facts])
         )
+        notebook.replace(checkpoint, facts, found=self.findings)
         reply = incomplete_research_reply(checkpoint, facts)
         terminal_state = {
             **turn.state,
             **self._progress(),
             "workflow_checkpoint": checkpoint,
-            "research_findings": facts,
             "research_answer_applied": True,
             "research_evidence_incomplete": bool(self.parsed.errors),
         }
@@ -1535,7 +1637,7 @@ class _ResearchReply:
             )
         ):
             if retained := _retained_research_failure(
-                self.prepared, timed_out=False, empty_answer=True, authored_findings=self.parsed.findings
+                self.prepared, timed_out=False, empty_answer=True
             ):
                 return retained
         if submissions and not any(
@@ -1554,6 +1656,13 @@ def _model_result(
     source = prepared.source
     prompt = prepared.prompt
     writer = prepared.writer
+    if attempt.evidence is not None and attempt.evidence.pages is not None and not parsed.accepted:
+        from nullion.page_answer import link_page_marks
+
+        native = {row.invocation_id: row for row in turn.results}
+        parsed.content = [{**block, "text": link_page_marks(block["text"], attempt.evidence.pages, native)}
+                          if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) else block
+                          for block in parsed.content]
     if (
         writer.sections
         and parsed.stop_reason != "tool_use"
@@ -1586,7 +1695,7 @@ def _model_result(
             checkpoint = terminal_state["workflow_checkpoint"]
             if missing_rows:
                 partial = {**writer.sections, "sections": missing_rows}
-                findings = incomplete_research_reply(checkpoint, parsed.findings)
+                findings = incomplete_research_reply(checkpoint, notebook.kept(checkpoint, turn.results))
                 reply = "\n\n".join(
                     part
                     for part in (public if authored_rows else "", findings, _render_captured_rows(turn, partial))
@@ -1625,10 +1734,7 @@ def _model_result(
         ):
             if retained := _retained_research_failure(prepared, timed_out=False, empty_answer=True):
                 return retained
-            failure = "I couldn’t finish preparing an answer from the sources checked."
-            return _complete_agent_turn(
-                turn.state, final_text=failure, response_fulfilled=False, completion_failure_reply=failure
-            )
+            return _complete_empty_answer(turn.state)
         final_closed_tools = turn.budget.unconditional_sources()
         # A conditional tool can also handle nonresearch steps. Its native
         # refusal closes the attempted read. The tool can still do local work
@@ -1690,17 +1796,20 @@ def _model_result(
         "research_evidence_incomplete": bool(parsed.errors),
         "scheduled_verified_delivery": turn.verified_delivery,
         "verified_artifact_summary": False,
-        "research_findings": parsed.findings,
         "research_answer_applied": parsed.accepted,
         # Once research is closed, plain text that ends the request is an answer too, but nothing checked it.
         "research_final_text": bool(attempt.phase in {"writing", "final_answer"}
                                     and not parsed.accepted and not parsed.errors
+                                    and any(isinstance(block, Mapping) and block.get("type") == "text"
+                                            and str(block.get("text") or "").strip() for block in parsed.content)
                                     and not any(isinstance(block, Mapping) and block.get("type") == "tool_use"
                                                 for block in parsed.content)
                                     and not (isinstance(completion, Mapping) and completion.get("status") == "incomplete")),
         **({"response_presentation": {
-            **(turn.state.get("response_presentation") or {}), "numbered_choices": parsed.choices}}
-           if parsed.accepted and parsed.choices else {}),
+            **(turn.state.get("response_presentation") or {}),
+            **({"numbered_choices": parsed.choices} if parsed.accepted and parsed.choices else {}),
+            **({"unconfirmed_findings": True} if parsed.unconfirmed else {})}}
+           if parsed.accepted and parsed.choices or parsed.unconfirmed else {}),
         "research_final_closed_tools": tuple(sorted(final_closed_tools)),
         "content": parsed.content,
         "thinking_parts": thinking_parts,

@@ -4,7 +4,8 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import replace
-from time import monotonic
+from random import random
+from time import monotonic, sleep
 
 
 MAX_MESSAGES = 10
@@ -58,16 +59,24 @@ def read_independent_messages(invocation, read_message, *, prepare_read=None):
                 {'reason': 'research_budget_exhausted', 'executed': False}, 'No reads were left for this message.')
     not_opened = len(results) - len(reusable)
     pending = {}
+    # Messages the provider refused because too many were asked for at once. Each gets one more try.
+    again, tried_again = {}, set()
     next_index = 0
     pool = ThreadPoolExecutor(max_workers=min(3, len(children)), thread_name_prefix='nullion-email-read')
     try:
-        while next_index < len(children) or pending:
+        while next_index < len(children) or pending or again:
             if tool_execution_cancelled() or monotonic() >= deadline:
                 break
+            for index in [index for index, due in again.items() if due <= monotonic()][:3 - len(pending)]:
+                del again[index]
+                pending[pool.submit(copy_context().run, read_message, children[index])] = index
             while next_index < len(children) and len(pending) < 3 and monotonic() < deadline:
                 if next_index not in results:
                     pending[pool.submit(copy_context().run, read_message, children[next_index])] = next_index
                 next_index += 1
+            if not pending:
+                sleep(0.05)
+                continue
             done, _ = wait(pending, timeout=min(0.1, max(0.0, deadline - monotonic())), return_when=FIRST_COMPLETED)
             for future in done:
                 index = pending.pop(future)
@@ -76,6 +85,10 @@ def read_independent_messages(invocation, read_message, *, prepare_read=None):
                 except Exception as error:
                     results[index] = ToolResult(children[index].invocation_id, invocation.tool_name, 'failed',
                         {'reason': 'email_read_failed'}, str(error))
+                due = monotonic() + 1 + random() / 2
+                if results[index].output.get('http_status') == 429 and index not in tried_again and due < deadline:
+                    tried_again.add(index)
+                    again[index] = due
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 

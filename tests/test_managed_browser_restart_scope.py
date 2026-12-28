@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 from hypothesis import given, settings, strategies as st
 
 from nullion.plugins.browser_plugin import desktop_restart
@@ -232,7 +233,7 @@ async def test_local_restart_websocket_does_not_use_proxy(monkeypatch, proxy_sup
 
 @settings(max_examples=12, deadline=None)
 @given(st.booleans(), st.booleans(), st.integers(1, 3))
-def test_public_tab_locks_share_only_reads_and_release_on_cancellation(wait, cancel, count):
+def test_tab_locks_share_reads_and_one_interaction_and_release_on_cancellation(wait, cancel, count):
     import asyncio
     from contextlib import ExitStack
     from tempfile import TemporaryDirectory
@@ -243,9 +244,11 @@ def test_public_tab_locks_share_only_reads_and_release_on_cancellation(wait, can
 
     async def interact():
         async with interaction_lease(endpoint):
+            with cdp_resource_lease(endpoint, shared_read=True):
+                pass
             with pytest.raises(LockException):
-                with cdp_resource_lease(endpoint, shared_read=True):
-                    pytest.fail('shared access during interaction')
+                with cdp_resource_lease(endpoint):
+                    pytest.fail('exclusive access during interaction')
 
     async def run():
         with ExitStack() as locks:
@@ -254,6 +257,9 @@ def test_public_tab_locks_share_only_reads_and_release_on_cancellation(wait, can
             with pytest.raises(LockException):
                 with cdp_resource_lease(endpoint):
                     pytest.fail('exclusive access during reads')
+            # Another interaction holds the turn, so this one waits, with or without reads beside it.
+            other = locks.enter_context(cdp_resource_lease(endpoint, name='-interaction'))
+            assert other
             task = asyncio.create_task(interact())
             if wait:
                 await asyncio.sleep(0)
@@ -295,3 +301,31 @@ except LockException:
         with cdp_resource_lease('http://127.0.0.1:34876', shared_read=shared):
             child = subprocess.run([sys.executable, '-c', attempt, str(second_shared)], timeout=30)
             assert child.returncode == (0 if shared and second_shared else 17)
+
+
+@pytest.mark.parametrize("own,unplaced,expected", [
+    ([], [("GET", "other")], []),
+    ([], [("GET", None)], []),
+    ([], [("GET", "own")], ["GET"]),
+    ([], [("GET", None), ("POST", None)], ["POST"]),
+    (["GET"], [("POST", "own"), ("POST", "other")], ["GET", "POST"]),
+])
+def test_a_read_of_another_chat_never_proves_how_a_new_tab_was_opened(own, unplaced, expected):
+    """An empty list counts as a form that may have been sent, so the page is not opened again."""
+    from playwright.async_api import Error
+
+    from nullion.plugins.browser_plugin.adaptive_browser import _tab_methods
+
+    tabs = {"own": object(), "other": object()}
+
+    class Request:
+        def __init__(self, method, tab):
+            self.method, self.tab = method, tab
+
+        @property
+        def frame(self):
+            if self.tab is None:
+                raise Error("Frame for this navigation request is not available")
+            return SimpleNamespace(page=tabs[self.tab])
+
+    assert _tab_methods(tabs["own"], {tabs["own"]: own} if own else {}, [Request(*row) for row in unplaced]) == expected

@@ -304,6 +304,31 @@ def recent_public_terms(state):
     return terms
 
 
+def _earlier_open_parts(events, *, known):
+    """What earlier questions of this chain left open, oldest first, until a later answer proves it.
+
+    A follow-up that asks something else can finish without them. They are reference only and require nothing.
+    """
+    from nullion.request_outcomes import unfinished_event_outcomes
+
+    still_open = {}
+    for event in events:
+        if event is None:
+            continue
+        for receipt in event.get('tool_results') or ():
+            output = receipt.get('output') if isinstance(receipt, Mapping) else None
+            record = (output.get('terminal_request_outcomes') or output.get('request_outcomes')
+                      if isinstance(output, Mapping) else None)
+            for row in (record.get('outcomes') or ()) if isinstance(record, Mapping) else ():
+                # A finished answer covers all that its plan required.
+                if isinstance(row, Mapping) and (row.get('status') == 'verified' or (
+                        event.get('response_fulfilled') is True and row.get('required') is True)):
+                    still_open.pop(row.get('id'), None)
+        for row in unfinished_event_outcomes(event):
+            still_open[row['id']] = {'id': row['id'], 'description': row['description'][:400]}
+    return [row for identity, row in still_open.items() if identity not in known][-8:]
+
+
 def selected_request_context(store, turn, workspace_id):
     """A bounded, reset-aware ancestry read only for an explicit continuation.
 
@@ -401,6 +426,10 @@ def selected_request_context(store, turn, workspace_id):
                                                 coverage_scopes=coverage_scopes)
         if obligations:
             result['required_outcomes'] = obligations
+        chain = [row['turn_id'] for row in selected if not row.get('context_only')]
+        if earlier := _earlier_open_parts([indexed.get(identity) for identity in chain],
+                                          known={row['id'] for row in obligations}):
+            result['earlier_open_parts'] = earlier
         if coverage_scopes:
             result['coverage_scopes'] = coverage_scopes
     if disposition in {'continue', 'revise'}:

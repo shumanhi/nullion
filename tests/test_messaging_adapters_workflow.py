@@ -343,8 +343,9 @@ def test_decision_snapshot_and_fallbacks_are_appended(monkeypatch) -> None:
     assert reply.startswith("Base reply")
     assert "Approval pending" in reply
     assert "Builder suggestion" in reply
-    assert "Doctor action pending" in reply
     assert "Reminder set" in reply
+    # The admin's private chat names it in plain words, with a way to close it.
+    assert "Doctor: Something went wrong in Nullion" in reply and "/doctor dismiss doc-new" in reply
 
 
 def test_messaging_turn_graph_uses_channel_chat_enablement(monkeypatch) -> None:

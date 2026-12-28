@@ -73,7 +73,7 @@ def test_inspection_unknown_observation_never_changes_scheduler(tmp_path, monkey
                     'tool_names':['list_crons','toggle_cron'], 'required_tool_names':['toggle_cron'],
                     'scheduler_toggle_enabled':False})
                 if self.phase == 2: return tool('list_crons', {'query':'Alpha'})
-                if self.phase == 3: return tool('toggle_cron', {'id':target.id, 'enabled':False})
+                if self.phase == 3: return tool('toggle_cron', {'id':target.id, 'enabled':False, 'identified_by':'message'})
                 return response('Condition Alpha is paused.')
             if self.phase == 1:
                 return tool('request_tool_scope', {'capabilities':['scheduler_read'],
@@ -128,7 +128,7 @@ def test_inspection_unknown_observation_never_changes_scheduler(tmp_path, monkey
     model.plain = False; model.mutate = True; model.phase = 0
     with TestClient(app) as client:
         changed = client.post('/api/chat', json={'text':'Pausa Condition Alpha.', 'conversation_id':'web:explicit-change'})
-        assert changed.status_code == 200 and changed.json()['text'] == 'Condition Alpha is now turned off.', changed.text
+        assert changed.status_code == 200 and changed.json()['text'].endswith('Condition Alpha is now turned off.'), changed.text
     assert crons.get_cron(target.id).enabled is False
     assert crons.get_cron(target.id).schedule == before['schedule']
     events = runtime.store.list_conversation_events('web:explicit-change')

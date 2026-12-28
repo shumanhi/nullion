@@ -27,6 +27,7 @@ from runtime_sqlite_compat_fixture import (
     LEGACY_TURN_ID,
     create_legacy_runtime_sqlite_db,
 )
+from tests.everything_saved import everything_saved
 from nullion import crons, providers, telegram_entrypoint, updater, webview_app
 from nullion.approvals import create_approval_request
 from nullion.audit import make_audit_record
@@ -63,6 +64,10 @@ def manual_cron_workers(monkeypatch):
         for thread in workers:
             thread.join(timeout=10)
             assert not thread.is_alive(), "Manual cron worker did not finish"
+        # A busy database makes the run records wait for their own writer.
+        from nullion import runtime_receipts
+        with runtime_receipts._drained:
+            assert runtime_receipts._drained.wait_for(lambda: not runtime_receipts._workers, timeout=10)
 
     monkeypatch.setattr(threading.Thread, "start", start)
     yield finish
@@ -1010,7 +1015,7 @@ def test_telegram_recovery_does_not_quarantine_valid_sqlite_checkpoint(tmp_path)
 
     assert checkpoint.exists()
     assert not list(tmp_path.glob("runtime.db.corrupt-*"))
-    loaded = load_runtime_store(checkpoint)
+    loaded = everything_saved(checkpoint)  # A start leaves the history in the database.
     assert [record.action for record in loaded.list_audit_records()] == ["existing.runtime.state"]
 
 
@@ -1028,8 +1033,9 @@ def test_telegram_recovery_restores_good_backup_instead_of_empty_runtime(tmp_pat
     )
 
     assert list(tmp_path.glob("runtime.db.corrupt-*"))
-    assert [record.action for record in runtime.store.list_audit_records()] == ["good.backup.state"]
-    loaded = load_runtime_store(checkpoint)
+    assert [record.action for record in everything_saved(checkpoint).list_audit_records()] == ["good.backup.state"]
+    runtime.checkpoint(force=True)
+    loaded = everything_saved(checkpoint)
     assert [record.action for record in loaded.list_audit_records()] == ["good.backup.state"]
 
 

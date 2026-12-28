@@ -276,3 +276,27 @@ def test_an_unclear_first_notice_counts_for_the_daily_limit(isolated):
     record(db,j,'match',30)
     record(db,j,'failure',60)
     assert tick(db,j,sent,minute=61)==0 and not sent
+
+
+@pytest.mark.parametrize('channel,outcome,minutes,lost',[
+    ('web','arrived',0,False),('web','unclear',0,True),('web','failed',0,False),('web','failed',61,True),
+    ('telegram','failed',61,False),('telegram','unclear',0,True),('','failed',0,True)])
+def test_admin_is_told_when_a_failure_notice_may_not_have_arrived(isolated,channel,outcome,minutes,lost):
+    from nullion.delivery_acknowledgement import UnconfirmedDelivery
+    from nullion.doctor_crons import sync_cron_doctor_action
+    from nullion.doctor_notices import doctor_notice
+    from nullion.runtime import bootstrap_persistent_runtime
+    db=isolated;j=job(delivery_channel=channel,delivery_target=channel and f'{channel}:fixture')
+    runtime=bootstrap_persistent_runtime(db)
+    def send(*args):
+        if outcome=='unclear':raise UnconfirmedDelivery()
+        return outcome=='arrived'
+    for i in range(12):record(db,j,'failure',i)
+    for minute in sorted({30,30+minutes}):
+        dispatch_tracker_updates(db,[j],now=NOW+timedelta(minutes=minute),send=send,
+            resolve_route=lambda j:(j.delivery_channel,j.delivery_target),
+            observe=lambda j,f,n,s:sync_cron_doctor_action(runtime,j,f,n,scope=s))
+    action,=runtime.store.list_doctor_actions()
+    notice=doctor_notice(action,settings=None)
+    assert notice.push is lost and notice.needs_you
+    assert ("couldn't confirm" in notice.happened) is lost

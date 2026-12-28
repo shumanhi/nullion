@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -132,6 +133,24 @@ class ModelClient:
         return {"content": [{"type": "text", "text": self.text}]}
 
 
+QUESTION = "¿Todo sigue funcionando como antes?"
+
+
+def _reply(raw: str, **quotes: str) -> str:
+    """The model's answer, complete as it is asked for: each entry names its use later and the user's words behind it.
+
+    An entry without a quote here points only at a question, so the model made its value up from the state it saw.
+    """
+    data = json.loads(raw)
+    for entry in data["entries"]:
+        entry |= {"applies_to": "later_requests", "source_quote": quotes.get(entry["key"], QUESTION)}
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _parse_turn(raw: str, **quotes: str) -> list[dict[str, object]]:
+    return builder_memory._parse_turn_memory_entries(_reply(raw, **quotes), user_message="\n".join((QUESTION, *quotes.values())))
+
+
 def _entry(index: int, owner: str = "workspace:one") -> UserMemoryEntry:
     when = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=index)
     kind = [UserMemoryKind.FACT, UserMemoryKind.PREFERENCE, UserMemoryKind.ENVIRONMENT_FACT][index % 3]
@@ -223,13 +242,15 @@ def test_turn_memory_parser_rejects_runtime_identifier_state() -> None:
     }
     """
 
-    entries = builder_memory._parse_turn_memory_entries(raw)
+    entries = _parse_turn(raw, correo_previsualizacion_preferencia="Mostrar vista previa del correo y esperar aprobacion explicita antes de enviar.")
 
     assert entries == [
         {
             "key": "correo_previsualizacion_preferencia",
             "value": "Mostrar vista previa del correo y esperar aprobacion explicita antes de enviar.",
             "kind": UserMemoryKind.PREFERENCE,
+            "source": builder_memory.STATED_SOURCE,
+            "quote": "Mostrar vista previa del correo y esperar aprobacion explicita antes de enviar.",
         }
     ]
 
@@ -267,13 +288,15 @@ def test_turn_memory_parser_rejects_operational_schedule_and_runtime_state() -> 
     }
     """
 
-    entries = builder_memory._parse_turn_memory_entries(raw)
+    entries = _parse_turn(raw, preferencia_de_informes="Prefiere informes concisos con enlaces de origen verificables.")
 
     assert entries == [
         {
             "key": "preferencia_de_informes",
             "value": "Prefiere informes concisos con enlaces de origen verificables.",
             "kind": UserMemoryKind.PREFERENCE,
+            "source": builder_memory.STATED_SOURCE,
+            "quote": "Prefiere informes concisos con enlaces de origen verificables.",
         }
     ]
 
@@ -299,13 +322,15 @@ def test_turn_memory_parser_rejects_scheduled_task_delivery_state() -> None:
     }
     """
 
-    entries = builder_memory._parse_turn_memory_entries(raw)
+    entries = _parse_turn(raw, report_style="Prefiere informes concisos con decisiones destacadas.")
 
     assert entries == [
         {
             "key": "report_style",
             "value": "Prefiere informes concisos con decisiones destacadas.",
             "kind": UserMemoryKind.PREFERENCE,
+            "source": builder_memory.STATED_SOURCE,
+            "quote": "Prefiere informes concisos con decisiones destacadas.",
         }
     ]
 
@@ -355,13 +380,15 @@ def test_turn_memory_parser_rejects_operational_metrics_and_account_memory() -> 
     }
     """
 
-    entries = builder_memory._parse_turn_memory_entries(raw)
+    entries = _parse_turn(raw, preferencia_de_resumenes="Prefiere resumenes breves con decisiones destacadas.")
 
     assert entries == [
         {
             "key": "preferencia_de_resumenes",
             "value": "Prefiere resumenes breves con decisiones destacadas.",
             "kind": UserMemoryKind.PREFERENCE,
+            "source": builder_memory.STATED_SOURCE,
+            "quote": "Prefiere resumenes breves con decisiones destacadas.",
         }
     ]
 
@@ -381,13 +408,15 @@ def test_turn_memory_parser_allows_tool_names_in_general_preferences() -> None:
     }
     """
 
-    entries = builder_memory._parse_turn_memory_entries(raw)
+    entries = _parse_turn(raw, github_research_preference="For GitHub research, prefer read-only gh api calls over page scraping when the GitHub CLI is available.")
 
     assert entries == [
         {
             "key": "github_research_preference",
             "value": "For GitHub research, prefer read-only gh api calls over page scraping when the GitHub CLI is available.",
             "kind": UserMemoryKind.PREFERENCE,
+            "source": builder_memory.STATED_SOURCE,
+            "quote": "For GitHub research, prefer read-only gh api calls over page scraping when the GitHub CLI is available.",
         }
     ]
 
@@ -421,13 +450,15 @@ def test_turn_memory_parser_discards_product_observations_but_keeps_style_memory
     }
     """
 
-    entries = builder_memory._parse_turn_memory_entries(raw)
+    entries = _parse_turn(raw, reply_style_emoji_structure="Use more emojis where useful and keep time-sensitive replies well structured.")
 
     assert entries == [
         {
             "key": "reply_style_emoji_structure",
             "value": "Use more emojis where useful and keep time-sensitive replies well structured.",
             "kind": UserMemoryKind.PREFERENCE,
+            "source": builder_memory.STATED_SOURCE,
+            "quote": "Use more emojis where useful and keep time-sensitive replies well structured.",
         }
     ]
 
@@ -447,7 +478,7 @@ def test_turn_memory_parser_keeps_date_like_durable_facts() -> None:
     }
     """
 
-    assert builder_memory._parse_turn_memory_entries(raw)[0]["key"] == "birthday"
+    assert _parse_turn(raw, birthday="Birthday is 19900101.")[0]["key"] == "birthday"
 
 
 def test_memory_prompt_selection_ignores_runtime_identifier_entries() -> None:
@@ -540,7 +571,7 @@ def test_builder_reflection_skip_helper_uses_structured_scheduler_tool_names() -
 def test_explicit_turn_memory_capture_uses_structured_model_output() -> None:
     store = MemoryStore([])
     runtime = Runtime(store)
-    client = ModelClient(
+    client = ModelClient(_reply(
         """
         {
           "entries": [
@@ -553,8 +584,9 @@ def test_explicit_turn_memory_capture_uses_structured_model_output() -> None:
             }
           ]
         }
-        """
-    )
+        """,
+        color_favorito="mi color favorito es verde",
+    ))
 
     result = builder_memory.capture_turn_memory_claims(
         runtime,
@@ -572,7 +604,7 @@ def test_explicit_turn_memory_capture_uses_structured_model_output() -> None:
 def test_explicit_turn_memory_capture_preserves_future_style_preferences() -> None:
     store = MemoryStore([])
     runtime = Runtime(store)
-    client = ModelClient(
+    client = ModelClient(_reply(
         """
         {
           "entries": [
@@ -585,8 +617,9 @@ def test_explicit_turn_memory_capture_preserves_future_style_preferences() -> No
             }
           ]
         }
-        """
-    )
+        """,
+        reply_style_emoji_structure="use more emojis wherever it makes sense",
+    ))
 
     result = builder_memory.capture_turn_memory_claims(
         runtime,
@@ -611,7 +644,7 @@ def test_explicit_turn_memory_prompt_names_style_preferences_as_durable() -> Non
 def test_explicit_turn_memory_capture_rejects_runtime_identifier_output() -> None:
     store = MemoryStore([])
     runtime = Runtime(store)
-    client = ModelClient(
+    client = ModelClient(_reply(
         """
         {
           "entries": [
@@ -623,8 +656,9 @@ def test_explicit_turn_memory_capture_rejects_runtime_identifier_output() -> Non
             }
           ]
         }
-        """
-    )
+        """,
+        cnn_cron_current_id="cnn schedule update",
+    ))
 
     result = builder_memory.capture_turn_memory_claims(
         runtime,
@@ -658,7 +692,7 @@ def test_manage_turn_memory_adds_to_one_workspace_with_structured_model_output()
         updated_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
     store = MemoryStore([other, stale])
-    client = ModelClient(
+    client = ModelClient(_reply(
         """
         {
           "entries": [
@@ -666,14 +700,16 @@ def test_manage_turn_memory_adds_to_one_workspace_with_structured_model_output()
             {"key": "project_repo", "value": "Nullion app work lives in the app repo", "kind": "environment_fact", "content_type": "durable_memory", "confidence": 0.86}
           ]
         }
-        """
-    )
+        """,
+        reply_style="Me gustan las respuestas cortas",
+        project_repo="Nullion app work lives in the app repo",
+    ))
 
     result = builder_memory.manage_turn_memory(
         Runtime(store),
         client,
         owner="workspace:one",
-        user_message="me gusta respuestas cortas",
+        user_message="Me gustan las respuestas cortas. Nullion app work lives in the app repo.",
         assistant_reply="Entendido.",
     )
 
@@ -705,21 +741,22 @@ def test_manage_turn_memory_preserves_every_fact_the_model_omits() -> None:
         updated_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
     store = MemoryStore([existing_preference, stale_fact])
-    client = ModelClient(
+    client = ModelClient(_reply(
         """
         {
           "entries": [
             {"key": "project_repo", "value": "Nullion app work lives in the app repo", "kind": "environment_fact", "content_type": "durable_memory", "confidence": 0.86}
           ]
         }
-        """
-    )
+        """,
+        project_repo="Nullion app work lives in the app repo",
+    ))
 
     result = builder_memory.manage_turn_memory(
         Runtime(store),
         client,
         owner="workspace:one",
-        user_message="workspace context update",
+        user_message="Nullion app work lives in the app repo.",
         assistant_reply="Done.",
     )
 
@@ -734,20 +771,22 @@ def test_manage_turn_memory_preserves_every_fact_the_model_omits() -> None:
 def test_manage_turn_memory_keeps_prompt_bounded_and_drops_low_confidence() -> None:
     entries = [_entry(index, owner="workspace:one") for index in range(30)]
     store = MemoryStore(entries)
-    client = ModelClient(
+    client = ModelClient(_reply(
         """
         {"entries": [
           {"key": "keep", "value": "stable", "kind": "fact", "content_type": "durable_memory", "confidence": 0.9},
           {"key": "drop", "value": "maybe", "kind": "fact", "content_type": "durable_memory", "confidence": 0.2}
         ]}
-        """
-    )
+        """,
+        keep="the plan is stable",
+        drop="maybe we move",
+    ))
 
     result = builder_memory.manage_turn_memory(
         Runtime(store),
         client,
         owner="workspace:one",
-        user_message="x" * 5000,
+        user_message="the plan is stable, maybe we move " + "x" * 5000,
         assistant_reply="y" * 5000,
     )
 
@@ -764,7 +803,7 @@ def test_manage_turn_memory_enforces_configured_memory_buckets(monkeypatch) -> N
     monkeypatch.setenv("NULLION_MEMORY_MID_TERM_LIMIT", "1")
     monkeypatch.setenv("NULLION_MEMORY_SHORT_TERM_LIMIT", "1")
     store = MemoryStore([])
-    client = ModelClient(
+    client = ModelClient(_reply(
         """
         {"entries": [
           {"key": "stable_preference", "value": "pref one", "kind": "preference", "content_type": "durable_memory", "confidence": 0.9},
@@ -774,15 +813,21 @@ def test_manage_turn_memory_enforces_configured_memory_buckets(monkeypatch) -> N
           {"key": "active_detail", "value": "working one", "kind": "fact", "content_type": "durable_memory", "confidence": 0.9},
           {"key": "extra_active_detail", "value": "working two", "kind": "fact", "content_type": "durable_memory", "confidence": 0.9}
         ]}
-        """
-    )
+        """,
+        stable_preference="pref one",
+        extra_preference="pref two",
+        workspace_repo="project one",
+        extra_workspace_repo="project two",
+        active_detail="working one",
+        extra_active_detail="working two",
+    ))
 
     monkeypatch.setattr(builder_memory, "MAX_TURN_FACTS", 6)
     result = builder_memory.manage_turn_memory(
         Runtime(store),
         client,
         owner="workspace:one",
-        user_message="estructurado",
+        user_message="pref one, pref two, project one, project two, working one, working two",
         assistant_reply="listo",
     )
 
@@ -888,14 +933,14 @@ def test_manage_turn_memory_can_auto_cleanup_without_user_prompt(monkeypatch) ->
     monkeypatch.setenv("NULLION_MEMORY_SHORT_TERM_LIMIT", "5")
     monkeypatch.setenv("NULLION_MEMORY_SMART_CLEANUP_ENABLED", "true")
     runtime = Runtime(MemoryStore([cold, hot]))
-    client = ModelClient('{"entries": [{"key": "tone", "value": "Prefers short answers", "kind": "preference",'
-                         ' "content_type": "durable_memory", "confidence": 0.9}]}')
+    client = ModelClient(_reply('{"entries": [{"key": "tone", "value": "Prefers short answers", "kind": "preference",'
+                         ' "content_type": "durable_memory", "confidence": 0.9}]}', tone="I prefer short answers"))
 
     result = builder_memory.manage_turn_memory(
         runtime,
         client,
         owner="workspace:one",
-        user_message="structured runtime turn",
+        user_message="I prefer short answers",
         assistant_reply="done",
     )
 

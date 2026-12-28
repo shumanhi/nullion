@@ -1,11 +1,11 @@
 """Decide whether a place on a captured page belongs to an item on that page.
 
 This is the only owner of that decision. It uses only what the live page marks:
-its table rows, list rows, cards, columns and its one main heading. The text
+its table rows, list rows, cards, columns, links and its one main heading. The text
 alone never answers, because in a plain list the next item's price looks the
 same as this one's. The answers are:
 
-- ``THIS``: a marked row or card holds both the item and the field.
+- ``THIS``: a marked row or card holds both the item and the field, or the page is about this one item.
 - ``ANOTHER``: the field is in a row of the item's own list that names another reported item.
 - ``UNCLEAR``: marks separate the two, or several items share one, without saying whose the field is.
 - ``None``: no mark sets the field apart from the item, such as a date above the whole list.
@@ -41,7 +41,9 @@ def page_marks(text, captured):
         return text_spans(text, rows)
 
     marks = captured.get("marks") or ()
-    subject, words = captured.get("subject"), captured.get("words") or ()
+    subject, words, links = captured.get("subject"), captured.get("words") or (), captured.get("links") or ()
+    subject = tuple(spans([subject[:2], subject[2:]])) if subject else None
+    named = subject and subject[0] and text[slice(*subject[0])].split()
     return {
         "marks": [(*span, *mark[2:]) for mark, span in zip(marks, spans([mark[:2] for mark in marks])) if span],
         "columns": [(head, [cell for cell in spans(cells) if cell]) for head, cells in (
@@ -49,7 +51,11 @@ def page_marks(text, captured):
         "broken": [span for span in spans(captured.get("broken") or ()) if span],
         # Each element with words of its own, and which ones look alike: the same tag, role and classes.
         "words": [(*span, word[2]) for word, span in zip(words, spans([word[:2] for word in words])) if span],
-        "subject": tuple(spans([subject[:2], subject[2:]])) if subject else None,
+        "subject": subject,
+        # Texts that show the main heading once more.
+        "again": [span for span in spans([word[:2] for word in words]) if span and named and text[slice(*span)].split() == named],
+        # Links to other addresses below the heading, each with a number for its address and whether it can be about this item.
+        "links": [(*span, *link[2:]) for link, span in zip(links, spans([link[:2] for link in links])) if span],
     }
 
 
@@ -93,6 +99,34 @@ def _record(page, item, field=None):
     return None, inside
 
 
+def _leads_elsewhere(page, item, field):
+    """Whether a row or card around the field, without the item, is about something else on a page about one item.
+
+    A card with others of its kind beside it, such as a similar product or a room, leads to an address of its own. A time,
+    a size or a line of the address does not. Any other part of the page can hold a whole list, with a link in each row.
+    What stands above them all is about the page.
+    """
+    if any(_holds(link, field) and not link[3] for link in page["links"]):
+        return True
+    marks = page["marks"]
+    for mark in _around(marks, field):
+        links = [link for link in page["links"] if _holds(mark, link)]
+        away = [link for link in links if not link[3]]
+        if _holds(mark, item):
+            return False
+        beside = [other for other in marks if other[2] == mark[2] and other != mark]
+        # Cards with different parts, such as one with a badge, are blocks. Both then have a link of their own.
+        apart = mark[3] == BLOCK and not away and any(
+            _holds(other, link) and link[2] not in {own[2] for own in links} for other in beside for link in page["links"])
+        if links and (beside and mark[3] in (CARD, LIST_ROW, TABLE_ROW) or apart):
+            # The item's own address or map can be such a card too. It shows the item's name and leads nowhere else here.
+            if away or not any(_holds(mark, name) for name in page["again"]):
+                return True
+        elif away:  # The closest one decides. Around it stands a larger part of the page.
+            return len({link[2] for link in away}) < 3 or any(link[0] < field[1] for link in away)
+    return False
+
+
 def _one_place(page, item, field, whole, others):
     """The answer for one place of the item and one place of the field. ``whole`` is all the text cited for the field."""
     marks = page["marks"]
@@ -123,6 +157,12 @@ def _one_place(page, item, field, whole, others):
         head, rest = page["subject"]
         if head[0] == item[0] and head[1] <= item[1] <= rest[1] and _holds((head[0], rest[1]), field) \
                 and all(_holds(whole, mark) for mark in _around(marks, field)):
+            return THIS
+        # A page about one thing can show its price, its stock or its times further down, under headings of their own.
+        # Without any link below the heading, or after another reported item, nothing would show where that other item starts.
+        # A name that is only a part of the heading can have another one beside it.
+        if item == head and head[1] <= field[0] and any(not link[3] for link in page["links"]) and not _leads_elsewhere(page, item, field) \
+                and not any(head[1] <= other[0] < field[1] for other in others):
             return THIS
     return None
 
@@ -160,10 +200,15 @@ def in_list(page, items):
 
 
 def same_item(page, first, second):
-    """Whether two citations name one item: they start together, or one marked row holds both."""
+    """Whether two citations name one item: they start together, one marked row holds both, or one holds only the other's name."""
     for one in first:
         for two in second:
             row = _record(page, one, two)[0]
+            short, long = sorted((one, two), key=lambda place: place[1] - place[0])
+            named = any(start < short[1] and short[0] < end for start, end, _ in page["words"])
+            # A name with several places can also be mentioned in the text of another item.
+            if named and len(first) == len(second) == 1 and _holds(long, short) and not any(_holds(long, name) for name in _alike(page, short)):
+                return True
             if one[0] == two[0] or row and _holds(row, two) and row == _record(page, two, one)[0]:
                 return True
     return False
@@ -179,6 +224,24 @@ def list_start(page, item):
     """Where the first row beside this item's own row starts, or None. The text above it is about the whole list."""
     row = _record(page, item, item)[0]
     return min((mark[0] for mark in page["marks"] if row and mark[2] == row[2]), default=None)
+
+
+def heads_list(page, item, field):
+    """Whether this text stands right above the list of the item, in the part of the page that holds this list.
+
+    Such a line, such as the title of one of two lists, is about every row below it. Another list or another title like it
+    in between shows that this one ended there, also when its own list is empty.
+    """
+    rows = {LIST_ROW, TABLE_ROW}
+    around = _around(page["marks"], item)
+    row = next((mark for mark in around if mark[3] in rows), None)
+    if row is None:
+        return False
+    start = min(mark[0] for mark in page["marks"] if mark[2] == row[2])
+    outer = next((mark for mark in around if mark[2] != row[2] and _holds(mark, row) and mark[0] < start), None)
+    return field[1] <= start and outer is not None and _holds(outer, field) \
+        and not any(mark[3] in {CARD, *rows} and field[1] <= mark[0] and mark[1] <= start for mark in page["marks"]) \
+        and not any(field[1] <= other[0] and other[1] <= start for other in _alike(page, field))
 
 
 def next_row(page, item):

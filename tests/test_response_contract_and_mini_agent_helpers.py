@@ -16922,6 +16922,65 @@ def test_sanitizer_prefers_action_receipt_details_over_stale_listing() -> None:
     )
 
 
+@pytest.mark.parametrize("answer", [
+    "Erinnerung steht für morgen um 9:00 Uhr. Eine gute Frage zum Einstieg: „Was war heute schön?“",
+    "I couldn't set the reminder for 9:00 AM.", "The store opens at 9:00 AM tomorrow.", "Done.", "",
+])
+def test_an_answer_keeps_its_words_and_shows_what_was_saved(answer) -> None:
+    saved = ToolResult("set-1", "set_reminder", "completed", {
+        "text": "call mom", "due_at_local": "2026-12-27T09:00:00-05:00",
+        "action_receipt": {"type": "action_receipt", "action": "scheduled", "object_type": "reminder", "object_id": "r1",
+                           "object_name": "call mom", "summary": "Reminder scheduled: call mom", "details": ["Due at: 27 Dec at 9:00 AM"]}})
+    reply = sanitize_user_visible_reply(user_message="...", reply=answer, tool_results=[saved])
+    if answer:
+        assert reply == f"{answer}\n\nReminder scheduled: call mom · Due at: 27 Dec at 9:00 AM"
+    else:
+        assert reply == "Reminder scheduled: call mom\n\nDetails:\n- Due at: 27 Dec at 9:00 AM"
+
+
+def test_a_new_job_is_confirmed_in_one_line_without_internal_names() -> None:
+    created = ToolResult("job-1", "create_cron", "completed", {"id": "c1", "name": "天気", "action_receipt": {
+        "type": "action_receipt", "action": "created", "object_type": "cron", "object_id": "c1", "object_name": "天気",
+        "summary": "Scheduled job created: '天気'.", "details": ["Schedule: At 6:00 AM.", "Sent to: web.", "Status: disabled."]}})
+    reply = sanitize_user_visible_reply(user_message="...", reply="保存しました。", tool_results=[created])
+    line = "Scheduled job created: '天気' · Schedule: At 6:00 AM · Sent to: web · Status: disabled"
+    assert reply == f"保存しました。\n\n{line}"
+    # A second pass over the finished answer adds nothing.
+    assert sanitize_user_visible_reply(user_message="...", reply=reply, tool_results=[created]) == reply
+    # Its short sentences give way to the full line, so nothing is said twice.
+    created.output["message"] = "Scheduled job created: '天気'. Schedule: At 6:00 AM."
+    for said in (created.output["message"], "Scheduled job created: '天気'."):
+        assert sanitize_user_visible_reply(user_message="...", reply=f"{said} 晴れです。", tool_results=[created]) == f"{line} 晴れです。"
+        assert sanitize_user_visible_reply(user_message="...", reply=said, tool_results=[created]) == line
+
+
+@pytest.mark.parametrize("words, replaced", [
+    ("Reminder scheduled: call mom.", True), ("Reminder scheduled: call mom", True), ("Reminder scheduled: call mom. Listo.", True),
+    ("Reminder scheduled: call mom and dad.", False), ("Reminder scheduled: call mom at 9 tomorrow.", False),
+])
+def test_a_receipt_replaces_only_a_whole_sentence(words, replaced) -> None:
+    from nullion.response_sanitizer import _action_receipt_reply_over_drift
+
+    result = ToolResult("r", "set_reminder", "completed", {"message": "Reminder scheduled: call mom", "action_receipt": {
+        "type": "action_receipt", "action": "scheduled", "object_type": "reminder", "object_id": "t",
+        "object_name": "call mom", "summary": "Reminder scheduled: call mom", "details": ["Due at: 27 Dec at 9:00 AM"]}})
+    reply = _action_receipt_reply_over_drift(words, [result])
+    assert reply.count("Due at: 27 Dec at 9:00 AM") == 1
+    assert reply.count("Reminder scheduled: call mom") == (1 if replaced else 2)
+    assert replaced or reply.startswith(words)
+
+
+def test_a_web_address_keeps_its_path_and_a_home_folder_stays_hidden() -> None:
+    link = "[guide.test](https://guide.test/home/coffee-makers/the-best-machines)"
+    assert sanitize_user_visible_reply(user_message="...", reply=f"Mira {link}.") == f"Mira {link}."
+    home = "/Users/ana/notes/list.txt"
+    for text in (f"Guardado en {home}", "/home/ana/notes/list.txt", f"保存先は{home}", f"已保存到{home}", f"_{home}_", f"-I{home}",
+                 f"/Volumes/Macintosh HD{home}", f"/System/Volumes/Data{home}", f"/mnt/c{home}", "/var/home/ana/list/a.txt",
+                 f"file://{home}", f"file://localhost{home}", f"vscode://file{home}", f"http://localhost:8000{home}",
+                 f"http://127.0.0.1:8000{home}", f"path={home}", f"https://guide.test/open?path={home}", f"{link}{home}", f"\\n{home}"):
+        assert "ana/" not in sanitize_user_visible_reply(user_message="...", reply=text), text
+
+
 def test_sanitizer_prefers_multiple_scheduler_receipts_over_model_tool_drift() -> None:
     reply = sanitize_user_visible_reply(
         user_message="Cancela esos dos.",

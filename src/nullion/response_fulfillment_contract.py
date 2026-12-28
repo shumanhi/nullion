@@ -36,6 +36,7 @@ from nullion.execution_outcome import (
 )
 from nullion.messaging_adapters import delivery_contract_for_turn
 from nullion.task_frames import TaskFrameStatus
+from nullion.tool_repair_contract import readers_stopped_by_sign_in
 from nullion.tools import ToolInvocation, ToolResult, normalize_tool_status
 
 
@@ -424,13 +425,6 @@ def _artifact_media_count(
             or (isinstance(value, str) and value.strip())
         )
     return count
-
-
-def artifact_output_media_count(output: object) -> int:
-    """Return media evidence count reported by a structured tool output."""
-    if not isinstance(output, dict):
-        return 0
-    return _artifact_media_count(output)
 
 
 def _event_artifact_candidate_paths(event: Mapping[str, Any]) -> tuple[str, ...]:
@@ -1900,6 +1894,39 @@ def _terminal_exec_stdout_artifact_paths(output: dict[str, object]) -> list[str]
     return paths
 
 
+def _terminal_paths(command: str, stdout: str) -> tuple[list[str], list[str]]:
+    """Possible paths in a command and in what it printed."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    named = [*words, *(match.group("path") for match in _TERMINAL_STDOUT_ATTACHMENT_PATH_RE.finditer(command))]
+    printed = [*_pathlike_lines_from_text(stdout, allow_bare_filenames=True),
+               *(match.group("path").strip().rstrip(".,;:)]}") for match in _TERMINAL_STDOUT_ATTACHMENT_PATH_RE.finditer(stdout))]
+    return named, printed
+
+
+def terminal_changed_files(command: str, stdout: str, *, cwd: Path | None, started_at: float) -> list[str]:
+    """Attachable files that a command names or printed and that changed while it ran.
+
+    This only tells a new file from an old one. Whether a file may leave the computer is decided elsewhere.
+    """
+    named, printed = _terminal_paths(command, stdout)
+    files: dict[str, None] = {}
+    for value in dict.fromkeys([*named, *printed]):
+        try:
+            path = ((cwd or Path()) / Path(value).expanduser()).resolve()
+            if path.suffix.lower() in VALID_ATTACHMENT_EXTENSIONS and path.is_file():
+                stat = path.stat()
+                if max(stat.st_mtime, stat.st_ctime) >= started_at - 1:
+                    files[str(path)] = None
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if len(files) >= 50:
+            break
+    return list(files)
+
+
 def terminal_local_files(command: str, stdout: str, *, cwd: Path | None, started_at: float) -> list[str]:
     """Files that a command names itself, and files it printed that changed while it ran.
 
@@ -1908,15 +1935,9 @@ def terminal_local_files(command: str, stdout: str, *, cwd: Path | None, started
     """
     from nullion.artifacts import nullion_data_home, path_is_within
 
+    named, printed = _terminal_paths(command, stdout)
     # The data folder and the home folder can be set apart.
     own_data = {Path(root).expanduser().resolve() for root in (nullion_data_home(), os.environ.get("NULLION_HOME")) if root}
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        words = command.split()
-    named = [*words, *(match.group("path") for match in _TERMINAL_STDOUT_ATTACHMENT_PATH_RE.finditer(command))]
-    printed = [*_pathlike_lines_from_text(stdout, allow_bare_filenames=True),
-               *(match.group("path").strip().rstrip(".,;:)]}") for match in _TERMINAL_STDOUT_ATTACHMENT_PATH_RE.finditer(stdout))]
     files: dict[str, None] = {}
     for own, values in ((True, named), (False, printed)):
         for value in dict.fromkeys(values):
@@ -2773,6 +2794,12 @@ def _evaluate_fulfillment(
                 if _artifact_generation_not_started(result for result, _status in normalized_results)
                 else _MISSING_FILE_REPLIES[2]
             )
+        elif (preserve_authored_reply and has_publishable_output and authored_reply and missing_tools
+              and set(missing_tools) <= readers_stopped_by_sign_in(
+                  [result for result, _status in normalized_results], open_goals=1)):
+            # No more tries follow here, the answer already names the sign-in. A fixed sentence about a
+            # failed browser step says less, and not in the language of the answer. The result stays incomplete.
+            return ResponseFulfillmentDecision(False, authored_reply, tuple(missing))
         elif attempted_tool_names:
             response = operation_failure_reply((result for result, _status in normalized_results),
                 required_tool_names=missing_tools)

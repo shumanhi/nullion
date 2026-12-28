@@ -50,6 +50,7 @@ def test_tracking_choice_preserves_only_read_only_research(subject, fact, write,
     scoped = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(), tool_scope_decision=TurnToolScopeDecision(valid=True))
     result, updated = scoped.apply_scope_request(ToolInvocation('scope', 'request_tool_scope', 'web:選択', {
         'tracking_mode': 'clarify', 'capabilities': ['web', 'live_tracking'] if write else ['web'],
+        'tracked_fact_id': 'a',
         'tool_names': ['browser_read_pages'] + (['create_live_tracker'] if write else []),
         'required_outcomes': ([{'id':'a', 'kind':'fact', 'description':subject}] if fact else [])
             + ([{'id':'b', 'kind':'action', 'description':subject, 'required':action}] if action is not None else [])}))
@@ -68,6 +69,29 @@ def test_tracking_choice_preserves_only_read_only_research(subject, fact, write,
                 'tracking_mode': mode, 'capabilities': ['live_tracking'], 'tool_names': [name]}))
             assert attempt.status == 'failed' and attempt.output['executed'] is False
             assert not still.can_invoke_tool(name)
+
+
+@pytest.mark.parametrize('action', [None, 'mutate'])
+@pytest.mark.parametrize('other', [None, 'delete_cron'])
+def test_every_part_that_only_needs_a_read_is_answered_before_the_question(action, other):
+    base = ToolRegistry()
+    for name, effect in [('browser_read_pages', ToolSideEffectClass.READ), ('weather_forecast', ToolSideEffectClass.READ),
+                         ('create_cron', ToolSideEffectClass.WRITE), ('delete_cron', ToolSideEffectClass.WRITE)]:
+        base.register(ToolSpec(name, name, ToolRiskLevel.LOW, effect, False, 2),
+                      lambda inv: pytest.fail('No execution during planning'))
+    scoped = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(), tool_scope_decision=TurnToolScopeDecision(valid=True))
+    result, updated = scoped.apply_scope_request(ToolInvocation('scope', 'request_tool_scope', 'web:選択', {
+        'tracking_mode': 'clarify', 'capabilities': ['web', 'weather', 'scheduler_mutate'], 'scheduler_action': action,
+        'tracked_fact_id': 'a',
+        'tool_names': ['browser_read_pages', 'weather_forecast', 'create_cron', *([other] if other else [])],
+        'required_outcomes': [{'id': 'a', 'kind': 'fact', 'description': '列車'}, {'id': 'b', 'kind': 'action', 'description': '天気'}]}))
+
+    # Another change in the same request still waits for the answer.
+    assert bool(result.output.get('tracking_question_deferred')) == (other is None)
+    assert not updated.can_invoke_tool('create_cron') and not updated.can_invoke_tool('delete_cron')
+    if other is None:
+        assert result.output['deferred_outcome_ids'] == ['b']
+        assert updated.can_invoke_tool('browser_read_pages') and updated.can_invoke_tool('weather_forecast')
 
 
 @given(st.sampled_from(['時間', 'horario', 'résultat']), st.sampled_from(['request', 'answer', 'receipt', 'unchanged']))

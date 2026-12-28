@@ -141,6 +141,38 @@ def test_the_result_is_not_called_complete_while_a_page_of_the_list_is_unchecked
     assert not any(character.isdigit() for text in result["unknowns"] for character in text)
 
 
+def test_an_offered_page_of_the_list_is_decided_on_once():
+    evidence = page_evidence(FIRST, SECOND)
+    evidence.note_shown(evidence.page_state(source_id=1))
+    evidence.retain(report(1, 5, 6))
+    evidence.note_reported()
+    offer = evidence.listings()[-1]
+    earlier = evidence.page_state(source_id=offer["source_id"], rest_of_list=True)
+    evidence.note_offered(earlier)
+    evidence.note_shown(earlier)
+    # The model compares with the page it reported from before it answers.
+    evidence.note_shown(evidence.page_state(source_id=1))
+    assert "next_unread_line" in evidence.listings()[-1]
+    evidence.note_reported()
+    assert not any("next_unread_line" in row for row in evidence.listings())
+
+
+def test_an_offered_page_of_the_list_is_decided_on_once():
+    evidence = page_evidence(FIRST, SECOND)
+    evidence.note_shown(evidence.page_state(source_id=1))
+    evidence.retain(report(1, 5, 6))
+    evidence.note_reported()
+    offer = evidence.listings()[-1]
+    earlier = evidence.page_state(source_id=offer["source_id"], rest_of_list=True)
+    evidence.note_offered(earlier)
+    evidence.note_shown(earlier)
+    # The model compares with the page it reported from before it answers.
+    evidence.note_shown(evidence.page_state(source_id=1))
+    assert "next_unread_line" in evidence.listings()[-1]
+    evidence.note_reported()
+    assert not any("next_unread_line" in row for row in evidence.listings())
+
+
 def test_blank_lines_do_not_use_up_the_view():
     lines = [text for n in range(1, 601) for text in (f"行 {n}", "", " ")]
     evidence = page_evidence(lines)
@@ -201,3 +233,23 @@ def test_an_identical_call_in_one_reply_runs_once_and_is_counted():
     call = {"type": "tool_use", "name": "act", "input": {"target": "plus", "method": "click"}}
     decision = _single_decision({"content": [call, dict(call)]}, "act")
     assert decision["content"][0]["input"]["then"] == [] and decision["repeats_not_run"] == 1
+
+
+def test_the_same_list_before_a_new_order_or_filter_is_not_another_page_of_it():
+    for chosen, offered in ((0, True), (1, False)):
+        evidence = page_evidence(FIRST, SECOND)
+        evidence.pages[0]["choices_made"], evidence.pages[1]["choices_made"] = 0, chosen
+        evidence.note_shown(evidence.page_state(source_id=1))
+        evidence.retain(report(1, 5, 6))
+        evidence.note_reported()
+        assert any(row.get("another_page_of_the_list") for row in evidence.listings()) is offered
+
+
+def test_only_a_choice_and_no_page_number_starts_a_new_list():
+    evidence = page_evidence(FIRST)
+    evidence.pages[0]["pager"] = [{"controls": ["2"], "more": True}]
+    evidence.note_action("2", "click", chooses=True)
+    evidence.note_action("次へ", "click")
+    assert evidence._choices_made == 0
+    evidence.note_action("安い順", "click", chooses=True)
+    assert evidence._choices_made == 1

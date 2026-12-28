@@ -16,6 +16,8 @@ class SkillPackAuthProvider:
     credential_policy: str = "workspace"
     shared_allowed: bool = True
     notes: str = ""
+    # The service's own address, for packs whose service has one address for everybody.
+    base_url: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +208,7 @@ SKILL_PACK_CATALOG: tuple[SkillPackCatalogEntry, ...] = (
                 name="Maton API gateway",
                 credential_policy="admin_decides",
                 notes="Use for a Maton API key and api.maton.ai base URL.",
+                base_url="https://api.maton.ai/",
             ),
         ),
     ),
@@ -373,6 +376,11 @@ def builtin_nullion_skill_pack_ids() -> tuple[str, ...]:
 def default_enabled_skill_pack_ids() -> tuple[str, ...]:
     """Skill packs enabled by default; built-in packs are core runtime knowledge."""
     return builtin_nullion_skill_pack_ids()
+
+
+def catalog_provider_base_url(provider_id: str) -> str:
+    return next((provider.base_url for entry in SKILL_PACK_CATALOG for provider in entry.auth_providers
+                 if provider.provider_id == provider_id), "")
 
 
 def get_skill_pack_catalog_entry(pack_id: str) -> SkillPackCatalogEntry | None:

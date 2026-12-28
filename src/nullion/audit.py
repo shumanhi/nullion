@@ -18,20 +18,6 @@ class AuditRecord:
     details: dict
 
 
-class AuditLog:
-    def __init__(self) -> None:
-        self._records: list[AuditRecord] = []
-
-    def append(self, record: AuditRecord) -> None:
-        self._records.append(record)
-
-    def list_records(self) -> list[AuditRecord]:
-        return list(self._records)
-
-    def filter_by_actor(self, actor: str) -> list[AuditRecord]:
-        return [record for record in self._records if record.actor == actor]
-
-
 def make_audit_record(action: str, actor: str, details: dict | None = None) -> AuditRecord:
     return AuditRecord(
         record_id=uuid4().hex,

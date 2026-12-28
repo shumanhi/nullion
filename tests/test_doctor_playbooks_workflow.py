@@ -208,7 +208,7 @@ def test_doctor_common_remediation_commands_update_expected_statuses(monkeypatch
     cases = {
         "doctor:retry_model_api": ("Retry next request", "next message"),
         "doctor:pause_chat": ("Stop request guidance", "/stop"),
-        "doctor:switch_fallback_model": ("Model switch needed", "fallback provider"),
+        "doctor:switch_fallback_model": ("Model switch needed", "/model with the name of the one you want"),
         "doctor:retry_later": ("Retry later", "quota"),
         "doctor:reconnect_slack": ("Slack action needed", "Slack test message"),
         "doctor:restart_discord_adapter": ("Discord action needed", "Discord test message"),

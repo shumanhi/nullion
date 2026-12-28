@@ -39,8 +39,3 @@ def make_health_alert(
         created_at=datetime.now(timezone.utc),
         details=dict(details) if details is not None else {},
     )
-
-
-def doctor_should_receive(alert: HealthAlert) -> bool:
-    del alert
-    return True

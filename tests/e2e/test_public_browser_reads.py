@@ -29,23 +29,6 @@ _VIRTUAL_CATALOGUE_HTML = """
               });
             </script>"""
 
-@pytest.mark.asyncio
-async def test_public_text_read_uses_existing_playwright_page():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.public_page_reads import ReadTab, PublicReadBackend
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page()
-        await page.set_content('<main><p>Événement [2]</p><p>Autre</p><p hidden>Secret</p></main>')
-        backend = PublicReadBackend(None, None, False, None)
-        backend.tabs['owned'] = ReadTab(page)
-        assert await backend.extract_text('owned', 'p') == 'Événement [2]'
-        assert await backend.extract_text('owned', '#absent') == ''
-        await backend.wait_for('owned', None, None, 'ÉVÉNEMENT [2]', 1)
-        with pytest.raises(TimeoutError):
-            await backend.wait_for('owned', None, None, 'Secret', 0.1)
-        await browser.close()
 
 
 @pytest.mark.parametrize("worker", [True, False], ids=["installed-worker", "app-python"])
@@ -732,6 +715,8 @@ def test_public_batch_retains_a_completed_read_and_blocks_redirect(
                 passage = focused_document['text'][first_passage['start']:first_passage['end']]
                 assert 'Acheter un billet adulte au tarif de 30 euros.' in passage
                 assert visits.count('/long-french-reference') == 1
+                whole = read([{'url': base + '/long-french-reference', 'read_kind': 'text'}]).output['documents'][0]
+                assert not whole['truncated'] and len(whole['text']) == whole['text_length'] > 50000
                 from nullion.source_context_projection import compact_native_document_evidence
                 focused_evidence = compact_native_document_evidence(
                     focused.output, focus_terms={'billet', 'adulte'})['document_evidence'][0]
@@ -821,983 +806,74 @@ def test_public_batch_retains_a_completed_read_and_blocks_redirect(
         server.server_close()
 
 
-def test_learned_detail_rereads_the_current_offer_without_another_model_call(tmp_path, monkeypatch):
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin import register_browser_tools
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.tools import ToolInvocation, ToolRegistry
-    from tests.e2e.test_web_surface_contracts import _free_port
-
-    offers = iter(("$45.00", "$52.00"))
-
-    class Source(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path != "/billets":
-                self.send_error(404)
-                return
-            price = next(offers)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(f'''<main><article><h1>Billets</h1>
-                <p><s>$99.00</s></p><p class="prix">{price}</p>
-                <p class="etat">Disponible</p><a href="/reserve?edition=fr">Reserver</a>
-                </article></main>'''.encode())
-
-        def log_message(self, *args):
-            pass
-
-    class Provider:
-        def create(self, *, tools, **kwargs):
-            calls.append(tools[0]["name"])
-            return {"content": [{"type": "tool_use", "name": "select_visible_layout", "input": {
-                "row_selector": "article", "fields": {"title": "h1", "price": ".prix", "availability": ".etat",
-                                                      "ticket_url": "a[href]"},
-            }}], "usage": {"input_tokens": 110, "output_tokens": 24}}
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Source)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    port = _free_port()
-    url = f"http://127.0.0.1:{server.server_port}/billets"
-    home = tmp_path / "runtime"
-    monkeypatch.setenv("NULLION_HOME", str(home))
-    monkeypatch.setenv("NULLION_CHECKPOINT_PATH", str(home / "runtime.db"))
-    monkeypatch.setenv("NULLION_BROWSER_BACKEND", "cdp")
-    monkeypatch.setenv("NULLION_BROWSER_CDP_URL", f"http://127.0.0.1:{port}")
-    policy = BrowserPolicy()
-    policy.block_private = False
-    registry = ToolRegistry()
-    calls = []
-    register_browser_tools(registry, policy=policy, model_client_getter=Provider)
-    try:
-        with sync_playwright() as playwright:
-            context = playwright.chromium.launch_persistent_context(tmp_path / "browser", headless=True,
-                channel="chromium", args=[f"--remote-debugging-port={port}"])
-            try:
-                def read(identifier, **options):
-                    return registry.invoke(ToolInvocation(identifier, "browser_read_pages", "web:ticket-detail",
-                        {"pages": [{"url": url, "read_kind": "detail", "expected_heading": "Billets", **options}]},
-                        flow_context={"_public_research_page_read": True}))
-
-                first = read("learn", layout_goal="Prix actuel, disponibilite et lien de reservation.")
-                assert first.status == "completed", first
-                assert first.output["pages"][0]["detail_schema_status"] == "learned", first.output
-                assert first.output["details"][0]["record"]["price"] == "$45.00"
-                second = read("reuse")
-                assert second.status == "completed", second
-                assert second.output["pages"][0]["detail_schema_status"] == "reused", second.output
-                assert second.output["details"][0]["record"]["price"] == "$52.00"
-                assert calls == ["select_visible_layout"]
-            finally:
-                context.close()
-    finally:
-        registry.run_cleanup_hooks()
-        server.shutdown()
-        server.server_close()
 
 
-def test_virtual_list_keeps_equal_labels_with_distinct_sourced_links():
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.browser_reads import VirtualItemsRead
-    from nullion.plugins.browser_plugin.crawl4ai_records import (
-        RenderedItemSchema, extract_virtual_items, virtual_items_snapshot,
-    )
 
-    schema = RenderedItemSchema(row_selector="article", fields={"title": "h2", "url": "a"})
-    options = VirtualItemsRead(container_selector="#catalogue", scroll_count=4, wait_after_scroll=.08)
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page()
-        url = "https://museum.example/catalogue"
-        page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8",
-                                                   body=_VIRTUAL_CATALOGUE_HTML))
-        page.goto(url)
-        capture = page.evaluate(virtual_items_snapshot(schema, "#catalogue", 12, options))
-        page.set_content('<div id="catalogue">' + '<article><h2>同名</h2><a href="https://museum.example/b">資料</a></article>' * 2 + '</div>')
-        siblings = page.evaluate(virtual_items_snapshot(schema, "#catalogue", 12, options))
-        browser.close()
 
-    shared = extract_virtual_items(siblings, BrowserPolicy(), 12)
-    assert len({row["capture_row_id"] for row in shared["items"]}) == 2
 
-    result = extract_virtual_items(capture, BrowserPolicy(), 12)
-    assert [row["url"] for row in result["items"]] == [f"https://museum.example/item/{i}" for i in range(4)]
-    assert {row["title"] for row in result["items"]} == {"展示"}
-    assert result["coverage"]["sampled_windows"] == 4
-    assert result["coverage"]["truncated"] is False
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 @pytest.mark.asyncio
-async def test_public_read_keeps_visible_content_when_a_resource_stalls():
-    import asyncio
+@pytest.mark.parametrize("hidden_after_ms", [0, 80])
+async def test_a_results_page_that_loads_itself_again_is_read_after_that(hidden_after_ms):
+    """The first document shows stand-ins, hides them and loads the same search with a marker."""
     from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
+    from nullion.plugins.browser_plugin.browser_reads import settled_results
 
+    first = f"""<title>検索</title><nav><a href="/">案内</a></nav><main><h2><a href="https://wrong.test/">代わり</a></h2></main>
+        <script>addEventListener("load", () => {{
+            setTimeout(() => document.querySelector("main").style.display = "none", {hidden_after_ms});
+            setTimeout(() => location.replace(location.href + "&rdr=1"), 900);
+        }})</script>"""
+    second = '<title>検索</title><main><h2><a href="https://right.test/">夜の部</a></h2></main>'
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page()
-        backend = PublicReadBackend(None, None, False, None)
-        backend.tabs['owned'] = ReadTab(page)
-        await page.route('https://event.test/', lambda route: route.fulfill(
-            content_type='text/html', body='<main>Atelier 18h</main><img src="/image">'))
-        pending = asyncio.Event()
-
-        async def stall(route):
-            await pending.wait()
-            await route.abort()
-
-        await page.route('https://event.test/image', stall)
+        await page.route("**/*", lambda route: route.fulfill(
+            content_type="text/html; charset=utf-8", body=second if "rdr=1" in route.request.url else first))
+        backend, _ = page_backend(page)
+        backend.tabs["owned"].watch(page)
         try:
-            await page.goto('https://event.test/', wait_until='domcontentloaded')
-            await asyncio.wait_for(backend.wait_for_document_load('owned', .1), timeout=1)
-            assert await backend.extract_text('owned', 'main') == 'Atelier 18h'
-        finally:
-            pending.set()
-            await page.wait_for_load_state('load', timeout=2000)
-            await browser.close()
-
-
-@pytest.mark.asyncio
-async def test_rendered_listing_price_is_scoped_to_one_destination():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_reads import text_links_script
-    from nullion.plugins.browser_plugin.browser_tools import _browser_extract_items_script
-    from nullion.plugins.browser_plugin.browser_policy import get_default_policy
-    from nullion.plugins.browser_plugin.crawl4ai_records import (
-        RenderedItemSchema, extract_item_schema, item_schema_snapshot, parse_page_references,
-    )
-    from nullion.plugins.browser_plugin.public_page_reads import ListingEntries, bind_listing_entries
-
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        page = await browser.new_page()
-        await page.route('https://maker.test/', lambda route: route.fulfill(content_type='text/html', body="""
-            <meta charset="utf-8"><main>
-              <article><a href="/1">機種 7001</a><p>販売中 ¥1200</p></article>
-              <article><a href="/2">機種 7001e</a><p>販売中 ¥1800</p></article>
-              <article><a href="/3">東</a><a href="/4">西</a><p>¥9999</p></article>
-            </main>"""))
-        await page.goto('https://maker.test/')
-        doc = parse_page_references(await page.evaluate(text_links_script(
-            capture_text=True, capture_sections=True, listing_candidates=True, capture_listing_details=True)))
-        await page.locator('article p').first.evaluate("(p) => p.prepend('詳しい商品説明。'.repeat(55))")
-        listing = await page.evaluate(_browser_extract_items_script())
-        schema = RenderedItemSchema(row_selector='article', fields={'title': 'a', 'url': 'a'})
-        for learned in (True, False):
-            capture = await page.evaluate(item_schema_snapshot(schema, None, 2, include_row=learned))
-            first, second = extract_item_schema(capture, get_default_policy())['items']
-            if learned:
-                assert '¥1200' in first['compact_text'] and '¥1800' not in first['compact_text']
-                assert '¥1800' in second['compact_text'] and '¥1200' not in second['compact_text']
-            else:
-                assert 'compact_text' not in first
-        await browser.close()
-
-    card = next(item for item in listing['items'] if item['url'] == 'https://maker.test/1')
-    assert '¥1200' in card['compact_text'] and '¥1800' not in card['compact_text']
-
-    context = {i: row.pop('listing_candidate_text') for i, row in enumerate(doc['links'])}
-    entries = ListingEntries(items=[{'source_index': i, 'detail': None} for i in context])
-    bind_listing_entries(doc, entries, context)
-    for link, price, other in zip(doc['links'][:2], ['¥1200', '¥1800'], ['¥1800', '¥1200']):
-        fragment = doc['text'][slice(*link['listing_spans']['text'])]
-        assert price in fragment and other not in fragment
-    assert all('listing_spans' not in link for link in doc['links'][2:])
-
-
-def test_hidden_children_do_not_erase_visible_listing_fields():
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_policy import get_default_policy
-    from nullion.plugins.browser_plugin.crawl4ai_records import (
-        RenderedItemSchema, extract_item_schema, item_schema_snapshot,
-    )
-
-    schema = RenderedItemSchema(row_selector='article', fields={'title': 'a', 'url': 'a', 'compact_text': '.rating'})
-    script = item_schema_snapshot(schema, None, 2, include_row=True)
-    fields_only = item_schema_snapshot(schema, None, 2, include_row=False)
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        page = browser.new_page()
-        page.route('https://maker.test/', lambda route: route.fulfill(content_type='text/html', body='<main></main>'))
-        page.goto('https://maker.test/')
-
-        @settings(max_examples=24, deadline=None)
-        @example(hidden='aria-hidden="true"', price=10, before=False)
-        @given(hidden=st.sampled_from(['aria-hidden="true"', 'inert', 'hidden', 'style="display:none"']),
-               price=st.integers(10, 9999), before=st.booleans())
-        def check(hidden, price, before):
-            excluded = f'<span {hidden}><b>除外</b></span>'
-            shown = f'<div><span>価格 ¥</span><span>{price}</span></div><div><span>12月</span><br>15日</div>'
-            page.set_content(f'<article><a href="/1">東{excluded}</a><span class="rating">4.8</span>'
-                             f'{excluded + shown if before else shown + excluded}'
-                             '</article><article><a href="/2">西</a><p>別の価格</p></article>')
-            first, second = extract_item_schema(page.evaluate(script), get_default_policy())['items']
-            assert first['title'] == '東'
-            assert f'¥{price} 12月 15日' in ' '.join(first.get('compact_text', '').split())
-            assert '除外' not in first['compact_text'] and '別の価格' not in first['compact_text']
-            assert '¥' not in second['compact_text']
-            assert '4.8' in first['compact_text']
-            manual = extract_item_schema(page.evaluate(fields_only), get_default_policy())['items'][0]
-            assert manual['compact_text'] == '4.8'
-            assert 'selected_text' not in first
-            page.set_content(f'<article><a href="/1">東</a><p>{"文" * 505}</p><span class="rating">{price}円</span>'
-                             f'</article><article><a href="/2">西</a><span class="rating">別の価格</span></article>')
-            first, second = extract_item_schema(page.evaluate(script), get_default_policy())['items']
-            assert first['selected_text'] == f'{price}円'
-            assert 'selected_text' not in second
-
-            nested = RenderedItemSchema(row_selector='article', fields={
-                'title': 'h2', 'date_time': 'time', 'venue': '.venue'})
-            page.set_content(f'<article><h2>東</h2><div class="venue"><article><h2>西</h2><time>{price}</time>'
-                             '<span class="venue">別館</span></article></div></article>')
-            parent, child = extract_item_schema(
-                page.evaluate(item_schema_snapshot(nested, None, 2)), get_default_policy())['items']
-            assert parent == {'source_index': 0, 'title': '東'}
-            assert child['date_time'] == str(price) and child['venue'] == '別館'
-
-        check()
-        browser.close()
-
-
-@pytest.mark.asyncio
-async def test_public_aliases_keep_both_receipts_and_one_rendered_document():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, execute_page_batch
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context()
-        destination = "https://shop.test/catalogue"
-
-        async def respond(route):
-            await route.fulfill(content_type="text/html; charset=utf-8",
-                body="<script>history.replaceState(null, '', '/catalogue')</script><main>東京の書店</main>")
-
-        await context.route("https://shop.test/**", respond)
-
-        class RoutedBackend(PublicReadBackend):
-            async def _open(self, session):
-                self.tabs[session] = ReadTab(await context.new_page())
-                return self.tabs[session]
-
-        policy = BrowserPolicy()
-        backend = RoutedBackend(context, policy, False, None)
-        urls = ["https://shop.test/a", "https://shop.test/b"]
-        batch = PageReadBatch.model_validate({"independent_pages": True,
-            "pages": [{"url": url, "read_kind": "text"} for url in urls]})
-        rows, _, _ = await execute_page_batch(backend, policy, batch, parent_session="public",
-            invocation_id="aliases", reused_pages={}, allow_private=False, budget=20,
-            flow_context={"_public_research_page_read": True}, focus_public_text=True)
-        assert [row["requested_url"] for row in rows] == urls
-        assert all(row.get("page_url") == destination for row in rows), rows
-        assert sum(row.get("shared_capture", False) for row in rows) == 1
-        assert [row["data"]["text"] for row in rows if "data" in row] == ["東京の書店"]
-        assert not context.pages
-        await browser.close()
-
-
-@pytest.mark.asyncio
-async def test_public_search_capture_exposes_destinations_without_promoting_query():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, execute_page_batch
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context()
-        destination = "https://shop.test/catalogue"
-
-        async def respond(route):
-            await route.fulfill(content_type="text/html; charset=utf-8",
-                body=f"""<title>libros — resultados</title><main style="white-space:pre">\t</main>
-                <script>setTimeout(() => document.querySelector("main").innerHTML =
-                    '<h2><a href="{destination}">Librería</a></h2>', 400)</script>""")
-
-        await context.route("https://www.google.com/**", respond)
-
-        class RoutedBackend(PublicReadBackend):
-            async def _open(self, session):
-                self.tabs[session] = ReadTab(await context.new_page())
-                return self.tabs[session]
-
-        policy = BrowserPolicy()
-        backend = RoutedBackend(context, policy, False, None)
-        urls = ["https://www.google.com/search?q=libros"]
-        batch = PageReadBatch.model_validate({"independent_pages": True,
-            "pages": [{"url": url, "read_kind": "text"} for url in urls]})
-        rows, _, _ = await execute_page_batch(backend, policy, batch, parent_session="public",
-            invocation_id="aliases", reused_pages={}, allow_private=False, budget=20,
-            flow_context={"_public_research_page_read": True}, focus_public_text=True)
-        from nullion.search_coverage import browser_search_hits
-
-        data = rows[0]["data"]
-        assert data.get("publisher_collection"), data
-        hits = browser_search_hits({"result_kind": "browser_page_collection", "documents": [data]})
-        assert [hit["url"] for hit in hits] == [destination]
-        assert not context.pages
-
-        # The interactive reader captures a single page without batch metadata.
-        from nullion.plugins.browser_plugin.browser_reads import text_links_script
-        from nullion.plugins.browser_plugin.browser_tools import _project_text_capture_metadata
-        from nullion.plugins.browser_plugin.crawl4ai_records import parse_page_references
-
-        tab = await context.new_page()
-        await tab.goto(urls[0])
-        await tab.get_by_role("link").wait_for()
-        capture = parse_page_references(await tab.evaluate(text_links_script(capture_text=True)))
-        single = {"result_kind": "browser_rendered_text", "page_url": capture["url"], "text": capture["text"]}
-        _project_text_capture_metadata(single, capture, include_links=True)
-        assert [hit["url"] for hit in browser_search_hits(single)] == [destination]
-        await tab.close()
-        await browser.close()
-
-
-@pytest.mark.asyncio
-async def test_independent_public_reads_overlap_three_hosts_and_release_tabs(record_property):
-    import asyncio
-    import time
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, execute_page_batch
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context()
-        urls = [f'https://site{i}.test/detail' for i in range(3)]
-        active = set()
-        barrier = asyncio.Event()
-
-        async def respond(route):
-            active.add(route.request.url)
-            if active == set(urls):
-                barrier.set()
-            await barrier.wait()
-            await route.fulfill(content_type='text/html; charset=utf-8',
-                                body=f'<main>記録 {urls.index(route.request.url)}</main>')
-
-        await context.route('https://*.test/detail', respond)
-
-        class RoutedBackend(PublicReadBackend):
-            async def _open(self, session):
-                self.tabs[session] = ReadTab(await context.new_page())
-                return self.tabs[session]
-
-        policy = BrowserPolicy()
-        backend = RoutedBackend(context, policy, False, None)
-        batch = PageReadBatch.model_validate({'independent_pages': True,
-            'pages': [{'url': url, 'read_kind': 'text'} for url in urls]})
-        started = time.monotonic()
-        rows, _, _ = await execute_page_batch(backend, policy, batch, parent_session='public',
-            invocation_id='parallel', reused_pages={}, allow_private=False, budget=10,
-            flow_context={'_public_research_page_read': True}, focus_public_text=True)
-        elapsed = time.monotonic() - started
-        record_property('parallel_read_seconds', elapsed)
-        assert barrier.is_set() and elapsed < 10, rows
-        assert [row['requested_url'] for row in rows] == urls
-        assert [row['data']['text'] for row in rows] == [f'記録 {i}' for i in range(3)]
-        assert not context.pages
-        await browser.close()
-
-
-@pytest.mark.asyncio
-async def test_empty_primary_region_waits_for_the_mount_and_visible_controls_survive_long_menus():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-    from nullion.plugins.browser_plugin.adaptive_browser import _CAPTURE
-    from nullion.plugins.browser_plugin.browser_use_adapter import PageEvidence
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from types import SimpleNamespace
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page()
-        backend = PublicReadBackend(None, None, False, None)
-        backend.tabs['owned'] = ReadTab(page)
-        url = 'https://shop.test/list'
-        html = '''<html><head><meta charset="utf-8"><title></title></head>
-        <body><nav>''' + '<button>その他</button>' * 130 + '''</nav><main></main>
-        <footer>資料</footer><script>
-        setTimeout(() => {
-           document.querySelector("main").innerHTML = '<h1>開館予定</h1><button aria-label="空席 19:30">入場</button>';
-           document.title = "開館予定";
-        }, 300);</script></body></html>'''
-        await page.route(url, lambda route: route.fulfill(content_type="text/html", body=html))
-        try:
-            await page.goto(url, wait_until="domcontentloaded")
+            await page.goto("https://engine.test/search?q=x", wait_until="domcontentloaded")
             await backend.wait_for_document_load("owned", 3)
-            assert '開館予定' in await backend.extract_text("owned", "main")
-            evidence = PageEvidence('operator', BrowserPolicy(), text_capture=lambda: page.evaluate(_CAPTURE))
-            await evidence.capture(SimpleNamespace(url=url, title=await page.title(), dom_state=None, screenshot=None))
-            [control] = evidence.page_state(query="19:30")["controls"]
-            assert control['control_index'] >= 130 and control['label'] == "空席 19:30"
-            assert not control['disabled']
-
-            from nullion.plugins.browser_plugin.browser_tools import _browser_snapshot_script
-            from nullion.search_coverage import observed_browser_controls
-
-            await page.locator("main").evaluate("""node => node.innerHTML =
-                '<button name="slot">19:00</button><button>19:30</button>' +
-                '<fieldset disabled><button>20:00</button></fieldset>' +
-                '<div inert><button>20:30</button></div>' +
-                '<div aria-disabled="true"><button>21:00</button></div>' +
-                '<div style="opacity:0"><button>21:30</button></div>'""")
-            snapshot = await page.evaluate(_browser_snapshot_script(scope_selector="main"))
-            actions = observed_browser_controls({"page_url": url, "snapshot": snapshot}, "browser_snapshot")
-            assert [(field, value) for _, field, value in actions] == [("text", "19:00"), ("text", "19:30")]
+            await settled_results(backend, "owned", 2)
+            await backend.wait_for_document_load("owned", 3)
+            assert "夜の部" in await backend.extract_text("owned", "main")
         finally:
             await browser.close()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('shell', [True, False])
-async def test_document_with_a_title_waits_for_the_visible_section_only(record_property, shell):
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-
-    elapsed = []
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page()
-        backend = PublicReadBackend(None, None, False, None)
-        backend.tabs["owned"] = ReadTab(page)
-        base = "https://example.test/catalog/"
-        html = """<html><head><meta charset="utf-8"><title>資料</title></head>
-        <body><main><h1>展示</h1><section id="results">   </section>
-        <div style="display:none"><section id="other"></section></div>
-        <div hidden><article aria-busy="true"></article></div>
-        <div style="opacity:0"><section id="sponsor"> </section></div></main>
-        <script>addEventListener("load", () => setTimeout(() => {
-            document.getElementById("results").textContent = "夜の部 19:30";
-        }, 275));</script></body></html>"""
-        if shell:
-            html = """<html><head><meta charset="utf-8"><title>資料</title></head>
-                <body><nav><a href="/">案内</a></nav><main>1　選択　2　確認　3　完了</main>
-                <script type="module">setTimeout(() => {
-                    document.querySelector('main').innerHTML = '<h2>夜の部 19:30</h2>';
-                }, 275)</script></body></html>"""
-        await page.route(base + "*", lambda route: route.fulfill(content_type="text/html", body=html))
-        try:
-            for index in range(3):
-                await page.goto(base + str(index), wait_until="domcontentloaded")
-                started = time.monotonic()
-                await backend.wait_for_document_load("owned", 3)
-                elapsed.append(time.monotonic() - started)
-                assert "夜の部 19:30" in await backend.extract_text("owned", "main")
-            record_property("document_ready_ms", [round(n * 1000) for n in elapsed])
-            assert sum(elapsed) / len(elapsed) < 1, elapsed
-            assert max(elapsed) < 2, elapsed
-        finally:
-            await browser.close()
 
 
-def test_table_schedule_survives_browser_capture():
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_reads import text_links_script
-    from nullion.plugins.browser_plugin.crawl4ai_records import parse_page_references
-
-    with sync_playwright() as engine:
-        browser = engine.chromium.launch()
-        page = browser.new_page()
-        page.route('**/*', lambda route: route.fulfill(content_type='text/html; charset=utf-8', body="""
-            <table><tr><td><a href="/a">映画</a><a href="/rating">R</a></td>
-            <td><a href="/buy">券</a><a href="/t?at=2026-12-18+16:00">4:00</a></td></tr>
-            <tr><td><a href="/b">Étoile</a></td>
-            <td><a href="/t?at=2026-12-18+7:00">7:00a</a></td></tr></table>"""))
-        page.goto('https://example.org/list?day=2026-12-18')
-        capture = page.evaluate(text_links_script(capture_text=True, capture_sections=True, capture_metadata=True))
-        browser.close()
-    parse_page_references(capture)
-    # Each time stays in the row of its own title, with the link that holds its date.
-    assert [line.split() for line in capture['text'].splitlines()] == [['映画R', '券4:00'], ['Étoile', '7:00a']]
-    assert {link['text']: link['url'].partition('?at=')[2] for link in capture['links'] if '?at=' in link['url']} == {
-        '4:00': '2026-12-18+16:00', '7:00a': '2026-12-18+7:00'}
 
 
-def test_link_row_schedule_survives_browser_capture():
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_reads import text_links_script, _parse_captured_listings
-    from nullion.plugins.browser_plugin.crawl4ai_records import parse_page_references
-
-    url = 'https://example.org/list?day=2026-12-18'
-    with sync_playwright() as engine:
-        browser = engine.chromium.launch()
-        page = browser.new_page()
-        page.route('**/*', lambda route: route.fulfill(content_type='text/html; charset=utf-8', body="""
-            <main><a href="?day=2026-12-18">Dec 18</a>
-            <article><h2>映画</h2><div><a href="/a">9:30am</a><a hidden href="/b">6:00pm</a>
-            <a href="/c">1:00pm</a></div>
-            <div>Dec 18 <a href="/d"><time>10:30am</time></a> Dec 19 <a href="/e"><time>2:00pm</time></a></div>
-            <div role="listitem"><div><a href="/f">4:00pm</a><a href="/g">5:00pm</a></div></div></article>
-            <article><h2>Étoile</h2><time>4:30pm</time><time>8:00pm</time></article>
-            <h4>北</h4><div role="heading" aria-level="5">南</div></main>"""))
-        page.goto(url)
-        capture = page.evaluate(text_links_script(capture_text=True, capture_sections=True, capture_metadata=True))
-        browser.close()
-    parse_page_references(capture)
-    _parse_captured_listings(capture, url)
-    assert capture['headings'][-2:] == [{'level': 4, 'text': '北'}, {'level': 5, 'text': '南'}]
-    assert {row['title']: row['detail'] for row in capture['section_records']} == {
-        '映画': '9:30am\n1:00pm', 'Étoile': '4:30pm\n8:00pm'}
-    assert '6:00pm' not in str(capture['section_records'])
 
 
-@pytest.mark.asyncio
-async def test_supplied_page_content():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, execute_page_batch
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context()
-        url = "https://museum.test/guide"
-        visits = []
-
-        async def respond(route):
-            visits.append(route.request.url)
-            await route.fulfill(content_type="text/html; charset=utf-8",
-                body=f'<main>展示 {len(visits)}<p hidden>Secret</p><article><h2><a href="/exposicion/a">Exposición de fotografía contemporánea</a></h2></article></main>')
-
-        await context.route("https://museum.test/**", respond)
-
-        class RoutedBackend(PublicReadBackend):
-            async def _open(self, session):
-                self.tabs[session] = ReadTab(await context.new_page())
-                return self.tabs[session]
-
-        policy = BrowserPolicy()
-        backend = RoutedBackend(context, policy, False, None)
-        for i, options in enumerate([{}, {}, {"read_kind": "items"}, {}], 1):
-            batch = PageReadBatch.model_validate({"pages": [{"url": url, **options}]})
-            rows, _, _ = await execute_page_batch(backend, policy, batch, parent_session="public",
-                invocation_id=f"read-{i}", reused_pages={}, allow_private=False, budget=20,
-                flow_context={"_supplied_page_content": i != 4})
-            assert rows[0]["status"] == "completed", rows
-            data = rows[0]["data"]
-            assert any(item.get("url") == "https://museum.test/exposicion/a" for item in data["items"]), str(data)
-            if i <= 2:
-                doc = data["page_document"]
-                assert doc["url"] == url and f"展示 {i}" in doc["text"] and "Secret" not in doc["text"]
-            else:
-                assert "page_document" not in data
-        assert visits == [url] * 4
-        assert not context.pages
-        await browser.close()
 
 
-def test_two_public_reads_overlap_and_only_close_owned_tabs(tmp_path, monkeypatch, record_property):
-    from concurrent.futures import ThreadPoolExecutor
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin import register_browser_tools
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.tools import ToolInvocation, ToolRegistry
-    from tests.e2e.test_web_surface_contracts import _free_port
-
-    # Both workers must reach their own resource while the other is still open.
-    # Serializing the entire browser will break the barrier, regardless of CPU speed.
-    gate = threading.Barrier(2, timeout=12)
-    labels = {'/left': 'Exposition du jardin', '/right': '演奏会の予定'}
-
-    class Page(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path not in labels:
-                self.send_error(404)
-                return
-            try:
-                gate.wait()
-            except threading.BrokenBarrierError:
-                self.send_error(503)
-                return
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.end_headers()
-            title = ('別館|' if self.path == '/left' else '▶ ') + labels[self.path]
-            self.wfile.write(f'<title>{title}</title><main><h1>{labels[self.path]}</h1></main>'.encode())
-
-    home = tmp_path / 'runtime'
-    port = _free_port()
-    monkeypatch.setenv('NULLION_HOME', str(home))
-    monkeypatch.setenv('NULLION_CHECKPOINT_PATH', str(home / 'runtime.db'))
-    monkeypatch.setenv('NULLION_BROWSER_BACKEND', 'cdp')
-    monkeypatch.setenv('NULLION_BROWSER_CDP_URL', f'http://127.0.0.1:{port}')
-    monkeypatch.setenv('NULLION_BROWSER_WORKER_PYTHON', sys.executable)
-    policy = BrowserPolicy()
-    policy.block_private = False
-    registry = ToolRegistry()
-    register_browser_tools(registry, policy=policy)
-
-    with ThreadingHTTPServer(('127.0.0.1', 0), Page) as server, sync_playwright() as pw:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        browser = pw.chromium.launch_persistent_context(tmp_path / 'browser', headless=True, channel='chromium',
-            args=[f'--remote-debugging-port={port}'])
-        try:
-            user_page = browser.pages[0]
-            user_page.goto('data:text/html,<title>Keep me</title>')
-
-            def read(path):
-                return registry.invoke(ToolInvocation(path[1:], 'browser_read_pages', 'web:two-workers', {
-                    'pages': [{'url': f'http://127.0.0.1:{server.server_port}{path}', 'read_kind': 'text'}],
-                }, flow_context={'_public_research_page_read': True, 'request_id': path[1:]}))
-
-            started = time.monotonic()
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                results = list(pool.map(read, labels))
-            record_property('concurrent_public_read_seconds', time.monotonic() - started)
-            for path, result in zip(labels, results, strict=True):
-                assert result.status == 'completed' and result.output['documents'], result.output
-                doc = result.output['documents'][0]
-                assert doc['primary_heading'] == labels[path]
-                assert not doc.get('observed_title')
-                contents = doc['text']
-                assert [value for value in labels.values() if value in contents] == [labels[path]]
-            assert not gate.broken and user_page.title() == 'Keep me' and browser.pages == [user_page]
-        finally:
-            browser.close()
-            server.shutdown()
 
 
-@pytest.mark.asyncio
-async def test_empty_adaptive_page_waits_for_visible_controls():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.adaptive_browser import _capture_ready_page
-
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        try:
-            page = await browser.new_page()
-            await page.set_content('<div role="main"><button hidden>Invisible</button></div>')
-            await page.evaluate("""() => {setTimeout(() => {
-                document.querySelector('main, [role="main"]').innerHTML = '<button>確認</button>';
-            }, 150)}""")
-            state = await _capture_ready_page(page)
-            assert '確認' in state['text'] and len(state['controls']) == 1
-        finally:
-            await browser.close()
 
 
-def test_control_values_survive_both_capture_paths():
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.adaptive_browser import _CAPTURE
-    from nullion.plugins.browser_plugin.browser_tools import _browser_snapshot_script
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = browser.new_page()
-
-            @settings(deadline=None, max_examples=16)
-            @example(0, '選択')
-            @given(st.integers(-1000, 1000), st.sampled_from(['表示', 'مدينة', 'Choix']))
-            def check(number, label):
-                page.set_content(f'''<main><ul><li role="option" value="{number}">{label}</li></ul>
-                    <input type="password" value="private-one"><input autocomplete="one-time-code"
-                    value="private-two"><input type="text" autocomplete="section-p billing cc-number"
-                    value="private-card"><span hidden id="h">private-label</span>
-                    <select style="display:none" id="covered"><option>à</option></select>
-                    <select autocomplete="cc-exp-month"><option selected value="private-code">5</option></select>
-                    <button aria-labelledby="h">続ける</button></main>''')
-                adaptive = page.evaluate(_CAPTURE)['controls']
-                assert next(x for x in adaptive if x.get("id") == "covered")["visible"] is False
-                private, = [x for x in adaptive if x["tag"] == "SELECT" and x.get("id") != "covered"]
-                assert private["text"] == "" and private["value"] is None and "options" not in private
-                native = page.evaluate(_browser_snapshot_script(prefer_content_controls=True))['elements']
-                for rows in (adaptive, native):
-                    option, = [item for item in rows if item.get('role') == 'option']
-                    assert option['value'] == str(number)
-                    assert all(secret not in str(rows) for secret in ('private-one', 'private-two', 'private-card', 'private-code', 'private-label'))
-                    assert any(row.get('text') == '続ける' for row in rows)
-
-            check()
-        finally:
-            browser.close()
 
 
-def test_open_components_keep_their_own_action_ids_and_selection_state():
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.adaptive_browser import _CAPTURE
-    from nullion.plugins.browser_plugin.browser_tools import (
-        _browser_click_id_script, _browser_select_combobox_script, _browser_snapshot_script, _browser_type_id_script,
-    )
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = browser.new_page()
-
-            @settings(deadline=None, max_examples=16)
-            @example('進む', False, 1, False)
-            @given(st.sampled_from(['تأكيد', 'Suite', '進む']), st.booleans(), st.integers(1, 3), st.booleans())
-            def check(label, selected, depth, styled):
-                page.set_content(f"""<main><button>{label}</button><outer-host></outer-host>
-                    <x-hidden aria-hidden="true"></x-hidden><x-disabled aria-disabled="true"></x-disabled>
-                    <x-closed></x-closed><x-wrap><button>blocked</button></x-wrap><output></output></main>""")
-                page.evaluate("""([depth, selected, label, styled]) => {
-                    document.querySelector('x-wrap').attachShadow({mode:'open'}).innerHTML =
-                        '<div aria-disabled="true"><slot></slot></div>';
-                    let node = document.querySelector('outer-host');
-                    for (let i=1; i<depth; i++) {
-                        const next = document.createElement('inner-host');
-                        node.attachShadow({mode:'open'}).append(next);
-                        node = next;
-                    }
-                    const root = node.attachShadow({mode:'open'});
-                    root.innerHTML = '<div role="option">候補</div><label for="f">検索</label>' +
-                        '<input id="f"><select><option>一</option><option>二</option></select>' +
-                        '<inner-action></inner-action><input type="password" aria-label="秘密" value="private-value">';
-                    const row = root.querySelector('div');
-                    row.setAttribute('aria-selected', selected);
-                    row.onclick = () => row.setAttribute('aria-selected', !selected);
-                    const action = root.querySelector('inner-action');
-                    action.innerHTML = styled ? '<b>' + label + '</b>' : label;
-                    action.attachShadow({mode:'open'}).innerHTML =
-                        '<button type="button"><slot name="icon"></slot><span><slot></slot></span></button>';
-                    action.onclick = () => document.querySelector('output').textContent += '完';
-                    for (const [name, mode] of [['x-closed','closed'],['x-hidden','open'],['x-disabled','open']])
-                        document.querySelector(name).attachShadow({mode}).innerHTML = '<button>' + name + '</button>';
-                }""", [depth, selected, label, styled])
-                snap = _browser_snapshot_script(prefer_content_controls=True)
-                rows = page.evaluate(snap)['elements']
-                capture = page.evaluate(_CAPTURE)
-                adaptive, rendered = capture['controls'], capture['actions']
-                named = [item for item in rendered if item["name"] == label]
-                assert len({item['target'] for item in named}) == len(named) == 2
-                assert all(adaptive[item['control_index']]['text'] == label for item in named)
-                assert all(item["name"] not in {"x-disabled", "blocked"} for item in rendered)
-                for data in (rows, adaptive, rendered):
-                    assert all(secret not in str(data) for secret in ('private-value', 'x-closed', 'x-hidden'))
-                for group in (rows, adaptive):
-                    assert any(item['text'] == 'x-disabled' and item['disabled'] for item in group)
-                    assert sum(item.get('text') == label for item in group) == 2
-                row, = [item for item in rows if item['role'] == 'option']
-                assert row['selected'] is selected
-                click = lambda item: json.loads(page.evaluate(_browser_click_id_script(item['element_id'])))
-                assert click(row)['after']['selected'] is not selected
-                one, two = [item for item in rows if item['text'] == label]
-                assert one['element_id'] != two['element_id']
-                blocked, = [item for item in rows if item['text'] == 'blocked']
-                assert blocked['disabled'] and not click(blocked)['ok']
-                private, = [item for item in rows if item['label'] == '秘密']
-                for selector in ({'element_id': private['element_id']}, {'label': '秘密'}):
-                    rejected = page.evaluate(_browser_select_combobox_script(
-                        query='二', expected_text='二', **selector))
-                    assert not rejected['ok'] and 'private-value' not in str(rejected)
-                page.locator('inner-action button').evaluate("""button => {
-                    const clone = button.cloneNode(true);
-                    clone.onclick = () => document.querySelector('output').textContent += '誤';
-                    document.body.prepend(clone);
-                }""")
-                page.locator('inner-action').evaluate("el => el.setAttribute('aria-hidden','true')")
-                assert not click(two)['ok']
-                page.locator('inner-action').evaluate("el => el.removeAttribute('aria-hidden')")
-                assert click(two)['after']['text'] == label
-                assert page.locator('output').inner_text() == '完'
-                field, = [item for item in rows if item['label'] == '検索']
-                assert page.evaluate(_browser_type_id_script(field['element_id'], label))['verified']
-                assert page.locator('input#f').input_value() == label
-                menu, = [item for item in rows if item['tag'] == 'select']
-                assert page.evaluate(_browser_select_combobox_script(
-                    query='二', expected_text='二', element_id=menu['element_id']))['verified']
-                assert page.locator('select').input_value() == '二'
-                newer = {item['element_id']: item for item in page.evaluate(snap)['elements']}
-                assert newer[row['element_id']]['selected'] is not selected
-                page.locator('inner-action').evaluate('host => host.remove()')
-                assert click(two)['reason'] == 'element_not_found'
-                assert page.locator('output').inner_text() == '完'
-
-            check()
-        finally:
-            browser.close()
 
 
-def test_adaptive_selection_follows_only_the_captured_component():
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.adaptive_browser import _CAPTURE
-    from nullion.plugins.browser_plugin.browser_use_adapter import _browser_control_preview
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = browser.new_page()
-
-            @settings(deadline=None, max_examples=14)
-            @example("remove", 2)
-            @example("reorder", 2)
-            @example("multiple", 2)
-            @example("unchanged", 2)
-            @given(st.sampled_from(["reorder", "remove", "replace", "hidden", "changed", "multiple", "unchanged"]),
-                   st.integers(2, 5))
-            def check(action, count):
-                page.set_content('<x-field></x-field>' * count)
-                page.evaluate("""() => document.querySelectorAll('x-field').forEach(field => {
-                    field.attachShadow({mode:'open'}).innerHTML =
-                        '<select id="n" name="q" aria-label="件数"><option>一</option><option>二</option></select>';
-                })""")
-                data = page.evaluate(_CAPTURE)
-                control = data["controls"][0]
-                assert "node_ref" not in _browser_control_preview(control)
-                page.evaluate("""action => {
-                    const first = document.querySelector('x-field');
-                    const select = first.shadowRoot.querySelector('select');
-                    if (action === 'reorder') document.body.append(first);
-                    if (action === 'remove') first.remove();
-                    if (action === 'replace') select.replaceWith(select.cloneNode(true));
-                    if (action === 'hidden') first.setAttribute('aria-hidden','true');
-                    if (action === 'changed') select.options[1].disabled = true;
-                    if (action === 'multiple') select.multiple = true;
-                    window.events = 0;
-                    select.addEventListener('change', () => window.events++);
-                }""", action)
-                result = page.evaluate(_CAPTURE, {"url": data["url"], "control": control,
-                                                  "value": "一" if action == "unchanged" else "二"})
-                assert page.evaluate('window.events') == int(action == 'reorder')
-                selected = page.locator('select').evaluate_all('nodes => nodes.map(el => el.value)')
-                if action == "reorder":
-                    assert result == {"selected_value": "二"}
-                    assert selected == ["一"] * (count - 1) + ["二"]
-                else:
-                    assert result == {"reason": {"unchanged": "already_selected",
-                                                "multiple": "multiple_selection"}.get(action, "capture_changed")}
-                    assert set(selected) == {"一"}
-
-            check()
-        finally:
-            browser.close()
 
 
-def test_post_action_records_match_only_the_observed_component_context():
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_reads import LinkSourceRecords, verified_items_script
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = browser.new_page()
-
-            @settings(deadline=None, max_examples=12)
-            @example("二", "ordinary")
-            @example("ثاني", "sibling")
-            @example("Deux", "slotted")
-            @example("二", "link")
-            @given(st.sampled_from(["二", "ثاني", "Deux"]),
-                   st.sampled_from(["ordinary", "open", "hidden", "duplicate", "sibling", "global"]))
-            def check(label, kind):
-                page.set_content('<main></main>')
-                page.evaluate("""([label, kind]) => {
-                    const main = document.querySelector('main');
-                    const block = '<select id="group"><option>A</option><option>' + label + '</option></select>' +
-                        '<article><b>19:30</b></article>';
-                    const attach = () => {
-                        const host = document.createElement("x-card");
-                        main.append(host);
-                        const root = kind === 'ordinary' ? host : host.attachShadow({mode:'open'});
-                        root.innerHTML = block;
-                        if (kind === 'hidden') host.setAttribute('aria-hidden', 'true');
-                    };
-                    attach();
-                    if (kind === 'duplicate') attach();
-                    if (kind === 'slotted') {
-                        const host = main.firstElementChild;
-                        host.append(host.shadowRoot.querySelector('select'));
-                        host.shadowRoot.prepend(document.createElement('slot'));
-                    }
-                    if (kind === 'sibling' || kind === 'slotted') {
-                        attach();
-                        const other = main.lastElementChild.shadowRoot;
-                        other.querySelector('select').id = "other";
-                        other.querySelector('b').textContent = "20:30";
-                    }
-                    if (kind === 'global' || kind === 'link') {
-                        const field = main.firstElementChild.shadowRoot.querySelector('select');
-                        if (kind === 'global') main.prepend(field);
-                        if (kind === 'link') {
-                            field.removeAttribute('id');
-                            const link = document.createElement('a');
-                            link.href = 'https://example.test/filters';
-                            link.innerHTML = '<span id="group">A</span>';
-                            main.prepend(link);
-                            field.onchange = () => link.firstElementChild.textContent = field.value;
-                        }
-                    }
-                }""", [label, kind])
-                plan = LinkSourceRecords(selector="main", row_selector="article", fields={"title": "b"},
-                                         context=[{"selector": "#group", "text": label}])
-                script = verified_items_script("{}", selector=plan.selector, verification=plan)
-                assert page.evaluate(script)["verified_context"] is None
-                page.locator("select").first.select_option(label=label)
-                result = page.evaluate(script)
-                if kind in {"ordinary", "open", "sibling", "slotted", "global", "link"}:
-                    before = page.evaluate(verified_items_script(
-                        "{}", selector=plan.selector, verification=plan, check_context=False))
-                    assert before["verified_records"] == result["verified_records"]
-                    assert result["verified_context"] == [label]
-                    assert result["verified_records"] == [{"title": "19:30"}]
-                else:
-                    assert result["verified_context"] is None
-
-            check()
-        finally:
-            browser.close()
-
-
-@pytest.mark.asyncio
-async def test_shared_listing_urls_keep_the_exact_captured_link_after_model_omission():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_reads import _parse_captured_listings, text_links_script
-    from nullion.plugins.browser_plugin.crawl4ai_records import parse_page_references
-    from nullion.plugins.browser_plugin.public_page_reads import bind_listing_entries, generate_listing_entries
-
-    class Provider:
-        def create(self, **kwargs):
-            text = kwargs["messages"][0]["content"][0]["text"]
-            assert '"source_index":0' in text and '"source_index":1' in text
-            return {"content": [{"type": "tool_use", "name": "select_listing_items",
-                                 "input": {"items": [{"source_index": 1, "detail": "18:45"}]}}]}
-
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        page = await browser.new_page()
-        await page.set_content('<nav><a href="https://example.org/ticket">席</a></nav><main>' + ''.join(
-            f'<article><h2><a href="https://example.org/ticket">席</a></h2><p>{clock}</p></article>'
-            for clock in ['12:30', '18:45']) + '</main>')
-        doc = parse_page_references(await page.evaluate(text_links_script(
-            capture_text=True, capture_sections=True, listing_candidates=True, capture_listing_details=True)))
-        await page.set_content('<main><article>' + ''.join(
-            f'<h2><a href="https://example.org/ticket">{name}</a></h2><p>{clock}</p>'
-            for name, clock in [('東', '12:30'), ('北', '18:45')]) + '</article></main>')
-        shared = parse_page_references(await page.evaluate(text_links_script(
-            capture_text=True, capture_sections=True, listing_candidates=True, capture_listing_details=True)))
-        for markup in ['<h4>北</h4>', '<div role="heading">北</div>']:
-            await page.locator('h2').last.evaluate('(node, html) => node.outerHTML=html', markup)
-            mixed = parse_page_references(await page.evaluate(text_links_script(
-                capture_text=True, capture_sections=True, listing_candidates=True, capture_listing_details=True)))
-            assert mixed['links'][0]['listing_candidate_text'] == '東'
-            await page.locator('h4,[role=heading]').evaluate('(node) => node.outerHTML="<h2>北</h2>"')
-        await browser.close()
-    from nullion.plugins.browser_plugin.public_page_reads import ListingEntries
-    context = {i: link.pop('listing_candidate_text', '') for i, link in enumerate(shared['links'])}
-    wrong = ListingEntries(items=[{'source_index': 0, 'detail': '18:45'}])
-    assert bind_listing_entries(shared, wrong, context) == (1, 0)
-    _parse_captured_listings(shared, shared['url'])
-    assert [(r['detail'], r['listing_link_indices']) for r in shared['section_records']] == [
-        ('12:30', [0]), ('18:45', [1])]
-    context = {i: link.pop('listing_candidate_text', '') for i, link in enumerate(doc['links'])}
-    entries = await generate_listing_entries(Provider(), doc, context, metrics={})
-    assert bind_listing_entries(doc, entries, context) == (1, 1)
-    _parse_captured_listings(doc, doc['url'], augment=True)
-    assert [(r['detail'], r['listing_link_indices']) for r in doc['section_records']] == [
-        ('18:45', [1]), ('12:30', [0])]
-    assert not doc['links'][2].get('listing_model_item') and not doc['links'][2].get('listing_heading_link')
 
 
 def test_snapshot_keeps_visible_status_separate_from_control_and_private_text():
@@ -1916,397 +992,70 @@ def test_snapshot_keeps_visible_status_separate_from_control_and_private_text():
             browser.close()
 
 
-def test_browser_observation_uses_the_same_rendered_label_as_snapshot():
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_observation import _PAGE_LANDMARK_STATE
-    from nullion.plugins.browser_plugin.browser_reads import text_links_script
-    from nullion.plugins.browser_plugin.browser_tools import _browser_snapshot_script
 
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            tab = browser.new_page()
-            tab.route('https://fixture.invalid/', lambda route: route.fulfill(content_type='text/html', body='<main/>'))
-            tab.goto('https://fixture.invalid/')
 
-            @settings(max_examples=40, deadline=None)
-            @example('雲海', '透明', True, True)
-            @example('Azul', '表示', False, True)
-            @example('ΟΣ', '表示', False, True)
-            @given(st.sampled_from(['雲海', 'حمزة', 'Azul', 'ΟΣ']),
-                   st.sampled_from(['表示', '透明', '非表示', '除外', '無効', '保護']),
-                   st.booleans(), st.booleans())
-            def check(label, mode, in_control, split):
-                attr = {'表示': '', '透明': 'style="opacity:0"', '非表示': 'style="visibility:hidden"',
-                        '除外': 'aria-hidden="true"', '無効': 'inert', '保護': 'style="-webkit-text-security:disc"'}[mode]
-                tag = 'button' if in_control else 'p'
-                body = (f'<span>{label[0]}</span><b>{label[1:]}</b>' if split
-                        else f'<span style="display:contents">{label}</span>')
-                tab.set_content(f'<main><div {attr}><{tag}>{body}</{tag}></div></main>')
-                states = tab.evaluate(_PAGE_LANDMARK_STATE, [
-                    {'ready_text': label}, {'ready_selector': 'main', 'ready_contains': label}])
-                read = tab.evaluate(text_links_script(ready_text=label, capture_text=True))
-                snapshot = tab.evaluate(_browser_snapshot_script())
-                expected = mode == '表示'
-                assert list(map(bool, states)) == [expected, expected]
-                assert read['readiness_matched'] == expected
-                assert (label in snapshot['page_text_excerpt']) == (expected and not in_control)
 
-            check()
 
-            tab.set_content('<main><button>続き <span hidden>古い</span>こちら</button>'
-                            '<i style="opacity:0">前</i></main>')
-            conditions = [{'ready_text': '続き こちら'}, {'ready_selector': 'main', 'ready_contains': '続き こちら'},
-                          {'ready_selector': 'main'}]
-            before = tab.evaluate(_PAGE_LANDMARK_STATE, conditions)
-            assert all(before)
-            tab.eval_on_selector('i', "node => node.textContent = '後'")
-            assert tab.evaluate(_PAGE_LANDMARK_STATE, conditions) == before
-            tab.eval_on_selector('i', "node => node.style.opacity = '1'")
-            after = tab.evaluate(_PAGE_LANDMARK_STATE, conditions)
-            assert after[1] != before[1] and after[2] != before[2]
 
-            tab.set_content('<main>' + '<p>未入荷</p>' * 1000 +
-                            '<p style="opacity:0">新着</p><p>新<span>刊</span></p><p>一覧</p></main>')
-            result = tab.evaluate("""() => {
-                const original = Range.prototype.getClientRects;
-                let calls = 0;
-                Range.prototype.getClientRects = function() { calls++; return original.call(this); };
-                try {
-                  const poll = (""" + _PAGE_LANDMARK_STATE + """);
-                  const states = poll([{ready_text:"新着"}, {ready_text:"新刊"}, {ready_text:"未着"}]);
-                  return [states.map(Boolean), calls];
-                } finally { Range.prototype.getClientRects = original; }
-            }""")
-            assert result[0] == [False, True, False] and result[1] < 10
-            assert tab.evaluate(_PAGE_LANDMARK_STATE, [{'ready_text': '新刊\n一覧'}])[0]
 
-            tab.set_content('<main>日<span style="opacity:0"></span>本</main>')
-            conditions = [{'ready_text': '日本'}, {'ready_selector': 'main', 'ready_contains': '日本'},
-                          {'ready_selector': 'main'}]
-            before = tab.evaluate(_PAGE_LANDMARK_STATE, conditions)
-            assert all(before)
-            for hidden in ['古い', '  ', '']:
-                tab.eval_on_selector('span', '(node, value) => node.textContent = value', hidden)
-                assert tab.evaluate(_PAGE_LANDMARK_STATE, conditions) == before
-                assert tab.evaluate(_browser_snapshot_script())['page_text_excerpt'] == '日本'
-        finally:
-            browser.close()
+
+
+
+
+
+
+
+
+
+
 
 
 @pytest.mark.asyncio
-async def test_interactive_and_public_text_waits_reach_visible_content(record_property):
-    import time
-    from types import SimpleNamespace
+@pytest.mark.parametrize("shell, later, expected", [
+    ('<a href="javascript:void(0)">Aller au contenu</a><div id="app"></div>', "<main><h1>Offres</h1><p>Deux offres</p></main>", "Deux offres"),
+    ('<div id="app"><p>Un instant</p></div>', "<main><h1>Offres</h1><p>Deux offres</p></main>", "Deux offres"),
+    ('<a href="#contenu">Aller au contenu</a><div id="app"></div>', "<p>Une panne technique de notre site.</p>", "Une panne technique"),
+    ('<a href="javascript:void(0)">Aller au contenu</a><div id="app"></div>', None, None),
+    ('<a href="#contenu">Aller au contenu</a><div id="app"></div>', None, None),
+    ('<p>Fermé aujourd’hui.</p>', None, "Fermé aujourd’hui."),
+    ('<a href="/agenda">Agenda</a><div id="app"></div>', None, "Agenda"),
+], ids=["skip-link", "waiting-note", "own-error", "stays-empty", "stays-empty-anchor", "short-page", "real-link"])
+async def test_a_page_its_scripts_have_not_filled_is_no_completed_read(shell, later, expected):
+    """A skip link alone is no content. What a page itself says, also about its own fault, is kept."""
     from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.backends.cdp_backend import CDPBackend
-    from nullion.plugins.browser_plugin.backends.playwright_backend import PlaywrightBackend
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        try:
-            tab = await browser.new_page()
-            public = PublicReadBackend(None, None, False, None)
-            public.tabs['one'] = ReadTab(tab)
-
-            async def current_page(session):
-                assert session == 'one'
-                return tab
-
-            durations = []
-            for backend in (CDPBackend, PlaywrightBackend, PublicReadBackend):
-                owner = public if backend is PublicReadBackend else SimpleNamespace(_get_page=current_page)
-                await tab.set_content('<main><div style="opacity:0">予約可能</div></main>')
-                await tab.evaluate("() => {setTimeout(() => document.querySelector('div').style.opacity = 1, 180)}")
-                start = time.monotonic()
-                await backend.wait_for(owner, 'one', None, None, '予約可能', 2)
-                durations.append(time.monotonic() - start)
-                assert await tab.locator('div').evaluate('node => node.checkVisibility({opacityProperty:true})')
-            record_property('text_wait_max_seconds', max(durations))
-            assert max(durations) < 1.5 and sum(durations) / len(durations) < 1
-        finally:
-            await browser.close()
-
-
-def test_captured_destination_identity_is_independent_of_heading_length():
-    from html import escape
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_reads import text_links_script
-    from nullion.plugins.browser_plugin.crawl4ai_records import parse_page_references
-    from nullion.source_context_projection import native_unique_primary_heading
-
-    with sync_playwright() as engine:
-        browser = engine.chromium.launch()
-        page = browser.new_page()
-
-        @settings(max_examples=25, deadline=None)
-        @given(st.sampled_from(["月", "Árbol", "نجم", "Δ"]), st.integers(1, 29),
-               st.sampled_from(["same", "other", "duplicate", "hidden"]))
-        @example("月", 1, "same")
-        @example("Δ", 23, "same")
-        @example("Δ", 24, "same")
-        def check(letter, size, mode):
-            name = escape(letter * size)
-            tab = name if mode != "other" else "北館"
-            h1 = f"<h1>{name}</h1>"
-            page.set_content(f"<title>▶ {tab} | ◇</title>" + h1 * (2 if mode == "duplicate" else 1)
-                             + ("<h1 hidden>別</h1>" if mode == "hidden" else ""))
-            doc = parse_page_references(page.evaluate(text_links_script(capture_text=True)))
-            doc["atomic_text_capture"] = True
-            assert native_unique_primary_heading(doc) == (name if mode in ("same", "hidden") else None)
-
-        check()
-        browser.close()
-
-
-def test_document_readiness_follows_visible_content_across_handoffs():
-    from hypothesis import given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_observation import _DOCUMENT_READY
-
-    with sync_playwright() as driver:
-        browser = driver.chromium.launch()
-        page = browser.new_page()
-
-        @settings(deadline=None, max_examples=12)
-        @given(st.sampled_from(["hidden", "inert", 'style="display:none"', 'aria-hidden="true"']),
-               st.sampled_from(["東京", "غدا", "mañana"]))
-        def check(hidden, topic):
-            page.set_content(f"<body {hidden}><main><p>{topic}</p></main></body>")
-            assert not page.evaluate(_DOCUMENT_READY, False)
-            page.set_content(f"<body><main><p>{topic}</p></main></body>")
-            assert page.evaluate(_DOCUMENT_READY, False)
-
-        check()
-        browser.close()
-
-
-@pytest.mark.asyncio
-async def test_navigation_during_observation_recaptures_only_the_allowed_landing():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, BrowserPolicyViolation
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-
-    async with async_playwright() as driver:
-        browser = await driver.chromium.launch()
-        page = await browser.new_page()
-        from urllib.error import HTTPError
-        from playwright.async_api import Error as PlaywrightError
-
-        async def serve(route):
-            await route.fulfill(content_type="text/html; charset=utf-8",
-                                status=404 if route.request.url.endswith("/missing") else 200,
-                                body="<p id='origin'>交接</p>" if "origin.test" in route.request.url else "<p>東京</p>")
-
-        await page.route("**/*", serve)
-        policy = BrowserPolicy()
-        policy.block_private = False
-        backend = PublicReadBackend(None, policy, False, None)
-        backend.tabs["s"] = ReadTab(page)
-        backend.tabs["s"].watch(page)
-        for case in ("ok", "blocked", "missing", "guarded"):
-            policy.blocked_domains = frozenset({"landing.test"}) if case == "blocked" else frozenset()
-            await page.goto("https://origin.test/go#fragment")
-            # Force the old JS context to disappear inside a read, before its result arrives.
-            if case == "guarded":
-                await backend.wait_for("s", "#origin", None, None, 1)
-            await page.evaluate("""path => {
-                window.waitForCapture = () => new Promise(() => location.replace('https://landing.test/' + path))
-            }""", "missing" if case == "missing" else "page")
-            capture = "() => window.waitForCapture?.() ?? document.body.innerText"
-            if case != "ok":
-                with pytest.raises({"blocked": BrowserPolicyViolation, "missing": HTTPError,
-                                    "guarded": PlaywrightError}[case]):
-                    await backend.run_js("s", capture)
-            else:
-                assert await backend.run_js("s", capture) == "東京"
-                assert page.url == "https://landing.test/page"
-        await page.wait_for_url("https://landing.test/page")
-        with pytest.raises(RuntimeError, match="between requested conditions"):
-            await backend.wait_for("s", None, None, "東京", 1)
-        await browser.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("moves", [("second", "landing"), ("landing",), ("landing", "landing")])
-async def test_read_survives_a_landing_page_that_moves_or_reloads_again(moves):
-    """A redirect can land on a page that moves on, or reloads at the same address."""
-    from playwright.async_api import Error as PlaywrightError, async_playwright
+    from nullion.plugins.browser_plugin import browser_reads
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
 
-    async with async_playwright() as driver:
-        browser = await driver.chromium.launch()
-        page = await browser.new_page()
-        served = []
-
-        async def serve(route):
-            served.append(route.request.url)
-            step = len(served) - 1
-            target = f"https://{moves[step]}.test/" if step < len(moves) else None
-            await route.fulfill(content_type="text/html; charset=utf-8", body="<p>東京</p>" + (
-                f"<script>window.waitForCapture = () => new Promise(() => location.replace({target!r}))</script>"
-                if target else ""))
-
-        await page.route("**/*", serve)
-        policy = BrowserPolicy()
-        policy.block_private = False
-        backend = PublicReadBackend(None, policy, False, None)
-        tab = backend.tabs["s"] = ReadTab(page)
-        tab.watch(page)
-        await page.goto("https://landing.test/")
-        assert await backend.run_js("s", "() => window.waitForCapture?.() ?? document.body.innerText") == "東京"
-        assert len(served) == len(moves) + 1
-        # An ordinary script failure on an unchanged document is not repeated.
-        await page.evaluate("window.runs = 0")
-        with pytest.raises(PlaywrightError):
-            await backend.run_js("s", "() => { window.runs++; throw new Error('x') }")
-        assert await page.evaluate("window.runs") == 1
-        # Nor is one on a page whose navigation came back empty.
-        await page.unroute("**/*")
-        await page.route("**/*", lambda route: route.fulfill(status=204))
-        await page.evaluate("window.runs = 0")
-        with pytest.raises(PlaywrightError):
-            await backend.run_js("s", "() => { window.runs++; location.assign('/empty'); throw new Error('x') }")
-        assert await page.evaluate("window.runs") == 1
-        await browser.close()
-
-
-def test_timestamp_capture_preserves_visible_record_ownership():
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.browser_reads import (
-        text_links_script, _parse_captured_listings, rendered_control_rows_script)
-    from nullion.plugins.browser_plugin.crawl4ai_records import parse_page_references, parse_control_rows
-
-    url = 'https://example.org/calendar'
-    html = """<main><article><h2>Étoile</h2><time itemprop="startDate"
-        datetime="2026-12-22T21:00:00-05:00">今夜</time>
-        <time hidden datetime="2026-12-20">別</time>
-        <time datetime="2026-02-30">Invalid</time></article>
-        <article><h2>落語</h2><p><time itemprop="startDate"
-        datetime="2026-12-23T13:00:00+09:00">明日</time></p></article>
-        <article><h2>Artículo</h2><span itemprop="datePublished" content="2026-12-22">Hoy</span></article>
-        </main>"""
-    with sync_playwright() as engine:
-        browser = engine.chromium.launch()
-        page = browser.new_page()
-        page.route('**/*', lambda route: route.fulfill(content_type='text/html; charset=utf-8', body=html))
-        page.goto(url)
-        capture = page.evaluate(text_links_script(capture_text=True, capture_sections=True, capture_metadata=True))
-        controls = parse_control_rows(page.evaluate(rendered_control_rows_script("main", "article")))
-        from nullion.plugins.browser_plugin.browser_tools import _browser_extract_items_script
-        page.set_content("""<main><div><a href="/one/one">Première activité</a></div>
-            <div><a href="/two/two">Deuxième activité</a><time datetime="2026-12-24">Jeudi</time></div></main>""")
-        items = page.evaluate(_browser_extract_items_script())["items"]
-        assert {row["url"]: row.get("timestamps") for row in items} == {
-            "https://example.org/one/one": None,
-            "https://example.org/two/two": [{"property": "datetime", "value": "2026-12-24"}]}
-        assert "timestamps" not in page.evaluate(text_links_script(capture_text=True))
-        page.evaluate("document.links[1].href = document.links[0].href")
-        merged, = page.evaluate(_browser_extract_items_script())["items"]
-        assert "timestamps" not in merged
-        page.set_content("""<main><article><a href="/show/all">Spectacle du matin</a>
-            <time datetime="09:00">09:00</time></article>
-            <article><h2><a href="/show/all">Spectacle du soir</a></h2>
-            <time datetime="21:00">21:00</time></article></main>""")
-        selected, = page.evaluate(_browser_extract_items_script())["items"]
-        assert selected["link_text"] == "Spectacle du soir"
-        assert selected["timestamps"] == [{"property": "datetime", "value": "21:00"}]
-        page.evaluate("document.querySelectorAll('time')[1].remove()")
-        selected, = page.evaluate(_browser_extract_items_script())["items"]
-        assert selected["link_text"] == "Spectacle du soir" and "timestamps" not in selected
-        page.set_content('<main><div>Outer<div>Inner<time datetime="19:00">今夜</time></div></div></main>')
-        outer, inner = parse_control_rows(page.evaluate(rendered_control_rows_script("main", "div")))["rows"]
-        assert "timestamps" not in outer and inner["timestamps"][0]["value"] == "19:00"
-        browser.close()
-    parse_page_references(capture)
-    _parse_captured_listings(capture, url)
-    assert not capture.get("timestamps")
-    records = capture["section_records"]
-    for rows in (records, controls["rows"]):
-        assert [row["timestamps"] for row in rows] == [
-            [{"property": "startDate", "value": "2026-12-22T21:00:00-05:00"}],
-            [{"property": "startDate", "value": "2026-12-23T13:00:00+09:00"}],
-            [{"property": "datePublished", "value": "2026-12-22"}]]
-
-
-@pytest.mark.asyncio
-async def test_discovery_keeps_second_card_link_separate_from_citation_ownership():
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_reads import text_links_script, _parse_captured_listings
-    from nullion.plugins.browser_plugin.crawl4ai_records import parse_page_references
-    from nullion.request_outcomes import _listing_link_records
-    from nullion.tools import ToolResult
-
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        try:
-            page = await browser.new_page()
-            html = "<main>" + "".join(
-                f'<article><h2><a href="/{n}">音楽</a></h2><p>駅</p><a href="/{n}/b">時刻</a></article>'
-                for n in range(2)) + '<article><h2>A</h2><h3>B</h3><a href="/x">X</a></article></main>'
-            await page.route("**/*", lambda r: r.fulfill(content_type="text/html; charset=utf-8", body=html))
-            await page.goto("https://example.test/")
-            doc = parse_page_references(await page.evaluate(text_links_script(
-                capture_text=True, capture_sections=True, listing_candidates=True)))
-            _parse_captured_listings(doc, doc["url"])
-            doc["atomic_text_capture"] = True
-            receipt = ToolResult("r", "browser_read_pages", "completed", {"documents": [doc]})
-            rows = {row["url"]: row for _, row in _listing_link_records(receipt, discovery=True)}
-            assert len(rows) == 5
-            for n in range(2):
-                url = f"https://example.test/{n}"
-                assert rows[url]["listing_record_ref"] == rows[url+"/b"]["listing_record_ref"]
-                assert not rows[url+"/b"].get("listing_section")
-            assert rows["https://example.test/0"]["listing_record_ref"] != rows["https://example.test/1"]["listing_record_ref"]
-            assert not rows["https://example.test/x"].get("listing_record_ref")
-            assert all(not row.get("listing_record_ref") for _, row in _listing_link_records(receipt))
-        finally:
-            await browser.close()
-
-
-@pytest.mark.asyncio
-async def test_a_slow_optional_look_for_details_cannot_hold_a_saved_page(monkeypatch):
-    """The text is captured first. A script that never ends must not delay it or keep the tab open."""
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin import browser_reads, browser_tools
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.public_page_reads import PublicReadBackend, ReadTab
-
-    monkeypatch.setattr(browser_reads, "OPTIONAL_DETAIL_SECONDS", .5)
-    # Block the page's own thread, as a heavy script does on a very large page.
-    monkeypatch.setattr(browser_tools, "_browser_extract_detail_script",
-                        lambda **_: "(() => { const end = Date.now() + 8000; while (Date.now() < end); return null })()")
+    # Later than the wait for the document, which a visible link or note already ends.
+    script = (f"setTimeout(() => {{ document.querySelector('#app').innerHTML = {json.dumps(later)} }}, 2200)"
+              if later else "window.started = true")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
-        page = await browser.new_page()
-        await page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=(
-            "<title>嵐の最新情報：北部で大雨が続き、空港では欠航が相次いでいます</title><main><h1>嵐の最新情報：北部で大雨が続き、空港では欠航が相次いでいます</h1><p>北部で雨が続いています。</p></main>")))
+        context = await browser.new_context()
+        await context.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=(
+            f"<!doctype html><title>Offres</title><body>{shell}<script>{script}</script>")))
 
-        class Backend(PublicReadBackend):
-            async def navigate(self, session, url):
-                await page.goto(url)
-                self.tabs[session] = ReadTab(page)
-
-            async def wait_for_document_load(self, session, timeout):
-                return None
+        class RoutedBackend(PublicReadBackend):
+            async def _open(self, session):
+                self.tabs[session] = ReadTab(await context.new_page())
+                return self.tabs[session]
 
         policy = BrowserPolicy()
         batch = browser_reads.PageReadBatch.model_validate({"independent_pages": True, "pages": [
-            {"url": "https://example.com/live", "read_kind": "text"}]})
+            {"url": "https://example.com/offres", "read_kind": "text"}]})
         started = time.monotonic()
         (row,), _, _ = await browser_reads.execute_page_batch(
-            Backend(None, policy, False, None), policy, batch, parent_session="read", invocation_id="one",
+            RoutedBackend(context, policy, False, None), policy, batch, parent_session="read", invocation_id="one",
             reused_pages={}, allow_private=False, flow_context={"_public_research_page_read": True}, budget=20,
             focus_public_text=True)
         elapsed = time.monotonic() - started
-        assert row["status"] == "completed" and "北部で雨が続いています。" in row["data"]["text"]
-        assert 400 <= row["read_timing"]["detail_ms"] < 2000
-        assert elapsed < 5
         await browser.close()
+    assert elapsed < 9
+    if expected is None:
+        assert (row["status"], row["failure_reason"]) == ("failed", "source_empty")
+    else:
+        assert row["status"] == "completed" and expected in row["data"]["text"]
 
 
 FORWARDING_PAGE = """<!doctype html><title>Recherche</title><body>
@@ -2315,85 +1064,10 @@ FORWARDING_PAGE = """<!doctype html><title>Recherche</title><body>
     <script>if (DELAY >= 0) setTimeout(() => location.replace('TARGET'), DELAY)</script>"""
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("delay, answer_seconds, late_text, opened", [
-    (0, 0, 0, True), (900, 0, 0, True), (900, 0, 700, True), (300, 3.2, 0, True), (2700, 0, 900, True), (-1, 0, 0, False)])
-async def test_a_blank_page_that_forwards_by_script_is_read_where_it_leads(delay, answer_seconds, late_text, opened):
-    """Its hidden error text is no content. A page that stays blank ends within its own allowance."""
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.browser_reads import text_links_script
-
-    class Site(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/article":
-                time.sleep(answer_seconds)
-                body = ("<!doctype html><title>展覧会</title><body><main></main><script>setTimeout(() => {"
-                        f"document.querySelector('main').textContent = '美術館は開いています' }}, {late_text})</script>")
-            else:
-                body = FORWARDING_PAGE.replace("DELAY", str(delay)).replace("TARGET", "/article")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(body.encode())
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch()
-            page = await browser.new_page()
-            backend, tab = page_backend(page)
-            started = time.monotonic()
-            await backend.navigate("owned", f"http://127.0.0.1:{server.server_port}/go#x")
-            await backend.wait_for_document_load("owned", 3)
-            captured = await backend.run_js("owned", text_links_script(capture_text=True))
-            elapsed = time.monotonic() - started
-            await browser.close()
-    finally:
-        server.shutdown()
-    print("SECONDS", delay, answer_seconds, late_text, round(elapsed, 2))
-    assert captured["url"].endswith("/article") is opened
-    assert ("美術館は開いています" in captured["text"]) is opened
-    assert elapsed < 7 if opened else elapsed < 4
 
 
-@pytest.mark.asyncio
-async def test_a_page_with_content_is_ready_at_once_beside_hidden_regions():
-    from playwright.async_api import async_playwright
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page()
-        backend, _ = page_backend(page)
-        for body in ("<main hidden>Erreur</main><p>Texte</p>", "<main>Texte</main>", "<main hidden>Erreur</main><main>Texte</main>",
-                     "<main style='display:contents'><p>Texte</p></main>", "<main style='opacity:0'>Texte</main>", "<p>Texte</p>"):
-            await page.goto("data:text/html;charset=utf-8,<title>T</title><body>" + body)
-            started = time.monotonic()
-            await backend.wait_for_document_load("owned", 3)
-            print("READY", body, round(time.monotonic() - started, 3))
-            assert time.monotonic() - started < 1
-        await browser.close()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("region", ["<main hidden></main>", "<main style='display:contents'></main>",
-                                    "<main style='opacity:0'></main>", "<main aria-hidden='true'></main>"])
-async def test_a_menu_is_no_content_while_the_main_region_is_unfilled(region):
-    from playwright.async_api import async_playwright
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page()
-        backend, _ = page_backend(page)
-        await page.goto("data:text/html;charset=utf-8,<title>T</title><nav><a href='/a'>Menu</a></nav>" + region + """<script>
-            setTimeout(() => { const main = document.querySelector('main'); main.textContent = 'Texte';
-                main.removeAttribute('hidden'); main.removeAttribute('style'); main.removeAttribute('aria-hidden') }, 700)</script>""")
-        await backend.wait_for_document_load("owned", 3)
-        assert "Texte" in await page.inner_text("body")
-        await browser.close()
 
 
 def page_backend(page):

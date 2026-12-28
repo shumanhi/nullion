@@ -18,7 +18,6 @@ import uuid
 COLLECTION = "cron_changes"
 TRACKER_COLLECTION = "tracker_changes"
 REMINDER_COLLECTION = "reminder_changes"
-COLLECTIONS = (COLLECTION, TRACKER_COLLECTION, REMINDER_COLLECTION)
 _TRACKER_FIELDS = ("name", "matcher", "interval_seconds", "stop_after_match", "expires_at")
 _TRACKER_STATES = {"active": "resumed", "stopped": "stopped", "blocked": "paused", "expired": "ended",
                    "matched": "stopped_after_match"}

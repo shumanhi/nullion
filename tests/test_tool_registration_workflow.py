@@ -4203,7 +4203,7 @@ def test_list_reminders_returns_local_display_fields(monkeypatch) -> None:
     assert reminder["due_at"] == "2026-05-15T20:00:00+00:00"
     assert reminder["due_at_local"] == "2026-05-15T16:00:00-04:00"
     assert reminder["timezone"] == "America/New_York"
-    assert reminder["due_at_display"] == "15 May at 4:00 PM"
+    assert reminder["due_at_display"] in {"15 May at 4:00 PM", "15 May 2026 at 4:00 PM"}
 
 
 def test_delete_reminder_removes_reminder_and_scheduled_task(monkeypatch) -> None:
@@ -4370,7 +4370,7 @@ def test_cron_schema_generation_does_not_depend_on_private_helper(monkeypatch) -
     create_schema = tools._default_input_schema_for_tool("create_cron")
     update_schema = tools._default_input_schema_for_tool("update_cron")
 
-    assert create_schema["required"] == ["name", "schedule", "task"]
+    assert create_schema["required"] == ["name", "schedule", "task", "artifact_delivery_options"]
     assert update_schema["required"] == ["id"]
     assert set(create_schema["properties"]) == {
         "id",

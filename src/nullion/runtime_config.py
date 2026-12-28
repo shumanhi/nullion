@@ -193,11 +193,13 @@ def _env_enabled(name: str, default: bool = True) -> bool:
     return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _load_credentials(path: Path | None = None) -> dict[str, object]:
+def _load_credentials(path: Path | None = None, *, strict: bool = False) -> dict[str, object]:
+    """The saved credentials. With ``strict``, a key that can't be read is an error instead of "none saved"."""
     global _CREDENTIALS_CACHE_KEY, _CREDENTIALS_CACHE_VALUE
     path = path or _credentials_path()
     with _credential_lock:
         from nullion.credential_store import encrypted_credential_row, migrate_credentials_json_to_db
+        from nullion.secure_storage import KeyStorageError
 
         owner, signature = _credential_cache_key(path)
         cached = _CREDENTIALS_CACHE_KEY
@@ -217,6 +219,10 @@ def _load_credentials(path: Path | None = None) -> dict[str, object]:
                     _CREDENTIALS_CACHE_KEY = owner, signature, row
                     return deepcopy(_CREDENTIALS_CACHE_VALUE)
                 payload = row.decrypt() if row is not None else None
+        except KeyStorageError:
+            if strict:
+                raise
+            payload = None
         except Exception:
             payload = None
         if not isinstance(payload, dict):

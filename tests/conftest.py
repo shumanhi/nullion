@@ -68,6 +68,9 @@ def _reset_browser_policy(monkeypatch, _isolate_nullion_data_dir):
     browser_config = sys.modules.get("nullion.plugins.browser_plugin.browser_config")
     if browser_config is not None:
         monkeypatch.setattr(browser_config, "_refused_until", {})
+        monkeypatch.setattr(browser_config, "_empty_until", {})
+        monkeypatch.setattr(browser_config, "_rests_read", None)
+        browser_config._rests_file().unlink(missing_ok=True)
     yield
 
 

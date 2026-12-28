@@ -483,7 +483,7 @@ def _plan_parts():
 
 
 _TEXT_LISTS = ("capabilities", "tool_names", "required_tool_names", "artifact_extensions", "connector_app_ids",
-               "initial_public_pages", "backup_public_pages", "named_site_search_pages")
+               "initial_public_pages", "backup_public_pages", "named_site_search_pages", "site_values")
 
 
 def _readable_rows(rows):

@@ -148,3 +148,28 @@ def test_a_stopped_program_reports_only_steps_that_may_have_run(status, output, 
     rows = [ToolResult('w', 'run_command', status, output, None if status == 'completed' else 'x'),
             ToolResult('p', 'code_mode', 'failed', {'reason': 'code_mode_worker_lost'})]
     assert said in code_mode.stopped_program_reply(rows, ToolRegistry())
+
+
+@pytest.mark.parametrize('program, value', [
+    ("next(x for x in [4, 7] if x > 5)", 7),
+    ("next((x for x in [4, 7] if x > 9), 'keiner')", 'keiner'),
+    ("next(\n  (x for x in ['東京', '大阪'] if x == '大阪'),\n  None)", '大阪'),
+    ("'価格' + next(str(next(y for y in [x, 9])) for x in [3])", '価格3'),
+    ("[next((c for c in row if c), 0) for row in [[0, 2], [0]]]", [2, 0]),
+    ("def next(values):\n    return 'eigene'\nnext(x for x in [1])", 'eigene'),
+])
+def test_the_first_match_of_a_generator_needs_no_second_program(monkeypatch, program, value):
+    from tests.test_code_mode import run
+
+    result = run(program, monkeypatch)['tool_results'][-1]
+    assert result.status == 'completed', result.output
+    assert result.output['value'] == value
+
+
+def test_a_program_without_it_is_sent_as_it_is():
+    from nullion.code_mode_check import for_sandbox
+
+    for program in ("a = [x for x in y]\r\nnext(iter(a), None)", "next(a, b)", "x = (", "it.next(x for x in y)", "'next(x for x in y)'"):
+        assert for_sandbox(program) == program
+    assert for_sandbox("a = '\x0c'\nnext(x for x in y)") == "a = '\x0c'\nnext(iter(x for x in y))"
+    assert for_sandbox("é = 1\nnext(x for x in y)") == "é = 1\nnext(iter(x for x in y))"

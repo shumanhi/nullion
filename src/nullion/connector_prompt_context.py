@@ -17,6 +17,7 @@ _ACTIVE_CONNECTOR_APP_ID_CACHE_TTL_SECONDS = 10 * 60
 _ACTIVE_CONNECTOR_APP_ID_CACHE_KEY = {"kind": "active_connector_app_ids"}
 _ACTIVE_CONNECTOR_EMPTY_MEMORY_CACHE_TTL_SECONDS = 5
 _ACTIVE_CONNECTOR_MEMORY_CACHE_LOCK = threading.RLock()
+_PROVIDER_CONTEXT_REFRESH = threading.Lock()
 _ACTIVE_CONNECTOR_APP_ID_MEMORY_CACHE: tuple[dict[str, object], ...] | None = None
 _ACTIVE_CONNECTOR_APP_ID_MEMORY_CACHE_EXPIRES_AT = 0.0
 _ACTIVE_CONNECTOR_PROVIDER_CONTEXT_MEMORY_CACHE: tuple[dict[str, object], ...] | None = None
@@ -183,7 +184,11 @@ def active_connector_provider_context_snapshot(
     if memory_cached is not None:
         return memory_cached
     if not allow_runtime_load:
-        return ()
+        # A quiet spell must not take the known apps out of the next message. The last list still
+        # describes them, and running a tool checks the connection itself.
+        if _ACTIVE_CONNECTOR_PROVIDER_CONTEXT_MEMORY_CACHE:
+            _refresh_provider_context_in_background()
+        return _ACTIVE_CONNECTOR_PROVIDER_CONTEXT_MEMORY_CACHE or ()
     try:
         from nullion.turn_context_policy import _active_connector_provider_context, _runtime_has_active_connector_provider
     except Exception:
@@ -247,9 +252,41 @@ def active_connector_provider_context_snapshot(
             snapshot["reference_paths_sample"] = reference_paths[:12]
         snapshots.append(snapshot)
     result = tuple(snapshots[:8])
-    cache_active_connector_app_ids(result)
+    # The prompt lists only the first apps. A name in a message is looked up among all of them.
+    cache_active_connector_app_ids(providers)
     _set_active_connector_provider_context_memory_cache(result)
     return result
+
+
+def _refresh_provider_context_in_background() -> None:
+    if not _PROVIDER_CONTEXT_REFRESH.acquire(blocking=False):
+        return
+
+    def refresh() -> None:
+        try:
+            active_connector_provider_context_snapshot()
+        except Exception:
+            logger.debug("Could not refresh the active connector provider context", exc_info=True)
+        finally:
+            _PROVIDER_CONTEXT_REFRESH.release()
+
+    try:
+        threading.Thread(target=refresh, name="connector-context-refresh", daemon=True).start()
+    except RuntimeError:
+        _PROVIDER_CONTEXT_REFRESH.release()
+
+
+def possible_app_names_hint(text: object) -> str | None:
+    """Tell the main model which words may name a supported app, instead of asking another model first."""
+    names = mentioned_connector_app_ids(text, _ACTIVE_CONNECTOR_APP_ID_MEMORY_CACHE or (), single_words=True)
+    if not names:
+        return None
+    return (
+        f"The current message contains the names of these supported connector apps: {', '.join(names)}. "
+        "They can also be ordinary words, so go by the meaning. If the user means data or an action in that app, "
+        "request connector scope with source_user_requested=true and these connector_app_ids before any website. "
+        "Otherwise ignore this note."
+    )
 
 
 def format_active_connector_provider_context_for_prompt(
@@ -294,8 +331,24 @@ def format_active_connector_provider_context_for_prompt(
     return "\n".join(lines)
 
 
-def mentioned_connector_app_ids(text: object, providers: Iterable[Mapping[str, object]]) -> tuple[str, ...]:
+def identifier_stands_alone(text: str, identifier: str) -> bool:
+    """Whether a registered identifier stands in this lowercase text, and not as a part of another word or an address.
+
+    Languages without spaces write their own letters right next to it, so only Latin letters and digits make it
+    a part of something longer. A full stop ends a sentence, unless more follows it as in an address.
+    """
+    part = r"a-z0-9_\u00df-\u024f"
+    return bool(re.search(rf"(?<![{part}.-]){re.escape(identifier)}(?![{part}-]|\.[{part}])", text))
+
+
+def mentioned_connector_app_ids(
+    text: object, providers: Iterable[Mapping[str, object]], *, single_words: bool = False,
+) -> tuple[str, ...]:
     """Recognize complete registered identifiers, never natural-language fragments.
+
+    The supported catalogue also has apps named like ordinary words, such as Make or Monday.
+    A single word therefore names an app only if the caller has other evidence for it
+    (`single_words`). The main model can still select any connector in its own plan.
 
     Aliases and intent belong to a structured scope decision. Splitting an app
     identifier turns ordinary words such as a follow-up's subject into a false
@@ -307,9 +360,9 @@ def mentioned_connector_app_ids(text: object, providers: Iterable[Mapping[str, o
         raw_app_ids = provider.get("active_app_ids") if isinstance(provider, Mapping) else None
         for raw_app_id in raw_app_ids if isinstance(raw_app_ids, (list, tuple)) else ():
             app_id = str(raw_app_id or "").strip().casefold()
-            if not app_id or app_id in mentioned:
+            if not app_id or app_id in mentioned or (app_id.isalpha() and not single_words):
                 continue
-            if re.search(r"(?<![\w.-])" + re.escape(app_id) + r"(?![\w.-])", raw_text):
+            if identifier_stands_alone(raw_text, app_id):
                 mentioned.append(app_id)
     return tuple(mentioned)
 
@@ -319,5 +372,7 @@ __all__ = [
     "cache_active_connector_app_ids",
     "cached_active_connector_app_id_providers",
     "format_active_connector_provider_context_for_prompt",
+    "identifier_stands_alone",
     "mentioned_connector_app_ids",
+    "possible_app_names_hint",
 ]

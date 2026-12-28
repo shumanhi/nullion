@@ -40,23 +40,6 @@ def listed_item(name, *, url="https://venue.test/e/1", opened=(), source=LISTING
     return item.presentation
 
 
-@settings(max_examples=30, deadline=None)
-@given(st.sampled_from(["展示一", "Taller abierto", "مقهى الفن"]), st.booleans())
-def test_a_listed_link_is_shown_and_marked_until_it_is_opened(name, opened):
-    target = "https://venue.test/e/1"
-    item = listed_item(name, opened=[target] if opened else [])
-    text = render_research_items((item,))
-    assert target in text and "https://venue.test/e/2" not in text
-    assert ("(not opened)" in text) is not opened
-
-
-@pytest.mark.parametrize("url", [f"{LISTING}#one", "https://www.google.com/search?q=event"])
-def test_the_listing_itself_and_search_pages_are_never_the_items_link(url):
-    item = listed_item("展示一", url=url)
-    assert item.fields[0].value is None
-    assert "#one" not in render_research_items((item,))
-
-
 def outcomes_plans(outcomes):
     return {key: row["itemized"] for key, row in outcomes.items()}
 

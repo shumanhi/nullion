@@ -153,6 +153,9 @@ def files_made_by_run(tool_results) -> set[str]:
             else row for row in rows]
     written = [row.output.get("path") for row in rows
                if row.tool_name in {"file_write", "file_patch"} and isinstance(row.output, dict)]
+    # The command's own receipt outlives a pause of the request.
+    written += [path for row in rows if row.tool_name == "terminal_exec" and isinstance(row.output, dict)
+                for path in row.output.get("changed_files") or ()]
     return {*artifact_candidate_versions(tool_results, include_existing_references=False),
             *(identity(path) for path in [*artifact_paths_from_tool_results(rows), *written] if isinstance(path, str) and path)}
 
@@ -203,10 +206,18 @@ def hold_back_found_files(reply: str | None, artifacts, *, user_message: str, to
     from nullion.artifact_lifecycle import identity
 
     artifacts = list(artifacts or ())
-    looked_up = _files_looked_up(tool_results)
+    named = {identity(path) for path in [*media_candidate_paths_from_text(reply or ""), *artifacts]}
+    # A command often lists a folder by name only.
+    printed = "\n".join(str(row.output.get("stdout") or "") for row in tool_results or ()
+                        if row.tool_name == "terminal_exec" and isinstance(row.output, dict))
+    marked = [row for row in tool_results or () if isinstance(row.output, dict)
+              and row.tool_name in {"file_search", "file_read", "chat_history_search", "terminal_exec"}]
+    # An earlier step of this turn may have taken a held file out of the reply already.
+    before = {path for row in marked for path in row.output.get(FOUND_FILES_KEY) or ()}
+    looked_up = _files_looked_up(tool_results) | before | {
+        path for path in named if re.search(rf"(?<![\w.-]){re.escape(Path(path).name)}(?![\w-])", printed)}
     if not looked_up:
         return reply, artifacts, []
-    named = {identity(path) for path in [*media_candidate_paths_from_text(reply or ""), *artifacts]}
     asked = source_delivery_requested(user_message, tool_results, source_scope_decision)
     if asked and not named.intersection(looked_up):
         held = set()
@@ -230,8 +241,6 @@ def hold_back_found_files(reply: str | None, artifacts, *, user_message: str, to
         return started is None or max(stat.st_mtime, stat.st_ctime) < started
 
     held = {path for path in held if stays(path)}
-    marked = [row for row in tool_results if isinstance(row.output, dict)
-              and row.tool_name in {"file_search", "file_read", "chat_history_search", "terminal_exec"}]
     for row in marked:
         row.output.pop(FOUND_FILES_KEY, None)
     if not held:
@@ -402,7 +411,6 @@ _ARTIFACT_MEDIA_TYPES_BY_SUFFIX = {
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
-_INTERNAL_SIDECAR_ARTIFACT_SUFFIXES = frozenset({".json", ".log", ".md", ".txt"})
 _INTERNAL_SIDECAR_ARTIFACT_TOKENS = frozenset(
     {
         "debug",

@@ -12,6 +12,14 @@ def is_storage_busy(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and (code & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 
 
+def storage_busy_error() -> sqlite3.OperationalError:
+    """The busy error for a lock inside this process. It has SQLite's own code, so is_storage_busy knows it too."""
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    error.sqlite_errorname = "SQLITE_BUSY"
+    return error
+
+
 @contextmanager
 def sqlite_connection(*args: Any, **kwargs: Any) -> Iterator[sqlite3.Connection]:
     """Commit/rollback like Connection's context manager, then always close.

@@ -188,6 +188,10 @@ def _normalize_doctor_action_record(action: dict[str, Any]) -> dict[str, Any]:
         normalized["created_at"] = _require_optional_string_field(action, "created_at")
     if "updated_at" in action:
         normalized["updated_at"] = _require_optional_string_field(action, "updated_at")
+    if isinstance(action.get("details"), dict):
+        normalized["details"] = dict(action["details"])
+    if action.get("announced_at"):
+        normalized["announced_at"] = _require_optional_string_field(action, "announced_at")
     return normalized
 
 
@@ -257,7 +261,8 @@ class RuntimeStore:
     approval_resume_claims: set[str] = field(default_factory=set, repr=False)
     # Allowed requests that run in this process now. Never saved.
     approval_resumes_running: dict[str, object] = field(default_factory=dict, repr=False)
-    approval_resumes_ended: set[str] = field(default_factory=set, repr=False)
+    # Paused requests that ended in this process, so that a merge with the saved rows does not bring them back.
+    suspended_turns_ended: set[str] = field(default_factory=set, repr=False)
     # Cards of a request that is being changed in this process now. Never saved.
     approvals_being_changed: dict[str, object] = field(default_factory=dict, repr=False)
     doctor_signals: list[SignalRoute] = field(default_factory=list)
@@ -284,6 +289,9 @@ class RuntimeStore:
     _saved_history: Any = field(default=None, init=False, repr=False)
     # A save could not read what other processes saved. The next one has to.
     _merge_owed: bool = field(default=False, init=False, repr=False)
+    # (database path, ids of the Doctor findings known to be saved there). A known one that is gone was deleted.
+    _saved_doctor_actions: Any = field(default=None, init=False, repr=False)
+    _removed_doctor_actions: set[str] = field(default_factory=set, init=False, repr=False)
     _code_mode_sessions: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
     skill_execution_plans: dict[str, SkillExecutionPlan] = field(default_factory=dict)
     cancelled_mission_ids: set[str] = field(default_factory=set)
@@ -408,6 +416,7 @@ class RuntimeStore:
     def add_suspended_turn(self, suspended_turn: SuspendedTurn) -> None:
         with _SUSPENSIONS:
             self.suspended_turns[suspended_turn.approval_id] = suspended_turn
+            self.suspended_turns_ended.discard(suspended_turn.approval_id)
 
     def get_suspended_turn(self, approval_id: str) -> SuspendedTurn | None:
         with _SUSPENSIONS:
@@ -419,6 +428,7 @@ class RuntimeStore:
         with _SUSPENSIONS:
             if expected is None or self.suspended_turns.get(approval_id) == expected:
                 self.suspended_turns.pop(approval_id, None)
+                self.suspended_turns_ended.add(approval_id)
 
     def list_suspended_turns(self) -> list[SuspendedTurn]:
         with _SUSPENSIONS:
@@ -696,6 +706,11 @@ class RuntimeStore:
     def get_conversation_session_setting(self, conversation_id: str, key: str) -> Any | None:
         return deepcopy(self._conversation_session_settings.get(conversation_id, {}).get(key))
 
+    def conversation_event_types(self, conversation_id: str, prefix: str) -> list[str]:
+        with _CONVERSATION_INDEX:
+            return [event_type for conversation, event_type in self._latest_conversation_events
+                    if conversation == conversation_id and event_type.startswith(prefix)]
+
     def latest_conversation_event_after_reset(self, conversation_id: str, event_type: str) -> dict[str, Any] | None:
         row = self._latest_conversation_events.get((conversation_id, event_type))
         reset = self._latest_conversation_events.get((conversation_id, "conversation.session_reset"))
@@ -730,6 +745,12 @@ class RuntimeStore:
     ) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
+        if conversation_id is not None and event_type is not None:
+            # The index knows the newest event of each kind. A search for a rare one, such as the last reset,
+            # walks through years of events, and a full memory has to fetch each of them back from the disk.
+            latest = self._latest_conversation_events.get((conversation_id, event_type))
+            if latest is None or limit == 1:
+                return [] if latest is None else [deepcopy(latest[1])]
         selected: list[dict[str, Any]] = []
         events = self.conversation_events if conversation_id is None else self._conversation_events_by_conversation.get(
             conversation_id, []
@@ -763,6 +784,29 @@ class RuntimeStore:
                 break
         selected.reverse()
         return selected
+
+    def list_recent_requests_after_reset(self, conversation_id: str, *, limit: int) -> list[dict[str, Any]]:
+        """The user's own newest messages with their files, without copying any tool results.
+
+        Reports of scheduled jobs and receipts of approvals are chat turns too, but nobody wrote them. "newer" counts
+        every turn after a message, as `list_conversation_chat_turns` returns them.
+        """
+        rows, files, newer = [], {}, 0
+        for event in reversed(self._conversation_events_by_conversation.get(conversation_id, [])):
+            kind = event.get("event_type")
+            if kind == "conversation.session_reset" or len(rows) >= limit and kind == "conversation.chat_turn":
+                break
+            if kind == "conversation.source_attachments":
+                files.setdefault(event.get("turn_id"), [
+                    str(row["path"]) for row in event.get("attachments") or () if isinstance(row, dict) and row.get("path")])
+            elif kind == "conversation.chat_turn":
+                message = event.get("user_message")
+                if not isinstance(message, str) or not isinstance(event.get("assistant_reply"), str):
+                    continue
+                if event.get("source") != "cron" and not event.get("approval_resume"):
+                    rows.append({"turn_id": event.get("turn_id"), "user": message, "at": event.get("created_at"), "newer": newer})
+                newer += 1
+        return [{**row, "files": files.get(row["turn_id"], [])} for row in reversed(rows)]
 
     def list_conversation_chat_turns(
         self,
@@ -818,6 +862,10 @@ class RuntimeStore:
             if existing["action_id"] == action_id:
                 normalized.setdefault("created_at", existing.get("created_at") or datetime.now(UTC).isoformat())
                 normalized["updated_at"] = datetime.now(UTC).isoformat()
+                # A status change rebuilds the record from its core fields.
+                for field in ("details", "announced_at"):
+                    if field in existing:
+                        normalized.setdefault(field, existing[field])
                 self.doctor_actions[index] = normalized
                 return
         raise KeyError(action_id)
@@ -829,6 +877,7 @@ class RuntimeStore:
         for index, action in enumerate(self.doctor_actions):
             if action["action_id"] == action_id:
                 del self.doctor_actions[index]
+                self._removed_doctor_actions.add(action_id)
                 return True
         return False
 

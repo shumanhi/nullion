@@ -148,3 +148,30 @@ def test_a_detail_with_a_note_of_its_own_is_not_named_twice():
     row = ResearchItem('Topf', 'https://topf.example/', fields, '', open_details=('重さ',))
     noted = replace(row, fields=(fields[0], replace(fields[1], refused=True)))
     assert render_research_items((row,)).count('重さ') == render_research_items((noted,)).count('重さ') == 1
+
+
+@pytest.mark.parametrize('entry, named', [
+    ({'name': 'Kessel Ost'}, True), ({'name': 'Kessel Ost', 'facts': [], 'links': []}, True),
+    # Its facts were refused, or it is shown already.
+    ({'name': 'Kessel Ost', 'facts': [{'field': 'size'}]}, False), ({'name': 'Kessel Ost', 'links': [{'link': 'P1'}]}, False),
+    ({'name': 'Topf Nord Klassik'}, False), ({'retained_item': 1}, False), ({'name': 'Kessel Ost', 'outcome': 'andere'}, False)])
+def test_an_entry_handed_in_with_its_name_alone_is_named_with_what_is_open(entry, named):
+    outcomes = plan(SIZE, WEIGHT)
+    outcomes['list']['itemized'].pop('allow_alternative_items')
+    found = answer(outcomes, [item('Topf Nord', ('size', '20 cm', 'P1', '20 cm'))], read(page('Topf Nord\n20 cm', title='Topf Nord')))
+    assert subjects_without_items(outcomes, found, [{'outcome': 'list', **entry}]) == (
+        (('Kessel Ost', ('Größe', '重さ')),) if named else ())
+    # Where the writer picks by itself, an entry without anything is no pick.
+    assert subjects_without_items(plan(SIZE, WEIGHT), found, [{'outcome': 'list', **entry}]) == ()
+
+
+@pytest.mark.parametrize('written', [0, 1, 2])
+def test_a_judgment_is_named_as_open_only_when_no_item_has_it(written):
+    from nullion.research_item_review import reviewed_gaps
+
+    why = {'id': 'why', 'kind': 'fact', 'label': 'イベント', 'required': True, 'presentation': 'synthesis'}
+    names = ['Topf Rot', 'Topf Blau']
+    found = answer(plan(why, SIZE), [item(name, ('size', '20 cm', f'P{n}', '20 cm'), *([('why', 'Leicht', f'P{n}', 'Leicht')] if n <= written else []))
+                                     for n, name in enumerate(names, 1)],
+                   read(*(page(f'{name}\n20 cm\nLeicht', url=f'https://topf.example/{n}', title=name) for n, name in enumerate(names, 1))))
+    assert len(found) == 2 and reviewed_gaps(found) == ((), () if written else ('イベント',), ())

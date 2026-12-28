@@ -85,6 +85,21 @@ def _planned_scheduler_creation(invocation: ToolInvocation, tool_results: Iterab
         label != scheduler_creation_label(row.output).casefold() for row in created)
 
 
+def _planned_start_after_change(invocation: ToolInvocation, tool_results: Iterable[ToolResult], checkpoint, registry) -> bool:
+    """The plan names a start beside a change, each as a goal of its own, and this start is still open.
+
+    A scope that only opens both tools isn't enough, because a new job shouldn't run unless the user asked for that.
+    """
+    decision = getattr(registry, "turn_tool_scope_decision", None)
+    if (invocation.tool_name != "run_cron" or checkpoint is None or decision is None
+            or not {"mutate", "run"} <= set(decision.allowed_scheduler_actions)):
+        return False
+    done = sum(row.tool_name in SCHEDULER_MUTATION_TOOLS | {"run_cron"} and normalize_tool_status(row.status) == "completed"
+               for row in tool_results)
+    planned = sum(row.get("new_jobs", 1) for row in checkpoint.outcomes.values() if row["required"] and row["kind"] == "action")
+    return done < planned
+
+
 def _scheduler_creation_guard_result(
     invocation: ToolInvocation,
     tool_results: Iterable[ToolResult],
@@ -522,7 +537,14 @@ def _scope_required_tool_names(
     tool_results: Iterable[ToolResult] | None,
 ) -> set[str]:
     required = _last_scope_names(tool_results, "required_tool_names")
-    return required if required is not None else set(_required_tool_names_from_turn_scope(tool_registry))
+    if required is None:
+        return set(_required_tool_names_from_turn_scope(tool_registry))
+    if getattr(getattr(tool_registry, "turn_tool_scope_decision", None), "tracking_question_deferred", False):
+        # The last plan can be older than the held question. Its tracker waits for the user, so it is not missing.
+        from nullion.turn_context_policy import TRACKING_SETUP_TOOLS
+
+        required = required - TRACKING_SETUP_TOOLS
+    return required
 
 
 def _scheduler_action_contract(tool_registry: object | None, tool_results: Iterable[ToolResult] | None) -> str:
@@ -565,7 +587,8 @@ def _missing_scope_action_nudge(missing: str) -> str:
         return (
             "The current tool scope is for changing a scheduled task or reminder, but only read tools "
             "have completed. Continue the same user request by running the appropriate registered "
-            "scheduler mutation tool, or ask the user for the missing schedule/detail with exactly one "
+            "scheduler mutation tool with the most likely reading of an open detail. Only if the request gives no "
+            "schedule at all, or it is unclear which saved job is meant, ask for that with exactly one "
             "numbered options list that allows a numeric reply. Do not finish by listing scheduled tasks or with a "
             "generic failure."
         )
@@ -618,6 +641,47 @@ def _single_cron_nudge(state, tool_results) -> dict | None:
     return None
 
 
+# These change something that is already saved. Without a match there is nothing to do and nothing to ask.
+_SAVED_JOB_TOOLS = SCHEDULER_MUTATION_TOOLS - {"create_cron", "set_reminder", "create_live_tracker"}
+
+
+def _is_whole_job_list(output) -> bool:
+    """A search, one id, a creator or a later page can come back empty while jobs are saved."""
+    return not (output.get("search_match") or (output.get("inventory_scope") or {}).get("target_id")
+                or (output.get("creator_attribution") or {}).get("filter", "all") != "all"
+                or output.get("matched_count"))
+
+
+def _saved_jobs_for_change(tool_registry, tool_results) -> tuple[list, bool] | None:
+    """The saved jobs a planned change could mean, and whether an empty list proves that none is saved.
+
+    None if something new was planned or a list was not read to its end.
+    """
+    planned = SCHEDULER_MUTATION_TOOLS & (_last_scope_names(tool_results, "requested_required_tool_names")
+                                          or _scope_required_tool_names(tool_registry, tool_results))
+    if not planned or not planned <= _SAVED_JOB_TOOLS:
+        return None
+    rows, whole = [], True
+    for reader, key, tools in (("list_crons", "crons", {"delete_cron", "toggle_cron", "update_cron"}),
+                               ("list_reminders", "reminders", {"delete_reminder", "update_reminder"})):
+        if not planned & tools:
+            continue
+        lists = [row.output for row in tool_results or () if row.tool_name == reader and row.status == "completed"
+                 and isinstance(row.output, Mapping) and isinstance(row.output.get(key), (list, tuple))]
+        if not lists or lists[-1].get("has_more"):
+            return None
+        output = next((found for found in reversed(lists) if not found[key] and _is_whole_job_list(found)), lists[-1])
+        rows.extend(output[key])
+        if not output[key] and not _is_whole_job_list(output):
+            whole = False
+            rows.extend({"name": name} for name in (output.get("search_match") or {}).get("closest_names") or ())
+    return rows, whole
+
+
+def _nothing_saved_to_change(tool_registry, tool_results) -> bool:
+    return _saved_jobs_for_change(tool_registry, tool_results) == ([], True)
+
+
 def _missing_scope_action_final_reply(missing: str, *, tool_results=None, tool_registry=None, answer=None,
                                        asked=False) -> str:
     from nullion.response_sanitizer import _format_action_receipt
@@ -648,6 +712,17 @@ def _missing_scope_action_final_reply(missing: str, *, tool_results=None, tool_r
         already_said = question.endswith(left) or question == _missing_scope_action_final_reply(
             missing, tool_results=tool_results, tool_registry=tool_registry)
         return question if already_said else f"{question}\n\n{left}"
+    if missing == "scheduler mutation" and (saved := _saved_jobs_for_change(tool_registry, tool_results)) is not None:
+        # The saved jobs were read and none was changed, so there is no schedule to ask for. The model's answer
+        # may claim a change. It stays only if nothing fits, because then there was nothing to change.
+        left = "No scheduled task or reminder was changed."
+        if saved != ([], True):
+            names = [" ".join(str(row.get("name") or row.get("text") or "").split()) for row in saved[0] if isinstance(row, Mapping)]
+            names = list(dict.fromkeys(name for name in names if name))
+            shown = "\n".join(f"- {name[:120]}" for name in names[:10])
+            more = f"\n- and {len(names) - 10} more" if len(names) > 10 else ""
+            return f"{left} These are saved:\n{shown}{more}" if names else left
+        return question if question.endswith(left) else f"{question}\n\n{left}".strip()
     if missing == "scheduler mutation":
         return (
             "I can set that up, but I need the missing schedule or task detail first.\n\n"
@@ -1150,6 +1225,35 @@ def _scope_request_stalled(tool_results: Iterable[ToolResult] | None) -> bool:
     return repeated
 
 
+# What a plan can name beside its tools: a new one of these is new work, for both rules about repeated requests.
+_PLANNED_SOURCES = ("connector_app_ids", "initial_public_search", "initial_public_pages")
+
+
+def tool_request_brought_nothing(tool_results: Iterable[ToolResult] | None) -> bool:
+    """Whether the last step only asked for tools that this request already had and used, for the same goals.
+
+    An accepted request with another tool, app, search, page or goal is a new plan, and a required tool that never ran is
+    still to come.
+    """
+    rows = list(tool_results or ())
+    scopes = [row for row in rows if row.tool_name == "request_tool_scope"
+              and normalize_tool_status(row.status) == "completed" and isinstance(row.output, Mapping)]
+    if len(scopes) < 2 or scopes[-1] is not rows[-1]:
+        return False
+    last, earlier = scopes[-1].output, [row.output for row in scopes[:-1]]
+    if last.get("outcome_validation_error") or last.get("outcome_validation_errors"):
+        return False
+    new = ("selected_tool_names", "required_tool_names", "capabilities", *_PLANNED_SOURCES)
+    # A planned search can be an object with its own query and goal, so entries are compared as text.
+    names = lambda output, *keys: {(key in _PLANNED_SOURCES and key, json.dumps(name, sort_keys=True, default=str))
+                                   for key in keys for name in output.get(key) or ()}
+    goals = lambda output: {(goal.get("id"), goal.get("kind"), goal.get("status"))
+                            for goal in (output.get("request_outcomes") or {}).get("outcomes") or () if isinstance(goal, Mapping)}
+    had = set().union(*(names(output, *new) for output in earlier))
+    ran = {row.tool_name for row in rows}
+    return names(last, *new) <= had and set(last.get("required_tool_names") or ()) <= ran and goals(last) == goals(earlier[-1])
+
+
 def _goal_refusals(tool_results: Iterable[ToolResult] | None) -> dict[str, int]:
     """How often each unproved goal's evidence was refused, however many reads ran between the tries."""
     refused: dict[str, int] = {}
@@ -1174,7 +1278,6 @@ def _scope_execution_contract(result):
         "embedded_media_artifact_extensions",
         "excluded_artifact_extensions",
         "capabilities",
-        "connector_app_ids",
         "scheduler_action",
         "scheduler_target_scope",
         "scheduler_selection_policy",
@@ -1183,8 +1286,7 @@ def _scope_execution_contract(result):
         "requested_outcome",
         "source_resolution_required",
         "source_selection_required",
-        "initial_public_search",
-        "initial_public_pages",
+        *_PLANNED_SOURCES,
     )
     output = result.output if isinstance(result.output, Mapping) else {}
     return {

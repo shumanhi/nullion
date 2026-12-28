@@ -46,7 +46,11 @@ def test_live_alert_ui_and_durable_receipt_skip_slow_full_snapshot(tmp_path,monk
         finally:browser.close()
     assert not full_calls,'Delivery waited for a full runtime snapshot'
     assert statistics.mean(samples)<2 and max(samples)<3.5,samples
+    # The alert's history and notice ledger, checked above, are its durable receipts. The audit
+    # event is only tried for 0.1 s and otherwise waits in memory for the next ordinary save.
+    original(runtime)
     restored=bootstrap_persistent_runtime(tmp_path/'runtime.db')
-    events=[event for event in restored.store.events if event.event_type=='live_tracker.notification.sent']
+    from nullion.saved_history import saved_events
+    events=saved_events(restored.store,'live_tracker.notification.sent')
     assert {event.payload['tracker_id'] for event in events}=={ident for cid,ident in identities}
     assert len(reads)==3

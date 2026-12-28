@@ -167,33 +167,94 @@ _SEARCH_UNAVAILABLE = (
 )
 
 
-# After this many programs that show nothing new, a job stops reading and writes.
+# After this many programs that show nothing new, Nullion stops reading and writes.
 # After twice as many, a report it still owes is written from what was read.
 _UNCHANGED_PROGRAMS = 3
+# A chat's writer gets public pages whole, up to 120,000 characters each, and of longer ones what programs looked at.
+# So cutting them into ever new pieces ends after this many programs.
+_CUTTING_PROGRAMS = 5
 
 
-def _close_repeating_job(state):
-    """End the research of a scheduled run that only repeats what it already showed."""
+def _owes_more_than_an_answer(state, workflow):
+    """Whether this chat still has a file or something else to make from what it read."""
+    from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS
+
+    return _turn_has_artifact_delivery_contract(state) or any(
+        row["required"] and row["kind"] not in RESEARCH_ANSWER_OUTCOME_KINDS | {"action"}
+        for row in workflow.outcomes.values())
+
+
+def _close_repeating_research(state):
+    """End research that only repeats what it already showed. In a chat, a file still to be made keeps it open.
+
+    An open change does not: closing research leaves its tools available.
+    """
     from nullion.research_budget import current_budget
-    from nullion.retained_work_context import unchanged_program_rounds
+    from nullion.retained_work_context import programs_since_a_source, unchanged_program_rounds
 
     budget = current_budget()
-    if budget is None or not _state_is_scheduled_task_run(state) or state.get("scheduled_artifact_recovery"):
+    if budget is None or state.get("scheduled_artifact_recovery"):
         return 0
+    if not _state_is_scheduled_task_run(state):
+        workflow = state.get("workflow_checkpoint")
+        if workflow is None or _owes_more_than_an_answer(state, workflow):
+            return 0
     if not budget.active or not budget.completed_sources or budget.required_sources - budget.attempted_sources:
         # Research that has not happened yet can't have run dry.
         return 0
-    repeats = unchanged_program_rounds(state.get("tool_results") or ())
-    if repeats >= _UNCHANGED_PROGRAMS:
+    results = state.get("tool_results") or ()
+    repeats = unchanged_program_rounds(results)
+    if repeats >= _UNCHANGED_PROGRAMS or (
+            not _state_is_scheduled_task_run(state) and (programs_since_a_source(results) or 0) >= _CUTTING_PROGRAMS):
         budget.finish_research("no_new_evidence")
     return repeats
+
+
+def _answer_sent_back(state):
+    """The last answer written in this turn that a check sent back, with what is still open below it.
+
+    A check can add to an answer or ask for a correction. When no step is left for that, the person still gets
+    the answer. Jobs and files keep their own rules for what may be delivered.
+    """
+    from nullion.redaction import redact_text
+    from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS, pending
+
+    if _state_is_scheduled_task_run(state) or _turn_has_artifact_delivery_contract(state):
+        return None
+    request = str(state.get("user_message") or "").strip()
+
+    def text_of(message):
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        return "\n".join(str(block.get("text") or "") for block in content or ()
+                         if isinstance(block, Mapping) and block.get("type") == "text")
+
+    messages = state.get("messages") or ()
+    asked = next((position for position in range(len(messages) - 1, -1, -1) if messages[position].get("role") == "user"
+                  and request and request in text_of(messages[position])), None)
+    if asked is None:
+        return None  # Without its place, an answer to an earlier question could pass for this one.
+    for message in reversed(messages[asked + 1:]):
+        text = text_of(message).strip()
+        if message.get("role") != "assistant" or not text or any(
+                isinstance(block, Mapping) and block.get("type") == "tool_use"
+                for block in message["content"] if not isinstance(message["content"], str)):
+            continue
+        workflow = state.get("workflow_checkpoint")
+        # The answer names missing facts itself. An open change must never pass as done.
+        left = [" ".join(redact_text(row["description"]).split())[:240]
+                for row in (pending(workflow.outcomes) if workflow is not None else {}).values()
+                if row["kind"] not in RESEARCH_ANSWER_OUTCOME_KINDS]
+        return "\n".join((text, "", "**Not done yet**", *(f"- {item}" for item in left))) if left else text
+    return None
 
 
 def _model_preflight(state: _AgentTurnGraphState):
     state = state.copy()
     from nullion.research_budget import prepare_model
 
-    repeats = _close_repeating_job(state)
+    repeats = _close_repeating_research(state)
     research_budget = prepare_model(state)
     listing_selection = _compact_listing_selection(state)
     compact_listing = (
@@ -301,6 +362,11 @@ def _model_preflight(state: _AgentTurnGraphState):
             return _complete_listing_selection(state, compact_listing)
         prepared = _current_prepared_answer(state)
         message = prepared.outcome.user_visible_message if prepared else None
+        if message is None and (written := _answer_sent_back(state)):
+            return _complete_agent_turn(
+                state, final_text=written, response_fulfilled=False, completion_failure_reply=written,
+                retain_verified_partial=True,
+            )
         if _state_is_scheduled_task_run(state) and _turn_has_artifact_delivery_contract(state):
             state = {
                 **state,
@@ -495,6 +561,12 @@ def _stop_refused_proof(turn: _ModelRequest) -> bool:
     return False
 
 
+def _can_end_in_answer(turn: _ModelRequest) -> bool:
+    """Whether research can stop here with a written answer. A job and an owed file have to be finished instead."""
+    return (turn.budget is not None and not _state_is_scheduled_task_run(turn.state)
+            and not _turn_has_artifact_delivery_contract(turn.state))
+
+
 def _recover_model_scope(turn: _ModelRequest):
     """Retry the scoped operation without replaying successful effects."""
     turn.iterations += 1
@@ -508,15 +580,16 @@ def _recover_model_scope(turn: _ModelRequest):
         from nullion.request_outcomes import research_recovery_documents
         from nullion.workflow_recovery import fingerprint
 
-        # One correction for each real step. Asking for other tools again does not earn another.
-        substantive = next((row for row in reversed(turn.results) if row.tool_name != "request_tool_scope"), None)
+        # One correction for each real step. Asking for other tools again does not earn another. Looking into saved text
+        # does not either, where the next stop is an answer. A job or a file would end unfinished there.
+        ends_in_answer = _can_end_in_answer(turn)
+        idle = {"request_tool_scope", *(("inspect_retained_evidence",) if ends_in_answer else ())}
+        substantive = next((row for row in reversed(turn.results) if row.tool_name not in idle), None)
         key = fingerprint([substantive.invocation_id if substantive is not None else "", "scope"])
         if turn.state.get("scope_stall_repair_key") == key:
             if recovery := _scheduled_artifact_recovery_update(turn.state):
                 return _ResumeModel(recovery)
-            if (turn.budget is not None and not turn.budget.writing()
-                    and not _state_is_scheduled_task_run(turn.state)
-                    and not _turn_has_artifact_delivery_contract(turn.state)):
+            if ends_in_answer and not turn.budget.writing():
                 turn.budget.finish_research("scope_selection_stalled")
                 return None
             from nullion.review_publication import render_incomplete_review
@@ -548,11 +621,9 @@ def _recover_model_scope(turn: _ModelRequest):
         ][:8]
         checkpoint = turn.state.get("workflow_checkpoint")
         if (
-            turn.budget is not None
+            ends_in_answer
             and checkpoint is not None
             and not page_reads
-            and not _state_is_scheduled_task_run(turn.state)
-            and not _turn_has_artifact_delivery_contract(turn.state)
             and not _explicit_read_targets(_public_read_request(turn.state))
             and _fresh_public_link_research(turn.results, checkpoint.outcomes, include_listed_links=True)
             and research_recovery_documents(current_page_results, turn.budget.source_completed)
@@ -744,7 +815,7 @@ def _retry_after_timeout(plan: _PreparedModel, attempt: _ModelAttempt, number: i
         number,
         attempt.timeout,
     )
-    if not turn.state.get("research_findings") and (
+    if not (turn.checkpoint and turn.checkpoint.findings) and (
         native := _complete_native_read_presentation(turn.state, turn.checkpoint, recovery_reason="timeout")
     ):
         return native

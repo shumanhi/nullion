@@ -22,10 +22,9 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
-import threading
 import time
 from types import SimpleNamespace
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Callable, Iterable, Literal, TypedDict
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -46,6 +45,7 @@ from nullion.agent_turn_limits import (
 )
 from nullion.approval_markers import ORPHAN_APPROVAL_REQUEST_REPLY
 from nullion.approvals import ApprovalRequest, ApprovalStatus, create_approval_request
+from nullion.reasoning_guidance import RECENT_REFERENCE_GUIDANCE
 from nullion.recovery_contract import required_read_source
 from nullion.artifacts import (
     ARTIFACT_DELIVERY_ROLES,
@@ -76,12 +76,10 @@ from nullion.attachment_format_graph import (
 )
 from nullion.builder_observer import (
     TurnOutcome,
-    TurnSignal,
-    detect_patterns,
     extract_turn_signal,
 )
 from nullion.builder import BuilderDecisionType, BuilderProposal, format_builder_proposal_notification
-from nullion.builder_reflector import browser_skill_evidence, reflect_on_pattern, reflect_on_turn
+from nullion.builder_reflector import browser_skill_evidence, reflect_on_turn
 from nullion.chat_attachments import (
     attachment_processing_failure_reply,
     chat_attachment_content_blocks,
@@ -113,6 +111,7 @@ from nullion.connector_prompt_context import (
     cached_active_connector_app_id_providers,
     format_active_connector_provider_context_for_prompt,
     mentioned_connector_app_ids,
+    possible_app_names_hint,
 )
 from nullion.conversation_runtime import (
     ConversationBranch,
@@ -123,7 +122,7 @@ from nullion.conversation_runtime import (
 from nullion.health import HealthIssueType
 from nullion.artifact_workflow_graph import ArtifactWorkflowResult, run_pre_chat_artifact_workflow
 from nullion.fetch_artifact_workflow import run_fetch_artifact_workflow
-from nullion.intent_router import selected_numbered_option_context
+from nullion.intent_router import classify_turn_disposition_with_reason, selected_numbered_option_context
 from nullion.latency_phases import (
     PHASE_BUILD_CONTEXT,
     PHASE_CHECK_ATTACHMENTS,
@@ -222,10 +221,7 @@ from nullion.reviewed_arguments import FINGERPRINT_KEY, approved_arguments
 from nullion.scheduler_context_compaction import compact_list_crons_output_for_context
 from nullion.screenshot_delivery import ScreenshotDeliveryResult
 from nullion.skill_usage import (
-    LEARNED_SKILL_INJECT_MIN_SCORE,
-    LearnedSkillUsageHint,
     BrowserSkillUsage,
-    build_learned_skill_usage_hint,
     browser_skills_for_principal,
 )
 from nullion.suspended_turns import SuspendedTurn
@@ -242,6 +238,7 @@ from nullion.task_frames import (
 from nullion.task_planner import TaskPlanner
 from nullion.tips import IMAGE_GENERATION_SETUP_TIP, format_setup_tip
 from nullion.tools import (
+    _principal_workspace_file_roots,
     ToolInvocation,
     ToolRegistry,
     ToolResult,
@@ -266,6 +263,7 @@ from nullion.turn_context_policy import (
     tool_registry_allows_skill_pack_context,
     tool_registry_allows_skill_pack_prompt_context,
     turn_tool_registry_for_evidence,
+    tool_registry_allows_connector_context,
     turn_tool_scope_decision_may_apply,
     _tool_scope_decision_has_substantive_scope,
     turn_tool_evidence_needs_model_scope_decision,
@@ -276,6 +274,7 @@ from nullion.users import (
     is_authorized_messaging_identity,
     is_authorized_telegram_chat,
     resolve_messaging_user,
+    tool_blocked_for_principal,
 )
 from nullion.workspace_storage import format_workspace_storage_for_prompt
 
@@ -418,6 +417,7 @@ def _metadata_chat_reply(reply: object, **metadata: object) -> MetadataChatReply
             pass
     return wrapped
 _MAX_CHAT_TURNS = 6
+_MAX_EARLIER_REQUESTS = 24
 _MAX_RECENT_TOOL_CONTEXT_TURNS = 16
 _MAX_APPROVAL_PROMPT_TURNS = 20
 _MAX_STORED_TOOL_OUTPUT_CHARS = 12_000
@@ -426,7 +426,7 @@ _AUTO_HISTORY_CONTEXT_MIN_SCORE = 2
 _AUTO_HISTORY_EVIDENCE_CONTEXT_LIMIT = 6
 _AUTO_HISTORY_SCOPE_EVIDENCE_LIMIT = 2
 _CHAT_STABLE_CONTEXT_CACHE_MAX_ENTRIES = 32
-_CHAT_STABLE_CONTEXT_CACHE_VERSION = "v18"
+_CHAT_STABLE_CONTEXT_CACHE_VERSION = "v19"
 _DIAGNOSTIC_ATTACHMENT_SUFFIXES = frozenset({".log"})
 _EMAIL_TARGET_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 _PRIMARY_RENDERED_ARTIFACT_SUFFIXES = frozenset(
@@ -875,20 +875,9 @@ def _chat_enabled_skill_pack_signature(settings: object | None) -> object:
 
 
 _BUILDER_PROPOSAL_NUDGE_STATE: WeakKeyDictionary[PersistentRuntime, tuple[str, ...]] = WeakKeyDictionary()
-# Rolling window of TurnSignals — kept in memory per process, max 100 signals.
-# Used by Builder's pattern detector; no persistence needed (session-scoped).
-_TURN_SIGNAL_WINDOW: list[TurnSignal] = []
-_TURN_SIGNAL_WINDOW_LOCK = threading.Lock()
-_TURN_SIGNAL_WINDOW_MAX = 100
-# Minimum pattern confidence before we ask the LLM to synthesise a skill.
-# The detector reaches ~0.58 at three matching tool-backed turns, which is
-# enough to catch repeated workflows without firing on a one-off.
-_PATTERN_REFLECTION_CONFIDENCE_THRESHOLD = 0.58
 # Tracks newly auto-accepted skills per runtime so we can show a one-shot
 # "✨ Learned: X" notification in the next reply.
 _NEWLY_LEARNED_SKILLS: WeakKeyDictionary = WeakKeyDictionary()  # runtime -> conversation_id -> list[title]
-# Retained for API compatibility; free-form skill matching is disabled.
-_SKILL_INJECT_MIN_SCORE = LEARNED_SKILL_INJECT_MIN_SCORE
 
 
 def _is_internal_scheduled_task_context(text: object) -> bool:
@@ -1606,19 +1595,29 @@ def _messaging_turn_fast_profile_candidate(
     )
 
 
-def _web_followup_scope_belongs_to_main_model(
-        evidence, disposition, *, new_research_reply=False, answers_our_question=False) -> bool:
-    """Whether the main model picks earlier pages and tools itself, without a separate scope call before it.
+def _continued_web_answer(runtime, evidence, turn) -> str | None:
+    """"finished" or "open_parts" if this message goes on from a delivered answer that used public pages alone.
 
-    It does so for a new or refined goal that builds on public pages alone. Links, files, a numbered
-    choice and account sources keep the separate decision, because it settles what that input means.
-    An answer to our own question, by number or in words, is no new goal for those pages either.
+    A picked number counts too: its meaning is settled before, from the list it belongs to.
+    After a stopped request, a waiting question, links, files or account sources the main model chooses the evidence.
     """
-    refined = (disposition in {ConversationTurnDisposition.BACKGROUND_FOLLOW_UP, ConversationTurnDisposition.REVISE}
-               and set(evidence.prior_tool_scopes) == {"web"})
-    return bool(evidence.retained_read_available and (new_research_reply or refined)
-                and not (answers_our_question or evidence.has_url_target or evidence.has_attachments
-                         or evidence.artifact_requested or evidence.numbered_option_selected))
+    if (turn.disposition is not ConversationTurnDisposition.CONTINUE or not evidence.retained_read_available
+            or set(evidence.prior_tool_scopes) != {"web"} or evidence.has_url_target or evidence.has_attachments
+            or evidence.has_email_address_target or evidence.artifact_requested):
+        return None
+    parent = next((event for event in reversed(runtime.store.list_recent_conversation_events_after_reset(
+        turn.conversation_id, event_type="conversation.chat_turn", limit=50))
+        if event.get("turn_id") == turn.parent_turn_id), None)
+    if not parent or parent.get("pending_request"):
+        return None
+    if parent.get("response_fulfilled") is True:
+        return "finished"
+    # Clicks and programs may have changed something. After those the main model looks at the whole request.
+    names = {row.get("tool_name") for row in parent.get("tool_results") or () if isinstance(row, dict)}
+    delivered = (parent.get("response_fulfilled") is False and not parent.get("needs_input")
+                 and parent.get("history_state") != "suspended")
+    return "open_parts" if delivered and names <= {
+        "request_tool_scope", "inspect_retained_evidence", "web_search", "browser_read_pages"} else None
 
 
 def _messaging_turn_skip_tool_scope_decision(
@@ -1768,10 +1767,6 @@ def _classify_chat_backend_issue_type(detail: str) -> HealthIssueType:
     if "timed out" in lowered or "timeout" in lowered:
         return HealthIssueType.TIMEOUT
     return HealthIssueType.ERROR
-
-
-def _handle_verbose_command(message: str) -> str | None:
-    return _handle_verbose_command_for_chat(None, message, chat_id=None)
 
 
 def _session_activity_trace_setting(runtime: PersistentRuntime, *, chat_id: str | None) -> bool | None:
@@ -3026,7 +3021,28 @@ def _replay_would_change_owner(approval, chat_id: str | None, settings: NullionS
     return member is not None and member_principal(_principal_id_for_chat(chat_id, settings)) != member
 
 
+def _with_resumed_performance(resume):
+    """Work that goes on after a card gets the same count as any other reply."""
+    @wraps(resume)
+    def measured(runtime, **options):
+        from nullion.approval_markers import split_tool_approval_marker
+        from nullion.turn_performance import current_turn_performance, measured_turn, with_performance
+
+        if current_turn_performance() is not None:
+            return resume(runtime, **options)  # Allowed by a typed message, whose reply shows the count.
+        chat_id = options.get("chat_id")
+        with measured_turn(runtime, shown=performance_display_enabled_for_chat(runtime, chat_id=chat_id),
+                           conversation_id=_conversation_id_for_chat(chat_id),
+                           turn_id=options.get("turn_id")) as measurement:
+            reply = resume(runtime, **options)
+        if measurement.calls and isinstance(reply, str) and split_tool_approval_marker(reply) is None:
+            return with_performance(reply, measurement.visible_footer())
+        return reply
+    return measured
+
+
 @tracks_approval_resume
+@_with_resumed_performance
 def resume_approved_telegram_request(
     runtime: PersistentRuntime,
     *,
@@ -4387,20 +4403,48 @@ def _starts_a_new_request(result) -> bool:
     return not turn_is_context_linked(result) and reason.rpartition(":")[2] == "model_structured_separate"
 
 
-def _earlier_messages_prompt(thread: list[dict[str, str]]) -> str | None:
-    """What the person wrote before a new request, without the answers.
+def _sent_file_roots(conversation_id: str, principal_id: str | None) -> tuple[Path, ...]:
+    """Where files that this person sent in this chat are kept. The web chat has one folder outside the workspaces."""
+    from nullion.messaging_adapters import messaging_upload_root
 
-    An earlier answer or a choice from its menu would steer the plan of a request that has nothing to do with it.
-    What the person said about themselves can still matter.
+    web = (messaging_upload_root().resolve(),) if conversation_id.startswith("web:") else ()
+    return (*_principal_workspace_file_roots(principal_id), *web)
+
+
+def _earlier_messages_prompt(runtime, conversation_id: str, *, shown: int, separate: bool, roots=()) -> str | None:
+    """What the person wrote earlier in this chat and which files they sent, without the answers.
+
+    The last messages alone leave out what a person still has in mind, such as the trip from an hour ago. An earlier
+    answer or a choice from its menu would steer the plan of a request that has nothing to do with it.
     """
-    said = [text for turn in thread[-_MAX_CHAT_TURNS:]
-            if (text := str(turn.get("user") or "").strip()) and not text.isdecimal()]
+    read = getattr(runtime.store, "list_recent_requests_after_reset", None)
+    rows = read(conversation_id, limit=_MAX_EARLIER_REQUESTS) if callable(read) else []
+    from nullion.chat_store import _parse_iso_datetime
+    from nullion.research_page_dates import local_zone
+
+    zone, said = local_zone(_current_user_timezone_name(), "UTC"), []
+    for row in rows:
+        text = " ".join(row["user"].split())
+        # What is shown in full below only needs its files here.
+        # In a chat with several people, only files that the current person may open.
+        files = [path for path in row["files"] if any(Path(path).resolve().is_relative_to(root) for root in roots)
+                 and Path(path).is_file()][:4]
+        if files or row["newer"] >= shown and text and not text.isdecimal():
+            sent = _parse_iso_datetime(row["at"])
+            said.append({**({"sent": sent.astimezone(zone).strftime("%a %Y-%m-%d %H:%M")} if sent else {}),
+                         "message": _trim_context_text(text, 300), **({"files": files} if files else {})})
     if not said:
         return None
     return (
-        "The current message is a new request of its own. Plan and answer it from its own words. The requests in these "
-        "earlier messages were dealt with already. What the person said about themselves and any lasting wish still "
-        "applies. The topics, conditions, choices and search words of those earlier requests do not:\n" + json.dumps([_trim_context_text(text, 500) for text in said], ensure_ascii=False))
+        "Earlier messages of the user in this chat, oldest first, with the files they sent. A day in one of them, such "
+        "as Friday or tomorrow, counts from the date it was sent. "
+        + ("The current message does not continue the request before it. " if separate else "")
+        + "Those requests were dealt with already. What the person said about themselves and any lasting wish still "
+        "applies. The topics, conditions, choices and search words of those requests do not, unless the current message "
+        "points back to one of them, such as to a trip, a thing or a photo that it does not name. "
+        "Then they count as messages of this chat for the routing context above. "
+        "Open a file by its path. chat_history_search finds the answers:\n"
+        + json.dumps(said, ensure_ascii=False))
 
 
 def _conversation_parent_is_visible(
@@ -5086,18 +5130,19 @@ def _conversation_context_boundary_prompt(result) -> str | None:
         return None
     return (
         "Conversation routing context: the runtime recorded this message as a new independent turn "
-        "with no linked active or prior task. The recent transcript is background memory only. "
-        "Do not treat an earlier artifact, scheduled job, task, branch, or file as the selected target "
-        "unless the current user message identifies it with explicit runtime evidence such as an "
-        "attachment, URL, slash/operator command, approval/action state, artifact descriptor, current "
-        "active task-frame state, an automatic saved-chat lookup candidate, a message Nullion sent on its own that is "
-        "listed for this request, or an unambiguous name/id supplied by the user. "
+        "with no linked active or prior task, so no earlier task goes on by itself. If the message names its own "
+        "subject, plan it from its own words. If it points to something without naming it, find out what it means. "
+        "Runtime evidence comes first: an attachment, URL, slash/operator command, approval/action state, artifact "
+        "descriptor, current active task-frame state, an automatic saved-chat lookup candidate, a message Nullion sent "
+        "on its own that is listed for this request, or an unambiguous name/id supplied by the user. "
         "A list of trackers, scheduled jobs or reminders is runtime evidence too when its result has only_target: "
         "follow the note in it, act without asking which one, and name the item in the answer. "
         "Plan it that way: list the items, act on only_target, and ask only when several really fit. "
+        "If the message does not name the item, list them all: a list narrowed to a guessed name hides the others that fit. "
         "Approval rules still apply. If saved-chat candidates are present, use the newest structured candidate "
         "that resolves the current reference instead of asking the user to repeat details. If the referent "
-        "is still not determined by runtime evidence, ask a brief clarification instead of choosing a previous topic. "
+        "is still not determined by runtime evidence, use the messages of this chat: "
+        f"{RECENT_REFERENCE_GUIDANCE} "
         "This task boundary does not erase saved user profile or preferences. Use those defaults for the "
         "current request; a location from an unrelated task does not override the saved default location."
     )
@@ -5122,10 +5167,9 @@ def _compact_unstructured_followup_guard_prompt(
         "artifact descriptor, task/frame state, numbered-option reply, or direct platform reply anchor. "
         "A message Nullion sent on its own that is listed for this request, or only_target in a list result, "
         "does identify the target as described there. "
-        "Do not choose an older artifact, scheduled task, account object, branch, file, or prior topic from "
-        "history just because it is recent. First resolve the current request using its named target and "
-        "saved user profile/defaults. A short message can be a complete new request. Ask a brief clarification "
-        "only if required details remain unresolved; do not ask the user to repeat known profile information."
+        "A short message can be a complete new request. First resolve it using its named target and "
+        f"saved user profile/defaults. Then use the recent messages of this chat: {RECENT_REFERENCE_GUIDANCE} "
+        "Do not ask the user to repeat known profile information."
     )
 
 
@@ -7074,17 +7118,11 @@ def _active_connector_structured_tools_for_retry(
     return tuple(names)
 
 
-def _retry_available_tool_names(
-    registry: object | None,
-    *,
-    allow_connector_runtime_load: bool = True,
-) -> frozenset[str]:
+def _retry_available_tool_names(registry: object | None) -> frozenset[str]:
     return frozenset(
         {
             *_registry_tool_names(registry),
-            *_active_connector_structured_tools_for_retry(
-                allow_runtime_load=allow_connector_runtime_load,
-            ),
+            *_active_connector_structured_tools_for_retry(),
         }
     )
 
@@ -7274,8 +7312,9 @@ def _scoped_registry_from_completed_scope_results(
     )
     if decision is None:
         return None
-    current_policy = getattr(getattr(registry, 'turn_tool_scope_decision', None), 'evidence_policy', 'fresh')
-    if current_policy in {'retained', 'mixed'}:
+    current = getattr(registry, 'turn_tool_scope_decision', None)
+    current_policy = getattr(current, 'evidence_policy', 'fresh')
+    if current_policy in {'retained', 'mixed'} and not getattr(current, 'evidence_policy_open', False):
         decision = replace(decision, evidence_policy=current_policy)
     requested_tool_names = tuple(
         name
@@ -7505,7 +7544,7 @@ def _run_chat_turn_missing_tool_scope_retry(
                                     "role": "user",
                                     "content": [{"type": "text", "text": json.dumps({
                                         "original_request": user_message,
-                                        "scheduler_evidence": _compact_tool_results_for_context(
+                                        "scheduler_evidence": _tool_results_for_prompt(
                                             [read_result], user_message=user_message,
                                         ),
                                     }, ensure_ascii=False)}],
@@ -8749,81 +8788,6 @@ def _completed_account_read_summary_for_schema_followup(
 
 
 _DIRECT_SAFE_READ_TOOL_NAMES = frozenset({"calendar_list", "market_quote", "weather_forecast"})
-
-
-def _direct_safe_read_tool_candidates(
-    registry: object,
-    *,
-    allow_connector_runtime_load: bool = True,
-) -> tuple[str, ...]:
-    candidates: list[str] = []
-    for tool_name in sorted(
-        _retry_available_tool_names(
-            registry,
-            allow_connector_runtime_load=allow_connector_runtime_load,
-        ).intersection(_DIRECT_SAFE_READ_TOOL_NAMES)
-    ):
-        if not _tool_spec_allows_direct_read_retry(registry, tool_name):
-            continue
-        candidates.append(tool_name)
-    return tuple(candidates)
-
-
-def _safe_direct_read_scope_preflight_registry(
-    *,
-    base_tool_registry: object,
-    evidence,
-    model_client: object | None,
-    user_message: str,
-) -> object | None:
-    if model_client is None:
-        return None
-    candidates = _direct_safe_read_tool_candidates(
-        base_tool_registry,
-        allow_connector_runtime_load=False,
-    )
-    if len(candidates) != 1:
-        return None
-    try:
-        decision = build_turn_tool_scope_decision(
-            model_client=_model_client_with_interactive_fast_profile(model_client) or model_client,
-            user_message=user_message,
-            evidence=evidence,
-            registry=base_tool_registry,
-            force_model_decision=True,
-        )
-    except ChatBackendUnavailableError as exc:
-        _preserve_initial_result_after_retry_backend_failure(
-            retry_name="safe_direct_read_scope_preflight",
-            exc=exc,
-        )
-        return None
-    except Exception:
-        logger.debug("Safe direct read scope preflight failed", exc_info=True)
-        return None
-    requested = tuple(
-        dict.fromkeys(
-            str(name or "").strip()
-            for name in [
-                *tuple(getattr(decision, "requested_tool_names", ()) or ()),
-                *tuple(getattr(decision, "required_tool_names", ()) or ()),
-            ]
-            if str(name or "").strip()
-        )
-    )
-    direct_requested = tuple(name for name in requested if name in candidates)
-    if len(direct_requested) != 1 or len(requested) != 1:
-        return None
-    scoped = ScopedTurnToolRegistry(
-        base_tool_registry,
-        evidence=evidence,
-        tool_scope_decision=decision,
-    )
-    return _ToolRegistryAllowedNames(
-        scoped,
-        allowed_tool_names=direct_requested,
-        turn_tool_scope_decision=decision,
-    )
 
 
 def _single_scoped_safe_direct_read_tool(registry: object) -> str | None:
@@ -10799,7 +10763,8 @@ def _accepted_connector_skill_app_ids_for_message(
     runtime: PersistentRuntime | None,
 ) -> tuple[str, ...]:
     providers = _active_connector_app_id_providers_for_message()
-    app_ids = mentioned_connector_app_ids(user_message, providers)
+    # Only an app with its own saved skill counts below, so its plain name is enough.
+    app_ids = mentioned_connector_app_ids(user_message, providers, single_words=True)
     return tuple(
         app_id
         for app_id in app_ids
@@ -11161,10 +11126,9 @@ def _run_chat_turn_schema_followup_tool_retry(
         return initial_result, active_tool_registry, False
     if (getattr(initial_result, "response_fulfilled", None) is True
             and getattr(initial_result, "workflow_checkpoint", None)):
-        from nullion.request_outcomes import current_run_verified_evidence, expand_stored_outcomes, satisfied
+        from nullion.request_outcomes import current_run_verified_evidence, satisfied
 
-        checkpoint = expand_stored_outcomes(initial_result.workflow_checkpoint)
-        outcomes = checkpoint.get("outcomes", {})
+        outcomes = initial_result.workflow_checkpoint.get("outcomes", {})
         results = initial_result.tool_results
         if (outcomes and satisfied(outcomes)
                 and not _turn_still_needs_scoped_required_non_artifact_tools(results)
@@ -13688,9 +13652,11 @@ def _registry_with_inflight_revision_evidence(
                 spec = base_registry.get_spec(name)
             except (KeyError, ValueError):
                 continue
+            from nullion.source_context_projection import saved_in_part, with_whole_pages
             from nullion.tools import is_completed_read_observation, retained_observation_result
             observed = ToolResult(receipt.get('invocation_id') or '', name, 'completed',
-                receipt.get('output') or {}, response_requirements=receipt.get('response_requirements'))
+                with_whole_pages(conversation_id, parent_id, index, receipt.get('output') or {}),
+                response_requirements=receipt.get('response_requirements'))
             if not is_completed_read_observation(observed, base_registry):
                 continue
             invocation_id=f"continuation:{parent_id}:{index}"
@@ -13702,7 +13668,7 @@ def _registry_with_inflight_revision_evidence(
             inherited.response_requirements = {**(inherited.response_requirements or {}),
                 '_retained_observation':deepcopy(origin)}
             results.append(inherited)
-            provenance[invocation_id]=deepcopy(origin)
+            provenance[invocation_id] = {**deepcopy(origin), **({'saved_in_part': True} if saved_in_part(observed.output) else {})}
     if not results:
         return registry
     return _RevisionContinuationRegistry(registry, TurnContinuationEvidence(
@@ -14774,11 +14740,15 @@ def _unfulfilled_turn_reply(result: object | None = None) -> tuple[str, TurnOutc
     # Only the structured terminal failure is safe to retain. An unfulfilled
     # model draft may still claim success or contain an unrelated tool payload.
     failure_reply = getattr(result, "completion_failure_reply", None)
-    return (
-        failure_reply if isinstance(failure_reply, str) and failure_reply.strip()
-        else "I couldn’t finish this request. No usable result was produced.",
-        TurnOutcome.PARTIAL,
-    )
+    if not isinstance(failure_reply, str) or not failure_reply.strip():
+        from nullion.response_sanitizer import _format_action_receipt
+
+        done = [text for row in getattr(result, "tool_results", None) or ()
+                if row.status == "completed" and isinstance(row.output, dict)
+                and isinstance(row.output.get("action_receipt"), dict) and (text := _format_action_receipt(row.output))]
+        failure_reply = ("\n\n".join((*dict.fromkeys(done), "I couldn’t confirm that everything else you asked for is finished."))
+                         if done else "I couldn’t finish this request. No usable result was produced.")
+    return failure_reply, TurnOutcome.PARTIAL
 
 
 def _latest_completed_tool_result(
@@ -15498,7 +15468,7 @@ def _chat_capability_inventory_prompt(
     if tool_registry is None:
         tool_registry = getattr(runtime, "active_tool_registry", None)
     discovery_registry = getattr(runtime, "active_tool_registry", None) or tool_registry
-    from nullion.web_research_policy import format_web_research_guidance, search_setup_needed
+    from nullion.web_research_policy import format_web_research_guidance
 
     active_connector_context = active_connector_provider_context_snapshot(allow_runtime_load=False)
     settings = _load_settings_if_available()
@@ -15508,7 +15478,6 @@ def _chat_capability_inventory_prompt(
         runtime_cache.tool_registry_signature(tool_registry),
         runtime_cache.tool_registry_signature(discovery_registry),
         runtime_cache.prompt_settings_signature(settings),
-        search_setup_needed(settings),
         _chat_installed_dependency_signature(runtime),
         active_connector_context,
     )
@@ -20454,7 +20423,7 @@ def _required_attachment_repair_prompt(
             "spreadsheet_create",
         }
     ]
-    source_evidence = _compact_tool_results_for_context(source_evidence_results)
+    source_evidence = _tool_results_for_prompt(source_evidence_results)
     source_evidence_text = ""
     if source_evidence:
         encoded_evidence = json.dumps(source_evidence, ensure_ascii=False, sort_keys=True, default=str)
@@ -22083,6 +22052,8 @@ def _remember_chat_turn(
     from nullion.turn_dispatch_choices import turn_choice_fields
     event.update(turn_choice_fields(response_presentation, assistant_reply))
     runtime.store.add_conversation_event(event)
+    from nullion.source_context_projection import keep_whole_pages
+    keep_whole_pages(conversation_id, turn_id, tool_results, event["tool_results"])
     # Remember setup as soon as its canonical chat turn is recorded. A silent
     # no-match tracker must not depend on that turn still being in recent
     # history hours later, when its first notice is the expiry message.
@@ -22130,6 +22101,13 @@ def _compact_tool_results_for_context(
     from nullion.artifact_lifecycle import keep_selected_files
 
     return keep_selected_files(tuple(tool_results or ()), compact)
+
+
+def _tool_results_for_prompt(tool_results, *, user_message: str | None = None) -> list[dict[str, object]]:
+    """The same view without the citation bookkeeping, which would only push sources out of a prompt."""
+    from nullion.request_outcomes import without_evidence_references
+
+    return without_evidence_references(_compact_tool_results_for_context(tool_results, user_message=user_message))
 
 
 def _compact_tool_output_for_context(
@@ -22288,7 +22266,9 @@ def _shorten_tool_output_for_context(
                 if isinstance(entry, dict)
             ]
         return compact_archive
-    from nullion.source_observation_contract import compact_source_observations
+    from nullion.source_observation_contract import compact_source_observations, visit_pages_for_history
+    if (visit_pages := visit_pages_for_history(redacted)) is not None:
+        return visit_pages
     source_output = compact_source_observations(
         redacted, max_chars=_MAX_STORED_TOOL_OUTPUT_CHARS, retain_result_page=tool_name == "browser_run_task")
     if source_output is not None:
@@ -22998,10 +22978,9 @@ def _try_builder_reflection(
     tool_results: list[ToolResult] | tuple[ToolResult, ...] | None = None,
     builder_learning_enabled: bool = True,
 ) -> None:
-    """Run Builder reflection after a completed turn.
+    """Save lasting facts, and a way through a website that worked, after a completed turn.
 
-    Extracts a TurnSignal, appends it to the rolling window, checks for
-    repeated patterns, and asks the LLM to propose a skill when warranted.
+    General procedures are not learned: the model knows them, and nothing ever used them.
     Call through _schedule_builder_reflection so this never blocks delivery.
     """
     if not builder_learning_enabled:
@@ -23067,66 +23046,32 @@ def _try_builder_reflection(
         if outcome is TurnOutcome.SUCCESS and BrowserSkillUsage(tool_results or ()).used:
             return
 
-        from uuid import uuid4 as _uuid4
-
-        signal = extract_turn_signal(
-            signal_id=f"sig-{_uuid4().hex[:12]}",
-            user_message=user_message,
-            assistant_reply=assistant_reply,
-            tool_names=tool_names,
-            tool_error_count=tool_error_count,
-            outcome=outcome,
-            conversation_id=conversation_id,
-        )
-        with _TURN_SIGNAL_WINDOW_LOCK:
-            _TURN_SIGNAL_WINDOW.append(signal)
-            # Trim to rolling window size
-            if len(_TURN_SIGNAL_WINDOW) > _TURN_SIGNAL_WINDOW_MAX:
-                del _TURN_SIGNAL_WINDOW[: len(_TURN_SIGNAL_WINDOW) - _TURN_SIGNAL_WINDOW_MAX]
-            window_snapshot = list(_TURN_SIGNAL_WINDOW)
-
         # A successful browser workflow already supplies exact navigation receipts.
         # Use the existing turn reflection once, while its evidence is still available.
         browser_owner = browser_owner or memory_owner
-        if browser_owner and outcome is TurnOutcome.SUCCESS:
-            browser_evidence = browser_skill_evidence(tool_results or ())
-            if browser_evidence.reusable:
-                result = reflect_on_turn(
-                    model_client=model_client,
-                    user_message=user_message,
-                    assistant_reply=assistant_reply,
-                    turn_signal=signal,
-                    browser_evidence=browser_evidence,
-                    browser_owner=browser_owner,
-                )
-                if result.should_propose and result.proposal is not None:
-                    _auto_accept_proposal(runtime, result.proposal, source="turn", conversation_id=conversation_id)
-                return
-
-        # 1. Pattern-first: if a high-confidence repeated pattern exists, reflect on it
-        patterns = detect_patterns(window_snapshot)
-        high_confidence_patterns = [
-            p for p in patterns if p.confidence >= _PATTERN_REFLECTION_CONFIDENCE_THRESHOLD
-        ]
-        if high_confidence_patterns:
-            result = reflect_on_pattern(
-                model_client=model_client,
-                pattern=high_confidence_patterns[0],
-            )
-            if result.should_propose and result.proposal is not None:
-                _auto_accept_proposal(runtime, result.proposal, source="pattern", conversation_id=conversation_id)
+        browser_evidence = browser_skill_evidence(tool_results or ())
+        if not browser_owner or outcome is not TurnOutcome.SUCCESS or not browser_evidence.reusable:
             return
+        from uuid import uuid4 as _uuid4
 
-        # 2. Turn-level: reflect when ≥2 distinct tools were used in a successful turn
-        if len(set(signal.tool_names)) >= 2 and outcome is TurnOutcome.SUCCESS:
-            result = reflect_on_turn(
-                model_client=model_client,
+        result = reflect_on_turn(
+            model_client=model_client,
+            user_message=user_message,
+            assistant_reply=assistant_reply,
+            turn_signal=extract_turn_signal(
+                signal_id=f"sig-{_uuid4().hex[:12]}",
                 user_message=user_message,
                 assistant_reply=assistant_reply,
-                turn_signal=signal,
-            )
-            if result.should_propose and result.proposal is not None:
-                _auto_accept_proposal(runtime, result.proposal, source="turn", conversation_id=conversation_id)
+                tool_names=tool_names,
+                tool_error_count=tool_error_count,
+                outcome=outcome,
+                conversation_id=conversation_id,
+            ),
+            browser_evidence=browser_evidence,
+            browser_owner=browser_owner,
+        )
+        if result.should_propose and result.proposal is not None:
+            _auto_accept_proposal(runtime, result.proposal, source="turn", conversation_id=conversation_id)
 
     except Exception:
         logger.debug("Builder reflection failed (non-fatal)", exc_info=True)
@@ -23188,15 +23133,6 @@ def _schedule_builder_reflection(
         schedule_builder_background_task("chat-builder-reflection", _worker, runtime=runtime)
     except Exception:
         logger.debug("Unable to schedule chat Builder reflection", exc_info=True)
-
-
-def _build_skill_hint(runtime: PersistentRuntime, user_message: str) -> LearnedSkillUsageHint | None:
-    """Return a learned-skill hint only for explicit structured skill selection."""
-    try:
-        return build_learned_skill_usage_hint(runtime.store, user_message, min_score=_SKILL_INJECT_MIN_SCORE)
-    except Exception:
-        logger.debug("Skill hint lookup failed (non-fatal)", exc_info=True)
-        return None
 
 
 def _emit_skill_usage_activity(
@@ -23611,10 +23547,12 @@ def _render_chat_turn(
         if isinstance(reply_context, dict)
         else ""
     )
-    previous_assistant_message = reply_context_text or _previous_assistant_message(thread)
     from nullion.turn_dispatch_choices import conversation_choice_event, recorded_choice_label
 
     choice_event, choice_number = conversation_choice_event(runtime.store, conversation_id, prompt)
+    previous_assistant_message = (reply_context_text
+        or (choice_event["assistant_reply"] if choice_event is not None and choice_event.get("shown_instead") else None)
+        or _previous_assistant_message(thread))
     recorded_choice_turn_id = None
     if (choice_event is not None and "numbered_choices" in choice_event
             and (not reply_context or (explicit_reply_anchor and (
@@ -23729,10 +23667,10 @@ def _render_chat_turn(
             and _chat_message_is_compact_context_reply(prompt)):
         from nullion.turn_dispatch_choices import (
             completed_browser_dispatch_candidates, continue_only_candidate, dispatch_candidate_contexts,
-            waits_with_open_page)
+            first_targets_only, needs_no_question, other_recent_requests, waits_with_open_page)
         from nullion.turn_dispatch_graph import route_turn_dispatch_with_context
 
-        contexts = ()
+        contexts, last_only = (), False
         if unfinished_execution_context:
             # The last request stopped before it finished, so it is the only candidate.
             ids = (unfinished_execution_context["turn_id"],)
@@ -23742,31 +23680,49 @@ def _render_chat_turn(
         else:
             ids, texts = completed_browser_dispatch_candidates(
                 runtime.store, conversation_id, now=datetime.now(UTC))
+            # An answer that did not come from the web is checked here too. The later check is left for a message with a
+            # file, a link, a quote or an open task, which the conditions above keep out.
+            last_only = bool(not ids and ambiguity_classifier is not None and structured_followup_evidence
+                and allow_plain_compact_classification and classify_turn_disposition_with_reason(
+                    prompt, True, ambiguity_fallback=ambiguity_fallback,
+                    previous_assistant_message=previous_assistant_message).reason == "default_independent")
+            if last_only:
+                last_ids, last_texts, last_contexts = other_recent_requests(runtime.store, conversation_id, ())
+                last_only = bool(last_ids) and last_ids[0] == (
+                    runtime.store.get_conversation_head(conversation_id) or {}).get("active_turn_id")
+                if last_only:
+                    ids, texts = last_ids[:1], last_texts[:1]
+                    contexts = ({**last_contexts[0], "earlier_in_chat": False,
+                                 "last_reply": str(previous_assistant_message or "")[:4000]},)
         if ids:
             # Reuse the structured classifier with actual durable identities.
             # A completed read supplies relationship context, not permission
             # to reuse stale or unverified findings.
             turn_latency.mark("completed_source_dispatch_start", detail=len(ids))
             start_history_check()
+            other_ids, other_texts, other_contexts = other_recent_requests(runtime.store, conversation_id, ids)
             candidate = route_turn_dispatch_with_context(
-                prompt, active_turn_ids=ids, active_turn_texts=texts,
+                prompt, active_turn_ids=(*ids, *other_ids), active_turn_texts=(*texts, *other_texts),
                 model_client=model_client or getattr(agent_orchestrator, "model_client", None),
-                candidate_contexts=contexts or dispatch_candidate_contexts(runtime.store, conversation_id, ids, ()),
+                candidate_contexts=(*(contexts or dispatch_candidate_contexts(runtime.store, conversation_id, ids, ())),
+                                    *other_contexts),
                 # The last reply asked a numbered question, so an answer in words belongs to it.
                 # So does the answer to a question about a page that was kept open for it.
-                target_context_selected=bool(unfinished_execution_context) and (
+                target_context_selected=bool(unfinished_execution_context or last_only) and (
                     _assistant_reply_has_numbered_choice_prompt(previous_assistant_message)
-                    or waits_with_open_page(runtime.store, conversation_id, unfinished_execution_context["turn_id"])),
+                    or waits_with_open_page(runtime.store, conversation_id, ids[0])),
             )
-            candidate = continue_only_candidate(candidate, runtime.store, conversation_id, runtime.active_tool_registry)
+            candidate = continue_only_candidate(first_targets_only(candidate, ids), runtime.store, conversation_id,
+                                                runtime.active_tool_registry)
             turn_latency.mark("completed_source_dispatch_done", detail=candidate.reason)
+            left_to_request = needs_no_question(candidate, runtime.store, conversation_id, runtime.active_tool_registry)
             # A failed check on unfinished work never blocks the message with a question.
-            if (not unfinished_execution_context or candidate.unnamed_continuation) and (
-                    question := dispatch_choice_question(candidate)):
+            if (not (unfinished_execution_context or last_only) or candidate.unnamed_continuation) and (
+                    not left_to_request) and (question := dispatch_choice_question(candidate)):
                 return ask_for_target(candidate, question, registered=False)
             if candidate.dependency_turn_ids or candidate.reason == "model_structured_separate":
                 dispatch_kwargs = _conversation_dispatch_kwargs(candidate)
-            elif unfinished_execution_context or (
+            elif unfinished_execution_context or left_to_request or (
                     runtime.store.get_conversation_head(conversation_id) or {}).get("active_turn_id") in ids:
                 # The same active source was already considered with its durable
                 # identity. Do not classify it again under a synthetic ID.
@@ -24108,6 +24064,11 @@ def _render_chat_turn(
         retained_read_available=retained_read_available,
         linked_user_messages=_linked_request_user_messages(runtime, conversation_result, selected_request),
     )
+    from nullion.agent_turn.saved_items import recent_saved_items
+
+    recent_items, previous_exchange = recent_saved_items(runtime.store, conversation_id)
+    turn_tool_evidence = replace(turn_tool_evidence, quoted_message=bool(explicit_reply_anchor),
+                                 recent_saved_items=recent_items, previous_exchange=previous_exchange)
     if browser_skills := browser_skills_for_principal(runtime.store, principal_id):
         turn_tool_evidence = replace(turn_tool_evidence, browser_skills=browser_skills)
     if memory_context:
@@ -24290,18 +24251,20 @@ def _render_chat_turn(
     tracking_question, tracking_answer = tracking_choice_answer(runtime.store, conversation_id,
         conversation_result.turn, option=selected_number,
         label=selected_label if recorded_choice_turn_id is not None else None)
-    defer_related_observation_scope = _web_followup_scope_belongs_to_main_model(
-        turn_tool_evidence, conversation_result.turn.disposition, new_research_reply=new_research_reply,
-        answers_our_question=bool(pending_request) or tracking_answer is not None,
-    ) and not (quoted_cron_name or mentions_current_cron_reference)
     # The answer to a question about a page that was kept open goes on in that page. The main model selects
-    # the browser tools again and names the action, as in the first message. No separate decision about
-    # what was read before can take the tools away.
+    # the browser tools again and names the action, as in the first message.
     kept_browser_page = bool(browser_page or browser_confirmation) and not (
         quoted_cron_name or mentions_current_cron_reference)
     pending_effect_choice = False
-    preserve_current_choice_scope = False
-    related_observation_scope_deferred = False
+    earlier_web_registry = web_answer = None
+    if not (kept_browser_page or new_research_reply or artifact_reference_followup
+            or tracking_answer is not None or quoted_cron_name or mentions_current_cron_reference
+            ):
+        web_answer = _continued_web_answer(runtime, turn_tool_evidence, conversation_result.turn)
+    if web_answer == "open_parts" or web_answer and not pending_request:
+        from nullion.turn_context_policy import earlier_web_answer_registry
+
+        earlier_web_registry = earlier_web_answer_registry(base_tool_registry, turn_tool_evidence)
     if (pending_request and not kept_browser_page and turn_tool_evidence.numbered_option_selected
             and not artifact_reference_followup):
         for name in pending_request['tool_names']:
@@ -24311,18 +24274,8 @@ def _render_chat_turn(
                 continue
             if pending_effect_choice:
                 break
-    safe_direct_read_preflight_registry = (
-        _safe_direct_read_scope_preflight_registry(
-            base_tool_registry=base_tool_registry,
-            evidence=turn_tool_evidence,
-            model_client=getattr(agent_orchestrator, "model_client", None) or model_client,
-            user_message=tool_scope_user_message,
-        )
-        if skip_tool_scope_decision and not artifact_reference_followup and not pending_effect_choice and not kept_browser_page and (
-            turn_tool_evidence.has_url_target or turn_tool_evidence.has_attachments
-            or turn_tool_evidence.numbered_option_selected)
-        else None
-    )
+    # A picked number never opens the waiting action by itself, and nor does what was used before it.
+    preserve_current_choice_scope = pending_effect_choice
     if artifact_reference_followup:
         # An earlier attachment and a current format reference identify context,
         # not a new delivery request. Let the normal agent select structured
@@ -24348,67 +24301,37 @@ def _render_chat_turn(
             if tracking_question and tracking_question.get("choice_scope_is_plain") is True else None) is not None:
         active_turn_tool_registry = picked_tracking_registry
         _mark_timing("tracking_choice_scope")
-    elif pending_effect_choice:
-        # A numeric answer to an owned pending action is not an inventory
-        # selection. Reuse the existing structured scope decision with the
-        # original goal and current choice; neither visibility nor a choice
-        # grants execution permission. Ordinary turns keep their fast path.
-        scope_client = getattr(agent_orchestrator, 'model_client', None) or model_client
-        decision = build_turn_tool_scope_decision(model_client=scope_client,
-            user_message=tool_scope_user_message + '\n\nSelected pending request (runtime-owned):\n'
-                + json.dumps(pending_request, ensure_ascii=False),
-            evidence=turn_tool_evidence, registry=base_tool_registry,
-            force_model_decision=True, cache_decision=False)
-        active_turn_tool_registry = ScopedTurnToolRegistry(base_tool_registry,
-            evidence=turn_tool_evidence, tool_scope_decision=decision)
-        preserve_current_choice_scope = decision.valid
-        if decision.valid and not _tool_scope_decision_has_substantive_scope(decision):
-            # A selected no-action answer must not inherit incidental inventory
-            # reads merely because the previous request concerned a scheduler.
-            active_turn_tool_registry = PlainNoToolFastPathRegistry(base_tool_registry)
-            active_turn_tool_registry.turn_tool_scope_decision = decision
-        runtime.store.add_conversation_event({'event_type': 'conversation.pending_choice_scope',
-            'conversation_id': conversation_id, 'turn_id': conversation_result.turn.turn_id,
-            'created_at': datetime.now(UTC).isoformat(), 'valid': decision.valid,
-            'scheduler_action': decision.scheduler_action,
-            'requested_tool_names': list(decision.requested_tool_names),
-            'required_tool_names': list(decision.required_tool_names),
-            'registry_type': type(active_turn_tool_registry).__name__})
-        _mark_timing('pending_choice_tool_scope')
-    elif defer_related_observation_scope or kept_browser_page:
-        # Receipt availability alone cannot establish that an earlier page
-        # answers this new goal. The main model receives reference-only
-        # receipts before it chooses the current evidence policy and scope.
+    elif earlier_web_registry is not None:
+        active_turn_tool_registry = earlier_web_registry
+        _mark_timing("earlier_web_answer_scope")
+    elif kept_browser_page or pending_effect_choice:
         active_turn_tool_registry = ScopedTurnToolRegistry(base_tool_registry, evidence=turn_tool_evidence)
-        related_observation_scope_deferred = True
-        _mark_timing("related_observation_scope_deferred")
-    elif safe_direct_read_preflight_registry is not None:
-        active_turn_tool_registry = safe_direct_read_preflight_registry
-        _mark_timing("tool_scope_safe_direct_read_preflight")
-    elif skip_tool_scope_decision:
-        active_turn_tool_registry = turn_tool_registry_for_evidence(
-            base_tool_registry,
-            evidence=turn_tool_evidence,
-            model_client=None,
-            user_message=tool_scope_user_message,
-            skip_tool_scope_decision=True,
-        )
-        _mark_timing("tool_scope_decision_skipped")
+        _mark_timing("tool_scope_main_model")
     else:
-        _mark_timing("tool_scope_decision_allowed")
-        tool_scope_model_client = getattr(agent_orchestrator, "model_client", None) or model_client
-        if fast_profile_candidate:
-            tool_scope_model_client = _model_client_with_interactive_fast_profile(tool_scope_model_client)
+        # The main model sees the message, links, files, the waiting request and earlier results, and selects
+        # its tools itself. Only named file formats may still be settled first.
+        settle_formats = (not skip_tool_scope_decision
+                          and turn_tool_evidence_needs_model_scope_decision(turn_tool_evidence))
+        if settle_formats:
+            # Without these marks the wait before the first model step has no visible cause.
+            turn_latency.mark("tool_scope_decision_start")
         active_turn_tool_registry = turn_tool_registry_for_evidence(
             base_tool_registry,
             evidence=turn_tool_evidence,
-            model_client=tool_scope_model_client,
+            model_client=(getattr(agent_orchestrator, "model_client", None) or model_client) if settle_formats else None,
             user_message=tool_scope_user_message,
-            skip_tool_scope_decision=False,
+            skip_tool_scope_decision=skip_tool_scope_decision,
         )
+        if settle_formats:
+            turn_latency.mark("tool_scope_decision_done")
         _mark_timing("tool_scope_registry_done")
+    # Earlier reads stay reference only until the main model decides about them.
+    related_observation_scope_deferred = kept_browser_page or bool(
+        turn_tool_evidence.retained_read_available and not artifact_reference_followup
+        and not getattr(getattr(active_turn_tool_registry, "turn_tool_scope_decision", None), "valid", False))
     if (
-        (quoted_cron_name or mentions_current_cron_reference)
+        mentions_current_cron_reference
+        and not callable(getattr(agent_orchestrator, "review_turn_result", None))
         and not _turn_scope_requests_any_scheduler_action(active_turn_tool_registry)
     ):
         forced_scope_client = getattr(agent_orchestrator, "model_client", None) or model_client
@@ -24477,10 +24400,16 @@ def _render_chat_turn(
             tool_scope_decision=planned_decision,
         )
     active_scope_decision = getattr(active_turn_tool_registry, "turn_tool_scope_decision", None)
-    if (
+    picture_without_image_model = (
         getattr(active_scope_decision, "requested_outcome", "unspecified") == "generated_media"
         and "image_generate" not in _retry_available_tool_names(base_tool_registry)
-    ):
+    )
+    if picture_without_image_model and "image_render" in _retry_available_tool_names(base_tool_registry):
+        # The plan was made for an image model. Without one the turn starts like any other,
+        # and the scope request of the model brings the local renderer with its guidance.
+        active_turn_tool_registry = ScopedTurnToolRegistry(base_tool_registry, evidence=turn_tool_evidence)
+        picture_without_image_model = False
+    if picture_without_image_model:
         reply = _image_generation_not_configured_result(SimpleNamespace()).final_text
         _remember_chat_turn(
             runtime,
@@ -24554,12 +24483,18 @@ def _render_chat_turn(
         # Restore visibility of the exact previously selected tools, never
         # permission to execute them or proof that the old attempt succeeded.
         apply_scope = getattr(active_turn_tool_registry, "apply_scope_request", None)
-        if callable(apply_scope) and pending_request["tool_names"] and not pending_effect_choice and not kept_browser_page:
+        if callable(apply_scope) and pending_request["tool_names"] and not pending_effect_choice and not kept_browser_page and (
+                # New reading for an answer with open parts starts with a plan that names them.
+                earlier_web_registry is None):
             prior_scope = getattr(active_turn_tool_registry, "turn_tool_scope_decision", None)
-            tags = set()
+            tags, waiting_reads = set(), []
             for name in pending_request["tool_names"]:
                 try:
-                    tags.update(base_tool_registry.get_spec(name).capability_tags)
+                    spec = base_tool_registry.get_spec(name)
+                    # The answer can be a no. A tool that acts opens only when the model asks for it again.
+                    if spec.side_effect_class is ToolSideEffectClass.READ:
+                        tags.update(spec.capability_tags)
+                        waiting_reads.append(name)
                 except (KeyError, AttributeError):
                     pass
             scope_schema = active_turn_tool_registry.get_spec("request_tool_scope").input_schema
@@ -24567,7 +24502,7 @@ def _render_chat_turn(
             scope_result, restored_registry = apply_scope(ToolInvocation(
                 invocation_id="clarification-scope-" + uuid4().hex, tool_name="request_tool_scope",
                 principal_id=principal_id, arguments={"capabilities": sorted(tags.intersection(scope_tags)),
-                    "tool_names": pending_request["tool_names"],
+                    "tool_names": waiting_reads,
                     "required_tool_names": []}))
             if normalize_tool_status(scope_result.status) == "completed":
                 # Visibility is useful even when the current reply cancels or
@@ -24576,7 +24511,9 @@ def _render_chat_turn(
                 # keep the chosen job from being started.
                 restored_scope = getattr(restored_registry, "turn_tool_scope_decision", None)
                 if prior_scope is not None and restored_scope is not None:
+                    # Nor does it settle anything: earlier reads stay available until the main model decides.
                     restored_registry.turn_tool_scope_decision = replace(restored_scope,
+                        valid=prior_scope.valid,
                         required_tool_names=prior_scope.required_tool_names,
                         scheduler_action=prior_scope.scheduler_action,
                         scheduler_effect_actions=prior_scope.scheduler_effect_actions)
@@ -24591,7 +24528,7 @@ def _render_chat_turn(
         active_turn_tool_registry, runtime=runtime, conversation_id=conversation_id,
         principal_id=principal_id, decision=turn_dispatch_decision, base_registry=base_tool_registry,
         conversation_result=conversation_result,
-        retained_reference_available=retained_read_available and not turn_tool_evidence.has_url_target)
+        retained_reference_available=retained_read_available)
     observation_continuation = getattr(active_turn_tool_registry, 'turn_continuation_evidence', None)
     if conversation_result.turn.parent_turn_id and (retained_read_available or set(prior_tool_scopes).intersection({'web','connector'})):
         observation_scope = getattr(active_turn_tool_registry, 'turn_tool_scope_decision', None)
@@ -25262,7 +25199,8 @@ def _render_chat_turn(
                     tool_scope_prompt,
                 ) = (
                     (active_turn_tool_registry, (), None)
-                    if preserve_current_choice_scope
+                    # The earlier web answer brings its pages along, so nothing asks to read them again.
+                    if preserve_current_choice_scope or earlier_web_registry is not None
                     else _apply_structured_tool_context_scope(
                         active_turn_tool_registry,
                         base_registry=base_tool_registry,
@@ -25432,8 +25370,11 @@ def _render_chat_turn(
                     "role": "system",
                     "content": [{"type": "text", "text": compact_followup_guard}],
                 })
-            if (not explicit_reply_anchor and _starts_a_new_request(conversation_result)
-                    and (earlier_messages := _earlier_messages_prompt(thread))):
+            if (not explicit_reply_anchor and thread and not turn_is_context_linked(conversation_result)
+                    and not numbered_option_context and (earlier_messages := _earlier_messages_prompt(
+                        runtime, conversation_id, shown=len(visible_conversation_turns),
+                        separate=_starts_a_new_request(conversation_result),
+                        roots=_sent_file_roots(conversation_id, principal_id)))):
                 orchestrator_conversation_history.append({
                     "role": "system",
                     "content": [{"type": "text", "text": earlier_messages}],
@@ -25466,7 +25407,11 @@ def _render_chat_turn(
                     "The current message takes precedence, including cancellation, replacement or explanation only. "
                     + ("Its required_outcomes are still open. When planning, repeat the ID of each one that the current message "
                        "asks for too, and give a different question its own ID. The others then only serve as context. "
+                       "New words alone keep the checks of a list. If its day, number or conditions change, send its fields again. "
                        if selected_request.get("required_outcomes") else "")
+                    + ("Its earlier_open_parts were asked before and never answered. They are not required now. If the current "
+                       "message asks for one, plan it again under its ID. Do not say that it was answered. "
+                       if selected_request.get("earlier_open_parts") else "")
                     + "These references grant no execution permissions or proof of completion."}]})
             for past_turn in visible_conversation_turns:
                 orchestrator_conversation_history.append({
@@ -25504,6 +25449,14 @@ def _render_chat_turn(
             from nullion.delivered_notices import delivered_notice_messages, recent_delivered_notices
             orchestrator_conversation_history.extend(delivered_notice_messages(
                 recent_delivered_notices(runtime, conversation_id, reply_text=reply_context_text)))
+            # After the earlier messages, so that it never moves what the provider has cached.
+            if (history_allowed and tool_registry_allows_connector_context(base_tool_registry)
+                    and not tool_blocked_for_principal(principal_id, "connector_request")
+                    and (app_names_hint := possible_app_names_hint(prompt))):
+                orchestrator_conversation_history.append({
+                    "role": "system",
+                    "content": [{"type": "text", "text": app_names_hint}],
+                })
             if reply_context_text:
                 last_visible_assistant = (
                     str(visible_conversation_turns[-1].get("assistant") or "").strip()
@@ -25528,22 +25481,8 @@ def _render_chat_turn(
                         for turn in visible_conversation_turns[-2:]
                     ],
                 }
-            # Skill injection: if a stored skill matches the current message well,
-            # prepend its steps as a system-level procedure hint so the LLM follows
-            # the learned workflow instead of starting from scratch.
-            _skill_hint = _build_skill_hint(runtime, effective_prompt)
-            skill_uses = list(getattr(_skill_hint, "titles", (_skill_hint.title,))) if _skill_hint is not None else []
-            if _skill_hint is not None:
-                orchestrator_conversation_history = [
-                    {
-                        "role": "system",
-                        "content": [{"type": "text", "text": _skill_hint.prompt}],
-                    },
-                    *orchestrator_conversation_history,
-                ]
-                _emit_skill_usage_activity(activity_callback, skill_uses)
-            # Account for prepended system instructions without ever splitting a pair.
-            turn_tool_flow_context["completed_history_end"] = optional_history_end + int(_skill_hint is not None)
+            skill_uses: list[str] = []
+            turn_tool_flow_context["completed_history_end"] = optional_history_end
             _mark_timing("context_skill_hint")
             _mark_timing("context")
             phase_tracker.done(PHASE_BUILD_CONTEXT, "context")

@@ -666,15 +666,10 @@ def _load_env(env_file: str | None, *, override: bool = False) -> None:
         os.environ["NULLION_ENV_FILE"] = str(Path(env_file).expanduser())
 
 
-def _parse_env_file(path: Path) -> None:
-    from nullion.config import load_env_file_into_environ
-
-    load_env_file_into_environ(path)
-
-
 def _build_runtime():
     """Bootstrap a minimal runtime + orchestrator for the CLI."""
     from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.config import load_settings
     from nullion.runtime_persistence import build_runtime_from_settings
     from nullion.settings import Settings
     from nullion.tools import create_default_tool_registry
@@ -682,7 +677,7 @@ def _build_runtime():
     settings = Settings()
     runtime = build_runtime_from_settings(settings)
     registry = create_default_tool_registry()
-    model_client = _build_model_client(settings)
+    model_client = _build_model_client(load_settings())
     runtime.model_client = model_client
     orchestrator = AgentOrchestrator(model_client=model_client)
     return runtime, orchestrator, registry
@@ -745,7 +740,7 @@ def _environment_env_file() -> Path:
 
 
 def _active_nullion_home() -> Path:
-    env_values = _active_env_file_values()
+    env_values = _active_env_file_values(secrets=False)
     configured = env_values.get("NULLION_HOME")
     if configured and configured.strip():
         return Path(configured).expanduser()
@@ -768,11 +763,12 @@ def _active_log_dir() -> Path:
     return _active_nullion_home() / "logs"
 
 
-def _active_env_file_values() -> dict[str, str]:
+def _active_env_file_values(*, secrets: bool = True) -> dict[str, str]:
+    """Without ``secrets`` this never waits for the key storage."""
     try:
-        from nullion.config import read_env_file_values
+        from nullion.config import _read_env_lines, read_env_file_values
 
-        return read_env_file_values(_environment_env_file())
+        return (read_env_file_values if secrets else _read_env_lines)(_environment_env_file())
     except Exception:
         return {}
 
@@ -826,15 +822,14 @@ def _switch_model(*, model: str | None, provider: str | None) -> None:
     """Write provider/model to encrypted credentials and .env, then restart service."""
     env_path   = Path.home() / ".nullion" / ".env"
 
-    from nullion.credential_store import load_encrypted_credentials, save_encrypted_credentials
+    from nullion.credential_store import _merge_encrypted_row
+    from nullion.secure_storage import KeyStorageError
 
-    credentials_db_path = Path.home() / ".nullion" / "runtime.db"
-    creds: dict = load_encrypted_credentials(db_path=credentials_db_path) or {}
-    if provider:
-        creds["provider"] = provider
-    if model:
-        creds["model"] = model
-    save_encrypted_credentials(creds, db_path=credentials_db_path)
+    chosen = {name: value for name, value in (("provider", provider), ("model", model)) if value}
+    try:
+        _merge_encrypted_row(Path.home() / ".nullion" / "runtime.db", lambda creds: {**creds, **chosen})
+    except KeyStorageError as exc:
+        raise SystemExit(str(exc)) from exc
 
     # Update .env
     updates: dict[str, str] = {}
@@ -1235,6 +1230,14 @@ def _reset_windows_repair_source(source: Path, *, ref: str, fetch: bool, dry_run
             subprocess.run(["git", "-C", str(source), "fetch", "origin", "main"], check=True)
         actions.append(f"{'Would fetch' if dry_run else 'Fetched'} origin/main in {source}")
     if not dry_run:
+        from nullion.updater import _return_secrets_for, _secrets_are_encrypted
+
+        encrypted_before = _secrets_are_encrypted()
+        if not _return_secrets_for(ref, source):
+            raise SystemExit("The keys and tokens could not be written back for the older version, so the source was not "
+                             "reset. Unlock the key storage and run the repair again. Nullion is stopped until then.")
+        if encrypted_before and not _secrets_are_encrypted():
+            actions.append("Wrote keys and tokens back into the settings file, because this version reads them there")
         subprocess.run(["git", "-C", str(source), "reset", "--hard", ref], check=True)
     actions.append(f"{'Would reset' if dry_run else 'Reset'} installed source to {ref}")
     return actions
@@ -1340,7 +1343,7 @@ def _tray_executable() -> Path | None:
 
 
 def _default_web_port() -> int:
-    env_values = _active_env_file_values()
+    env_values = _active_env_file_values(secrets=False)
     for candidate in (
         env_values.get("NULLION_WEB_PORT"),
         os.environ.get("NULLION_WEB_PORT"),
@@ -1675,21 +1678,6 @@ def _kill_existing_webview(*, pid_file: Path | None = None) -> None:
         pid_file.unlink()
     except OSError:
         pass
-
-
-def _webview_executable() -> Path | None:
-    candidates: list[Path] = []
-    active_home = _active_nullion_home()
-    candidates.append(_lane_venv_script(active_home, "nullion-webview"))
-    if active_home != _NULLION_HOME:
-        candidates.append(_lane_venv_script(_NULLION_HOME, "nullion-webview"))
-    found = shutil.which("nullion-webview")
-    if found:
-        candidates.append(Path(found))
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return None
 
 
 def _open_native_webview(*, port: int = 8742, force_reload: bool = False) -> bool:

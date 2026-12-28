@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -116,6 +117,25 @@ def test_native_parallel_calls_overlap_only_adjacent_lookups(tmp_path, monkeypat
     replies = [block['tool_use_id'] for message in model.seen for block in (
         message['content'] if isinstance(message['content'], list) else []) if block.get('type') == 'tool_result']
     assert replies == [f'call-{n}' for n in range(7)]
+
+
+@pytest.mark.parametrize('composed', [False, True])
+def test_overlapping_lookups_are_counted_in_the_order_of_the_plan(tmp_path, monkeypatch, composed):
+    """The first lookup is slow before it is counted. The next one still counts after it, and their waits overlap."""
+    from nullion import research_budget
+    tools, counted, count = Tools(), [], research_budget._count_tool
+
+    def slow_first(spec, invocation):
+        if spec.name == 'lookup':
+            time.sleep(0 if counted or invocation.arguments['q'] else WAIT)
+            counted.append(invocation.arguments['q'])
+        return count(spec, invocation)
+    monkeypatch.setattr(research_budget, '_count_tool', slow_first)
+    first = use(*[('lookup', {'q': n}) for n in range(3)])
+    if composed:
+        first = program("call_tools([{'name': 'lookup', 'arguments': {'q': n}} for n in range(3)])\n'done'")
+    turn(tmp_path, monkeypatch, tools, first)
+    assert counted == [0, 1, 2] and tools.widest == 2
 
 
 def test_an_action_cannot_join_a_group(tmp_path, monkeypatch):
@@ -288,6 +308,64 @@ def test_a_setting_that_never_asks_overlaps_reads_but_keeps_a_deny(tmp_path, mon
     assert not result.suspended_for_approval and not list(runtime.store.list_approval_requests())
     assert sorted(tools.log) == ([] if denied else ['one', 'two'])
     assert denied or tools.widest == 2
+
+
+def _message_tools(monkeypatch):
+    """The registered mail reader and its real batches. Only the request to the mail provider is replaced."""
+    from nullion import tools as native
+    seen = Tools()
+
+    def one(invocation):
+        key = invocation.arguments['id']
+        with seen.lock:
+            seen.active.append(key)
+            seen.log.append(key)
+            seen.overlaps.append(tuple(seen.active))
+        time.sleep(WAIT)
+        with seen.lock:
+            seen.active.remove(key)
+        return native.ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
+            {'id': key, 'provider_id': 'fixture', 'message': {'id': key, 'body': f'Body of {key}'}})
+
+    def reader(invocation):
+        from nullion.email_read_batch import read_independent_messages
+        return read_independent_messages(invocation, one)
+    seen.registry.register(replace(_registered_mail_reader(monkeypatch), read_batch_reuse=None), reader)
+    return seen
+
+
+def _registered_mail_reader(monkeypatch):
+    from nullion import tools as native
+    registry = native.ToolRegistry()
+    native.register_connector_plugin(registry)
+    return registry.get_spec('email_read')
+
+
+def _ids(first, last):
+    return [f'inbox-record-{n}' for n in range(first, last)]
+
+
+@pytest.mark.parametrize('composed', [False, True])
+@pytest.mark.parametrize('groups, widest', [
+    ([_ids(0, 10), _ids(10, 20), _ids(20, 30)], 6),
+    # The second group names a message of the first one, so it waits.
+    ([_ids(0, 10), _ids(9, 19)], 3),
+])
+def test_separate_groups_of_messages_are_read_together(tmp_path, monkeypatch, composed, groups, widest):
+    from nullion import tools as native
+    from nullion.policy import SentinelMode, SentinelPolicy
+    monkeypatch.setattr(native, '_load_sentinel_policy', lambda: SentinelPolicy(mode=SentinelMode.ALLOW_ALL))
+    tools = _message_tools(monkeypatch)
+    calls = [('email_read', {'ids': ids, 'independent_messages': True, 'provider_id': 'fixture'}) for ids in groups]
+    first = use(*calls)
+    if composed:
+        rows = [{'name': name, 'arguments': arguments} for name, arguments in calls]
+        first = use(('code_mode', {'tool_names': ['email_read'], 'code': f"call_tools({rows!r})\n'done'"}))
+    _, _, _, result, _ = turn(tmp_path, monkeypatch, tools, first)
+    read = receipts(result, 'email_read')
+    assert [[row['id'] for row in receipt.output['messages']] for receipt in read] == groups
+    assert all(receipt.output['complete'] for receipt in read)
+    assert max(map(len, tools.overlaps)) == widest
 
 
 @pytest.mark.parametrize('prompt', ['Guarda el dato', '保存してください'])

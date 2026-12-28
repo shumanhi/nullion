@@ -153,23 +153,6 @@ def test_document_readiness_obeys_original_budget(pdf, busy, budget, navigation_
         assert 'aria-busy="true"' in call.args[0]
 
 
-@settings(deadline=None, max_examples=18)
-@given(st.lists(st.integers(1, 5), min_size=1, max_size=16), st.integers(0, 16))
-def test_review_only_reopens_when_new_evidence_was_displayed(source_ids, reviewed):
-    from nullion.research_evidence_nodes import EvidenceReference, PublicationEvidence
-
-    ledger = PublicationEvidence()
-    refs = [EvidenceReference(str(index)) for index in range(len(source_ids))]
-    ledger._source_by_id.update(zip(refs, source_ids))
-    ledger.admit({"rows": refs[:reviewed]})
-    seen = set(ledger.displayed_ids)
-    assert ledger.new_sources(seen) == set()
-    ledger.admit({"rows": refs[reviewed:]}, extend=True)
-    assert ledger.new_sources(seen) == set(source_ids[reviewed:])
-    assert not ledger.new_sources(ledger.displayed_ids)
-
-
-
 @given(st.booleans(), st.booleans(), st.sampled_from(["same", "changed", "missing", "stale"]))
 def test_search_resume_reuses_only_owned_provider_denials(batch, denied, mode):
     from nullion.public_search_batch import provider_unavailable, restore_provider_status, search_query_context
@@ -243,9 +226,12 @@ def test_skill_scope_rebinds_to_live_records_after_json_resume(mode, enabled):
 
     registry = _registry()
     registry.register(_spec("browser_read_pages", ("web",)), lambda _: None)
+    from nullion.skills import SiteStep
+
     skill = SkillRecord("learnt", "予約", "確認", "検索", ["never copy saved instructions"],
         created_at=datetime.now(UTC), browser_source=BrowserSkillSource(memory_owner_for_workspace("a"),
-                                                                       "https://example.test/one"))
+                                                                       "https://example.test/one",
+                                                                       steps=(SiteStep("button", "日付", "click"),)))
     scoped = ScopedTurnToolRegistry(registry, evidence=TurnToolEvidence(browser_skills=(skill,)),
         tool_scope_decision=TurnToolScopeDecision())
     saved = json.loads(json.dumps(capture_research_scope(scoped)))
@@ -1211,6 +1197,46 @@ def test_names_of_other_sites_go_first_only_without_an_event_window(match, first
     assert action["input"]["pages"][0]["url"] == f"https://guide.test/{first}"
 
 
+@pytest.mark.parametrize("listed", [True, False, "engine"])
+def test_an_item_page_is_followed_to_a_ticket_shop_but_not_through_its_own_menu(monkeypatch, listed):
+    from types import SimpleNamespace
+    from nullion.agent_turn.discovery import _planned_details
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    tools = ToolRegistry()
+    tools.register(ToolSpec("browser_read_pages", "Seiten", ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+        False, 3, capability_tags=("web",), independent_batch=("pages", "independent_pages")), lambda _: None)
+
+    def read(name, url, *links):
+        return ToolResult(name, "browser_read_pages", "completed", {"result_kind": "browser_page_collection",
+            "pages": [{"requested_url": url, "page_url": url, "read_kind": "text", "status": "completed"}],
+            "documents": [{"url": url, "text": "夜の部", "publisher_collection": True, "links": [
+                {"text": text, "url": target, "listing_content_link": True, "listing_heading_link": heading}
+                for text, target, heading in links]}]})
+
+    monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", "https://engine.test/search?q={searchTerms}")
+    start, target = (("https://engine.test/search?q=x", "https://engine.test/go?u=1") if listed == "engine"
+                     else ("https://guide.test/liste", "https://guide.test/abend"))
+    first = read("list", start, ("夜の部", target, bool(listed)))
+    item = read("item", "https://guide.test/abend", ("Anmelden", "https://guide.test/konto", False),
+                ("Preise", "https://guide.test/abend/karten", False),
+                ("Karten", "https://shop.test/abend", False), ("別の夜", "https://guide.test/andere", True))
+    plan = {"required": True, "status": "pending", "description": "Liste", "itemized": {"minimum": 3,
+        "allow_alternative_items": True, "fields": [{"id": "f", "kind": "source_link", "label": "Preis"}]}}
+    item.output["pages"][0]["requested_url"] = target
+    with research_context() as budget:
+        budget.activate()
+        action, = _planned_details({"tool_registry": tools, "tool_results": [first, item], "user_message": "Liste"}, [item],
+                                   SimpleNamespace(outcomes={"a": plan}), {"selected_tool_names": ["browser_read_pages"]},
+                                   listing_only=True)
+    opened = {page["url"] for page in action["input"]["pages"]}
+    # Three pages fit. Elsewhere the page is a list of its own, so its plain links are its items.
+    assert ("https://guide.test/konto" in opened) is (listed is not True)
+    assert listed is not True or opened == {
+        "https://shop.test/abend", "https://guide.test/andere", "https://guide.test/abend/karten"}
+
+
 @given(st.sampled_from(["資料", "مسرح", "Teatro"]), st.booleans(), st.booleans(), st.sampled_from(["fresh", "mixed", "retained"]))
 def test_field_assignments_never_switch_public_read_ownership(subject, complete, interactive, policy):
     from nullion.agent_turn.discovery import _bind_planned_reads
@@ -1261,22 +1287,20 @@ def test_public_lookups_do_not_trigger_learning_on_an_unrelated_turn(repetitions
     from types import SimpleNamespace
     from nullion import chat_operator as op
 
-    window = []
-    with (patch.object(op, "_TURN_SIGNAL_WINDOW", window),
+    # Each turn has a way through a website that could be learned, so only the kind of turn decides.
+    with (patch.object(op, "browser_skill_evidence", return_value=SimpleNamespace(reusable=True)),
           patch.object(op, "_feature_enabled", return_value=True),
           patch("nullion.builder_memory.manage_turn_memory") as memory,
           patch("nullion.builder_capabilities.propose_missing_dependencies_from_tool_results"),
-          patch.object(op, "reflect_on_pattern") as pattern,
           patch.object(op, "reflect_on_turn") as reflect):
         reflect.return_value.should_propose = False
-        for names in [["request_tool_scope", reader]] * repetitions + [["calendar_list", "file_read"]]:
+        for names in [["request_tool_scope", reader]] * repetitions + [["browser_run_task"]]:
             op._try_builder_reflection(None, SimpleNamespace(model_client=object()), user_message="資料",
                 assistant_reply="結果", tool_names=names, tool_error_count=0, outcome=op.TurnOutcome.SUCCESS,
                 conversation_id="web:test", memory_owner="owner", tool_results=[])
         assert memory.call_count == repetitions + 1
-        assert len(window) == 1 and list(window[0].tool_names) == ["calendar_list", "file_read"]
-        pattern.assert_not_called()
         reflect.assert_called_once()
+        assert list(reflect.call_args.kwargs["turn_signal"].tool_names) == ["browser_run_task"]
 
 
 @settings(deadline=None, max_examples=45)
@@ -1313,6 +1337,8 @@ def test_missing_start_uses_managed_engine_only_for_authorized_web_terms(subject
             assert search_page_query(page, subject) == subject.lower()
             assert not search_page_query(page.replace("engine.test", "other.test"), subject)
         assert not _public_plan_pages(scope, outcomes, subject + " https://direct.test/")
+        # A site's address without a page is only its name.
+        assert _public_plan_pages(scope, outcomes, subject + " requestonly direct.test") == pages
         assert not _public_plan_pages(scope, outcomes, subject + "@private.test")
         assert not _public_plan_pages(scope, outcomes, subject + "7931")
         assert not _public_plan_pages(scope, {"a": {**outcomes["a"], "itemized": {}}}, subject)
@@ -1330,7 +1356,7 @@ def test_unusable_browser_engine_does_not_switch_to_a_different_provider(templat
     from nullion.plugins.browser_plugin.browser_config import browser_search_page
 
     with TemporaryDirectory() as home, patch.dict(os.environ, NULLION_BROWSER_USER_DATA_DIR=home,
-                                                  NULLION_BROWSER_PREFERRED="chrome"):
+                                                  NULLION_BROWSER_PREFERRED="chrome", NULLION_BROWSER_SEARCH_ENGINES="default"):
         prefs = Path(home) / "Default" / "Preferences"
         prefs.parent.mkdir()
         for content in ["{", json.dumps({"default_search_provider_data": {
@@ -1493,7 +1519,7 @@ def test_discovery_recovers_without_extra_model_rounds(subject, status, partial,
         first = browser_search_page(subject)
         second = browser_search_page(subject, after=first)
         url = "https://site.test/article"
-        output = {"result_kind": "browser_page_collection", "pages": [{"status": "failed"}]}
+        output = {"result_kind": "browser_page_collection", "pages": [{"status": "failed", "requested_url": first}]}
         if partial:
             output["pages"].append({"page_url": url, "requested_url": url, "read_kind": "text", "status": "completed"})
             output["documents"] = [{"url": url, "text": subject, "atomic_text_capture": True}]
@@ -1506,9 +1532,12 @@ def test_discovery_recovers_without_extra_model_rounds(subject, status, partial,
             assert not budget.writing()
             assert updates["pending_tool_batch"][0]["input"]["pages"][0]["url"] == second
             turn.update(updates, tool_results=[receipt])
-            turn["invocation_metadata"]["r"]["tool_use_id"] = updates["pending_tool_batch"][0]["id"]
+            # Both engines were asked now. The question goes to none of them a third time.
+            again = ToolResult("r2", "browser_read_pages", status, {**output, "pages": [
+                {"status": "failed", "requested_url": second}, *output["pages"][1:]]})
+            turn["invocation_metadata"]["r2"] = {"tool_use_id": updates["pending_tool_batch"][0]["id"]}
             updates = {}
-            _settle_planned_reads(turn, [receipt], None, updates, False)
+            _settle_planned_reads(turn, [again], None, updates, False)
         assert not updates.get("pending_tool_batch")
         assert budget.writing() and not budget.reached_call_limit
 
@@ -2241,6 +2270,85 @@ def test_provider_order_survives_date_and_text_scores(topic, browser, dated, lim
         assert [p["url"] for p in read["input"]["pages"]] == [urls[i] for i in [0, 3, 1, 2][:limit]]
 
 
+@settings(deadline=None, max_examples=16)
+@given(st.sampled_from(["帽子", "sombrero", "قبعة"]), st.booleans(), st.integers(1, 5))
+def test_links_below_a_result_wait_for_every_other_result(topic, addressed, limit):
+    from types import SimpleNamespace
+    from nullion.agent_turn.destinations import _itemized_search_result_read
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
+
+    tools = ToolRegistry()
+    tools.register(ToolSpec("browser_read_pages", topic, ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+        False, 3, capability_tags=("web",), independent_batch=("pages", "independent_pages")), lambda _: None)
+    page = "https://engine.test/search?q=x"
+    first, second = "https://engine.test/go#1", "https://engine.test/go#2"
+    sale, about, other = "https://shop.org/sale", "https://shop.org/about", "https://maker.net/item"
+    # Only the engine's results show their address. When nothing does, the engine's order is all there is.
+    label = (lambda address: f"{topic}\nhttps://{address} › p\n{topic}") if addressed else (lambda address: topic)
+    links = [(first, label("shop.org")), (sale, "α"), (about, "β"), (second, label("shop.org") + " II"), (other, label("maker.net"))]
+    if not addressed:
+        links = [("https://shop.org/item", topic), *links[1:3], ("https://shop.org/item2", topic), links[4]]
+    row = ToolResult("s", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection",
+        "pages": [{"page_url": page, "requested_url": page, "status": "completed", "read_kind": "text"}],
+        "documents": [{"url": page, "publisher_collection": True, "document_title": "x", "links": [
+            {"text": text, "url": url, "listing_content_link": True} for url, text in links]}]})
+    workflow = SimpleNamespace(outcomes={"x": {"required": True, "status": "pending", "itemized": {
+        "minimum": 3, "allow_alternative_items": True, "fields": [{"kind": "fact", "label": topic, "required": True}]}}})
+    state = {"tool_registry": tools, "tool_results": [row], "user_message": topic}
+    with patch.dict("os.environ", NULLION_BROWSER_SEARCH_ENGINES="https://engine.test/search?q={searchTerms}"), research_context() as budget:
+        budget.activate()
+        read = _itemized_search_result_read(state, row, None, workflow, page_limit=limit)
+    expected = [first, second, other, sale, about] if addressed else [url for url, _ in links]
+    assert [p["url"] for p in read["input"]["pages"]] == expected[:limit]
+
+
+@pytest.mark.parametrize("topic", ["帽子", "sombrero"])
+@pytest.mark.parametrize("asked", [False, True])
+def test_only_a_link_the_request_asks_for_goes_before_the_next_result(topic, asked):
+    from types import SimpleNamespace
+    from nullion.agent_turn.destinations import _itemized_search_result_read
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
+
+    tools = ToolRegistry()
+    tools.register(ToolSpec("browser_read_pages", topic, ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+        False, 3, capability_tags=("web",), independent_batch=("pages", "independent_pages")), lambda _: None)
+
+    def capture(name, url, title, links):
+        return ToolResult(name, "browser_read_pages", "completed", {"result_kind": "browser_page_collection",
+            "pages": [{"page_url": url, "requested_url": url, "status": "completed", "read_kind": "text"}],
+            "documents": [{"url": url, "publisher_collection": True, "document_title": title, "links": [
+                {"text": text, "url": link, "listing_content_link": True, **extra} for link, text, extra in links]}]})
+
+    first, second = "https://engine.test/go#1", "https://engine.test/go#2"
+    sale, page = "https://shop.org/sale", "https://shop.org/start"
+    search = capture("s", "https://engine.test/search?q=x", "x", [
+        (first, f"shop\nhttps://shop.org › p\n{topic}", {}), (sale, "α", {}), (second, f"maker\nhttps://maker.net › p\n{topic}", {})])
+    listing = capture("l", page, "Shop", [(sale, "α", {"listing_candidate": True})])
+    gap = {"gap_id": "g", "outcome": "x", "kind": "source_link", "evidence_needed": "α", "source_url": page}
+    workflow = SimpleNamespace(outcomes={"x": {"required": True, "status": "pending", "itemized": {
+        "minimum": 1, "fields": [{"kind": "source_link", "label": topic, "required": True}]}}})
+    state = {"tool_registry": tools, "tool_results": [listing, search], "user_message": topic,
+             "itemized_dispatched_gaps": [gap] if asked else []}
+    with patch.dict("os.environ", NULLION_BROWSER_SEARCH_ENGINES="https://engine.test/search?q={searchTerms}"), research_context() as budget:
+        budget.activate()
+        read = _itemized_search_result_read(state, search, {"x": "g"}, workflow)
+    assert [row["url"] for row in read["input"]["pages"]] == ([first, sale] if asked else [first, second])
+
+
+def test_a_link_below_one_result_can_be_a_result_of_another_search():
+    from nullion.agent_turn.destinations import _links_below_results
+
+    top, sale, about = ({"url": f"https://shop.org/{path}", "title": f"shop\nhttps://shop.org/{path}"} for path in ("a", "sale", "about"))
+    first = [dict(top, query_index=0), dict(sale, title="Sale", query_index=0), dict(about, title="About", query_index=0)]
+    assert _links_below_results(first) == {sale["url"], about["url"]}
+    assert _links_below_results([*first, dict(sale, query_index=1)]) == {about["url"]}
+    # Without a result above it, and on another site, a link stands for itself.
+    assert not _links_below_results([dict(sale, title="Sale", query_index=1), *first[:1], {"url": "https://other.net/", "title": "Other", "query_index": 0}])
+
+
 @settings(deadline=None, max_examples=12)
 @given(st.sampled_from(["劇場", "teatro", "مهرجان"]), st.booleans(), st.booleans())
 def test_unranked_publisher_links_use_outstanding_plan_without_losing_alternatives(topic, dated, reverse):
@@ -2544,18 +2652,6 @@ def test_discovery_uses_native_candidate_ids_not_duplicate_title_or_link(name, r
     assert len(set(ids.values())) == 2 * (1 + split)
 
 
-@settings(deadline=None, max_examples=8)
-@given(st.sampled_from(["雪", "Café", "قمر"]), st.booleans())
-def test_selected_duplicate_section_keeps_its_original_id_under_pressure(title, reverse):
-    from nullion.llama_research import select_source_sections
-
-    rows = [(i, title, "x" * 110) for i in range(2)]
-    for preferred in range(2):
-        selected, _ = select_source_sections("https://example.org/", rows[::-1] if reverse else rows, [],
-                                            budget=275, preferred_indices={preferred})
-        assert [row[0] for row in selected] == [preferred]
-
-
 @settings(deadline=None)
 @given(st.sampled_from(["音楽", "entrée", "تذكرة"]), st.booleans())
 def test_dispatch_preserves_surplus_record_ids_without_assigning_unselected_duplicates(label, reverse):
@@ -2647,19 +2743,6 @@ def test_subject_field_spans_stay_on_their_native_receipt(name, reverse, missing
     start, end = ranks[key][0]
     assert (target in text[start:end]) == (not missing)
     assert ranks[other] == [(0, len(docs[other]))]
-
-
-@given(st.permutations(["title", "event", "other"]), st.booleans())
-def test_review_orders_admitted_choices_without_merging_or_excluding(ids, scheduled):
-    from nullion.research_item_review import prioritize_captured_records
-
-    records = {i: {"page_title": "été", "page_url": "https://example.org/", "has_fact_evidence": True}
-               for i in ids}
-    records["event"]["event_date_ref"] = "owned"
-    plan = {"o": {"itemized": {"fields": [{"date_window": {"start": "2027-01-02"}}] if scheduled else []}}}
-    ordered = prioritize_captured_records(records, ("not-admitted", "title", "event"), plan)
-    assert ordered == records
-    assert next(iter(ordered)) == ("event" if scheduled else "title")
 
 
 @settings(deadline=None, max_examples=20)

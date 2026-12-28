@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from nullion.sqlite_connections import table_exists as _table_exists
 from nullion.runtime_home import feature_enabled as _env_flag
+from nullion.runtime_database_backup import copy_runtime_database
 from nullion.sqlite_connections import sqlite_connection
 
 from dataclasses import dataclass, asdict
@@ -11,7 +12,6 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 from typing import Any
 
@@ -156,7 +156,7 @@ def _backup_runtime_db(checkpoint: Path) -> Path:
     while backup.exists():
         backup = checkpoint.with_name(f"{checkpoint.name}.pre-startup-maintenance-{stamp}-{suffix}.bak")
         suffix += 1
-    shutil.copy2(checkpoint, backup)
+    copy_runtime_database(checkpoint, backup)
     return backup
 
 

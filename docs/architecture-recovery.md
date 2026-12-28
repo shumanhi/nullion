@@ -14,6 +14,14 @@ When a group of messages is larger than the reads left, `email_read` opens as ma
 fit, in the listed order, and reports the rest as `not_opened` (`reads_part_of_batch`).
 The receipt stays failed, so a partly read group never counts as complete.
 
+A message lists its links once each (`_gmail_message_links`), those with a label first and addresses from the plain text
+last. The label is what a reader sees, for an image button its alternative text. Links that share one label, such as the
+same button under several offers, also carry the text around them as `context`. That works only when each offer and its
+button share a part of the message. Offers in one table row with their buttons in the next stay without context. A read
+message keeps all its links with their whole addresses. Only a limit that protects memory can leave one out, and
+`links_omitted` counts it. The model sees the first few (`short_email_links`) and how many others there are. An address is
+never shortened, because a cut one opens nothing.
+
 When the ChatGPT plan behind a Codex sign-in is used up, the model client raises
 `ModelUsageLimitError` with the reset time. The turn doesn't try again.
 `model_failure_notice` writes the one sentence that every surface shows, with the reset
@@ -103,11 +111,15 @@ remains bounded by `RequestRecoveryContract`, including account consent and the
 original allowed actions. Completed action receipts remain the authority for
 avoiding duplicate writes.
 
-Progress is stored in bounded `workflow_checkpoints` SQLite rows, independently
-of whole-runtime snapshots. Stale revisions cannot replace newer progress.
-SQLite contention preserves the in-memory/continuation state and does not abort
-or repeat a completed action. These rows are progress evidence, not an automatic
-crash-replay queue. Ordinary text turns allocate no checkpoint and perform no
+Goals and their proof stay in memory while a request runs. A paused request keeps
+them in its own saved record. The `workflow_checkpoints` SQLite rows only say which
+requests are at work, with phase, revision and time, so that nobody restarts Nullion
+in the middle of one. They hold no goal, proof or page, and nothing is resumed from
+them. `end_progress` removes the row on every way a request can end, also after an
+error. Doctor's hourly `clean_up_requests` removes rows older than a day, which a
+crash or an earlier version left behind. How the goals of a request ended, by kind, status
+and number of proofs and without any text, is one `conversation.goals` event. SQLite contention does not abort or repeat a
+completed action. Ordinary text turns allocate no checkpoint and perform no
 checkpoint database access.
 
 Adapters can declare `ToolSpec.observation_setup_tools` and return structured

@@ -35,6 +35,7 @@ def test_messaging_captures_temporary_context_web_reuses_it(tmp_path, monkeypatc
             if any("You extract reusable memory" in str(item.get("content")) for item in messages):
                 return response(json.dumps({"entries": [{
                     "key": "work_context", "kind": kind, "content_type": "temporary_memory",
+                    "applies_to": "later_requests",
                     "value": statement, "source_quote": statement, "confidence": 0.99,
                 }]}))
             protocol = workflow_provider_reply(kwargs, completion=True)
