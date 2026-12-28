@@ -351,6 +351,10 @@ Several steps on a live page belong to code, so they work the same with any conf
   links the value to the item. Another row of the same list rejects it when that row names
   another reported item, and the model can correct it. Everything else is unclear: the value
   stays, without a link, and is named as not confirmed for that item (`not_confirmed_for`).
+  A value that two reports give to two items is named as not confirmed for both, and stays so.
+  Every reported row says the outcome in one field, `item_state` (`item_state.py`, the only place that decides it from the
+  links): `item`, `confirmed`, `doubted`, or `no_item` for controls, headings, addresses and notices of failed pages.
+  Which item it is, only `observation_relationships` says. A value without an item there counts as not confirmed.
   Unclear cases include an item over several table rows, a citation over two items, a name
   that several rows show, several names in one element, and lines that only line breaks
   separate. Blocks inside a card, such as its times and its prices, are parts of its item when they are

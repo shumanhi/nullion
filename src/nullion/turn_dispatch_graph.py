@@ -10,11 +10,12 @@ from functools import lru_cache
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Literal, TypedDict
 from uuid import uuid4
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -105,6 +106,20 @@ class SelectTurnRelationship(BaseModel):
         ):
             return {**data, "effect": None}
         return data
+
+
+def _quotes(reference, text, *, exact):
+    """Whether these words stand in the message. A copy may have a typo corrected, if the message names its target."""
+    reference, text = reference.strip().casefold(), text.casefold()
+    if not reference or reference in text:
+        return bool(reference)
+    if exact or not set(re.findall(r"\d+", reference)) <= set(re.findall(r"\d+", text)):
+        return False
+    from difflib import SequenceMatcher
+
+    match = SequenceMatcher(None, reference, text, autojunk=False).find_longest_match()
+    start = max(0, match.b - match.a)
+    return SequenceMatcher(None, reference, text[start:start + len(reference)], autojunk=False).ratio() >= 0.8
 
 
 @lru_cache(maxsize=1)
@@ -210,8 +225,9 @@ def _model_turn_disposition(
         "Use ambiguous when the message refers to prior work but does not identify which request it means. "
         "For ambiguous, plausible_target_indexes must list only candidates the requested work can meaningfully "
         "apply to, based on their last reply and tool evidence. Do not list every recent conversation. "
-        "For ambiguous, name the effect as well if the message shows it, because the user only picks the request: revise "
-        "for a value that takes the place of an earlier one, background_follow_up for one wanted in addition. "
+        "For ambiguous, name the effect as well if the message shows it, because the user only picks the request: interrupt "
+        "for a wish to stop, revise for a value that takes the place of an earlier one, background_follow_up for one "
+        "wanted in addition. "
         "A request can identify its target semantically through a result or page from that conversation, "
         "without repeating the original request title. A greeting with no page is not a page-work candidate. "
         "The presence of a URL, file, or running task in the candidates does not identify the user's target. "
@@ -237,6 +253,14 @@ def _model_turn_disposition(
         "its last reply asked. A request with is_running and no last_reply has asked nothing: it already works with its "
         "own assumption for every detail the user left open. A message that settles such a detail, or limits or corrects "
         "the request, makes its output come out differently, so that is revise, not continue. "
+        "A running request with latest_message goes on from an earlier one: user_request, reply_before_it and latest_message "
+        "together say what it is doing now. "
+        "A message that says by itself what it wants is a request of its own (relationship=separate), also when it "
+        "resembles the running one, because both run side by side, unless it takes back, corrects or limits something in "
+        "the running request. "
+        "People mostly write about what is still running. If a message fits a running request at least as well as a "
+        "finished one, choose the running one with relationship=follow_up. If it fits a finished request better, such as "
+        "a change of a text that is already there, choose that one. Use ambiguous only if neither is more likely. "
         "Use semantic understanding across languages. Do not split the current user message into multiple tasks."
     )
     earlier = any(context.get("earlier_in_chat") for context in candidate_contexts)
@@ -345,9 +369,13 @@ def _model_turn_disposition(
         # A selected context is the first item. An older request must be named, or it could be changed by mistake.
         if not target_is_explicit and not (target_context_selected and active_turn_followup_evidence
                                            and payload.get("target_index") in {None, 0}):
+            # The target is a guess, so whatever else the check found plausible still counts.
+            named = payload.get("target_index")
+            named = (named,) if named in range(len(active_payload)) else ()
             return _StructuredTurnDisposition(ConversationTurnDisposition.INDEPENDENT,
                 "ambiguous_dispatch_target", needs_clarification=True, clarification_effect=clarification_effect,
                 unnamed_continuation=payload["effect"] == "continue",
+                plausible_target_indexes=tuple(dict.fromkeys(named + (plausible or ()))) or None,
                 model_effect=payload["effect"], model_confidence=confidence)
         target_index = payload.get("target_index")
         if target_index is None and len(active_turn_texts) == 1 and active_turn_followup_evidence:
@@ -376,7 +404,7 @@ def _model_turn_disposition(
             )
         if effect == "background_follow_up":
             reference = payload.get("background_reference")
-            if not isinstance(reference, str) or not reference.strip() or reference not in current_text:
+            if not isinstance(reference, str) or not _quotes(reference, current_text, exact=not target_is_explicit):
                 return _StructuredTurnDisposition(ConversationTurnDisposition.INDEPENDENT,
                                                    "model_structured_unanchored_background_request")
             return _StructuredTurnDisposition(
@@ -699,6 +727,14 @@ class ActiveTurnRegistration:
         return self.publication_gate.revoked
 
 
+_TRACKERS: WeakSet[AsyncTurnDispatchTracker] = WeakSet()
+
+
+def running_requests() -> int:
+    """How many requests this process is answering, on every surface."""
+    return sum(tracker.running() for tracker in list(_TRACKERS))
+
+
 class AsyncTurnDispatchTracker:
     """Tracks active turns per conversation and applies dispatch dependencies."""
 
@@ -714,6 +750,18 @@ class AsyncTurnDispatchTracker:
         self._files_by_conversation: dict[str, dict[str, dict[str, object]]] = {}
         self._superseded_by_conversation: dict[str, set[str]] = {}
         self._work_by_conversation: dict[str, dict[str, RunningWork]] = {}
+        _TRACKERS.add(self)
+
+    def running(self) -> int:
+        """How many requests are being answered. A command such as /update itself doesn't count, and neither does a
+        request whose event loop has closed: nothing works on it any more."""
+        def answered(conversation, turn):
+            completion = self._completion_by_conversation.get(conversation, {}).get(turn)
+            return completion is not None and not completion.get_loop().is_closed()
+
+        return sum(not gate.operator_control and not gate.revoked and answered(conversation, turn)
+                   for conversation, gates in list(self._publication_by_conversation.items())
+                   for turn, gate in list(gates.items()))
 
     async def register(
         self,

@@ -292,6 +292,7 @@ class RuntimeStore:
     # (database path, ids of the Doctor findings known to be saved there). A known one that is gone was deleted.
     _saved_doctor_actions: Any = field(default=None, init=False, repr=False)
     _removed_doctor_actions: set[str] = field(default_factory=set, init=False, repr=False)
+    _saved_tasks: Any = field(default=None, init=False, repr=False)
     _code_mode_sessions: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
     skill_execution_plans: dict[str, SkillExecutionPlan] = field(default_factory=dict)
     cancelled_mission_ids: set[str] = field(default_factory=set)

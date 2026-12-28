@@ -439,7 +439,9 @@ def _answered_capture(results):
             continue
         if (row.status == "completed" and not row.error and not _reused_observation(row)
                 and output.get("goal_status") == "answered" and not source_execution_blocked(output)
-                and not output.get("continuation") and source_report_status([row]) == "completed"):
+                and not output.get("continuation") and source_report_status([row]) == "completed"
+                # Its own draft would leave out what it could not settle.
+                and not output.get("unknowns")):
             return row
         break
     return None
@@ -873,6 +875,8 @@ def _page_message(
         *([{"type": "text", "text": _TOOLS_ANSWERED}] if attempt.phase == "research" and _tools_just_answered(turn.results)
           and not tool_request_brought_nothing(turn.results) else ()),
         *([{"type": "text", "text": places}] if (part := turn.state.get("missing_part")) and (places := pages.places_message(part)) else ()),
+        # A list keeps its own account of what each item lacks.
+        *([{"type": "text", "text": left_open}] if not writer.itemized and (left_open := pages.left_open_message()) else ()),
         *_source_reference_media_blocks(turn.state),
     ]}]
 

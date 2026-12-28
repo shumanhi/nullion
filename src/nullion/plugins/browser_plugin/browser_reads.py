@@ -1647,7 +1647,7 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
     from nullion.plugins.browser_plugin.browser_tools import (
         _browser_failure_output, _browser_extract_items_script, _browser_extract_detail_script,
     )
-    from nullion.search_coverage import source_authentication_redirect
+    from nullion.search_coverage import sent_to_service_address, source_authentication_redirect
     from nullion.evidence_alignment import same_publisher
     from .browser_config import carried_result_url, configured_search_term, search_link_engine
 
@@ -2187,6 +2187,11 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                     allow_private_host=allow_private)
                 if source_authentication_redirect(requested_destination, observed_url):
                     return auth_failure()
+                if sent_to_service_address(requested_destination, observed_url):
+                    # Without the address it ended on: that one belongs to this visit, not to the page.
+                    return {"status": "failed", "requested_url": request.url, "read_kind": request.read_kind,
+                            "failure_reason": "source_error", "failure_scope": "source",
+                            "error": "The site did not show this page. It sent the visit to an address meant for programs, such as a check."}
                 if request.read_kind != "listing":
                     completed_reads.add(PAGE_READ_TOOLS[request.read_kind])
                 result = {"status": "completed", "requested_url": request.url, "page_url": observed_url,

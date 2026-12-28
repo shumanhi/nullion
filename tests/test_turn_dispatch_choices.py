@@ -247,13 +247,14 @@ def test_choices_cannot_cross_conversations_replies_resets_or_cancellations(inva
 
 
 @pytest.mark.asyncio
-async def test_ambiguity_preserves_running_publication_and_includes_recent_request():
+async def test_unclear_wish_to_stop_preserves_running_publication_and_includes_recent_request():
     store = RuntimeStore()
     add_target(store, "a", "Inspect aviation source")
     add_target(store, "b", "Generate invitation")
     class Model:
         def create(self, **kwargs):
-            return {"content": [{"type": "text", "text": '{"relationship":"ambiguous","confidence":1}'}]}
+            return {"content": [{"type": "text", "text":
+                '{"relationship":"ambiguous","effect":"interrupt","confidence":1}'}]}
     tracker = AsyncTurnDispatchTracker()
     parent = await tracker.register("chat:1", "Inspect aviation source", turn_id="a", runtime_store=store)
     question = await tracker.register("chat:1", "Fix it", turn_id="question", runtime_store=store, model_client=Model())
@@ -522,8 +523,10 @@ def received(store, identity, message_id=None, branch=None):
 
 
 @pytest.mark.parametrize("message", ["can they be mixed?", "¿se pueden mezclar?", "混ぜてもいい？"])
-def test_an_unclear_message_after_a_photo_without_words_belongs_to_the_photo(message):
-    store, model = RuntimeStore(), relationship(relationship="ambiguous", effect="continue")
+@pytest.mark.parametrize("answer", [{"relationship": "ambiguous", "effect": "continue"}, {"relationship": "unusable"}])
+def test_an_unclear_message_after_a_photo_without_words_belongs_to_the_photo(message, answer):
+    """Also when the check itself gives no usable answer."""
+    store, model = RuntimeStore(), relationship(**answer)
     add_target(store, "older", "Rucksack")
 
     async def replay():
@@ -580,7 +583,7 @@ def test_the_photo_is_not_touched_by_an_unclear_message_about_something_else(unc
     ({"relationship": "follow_up", "effect": "continue", "target_index": 1, "target_is_explicit": True}, False, "a",
      "model_structured_follow_up"),
     # Still unclear: the newest running request that fits gets it, as a new result that changes nothing.
-    ({"relationship": "ambiguous", "effect": "revise"}, True, "b", "asked_only_once"),
+    ({"relationship": "ambiguous", "effect": "revise"}, True, "b", "newest_running_request"),
     # With nothing running it may have nothing to do with the question. It is a message like any other.
     ({"relationship": "ambiguous", "effect": "revise"}, False, None, "no_active_turn"),
 ])

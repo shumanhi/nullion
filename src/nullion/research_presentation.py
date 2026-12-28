@@ -27,6 +27,8 @@ class ResearchItemField:
     date_unconfirmed: bool = False
     # The unconfirmed passage itself writes only days outside the requested period.
     other_day: bool = False
+    # The unconfirmed value holds for something other than the request, such as a price for other days or more people.
+    other_scope: bool = False
     source_day: date | None = None
     # Canonical local start of a confirmed scheduled occurrence, independent of its display.
     occurrence: str | None = None

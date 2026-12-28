@@ -629,7 +629,8 @@ def structured_user_message(value: dict, *, diagnostics=None, preferences=None) 
 
 _ROLE_ICONS = {'email':'✉️', 'calendar':'📅', 'update':'🔔', 'report':'📊', 'research':'🔎',
                'success':'✅', 'warning':'⚠️', 'error':'❌', 'scheduled':'⏰', 'doctor':'🩺',
-               'question':'❓', 'reply':'💬'}
+               'question':'❓', 'reply':'💬', 'update_available':'🚀', 'update_check':'🔍',
+               'update_wait':'⏳', 'update_install':'📦', 'up_to_date':'✨'}
 _IMPORTANT_ROLES = frozenset({'success', 'warning', 'error'})
 _ROLE_ICON_PREFIXES = tuple(icon + ' ' for icon in _ROLE_ICONS.values())
 

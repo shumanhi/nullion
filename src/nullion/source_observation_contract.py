@@ -217,7 +217,7 @@ def recall_observation(output, row):
         return {}
     record = {key: row[key] for key in ('label', 'value', 'quote', 'semantic_role', 'control_index',
                                       'text_selection', 'attribute_index', 'attribute_name',
-                                      'native_observation_index', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for', 'own_url') if key in row}
+                                      'native_observation_index', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for', 'item_state', 'own_url') if key in row}
     control = row.get('control_state')
     if isinstance(control, Mapping) and 'observed_property' in control:
         record['control_state'] = {'observed_property': control['observed_property']}
@@ -472,7 +472,7 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         source_index = identities.get(identity, len(compact['sources']))
         new_source = identity not in identities
         record = {key: item[key] for key in ('label', 'value', 'quote', 'control_index', 'control_state', 'text_selection',
-                  'covers_main_document', 'semantic_role', 'evidence_kind', 'evidence_ref', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for',
+                  'covers_main_document', 'semantic_role', 'evidence_kind', 'evidence_ref', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for', 'item_state',
                   'attribute_index', 'attribute_name', 'own_url') if key in item}
         stdout_owner = item.get('stdout_invocation_id')
         if isinstance(stdout_owner, str) and 0 < len(stdout_owner) <= 128:
@@ -778,14 +778,14 @@ def _source_observation_identities(output):
 
 
 def partial_source_report_disclosures(tool_results) -> list[str]:
-    """Explicit unknowns from incomplete reports; identity order stays stable."""
+    """What each report with findings names as unknown, also beside a completed one; identity order stays stable."""
     from nullion.tools import normalize_tool_status
     unknowns = []
     for result in tool_results:
         output = getattr(result, 'output', None)
         if normalize_tool_status(getattr(result, 'status', None)) != 'completed' or not isinstance(output, Mapping):
             continue
-        if output.get('result_kind') != 'source_observations' or output.get('report_status') not in {'partial', 'blocked'}:
+        if output.get('result_kind') != 'source_observations' or output.get('report_status') not in {'completed', 'partial', 'blocked'}:
             continue
         records = output.get('observations')
         terminal_blocked = (output.get('report_status') == 'blocked' and output.get('next_action') == 'report'

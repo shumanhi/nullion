@@ -396,6 +396,9 @@ def save_encrypted_credentials(creds: dict[str, Any], *, db_path: str | Path | N
         conn.execute("BEGIN IMMEDIATE")
         _set_aside_unreadable_row(conn, cipher)
         _store_payload(conn, cipher, creds)
+    from nullion.runtime_config import forget_loaded_credentials
+
+    forget_loaded_credentials()
     return target
 
 

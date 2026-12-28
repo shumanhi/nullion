@@ -31,6 +31,7 @@ from nullion.artifacts import artifact_path_for_generated_workspace_file, artifa
 from nullion.captured_rows import ANOTHER, PART, THIS, UNCLEAR, heads_list, in_list, list_start, names_another, next_row, owner, page_marks, row_of, same_item, text_spans
 from nullion.plugins.browser_plugin.browser_citations import cited, places_of, shows_value, value_span
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+from nullion.plugins.browser_plugin.item_state import with_item_state
 from nullion.source_observation_contract import browser_preflight_interrupted
 from nullion.tools import ToolInvocation, ToolResult, filesystem_error_metadata, tool_execution_remaining_seconds
 
@@ -1149,26 +1150,30 @@ class PageEvidence:
                              and t not in apart.get(position, ()) and self.observations[accepted[t]]["source_id"] == item["source_id"]}:
                     item["native_entity_indices"] = sorted(links.union(item.get("native_entity_indices", ())))
                     item.pop("not_confirmed_for", None)
-                elif position in apart and apart[position]:
-                    item["not_confirmed_for"] = ", ".join(report.observations[t].value or getattr(cites[t], "shown", "")
-                                                          for t in sorted(apart[position]))
+                elif apart.get(position) and not item.get("native_entity_indices"):  # What it holds for stays.
+                    item["not_confirmed_for"] = ", ".join(dict.fromkeys(report.observations[t].value or getattr(cites[t], "shown", "")
+                                                                        for t in sorted(apart[position])))
             if item.get("semantic_role") != "attribute" or position not in answers:
                 continue
             target, answer = answers[position]
             stated, linked = accepted.get(target), item.get("native_entity_index")
+            if linked is None and "native_entity_index" in item:
+                continue  # Two reports gave it to two items, and it stays unclear.
             if answer != THIS or stated not in items:
                 if linked is None:
                     item["not_confirmed_for"] = report.observations[target].value or getattr(cites[target], "shown", "")
                 continue
             item.pop("not_confirmed_for", None)
-            if linked is None and "native_entity_index" not in item:
+            if linked is None:
                 item["native_entity_index"] = stated
-            elif linked is not None and linked != stated:
+            elif linked != stated:
                 # A later report can cite the same item with more or fewer lines. Two items make the field ambiguous.
                 first, second = self._item_places[linked], self._item_places[stated]
                 same = first.page is second.page and same_item(
                     {**_NO_MARKS, **first.page}, first.spans, second.spans)
-                item["native_entity_index"] = linked if same else None
+                if not same:
+                    item.update(native_entity_index=None, not_confirmed_for=", ".join(dict.fromkeys(
+                        self.observations[index]["value"] for index in (linked, stated))))
 
     def note_pressed(self, name, url=""):
         """A control that this run pressed on the page at ``url``, after which the page changed."""
@@ -1522,7 +1527,7 @@ class PageEvidence:
         return {"backend": "crawl4ai", "result_kind": "source_observations", "goal_status": self.goal_status,
                 "current_source_id": self.pages[-1].get("source_id") if self.pages else None,
                 "next_action": self.next_action if allow_continuation else "report", "continuation": continuation,
-                "report_status": status, "observations": self._once()[0], "unknowns": unknowns, "blocker": error or self.blocker or ("No source-backed observations were captured" if not self.observations else "No requested result was verified." if status == "blocked" else None), "rejected_observations": self.rejected, "rejection_counts": self.rejection_counts, "evidence_value_repair_count": self.evidence_value_repairs, "validation_errors": self.last_rejections[:10], "captured_documents": captured_documents, "source_record_collections": [{"path": ["captured_documents"], "identity_fields": ["source_id"]}], "artifact_paths": paths, "artifact_descriptors": [artifact_output_descriptor(path, role="source", kind="screenshot") for path in paths], "format": "png", "elapsed_seconds": round(elapsed, 3), "steps": steps, "page_url": last_capture["url"] if last_capture else None,
+                "report_status": status, "observations": with_item_state(self._once()[0]), "unknowns": unknowns, "blocker": error or self.blocker or ("No source-backed observations were captured" if not self.observations else "No requested result was verified." if status == "blocked" else None), "rejected_observations": self.rejected, "rejection_counts": self.rejection_counts, "evidence_value_repair_count": self.evidence_value_repairs, "validation_errors": self.last_rejections[:10], "captured_documents": captured_documents, "source_record_collections": [{"path": ["captured_documents"], "identity_fields": ["source_id"]}], "artifact_paths": paths, "artifact_descriptors": [artifact_output_descriptor(path, role="source", kind="screenshot") for path in paths], "format": "png", "elapsed_seconds": round(elapsed, 3), "steps": steps, "page_url": last_capture["url"] if last_capture else None,
             **({"read_on_another_site": {"started_on": urlsplit(self.start_url).hostname, "read_on": other_sites,
                                          "next": NAME_THE_OTHER_SITE}} if other_sites else {}),
             **({"listing_coverage": {"rows_beside_reported_were_read": list_complete, **list_read}} if listings or more_pages else {}),

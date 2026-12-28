@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 import sqlite3
+import threading
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -530,6 +532,28 @@ def test_only_current_live_lease_can_publish_or_renew(change, stopped):
                                                     else "cron_execution_lease_lost")
                 assert bool(stopped_result.get("cron_run_cancelled")) == (change == "same")
         assert scheduler.owns_current_execution()
+
+
+@pytest.mark.parametrize(("busy_seconds", "claim_seconds", "still_owned"), [(1.6, 60, True), (30, 1.5, False)])
+def test_a_busy_database_does_not_end_a_claim_that_is_still_certain(tmp_path, busy_seconds, claim_seconds, still_owned):
+    path = tmp_path / "runtime.db"
+    with scheduler.execution_lease(path, "report") as acquired:
+        assert acquired
+        scheduler._active_lease.get().deadline = time.monotonic() + claim_seconds
+        other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        other.execute("BEGIN EXCLUSIVE")
+        timer = threading.Timer(busy_seconds, lambda: other.execute("COMMIT"))
+        timer.start()
+        started = time.monotonic()
+        try:
+            assert scheduler.owns_current_execution() is still_owned
+            assert time.monotonic() - started < 6
+        finally:
+            timer.cancel()
+            timer.join()
+            if other.in_transaction:
+                other.execute("COMMIT")
+            other.close()
 
 
 @settings(deadline=None, max_examples=10)

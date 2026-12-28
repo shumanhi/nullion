@@ -719,7 +719,7 @@ def _proposal(block: dict) -> _ToolCall | str:
 
 
 def _reuse_proposal(batch: _ToolBatch, call: _ToolCall):
-    from nullion.retained_work_context import INSPECT_TOOL, inspect_retained, inspection_demand
+    from nullion.retained_work_context import INSPECT_TOOL, inspect_retained, inspection_demand, look_counts
 
     usage = batch.state.setdefault("work_usage", {})
     if call.name == INSPECT_TOOL and batch.state.get("retained_inspection_available"):
@@ -728,6 +728,7 @@ def _reuse_proposal(batch: _ToolBatch, call: _ToolCall):
 
         budget = current_budget()
         usage["inspections"] = usage.get("inspections", 0) + 1
+        started = time.monotonic()
         demand = batch.inspection_demand
         if demand is not None:
             batch.inspection_demand -= inspection_demand(call.arguments)
@@ -764,6 +765,13 @@ def _reuse_proposal(batch: _ToolBatch, call: _ToolCall):
             "arguments": dict(call.arguments),
             "model_iteration": batch.state.get("iterations"),
         }
+        # The record gets counts only. The arguments hold search words and IDs.
+        _record_agent_tool_timing(
+            batch.store, conversation_id=batch.conversation_id, execution_id=batch.state.get("cleanup_scope"),
+            iteration=int(batch.state.get("iterations") or 0),
+            invocation=ToolInvocation(inspection.invocation_id, call.name, "", {}), result=inspection,
+            duration_ms=(time.monotonic() - started) * 1000, artifact_count=0,
+            look=look_counts(call.arguments, inspection.output, batch.results))
         batch.results.append(inspection)
         batch.activity(
             ToolResult(

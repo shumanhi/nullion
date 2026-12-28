@@ -273,8 +273,9 @@ def test_three_readiness_failures_pause_with_a_specific_reason_and_repair_action
         now = datetime.fromisoformat(f.store.get(job['id'])['next_check_at'])
     assert f.store.get(job['id'])['state'] == 'blocked'
     notice = f.store.claim_notice(now)
-    assert 'readiness landmark did not appear' in notice['text']
-    assert 'repair its saved readiness landmark' in notice['text']
+    assert 'the part this tracker watches did not appear' in notice['text']
+    assert 'look at the page and set this tracker up again' in notice['text']
+    assert 'landmark' not in notice['text']
     assert 'Private endpoint detail' not in notice['text']
 
 

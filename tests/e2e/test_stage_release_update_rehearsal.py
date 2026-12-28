@@ -150,9 +150,18 @@ def test_released_update_command_installs_candidate_and_repeats_safely(tmp_path)
             assert _git(installed, 'rev-parse', 'HEAD') == target
             assert (installed / 'src/nullion/updater.py').read_bytes() == (publish / 'src/nullion/updater.py').read_bytes()
             page.screenshot(path=str(evidence / 'successful-upgrade.png'), full_page=True)
-            page.locator('#user-input').fill('/update')
-            page.locator('#send-btn').click()
-            expect(page.locator('.msg.bot .bubble').last).to_contain_text('Already up to date: ' + candidate_tag, timeout=120000)
+            # The new version finishes the update in its own process. This server still runs the old code.
+            deadline = time.monotonic() + 120
+            while True:
+                count = page.locator('.msg.bot .bubble').count()
+                page.locator('#user-input').fill('/update')
+                page.locator('#send-btn').click()
+                expect(page.locator('.msg.bot .bubble').nth(count)).to_contain_text(terminal, timeout=120000)
+                repeated = page.locator('.msg.bot .bubble').nth(count).inner_text()
+                if 'update is already running' not in repeated or time.monotonic() > deadline:
+                    break
+                time.sleep(2)
+            assert 'Already up to date: ' + candidate_tag in repeated, repeated
             result = {'from': old_tag, 'to': candidate_tag, 'candidate_revision': expected_revision, 'update_seconds': elapsed,
                 'target_commit': target, 'reply': text, 'concurrent_update_rejected': True,
                 'stage_database_bytes': checkpoint.stat().st_size}

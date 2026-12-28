@@ -25,7 +25,7 @@ from nullion.plugins.browser_plugin.browser_observation import (
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, get_default_policy
 from nullion.plugins.browser_plugin.browser_reads import LinkSourceRecords, PageContextMatch
 from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
-from nullion.plugins.browser_plugin.browser_tools import BrowserTools, BROWSER_ITEM_FIELDS
+from nullion.plugins.browser_plugin.browser_tools import BrowserTools, BROWSER_ITEM_FIELDS, MAX_VIEW_PRESSES
 from nullion.plugins.browser_plugin.crawl4ai_records import RenderedDetailSchema, RenderedItemSchema
 from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
 
@@ -46,6 +46,7 @@ def _make_spec(
     capability_tags: tuple[str, ...] = (),
     observation_setup_tools: tuple[str, ...] = (),
     observation_requires_setup: bool = False,
+    observation_setup_arguments: dict[str, object] | None = None,
     observation_repair_parameters: tuple[str, ...] = (),
     observation_inline_setup_tools: tuple[str, ...] = (),
     context_argument_bindings: tuple[tuple[str, str], ...] = (),
@@ -80,6 +81,7 @@ def _make_spec(
         capability_tags=capability_tags,
         observation_setup_tools=observation_setup_tools,
         observation_requires_setup=observation_requires_setup,
+        observation_setup_arguments=observation_setup_arguments,
         observation_repair_parameters=observation_repair_parameters,
         observation_inline_setup_tools=observation_inline_setup_tools,
         context_argument_bindings=context_argument_bindings,
@@ -366,6 +368,11 @@ def register_browser_tools(
             risk=ToolRiskLevel.MEDIUM,
             side_effect=ToolSideEffectClass.READ,
             timeout=30,
+            observation_setup_arguments={"then_press": {
+                "type": "array", "minItems": 1, "maxItems": MAX_VIEW_PRESSES,
+                "items": {"type": "object", "minProperties": 1, "additionalProperties": False, "properties": {
+                    key: {"type": "string", "minLength": 1}
+                    for key in ("selector", "label", "placeholder", "role", "name", "text")}}}},
             context_argument_bindings=(("session_id", "browser_session_id"),),
             continuation_tools=(
                 "web_search",

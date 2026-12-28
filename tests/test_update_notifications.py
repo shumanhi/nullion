@@ -136,9 +136,29 @@ def test_restart_checkpoint_new_version_and_distinct_operator_chats(release):
 
 
 @pytest.mark.parametrize('surface,command', [('telegram','/update'), ('slack','/nullion update'), ('discord','/update')])
-def test_shared_content_uses_native_command(surface, command):
+def test_shared_content_uses_native_command(monkeypatch, surface, command):
+    monkeypatch.setattr(notices.updater, '_version_label', lambda: 'v0.1.0-dirty')
     result = notices.update_notice_text(notices.UpdateAvailability(latest='v0.2.0'), channel=surface)
-    assert 'Nullion v0.2.0 is available.' in result and f'`{command}`' in result
+    assert result == f'**Nullion v0.2.0 is available**\nYou have v0.1.0. Send {command} to install it.'
+
+
+@pytest.mark.parametrize('level,marked', [
+    ('none', set()), ('minimal', {'done', 'busy', 'failed', 'unclear'}),
+    ('standard', set(notices._UPDATE_MESSAGES)), ('expressive', set(notices._UPDATE_MESSAGES))])
+def test_update_messages_follow_the_saved_emoji_setting(monkeypatch, level, marked):
+    from nullion import chat_text
+    from nullion.preferences import Preferences, presentation_policy
+    monkeypatch.setattr(chat_text, '_presentation_preferences',
+                        lambda saved=None: saved or presentation_policy(Preferences(emoji_level=level)))
+    for step in notices._UPDATE_MESSAGES:
+        text = notices.update_text(step, current='v0.1.0', latest='v0.2.0')
+        assert chat_text.starts_with_icon(text) is (step in marked), step
+        assert '\n\n' not in text and '{' not in text
+
+
+def test_only_a_release_links_its_notes():
+    assert 'releases/tag/v0.2.0' in notices.update_text('done', latest='v0.2.0')
+    assert 'http' not in notices.update_text('done', latest='v0.2.0-3-gabc1234')
 
 
 def test_update_git_commands_have_a_timeout(monkeypatch, tmp_path):

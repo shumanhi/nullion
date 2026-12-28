@@ -31,8 +31,10 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 | Losing track of a date | “Remind me on Friday at 9 to call the plumber.” | A reminder in the chat you use |
 | Starting Monday in your inbox | “Every weekday at 8, tell me which emails need an answer today.” | A morning briefing, once you've connected your email (preview) |
 
-## New in v0.13.1
+## New in v0.13
 
+- **Updates that finish by themselves.** `/update` waits for running jobs, restarts
+  Nullion and tells you when it's back.
 - **Fuller answers.** Nullion reads whole tables, timetables and PDF pages, and each
   item in a list keeps its own link.
 - **Change your mind midway.** Stop an answer while it's being written, or correct a
@@ -42,7 +44,7 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 - **Quieter jobs.** Scheduled jobs send what they found even when they reach a limit,
   and Doctor writes only when there is something to know or decide.
 
-Everything else is in the [release notes](docs/releases/v0.13.1.md).
+Everything else is in the [release notes](docs/releases/v0.13.2.md).
 
 ## Watch it work, in a browser you share
 
@@ -208,7 +210,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.13.1.md) for what's new and what to
+See the [release notes](docs/releases/v0.13.2.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

@@ -61,9 +61,10 @@ def _written(value):
 
 def table_blocks(text):
     """The (start, end) of every table that a text writes in rows, with the line above it."""
-    blocks, first, rows, above, offset = [], None, 0, 0, 0
+    blocks, first, last, rows, above, offset = [], None, 0, 0, 0, 0
     for line in [*text.splitlines(keepends=True), ""]:
-        if line.count("|") >= 2 or line.count("\t") >= 2:
+        # A row of empty cells is only a gap, also before the first row with words.
+        if line.strip() and (line.count("|") >= 2 or line.count("\t") >= 2):
             first = above if first is None else first
             rows += 1
         elif line.strip() or not line:

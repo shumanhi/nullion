@@ -801,6 +801,12 @@ def test_messaging_runtime_manual_cron_blocks_raw_connector_payload_before_platf
         sent.append(str(kwargs.get("text")))
         return True
 
+    # The status card goes out on its own way. Without this, the test calls the real Telegram server.
+    async def status_card(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr("nullion.telegram_app._send_or_edit_telegram_task_status_message", status_card)
+
     monkeypatch.setattr(telegram_entrypoint, "_send_operator_telegram_delivery", telegram_send)
     monkeypatch.setattr("nullion.slack_app.send_slack_platform_delivery", platform_send)
     monkeypatch.setattr("nullion.discord_app.send_discord_platform_delivery", platform_send)

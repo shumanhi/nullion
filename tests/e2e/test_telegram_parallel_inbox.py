@@ -124,14 +124,8 @@ def test_parallel_mail_read_preserves_running_turn(tmp_path, monkeypatch, questi
             baseline = model.classifications
             await asyncio.wait_for(deliver(question, 2), 8)
             assert not news.done()
-            if late:
-                assert any(mid == 2 and "3. A separate request" in body for mid, body in sent), sent
-                assert not searches
-                release.set()
-                await news
-                await asyncio.wait_for(deliver("3", 3), 8)
             assert model.classifications == baseline + (2 if mode == "malformed" else 1)
-            assert any(mid == (3 if late else 2) and "Atlas meeting" in body for mid, body in sent), sent
+            assert any(mid == 2 and "Atlas meeting" in body for mid, body in sent), sent
         finally:
             release.set()
             await news
@@ -139,16 +133,16 @@ def test_parallel_mail_read_preserves_running_turn(tmp_path, monkeypatch, questi
     asyncio.run(run())
     assert searches == ["in:inbox"]
     assert any(mid == 1 and "News response complete" in body for mid, body in sent)
-    identity = "telegram-update:3" if late else "telegram-update:2"
+    identity = "telegram-update:2"
     child = runtime.store.get_conversation_turn(identity)
     assert child.parent_turn_id is None
     if mode == "echo":
         assert child.disposition_reason == "dispatch:model_structured_unanchored_background_request"
     else:
-        assert child.disposition_reason == ("dispatch:numbered_dispatch_choice" if late else "dispatch:model_structured_separate")
+        assert child.disposition_reason == ("default_independent" if late else "dispatch:model_structured_separate")
     events = runtime.store.list_conversation_events("telegram:123")
     choices = [e["status"] for e in events if e["event_type"] == "conversation.dispatch_choice"]
-    assert choices == (["pending", "selected"] if late else [])
+    assert choices == []
     turn = next(e for e in events if e["event_type"] == "conversation.chat_turn"
                 and e["turn_id"] == identity)
     assert turn["response_fulfilled"] and any(r["tool_name"] == "email_search" and r["status"] == "completed"

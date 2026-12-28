@@ -197,6 +197,43 @@ def test_an_edited_job_starts_over(load):
     assert listed(load('2'), 'a') == ([], 1) and listed(load('2', task='new'), 'a') == (['a'], 0)
 
 
+def test_an_edited_job_keeps_the_messages_behind_open_dates(load):
+    """Their mail can be older than the days that the job searches, so nothing else brings them back."""
+    memory = load('1')
+    memory.save(memory.after([read({'bill': '2027-01-14', 'over': '2027-01-04', 'news': 'x'}, cited=['bill', 'over'])], {}, complete=True))
+    edited = load('2', task='new')
+    assert edited.open_messages() == {'p': ['bill']} and 'bill' in edited.notice()
+    # Everything else is looked at again.
+    assert listed(edited, 'over', 'news') == (['over', 'news'], 0)
+    edited.save(edited.after([read({'news': 'x'})], {}, complete=True))
+    assert load('3', task='new').open_messages() == {'p': ['bill']}
+
+
+@pytest.mark.parametrize('report', ['Bill, Jan 14', 'Rechnung, 14. Januar', '請求書 1月14日'])
+def test_a_day_in_the_report_keeps_its_message_open_without_a_proof(load, report):
+    memory = load('1')
+    memory.save(memory.after([read({'bill': '2027-01-14', 'other': '2027-02-20', 'old': '2026-12-20'})], {}, complete=True, text=report))
+    assert load('2').open_messages() == {'p': ['bill']}
+
+
+def test_a_shared_day_keeps_a_message_only_until_that_day(load):
+    mails = {'news': 'News 2027-01-05. Sale ends 2027-01-31', 'bill': 'Due 2027-01-14. Contract runs until 2027-02-20'}
+    memory = load('1')
+    memory.save(memory.after([read(mails)], {}, complete=True, text='Report of 2027-01-05\n- Bill, 2027-01-14'))
+    # The report's own date connects it with nothing.
+    assert load('2').open_messages() == {'p': ['bill']}
+    assert not load('3', today=date(2027, 1, 15)).open_messages()
+
+
+def test_a_shared_day_never_shortens_what_an_answer_rested_on(load):
+    mail = {'bill': 'Due 2027-01-14. Contract runs until 2027-02-20'}
+    memory = load('1')
+    memory.save(memory.after([read(mail, cited=['bill'])], {}, complete=True))
+    memory = load('2')
+    memory.save(memory.after([read(mail)], {}, complete=True, text='Bill, 2027-01-14'))
+    assert load('3', today=date(2027, 1, 20)).open_messages() == {'p': ['bill']}
+
+
 def test_no_text_is_stored(load, tmp_path):
     memory = load('1')
     memory.save(memory.after([read({'a': 'geheim 2027-01-14'}, cited=['a'])], {}, complete=True))

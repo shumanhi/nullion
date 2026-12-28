@@ -344,7 +344,7 @@ def test_three_unverified_checks_pause_without_claiming_no_match(fixture):
     notice = fixture.store.claim_notice(now)
     assert (
         "The last three checks" in notice["text"]
-        and "Reason**" in notice["text"] and "How to fix it**" in notice["text"]
+        and "Reason**" in notice["text"] and "What you can do**" in notice["text"]
         and "Tracking is paused" in notice["text"]
         and notice["kind"] == "blocked"
     )
@@ -647,7 +647,7 @@ def test_source_access_pauses_and_resume_keeps_original_deadline(fixture):
     job, token = fixture.store.claim(4)
     fixture.store.finish(a["id"], token, Observation("source_access"))
     notice = fixture.store.claim_notice()
-    assert "needs approval" in notice["text"]
+    assert "needs your approval" in notice["text"]
     resumed = fixture.store.resume(a["id"], "workspace_admin")
     assert resumed["expires_at"] == a[
         "expires_at"
@@ -1135,8 +1135,9 @@ def test_pause_notice_explains_size_limit_and_survives_delivery_delay(fixture):
     assert public_tracker(job)['last_problem']['code'] == 'observation_too_large'
     notice = fixture.store.claim_notice(now+timedelta(minutes=6))
     assert notice['kind'] == 'blocked'
-    assert '21,000' in notice['text'] and '18,000' in notice['text']
-    assert 'How to fix it**' in notice['text'] and 'narrow the saved source' in notice['text']
+    assert job['last_problem']['observed_chars'] == 21000 and job['last_problem']['limit_chars'] == 18000
+    assert 'more text than one check can read' in notice['text']
+    assert 'What you can do**' in notice['text'] and 'smaller part of the page' in notice['text']
     assert fixture.store.claim(1, now+timedelta(minutes=6)) is None
     fixture.store.resume(a['id'], 'workspace_admin', now+timedelta(minutes=6))
     assert fixture.store.get(a['id'])['last_problem'] is None
@@ -1189,7 +1190,7 @@ def test_browser_transport_failure_metadata_survives_through_tracker_pause(fixtu
         f.store.finish(a['id'],token,outcome,now)
         now=datetime.fromisoformat(f.store.get(a['id'])['next_check_at'])
     notice=f.store.claim_notice(now)
-    assert 'browser connection' in notice['text'] and 'reconnect the browser' in notice['text']
+    assert 'browser could not be reached' in notice['text'] and 'reconnect the browser' in notice['text']
     assert 'private raw endpoint' not in notice['text'] and 'not public' not in notice['text']
 
 
@@ -1239,7 +1240,7 @@ def test_truncated_evaluator_never_accepts_even_valid_partial_json(status):
     assert out.status=='unknown' and out.reason=='evaluation_truncated'
     assert out.diagnostics['reasoning_tokens']==2030
     from nullion.live_tracking import observation_problem
-    assert 'response budget' in observation_problem(out)['message']
+    assert 'was cut off' in observation_problem(out)['message']
 
 
 def test_evaluator_timings_persist_for_success_and_failure(fixture):
@@ -1891,7 +1892,7 @@ def test_pause_diagnostics_keep_typed_repair_cause_without_provider_payload():
     problem = observation_problem(Observation('source_error', reason='source_scope_missing', diagnostics={
         'source_recovery': {'status': 'model_unavailable', 'raw_response': 'private account payload'}}))
     assert problem['source_recovery'] == {'status': 'model_unavailable'}
-    assert 'model connection' in problem['message'] and 'Settings' in problem['remedy']
+    assert 'the model could not be reached' in problem['message'] and 'Settings' in problem['remedy']
     assert 'private' not in json.dumps(problem)
 
 
@@ -2145,3 +2146,60 @@ def test_undecided_page_keeps_tracking_less_often_and_tells_once(fixture, interv
     saved = fixture.store.get(job['id'])
     assert saved['consecutive_errors'] == 0 and saved['last_problem'] is None
     assert datetime.fromisoformat(saved['next_check_at']) - now == timedelta(seconds=interval)
+
+
+@pytest.mark.parametrize("one_shot,value,state", [(True, 20, "already_met"), (True, 40, "active"), (False, 20, "active")])
+def test_a_one_shot_tracker_is_not_started_when_its_condition_is_already_met(fixture, one_shot, value, state):
+    from nullion.live_tracking_tools import register_live_tracker_tools
+
+    f = fixture
+    register_live_tracker_tools(f.registry)
+    f.registry.live_tracker_store_path = f.store.path
+    step = {"tool_name": "sensor_read", "arguments": {}}
+    result = f.registry.invoke(ToolInvocation("create", "create_live_tracker", "web:alpha", {
+        "name": "温度", "duration_seconds": 60, "probe": [step], "stop_after_match": one_shot,
+        "matcher": matcher(value=value)}, flow_context={
+            "conversation_id": "web:alpha", "prepared_observations": {json.dumps(step, sort_keys=True): {"reading": 23}}}))
+    assert result.status == "completed" and result.output["state"] == state, result
+    assert len(f.store.list("workspace_admin")) == (state == "active")
+    if state == "already_met":
+        assert "Reading: 23" in result.output["current_result"]
+        assert result.output["action_receipt"]["action"] == "unchanged"
+        assert "already met" in result.output["action_receipt"]["summary"]
+
+
+@pytest.mark.parametrize("preparation", [True, False])
+@pytest.mark.parametrize("one_shot", [True, False])
+def test_an_already_met_condition_completes_the_request_with_the_current_result(fixture, preparation, one_shot):
+    """Only its own result may prove it. The reply holds the current result, not only that nothing was started."""
+    from nullion.agent_turn.native import _complete_verified_tracker_setup
+    from nullion.agent_turn.receipts import _bind_deferred_setup_action
+    from nullion.live_tracking_tools import register_live_tracker_tools
+    from nullion.request_outcomes import apply_scope, pending, refresh
+    from nullion.workflow_recovery import WorkflowCheckpoint
+
+    f = fixture
+    register_live_tracker_tools(f.registry)
+    f.registry.live_tracker_store_path = f.store.path
+    step = {"tool_name": "sensor_read", "arguments": {}}
+    scope = ToolResult("scope", "request_tool_scope", "completed", {"required_tool_names": ["create_live_tracker"],
+        "requested_required_tool_names": ["create_live_tracker"]})
+    made = f.registry.invoke(ToolInvocation("create", "create_live_tracker", "web:alpha", {
+        "name": "温度", "duration_seconds": 60, "probe": [step], "stop_after_match": one_shot, "matcher": matcher(value=20)},
+        flow_context={"conversation_id": "web:alpha", "prepared_observations": {json.dumps(step, sort_keys=True): {"reading": 23}}}))
+    checkpoint = WorkflowCheckpoint("run", "web:alpha", "温度")
+    checkpoint.outcomes = apply_scope({}, {"required_outcomes": [
+        {"id": "watch", "kind": "action", "description": "監視"},
+        *([{"id": "setup", "kind": "setup_preparation", "description": "準備"}] if preparation else [])]}, [])
+    state = {"tool_registry": f.registry, "tool_results": [scope, made], "conversation_id": "web:alpha"}
+    _bind_deferred_setup_action(state, checkpoint, state["tool_results"])
+    refresh(checkpoint.outcomes, state["tool_results"], registry=f.registry)
+    assert not pending(checkpoint.outcomes)
+    done = _complete_verified_tracker_setup(state, checkpoint)
+    reply = done["result"].final_text
+    assert ("Reading: 23" in reply and "No tracker was started" in reply) == one_shot
+    assert ("is active" in reply) != one_shot
+
+    made.output.pop("source_preparation")
+    refresh(checkpoint.outcomes, state["tool_results"], registry=f.registry)
+    assert ("setup" in pending(checkpoint.outcomes)) == preparation

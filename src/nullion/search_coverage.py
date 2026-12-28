@@ -73,6 +73,28 @@ def source_authentication_redirect(requested_url, observed_url):
                 and not source_authentication_url(requested_url))
 
 
+def site_service_address(url):
+    """Whether this address serves programs, not readers. RFC 8615 keeps `/.well-known/` for that.
+
+    Sites also put their robot checks there. Such an address can name the visitor and says nothing about the source.
+    """
+    try:
+        return unquote(urlsplit(url).path).casefold().startswith('/.well-known/')
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def sent_to_service_address(requested_url, observed_url):
+    """Whether a visit ended on such an address in place of its page.
+
+    Some files moved there under their own name, such as `/security.txt`. Those are still the page.
+    """
+    if not requested_url or not site_service_address(observed_url) or site_service_address(requested_url):
+        return False
+    asked, shown = (unquote(urlsplit(url).path).casefold().rsplit('/', 1)[-1] for url in (requested_url, observed_url))
+    return not asked or asked != shown
+
+
 def browser_navigation_destinations(results):
     """Index direct and followed navigations by their exact captured origins."""
     direct, followed = {}, {}

@@ -7,7 +7,7 @@ Keep routing decisions here so adapters do not each infer delivery semantics.
 from __future__ import annotations
 
 from nullion.task_status_format import TaskStatusCard, TaskStatusRow
-from nullion.sqlite_connections import is_storage_busy, sqlite_connection
+from nullion.sqlite_connections import sqlite_connection
 from nullion.credential_store import MODEL_SETUP_ERRORS, model_setup_failure
 from nullion.research_budget import research_scope
 
@@ -44,7 +44,6 @@ from langgraph.graph import END, START, StateGraph
 from nullion.source_context_projection import unresolved_mail_batch as _unresolved_mail_batch
 from nullion.source_context_projection import ACCOUNT_BODY_FIELDS as _CRON_SENSITIVE_BODY_KEYS, AccountSourceScope, account_records
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
-from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_fixed
 from nullion.execution_outcome import (
     ExecutionStatus, build_execution_outcome,
     normalized_tool_result_status as _normalized_tool_result_status,
@@ -3885,7 +3884,8 @@ def _run_single_agent_cron_turn(
             seen = mail_memory.after(getattr(result, 'tool_results', ()), getattr(result, 'workflow_checkpoint', None),
                 complete=result_payload.get('response_fulfilled') is True and not (portion or {}).get('reason')
                 and not (getattr(result, 'response_presentation', None) or {}).get('unconfirmed_findings')
-                and not result_payload.get('reached_iteration_limit'))
+                and not result_payload.get('reached_iteration_limit'),
+                text=str(result_payload.get('final_text') or result_payload.get('text') or ''))
             result_payload['_save_mail_memory'] = lambda: mail_memory.save(seen)
     except BaseException:
         if checkpoint_journal:
@@ -8739,7 +8739,7 @@ def cron_delivery_job_matches(job: object, current: object | None) -> bool:
 
 
 def _cron_delivery_boundary_reason(state: _CronRunDeliveryState) -> str | None:
-    from nullion.cron_scheduler_state import owns_current_execution
+    from nullion.cron_scheduler_state import owns_current_execution, read_while_claimed
 
     if not owns_current_execution():
         return "cron_execution_lease_lost"
@@ -8753,14 +8753,12 @@ def _cron_delivery_boundary_reason(state: _CronRunDeliveryState) -> str | None:
     if channel in MESSAGING_CRON_DELIVERY_CHANNELS and not str(state["delivery_target"] or "").strip():
         return "cron_delivery_binding_unavailable"
     try:
-        for attempt in Retrying(
-            retry=retry_if_exception(is_storage_busy), stop=stop_after_attempt(4),
-            wait=wait_fixed(0.05), reraise=True,
-        ):
-            with attempt:
-                if _cron_run_was_cancelled(state):
-                    return "stopped_by_user"
-                current = callbacks.load_current_job(str(getattr(job, "id", "")))
+        def current_job():
+            return None if _cron_run_was_cancelled(state) else callbacks.load_current_job(str(getattr(job, "id", "")))
+
+        current = read_while_claimed(current_job)
+        if _cron_run_was_cancelled(state):
+            return "stopped_by_user"
         if (not cron_delivery_job_matches(job, current) or callbacks.effective_channel(current) != channel
                 or callbacks.delivery_target(current, channel) != state["delivery_target"]):
             return "cron_delivery_binding_changed"
@@ -10009,7 +10007,8 @@ def _cron_run_confirmed_messaging_delivery_node(state: _CronRunDeliveryState) ->
 
 def _cron_run_route_after_messaging(state: _CronRunDeliveryState) -> str:
     result = state.get("result") or {}
-    if result.get("cron_delivery_status") in {"sent", "failed", "partial_success", "unknown", "partial", "silent", "cancelled"}:
+    if result.get("cron_delivery_status") in {"sent", "failed", "partial_success", "unknown", "partial", "silent", "cancelled",
+                                               "interrupted"}:
         return END
     if int(state.get("send_attempts") or 0) < 2:
         return "retry"
@@ -10085,9 +10084,11 @@ def _compiled_cron_run_delivery_graph():
 @research_scope
 def run_cron_delivery_workflow(job: object, *, label: str, callbacks: CronRunDeliveryCallbacks,
                                cancellation_checker=None, agent_conversation_id=None) -> dict[str, object]:
-    from nullion.cron_scheduler_state import execution_cancellation_checker, execution_lease
+    from nullion.cron_scheduler_state import execution_cancellation_checker, execution_lease, update_running
     with execution_lease(callbacks.health_store_path,str(getattr(job,"id",""))) as acquired:
         if not acquired:
+            if update_running(callbacks.health_store_path):
+                return {"cron_run_skipped":True,"reason":"update_running", "text":"Nullion is being updated. Try this task again in a few minutes."}
             return {"cron_run_skipped":True,"reason":"cron_already_running", "text":"This scheduled task is already running."}
         from nullion.model_clients import model_prompt_context
         owner = getattr(job, "creator_user_id", None) or getattr(job, "id", None)

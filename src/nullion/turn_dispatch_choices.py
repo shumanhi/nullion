@@ -68,30 +68,41 @@ def open_dispatch_question(store, conversation_id):
 
 
 def settled_without_asking(store, conversation_id, decision, message, *, active_ids, files_by_id, files, question, edited):
-    """Settle what the saved facts already answer, so that the user is asked at most once.
+    """Settle an unclear message without a question, unless a wrong guess could do harm.
 
-    A file sent without words is still waiting for its wish, and the next message is that
-    wish unless it clearly is a request of its own. After one question, an answer that is
-    still unclear goes to the newest running request that fits, as a new result that changes nothing.
-    With nothing running, it may have nothing to do with the question and is looked at like any other message.
-    An unclear wish to stop something is always asked about, because neither would stop it.
+    It goes to the newest running request that fits and waits for its result. A change replaces that request if no
+    other one could be meant, running or finished. Otherwise the message gets a new result that changes nothing.
+    A file sent without words is still waiting for its wish, so the message is that wish, even if the check failed.
+    A new result that builds on the only finished request that fits is linked to it, because that changes nothing there.
+    If it fits other finished requests, or the check names nothing that it would do to another request, it runs on its
+    own at once, sees the recent chat and finds there what is meant.
+    Still asked: an unclear wish to stop something, a bare "continue" of a finished request, which could do its actions
+    twice, and a check that failed, because the message could be either of these.
     """
     from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
 
     fitting = [identity for identity, _ in decision.clarification_targets]
-    unclear = (decision.reason == "ambiguous_dispatch_target" and bool(fitting)
-               and ConversationTurnDisposition.INTERRUPT not in (decision.clarification_effect, question and question.effect))
-    newest = active_ids[-1] if active_ids else None
-    if unclear and not files and newest in fitting and files_by_id.get(newest, {}).get("sent_without_words"):
-        decision = replace(decision, policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE, dependency_turn_ids=(newest,),
-            disposition=ConversationTurnDisposition.REVISE, reason="words_for_sent_file", clarification_targets=())
-    elif unclear and question is not None:
-        running = [identity for identity in fitting if identity in active_ids]
-        if not running:
-            return TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL, reason="no_active_turn")
+    stop = ConversationTurnDisposition.INTERRUPT in (decision.clarification_effect, question and question.effect)
+    unclear = (decision.reason == "ambiguous_dispatch_target" and bool(fitting) and not stop
+               and (decision.model_confidence is not None or question is not None))
+    running = [identity for identity in active_ids if identity in fitting]
+    words = (decision.reason == "ambiguous_dispatch_target" and running and not files and running[-1] == active_ids[-1]
+             and files_by_id.get(running[-1], {}).get("sent_without_words") and not stop)
+    # Without an effect, the check found nothing that the message would do to another request, so it doesn't wait for one.
+    alone = question is None and decision.model_effect is None
+    if words or unclear and running and not alone:
+        wish = ConversationTurnDisposition(decision.model_effect or "background_follow_up")
+        sure = fitting == running[:1] and (decision.model_confidence or 0) >= 0.55
         decision = replace(decision, policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE, dependency_turn_ids=(running[-1],),
-            disposition=ConversationTurnDisposition.BACKGROUND_FOLLOW_UP, reason="asked_only_once",
-            clarification_targets=())
+            disposition=(ConversationTurnDisposition.REVISE if words else wish if sure
+                         else ConversationTurnDisposition.BACKGROUND_FOLLOW_UP),
+            reason="words_for_sent_file" if words else "newest_running_request", clarification_targets=())
+    elif (unclear and question is None and len(fitting) == 1 and (decision.model_confidence or 0) >= 0.55
+          and decision.model_effect == ConversationTurnDisposition.BACKGROUND_FOLLOW_UP.value):
+        decision = replace(decision, dependency_turn_ids=(fitting[0],), reason="only_finished_request",
+            disposition=ConversationTurnDisposition.BACKGROUND_FOLLOW_UP, clarification_targets=())
+    elif unclear and (alone or question is not None or not decision.unnamed_continuation):
+        return TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL, reason="no_active_turn")
     if question is None or not decision.dependency_turn_ids:
         return decision
     store.add_conversation_event({**question.model_dump(mode="json"), "event_type": CHOICE_EVENT,
@@ -137,7 +148,9 @@ def dispatch_candidates(store, conversation_id, active_ids, active_texts, *, que
     if store is None or not callable(getattr(store, "get_conversation_turn", None)):
         return active_ids, active_texts
 
-    ids, texts = list(active_ids), list(active_texts)
+    ids = list(active_ids)
+    texts = [_request_label(store, turn) if (turn := store.get_conversation_turn(identity)) else text
+             for identity, text in zip(active_ids, active_texts)]
     active_branches = {turn.branch_id for identity in ids if (turn := store.get_conversation_turn(identity))}
     for turn, _ in _recent_requests(store, conversation_id, 8):
         if turn.branch_id not in active_branches:
@@ -545,6 +558,16 @@ def continue_only_candidate(decision, store, conversation_id, registry):
         reason="newest_of_finished_chain" if chain else "only_recent_request")
 
 
+def _taken_up_by(store, turn_id, rows):
+    """What a running request goes on from. Its own message can be as short as the number of an option."""
+    turn = store.get_conversation_turn(turn_id)
+    if turn is None or not turn.parent_turn_id:
+        return {}
+    before = next((row for row in rows if row.get("turn_id") == turn.parent_turn_id), {})
+    return {"latest_message": turn.user_message[:700],
+            "reply_before_it": str(before.get("assistant_reply") or "")[:700]}
+
+
 def dispatch_candidate_contexts(store, conversation_id, ids, active_ids):
     """Bounded, indexed evidence for the existing semantic admission decision."""
     rows = list(reversed(_events(store, conversation_id, "conversation.chat_turn", 8))) if store else []
@@ -567,7 +590,8 @@ def dispatch_candidate_contexts(store, conversation_id, ids, active_ids):
                 turn_id = turn.parent_turn_id
             if match is not None:
                 break
-        contexts.append({"is_running": identity in active_ids,
+        started_from = _taken_up_by(store, identity, rows) if store and identity in active_ids else {}
+        contexts.append({"is_running": identity in active_ids, **started_from,
             "last_reply": str((match or {}).get("assistant_reply") or "")[:700],
             "completed_tools": [result.get("tool_name") for result in (match or {}).get("tool_results", ())
                                 if isinstance(result, dict) and result.get("status") == "completed"][:12]})

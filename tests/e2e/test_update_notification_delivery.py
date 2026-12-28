@@ -153,7 +153,7 @@ def test_native_notice_is_delivered_once_across_restart(release, monkeypatch, su
                         client._connection.user = discord.ClientUser(state=client._connection, data=data)
                         await exercise(lambda target, text: send_discord_update_notice(client, target, text), 'user:123')
             asyncio.run(replay())
-    assert len(accepted) == 1 and 'Nullion v0.2.0 is available.' in accepted[0]
+    assert len(accepted) == 1 and 'Nullion v0.2.0 is available' in accepted[0]
     assert ('/nullion update' if surface == 'slack' else '/update') in accepted[0]
     with sqlite3.connect(runtime.checkpoint_path) as db:
         assert db.execute('SELECT status FROM update_release_notices').fetchall() == [('sent',)]

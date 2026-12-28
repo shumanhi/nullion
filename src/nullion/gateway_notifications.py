@@ -124,9 +124,15 @@ def _telegram_chat_ids(settings: NullionSettings) -> tuple[str, ...]:
 
 
 def _send_telegram_message(bot_token: str, chat_id: str, text: str) -> None:
-    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+    from nullion.telegram_formatting import format_telegram_text
+    from nullion.telegram_transport import telegram_bot_api_endpoint_kwargs
+
+    server = telegram_bot_api_endpoint_kwargs().get("base_url", "https://api.telegram.org/bot")
+    formatted, options = format_telegram_text(text)
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": formatted, **options,
+                                   **({"disable_web_page_preview": "true"} if options else {})}).encode("utf-8")
     request = urllib.request.Request(
-        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+        f"{server}{bot_token}/sendMessage",
         data=data,
         method="POST",
     )
@@ -154,6 +160,7 @@ class _GatewayNotificationState(TypedDict, total=False):
     text: str
     settings: NullionSettings | None
     async_delivery: bool
+    operator_only: bool
     bot_token: str
     chat_ids: tuple[str, ...]
     skip_reason: str
@@ -181,7 +188,8 @@ def _gateway_notification_targets_node(state: _GatewayNotificationState) -> dict
     bot_token = settings.telegram.bot_token
     if not bot_token or not settings.telegram.chat_enabled:
         return {"skip_reason": "telegram_disabled"}
-    chat_ids = _telegram_chat_ids(settings)
+    operator = str(settings.telegram.operator_chat_id or "").strip()
+    chat_ids = ((operator,) if operator else ()) if state.get("operator_only") else _telegram_chat_ids(settings)
     if not chat_ids:
         return {"skip_reason": "no_telegram_targets"}
     return {"bot_token": bot_token, "chat_ids": chat_ids, "skip_reason": ""}
@@ -222,9 +230,10 @@ def notify_telegram_gateway_event(
     *,
     settings: NullionSettings | None = None,
     async_delivery: bool = True,
+    operator_only: bool = False,
 ) -> None:
     _compiled_gateway_notification_graph().invoke(
-        {"text": text, "settings": settings, "async_delivery": async_delivery},
+        {"text": text, "settings": settings, "async_delivery": async_delivery, "operator_only": operator_only},
         config={"configurable": {"thread_id": "gateway-notification"}},
     )
 

@@ -342,8 +342,9 @@ Or from chat:
 /update
 ```
 
-Nullion snapshots the install, saves a copy of `runtime.db`, runs health checks,
-and rolls back if checks fail. After an update from v0.12.0 or earlier, Chromium
+Nullion waits for running jobs, snapshots the install, saves a copy of `runtime.db`,
+runs health checks, and rolls back if checks fail. Then it restarts by itself and says
+in chat when it's back. If it doesn't, send `/restart` or run `nullion --restart`. After an update from v0.12.0 or earlier, Chromium
 may still be downloading. If web pages don't open after a few minutes, install it
 yourself. On macOS and Linux with the standard installation, run:
 

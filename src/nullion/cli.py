@@ -236,8 +236,11 @@ def _run_update_cli(
 ) -> None:
     import asyncio
     from pathlib import Path
+    from nullion.gateway_notifications import _now
+    from nullion.update_restart import wait_for_end  # loaded before any file is replaced
     from nullion.updater import run_update, UpdateProgress
 
+    started = _now()
     GREEN  = "\033[32m"
     YELLOW = "\033[33m"
     RED    = "\033[31m"
@@ -262,59 +265,28 @@ def _run_update_cli(
     )
 
     print()
-    if result.success:
-        if result.from_version == result.to_version:
-            # No actual update happened — don't disturb a webview the user
-            # already has open. Only ensure tray is up.
-            print(f"  {GREEN}Already up to date:{RESET} {result.from_version}")
-            _open_update_entrypoint(port=port, version_changed=False)
-        else:
-            print(f"  {GREEN}{BOLD}Updated successfully:{RESET}  {result.from_version} → {result.to_version}")
-            print()
-            try:
-                answer = input(f"  {BOLD}Restart Nullion now?{RESET} [Y/n] ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                answer = "n"
-            if answer in ("", "y", "yes"):
-                print(f"  {CYAN}Restarting…{RESET}")
-                _service_cmd(_detect_service_manager(), "restart")
-                expected_commit = str(getattr(result, "to_commit", "") or "")
-                if _wait_for_web_health(port, expected_commit=expected_commit):
-                    print(f"  {GREEN}Web UI is healthy on port {port}.{RESET}")
-                    # Real version change + restart: drop the stale webview
-                    # so the user sees the new code.
-                    _open_update_entrypoint(port=port, version_changed=True)
-                else:
-                    print(f"  {RED}Web UI did not come back on port {port}; rolling back…{RESET}")
-                    try:
-                        from nullion.updater import rollback
-                        snap = Path(result.snapshot_path)
-                        rolled_back = bool(result.snapshot_path) and snap.exists() and rollback(snap)
-                    except Exception:
-                        rolled_back = False
-                    if rolled_back:
-                        print(f"  {YELLOW}Rollback restored {result.from_version}. Restarting previous version…{RESET}")
-                        _service_cmd(_detect_service_manager(), "restart")
-                        if _wait_for_web_health(port):
-                            print(f"  {GREEN}Previous version is healthy on port {port}.{RESET}")
-                            # Rolled back to the same version that was
-                            # already running — no webview swap needed.
-                            _open_update_entrypoint(port=port, version_changed=False)
-                        else:
-                            print(f"  {RED}Rollback completed, but the web UI is still not healthy. Check ~/.nullion/logs/.{RESET}")
-                    else:
-                        print(f"  {RED}Rollback could not be completed. Check ~/.nullion/logs/.{RESET}")
-            else:
-                # User declined the restart — running version unchanged.
-                print(f"  {YELLOW}Run `nullion --restart` when ready.{RESET}")
+    ok = result.success
+    if result.success and not result.restart_needed:
+        # No actual update happened — don't disturb a webview the user
+        # already has open. Only ensure tray is up.
+        print(f"  {GREEN}Already up to date:{RESET} {result.from_version}")
+        _open_update_entrypoint(port=port, version_changed=False)
+    elif result.success:
+        print(f"  {GREEN}{BOLD}Updated successfully:{RESET}  {result.from_version} → {result.to_version}")
     else:
         print(f"  {RED}Update failed:{RESET} {result.error}")
         if result.rolled_back:
             print(f"  {YELLOW}Rolled back to previous version automatically.{RESET}")
-        else:
+        elif not result.nothing_changed:
             print(f"  {RED}Rollback also failed — check logs at ~/.nullion/logs/{RESET}")
+    if result.restart_needed:
+        print(f"\n  {CYAN}Restarting…{RESET}")
+        event = wait_for_end(started)
+        color = GREEN if event.kind == "online" else YELLOW if event.kind in {"restored", "not_running"} else RED
+        print(f"  {color}{event.text}{RESET}")
+        ok = ok and event.kind in {"online", "not_running"}
     print()
-    sys.exit(0 if result.success else 1)
+    sys.exit(0 if ok else 1)
 
 
 def _run_skill_pack_cli(args) -> None:

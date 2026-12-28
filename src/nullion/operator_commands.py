@@ -2171,38 +2171,26 @@ def _run_update_flow(*, web_port: int, ignore_check_failures: bool = False,
     )
 
 
-def _format_update_steps(result) -> str:
-    lines = []
-    for step in getattr(result, "steps", [])[-8:]:
-        icon = "✓" if getattr(step, "ok", False) else "✗"
-        lines.append(f"{icon} [{step.step}] {step.message}")
-    return "\n".join(lines)
-
-
 def _update_app(
     runtime: PersistentRuntime,
     *,
     service: object = None,
     ignore_check_failures: bool = False,
     activity_callback=None,
+    channel: str = "telegram",
 ) -> str:
     from nullion.request_progress import PROGRESS_KIND
+    from nullion.update_notifications import update_text
 
-    phases = {
-        "prepare": "Preparing the update…",
-        "fetch": "Checking for an update…",
-        "snapshot": "Backing up the current version…",
-        "apply": "Installing the update…",
-        "migrate": "Migrating local data…",
-        "health": "Checking that the new version can start…",
-        "rollback": "Restoring the previous version…",
-    }
+    # Making the backup, moving data and checking the new version all belong to the installation.
+    said = {"prepare": "checking", "wait": "waiting", "snapshot": "installing"}
 
-    def publish(step: str) -> None:
-        if activity_callback is not None and step in phases:
+    def publish(step: str, latest: str = "") -> None:
+        # Each step reports several times and is said once.
+        if activity_callback is not None and step in said:
             try:
-                activity_callback({"status_kind": PROGRESS_KIND, "status": "running",
-                                   "phase_id": "operation", "text": phases[step]})
+                activity_callback({"status_kind": PROGRESS_KIND, "status": "running", "phase_id": "operation",
+                                   "text": update_text(said.pop(step), latest=latest, channel=channel)})
             except Exception:
                 logger.debug("Update progress could not be published", exc_info=True)
 
@@ -2213,30 +2201,27 @@ def _update_app(
             web_port=_update_web_port(service),
             ignore_check_failures=ignore_check_failures,
             checkpoint_path=getattr(runtime, "checkpoint_path", None),
-            emit=(lambda progress: publish(progress.step)) if activity_callback is not None else None,
+            emit=(lambda progress: publish(progress.step, progress.version)) if activity_callback is not None else None,
         )
     except Exception as exc:
-        return f"Update failed before it could complete: {exc}"
+        logger.exception("The update stopped")
+        return update_text("unclear", channel=channel, detail=str(exc))
 
-    steps = _format_update_steps(result)
-    from_version = getattr(result, "from_version", "") or "unknown"
-    to_version = getattr(result, "to_version", "") or "unknown"
-    if getattr(result, "success", False):
-        if from_version == to_version:
-            heading = f"Already up to date: {from_version}."
-        else:
-            heading = f"Updated successfully: {from_version} → {to_version}."
-            if ignore_check_failures and any(
-                getattr(step, "step", "") == "health" and not getattr(step, "ok", True)
-                for step in getattr(result, "steps", [])
-            ):
-                heading = f"{heading} Health failures were ignored."
-        restart_hint = "" if from_version == to_version else "\n\nSend /restart to restart Nulliøn on the new version."
-        return f"{heading}\n\n{steps}{restart_hint}".strip()
-
-    rollback = " Rolled back automatically." if getattr(result, "rolled_back", False) else ""
-    error = (getattr(result, "error", "") or "Unknown update error.").rstrip(".")
-    return f"Update failed: {error}.{rollback}\n\n{steps}".strip()
+    current, latest = str(result.from_version or "unknown"), str(result.to_version or "")
+    error = str(getattr(result, "error", "") or "")
+    if result.success and not result.restart_needed:
+        return update_text("current", current=current, channel=channel)
+    if result.success:
+        # update_restart.py says when Nullion is back.
+        ignored = ignore_check_failures and any(step.step == "health" and not step.ok for step in result.steps)
+        return update_text("installing", latest=latest, channel=channel, detail="Failed checks were ignored." if ignored else "")
+    if result.already_running:
+        return update_text("running", channel=channel)
+    if result.busy:
+        return update_text("busy", current=current, channel=channel)
+    if result.rolled_back or result.nothing_changed:
+        return update_text("failed", current=current, channel=channel, detail=error)
+    return update_text("unclear", channel=channel, detail=error)
 
 
 def _render_models(runtime: PersistentRuntime) -> str:

@@ -53,7 +53,7 @@ are placeholders. Numbered selections accept the displayed number where offered.
 | `/performance [on\|off]` | Toggle timing and token usage on replies |
 | `/thinking [on\|off\|status]` | Show or hide provider reasoning summaries separately |
 | `/streaming [on\|off\|status]` | Toggle streamed chat replies where supported |
-| `/update [--ignore-checks\|--force]` | Update Nullion safely with automatic rollback |
+| `/update [--ignore-checks\|--force]` | Update Nullion with automatic rollback. It waits for running tasks, then restarts by itself |
 | `/restart` | Restart Nullion |
 | `/models` | Show available and saved models |
 | `/model [provider] <model_name>` | Switch to a different model |
@@ -158,6 +158,10 @@ nullion-recovery status
 Run `<command> --help` for flags in the installed build. `nullion update` selects
 the latest release; `--hash` selects repository head. An update bypass such as
 `--ignore-checks` skips protection and should be a deliberate recovery choice.
+An update first waits up to ten minutes for running scheduled tasks. If they take
+longer, nothing is changed. After the update, Nullion restarts by itself and
+says in chat when it is back and on which version. If the new version doesn't
+start, the old one comes back.
 `nullion --stop` stops services; chat `/stop` stops session work.
 
 ### Approvals in the terminal

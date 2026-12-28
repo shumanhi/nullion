@@ -549,7 +549,8 @@ def _build_runtime_service_from_settings(
         default_chat_id=_operator_chat_id,
     )
     from nullion.live_tracking_tools import register_live_tracker_tools
-    register_live_tracker_tools(active_tool_registry, model_client_getter=lambda: tool_model(getattr(service, "model_client", None)))
+    register_live_tracker_tools(active_tool_registry, model_client_getter=lambda: tool_model(getattr(service, "model_client", None)),
+                                runtime_store_getter=lambda: runtime.store)
     runtime.active_tool_registry = active_tool_registry
     service = service_factory(runtime, settings=settings)
 

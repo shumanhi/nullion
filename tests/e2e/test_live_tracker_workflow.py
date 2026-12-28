@@ -900,12 +900,32 @@ def test_immediate_match_waits_for_setup_receipt_before_background_alert(live_fi
     from playwright.sync_api import expect
 
     f = live_fixture
-    f.source.available = True
     f.source.slot = "B7"
-    f.model.final_delay = 1.5
-    with _UvicornThread(
-        create_app(f.runtime, f.orchestrator, f.registry), _free_port()
-    ) as server:
+    # A tracker whose condition is already met isn't started, so the match comes right after the setup.
+    # The first check finds it while the reply is still being written.
+    f.model.final_delay = 8
+    order = []
+    app = create_app(f.runtime, f.orchestrator, f.registry)
+
+    def match_after_setup():
+        store = app.state.live_tracker_store
+        wait_for(lambda: store.list("workspace_admin"), timeout=20)
+        f.source.available = True
+        wait_for(lambda: store.list("workspace_admin")[0]["state"] == "matched", timeout=20)
+        order.append("matched")
+
+    create = f.model.create
+
+    def model_reply(**kwargs):
+        reply = create(**kwargs)
+        if f.model.created and any(block.get("type") == "text" for block in reply["content"]):
+            order.append("reply")
+        return reply
+
+    f.model.create = model_reply
+
+    threading.Thread(target=match_after_setup, daemon=True).start()
+    with _UvicornThread(app, _free_port()) as server:
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
             page.locator("#user-input").fill(
@@ -913,12 +933,13 @@ def test_immediate_match_waits_for_setup_receipt_before_background_alert(live_fi
             )
             page.locator("#user-input").press("Enter")
             expect(page.locator("#messages")).to_contain_text(
-                "Tracking has stopped.", timeout=15000
+                "Tracking has stopped.", timeout=30000
             )
             visible = page.locator("#messages").inner_text()
             assert visible.index(
                 "Live tracker “Cedar slot watch” is active."
             ) < visible.index("Live tracker: Cedar slot watch"), visible
+            assert "reply" in order[order.index("matched"):], order
             assert not errors
         finally:
             browser.close()
@@ -1088,7 +1109,8 @@ def test_live_tracker_keeps_prepared_browser_page_across_checks(live_fixture, mo
                 "tool_name": "browser_wait_for", "arguments": {"selector": prepared_probe["ready_selector"]}}
             assert not any(key.startswith("browser_session_") for key in job["probe_contexts"][0]), job
             creator = [row for row in snapshots if row["context"]["flow_kind"] != "live_tracker"]
-            worker = [row for row in snapshots if row["context"]["flow_kind"] == "live_tracker"]
+            # Before the tracker is saved, its page is read once in a fresh tab of its own.
+            worker = [row for row in snapshots if row["context"]["browser_session_owner"] == "live-tracker:" + job["id"]]
             assert len(creator) == 2 and len(worker) >= 2
             assert creator[0]["output"]["observation_readiness"]["verified"] is False
             assert creator[1]["output"]["observation_readiness"]["verified"] is True
@@ -1112,9 +1134,9 @@ def test_live_tracker_keeps_prepared_browser_page_across_checks(live_fixture, mo
                 "document-instance": creator_document} for row in creator)
             assert all(markers(row) == {"page-instance": worker_instance, "prepared-marker": "yes",
                 "document-instance": worker_document} for row in worker)
-            # One creator load plus one isolated worker preparation is expected.
+            # Expected: the creator's load, one read in a fresh tab before saving, and the worker's preparation.
             # Repeated polling must preserve the worker's prepared page.
-            assert state.loads == 2, {"error": "A source was reopened during repeated checks", "paths": state.page_requests}
+            assert state.loads == 3, {"error": "A source was reopened during repeated checks", "paths": state.page_requests}
             model_calls_after_setup = phase
             assert model_calls_after_setup == 6
             state.title = "slot-7"
@@ -1125,9 +1147,9 @@ def test_live_tracker_keeps_prepared_browser_page_across_checks(live_fixture, mo
                     break
                 time.sleep(.1)
             assert job["state"] == "matched" and job["notification_status"] == "sent", job
-            assert state.loads == 2, {"error": "Polling reopened the tracker-owned page", "paths": state.page_requests}
+            assert state.loads == 3, {"error": "Polling reopened the tracker-owned page", "paths": state.page_requests}
             assert phase == model_calls_after_setup, "Polling restarted the agent/model workflow"
-            worker = [row for row in snapshots if row["context"]["flow_kind"] == "live_tracker"]
+            worker = [row for row in snapshots if row["context"]["browser_session_owner"] == "live-tracker:" + job["id"]]
             assert all(row["output"]["session_id"] == worker_session and markers(row) == {
                 "page-instance": worker_instance, "prepared-marker": "yes", "document-instance": worker_document} for row in worker)
     finally:
@@ -1752,9 +1774,9 @@ def test_real_web_pause_cause_repair_resume_and_match(live_fixture, monkeypatch)
             f.source.extra={'details':'z'*20000}
             row=page.locator('#live-trackers-dash [data-live-tracker-id]')
             expect(row).to_contain_text('Paused',timeout=45000)
-            expect(row).to_contain_text('18,000-character live-check limit')
-            expect(row).to_contain_text('How to fix it:')
-            expect(page.locator('#messages')).to_contain_text('Ask me to narrow the saved source read',timeout=15000)
+            expect(row).to_contain_text('more text than one check can read')
+            expect(row).to_contain_text('What you can do:')
+            expect(page.locator('#messages')).to_contain_text('Ask me to watch a smaller part of the page',timeout=15000)
             paused=app.state.live_tracker_store.list("workspace_admin")[0]
             assert paused['consecutive_errors']==3 and paused['last_problem']['code']=='observation_too_large'
             before=f.source.reads
@@ -1842,7 +1864,7 @@ def test_real_browser_connection_failure_pauses_with_specific_repair_notice(live
         wait_for(lambda: client.get('/api/live-trackers').json()['trackers'][0]['notification_status']=='sent')
         messages=get_chat_store().load_messages('web:browser-health')
         notice=next(m for m in messages if (m.get('metadata') or {}).get('live_tracker_id')==job['id'])
-        assert 'browser connection' in notice['text'] and 'reconnect the browser' in notice['text']
+        assert 'The browser could not be reached.' in notice['text'] and 'econnect the browser' in notice['text']
         assert 'Connection refused' not in notice['text'] and str(port) not in notice['text']
         assert f.model.semantic_calls==0
 
@@ -2096,7 +2118,6 @@ def _tracker_row(name):
 
 def test_panel_refresh_asked_for_during_a_running_one_is_not_lost(live_fixture):
     from nullion.web_app import create_app
-    from playwright.sync_api import expect
     from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page
 
     f = live_fixture
@@ -2104,7 +2125,7 @@ def test_panel_refresh_asked_for_during_a_running_one_is_not_lost(live_fixture):
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
             page.wait_for_function("() => !dashboardRefreshPromise && !dashboardEventRefreshTimer")
-            reads = page.evaluate("""async (row) => {
+            reads, shown = page.evaluate("""async (row) => {
                 const original = window.fetch, scheduled = scheduleDashboardRefresh;
                 scheduleDashboardRefresh = () => {};  // Only the three calls below count.
                 let reads = 0, open;
@@ -2123,9 +2144,9 @@ def test_panel_refresh_asked_for_during_a_running_one_is_not_lost(live_fixture):
                     open();
                     await Promise.all(all);
                 } finally { window.fetch = original; scheduleDashboardRefresh = scheduled; }
-                return reads;
+                return [reads, document.querySelector('#live-trackers-dash').textContent];
             }""", _tracker_row("Cedar slot watch"))
-            expect(page.locator("#live-trackers-dash [data-live-tracker-id]")).to_contain_text("Cedar slot watch", timeout=1000)
+            assert "Cedar slot watch" in shown  # Read in the same call. A later real refresh finds no tracker.
             assert reads == 2, "Several requests during one refresh need exactly one more"
             assert not errors
         finally:

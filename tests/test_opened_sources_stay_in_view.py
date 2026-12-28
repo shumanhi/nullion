@@ -89,3 +89,28 @@ def test_looking_into_saved_results_is_offered_beside_a_program(monkeypatch):
     state = {"retained_inspection_available": True, "tool_results": [page("one")]}
     names = [tool["name"] for tool in code_mode.offer_code_mode([INSPECT_DEFINITION], ToolRegistry(), state=state)]
     assert INSPECT_TOOL in names
+
+
+def test_each_look_is_recorded_with_counts_and_no_text(monkeypatch):
+    from types import SimpleNamespace
+
+    from nullion import latency_tracing
+    from nullion.agent_turn.execution import _reuse_proposal, _ToolBatch, _ToolCall
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setattr(latency_tracing, "keeps_detailed_records", lambda: True)
+    pages, events = [page("one", 6_000)], []
+    ident = next(source.id for source in request_sources(pages) if source.kind == "page")
+    state = {"conversation_id": "web:a", "principal_id": "u", "tool_results": pages, "retained_inspection_available": True,
+             "tool_registry": ToolRegistry(), "cleanup_scope": "run", "iterations": 4, "user_message": "?", "messages": [], "runtime_store": SimpleNamespace(add_conversation_event=events.append)}
+    batch = _ToolBatch(state, [])
+    batch.append = batch.activity = lambda *a, **k: None
+    batch.render_receipt = lambda result: result
+    for at, requests in enumerate(([{"id": ident}, {"search": "第3工場"}], [{"id": ident}], [{"id": "P999"}])):
+        _reuse_proposal(batch, _ToolCall(f"c{at}", INSPECT_TOOL, {"requests": requests}))
+    first, again, missing = (event["look"] for event in events)
+    assert (first["requests"], first["by_id"], first["searches"], first["fields"]) == (2, 1, 1, 0)
+    assert first["new_window_chars"] > 5_000 and first["places_opened_before"] == 0
+    assert again["places"] == again["places_opened_before"] > 0 and again["new_window_chars"] == 0
+    assert missing["places"] == 0 and events[2]["status"] == "failed"
+    assert events[0]["iteration"] == 4 and ident not in str(events) and "工場" not in str(events)

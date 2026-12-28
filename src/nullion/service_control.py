@@ -319,6 +319,42 @@ def _restart_launchd_service(service: ManagedService) -> str | None:
     return None
 
 
+def running_pid(name: str) -> int | None:
+    """The process of a managed service, or None if it doesn't run or this system can't tell."""
+    service = service_for_name(name)
+    try:
+        if launchd_available():
+            for label in service.launchd_labels:
+                plist = launchd_plist_for_label(label)
+                if not plist.exists():
+                    continue
+                _check_launchd_owner(plist, label)
+                printed = _launchd_print(label)
+                if launchd_job_running(printed):
+                    return int(next(line for line in printed.stdout.splitlines() if line.strip().startswith("pid = ")).split()[-1])
+        elif systemd_available():
+            for unit in service.systemd_units:
+                shown = _run(["systemctl", "--user", "show", "--property=MainPID,WorkingDirectory", unit], timeout=10)
+                facts = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
+                directory = facts.get("WorkingDirectory", "")
+                if facts.get("MainPID", "0") != "0" and directory and Path(directory).resolve() == _active_nullion_home().resolve():
+                    return int(facts["MainPID"])
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def restarts_by_manager(name: str) -> bool:
+    """Whether a service manager can restart this service. If not, its own process has to."""
+    service = service_for_name(name)
+    if launchd_available():
+        return any(launchd_plist_for_label(label).exists() for label in service.launchd_labels)
+    if systemd_available():
+        return any(systemd_unit_path(unit).exists() for unit in service.systemd_units)
+    return windows_tasks_available() and any(
+        _run(["schtasks", "/Query", "/TN", task], timeout=10).returncode == 0 for task in service.windows_tasks)
+
+
 def _systemd_unit_active(unit: str) -> bool:
     active = _run(["systemctl", "--user", "is-active", "--quiet", unit], timeout=10)
     return active.returncode == 0

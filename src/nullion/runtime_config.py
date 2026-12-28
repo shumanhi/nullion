@@ -233,13 +233,19 @@ def _load_credentials(path: Path | None = None, *, strict: bool = False) -> dict
         return payload
 
 
-def update_model_credentials(path: Path, change) -> None:
+def forget_loaded_credentials() -> None:
+    """After a save here. Two saves within one clock tick leave the same file time and size."""
     global _CREDENTIALS_CACHE_KEY, _CREDENTIALS_CACHE_VALUE
+    with _credential_lock:
+        _CREDENTIALS_CACHE_KEY = _CREDENTIALS_CACHE_VALUE = None
+
+
+def update_model_credentials(path: Path, change) -> None:
     from nullion.credential_store import update_credentials
 
     with _credential_lock:
         update_credentials(path, change)
-        _CREDENTIALS_CACHE_KEY = _CREDENTIALS_CACHE_VALUE = None
+        forget_loaded_credentials()
     runtime_cache.invalidate_prefix("stable_context")
 
 

@@ -4835,6 +4835,8 @@ class ChatOperatorService:
                 or (str(text_for_ack).startswith("/") and not fast_operator_command)
                 or (is_operator_command_text(str(text_for_ack)) and not fast_operator_command)
             )
+            # An update answers first and reloads after that. On a large history, reloading takes seconds.
+            and command_head != "/update"
         )
         if should_refresh_checkpoint and _refresh_runtime_from_checkpoint(
             self.runtime,
@@ -5245,6 +5247,13 @@ class ChatOperatorService:
                 if dedupe_key is not None:
                     self._seen_ingress_ids.add(dedupe_key)
                 _mark_timing("dedupe_locked_checked")
+                if command_head == "/update":
+                    from nullion.update_notifications import update_text
+
+                    progress_delivery.emit({"status_kind": PROGRESS_KIND, "phase_id": "operation",
+                                            "text": update_text("checking")})
+                    if await asyncio.to_thread(_refresh_runtime_from_checkpoint, self.runtime):
+                        _mark_timing("runtime_checkpoint_refreshed")
 
                 decision_snapshot = _capture_decision_snapshot(self.runtime)
                 # Snapshot reminder IDs before processing so we can detect newly-created reminders.

@@ -635,7 +635,7 @@ def _repair_raw_tool_payload_final_text(state: "_AgentTurnGraphState", final_tex
 def _bind_deferred_setup_action(state, checkpoint, results):
     if checkpoint is None:
         return
-    from nullion.request_outcomes import apply_scope, pending
+    from nullion.request_outcomes import apply_scope, pending, trackers_already_met
 
     waiting = pending(checkpoint.outcomes)
     action_rows = [key for key, row in waiting.items() if row["kind"] == "action"]
@@ -643,7 +643,10 @@ def _bind_deferred_setup_action(state, checkpoint, results):
         return
     registry = state["tool_registry"]
     registered = _scope_required_tool_names(registry, results)
-    accepted = [row for row in deferred_execution_receipts(results) if row["tool_name"] in registered]
+    accepted = [{"invocation_id": row["invocation_id"], "json_pointer": "/action_receipt/object_id", "value": row["handle"]}
+                for row in deferred_execution_receipts(results) if row["tool_name"] in registered]
+    accepted += [{"invocation_id": row.invocation_id, "json_pointer": "/state", "value": "already_met"}
+                 for row in trackers_already_met(results) if row.tool_name in registered]
     if len(accepted) != 1:
         return
     receipt = next((row for row in results if row.invocation_id == accepted[0]["invocation_id"]), None)
@@ -667,13 +670,7 @@ def _bind_deferred_setup_action(state, checkpoint, results):
                     {
                         "id": action_rows[0],
                         "status": "verified",
-                        "evidence": [
-                            {
-                                "invocation_id": receipt.invocation_id,
-                                "json_pointer": "/action_receipt/object_id",
-                                "value": accepted[0]["handle"],
-                            }
-                        ],
+                        "evidence": accepted,
                     },
                 ]
             },

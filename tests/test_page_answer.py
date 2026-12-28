@@ -2221,3 +2221,24 @@ def test_a_quote_that_starts_with_the_heading_keeps_that_heading_and_not_the_one
     # A quote without the heading takes the one above it.
     found, = answer(at_places('Nordmarkt'), [offer('Nordmarkt', '$39.95', 'Adult $39.95', of='Hall Ticket')], pages)
     assert shown(found, 'Preis') == '$39.95 (Hall Ticket)'
+
+
+@pytest.mark.parametrize(('text', 'quote', 'shown_text'), [
+    ('$447, unter der Grenze von $600', '$447 für 2 Nächte', '$447, unter der Grenze von $600'), ('$447 bei höchstens $600', '$447 für 2 Nächte', '$447 bei höchstens $600'),
+    # The limit alone, another limit, or the price of the other room proves nothing.
+    ('Unter $600', '$447 für 2 Nächte', None), ('$600 für 2 Nächte', '$447 für 2 Nächte', None), ('Unter $600', 'mit Kamin', None), ('$447, unter $500', '$447 für 2 Nächte', None),
+    ('$558, unter $600', '$447 für 2 Nächte', None), ('$558, unter $600', '$558 für 2 Nächte', None)])
+def test_a_limit_of_the_request_is_no_price_of_the_page(text, quote, shown_text, request_text='Zwei Häuser unter 600 dollars'):
+    seen = read(page('Haus Aurora\nmit Kamin\n$447 für 2 Nächte\n\nHaus Borealis\nmit Kamin\n$558 für 2 Nächte'))
+    evidence = PageEvidence((seen,), request=request_text)
+    outcomes = plan(PRICE)
+    stats = {}
+    found = answer_items(readable_items([item('Haus Aurora', ('price', text, 'P1', quote))], outcomes), outcomes, {seen.invocation_id: seen}, evidence,
+                         today=TODAY, zone='America/New_York', diagnostics=stats)
+    assert (shown(found[0], 'Preis') if found else None) == shown_text
+
+
+@pytest.mark.parametrize(('request_text', 'text'), [
+    ('Kostet Haus Aurora noch $500?', '$500 insgesamt'), ('Häuser unter $400', 'Unter $400'), ('Häuser unter $600', '$600 für 2 Nächte')])
+def test_an_asked_price_never_comes_back_as_a_confirmed_one(request_text, text):
+    test_a_limit_of_the_request_is_no_price_of_the_page(text, '$447 für 2 Nächte', None, request_text)

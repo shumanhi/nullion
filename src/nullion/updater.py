@@ -119,6 +119,7 @@ def _install_playwright_chromium() -> None:
 _BROWSER_DOWNLOAD_WAIT = 20.0
 # Set by callers that already saved the database copy and installed Chromium.
 _UPDATE_PREPARED_ENV = "NULLION_UPDATE_PREPARED"
+_UPDATE_RESTARTS_ENV = "NULLION_UPDATE_RESTARTS"
 
 
 def _start_browser_download() -> subprocess.Popen | None:
@@ -174,6 +175,7 @@ class UpdateProgress:
     step:    str
     message: str
     ok:      bool = True
+    version: str  = ""  # the version that this update installs, once it is known
 
 @dataclass
 class UpdateResult:
@@ -186,6 +188,16 @@ class UpdateResult:
     error:          str  = ""
     snapshot_path:   str  = ""
     steps:          list[UpdateProgress] = field(default_factory=list)
+    # The code on disk is no longer the code that runs. A process of its own restarts Nullion (see update_restart.py).
+    restart_needed: bool = False
+    # Running work took too long, so nothing was changed.
+    busy: bool = False
+    # Another update has not ended yet.
+    already_running: bool = False
+
+    @property
+    def nothing_changed(self) -> bool:
+        return not self.success and not any(step.step == "apply" for step in self.steps)
 
 
 @dataclass(frozen=True)
@@ -813,6 +825,13 @@ def run_post_update_migrations(
         details["warnings"].append(warning)
         log.warning("%s", warning)
 
+    if os.environ.get(_UPDATE_RESTARTS_ENV) != "1":
+        try:
+            from nullion.update_restart import start_for_old_updater
+
+            start_for_old_updater(checkpoint)
+        except Exception as exc:
+            log.warning("The restart after this update could not be prepared: %s", exc, exc_info=True)
     return details
 
 
@@ -852,7 +871,7 @@ def fresh_post_update_migrations(
         timeout=45,
         cwd=_src_dir(),
         # This updater copied the database and installed Chromium in earlier steps.
-        env={**os.environ, _UPDATE_PREPARED_ENV: "1"},
+        env={**os.environ, _UPDATE_PREPARED_ENV: "1", _UPDATE_RESTARTS_ENV: "1"},
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
@@ -1114,7 +1133,7 @@ class _UpdateWorkflowState(TypedDict, total=False):
 
 
 def _update_emit(state: _UpdateWorkflowState, step: str, message: str, ok: bool = True) -> list[UpdateProgress]:
-    progress = UpdateProgress(step=step, message=message, ok=ok)
+    progress = UpdateProgress(step=step, message=message, ok=ok, version=str(state.get("to_label") or ""))
     emit = state.get("emit")
     if emit:
         emit(progress)
@@ -1195,6 +1214,59 @@ async def _update_fetch_node(state: _UpdateWorkflowState) -> dict[str, object]:
 
 
 def _update_route_after_node(state: _UpdateWorkflowState) -> str:
+    return END if state.get("result") is not None else "wait"
+
+
+# Running work gets this long to finish before the update gives up.
+_WAIT_SECONDS, _WAIT_POLL_SECONDS = 600, 1.0
+# Requests that came in during the installation get this long before the restart cuts them off.
+_LATE_REQUEST_SECONDS = 120
+
+
+def _job_store(checkpoint_path) -> Path | None:
+    path = Path(checkpoint_path or _default_checkpoint_path())
+    return path if path.suffix.lower() in {".db", ".sqlite", ".sqlite3"} and path.is_file() else None
+
+
+def _running_work(store: Path | None) -> str:
+    """What a restart would cut off, in words. Requests are known only if this process answers them."""
+    from nullion.cron_scheduler_state import running_jobs
+    from nullion.turn_dispatch_graph import running_requests
+
+    counts = (len(running_jobs(store)) if store else 0, "scheduled task"), (running_requests(), "request")
+    return " and ".join(f"{count} {name}{'' if count == 1 else 's'}" for count, name in counts if count)
+
+
+async def _update_wait_node(state: _UpdateWorkflowState) -> dict[str, object]:
+    """Let running work finish before any file changes. Running code that loads a replaced file mixes old and new code."""
+    from nullion.cron_scheduler_state import begin_update
+
+    steps = list(state.get("steps", []))
+    store = _job_store(state.get("checkpoint_path"))
+
+    def stopped(error: str, **why: bool) -> dict[str, object]:
+        said = _update_emit({**state, "steps": steps}, "wait", error, ok=False)
+        return {"steps": said, "result": UpdateResult(success=False, error=error, steps=said, **why,
+            from_version=str(state.get("from_label") or ""), to_version=str(state.get("to_label") or ""))}
+
+    try:
+        if store and not await _update_run_blocking(lambda: begin_update(store)):
+            return stopped("Another update is running. Nothing was changed.", already_running=True)
+        deadline = time.monotonic() + _WAIT_SECONDS
+        said = ""
+        while work := await _update_run_blocking(lambda: _running_work(store)):
+            if time.monotonic() >= deadline:
+                return stopped(f"Still running: {work}. Nothing was changed.", busy=True)
+            if work != said:
+                steps = _update_emit({**state, "steps": steps}, "wait", f"Waiting for {work} to finish...")
+                said = work
+            await asyncio.sleep(_WAIT_POLL_SECONDS)
+    except (OSError, sqlite3.Error) as exc:
+        return stopped(f"Could not check for running tasks: {exc}. Nothing was changed.")
+    return {"steps": steps}
+
+
+def _update_route_after_wait(state: _UpdateWorkflowState) -> str:
     return END if state.get("result") is not None else "snapshot"
 
 
@@ -1472,17 +1544,36 @@ async def _update_health_node(state: _UpdateWorkflowState) -> dict[str, object]:
 def _compiled_update_workflow_graph():
     graph = StateGraph(_UpdateWorkflowState)
     graph.add_node("fetch", _update_fetch_node)
+    graph.add_node("wait", _update_wait_node)
     graph.add_node("snapshot", _update_snapshot_node)
     graph.add_node("apply", _update_apply_node)
     graph.add_node("migrate", _update_migrate_node)
     graph.add_node("health", _update_health_node)
     graph.add_edge(START, "fetch")
-    graph.add_conditional_edges("fetch", _update_route_after_node, {"snapshot": "snapshot", END: END})
+    graph.add_conditional_edges("fetch", _update_route_after_node, {"wait": "wait", END: END})
+    graph.add_conditional_edges("wait", _update_route_after_wait, {"snapshot": "snapshot", END: END})
     graph.add_conditional_edges("snapshot", _update_route_after_snapshot, {"apply": "apply", END: END})
     graph.add_conditional_edges("apply", _update_route_after_apply, {"migrate": "migrate", END: END})
     graph.add_conditional_edges("migrate", _update_route_after_migrate, {"health": "health", END: END})
     graph.add_edge("health", END)
     return graph.compile()
+
+
+def update_lock(*, wait_seconds: float = 0.0):
+    """One update at a time for each installation, including its restart."""
+    from nullion.entrypoint_guard import SingleInstanceLock
+    import hashlib
+
+    source = _src_dir().resolve()
+    return SingleInstanceLock("update-" + hashlib.sha256(str(source).encode()).hexdigest()[:24],
+                              lock_dir=source.parent / "locks", wait_seconds=wait_seconds)
+
+
+def update_lock_is_free() -> bool:
+    lock = update_lock()
+    if free := lock.acquire():
+        lock.release()
+    return free
 
 
 async def run_update(
@@ -1494,14 +1585,9 @@ async def run_update(
     update_channel: str = "release",
 ) -> UpdateResult:
     """Full update flow. Calls emit() for each step so callers can stream progress."""
-    from nullion.entrypoint_guard import SingleInstanceLock
-    import hashlib
-
-    source = _src_dir().resolve()
-    lock = SingleInstanceLock("update-" + hashlib.sha256(str(source).encode()).hexdigest()[:24],
-                              lock_dir=source.parent / "locks")
+    lock = update_lock()
     if not await asyncio.to_thread(lock.acquire):
-        return UpdateResult(success=False, error="An update is already running for this installation.")
+        return UpdateResult(success=False, error="An update is already running for this installation.", already_running=True)
     try:
         task = asyncio.create_task(_run_update_locked(emit=emit, web_port=web_port,
             ignore_check_failures=ignore_check_failures, env_path=env_path,
@@ -1517,22 +1603,76 @@ async def run_update(
         lock.release()
 
 
+def _code_digest() -> str:
+    """The program files on disk. Two equal digests mean that nothing under the running program changed."""
+    import hashlib
+
+    found = hashlib.sha256()
+    root = _src_dir() / "src" / "nullion"
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            found.update(str(path.relative_to(root)).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return found.hexdigest()
+
+
+def _end_hold(store: Path | None, restart_follows: bool) -> None:
+    from nullion.cron_scheduler_state import end_update
+
+    try:
+        if store:
+            end_update(store, restart_follows=restart_follows)
+    except (OSError, sqlite3.Error):
+        log.warning("The hold on scheduled tasks could not be ended. It ends with this process.", exc_info=True)
+
+
+def _start_restart(result: UpdateResult, web_port: int, checkpoint_path) -> None:
+    from nullion import update_restart
+
+    try:
+        update_restart.start({"from": result.from_version, "to": result.to_version if result.success else result.from_version,
+            "commit": _current_commit_full(), "snapshot": result.snapshot_path if result.success else "",
+            "checkpoint": str(checkpoint_path or _default_checkpoint_path()), "port": web_port})
+    except OSError as exc:
+        log.exception("The restart after the update could not start")
+        result.success = result.rolled_back = result.restart_needed = False
+        result.error = f"Nullion could not restart itself: {exc}"
+        result.steps = [*result.steps, UpdateProgress("restart", result.error, ok=False)]
+
+
 async def _run_update_locked(*, emit, web_port, ignore_check_failures, env_path, checkpoint_path, update_channel):
     encrypted_before = _secrets_are_encrypted()
-    final_state = await _compiled_update_workflow_graph().ainvoke(
-        {
-            "emit": emit,
-            "web_port": web_port,
-            "ignore_check_failures": ignore_check_failures,
-            "env_path": env_path,
-            "checkpoint_path": checkpoint_path,
-            "update_channel": update_channel,
-            "steps": [],
-        },
-        config={"configurable": {"thread_id": f"update:{update_channel}"}},
-    )
-    result = final_state.get("result")
+    # Loaded before any file is replaced.
+    from nullion import update_restart  # noqa: F401
+    from nullion.turn_dispatch_graph import running_requests
+
+    code_before = await asyncio.to_thread(_code_digest)
+    restart_needed = False
+    try:
+        final_state = await _compiled_update_workflow_graph().ainvoke(
+            {
+                "emit": emit,
+                "web_port": web_port,
+                "ignore_check_failures": ignore_check_failures,
+                "env_path": env_path,
+                "checkpoint_path": checkpoint_path,
+                "update_channel": update_channel,
+                "steps": [],
+            },
+            config={"configurable": {"thread_id": f"update:{update_channel}"}},
+        )
+        result = final_state.get("result")
+        # A rollback can bring back other files than the ones that run, for example a release instead of a changed copy.
+        restart_needed = (isinstance(result, UpdateResult) and (result.success or result.rolled_back)
+                          and await asyncio.to_thread(_code_digest) != code_before)
+        deadline = time.monotonic() + _LATE_REQUEST_SECONDS
+        while restart_needed and running_requests() and time.monotonic() < deadline:
+            await asyncio.sleep(_WAIT_POLL_SECONDS)
+    finally:
+        await asyncio.to_thread(_end_hold, _job_store(checkpoint_path), restart_needed)
     if isinstance(result, UpdateResult):
+        result.restart_needed = restart_needed
+        if restart_needed:
+            await asyncio.to_thread(_start_restart, result, web_port, checkpoint_path)
         if encrypted_before and not _secrets_are_encrypted():
             note = ("Keys and tokens are readable in the settings file again, because the older version needs them there. "
                     f"To encrypt them later: python -m nullion.env_secrets {_default_env_path()} --move")

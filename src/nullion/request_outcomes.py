@@ -1149,6 +1149,44 @@ def _reopen(row, reason):
     """Shown with the goal and saved with it, so a goal never goes back to open without its reason."""
     row.update(status='pending', evidence=[], reopened_because=reason)
     row.pop('finding', None)
+    row.pop('_blocked_after', None)
+
+
+_SITE_OPENED = 'A later read opened the website whose failed read had closed this goal. See whether its content answers the goal.'
+# The page did not come. Any other reason, such as a sign-in or a choice, waits for the person.
+_READ_DID_NOT_COME = frozenset({'source_error', 'source_timeout', 'source_empty', 'source_not_ready', 'browser_connection_unavailable'})
+
+
+def _site_opened_since(row, results, registry):
+    """Whether a fact goal was closed only because pages did not come, and a later read brought content from that website.
+
+    Another website never counts. It can't say what stands on a page that the person named.
+    An alert job names the exact page that stayed closed, and `_evidence` checks that page itself.
+    """
+    from nullion.evidence_alignment import one_publisher
+    from nullion.nothing_new import is_offered
+    from nullion.search_coverage import is_results_page, observed_source_urls
+
+    decided = next((index for index, result in enumerate(results)
+                    if result.invocation_id == row.get('_blocked_after')), None)
+    if row.get('kind', 'fact') != 'fact' or decided is None or is_offered(registry):
+        return False
+    by_id, failed = {result.invocation_id: result for result in results}, set()
+    for ref in row['evidence']:
+        result = by_id[ref['invocation_id']]
+        output = result.output if isinstance(result.output, Mapping) else {}
+        pages = [page for page in output.get('pages') or () if isinstance(page, Mapping) and page.get('status') == 'failed']
+        if (result.status != 'failed' or not pages or output.get('terminal_user_action_required')
+                or any(page.get('failure_reason') not in _READ_DID_NOT_COME or page.get('requires_user_choice') for page in pages)):
+            return False
+        failed.update(page['requested_url'] for page in pages if isinstance(page.get('requested_url'), str))
+    return any(
+        one_publisher([address, opened])
+        for result in results[decided + 1:]
+        if result.tool_name in {*_BROWSER_LISTING_TOOLS, 'web_fetch'} and eligible_public_source_receipt(result) and not _reused_observation(result)
+        and result.output.get('goal_status') != 'blocked' and not result.output.get('requires_user_choice')
+        for opened in observed_source_urls(result.output, tool_name=result.tool_name) if not is_results_page(opened)
+        for address in failed)
 
 
 def _verified_past_left_out_parts(outcomes, results):
@@ -2222,6 +2260,9 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
             outcome['nothing_new'] = True
         outcome.pop('reopened_because', None)
         outcome.pop('finding', None)
+        outcome.pop('_blocked_after', None)
+        if outcome['status'] == 'blocked' and outcome['kind'] == 'fact' and results:
+            outcome['_blocked_after'] = results[-1].invocation_id
         if row.get('finding') and outcome['status'] == 'verified':
             from nullion.notebook import goal_finding
 
@@ -2379,7 +2420,15 @@ def inline_draft_submission(checkpoint, arguments):
     return drafts
 
 
+def trackers_already_met(results):
+    """One-shot trackers of this request that weren't started, because their checked condition is met already."""
+    return [result for result in results if result.tool_name == 'create_live_tracker' and result.status == 'completed'
+            and not (result.response_requirements or {}).get('_retained_observation')
+            and isinstance(result.output, Mapping) and result.output.get('state') == 'already_met']
+
+
 def _accepted_tracker_preparation(results):
+    """The native proof that the source of one tracker was read and checked. A condition that is already met passed the same check."""
     from nullion.workflow_reasoning import deferred_execution_receipts
 
     candidates = {result.invocation_id: result for result in results
@@ -2387,11 +2436,12 @@ def _accepted_tracker_preparation(results):
                   and not (result.response_requirements or {}).get('_retained_observation')
                   and isinstance(result.output, Mapping) and result.output.get('state') == 'active'}
     accepted = deferred_execution_receipts(candidates.values())
-    if len(accepted) != 1 or accepted[0]['owner'] != 'live_tracking':
+    met = trackers_already_met(results)
+    if len(accepted) + len(met) != 1 or accepted and accepted[0]['owner'] != 'live_tracking':
         return []
-    result = candidates[accepted[0]['invocation_id']]
+    result = met[0] if met else candidates[accepted[0]['invocation_id']]
     prep = result.output.get('source_preparation')
-    if (result.output['action_receipt'].get('action') != 'created'
+    if ((result.output.get('action_receipt') or {}).get('action') != ('unchanged' if met else 'created')
             or not isinstance(prep, Mapping) or prep.get('status') != 'verified'
             or type(prep.get('admitted_probe_count')) is not int or prep['admitted_probe_count'] < 1):
         return []
@@ -2523,7 +2573,9 @@ def refresh(outcomes, results, *, allow_retained=False, registry=None, sourced_r
                      for ref, new in zip(refs, checked, strict=True))) and _artifact_binding_matches(row, checked)
         except (ValueError, KeyError, IndexError, TypeError) as error:
             valid, reason = False, str(error) if type(error) is ValueError else 'Its passage is no longer there'
-        if valid:
+        if valid and status == 'blocked' and _site_opened_since(row, results, registry):
+            _reopen(row, _SITE_OPENED)
+        elif valid:
             row.update(status=status, evidence=checked)
         elif not pending_proof:
             _reopen(row, f'Its proof no longer holds: {reason}'[:300])
@@ -2748,7 +2800,7 @@ def model_scope_view(output):
 
 def snapshot(outcomes):
     return {'version': 1, 'satisfied': satisfied(outcomes), 'outcomes': [
-        {'id': key, **{name: value for name, value in row.items() if name != '_selected_artifact'}}
+        {'id': key, **{name: value for name, value in row.items() if name not in {'_selected_artifact', '_blocked_after'}}}
         for key, row in outcomes.items()]}
 
 
@@ -6367,9 +6419,9 @@ def ground_research_links(answer, results, source_completed, ledger=None, *, pre
                           url_allowed=None):
     """Render public citations as captured URLs with source status."""
     from html import unescape
-    from urllib.parse import urlsplit
+    from urllib.parse import urljoin, urlsplit
     from nullion.redaction import redact_text
-    from nullion.search_coverage import _url, public_source_url
+    from nullion.search_coverage import _url, public_source_url, requested_addresses, sent_to_service_address, site_service_address
 
     results = tuple(results)
     answer = _research_public_text(answer, results, preserve_citation_markers=preserve_citation_markers)
@@ -6382,12 +6434,22 @@ def ground_research_links(answer, results, source_completed, ledger=None, *, pre
     opened, known = _publication_source_urls(results, source_completed, ledger, referenced)
     opened_labels = _captured_browser_link_labels(results, source_completed)
     listed_names = _listed_link_names(results, source_completed)
+    asked = {}
+    for row in results:
+        for shown, requested in (requested_addresses(row.output) if isinstance(row.output, Mapping) else {}).items():
+            asked.update({requested: requested, shown: requested})
 
     def render(original, label, *, already_qualified=False, names_thing=False):
         url = unescape(original.rstrip('.,'))
         suffix = original[len(original.rstrip('.,')):]
         if public_source_url(url) is None or (url_allowed is not None and not url_allowed(url)):
             return None, suffix
+        if (url in opened or url in known) and site_service_address(url) and (
+                url not in asked or sent_to_service_address(asked[url], url)):
+            # A robot check shows its own address. The reader needs the site.
+            site = urljoin(url, '/')
+            allowed = url_allowed is None or url_allowed(site)
+            return _render_listed_link(site, already_qualified=already_qualified) if allowed else None, suffix
         label = ' '.join(unescape(label or '').split())
         plain = redact_text(label) == label and not set(label).intersection('[]<>\\')
 

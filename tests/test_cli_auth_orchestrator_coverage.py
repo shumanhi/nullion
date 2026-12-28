@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion import auth, cli, updater
+from nullion import auth, cli, update_restart, updater
 import nullion.agent_turn.artifacts as turn_artifacts
 import nullion.agent_turn.context as turn_context
 import nullion.agent_turn.limits as turn_limits
@@ -89,7 +89,7 @@ def test_cli_update_skill_pack_display_and_model_helpers(tmp_path, monkeypatch, 
     monkeypatch.setattr(cli, "_open_update_entrypoint", lambda **kwargs: print(f"open:{kwargs['version_changed']}"))
 
     async def no_update(**kwargs):
-        return SimpleNamespace(success=True, from_version="v1", to_version="v1", snapshot_path="", rolled_back=False, error="")
+        return SimpleNamespace(success=True, from_version="v1", to_version="v1", snapshot_path="", rolled_back=False, error="", restart_needed=False)
 
     monkeypatch.setattr(updater, "run_update", no_update)
     with pytest.raises(SystemExit) as exc:
@@ -98,17 +98,17 @@ def test_cli_update_skill_pack_display_and_model_helpers(tmp_path, monkeypatch, 
     assert "Already up to date" in capsys.readouterr().out
 
     async def updated(**kwargs):
-        return SimpleNamespace(success=True, from_version="v1", to_version="v2", snapshot_path="", rolled_back=False, error="")
+        return SimpleNamespace(success=True, from_version="v1", to_version="v2", snapshot_path="", rolled_back=False, error="", restart_needed=True)
 
     monkeypatch.setattr(updater, "run_update", updated)
-    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    monkeypatch.setattr(update_restart, "wait_for_end", lambda started: SimpleNamespace(kind="online", text="back online on v2"))
     with pytest.raises(SystemExit) as exc:
         cli._run_update_cli()
     assert exc.value.code == 0
-    assert "when ready" in capsys.readouterr().out
+    assert "back online on v2" in capsys.readouterr().out
 
     async def failed(**kwargs):
-        return SimpleNamespace(success=False, from_version="v1", to_version="v2", snapshot_path="", rolled_back=True, error="boom")
+        return SimpleNamespace(success=False, from_version="v1", to_version="v2", snapshot_path="", rolled_back=True, error="boom", restart_needed=False, nothing_changed=False)
 
     monkeypatch.setattr(updater, "run_update", failed)
     with pytest.raises(SystemExit) as exc:
@@ -192,3 +192,14 @@ def test_auth_api_key_save_reauth_and_cli_token_helpers(tmp_path, monkeypatch, c
     assert token_path.read_text(encoding="utf-8") == "access"
     auth._cli_impl(["--print-codex-access-token"])
     assert "access" in capsys.readouterr().out
+
+
+def test_saved_credentials_are_read_back_at_once(monkeypatch, tmp_path):
+    """Two quick saves can leave the same file time and size, so a loaded copy must not outlive a save."""
+    from nullion import runtime_config
+
+    monkeypatch.setattr(auth, "CREDENTIALS_PATH", tmp_path / "credentials.json")
+    monkeypatch.setattr(runtime_config, "_file_signature", lambda path: None)
+    for model in ("one", "two"):
+        auth._save({"provider": "openai", "model": model})
+        assert auth.load_stored_credentials()["model"] == model
