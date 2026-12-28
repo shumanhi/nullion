@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from nullion.request_outcomes import apply_scope
-from nullion.research_item_review import sources_without_items
+from nullion.research_item_review import fewer_than_asked, sources_without_items
 from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
 
 ASK = "Any new movies on netflix or amazon prime"
@@ -87,3 +87,42 @@ def test_a_page_on_the_named_site_counts(names, urls, missing):
     outcomes = plan([{"quote": name, "name": name} for name in names], f"Look on {names[0]} and {names[1]}")
     assert sources_without_items(outcomes, [item(url=url) for url in urls]) == ()
     assert sources_without_items(outcomes, [item(url=urls[0])]) == missing
+
+
+@pytest.mark.parametrize("extra, stated, number", [
+    ({"requested_count": {"count": 3, "quote": "three"}}, True, 3),
+    ({"requested_count": {"count": 3, "quote": "5"}}, None, 3),
+    ({}, None, 3),
+])
+def test_only_a_number_from_the_request_is_the_users_number(extra, stated, number):
+    request = "Pick three new movies on netflix"
+    stored = plan([], request, **extra)
+    goal = stored["list"]["itemized"]
+    assert (goal.get("minimum_stated"), goal["minimum"]) == (stated, number)
+    # It stays with the goal when the plan is sent again.
+    assert plan([], request, stored)["list"]["itemized"].get("minimum_stated") == stated
+    # A follow-up receives the saved goal as it is.
+    assert apply_scope(stored, {}, [], user_message="and what about July?")["list"]["itemized"].get("minimum_stated") == stated
+
+
+def test_an_answer_says_how_many_of_the_asked_number_it_has():
+    shown = (item("Netflix").presentation,) * 2
+    assert "**Found:** 2/3" in render_research_items(shown, fewer_than_asked=((2, 3),))
+    assert "**Found:**" not in render_research_items(shown)
+
+
+@pytest.mark.parametrize("goal, request_text, counted", [
+    ({"minimum": 24}, "Öffnungszeiten von Nordhaus, Südhaus, Westhaus", ((2, 24),)),  # The user listed the entries.
+    ({"minimum": 24}, "Öffnungszeiten von Nordhaus und den anderen", ()),
+    ({"minimum": 5}, "Öffnungszeiten aller Häuser", ()),  # Nullion counted them itself.
+    ({"minimum": 5, "one_item_per_explicit_url": True}, "", ((2, 5),)),
+    ({"minimum": 2}, "Nordhaus, Südhaus", ()), ({}, "Nordhaus, Südhaus", ()),
+    ({"minimum": 3, "allow_alternative_items": True}, "Nordhaus, Südhaus", ()),  # Nullion chose this number.
+    ({"minimum": 3, "allow_alternative_items": True, "minimum_stated": True}, "drei Häuser", ((2, 3),)),
+    ({"minimum": 3, "requested_subjects": [{}, {}, {}]}, "Nordhaus, Südhaus", ()),  # These are named one by one.
+])
+def test_a_shorter_list_is_counted_against_the_asked_number(goal, request_text, counted):
+    outcomes = {"list": {"itemized": goal}, "empty": {"itemized": {"minimum": 5}}}
+    shown = [SimpleNamespace(outcome_id="list", presentation=ResearchItem(name, "https://guide.test/list", (), ""))
+             for name in ("Nordhaus", "Südhaus")]
+    assert fewer_than_asked(outcomes, shown, request_text) == counted

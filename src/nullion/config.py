@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import stat
@@ -119,6 +120,12 @@ class NullionSettings:
 
 
 def _read_env_file(path: str | Path) -> dict[str, str]:
+    from nullion.env_secrets import add_secrets
+
+    return add_secrets(path, _read_env_lines(path))
+
+
+def _read_env_lines(path: str | Path) -> dict[str, str]:
     env_path = Path(path)
     if not env_path.exists():
         return {}
@@ -141,15 +148,24 @@ def read_env_file_values(path: str | Path) -> dict[str, str]:
     return _read_env_file(path)
 
 
-def load_env_file_into_environ(path: str | Path, *, override: bool = False) -> dict[str, str]:
-    env_values = _read_env_file(path)
+def load_env_file_into_environ(
+    path: str | Path, *, override: bool = False, secrets: bool = True,
+) -> dict[str, str]:
+    env_values = _read_env_file(path) if secrets else _read_env_lines(path)
+    from nullion.env_secrets import in_use, is_secret, remember
+
+    remember(env_values)
+    encrypted = in_use(path)
     for key, value in env_values.items():
-        if override or key not in os.environ:
+        # A service file can already have loaded the empty line that stands for a secret.
+        if override or key not in os.environ or (encrypted and not os.environ[key] and is_secret(key)):
             os.environ[key] = value
     return env_values
 
 
-def load_default_env_file_into_environ(env_file: str | Path | None = None, *, override: bool = False) -> Path | None:
+def load_default_env_file_into_environ(
+    env_file: str | Path | None = None, *, override: bool = False, secrets: bool = True,
+) -> Path | None:
     candidates = [
         env_file,
         os.environ.get("NULLION_ENV_FILE"),
@@ -160,7 +176,7 @@ def load_default_env_file_into_environ(env_file: str | Path | None = None, *, ov
             continue
         path = Path(candidate).expanduser()
         if path.exists():
-            load_env_file_into_environ(path, override=override)
+            load_env_file_into_environ(path, override=override, secrets=secrets)
             return path
     return None
 
@@ -416,11 +432,12 @@ def load_settings(
         "NULLION_MODEL_PROVIDER",
     )
     normalized_provider = provider.strip().lower() if isinstance(provider, str) else None
-    if not openai_api_key:
+    if not (merged_env.get("NULLION_OPENAI_API_KEY") or "").strip():
+        # A provider's own variable comes before the shared one, which can hold another service's key.
         provider_key_envs = {
             "anthropic": ("NULLION_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
             "openrouter": ("NULLION_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
-            "gemini": ("NULLION_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+            "gemini": ("NULLION_GEMINI_API_KEY", "GEMINI_API_KEY"),
             "groq": ("NULLION_GROQ_API_KEY", "GROQ_API_KEY"),
             "mistral": ("NULLION_MISTRAL_API_KEY", "MISTRAL_API_KEY"),
             "deepseek": ("NULLION_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY"),
@@ -429,7 +446,11 @@ def load_settings(
             "ollama": ("NULLION_OLLAMA_API_KEY", "OLLAMA_API_KEY"),
         }
         if normalized_provider in provider_key_envs:
-            openai_api_key = _first_nonempty_env_value(merged_env, *provider_key_envs[normalized_provider])
+            openai_api_key = _first_nonempty_env_value(
+                merged_env, *provider_key_envs[normalized_provider]) or openai_api_key
+        if normalized_provider == "gemini" and not openai_api_key:
+            # Last, because it is often a key for another Google service.
+            openai_api_key = _first_nonempty_env_value(merged_env, "GOOGLE_API_KEY")
     if normalized_provider == "ollama" and not openai_api_key:
         openai_api_key = "ollama-local"
     if not openai_base_url and normalized_provider in OPENAI_COMPAT_PROVIDER_BASE_URLS:
@@ -445,9 +466,23 @@ def load_settings(
     # "Codex OAuth access token has no chatgpt_account_id claim and no
     # refresh token is saved" error even when the refresh token sat right
     # there in the encrypted credential store.
-    from nullion.auth import load_stored_credentials
+    from nullion.auth import _credentials_path, load_stored_credentials
     from nullion.credential_store import resolved_model_provider
-    stored = {} if explicit_env else (load_stored_credentials() or {})
+    from nullion.credential_store import require_readable_credentials
+    from nullion.secure_storage import KeyStorageError
+
+    stored = {}
+    if not explicit_env:
+        try:
+            stored = load_stored_credentials() or {}
+            if not stored:
+                require_readable_credentials(_credentials_path().with_name("runtime.db"))
+        except KeyStorageError as exc:
+            logging.getLogger(__name__).error("%s", exc)
+            if not provider:
+                # Only the saved row knows which provider was chosen. A key left in the
+                # environment can be a paid one that the person does not use for chat.
+                openai_api_key = None
     if stored:
         raw_provider = stored.get("provider")
         stored_provider = raw_provider.strip() if isinstance(raw_provider, str) and raw_provider.strip() else None

@@ -22,6 +22,7 @@ from nullion.agent_turn.policy import (
     _tool_registry_names,
 )
 from nullion.agent_turn.state import preference_attempted, _agent_turn_was_cancelled, _ControlHandoff
+from nullion.public_reading import only_reads_public_pages, reads_public_pages
 from nullion.search_coverage import (
     BROWSER_LISTING_TOOLS,
     browser_page_collection,
@@ -526,6 +527,24 @@ def _planned_empty_comparison_source_read(state, new_results, workflow, *, publi
     return None
 
 
+def _links_below_results(records):
+    """Links to the site of the result above them that show no address of their own, as a result does."""
+    from nullion.evidence_alignment import publisher_key
+
+    below, shown, results = set(), {}, set()
+    for hit in records:
+        url, index = hit.get("canonical_url") or hit.get("url"), hit.get("query_index")
+        if not isinstance(url, str) or not isinstance(hit.get("title"), str):
+            continue
+        if address := next(filter(public_source_url, hit["title"].split()), None):
+            shown[index] = publisher_key(address)
+            results.add(url)
+        elif not hit.get("search_redirect") and shown.get(index) == publisher_key(url):
+            below.add(url)
+    # What one search lists below a result can be a result of another search.
+    return below - results
+
+
 def _itemized_search_result_read(state, result, targets, workflow, *, page_limit=None, page_goal=None, subjects=()):
     from more_itertools import roundrobin
     from nullion.evidence_alignment import publisher_key, requested_names
@@ -586,6 +605,8 @@ def _itemized_search_result_read(state, result, targets, workflow, *, page_limit
     # the same host together in their original positions.
     groups = []
     wanted = set()
+    # The links an engine shows below a result lead elsewhere on that site.
+    below = _links_below_results(records)
     for index in sorted(eligible, key=lambda i: (i in covered, i)):
         group = eligible[index]
         query = queries[index]
@@ -608,11 +629,13 @@ def _itemized_search_result_read(state, result, targets, workflow, *, page_limit
                     continue
         if targets[query] and per_query > 1:
             first = publisher_key(next(iter(group)))
-            if other := next((url for url in group if publisher_key(url) != first), None):
+            if other := next((url for url in group if publisher_key(url) != first and url not in below), None):
                 wanted.add(other)
         groups.append(group)
-        wanted.update(requested_publisher_leads(group, plans, query))
+        wanted.update(requested_publisher_leads([url for url in group if url not in below], plans, query))
     destinations = dict.fromkeys(roundrobin(*groups))
+    # Every result goes before the links below results. A link the request itself asks for keeps its place.
+    destinations = dict.fromkeys(sorted(destinations, key=(below - wanted).__contains__))
     if page_limit is None:
         # Extend the prefix for requested publishers without promoting a
         # later hit. A domain is a lead, never verification.
@@ -903,10 +926,11 @@ def _publication_scope(results, *, registry=None):
     """
     decision = getattr(registry, "turn_tool_scope_decision", None)
     current = getattr(decision, "valid", False) and getattr(decision, "evidence_policy", None) == "fresh"
+    results = tuple(results)
     return next(
         (
-            row.output
-            for row in reversed(results)
+            _without_an_unused_helper(results, index) or row.output
+            for index, row in reversed(tuple(enumerate(results)))
             if row.tool_name == "request_tool_scope"
             and row.status == "completed"
             and not row.error
@@ -919,6 +943,56 @@ def _publication_scope(results, *, registry=None):
         ),
         {"evidence_policy": "fresh"} if current else {},
     )
+
+
+# What a plan may ask for only to read a page that failed. A file or an account is a source of its own and never counts,
+# and neither does anything that changes something.
+_LOCAL_HELPERS = frozenset({"local_shell"})
+_LOCAL_READERS = frozenset({"terminal_exec"})
+
+
+def _without_an_unused_helper(results, index):
+    """The plan at this place as one for public pages only, if the local helper it added turned out not to be needed.
+
+    A page that can't be read makes the plan ask for a helper, such as a program for a PDF. The goals stay the same. Once that same
+    page was read after all and the helper was never used, the answer comes from public pages like any other. The turn keeps its
+    tools, only the way the answer is written changes.
+    """
+    from nullion.request_outcomes import _reused_observation
+    from nullion.retained_work_context import INSPECT_TOOL
+    from nullion.source_observation_contract import source_execution_blocked
+
+    def public(name):
+        return name == "web_search" or name.startswith("browser_")
+
+    def goals(scope):
+        rows = (scope.get("request_outcomes") or {}).get("outcomes") or ()
+        return {(row.get("id"), row.get("kind"), row.get("description"), bool(row.get("required"))) for row in rows}
+
+    plan, required = results[index].output, results[index].output.get("required_tool_names") or ()
+    helpers = {str(name).lower() for name in plan.get("capabilities") or ()} - {"web"}
+    if (not reads_public_pages(plan) or not helpers or not helpers <= _LOCAL_HELPERS
+            or not all(public(name) or name in _LOCAL_READERS for name in required)):
+        return None
+    before = next((row.output for row in reversed(results[:index]) if row.tool_name == "request_tool_scope"
+                   and row.status == "completed" and isinstance(row.output, Mapping) and row.output.get("capabilities")), {})
+    if not only_reads_public_pages(before) or not goals(plan) or goals(plan) != goals(before):
+        return None
+    # A program's own calls stand here as receipts too. The program itself and a look into saved results open no source.
+    later = results[index + 1:]
+    if any(not public(row.tool_name) and row.tool_name not in {"request_tool_scope", "code_mode", INSPECT_TOOL} for row in later):
+        return None
+    failed = {_normalized_read_target(page.get("requested_url")) for row in results[:index] if browser_page_collection(row)
+              for page in row.output.get("pages") or () if isinstance(page, Mapping) and page.get("status") == "failed"} | {
+        _normalized_read_target(row.output.get("page_url")) for row in results[:index]
+        if row.tool_name == "browser_run_task" and source_execution_blocked(row.output)}
+    read = {_normalized_read_target(document.get("url")) for row in later
+            if row.status == "completed" and not row.error and not _reused_observation(row) and browser_page_collection(row)
+            for document in row.output.get("documents") or ()
+            if isinstance(document, Mapping) and str(document.get("text") or "").strip()}
+    if not (failed & read) - {None}:
+        return None
+    return {**plan, "capabilities": before["capabilities"], "required_tool_names": [name for name in required if public(name)]}
 
 
 def scope_selected(scope, registry=None) -> bool:
@@ -1070,7 +1144,7 @@ def _public_source_scope_ready(scope, *, captured_only=False):
     missing = set(scope.get("unavailable_required_tool_names") or ())
     if captured_only:
         return not missing
-    if set(scope.get("capabilities") or ()) != {"web"}:
+    if not only_reads_public_pages(scope):
         return False
     if not missing:
         return True
@@ -1092,14 +1166,14 @@ def _public_research_scope(
     has_answer = (
         "source_link" in kinds
         or (include_listed_links and "listed_link" in kinds)
-        or (allow_fact_only and "fact" in kinds)
+        or (allow_fact_only and kinds & {"fact", "computation"})
         or any(row["required"] and row.get("itemized") for row in outcomes.values())
     )
     return (
         _public_source_scope_ready(scope, captured_only=captured_only)
         and scope.get("evidence_policy") in {"fresh", "mixed", "retained"}
         and has_answer
-        and kinds <= {"fact", "source_link", "listed_link", "read_coverage"}
+        and kinds <= {"fact", "source_link", "listed_link", "read_coverage", *(("computation",) if allow_fact_only else ())}
     )
 
 
@@ -1248,7 +1322,7 @@ def _public_research_source_recovery(results, source_names):
     from pydantic import ValidationError
 
     failed_tools = set()
-    failed_pages = {}
+    failed_pages, opened_by = {}, {}
     for result in results:
         if result.status == "approval_required":
             return True, None
@@ -1264,9 +1338,14 @@ def _public_research_source_recovery(results, source_names):
         failed = result.status in {"failed", "denied"} or bool(result.error)
         if not failed and result.status != "completed":
             continue
-        if not failed:
-            failed_tools.discard(result.tool_name)
         output = result.output
+        if not failed and not (isinstance(output, Mapping) and (
+                output.get("goal_status") == "blocked" or output.get("requires_user_choice") is True)):
+            failed_tools.discard(result.tool_name)
+            # A later success of the same tool also settles a page that only this tool could not open. Its next start can be
+            # another address. A page read names each page, so there only that page itself settles it.
+            if result.tool_name != "browser_read_pages":
+                failed_pages = {key: page for key, page in failed_pages.items() if opened_by.get(key) != result.tool_name}
         pages = (
             output.get("pages") or ()
             if isinstance(output, Mapping) and output.get("result_kind") == "browser_page_collection"
@@ -1285,7 +1364,7 @@ def _public_research_source_recovery(results, source_names):
                 failed_pages.pop(identity, None)
             elif target:
                 targeted_failure = True
-                failed_pages[identity] = None
+                failed_pages[identity], opened_by[identity] = None, result.tool_name
                 coverage = page.get("coverage")
                 if (
                     result.status not in {"completed", "failed"}
@@ -1636,7 +1715,7 @@ def _planned_initial_public_search(state, new_results, checkpoint):
         or new_results[0].tool_name != "request_tool_scope"
         or new_results[0].status != "completed"
         or not isinstance(scope := new_results[0].output, Mapping)
-        or set(scope.get("capabilities") or ()) != {"web"}
+        or not only_reads_public_pages(scope)
         or scope.get("evidence_policy") == "retained"
         or scope.get("learned_browser_skill")
         or scope.get("browser_only")
@@ -1689,7 +1768,13 @@ def _public_discovery_outcomes(scope, outcomes):
     """Discovery can select candidates for every list, whether or not the plan marked it as open.
     A fixed source set or an independent coverage audit owns its own reads.
     """
-    return _public_research_scope(scope, outcomes, allow_fact_only=True, include_listed_links=True) and all(
+    return (_public_research_scope(scope, outcomes, allow_fact_only=True, include_listed_links=True)
+            and _chooses_own_sources(outcomes))
+
+
+def _chooses_own_sources(outcomes):
+    """Whether no open goal has a fixed set of pages or an audit of its own."""
+    return all(
         row["kind"] != "read_coverage" and (
             not (plan := row.get("itemized"))
             or not (plan.get("item_sources") or plan.get("one_item_per_explicit_url"))
@@ -1748,11 +1833,12 @@ def _public_plan_pages(scope, outcomes, request, *, unlinked_turn=None, capacity
     """Seed a missing browser query from the current public plan and confirmed terms."""
     from nullion.plugins.browser_plugin.browser_config import browser_search_page
     from nullion.redaction import redact_text
-    from nullion.task_frames import extract_url_target
+    from nullion.turn_context_policy import _has_email_address_target, supplies_page
     from nullion.research_item_review import _open_itemized_shortlist
 
     if (not _browser_discovery_plan(scope, outcomes) or scope.get("initial_public_search")
-            or not request or extract_url_target(request) or redact_text(request) != request):
+            or not request or supplies_page(request) or _has_email_address_target(request)
+            or redact_text(request) != request):
         return ()
     from difflib import get_close_matches
     from nullion.research_ranking import passage_analyzer
@@ -1985,6 +2071,19 @@ def _remaining_planned_read(state, new_results, checkpoint):
     return read
 
 
+def _opens_found_pages(state, checkpoint):
+    """Whether the results of a planned search are opened when public reading is one part of the plan."""
+    scope = _publication_scope(state.get("tool_results") or ()) or {}
+    return bool(
+        checkpoint is not None
+        and reads_public_pages(scope) and not only_reads_public_pages(scope)
+        and "browser_read_pages" in (scope.get("selected_tool_names") or ())
+        and scope.get("public_source_scope") != "supplied_only"
+        and not _turn_has_artifact_delivery_contract(state)
+        and _public_batch_reader(state["tool_registry"])
+        and _chooses_own_sources(checkpoint.outcomes))
+
+
 def _planned_explicit_read_batches(state, new_results, checkpoint):
     """Return the first batch, () for other workflows, or None for a missing public subject."""
     from nullion.request_outcomes import _reused_observation, required_itemized_source_urls
@@ -1998,7 +2097,7 @@ def _planned_explicit_read_batches(state, new_results, checkpoint):
         or new_results[0].tool_name != "request_tool_scope"
         or new_results[0].status != "completed"
         or not isinstance(scope := new_results[0].output, Mapping)
-        or set(scope.get("capabilities") or ()) != {"web"}
+        or not only_reads_public_pages(scope)
         or not _plans_new_public_reads(scope)
         or "browser_read_pages" not in (scope.get("required_tool_names") or ())
         or state.get("is_request_recovery")
@@ -2142,7 +2241,7 @@ def _has_retained_read_evidence(state, results, registry):
         state.get("workflow_checkpoint"),
         results,
         budget.source_completed,
-        authored=state.get("research_findings") or (),
+        noted=True,
         registry=registry,
     ):
         return True

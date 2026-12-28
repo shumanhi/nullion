@@ -75,9 +75,9 @@ def repair_selected_terminal_history(runtime, conversation_id, store):
                     OR (json_type(payload,'$.history_retained') IS NULL
                         AND json_extract(payload,'$.chat_id') IS NOT NULL))
                 ORDER BY json_extract(payload,'$.created_at') DESC LIMIT 1""", (conversation_id,)).fetchone()
+        from nullion.chat_row_encryption import read_chat_rows
         from nullion.session_stop import retained_history_turns
-        for _, raw in dict([latest, *batch]).items():
-            event = json.loads(raw)
+        for event in read_chat_rows(path, dict([latest, *batch]).values()):
             if reset is not None and not retained_history_turns([event, json.loads(reset[0])]):
                 continue
             project_terminal_chat_turn(event, store=store)

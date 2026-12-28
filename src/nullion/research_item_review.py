@@ -265,6 +265,18 @@ class _VerifiedResearchItem:
         return self.outcome_id, *_research_display_subject(self)
 
 
+def partly_answered(item):
+    """The planned details that keep their wording but have no confirmed value."""
+    return [spec for spec, shown in zip(item.review.plan['fields'], item.presentation.fields, strict=True)
+            if shown.statement and shown.value is None and not shown.date_unconfirmed]
+
+
+def fits_only_in_part(item):
+    """Whether an item of an open list answers a condition of the user, but not as asked, such as with a price for other days."""
+    return (not item.eligible and _open_itemized_shortlist(item.review.plan)
+            and any(_itemized_field_qualifies(spec) for spec in partly_answered(item)))
+
+
 def requested_item_link(spec):
     """A requested link differs from a destination inferred to aid discovery."""
     return spec.get('kind') == 'source_link' and bool(
@@ -372,8 +384,36 @@ def with_open_details(item, plan):
     return replace(item, presentation=replace(item.presentation, open_details=labels)) if labels else item
 
 
-def subjects_without_items(outcomes, items):
-    """The things the user named to compare that no shown item is about, with the details asked for each."""
+def fewer_than_asked(outcomes, items, request):
+    """How many entries each shown list has, of the number the user asked for, where it has fewer.
+
+    A number counts if the user wrote it, gave that many addresses, or listed the entries. Then two of the shown
+    names stand in the request. Any other number is Nullion's own. A comparison names its missing entries itself.
+    """
+    from nullion.request_outcomes import research_title_occurs
+
+    names = {}
+    for item in items:
+        names.setdefault(item.outcome_id, []).append(item.presentation.title)
+    counted = []
+    for key, row in outcomes.items():
+        plan, shown = row['itemized'], names.get(key, ())
+        if not 0 < len(shown) < plan.get('minimum', 0) or plan.get('requested_subjects'):
+            continue
+        if (plan.get('minimum_stated') or plan.get('one_item_per_explicit_url') or not _open_itemized_shortlist(plan)
+                and sum(research_title_occurs(name, request) for name in shown) >= min(2, len(shown))):
+            counted.append((len(shown), plan['minimum']))
+    return tuple(counted)
+
+
+def subjects_without_items(outcomes, items, submitted=()):
+    """The things the user named that no shown item is about, with the details asked for each.
+
+    The plan names what is compared. In any other list of named things, the writer hands in one that no page showed anything
+    about with its name alone (``submitted``), so it is never left out silently. In a list of picks, such an entry is just no pick.
+    """
+    from nullion.item_values import names_same
+
     shown = {}
     for item in items:
         shown.setdefault(item.outcome_id, set()).add(item.requested_subject)
@@ -383,6 +423,12 @@ def subjects_without_items(outcomes, items):
             if entry['name'] not in shown[key]:
                 labels = missing.setdefault(entry['name'], {})
                 labels.update((spec['label'], None) for spec in _comparison_details(row['itemized'], entry['name']))
+    titles = [item.presentation.title for item in items]
+    for entry in submitted:
+        name, key = (entry.get('name') or '')[:120], entry.get('outcome')
+        if name and key in shown and not _open_itemized_shortlist(outcomes[key]['itemized']) and not (entry.get('facts') or entry.get('links') or entry.get('retained_item')) and not any(
+                names_same(name, other) for other in (*titles, *missing)):
+            missing[name] = {spec['label']: None for spec in _comparison_details(outcomes[key]['itemized'], name)}
     anywhere = set().union(*shown.values()) if shown else set()
     return tuple((name, tuple(labels)) for name, labels in missing.items() if labels and name not in anywhere)
 

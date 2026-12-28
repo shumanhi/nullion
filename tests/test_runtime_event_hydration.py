@@ -3,6 +3,7 @@ import pytest
 
 from nullion.runtime_store import RuntimeStore, conversation_event_observer
 from nullion.runtime_persistence import load_runtime_store, save_runtime_store, _validate_sqlite_runtime_row
+from nullion.saved_history import recent_timings
 
 
 def historical_event():
@@ -27,8 +28,9 @@ def test_reload_does_not_publish_history_to_active_execution(tmp_path, suffix):
         restored.add_conversation_event({'event_id': 'current', 'conversation_id': 'chat:選択',
             'event_type': 'conversation.model_timing'})
     assert [event['event_id'] for event in seen] == ['current']
-    assert restored.list_conversation_events()[0] == historical_event()
-    assert restored.list_conversation_events()[1]['cron_run_id'] == 'current-run'
+    # An old timing stays in the database and is read from there, with its first owner.
+    assert recent_timings(restored, 'conversation.tool_timing', 5) == [historical_event()]
+    assert restored.list_conversation_events()[-1]['cron_run_id'] == 'current-run'
 
 
 def test_full_checkpoint_merge_does_not_reobserve_persisted_rows(tmp_path):
@@ -81,6 +83,8 @@ def test_cron_observer_cannot_reassign_another_runs_diagnostic(tmp_path, monkeyp
     result = cron_delivery.run_single_agent_cron_turn(SimpleNamespace(id='current-job'),
         'chat:選択', label='scheduled', orchestrator=None, runtime=runtime,
         tool_registry=None, settings=None)
-    rows = {r['event_id']: r for r in load_runtime_store(runtime.checkpoint_path).list_conversation_events()}
+    reloaded = load_runtime_store(runtime.checkpoint_path)
+    rows = {r['event_id']: r for kind in ('conversation.tool_timing', 'conversation.model_timing')
+            for r in recent_timings(reloaded, kind, 5)}
     assert rows['historical'] == original
     assert rows['current']['cron_run_id'] == result['cron_run_id']

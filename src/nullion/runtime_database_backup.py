@@ -1,5 +1,6 @@
 """SQLite recovery copies taken before updates, independent of the app runtime."""
 
+import logging
 import os
 import sqlite3
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 from time import perf_counter
 
 
+logger = logging.getLogger(__name__)
 _BACKUP_DEPTH = 3
 _SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 
@@ -15,6 +17,26 @@ _SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 def backup_path_for(target: Path, generation: int) -> Path:
     suffix = ".bak" if generation == 0 else f".bak.{generation}"
     return target.with_name(f"{target.name}{suffix}")
+
+
+def keep_database_private(path: Path) -> None:
+    """The database holds readable chat text, so only its owner may open it."""
+    if os.name != "posix":
+        return
+    try:
+        # Never open the file here: closing it would drop SQLite's locks of this process.
+        if path.stat().st_mode & 0o077:
+            path.chmod(0o600)
+    except OSError as exc:
+        logger.warning("A runtime database could not be limited to its owner: %s", exc)
+
+
+def keep_database_copies_private(target: Path) -> None:
+    """Older versions left the database and its copies readable for others. Every start corrects that."""
+    unfinished = target.parent.glob(f".{target.name}.backup-*")
+    for file in (target, *target.parent.glob(f"{target.name}.*"), *unfinished):
+        if file.is_file():
+            keep_database_private(file)
 
 
 def rotate_runtime_backups(target: Path) -> None:
@@ -29,16 +51,12 @@ def rotate_runtime_backups(target: Path) -> None:
             continue
 
 
-def backup_runtime_database(path: str | Path) -> Path | None:
-    """Publish a committed pre-update SQLite copy, including on a live installation."""
-    target = Path(path).expanduser()
-    if target.suffix.lower() not in _SQLITE_SUFFIXES or not target.is_file():
-        return None
-
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{target.name}.backup-",
+def copy_runtime_database(source: Path, output: Path) -> None:
+    """Copy the committed state, also while Nullion is running. The copy appears complete or not at all."""
+    descriptor, temporary_name = tempfile.mkstemp(  # Readable for the owner only.
+        prefix=f".{source.name}.backup-",
         suffix=".tmp",
-        dir=target.parent,
+        dir=source.parent,
     )
     os.close(descriptor)
     temporary = Path(temporary_name)
@@ -49,15 +67,25 @@ def backup_runtime_database(path: str | Path) -> Path | None:
             raise TimeoutError("Runtime database backup could not obtain a consistent snapshot in time.")
 
     try:
-        with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
+        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as original:
             with closing(sqlite3.connect(str(temporary))) as destination:
-                source.backup(destination, pages=256, progress=progress, sleep=0.05)
-        rotate_runtime_backups(target)
-        output = backup_path_for(target, 0)
+                original.backup(destination, pages=256, progress=progress, sleep=0.05)
         temporary.replace(output)
-        return output
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def backup_runtime_database(path: str | Path) -> Path | None:
+    """Publish a committed pre-update SQLite copy, including on a live installation."""
+    target = Path(path).expanduser()
+    if target.suffix.lower() not in _SQLITE_SUFFIXES or not target.is_file():
+        return None
+    ready = target.with_name(f".{target.name}.backup-ready")
+    copy_runtime_database(target, ready)
+    rotate_runtime_backups(target)
+    output = backup_path_for(target, 0)
+    ready.replace(output)
+    return output
 
 
 if __name__ == "__main__":

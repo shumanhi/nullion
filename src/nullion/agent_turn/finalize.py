@@ -25,6 +25,7 @@ from nullion.agent_turn.artifacts import (
 from nullion.agent_turn.completion import (
     _cancelled_agent_turn_update,
     _complete_agent_turn,
+    _complete_empty_answer,
     _complete_verified_scheduled_summary,
     _render_scheduled_report_presentation,
 )
@@ -104,6 +105,9 @@ from nullion.response_sanitizer import (
     sanitize_user_visible_reply,
 )
 from nullion.source_selection import pending_source_resolution
+from nullion.tool_repair_contract import (
+    readers_stopped_by_sign_in,
+)
 from nullion.tool_repair_contract import (
     terminally_unavailable_tool_names as _terminally_unavailable_tool_names,
 )
@@ -653,6 +657,19 @@ def _retry_targeted_cron_inventory(state, tool_results, messages):
     return None
 
 
+def _silent_alert_run(state, tool_results):
+    """Whether an alert job that read public pages has no more to say. A repair could only invent a report.
+
+    A run that still owes a file goes on, so that it is asked for the file."""
+    from nullion.cron_delivery import _public_sources_only
+    from nullion.nothing_new import read_public_pages
+
+    if not _state_is_scheduled_task_run(state) or _turn_has_artifact_delivery_contract(state):
+        return False
+    mode = (state.get("tool_flow_context") or {}).get("scheduled_alert_delivery_mode")
+    return read_public_pages(mode, tool_results, _public_sources_only(tool_results, state.get("tool_registry")))
+
+
 def _agent_turn_finalize_impl(state: _AgentTurnGraphState) -> dict[str, object]:
     return _ReplyDraft(state=state).resolve()
 
@@ -877,6 +894,8 @@ class _ReplyDraft:
             return _complete_agent_turn(
                 self.state, final_text=reply, response_fulfilled=False, completion_failure_reply=reply
             )
+        if not self.final_text and _silent_alert_run(self.state, self.tool_results):
+            return _complete_empty_answer(self.state)
 
     def _apply_source_files(self):
         if self.state.get("use_authoritative_completion_text", False):
@@ -1363,7 +1382,24 @@ class _ReplyDraft:
                         completion_failure_reply=reply,
                         normal_finalization=True,
                     )
-                if missing_tools and missing_tools.issubset(_terminally_unavailable_tool_names(self.tool_results)):
+                from nullion.agent_turn.policy import _SAVED_JOB_TOOLS, _nothing_saved_to_change
+                from nullion.request_outcomes import pending
+
+                workflow = self.state.get("workflow_checkpoint")
+                if (missing_tools and not missing_attachment and self.final_text
+                        and missing_tools <= _SAVED_JOB_TOOLS
+                        and _nothing_saved_to_change(self.state.get("tool_registry"), self.tool_results)):
+                    # Nothing that could be changed is saved. Another round cannot run the step.
+                    return _complete_agent_turn(
+                        self.state,
+                        final_text=self.final_text,
+                        response_fulfilled=False,
+                        completion_failure_reply=self.final_text,
+                    )
+                if missing_tools and missing_tools.issubset(
+                        _terminally_unavailable_tool_names(self.tool_results)
+                        | readers_stopped_by_sign_in(
+                            self.tool_results, open_goals=len(pending(workflow.outcomes)) if workflow else None)):
                     # The producer has considered the failure and returned a final
                     # answer. Scope retries cannot repair a native terminal blocker.
                     # Preserve its incomplete outcome and let a new user turn retry.

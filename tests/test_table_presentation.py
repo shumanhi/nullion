@@ -75,7 +75,9 @@ def test_platform_capability_and_table_size_use_the_shared_limits():
     assert not answer.requires_table_choice('telegram') and not answer.requires_table_choice('discord')
     assert answer.supports_native_table('web') and answer.supports_native_table('slack')
     tall = inspect_table_answer(TABLE + '\n' + '\n'.join(f'| {i} | 09:00 |' for i in range(9)))
-    wide = inspect_table_answer('| A | B | C | D |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |')
+    short = inspect_table_answer('| A | B | C | D | E | F |\n|' + ' --- |' * 6 + '\n| 1 | 2 | 3 | 4 | 5 | 6 |' * 1)
+    assert not short.requires_table_choice('telegram') and 'F: 6' in short.message_part_view()
+    wide = inspect_table_answer('| A | B | C | D | E |\n|' + ' --- |' * 5 + '\n| 1 | 2 | 3 | 4 | 5 |' * 7)
     long_cell = inspect_table_answer(TABLE + '\n| ' + 'a' * 300 + ' | q |')
     assert all(table.requires_table_choice('telegram') for table in (tall, wide, long_cell))
     assert len(long_cell.first_row_preview) <= 160

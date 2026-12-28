@@ -7,6 +7,7 @@ from nullion.approval_decisions import approve_request_with_mode
 from nullion.approvals import ApprovalDecisionBusy, ApprovalDecisionConflict, ApprovalStatus, create_approval_request
 from nullion.policy import BoundaryKind
 from nullion.runtime import bootstrap_persistent_runtime
+from tests.everything_saved import everything_saved
 
 
 def test_ordinary_decision_commits_all_grants_and_preserves_winner(tmp_path):
@@ -26,7 +27,7 @@ def test_ordinary_decision_commits_all_grants_and_preserves_winner(tmp_path):
     assert decision.mode == "always"
     stale.checkpoint(force=True)
 
-    restored = bootstrap_persistent_runtime(path).store
+    restored = everything_saved(path)
     assert restored.get_approval_request(approval.approval_id).status is ApprovalStatus.APPROVED
     assert {grant.permission for grant in restored.list_permission_grants()} == {"read", "write"}
     assert [event.event_type for event in restored.list_events()
@@ -87,7 +88,7 @@ def test_other_decision_preserves_consumed_permit_and_revokes_legacy_grant_by_id
                      (seed.approval_id, grant.grant_id))
     stale.approve_approval_request(next_approval.approval_id, principal_id=next_approval.requested_by,
         permissions=("read",), decision_mode="always")
-    restored = bootstrap_persistent_runtime(path).store
+    restored = everything_saved(path)
     assert restored.get_boundary_permit(permit.permit_id).uses_remaining == 0
     assert stale.store.get_boundary_permit(permit.permit_id).uses_remaining == 0
     assert restored.get_permission_grant(grant.grant_id).revoked_at is not None
@@ -147,7 +148,7 @@ def test_primary_run_approval_survives_losing_secondary_decisions(tmp_path, monk
         auto_approve_run_boundaries=True)
     assert decision.approval.status is ApprovalStatus.APPROVED
     assert decision.auto_approved_ids == ()
-    restored = bootstrap_persistent_runtime(path).store
+    restored = everything_saved(path)
     assert restored.get_approval_request(primary.approval_id).status is ApprovalStatus.APPROVED
     assert restored.get_approval_request(denied.approval_id).status is ApprovalStatus.DENIED
     assert restored.get_approval_request(locked.approval_id).status is ApprovalStatus.PENDING
@@ -182,7 +183,7 @@ def test_run_wide_approval_does_not_claim_to_broaden_a_saved_once_decision(tmp_p
         _execute_decision_action(
             SimpleNamespace(runtime=runtime), kind="approval", action="allow_session", record_id=approval.approval_id,
         )
-    restored = bootstrap_persistent_runtime(path).store
+    restored = everything_saved(path)
     assert not restored.list_boundary_policy_rules()
     permit, = restored.list_boundary_permits()
     assert permit.selector == "reviewed.test"

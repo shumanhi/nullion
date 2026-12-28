@@ -217,6 +217,19 @@ def same_publisher(source, destination):
     return bool(left and left == publisher_key(destination))
 
 
+def one_publisher(urls):
+    """Whether these addresses belong to one publisher, which can also have a part of its site hosted under its own name,
+    such as library.example and library.catalogs.example. Another publisher can use that name too, so this never says
+    that a source can be trusted.
+    """
+    if len({publisher_key(url) for url in urls}) == 1:
+        return True
+    addresses = [_publisher_domains()(url) for url in urls]
+    return any(all(
+        address.top_domain_under_public_suffix == own.top_domain_under_public_suffix or own.domain in address.subdomain.split('.')
+        for address in addresses) for own in addresses if own.domain and own.suffix)
+
+
 def publisher_domain_matches(url, name):
     domain = _publisher_domains()(url)
     return bool(domain.suffix and not domain.is_private and domain.domain == ''.join(title_key(name).split()))

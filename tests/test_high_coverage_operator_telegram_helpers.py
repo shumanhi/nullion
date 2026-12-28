@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from nullion.approvals import ApprovalRequest, ApprovalStatus, PermissionGrant
-from nullion import chat_operator, messaging_adapters, operator_commands, runtime_persistence, telegram_app, telegram_transport
+from nullion import chat_operator, doctor_notices, messaging_adapters, operator_commands, runtime_persistence, telegram_app, telegram_transport
 from nullion.builder import (
     BuilderDecisionType,
     BuilderProposal,
@@ -402,7 +402,6 @@ def test_numeric_source_selection_links_completed_numbered_prompt(tmp_path, monk
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -497,7 +496,6 @@ def test_numeric_connector_option_reply_does_not_get_replaced_by_builder_fallbac
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -1312,7 +1310,6 @@ def test_render_chat_turn_current_cron_reference_forces_scheduler_scope(monkeypa
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -1402,7 +1399,6 @@ def test_request_scope_visible_skips_pre_model_account_source_shortcut(tmp_path,
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -2272,6 +2268,8 @@ def test_chat_memory_capture_persists_durable_email_confirmation_preference(monk
                                         "value": "Always ask for confirmation before sending emails.",
                                         "kind": "preference",
                                         "content_type": "durable_memory",
+                                        "applies_to": "later_requests",
+                                        "source_quote": "Always confirm emails before sending.",
                                         "confidence": 0.99,
                                     }
                                 ]
@@ -2375,7 +2373,6 @@ def test_render_chat_turn_skips_foreground_memory_reinforcement(monkeypatch, tmp
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_remember_explicit_memory", lambda *args, **kwargs: None)
@@ -2560,39 +2557,54 @@ def test_chat_session_display_settings_survive_conversation_reset(tmp_path: Path
     assert chat_operator.thinking_display_status_text_for_chat(restarted, chat_id="1") == "on"
 
 
-def test_chat_operator_builder_uses_structured_disable_flag() -> None:
-    before = len(chat_operator._TURN_SIGNAL_WINDOW)
-    chat_operator._try_builder_reflection(
-        SimpleNamespace(),
-        SimpleNamespace(model_client=object()),
-        user_message="Prepare a weather report.",
-        assistant_reply="done",
-        tool_names=["weather_lookup", "web_fetch"],
-        tool_error_count=0,
-        outcome=chat_operator.TurnOutcome.SUCCESS,
-        conversation_id="telegram:1",
-        memory_owner="workspace:workspace_admin",
-        tool_results=[ToolResult("1", "weather_lookup", "completed", {"forecast": "rain"})],
-        builder_learning_enabled=False,
+def _captured_turn_memory(monkeypatch) -> list[str]:
+    import nullion.builder_memory as builder_memory
+
+    monkeypatch.setenv("NULLION_MEMORY_ENABLED", "1")
+    monkeypatch.setenv("NULLION_SKILL_LEARNING_ENABLED", "0")
+    captured: list[str] = []
+    monkeypatch.setattr(
+        builder_memory, "manage_turn_memory",
+        lambda *_args, **kwargs: captured.append(kwargs["user_message"]),
     )
-    assert len(chat_operator._TURN_SIGNAL_WINDOW) == before
+    return captured
 
 
-def test_chat_operator_builder_skips_scheduler_only_tool_turns() -> None:
-    before = len(chat_operator._TURN_SIGNAL_WINDOW)
-    chat_operator._try_builder_reflection(
-        SimpleNamespace(),
-        SimpleNamespace(model_client=object()),
-        user_message="operator-triggered scheduler action",
-        assistant_reply="Ran cron.",
-        tool_names=["list_crons", "run_cron"],
-        tool_error_count=0,
-        outcome=chat_operator.TurnOutcome.SUCCESS,
-        conversation_id="telegram:1",
-        memory_owner="workspace:workspace_admin",
-        tool_results=[ToolResult("1", "run_cron", "completed", {"delivery_status": "sent"})],
-    )
-    assert len(chat_operator._TURN_SIGNAL_WINDOW) == before
+def test_chat_operator_builder_uses_structured_disable_flag(monkeypatch) -> None:
+    captured = _captured_turn_memory(monkeypatch)
+    for enabled in (True, False):
+        chat_operator._try_builder_reflection(
+            SimpleNamespace(),
+            SimpleNamespace(model_client=object()),
+            user_message=f"Prepare a weather report. {enabled}",
+            assistant_reply="done",
+            tool_names=["weather_lookup", "web_fetch"],
+            tool_error_count=0,
+            outcome=chat_operator.TurnOutcome.SUCCESS,
+            conversation_id="telegram:1",
+            memory_owner="workspace:workspace_admin",
+            tool_results=[ToolResult("1", "weather_lookup", "completed", {"forecast": "rain"})],
+            builder_learning_enabled=enabled,
+        )
+    assert captured == ["Prepare a weather report. True"]
+
+
+def test_chat_operator_builder_skips_scheduler_only_tool_turns(monkeypatch) -> None:
+    captured = _captured_turn_memory(monkeypatch)
+    for tool_names, tool_name in ((["weather_lookup"], "weather_lookup"), (["list_crons", "run_cron"], "run_cron")):
+        chat_operator._try_builder_reflection(
+            SimpleNamespace(),
+            SimpleNamespace(model_client=object()),
+            user_message=tool_name,
+            assistant_reply="Ran cron.",
+            tool_names=tool_names,
+            tool_error_count=0,
+            outcome=chat_operator.TurnOutcome.SUCCESS,
+            conversation_id="telegram:1",
+            memory_owner="workspace:workspace_admin",
+            tool_results=[ToolResult("1", tool_name, "completed", {"delivery_status": "sent"})],
+        )
+    assert captured == ["weather_lookup"]
 
 
 def test_chat_operator_conversation_memory_approval_and_artifact_helpers(tmp_path, monkeypatch) -> None:
@@ -3437,7 +3449,6 @@ def test_chat_operator_foreground_delivery_uses_only_current_turn_artifacts(tmp_
     )
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_try_builder_reflection", lambda *args, **kwargs: None)
@@ -3983,7 +3994,6 @@ def test_chat_operator_reply_to_scheduled_task_card_delete_requires_approval(tmp
     )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_needs_required_attachment_repair", lambda *args, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_enforce_chat_response_fulfillment", lambda runtime, **kwargs: kwargs["reply"])
@@ -4093,7 +4103,6 @@ def test_chat_operator_reply_to_scheduled_task_card_disables_quoted_cron(tmp_pat
     )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_needs_required_attachment_repair", lambda *args, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_enforce_chat_response_fulfillment", lambda runtime, **kwargs: kwargs["reply"])
@@ -4154,7 +4163,6 @@ def test_chat_operator_render_turn_orchestrator_and_fallback_paths(tmp_path, mon
     )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: "Enabled skill packs: testing")
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: SimpleNamespace(title="Coverage Skill", titles=("Coverage Skill",), prompt="Use the coverage skill."))
     monkeypatch.setattr(chat_operator, "_try_builder_reflection", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enforce_chat_response_fulfillment", lambda runtime, **kwargs: kwargs["reply"])
@@ -4198,7 +4206,8 @@ def test_chat_operator_render_turn_orchestrator_and_fallback_paths(tmp_path, mon
         activity_callback=events.append,
     )
     assert "Model answer" in reply
-    assert any(event.get("id") == "skill" for event in events)
+    # No skill is picked before the model starts. Only one that was really used is shown.
+    assert not any(event.get("id") == "skill" for event in events)
     assert any(event.get("label") == "web_fetch" for event in events)
     web_fetch_events = [event for event in events if event.get("label") == "web_fetch"]
     assert [event.get("status") for event in web_fetch_events[:2]] == ["running", "done"]
@@ -4306,7 +4315,6 @@ def test_chat_operator_exposes_current_conversation_history_tool_beyond_visible_
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -4409,7 +4417,6 @@ def test_chat_operator_exposes_saved_history_tool_when_context_is_outside_visibl
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -4535,7 +4542,6 @@ def test_chat_operator_uses_saved_history_when_user_answers_previous_clarificati
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -4632,7 +4638,6 @@ def test_chat_operator_does_not_auto_scan_saved_history_for_independent_plain_tu
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -4747,7 +4752,6 @@ def test_chat_operator_recovers_saved_tool_context_for_linked_turn_after_restart
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -4885,7 +4889,6 @@ def test_chat_operator_does_not_treat_numbered_reply_as_saved_history_retry_sign
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -5014,7 +5017,6 @@ def test_chat_operator_retries_history_only_answer_with_saved_evidence_tool(
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_user_context_prompt_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
@@ -5672,7 +5674,6 @@ def test_chat_turn_limit_persistence_failure_is_visible_partial_outcome(
         lambda runtime, **kwargs: None,
     )
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         chat_operator,
@@ -5773,7 +5774,6 @@ def test_chat_turn_hides_confident_draft_when_orchestrator_marks_response_unfulf
         lambda runtime, **kwargs: None,
     )
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_memory_context_for_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         chat_operator,
@@ -5913,9 +5913,10 @@ def test_compact_unstructured_followup_guard_is_prompt_agnostic() -> None:
 
     assert guard is not None
     assert "structured target evidence" in guard
-    assert "only if required details remain unresolved" in guard
+    assert "Ask only if none fits, or if a wrong choice would cost money" in guard
+    assert "change a saved task, delete something or be hard to undo" in guard
     assert "saved user profile/defaults" in guard
-    assert "do not ask the user to repeat known profile information" in guard
+    assert "Do not ask the user to repeat known profile information" in guard
     assert "Can you pick five" not in guard
 
 
@@ -14165,7 +14166,6 @@ def test_orchestrator_transport_timeout_does_not_plain_chat_fallback(tmp_path, m
     )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_try_builder_reflection", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enforce_chat_response_fulfillment", lambda runtime, **kwargs: kwargs["reply"])
@@ -14867,7 +14867,6 @@ def test_chat_operator_image_and_mission_render_paths(tmp_path, monkeypatch) -> 
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name: name == "NULLION_TASK_DECOMPOSITION_ENABLED")
     monkeypatch.setattr(chat_operator, "_try_builder_reflection", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, message: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
     monkeypatch.setattr(
         chat_operator,
@@ -14917,7 +14916,6 @@ def test_chat_operator_delegated_ack_stays_quiet_and_does_not_trigger_builder(tm
     )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: True)
     monkeypatch.setattr(
@@ -14995,7 +14993,6 @@ def test_chat_operator_running_planner_artifact_request_does_not_emit_premature_
     )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: True)
     monkeypatch.setattr(chat_operator, "_try_builder_reflection", lambda *args, **kwargs: None)
@@ -15067,7 +15064,6 @@ def test_chat_operator_explicit_planner_dispatches_requested_single_task(tmp_pat
     )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: True)
     monkeypatch.setattr(chat_operator, "_requested_attachment_extension", lambda prompt, **kwargs: ".pdf")
@@ -15139,7 +15135,6 @@ def test_chat_operator_structured_attachment_request_skips_mini_agent_dispatch(t
     )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
-    monkeypatch.setattr(chat_operator, "_build_skill_hint", lambda runtime, user_message: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_feature_enabled", lambda name, **kwargs: True)
     monkeypatch.setattr(
@@ -15397,11 +15392,19 @@ def test_telegram_basic_helpers_cards_and_doctor_copy(monkeypatch) -> None:
         "reason": "source=telegram_chat;issue_type=timeout;stage=model;detail=Timed out",
         "recommendation_code": "investigate_timeout",
     }
-    assert telegram_app._doctor_reason_fields(action)["detail"] == "Timed out"
-    assert telegram_app._doctor_title_text(action) == "Workflow timed out"
-    assert "timeout threshold" in telegram_app._doctor_diagnosis_text(action)
-    assert "Inspect recent run activity" in telegram_app._doctor_suggestion_text(action)
-    assert "Doctor: Workflow timed out" in telegram_app._doctor_card_text(action)
+    # A chat timeout was already told in that chat, so Doctor only notes it.
+    assert doctor_notices.finding_facts(action)["detail"] == "Timed out"
+    noted = doctor_notices.doctor_notice(action)
+    assert (noted.needs_you, noted.push) == (False, False)
+    stalled = doctor_notices.doctor_notice({**action, "reason": "source=mission;detail=Timed out"})
+    assert stalled.title == "A task stopped making progress"
+    assert stalled.needs_you and stalled.push
+    card = telegram_app._doctor_notice_card(action, stalled)
+    assert card.supplemental is True
+    assert card.text.startswith("Doctor: A task stopped making progress")
+    assert "It hasn't reported anything for a while and may never finish." in card.text
+    assert "1. Stop the task: ends it if it is still running" in card.text
+    assert "2. Show details: lists what I know about it" in card.text
 
 
 def test_telegram_local_bot_api_transport_configuration(monkeypatch) -> None:
@@ -15462,9 +15465,16 @@ def test_telegram_cards_and_decision_actions(tmp_path, monkeypatch) -> None:
     assert boundary_card.startswith("🛡️ Allow web access?")
     assert "Requested URL: `example.com`" in boundary_card
     assert "`https://example.com`" in boundary_card
-    assert telegram_app._doctor_detail_text({"reason": "source=telegram;issue_type=quota;detail=Exceeded your current quota"}) == "Exceeded your current quota \u2014 telegram \u00b7 quota"
-    assert telegram_app._doctor_title_text({"reason": "detail=chat backend failed"}) == "Chat backend unavailable"
-    assert telegram_app._doctor_suggestion_text({"recommendation_code": "repair_missing_capsule_reference"}) == "Repair the schedule by selecting a valid capsule or remove the stale scheduled task."
+    unknown = doctor_notices.doctor_notice({
+        "summary": "Chat backend failed",
+        "reason": "source=telegram;issue_type=quota;detail=Exceeded your current quota",
+    })
+    assert unknown.happened == "Chat backend failed\nExceeded your current quota"
+    assert unknown.needs_you and unknown.push
+    capsule = doctor_notices.doctor_notice({"recommendation_code": "repair_missing_capsule_reference"})
+    assert capsule.title == "A scheduled task can't run"
+    assert capsule.happened == "The saved work that it should start no longer exists."
+    assert [command for _label, command, _effect in capsule.choices] == ["doctor:open_schedule", doctor_notices.CLOSE_COMMAND]
 
     monkeypatch.setattr(telegram_app, "handle_operator_command", lambda runtime, command, **kwargs: f"handled {command}")
     assert telegram_app._execute_decision_action(service, kind="proposal", action="accept", record_id="prop-1") == (
@@ -15510,7 +15520,7 @@ def test_telegram_cards_and_decision_actions(tmp_path, monkeypatch) -> None:
     runtime.store.get_reminder = lambda task_id: SimpleNamespace(text="stretch")
     assert telegram_app._execute_decision_action(service, kind="reminder", action="cancel", record_id="rem-1") == (
         "Cancelled",
-        "Reminder cancelled.",
+        "Reminder cancelled: stretch",
     )
     assert telegram_app._execute_decision_action(service, kind="reminder", action="edit_time", record_id="rem-1")[0] == "Edit"
 
@@ -15569,7 +15579,6 @@ def test_telegram_decision_snapshot_cards_and_delivery_edges(tmp_path, monkeypat
     before = telegram_app.DecisionSnapshot(
         pending_approval_ids=frozenset(),
         pending_builder_proposal_ids=frozenset(),
-        pending_doctor_action_ids=frozenset(),
     )
     runtime.store.approvals = [_approval("ap-new")]
     assert telegram_app._capture_decision_snapshot(runtime).pending_approval_ids == frozenset({"ap-new"})
@@ -15605,9 +15614,9 @@ def test_telegram_decision_snapshot_cards_and_delivery_edges(tmp_path, monkeypat
     assert shared_fallback and "Coverage helper" in shared_fallback[0]
 
     runtime.list_pending_builder_proposals = lambda: []
-    runtime.store.actions = [{"action_id": "doc-new", "status": telegram_app.DOCTOR_ACTION_PENDING, "severity": "medium", "summary": "Check health"}]
-    doctor_card = telegram_app._new_decision_card(runtime, before)
-    assert doctor_card is not None and doctor_card.supplemental is True
+    runtime.store.actions = [{"action_id": "doc-new", "status": "pending", "severity": "medium", "summary": "Check health"}]
+    # Doctor findings go to the admin's own chat, never along with the answer of a turn.
+    assert telegram_app._new_decision_card(runtime, before) is None
 
     runtime.store.reminders = {
         "rem-new": SimpleNamespace(task_id="rem-new", text="stand up", due_at=datetime(2026, 1, 1, tzinfo=UTC))
@@ -19437,3 +19446,58 @@ async def test_telegram_deliver_reply_logs_slow_timing_as_single_payload(monkeyp
 def test_chat_wrapper_preserves_multiline_literal_request(command, body):
     import nullion.chat_operator as chat_operator
     assert chat_operator._chat_prompt_for_message(command + " " + body) == body
+
+
+def test_picked_number_does_not_choose_between_calendar_and_weather_first() -> None:
+    registry = ToolRegistry()
+    for name, tags in (
+        ("calendar_list", ("calendar", "connector", "account_read")),
+        ("weather_forecast", ("weather",)),
+    ):
+        registry.register(
+            ToolSpec(
+                name=name,
+                description=name,
+                risk_level=ToolRiskLevel.LOW,
+                side_effect_class=ToolSideEffectClass.READ,
+                requires_approval=False,
+                timeout_seconds=5,
+                capability_tags=tags,
+                input_schema={"type": "object", "properties": {}, "additionalProperties": True},
+            ),
+            lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}),
+        )
+
+    def fail_scope_decision(**_kwargs):  # noqa: ANN003
+        raise AssertionError("the main model selects the tool")
+
+    started = chat_operator.turn_tool_registry_for_evidence(registry, evidence=TurnToolEvidence(numbered_option_selected=True),
+        model_client=SimpleNamespace(create=fail_scope_decision), user_message="opaque read request", skip_tool_scope_decision=True)
+    assert getattr(started, "turn_tool_scope_decision", None) is None or not started.turn_tool_scope_decision.valid
+
+
+def test_picked_number_loads_no_connector_accounts_before_the_main_model(monkeypatch) -> None:
+    from nullion import connector_prompt_context
+
+    registry = ToolRegistry()
+    allow_runtime_load_values: list[bool] = []
+
+    def fake_snapshot(*, allow_runtime_load: bool = True):  # noqa: ANN202
+        allow_runtime_load_values.append(allow_runtime_load)
+        return (
+            {
+                "provider_id": "calendar",
+                "structured_tools": ("calendar_list",),
+                "active_app_ids": ("google-calendar",),
+            },
+        )
+
+    def fail_scope_decision(**_kwargs):  # noqa: ANN003
+        raise AssertionError("the main model selects the tool")
+
+    monkeypatch.setattr(connector_prompt_context, "active_connector_provider_context_snapshot", fake_snapshot)
+
+    started = chat_operator.turn_tool_registry_for_evidence(registry, evidence=TurnToolEvidence(numbered_option_selected=True),
+        model_client=SimpleNamespace(create=fail_scope_decision), user_message="opaque read request", skip_tool_scope_decision=True)
+    assert getattr(started, "turn_tool_scope_decision", None) is None or not started.turn_tool_scope_decision.valid
+    assert True not in allow_runtime_load_values

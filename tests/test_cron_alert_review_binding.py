@@ -244,3 +244,42 @@ def test_alert_output_uses_strict_decision_schema(text, valid):
     output = {'content': [{'type': 'text', 'text': text}]}
     assert (_cron_alert_delivery_decision(output) is not None) is valid
     assert _cron_alert_delivery_decision({**output, 'completion': {'status': 'incomplete'}}) is None
+
+
+@pytest.mark.parametrize('proof, expected', [
+    (['results'], ('Ausstellung 展示',)),
+    (['results', 'results'], ('Ausstellung 展示',)),
+    # Its own page, a shop's search or another tool confirms the finding.
+    (['results', 'museum'], ()),
+    (['shop'], ()),
+    (['calendar'], ()),
+    (['snippet'], ('Ausstellung 展示',)),
+    (['snippet', 'museum'], ()),
+    # An address alone is no proof, but it doesn't make a results page count either.
+    (['address', 'results'], ('Ausstellung 展示',)),
+    (['missing'], ()),
+])
+def test_a_finding_known_only_from_a_results_page(proof, expected):
+    from nullion.cron_delivery import _findings_only_on_results_pages
+
+    pages = ToolResult('pages', 'browser_read_pages', 'completed', {'documents': [
+        {'url': 'https://duckduckgo.com/?q=ausstellung', 'text': 'a'}, {'url': 'https://museum.test/a', 'text': 'b'},
+        {'url': 'https://museum.test/search?q=ausstellung', 'text': 'c'}], 'pages': [{'page_url': 'https://museum.test/a'}]})
+    calendar = ToolResult('calendar', 'calendar_list', 'completed', {'events': [{'summary': 'x'}]})
+    search = ToolResult('search', 'web_search', 'completed', {'results': [{'url': 'https://museum.test/a', 'snippet': 'd'}]})
+    refs = {'results': ('pages', '/documents/0/text'), 'snippet': ('search', '/results/0/snippet'), 'museum': ('pages', '/documents/1/text'),
+            'shop': ('pages', '/documents/2/text'), 'address': ('pages', '/pages/0/page_url'),
+            'calendar': ('calendar', '/events/0/summary'), 'missing': ('gone', '/documents/0/text')}
+    row = {'kind': 'fact', 'required': True, 'status': 'verified', 'description': 'Ausstellung 展示',
+           'evidence': [dict(zip(('invocation_id', 'json_pointer'), refs[name])) for name in proof]}
+    assert _findings_only_on_results_pages({'outcomes': {'a': row}}, [pages, calendar, search]) == expected
+    assert _findings_only_on_results_pages({'outcomes': {'a': {**row, 'status': 'pending'}}}, [pages, calendar, search]) == ()
+
+
+def test_a_page_text_counts_by_its_own_address():
+    from nullion.cron_delivery import _on_results_page
+
+    page = ToolResult('p', 'browser_extract_text', 'completed', {'page_url': 'https://duckduckgo.com/?q=a', 'text': '展示'})
+    assert _on_results_page(page, '/text')
+    page.output['page_url'] = 'https://museum.test/a'
+    assert not _on_results_page(page, '/text')

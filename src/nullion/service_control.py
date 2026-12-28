@@ -425,25 +425,39 @@ def _discord_access_configured_from_env() -> bool:
     return discord_authorized_user_configured(settings)
 
 
+def _tokens_set(*names: str) -> bool:
+    """A token that cannot be read now counts as set. Otherwise its service would silently keep running old code."""
+    if all(os.environ.get(name, "").strip() for name in names):
+        return True
+    from nullion.admin_settings import env_path
+    from nullion.env_secrets import SecretsUnavailable, load_secrets
+
+    try:
+        load_secrets(env_path())
+    except SecretsUnavailable:
+        return True
+    return False
+
+
 def _chat_service_configured_from_env(name: str) -> tuple[bool, str]:
     if name == "telegram":
-        if os.environ.get("NULLION_TELEGRAM_BOT_TOKEN", "").strip() and os.environ.get("NULLION_TELEGRAM_OPERATOR_CHAT_ID", "").strip():
+        if os.environ.get("NULLION_TELEGRAM_OPERATOR_CHAT_ID", "").strip() and _tokens_set("NULLION_TELEGRAM_BOT_TOKEN"):
             return True, "Configured"
         return False, "Not configured"
     if name == "slack":
-        enabled = os.environ.get("NULLION_SLACK_ENABLED", "false").strip().lower() not in {"0", "false", "no", "off"}
-        has_tokens = bool(os.environ.get("NULLION_SLACK_BOT_TOKEN", "").strip() and os.environ.get("NULLION_SLACK_APP_TOKEN", "").strip())
-        if enabled and has_tokens:
+        if os.environ.get("NULLION_SLACK_ENABLED", "false").strip().lower() in {"0", "false", "no", "off"}:
+            return False, "Disabled"
+        if _tokens_set("NULLION_SLACK_BOT_TOKEN", "NULLION_SLACK_APP_TOKEN"):
             return True, "Configured"
-        return False, "Needs tokens" if enabled else "Disabled"
+        return False, "Needs tokens"
     if name == "discord":
-        enabled = os.environ.get("NULLION_DISCORD_ENABLED", "false").strip().lower() not in {"0", "false", "no", "off"}
-        has_token = bool(os.environ.get("NULLION_DISCORD_BOT_TOKEN", "").strip())
-        if enabled and has_token:
-            if not _discord_access_configured_from_env():
-                return False, "Needs authorized user"
-            return True, "Configured"
-        return False, "Needs token" if enabled else "Disabled"
+        if os.environ.get("NULLION_DISCORD_ENABLED", "false").strip().lower() in {"0", "false", "no", "off"}:
+            return False, "Disabled"
+        if not _tokens_set("NULLION_DISCORD_BOT_TOKEN"):
+            return False, "Needs token"
+        if not _discord_access_configured_from_env():
+            return False, "Needs authorized user"
+        return True, "Configured"
     return False, "Disabled"
 
 

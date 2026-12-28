@@ -11,15 +11,17 @@ def test_parallel_runs_deliver_and_plain_chat_stays_fast(tmp_path,monkeypatch,re
     from nullion.chat_store import get_chat_store
     from test_tracker_status_delivery import setup
     class Provider:
-        def __init__(self):self.entered=[];self.gate=threading.Event();self.lock=threading.Lock();self.local=threading.local()
+        def __init__(self):self.entered=[];self.gate=threading.Event();self.lock=threading.Lock()
         def create(self,**kw):
             # This fixture asks for arithmetic, with no source or action. Its
             # structured planner reply must declare that evidence-free outcome.
             protocol_reply = workflow_provider_reply(kw, completion=True, reasoned=True)
             if protocol_reply is not None: return protocol_reply
-            if threading.current_thread().name.startswith('nullion-cron-') and not getattr(self.local,'seen',False):
-                self.local.seen=True
-                with self.lock:self.entered.append(time.monotonic())
+            # Model calls run in threads of their own. A waiting call can't come twice, so two waiting are two jobs.
+            with self.lock:
+                job_call=not self.gate.is_set() and len(self.entered)<2
+                if job_call:self.entered.append(time.monotonic())
+            if job_call:
                 assert self.gate.wait(5),'Second job never reached the provider concurrently'
             return {'stop_reason':'end_turn','content':[{'type':'text','text':'42'}]}
     provider=Provider();app,runtime,db=setup(tmp_path,monkeypatch,provider)

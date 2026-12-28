@@ -4,6 +4,8 @@ import pytest
 from hypothesis import example, given, settings, strategies as st
 
 from nullion.agent_turn.prepare import _compact_public_reads
+# Not inside a test here: the module has generated tests of its own, and Hypothesis refuses to define those within another.
+from tests.test_code_mode import registry as composed_registry
 
 READS = {"web_search", "browser_read_pages"}
 MENU = READS | {"request_tool_scope"}
@@ -493,7 +495,6 @@ def test_interaction_uses_only_current_authorized_page_receipt(
 def test_direct_projection_preserves_code_mode_and_cannot_add_missing_capabilities(selected, unavailable):
     import pytest
     from nullion import code_mode
-    from tests.test_code_mode import registry as composed_registry
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("NULLION_CODE_MODE", "on")
@@ -539,7 +540,6 @@ def test_program_inspection_uses_current_capture(previous, current):
     from nullion.agent_turn.prepare import _prepare_read_tools
     from nullion.agent_turn.request import _ModelRequest, _ModelPrompt, _SourceContext
     from nullion.retained_work_context import INSPECT_TOOL
-    from tests.test_code_mode import registry as composed_registry
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("NULLION_CODE_MODE", "on")

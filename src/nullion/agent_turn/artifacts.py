@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -285,6 +287,27 @@ def _turn_excluded_artifact_extensions(state: Mapping[str, Any]) -> set[str]:
 
     excluded.difference_update(artifact_format_extension(path) for path in restored_delivery_paths(results))
     return excluded
+
+
+def _is_scheduled_report(state) -> bool:
+    """A job that reports. An alert is decided from its own text and can stay silent."""
+    context = state.get("tool_flow_context") or {}
+    return _state_is_scheduled_task_run(state) and context.get("scheduled_alert_delivery_mode") != "verified_matches_only"
+
+
+def _job_report_form(turn) -> str | None:
+    """Where a job's report states its results. The message beside a file only says what matters most.
+
+    Every mail behind a report needs its own proof, so that the next run knows what was dealt with. Pages don't, and
+    there the model lays out the whole report itself.
+    """
+    if not _is_scheduled_report(turn.state):
+        return None
+    if _turn_has_artifact_delivery_contract(turn.state):
+        return "file"
+    from nullion.request_outcomes import research_has_account_reads
+
+    return "findings" if research_has_account_reads(turn.results, turn.budget.source_completed, turn.registry) else "answer"
 
 
 def _turn_has_artifact_delivery_contract(state: Mapping[str, Any]) -> bool:
@@ -1085,33 +1108,32 @@ def _completed_required_artifact_reply(paths: Iterable[str]) -> str:
 
 
 def _artifact_root_snapshot(runtime_store, *, principal_id: str | None = None) -> dict[str, tuple[int, int]]:
+    """Time and size of every file in the artifact folders. What a file is gets checked only if it changed."""
     if runtime_store is None and not principal_id:
         return {}
     try:
-        from nullion.artifacts import artifact_descriptor_for_path
-
-        roots = _artifact_roots_for_agent_turn(runtime_store, principal_id or "") if principal_id else ()
-        if not roots:
-            from nullion.artifacts import artifact_root_for_runtime
-
-            roots = (artifact_root_for_runtime(runtime_store),)
         snapshot: dict[str, tuple[int, int]] = {}
-        for root in roots:
-            root = Path(root).expanduser().resolve()
-            if not root.exists():
-                continue
-            for path in root.rglob("*"):
-                if not path.is_file():
-                    continue
-                descriptor = artifact_descriptor_for_path(path, artifact_root=root)
-                if descriptor is None:
-                    continue
-                stat = path.stat()
-                snapshot[str(path.resolve())] = (stat.st_mtime_ns, stat.st_size)
+        for root in _artifact_snapshot_roots(runtime_store, principal_id):
+            for folder, _, names in os.walk(root):
+                for name in names:
+                    path = os.path.join(folder, name)
+                    try:
+                        found = os.stat(path)
+                    except OSError:
+                        continue  # Gone since the folder was read, or a link to nothing.
+                    if stat.S_ISREG(found.st_mode):
+                        snapshot[path] = (found.st_mtime_ns, found.st_size)
         return snapshot
     except Exception:
         logger.debug("Failed to snapshot artifact root", exc_info=True)
         return {}
+
+
+def _artifact_snapshot_roots(runtime_store, principal_id):
+    from nullion.artifacts import artifact_root_for_runtime
+
+    roots = _artifact_roots_for_agent_turn(runtime_store, principal_id or "") if principal_id else ()
+    return [Path(root).expanduser().resolve() for root in roots or (artifact_root_for_runtime(runtime_store),)]
 
 
 def _new_artifact_paths_since(
@@ -1120,11 +1142,25 @@ def _new_artifact_paths_since(
     runtime_store,
     principal_id: str | None = None,
 ) -> list[str]:
+    from nullion.artifacts import artifact_descriptor_for_path
+
     after = _artifact_root_snapshot(runtime_store, principal_id=principal_id)
-    if not after:
-        return []
     changed = [path for path, fingerprint in after.items() if before.get(path) != fingerprint]
-    return sorted(changed, key=lambda path: after[path][0])
+    if not changed:
+        return []
+    roots = _artifact_snapshot_roots(runtime_store, principal_id)
+    found = {}
+    for path in sorted(changed, key=lambda path: after[path][0]):
+        path = Path(path)
+        try:
+            real = str(path.resolve())
+            if real in before and before[real] == after.get(real):
+                continue  # A new link to a file that was there before.
+            if any(path.is_relative_to(root) and artifact_descriptor_for_path(path, artifact_root=root) for root in roots):
+                found[real] = None
+        except OSError:
+            logger.debug("Failed to read a new artifact", exc_info=True)
+    return list(found)
 
 
 def _required_embedded_media_extensions_from_turn_state(state: Mapping[str, object]) -> tuple[str, ...]:
@@ -1143,31 +1179,25 @@ def _required_embedded_media_extensions_from_turn_state(state: Mapping[str, obje
     return tuple(ext for ext in dict.fromkeys(extensions) if ext not in excluded)
 
 
-def _dropped_unused_commands(state, results, unavailable_tools):
-    """Name the commands that an earlier plan offered, a later plan dropped, and nothing still waits for.
+def _unused_commands(state, results, required_tools):
+    """Name the planned commands that never ran in a request for files, facts and links.
 
     ``release_unneeded_command`` in policy.py is another rule. It is for answers without files and wants proof
     from a planned outside source. Here the finished files are the proof, and the caller checks them.
 
-    Limit: a model that had the command and dropped it may still have written a file whose content should have
-    come from that command. That cannot be seen here.
+    Limit: if the person asked for the command itself and the plan names only the file, the missing run is not
+    noticed here. A goal of its own for the command keeps it required. A scheduled task always keeps it, because
+    nobody is there to see that its script did not run.
     """
     from nullion.agent_turn.policy import _command_attempted
     from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS
     from nullion.turn_context_policy import _LOCAL_SHELL_TOOLS
 
-    plans = [row.output for row in results if row.tool_name == "request_tool_scope" and row.status == "completed"
-             and isinstance(row.output, Mapping) and isinstance(row.output.get("selected_tool_names"), (list, tuple))]
-    if len(plans) < 2:
-        return set()
-    # A command that was never callable was not dropped.
-    offered = {name for plan in plans[:-1]
-               for name in set(plan["selected_tool_names"]) & set(plan.get("required_tool_names") or ())}
-    commands = _LOCAL_SHELL_TOOLS & set(unavailable_tools) & offered - set(plans[-1]["selected_tool_names"])
+    commands = _LOCAL_SHELL_TOOLS & set(required_tools)
     outcomes = getattr(state.get("workflow_checkpoint"), "outcomes", None) or {}
     required = [row for row in outcomes.values() if row["required"]]
     others = [row for row in required if row["kind"] != "artifact"]
-    if (not commands or len(others) == len(required) or _command_attempted(results, commands)
+    if (not commands or _state_is_scheduled_task_run(state) or len(others) == len(required) or _command_attempted(results, commands)
             or any(row["kind"] not in RESEARCH_ANSWER_OUTCOME_KINDS - {"computation"} or row["status"] != "verified"
                    for row in others)):
         return set()
@@ -1181,9 +1211,8 @@ def _completed_alternative_artifact_methods(state, required_tools, unavailable_t
     the requested format. This does not discharge a separately required action,
     a task-frame tool obligation, an additional format, or an unfinished file.
 
-    A planned command that never ran is such a method too, once a later plan
-    dropped it, other tools made every file, and nothing but files, facts and
-    links was asked for.
+    A planned command that never ran is such a method too, once other tools
+    made every file and nothing but files, facts and links was asked for.
     """
     required_formats = _required_attachment_extensions_from_turn_state(state)
     formats = set(required_formats)
@@ -1205,7 +1234,7 @@ def _completed_alternative_artifact_methods(state, required_tools, unavailable_t
             and not getattr(spec, "source_artifact_only", False)
         ):
             obsolete.add(name)
-    obsolete |= _dropped_unused_commands(state, results, unavailable_tools)
+    obsolete |= _unused_commands(state, results, required_tools)
     if not obsolete:
         return set()
     from nullion.response_fulfillment_contract import _required_extension_counts
@@ -1334,7 +1363,7 @@ def _required_delivery_tools(state, tool_results, artifacts):
     required = set(contract["callable_required_tool_names"])
     unavailable = set(contract["unavailable_required_tool_names"])
     required.update(unavailable)
-    if unavailable and artifacts:
+    if required and artifacts:
         required.difference_update(
             _completed_alternative_artifact_methods(
                 {**state, "tool_results": tool_results, "artifacts": artifacts}, required, unavailable

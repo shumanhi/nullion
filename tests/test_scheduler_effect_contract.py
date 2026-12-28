@@ -6,7 +6,7 @@ import pytest
 
 from nullion import chat_operator as chat
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolSpec, ToolRiskLevel, ToolSideEffectClass
-from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
+from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision, start_waits_for_change
 
 
 def registry():
@@ -119,3 +119,22 @@ def test_new_turn_with_explicit_structured_mutation_has_its_own_contract():
         {'capabilities':['scheduler_mutate'],'tool_names':['toggle_cron'],'scheduler_toggle_enabled':False}))
     assert result.status == 'completed' and widened.can_invoke_tool('toggle_cron')
     assert inspected.turn_tool_scope_decision.allowed_scheduler_actions == ('inspect',)
+
+
+@pytest.mark.parametrize('both', [True, False])
+@pytest.mark.parametrize('explicit_action', [True, False])
+def test_a_plan_that_changes_a_job_and_starts_it_may_do_both_in_that_order(both, explicit_action):
+    current = ScopedTurnToolRegistry(registry(), evidence=TurnToolEvidence())
+    plan = {'capabilities': ['scheduler_mutate', *(['scheduler_run'] if both else [])], 'tool_names': ['toggle_cron']}
+    if explicit_action:
+        plan['scheduler_action'] = 'mutate'
+    result, current = current.apply_scope_request(ToolInvocation('plan', 'request_tool_scope', 'web:501', plan))
+    assert result.status == 'completed'
+    # The change comes first. The start needs its own request.
+    assert current.can_invoke_tool('toggle_cron') and not current.can_invoke_tool('run_cron')
+    start, current = current.apply_scope_request(ToolInvocation('start', 'request_tool_scope', 'web:501',
+        {'capabilities': ['scheduler_run'], 'scheduler_action': 'run', 'tool_names': ['run_cron']}))
+    # The old version of the job is never started in place of the changed one.
+    changes = {status: [ToolResult('change', 'toggle_cron', status, {})] for status in ('completed', 'failed', 'denied')}
+    assert [start_waits_for_change(current, rows) for rows in ([], *changes.values())] == [both, False, both, both]
+    assert (start.status, current.can_invoke_tool('run_cron')) == (('completed', True) if both else ('denied', False))

@@ -437,6 +437,43 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
       if (dataRows.length === 6) break;
     }}
   }}
+  // A list can state an entry's condition only in its markup, such as a closed
+  // ticket whose reason sits in a data attribute. Report it next to the text.
+  const entryNote = (el) => {{
+    for (const {{name, value}} of el.attributes) {{
+      const note = (name === 'title' || name.startsWith('data-')) ? textOf(value) : '';
+      // Prose only: separate words, or a script that is written without spaces.
+      if (note && note.length <= 160 && !/[{{}}<>\\[\\]=\\/]/.test(note)
+          && (/\\p{{L}}\\s+\\p{{L}}/u.test(note) || /[^\\u0000-\\u024F]/.test(note))
+          && !textOf(el.innerText).includes(note)) return note;
+    }}
+    return '';
+  }};
+  const entryTag = 'li,tr,[role="listitem"],[role="row"]';
+  const entryRows = [];
+  for (const list of new Set(Array.from(scope.querySelectorAll(entryTag)).map(el => el.parentElement))) {{
+    if (!list || list.closest('header,nav,footer,[role="navigation"]')) continue;
+    const entries = Array.from(list.children).filter(el => el.matches(entryTag) && visible(el)
+      && !el.closest(privateOrHidden) && textOf(el.innerText))
+      .map(el => ({{el, note: entryNote(el), off: el.getAttribute('aria-disabled') === 'true'}}));
+    // Entries without a note stay in, so they can be compared with the marked ones.
+    if (entries.some(row => row.note || row.off)) entryRows.push(...entries);
+  }}
+  // Unmarked entries come first. What does not fit is counted, never dropped silently.
+  const isMarked = row => Boolean(row.note || row.off);
+  const markedItems = [];
+  let markedChars = 0;
+  for (const {{el, note, off}} of [...entryRows.filter(row => !isMarked(row)), ...entryRows.filter(isMarked)]) {{
+    const controls = Array.from(el.querySelectorAll(selector)).filter(node => visible(node) && !disabled(node))
+      .slice(0, 3).map(node => (labelFor(node) || textOf(controlText(node)) || roleFor(node)).slice(0, 40));
+    const row = {{text: textOf(el.innerText).slice(0, 100),
+      ...(note ? {{state_note: note}} : {{}}), ...(off ? {{disabled: true}} : {{}}),
+      ...(typeof el.className === 'string' && textOf(el.className) ? {{state_class: textOf(el.className).slice(0, 60)}} : {{}}),
+      controls}};
+    markedChars += JSON.stringify(row).length;
+    if (markedChars > 4000) break;
+    markedItems.push(row);
+  }}
   const controlSelections = elements.filter((item) => item.selected_option_text).slice(0, 8)
     .map(({{element_id, label, selected_option_text}}) => ({{element_id, label, selected_option_text}}));
   const embeddedDocuments = new Map();
@@ -464,6 +501,7 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
     heading_markup: headingLinks.innerHTML, heading_count: headingCount,
     ...(scopeSelector ? {{scope_selector: scopeSelector}} : {{}}),
     ...(embeddedDocuments.size ? {{embedded_documents: Array.from(embeddedDocuments.values())}} : {{}}),
+    ...(entryRows.length ? {{marked_items: markedItems, marked_items_omitted: entryRows.length - markedItems.length}} : {{}}),
     ...(dataRows.length ? {{visible_data_rows: dataRows}} : {{}})}};
 }})()
 """
@@ -5915,6 +5953,7 @@ class BrowserTools:
         `details` names the personal details that the page holds. A press that can send them needs a yes too.
         """
         from nullion.plugins.browser_plugin.press_guard import arm_script, verdict_script
+        from nullion.tools import begin_tool_action
 
         run_js = getattr(self._backend, "run_js", None)
         if run_js is None:
@@ -5938,6 +5977,10 @@ class BrowserTools:
         if armed.get("refused"):
             self._stop_watching(stop_watching)
             return self._script_refused(invocation, session_id)
+        if confirmation and not begin_tool_action():
+            self._stop_watching(stop_watching)
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
+                {"reason": "request_cancelled", "executed": False})
         seen = {}
         try:
             result = act()

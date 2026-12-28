@@ -17,7 +17,7 @@ from nullion.messaging_turn_graph import publish_approval_review
 from nullion.chat_attachments import is_supported_chat_file
 from nullion.run_activity import task_planner_feed_enabled
 from nullion.config import NullionSettings, load_settings
-from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint
+from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint, start_when_keys_open
 from nullion.latency_phases import record_surface_latency_timing, threshold_ms, timing_recorder
 from nullion.messaging_adapters import (
     VerifiedUploadChanged,
@@ -619,6 +619,8 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
             ingress.text,
             attachments=ingress.attachments,
         ),
+        attachments=ingress.attachments,
+        sent_without_words=not text and bool(ingress.attachments),
     )
     _mark_timing("turn_registered")
     text_streamer = _DiscordTextDeltaStreamer(loop=asyncio.get_running_loop(), channel=message.channel,
@@ -637,7 +639,7 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         await sent.delete()
     progress_delivery = RequestProgressDelivery(loop=asyncio.get_running_loop(),
         send=send_progress, edit=_edit_discord_message, remove=remove_progress,
-        can_publish=turn_registration.publication_gate.can_publish,
+        publication_gate=turn_registration.publication_gate,
         on_published=lambda fact: _mark_timing('progress_'+fact['operation']+'_'+fact['phase_id']))
 
     reports = ScheduledReportPublication("discord", ingress.delivery_target_id)
@@ -939,7 +941,8 @@ def main(
     checkpoint_path: str | Path = _DEFAULT_CHECKPOINT_PATH,
     env_path: str | Path | None = _DEFAULT_ENV_PATH,
 ) -> None:
-    asyncio.run(run_discord_app(checkpoint_path=checkpoint_path, env_path=env_path))
+    start_when_keys_open(lambda: asyncio.run(run_discord_app(checkpoint_path=checkpoint_path, env_path=env_path)),
+                         checkpoint_path=checkpoint_path, env_path=env_path)
 
 
 def cli() -> None:

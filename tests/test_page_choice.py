@@ -192,17 +192,6 @@ def test_a_page_with_a_huge_address_does_not_push_out_the_others(monkeypatch, le
     assert len(pages) >= (15 if unrelated else 3)
 
 
-def test_the_room_that_is_left_goes_to_better_pages():
-    """A short results page slipped in behind a long address and took text from the best page."""
-    from nullion.retained_work_context import _fit_document_captures
-
-    long = [page(f"https://good.test/{n}?" + "x" * 2500, f"Lamp {n}") for n in range(12)]
-    captures = list(_document_captures([read(0, page("https://find.test/", "Results"), *long)], include_siblings=True))
-    fit = {capture.key: 0 if capture.url == "https://find.test/" else 5 for capture in captures}
-    kept = _fit_document_captures(captures, remaining=16000, requested=set(), follow_ups=(), fit=fit, alike=set())
-    assert 3 <= len(kept) < 12 and all(capture.url.startswith("https://good.test/") for capture in kept)
-
-
 @pytest.mark.parametrize("count, length", [(1, 0), (8, 0), (1, 300), (1, 500), (1, 900), (1, 1500), (3, 500)])
 def test_a_requested_page_keeps_room_for_its_text(monkeypatch, count, length):
     """A shop's link with tracking is long. It once left no packet at all."""

@@ -28,3 +28,25 @@ def test_catalogue_provenance_survives_cache_and_source_discovery(monkeypatch,id
     assert result.output['available_sources'][0]['app_inventory_kind']=='supported_catalogue'
     assert not result.output['available_tools']
     assert set(result.output['available_sources'][0]['read_tools'])=={'email_search','calendar_list'}
+
+
+def test_a_full_tool_name_counts_at_the_end_of_a_sentence_and_beside_letters_without_spaces():
+    from nullion.turn_context_policy import _structured_connector_tool_family_app_ids_for_message as named
+
+    providers = [{"active_app_ids": ["google-calendar"], "structured_tools": ["calendar_list"]}]
+    assert [named(text, providers) for text in (
+        "Use calendar_list.", "calendar_listを使って", "use calendar_list.py", "use my_calendar_list",
+    )] == [("google-calendar",), ("google-calendar",), (), ()]
+
+
+@pytest.mark.parametrize("text, names", [
+    ("List my open tasks in Asana.", ("asana",)), ("Muestra mis tareas de Asana...", ("asana",)), ("Asana。", ("asana",)),
+    ("Asana?", ("asana",)), ("Look it up in cal-com.", ("cal-com",)),
+    ("Asanaのタスクを見せて", ("asana",)), ("私のAsana。", ("asana",)), ("打开Asana", ("asana",)), ("Открой Asana.", ("asana",)),
+    ("Éasana", ()), ("Asanaß", ()), ("asana_x", ()), ("asana2", ()), ("Asana.中国", ("asana",)),
+    ("Open asana.com", ()), ("Open my.asana.com.", ()), ("Open cal-com.org.", ()), ("asana-like", ()),
+])
+def test_an_app_name_at_the_end_of_a_sentence_counts_but_an_address_does_not(text, names):
+    from nullion.connector_prompt_context import mentioned_connector_app_ids
+
+    assert mentioned_connector_app_ids(text, [{"active_app_ids": ["asana", "cal-com"]}], single_words=True) == names

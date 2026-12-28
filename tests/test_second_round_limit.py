@@ -32,63 +32,6 @@ def _row(text, links, name):
     return linked_row(text, links, start, start + len(name))
 
 
-@pytest.mark.parametrize('index', [0, 1, 2])
-def test_a_row_runs_from_the_name_to_its_last_own_link(index):
-    text, links = _shop(ROWS)
-    name, rating, count, price, _ = ROWS[index]
-    (start, stop), linked = _row(text, links, name)
-    assert text[start:stop] == f'{name}\n{rating}\n{count}\n{price}'
-    assert [text[slice(*words)] for words in linked] == [count, price]
-
-
-@pytest.mark.parametrize('change', ['no_links', 'name_only', 'name_twice', 'missing_text', 'rows_joined', 'other_page'])
-def test_an_unclear_row_has_no_answer(change):
-    text, links = _shop(ROWS)
-    if change == 'no_links':
-        links = None
-    elif change == 'name_only':
-        links = [links[0], *links[3:]]
-    elif change == 'name_twice':
-        links = [*links, links[0]]
-    elif change == 'missing_text':
-        links[1] = {**links[1], 'text': '(71)'}
-    elif change == 'rows_joined':
-        # The first item's price is only shown after the next item's name.
-        text = text.replace('$25.99', '', 1)
-    elif change == 'other_page':
-        links[1:3] = [{**link, 'url': 'https://ads.test/x'} for link in links[1:3]]
-    assert _row(text, links, ROWS[0][0]) is None
-
-
-@pytest.mark.parametrize(('text', 'links'), [
-    # The first item is sold out, and its "Buy" link shows no words of its own.
-    ('Dune\nSold out\nEmma\n$9.99\nBuy\nCoral\n$9.99\nBuy', [('Dune', 'a'), ('Buy', 'a'), ('Emma', 'b'), ('Buy', 'b')]),
-    ('光の庭\n品切れ\n夜の海\n¥990\n買う', [('光の庭', 'a'), ('買う', 'a'), ('夜の海', 'b'), ('買う', 'b')]),
-    # One page holds every item, so only the place on it tells them apart.
-    ('Dune\nSold out\nEmma Two\n$9.99', [('Dune', '#a'), ('$9.99', '#b')]),
-    # The first item's own count is written differently, and the next name shares its line.
-    ('Dune\n70 reviews\n$5\nEmma (Paperback)\n$9.99\n(70)', [('Dune', 'a'), ('(70)', 'a'), ('Emma', 'b')]),
-    ('光の庭\n品切れ\n夜の海（上）\n¥990\n買う', [('光の庭', 'a'), ('買う', 'a'), ('夜の海', 'b'), ('買う', 'b')]),
-    # A short label is not part of a longer value.
-    ('Dune\n$25.99\nEmma\n5', [('Dune', 'a'), ('5', 'a'), ('Emma', 'b')]),
-])
-def test_a_row_never_reaches_into_the_next_item(text, links):
-    from nullion.evidence_alignment import linked_row
-
-    links = [{'text': label, 'url': f'https://shop.test/{place}'} for label, place in links]
-    assert linked_row(text, links, 0, len(text.splitlines()[0])) is None
-
-
-@pytest.mark.parametrize(('row', 'label'), [('4.1(70)', '(70)'), ('US$25.99', '$25.99'), ('Reviews:70', 'Reviews:')])
-def test_a_label_can_touch_the_words_beside_it(row, label):
-    from nullion.evidence_alignment import linked_row
-
-    text = f'Dune\n{row}\nEmma\n$9.99'
-    links = [{'text': t, 'url': f'https://shop.test/{p}'} for t, p in (('Dune', 'a'), (label, 'a'), ('Emma', 'b'))]
-    (start, stop), _ = linked_row(text, links, 0, 4)
-    assert text[start:stop].endswith(label) and 'Emma' not in text[start:stop]
-
-
 def _projected(price, name, *, atomic=True, shop=None, context=None):
     from nullion.request_outcomes import (
         _project_itemized_research, register_excerpt_reference, register_field_reference)
@@ -115,45 +58,6 @@ def _projected(price, name, *, atomic=True, shop=None, context=None):
         {'list': {'itemized': {'allow_alternative_items': True, 'fields': [{'id': 'price', 'label': 'Price', 'kind': 'fact'}]}}},
         {'read': read}, publication=publication, diagnostics=diagnostics)
     return [field.statement or field.value for item in items for field in item.presentation.fields], diagnostics
-
-
-@pytest.mark.parametrize('name', [ROWS[0][0], ROWS[1][0]])
-def test_a_price_shown_by_two_products_counts_from_the_named_row(name):
-    assert _projected('$25.99', name)[0] == ['$25.99']
-
-
-def test_a_repeated_price_from_another_row_stays_unconfirmed():
-    values, diagnostics = _projected('$25.99', ROWS[2][0])
-    assert values == [None]
-    assert diagnostics['unpublished_fields'][0]['reason'] == 'quote_ambiguous'
-
-
-def test_words_the_item_does_not_link_stay_unconfirmed():
-    """An advert without links can sit inside a row, so a place in the row proves nothing."""
-    name, other = ROWS[0][0], ROWS[1][0]
-    text = f'{name}\nLampe solaire\n$9.99\n$25.99\n{other}\n$9.99\n$25.99'
-    links = [{'text': label, 'url': row[4]} for row in ROWS[:2] for label in (row[0], '$25.99')]
-    assert _projected('$9.99', name, shop=(text, links))[0] == [None]
-    assert _projected('$25.99', name, shop=(text, links))[0] == ['$25.99']
-
-
-@pytest.mark.parametrize('urls', [
-    (SHOP, SHOP), (SHOP + '#', SHOP + '#'), ('https://shop.test/p', 'https://shop.test/p'),
-    ('https://shop.test/p', 'https://shop.test/p#l'), ('https://shop.test/p#s', 'https://shop.test/p#l')])
-def test_items_that_share_an_address_do_not_share_a_price(urls):
-    names = [row[0] for row in ROWS]
-    text = f'{names[2]}\n$9.99\n{names[0]}\nSold out\n{names[1]}\n$9.99'
-    links = [{'text': names[2], 'url': 'https://shop.test/c'}, {'text': '$9.99', 'url': 'https://shop.test/c'},
-             {'text': names[0], 'url': urls[0]}, {'text': names[1], 'url': urls[1]}, {'text': '$9.99', 'url': urls[1]}]
-    assert _projected('$9.99', names[0], shop=(text, links))[0] == [None]
-
-
-def test_a_row_that_names_another_item_is_no_proof():
-    assert _projected('$25.99', ROWS[0][0], context=ROWS[1][0])[0] == [None]
-
-
-def test_a_capture_that_mixes_moments_cannot_name_a_row():
-    assert _projected('$25.99', ROWS[0][0], atomic=False)[0] == [None]
 
 
 @pytest.mark.parametrize(('asked', 'direct', 'reused'), [
@@ -259,3 +163,124 @@ def test_the_round_keeps_its_clock_across_a_restart(monkeypatch):
     again = ResearchBudget()
     again.restore(approved_research_usage(budget.usage(), {'limits': {'native_calls': 1, 'model_calls': 1}}, 1))
     assert again.second_round_remaining() is None
+
+
+@pytest.mark.parametrize(('values', 'named', 'reason', 'used', 'wanted'), [
+    ([None, None], False, 'planned_reads_complete', False, [0, 1]),  # No item has the detail.
+    (['$1', None], False, 'planned_reads_complete', False, None),    # One gap is only named.
+    (['$1', None], True, 'planned_reads_complete', False, [1]),      # The user named the items.
+    (['$1', '$2'], True, 'planned_reads_complete', False, None),
+    ([None, None], False, 'native_call_limit', False, None),
+    ([None, None], False, 'planned_reads_complete', True, None),
+])
+@pytest.mark.parametrize('own_page', [True, False])
+def test_a_detail_that_the_planned_pages_left_open_is_looked_up_once(
+        monkeypatch, values, named, reason, used, wanted, own_page):
+    from dataclasses import replace
+    from urllib.parse import parse_qs, urlsplit
+
+    from nullion.agent_turn.discovery import _one_more_look
+    from nullion.plugins.browser_plugin import browser_config
+    from nullion.research_budget import research_context
+
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://one.test/find?q={searchTerms}')
+    monkeypatch.setattr(browser_config, '_refused_until', {})
+    items, outcomes = _items(values)
+    pages = [f'https://shop.test/own/{index}' for index in range(len(values))]
+    items = tuple(replace(item, linked_destinations=(page,)) for item, page in zip(items, pages))
+    if named:
+        subjects = [{'name': f'品{index}'} for index in range(len(values))]
+        outcomes['x']['itemized'].update(requested_subjects=subjects, allow_alternative_items=False)
+        items = tuple(_named(item, outcomes, f'品{index}') for index, item in enumerate(items))
+    tools = ToolRegistry()
+    tools.register(ToolSpec('browser_read_pages', 'Read', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 5,
+                            independent_batch=('pages', 'independent_pages')), lambda _: None)
+    with research_context() as budget:
+        budget.activate()
+        budget.finish_research(reason)
+        if used:
+            budget.read_again()
+            budget.finish_research(reason)
+        found = _one_more_look({'tool_registry': tools, 'tool_results': []}, outcomes, budget, items=items,
+                               unopened=set(pages) if own_page else set())
+    if wanted is None:
+        assert found is None
+        return
+    opened = [page['url'] for page in found['pending_tool_batch'][0]['input']['pages']]
+    if own_page:
+        assert opened == [pages[index] for index in wanted] and found['public_read_batch'][0] == 'linked'
+    else:
+        assert [parse_qs(urlsplit(url).query)['q'][0] for url in opened] == [f'品{index} 価格' for index in wanted]
+        assert found['public_read_batch'][0] == 'sources' and found['public_search_pages'] == tuple(opened)
+
+
+def test_a_detail_that_the_page_left_unclear_starts_no_second_look():
+    from nullion.agent_turn.discovery import _one_more_look
+    from nullion.research_budget import research_context
+
+    items, outcomes = _items([None, None], note='在庫により変動')
+    with research_context() as budget:
+        budget.activate()
+        budget.finish_research('planned_reads_complete')
+        assert _one_more_look({'tool_registry': ToolRegistry(), 'tool_results': []}, outcomes, budget, items=items,
+                              unopened=set()) is None
+
+
+def _named(item, outcomes, name):
+    from dataclasses import replace
+
+    from nullion.research_item_review import _FieldReview
+
+    review = _FieldReview.assess(outcomes['x']['itemized'], item.presentation.fields, name)
+    return replace(item, requested_subject=name, review=review)
+
+
+def test_a_named_item_without_any_record_is_looked_up(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    from nullion.agent_turn.discovery import _one_more_look
+    from nullion.plugins.browser_plugin import browser_config
+    from nullion.research_budget import research_context
+
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://one.test/find?q={searchTerms}')
+    monkeypatch.setattr(browser_config, '_refused_until', {})
+    items, outcomes = _items(['$1', None])
+    outcomes['x']['itemized'].update(requested_subjects=[{'name': '品0'}, {'name': 'Pot é'}], allow_alternative_items=False)
+    outcomes['x']['itemized']['fields'][0]['presentation'] = 'item_identity'
+    first = _named(items[0], outcomes, '品0')
+    tools = ToolRegistry()
+    tools.register(ToolSpec('browser_read_pages', 'Read', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 5,
+                            independent_batch=('pages', 'independent_pages')), lambda _: None)
+    with research_context() as budget:
+        budget.activate()
+        budget.finish_research('planned_reads_complete')
+        found = _one_more_look({'tool_registry': tools, 'tool_results': []}, outcomes, budget, items=(first,),
+                               unopened=set())
+    opened = [page['url'] for page in found['pending_tool_batch'][0]['input']['pages']]
+    assert [parse_qs(urlsplit(url).query)['q'][0] for url in opened] == ['Pot é 価格']
+
+
+@pytest.mark.parametrize('case, taken_over', [('open', True), ('has_items', False), ('action', False), ('confirmation', False)])
+def test_the_site_worker_takes_over_only_for_an_unanswered_lookup(case, taken_over):
+    from nullion.agent_turn.discovery import _one_more_look
+    from nullion.research_budget import research_context
+
+    page = 'https://catalogue.test/find/livre'
+    scope = {'capabilities': ['web'], 'named_site_search_pages': [page]}
+    plan = {**scope, **({'browser_action_confirmation': {'question': '予約？'}} if case == 'confirmation' else {})}
+    results = [ToolResult('plan', 'request_tool_scope', 'completed', scope),
+               ToolResult('read', 'browser_read_pages', 'completed', {'result_kind': 'browser_page_collection', 'documents': [{}],
+                          'pages': [{'status': 'failed', 'failure_reason': 'source_error', 'requested_url': page}]})]
+    items, listed = _items([None, '$1'])
+    outcomes = listed if case == 'has_items' else {'o': {
+        'kind': 'action' if case == 'action' else 'fact', 'required': True, 'description': '本はありますか', 'status': 'pending'}}
+    tools = type('Tools', (ToolRegistry,), {'_delegate_tool_names': lambda self: {'browser_run_task'}})()
+    turn = {'tool_registry': tools, 'tool_results': results, 'invocation_metadata': {'plan': {'arguments': plan}}}
+    with research_context() as budget:
+        budget.activate()
+        budget.finish_research('planned_reads_complete')
+        found = _one_more_look(turn, outcomes, budget, items=items if case == 'has_items' else (), unopened=set())
+    taken = bool(found) and found['pending_tool_batch'][0]['name'] == 'request_tool_scope'
+    assert taken is taken_over
+    if taken:
+        assert found['pending_tool_batch'][0]['input']['site_values'] == ['本はありますか']

@@ -167,16 +167,14 @@ def test_page_reuse_keeps_reconnect_choice_and_does_not_revive_newer_failed_capt
     assert reusable_text_pages(owner, request('after-repeat', [a]), [first, repeat]) is None
 
 
-    # An empty capture can save an identical reread, but cannot verify a source
-    # or satisfy a deliberate retry with a rendered-content wait.
+    # An empty capture cannot verify a source or satisfy a deliberate retry with a rendered-content wait.
     from nullion.search_coverage import observed_source_urls
 
     owner._backend.fail_after_first.clear()
     owner._backend.empty = {a}
     empty = read_pages(owner, request('empty', [a]))
-    assert empty.status == 'completed' and observed_source_urls(empty.output) == ()
-    repeated_empty = reusable_text_pages(owner, request('repeated-empty', [a]), [empty])
-    assert set(repeated_empty.items) == {0}
+    # A page without text and controls is a failed read, also outside of research.
+    assert empty.status == 'failed' and empty.output['pages'][0]['failure_reason'] == 'source_empty' and observed_source_urls(empty.output) == ()
     retry = request('wait-for-content', [a])
     retry.arguments['pages'][0]['ready_selector'] = 'article'
     assert reusable_text_pages(owner, retry, [empty]) is None
@@ -8151,10 +8149,11 @@ def test_public_section_stays_bound_to_the_original_site_and_http_status():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind, origin, waits', [
-    ('xhr', 'https://test.example', True),
-    ('fetch', 'https://test.example', True),
+    ('xhr', 'https://www.shop.com', True),
+    ('fetch', 'https://www.shop.com', True),
+    ('fetch', 'https://prices.shop.com', True),
     ('fetch', 'https://other.example', False),
-    ('image', 'https://test.example', False),
+    ('image', 'https://www.shop.com', False),
 ])
 async def test_public_load_only_waits_for_inflight_page_data(kind, origin, waits):
     import asyncio
@@ -8171,7 +8170,7 @@ async def test_public_load_only_waits_for_inflight_page_data(kind, origin, waits
     async def idle(predicate, *, timeout):
         assert "aria-busy" in predicate and 0 < timeout <= 2000
 
-    page = SimpleNamespace(url='https://test.example/本', frames=[object()], wait_for_load_state=loaded,
+    page = SimpleNamespace(url='https://www.shop.com/本', frames=[object()], wait_for_load_state=loaded,
                            wait_for_function=idle)
     backend = PublicReadBackend(None, BrowserPolicy(), False, None)
     tab = backend.tabs['page'] = ReadTab(page)
@@ -8181,7 +8180,7 @@ async def test_public_load_only_waits_for_inflight_page_data(kind, origin, waits
     await asyncio.sleep(0)
     assert task.done() is (not waits)
     # A later poll must not extend the original wait.
-    poll = Request('fetch', 'https://test.example/更新')
+    poll = Request('fetch', 'https://www.shop.com/更新')
     tab.data_started(poll)
     tab.data_finished(request)
     await asyncio.wait_for(task, .5)

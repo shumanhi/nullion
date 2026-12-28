@@ -71,6 +71,7 @@ def test_hash_update_target_tracks_origin_main(tmp_path: Path) -> None:
 def test_pdf_runtime_includes_text_extractor(monkeypatch):
     def check(command, **kwargs):
         assert 'import pypdfium2' in command[-1]
+        assert 'import pdfplumber' in command[-1]
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(subprocess, 'run', check)

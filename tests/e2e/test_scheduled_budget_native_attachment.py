@@ -145,14 +145,14 @@ def test_approved_run_uploads_one_existing_selected_report_after_timeout(tmp_pat
         schedule='0 9 * * *', delivery_channel='telegram', delivery_target='123',
         artifact_delivery_options={'requires_attachment_delivery': True, 'required_artifact_extensions': [extension]})
     crons.save_crons([job])
-    first = run_scheduled(job, provider, runtime, registry, lambda *args: False)
+    first = run_scheduled(job, provider, runtime, registry, lambda *args: False, notify_approval_required=lambda *args: True)
     record_property('native_diagnostic',json.dumps(first,default=str))
     assert first.get('suspended_for_approval'), {k:first.get(k) for k in ('reason','text','response_fulfilled','work_usage','cron_remaining_work','cron_recovery_tool_names','artifact_delivery_required','artifact_delivery_satisfied','cron_source_verification_feedback')}
     assert reads == list(range(4)) and not writes
     runtime = bootstrap_persistent_runtime(runtime.checkpoint_path)
     app = web_app.create_app(runtime, AgentOrchestrator(model_client=provider), registry)
     with TestClient(app) as client:
-        response = client.post('/api/approve/' + first['approval_id'], json={'mode': 'limit_2x'})
+        response = client.post('/api/approve/' + first['approval_id'], json={'mode': 'limit_1x'})
         assert response.status_code == 200, response.text
         deadline = time.monotonic() + 15
         while not deliveries and time.monotonic() < deadline:

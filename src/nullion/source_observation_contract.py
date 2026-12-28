@@ -97,6 +97,67 @@ def failed_browser_preflight(result):
     return None
 
 
+def pages_of_blocked_visit(result, invocation_id):
+    """The pages that a blocked site visit read, as an ordinary page read of their own, or None.
+
+    The visit ends without its result, but what its pages say can still answer a part of the request. The receipt of the
+    visit stays as it is, so nothing here says that the visit worked. It brings nothing when the user has to act, such as
+    to sign in or for a robot check, or when something may already have been submitted. A press that was left to the
+    person does not count as that: what the pages say is right without it. A page with a password field is left out. An
+    address that was captured more than once shows its last state, because an earlier one can be for another date.
+    """
+    from nullion.source_context_projection import native_document_has_evidence
+    from nullion.tools import ToolResult
+
+    output = result.output
+    if (result.tool_name != 'browser_run_task' or result.status != 'completed' or result.error
+            or not isinstance(output, Mapping) or output.get('result_kind') != 'source_observations'
+            or output.get('goal_status') != 'blocked' or output.get('may_have_submitted')
+            or browser_preflight_interrupted(output)):
+        return None
+    captured = [page for page in output.get('captured_documents') or () if isinstance(page, Mapping)]
+    handoff = output.get('continuation') if isinstance(output.get('continuation'), Mapping) else {}
+    asks_to_sign_in = [any(row.get('secret') and row.get('visible') for row in page.get('controls') or ()) for page in captured]
+    if (not captured or asks_to_sign_in[-1] or handoff.get('reason') == POSSIBLY_SUBMITTED
+            or handoff.get('failure') == 'access_refused'):
+        return None
+    if handoff.get('reason') == 'source_failed':
+        captured = captured[:-1]  # The last one only shows the site's error.
+    latest = {}
+    for page, signs_in in zip(captured, asks_to_sign_in):
+        if signs_in:
+            latest.pop(page.get('source_url'), None)
+        elif isinstance(url := page.get('source_url'), str) and native_document_has_evidence(page, captured=True, require_text=True):
+            latest.pop(url, None)
+            latest[url] = page
+    if not latest:
+        return None
+    pages, documents = [], []
+    for url, page in latest.items():
+        capture, text = f"{invocation_id}/{page.get('source_id')}", page['main_document_text']
+        pages.append({'requested_url': url, 'page_url': url, 'status': 'completed', 'read_kind': 'text',
+                      'capture_id': capture, 'captured_at': page.get('captured_at')})
+        documents.append({'url': url, 'document_title': page.get('title') or '', 'text': text, 'text_length': len(text),
+                          'truncated': False, 'atomic_text_capture': True, 'links': [], 'capture_id': capture,
+                          'captured_at': page.get('captured_at')})
+    return ToolResult(invocation_id, 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection', 'pages': pages, 'items': [], 'details': [], 'documents': documents,
+        'source_record_collections': [{'path': ['documents'], 'identity_fields': ['capture_id'], 'cardinality': 'many',
+                                       'context_fields': ['text', 'url'], 'context_widths': {'text': 2000}}],
+        'completed_pages': len(pages), 'requested_pages': len(pages), 'read_during': result.invocation_id})
+
+
+def visit_pages_for_history(output):
+    """The pages of a blocked visit without their text, or None for anything else.
+
+    They can be from an account of the user. A chat keeps where they are, as it does for the pages of any visit.
+    """
+    if not isinstance(output, Mapping) or not output.get('read_during'):
+        return None
+    documents = output.get('documents') or ()
+    return {**output, 'documents': [], 'source_record_collections': [], 'omitted_document_count': len(documents)}
+
+
 def source_execution_blocked(output):
     """A transport success cannot turn a skipped or blocked read into evidence."""
     return isinstance(output, Mapping) and (output.get("executed") is False
@@ -156,7 +217,7 @@ def recall_observation(output, row):
         return {}
     record = {key: row[key] for key in ('label', 'value', 'quote', 'semantic_role', 'control_index',
                                       'text_selection', 'attribute_index', 'attribute_name',
-                                      'native_observation_index', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for') if key in row}
+                                      'native_observation_index', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for', 'own_url') if key in row}
     control = row.get('control_state')
     if isinstance(control, Mapping) and 'observed_property' in control:
         record['control_state'] = {'observed_property': control['observed_property']}
@@ -412,7 +473,7 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         new_source = identity not in identities
         record = {key: item[key] for key in ('label', 'value', 'quote', 'control_index', 'control_state', 'text_selection',
                   'covers_main_document', 'semantic_role', 'evidence_kind', 'evidence_ref', 'native_entity_index', 'native_entity_indices', 'not_confirmed_for',
-                  'attribute_index', 'attribute_name') if key in item}
+                  'attribute_index', 'attribute_name', 'own_url') if key in item}
         stdout_owner = item.get('stdout_invocation_id')
         if isinstance(stdout_owner, str) and 0 < len(stdout_owner) <= 128:
             record['stdout_invocation_id'] = stdout_owner

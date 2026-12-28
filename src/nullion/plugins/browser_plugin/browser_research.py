@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 from pydantic import BaseModel, ConfigDict, Field
 
 from nullion.search_coverage import public_source_url
-from nullion.research_ranking import rank_evidence
+from nullion.research_ranking import rank_evidence, word_beginnings
 from nullion.tools import ToolInvocation, ToolResult
 
 from .browser_policy import BrowserPolicyViolation
@@ -22,6 +22,10 @@ class SitemapRequest(BaseModel):
     pattern: str | None = Field(default=None, max_length=160, description="Optional URL glob, such as /events/*.")
     query: str | None = Field(default=None, max_length=300, description="Optional terms for ranking candidate URLs.")
     limit: int = Field(default=20, ge=1, le=60)
+
+
+# Passages overlap, so two can name one place. A question about two things needs room for both.
+PASSAGES_SHOWN = 12
 
 
 def passage_spans(text):
@@ -42,7 +46,8 @@ def passage_spans(text):
 
 def ranked_passages(text, query):
     spans = passage_spans(text)
-    order = rank_evidence([text[start:end] for start, end in spans], query, matches_only=True)
+    query = query if isinstance(query, str) else ' '.join(sorted(query or ()))
+    order = rank_evidence([word_beginnings(text[start:end]) for start, end in spans], word_beginnings(query), matches_only=True)
     return [spans[index] for index in order]
 
 
@@ -62,7 +67,7 @@ def captured_text_window(text, limit, query):
         **({"research_passage_offsets": [
             {"start": left - start, "end": right - start}
             for left, right in passages if start <= left and right <= end
-        ][:6]} if passages else {}),
+        ][:PASSAGES_SHOWN]} if passages else {}),
     }
 
 
@@ -78,7 +83,7 @@ def rank_captured_document(document, query):
         passages = ranked_passages(document.get("text", ""), query)
         if passages:
             document["research_passage_offsets"] = [
-                {"start": start, "end": end} for start, end in passages[:6]
+                {"start": start, "end": end} for start, end in passages[:PASSAGES_SHOWN]
             ]
 
 

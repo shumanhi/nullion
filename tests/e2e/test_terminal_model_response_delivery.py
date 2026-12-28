@@ -70,7 +70,8 @@ def test_real_web_chat_recovers_failed_stream_and_keeps_plain_turns_fast(tmp_pat
     runtime.checkpoint(force=True)
     saved=load_runtime_store(tmp_path/'runtime.db')
     turns=[r for r in saved.list_conversation_events() if r.get('event_type')=='conversation.chat_turn']
-    timings = [r for r in saved.list_conversation_events() if r.get('event_type') == 'conversation.model_timing']
+    from nullion.saved_history import recent_timings
+    timings = recent_timings(saved, 'conversation.model_timing', 100)
     assert sum(r['usage'].get('cache_write_tokens', 0) for r in timings) == 6 * 1536
     assert len(turns)==6
     assert all(r['assistant_reply']=='受信しました。' and r.get('tool_results',[])==[] for r in turns)

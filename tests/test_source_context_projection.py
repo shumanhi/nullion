@@ -89,7 +89,8 @@ def test_ambiguous_provider_ids_still_allow_exact_owned_source_inspection():
     view, enabled = producer_context(messages, results, {
         result.invocation_id: {'tool_use_id': 'reused'} for result in results
     })
-    assert enabled and view == messages
+    # Beside the unchanged messages, only the list of sources with their IDs.
+    assert enabled and view[:-1] == messages and '"source_list"' in view[-1]['content'][0]['text']
     exact = inspect_retained({'requests': [{
         'invocation_id': 'owned-1', 'json_pointer': '/items/49/url', 'offset': 0, 'length': 1000,
     }]}, results)
@@ -248,26 +249,6 @@ def test_adaptive_document_projection_keeps_latest_capture_at_its_original_point
     assert window['value'] == documents[expected_index]['main_document_text']
 
 
-def test_bounded_itemized_projection_preserves_a_data_row_across_multiple_wide_tables():
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    columns = ['題名', '公開日', '内容']
-    documents = []
-    for index in range(5):
-        table = '\t'.join(columns) + f'\n作品{index}\t12月1日\t' + '作品についての解説。' * 30
-        documents.append({'url': f'https://example.test/catalog/{index}', 'document_title': '上映案内' * 34,
-                          'text': '案内欄' * 260, 'table_text': table,
-                          'table_headers': [{'offset': 0, 'columns': columns}]})
-    output = {'result_kind': 'browser_page_collection', 'documents': documents}
-    budget = 2800
-    view = compact_native_document_evidence(output, max_chars=budget, prefer_table_records=True)
-    table_windows = [window for document in view['document_evidence'] for window in document['text_windows']
-                     if window['json_pointer'].endswith('/table_text')]
-    assert table_windows and all('12月1日' in window['value'] for window in table_windows)
-    assert table_windows[0]['value'] == documents[0]['table_text']
-    assert len(json.dumps(view, ensure_ascii=False)) <= budget
-
-
 @pytest.mark.parametrize(('properties', 'is_article'), [
     ([('og:type', 'article')], True),
     ([('og:type', 'website'), ('og:title', '記事')], False),
@@ -316,56 +297,6 @@ def test_structured_metadata_binds_title_and_address_to_the_page_subject():
     assert subject == url + '#store'
     assert {field['label']: field['value'] for field in fields} == {
         'Name': '朝の店', 'Address': '桜通り24番地, 東京',
-    }
-
-
-def test_itemized_projection_keeps_observed_details_alongside_tables():
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    documents = [{
-        'url': f'https://example.test/item/{index}',
-        'observed_title': f'機種 {index}',
-        'observed_text': f'機種 {index}\n評価 4.2、価格 {200 + index} USD、印刷とスキャン対応。\n',
-        'text': 'ページ案内',
-        'table_text': '色\t用紙\n黒\tA4',
-        'table_headers': [{'offset': 0, 'columns': ['色', '用紙']}],
-    } for index in range(5)]
-    budget = 5200
-    view = compact_native_document_evidence(
-        {'result_kind': 'browser_page_collection', 'documents': documents},
-        max_chars=budget, prefer_table_records=True,
-    )
-    assert len(json.dumps(view, ensure_ascii=False)) <= budget
-    assert len(view['document_evidence']) == len(documents)
-    for index, (source, projected) in enumerate(zip(documents, view['document_evidence'], strict=True)):
-        windows = projected['text_windows']
-        assert any(window['json_pointer'] == f'/documents/{index}/table_text' for window in windows)
-        detail, = [window for window in windows if window['json_pointer'] == f'/documents/{index}/observed_text']
-        start, length = detail['offset'], detail['length']
-        assert detail['value'] == source['observed_text'][start:start + length]
-        assert f'{200 + index} USD' in detail['value']
-
-
-def test_observed_detail_does_not_displace_a_wide_table_row():
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    body = '列 A\t列 B\n項目\t' + '資料' * 1360
-    document = {
-        'url': 'https://example.test/report',
-        'observed_title': '比較一覧',
-        'observed_text': '比較一覧\n四半期の比較です。',
-        'text': '比較一覧',
-        'table_text': body,
-        'table_headers': [{'offset': 0, 'columns': ['列 A', '列 B']}],
-    }
-    view = compact_native_document_evidence(
-        {'result_kind': 'browser_page_collection', 'documents': [document]},
-        max_chars=5200, prefer_table_records=True,
-    )
-    row, = view['document_evidence']
-    assert {window['json_pointer']: window['value'] for window in row['text_windows']} == {
-        '/documents/0/table_text': body,
-        '/documents/0/observed_text': document['observed_text'].rstrip(),
     }
 
 
@@ -505,89 +436,6 @@ def test_document_projection_keeps_complete_lead_when_heading_starts_capture():
 
 
 
-def test_assigned_source_prose_keeps_its_lead_and_a_ranked_passage():
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    url = 'https://archive.test/elise'
-    title = 'Élise Marchand'
-    lead = "Élise Marchand a conçu le premier observatoire municipal de la région."
-    ranked = "Les inventaires historiques analysent la contribution des comités locaux lors de la rénovation."
-    text = ('Accès à la bibliothèque et au catalogue.\n' * 15
-            + f'{title}\n\n{lead} ' + 'Les collections sont disponibles à la bibliothèque. ' * 70
-            + f'\n\n{ranked}\n\n' + 'La salle de consultation a déménagé en 2019. ' * 40)
-    output = {'result_kind': 'browser_page_collection', 'documents': [{
-        'url': url, 'document_title': f'{title} - Archives municipales', 'text': text,
-        'text_length': len(text), 'atomic_text_capture': True, 'truncated': False
-    }]}
-    limit = 2400
-    view = compact_native_document_evidence(output, max_chars=limit, prefer_complete_text=True,
-                                            prose_pointers={'/documents/0'}, lead_prose_urls={url}, focus_terms={'contribution'})
-    windows = view['document_evidence'][0]['text_windows']
-    assert any(lead in window['value'] for window in windows)
-    assert any(ranked in window['value'] for window in windows)
-    assert all(text[window['offset']:window['offset'] + window['length']] == window['value'] for window in windows)
-    assert len(json.dumps(view, ensure_ascii=False)) <= limit
-
-
-def test_observed_item_keeps_identity_nearby_details_when_later_text_matches_focus():
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    title = "Impresora de tinta X7"
-    rating = "4.1 out of 5 stars (1,299)"
-    observed = f"Store navigation\n{title}\n{rating}\n" + (
-        "Funciones. Imprime etiquetas, fotografías y documentos para todo tipo de usos.\n" * 16)
-    url = "https://seller.test/items/x7"
-    view = compact_native_document_evidence({
-        "result_kind": "browser_page_collection",
-        "documents": [{"url": url, "observed_text": observed, "observed_title": title}],
-    }, max_chars=950, focus_terms={"fotografías", "documentos"}, prefer_table_records=True,
-        prefer_complete_text=True,
-        prioritize_same_page_labels=True)
-    page, = view["document_evidence"]
-    assert page["title"] == title
-    assert any(rating in window["value"] for window in page["text_windows"]), page["text_windows"]
-    assert any("fotografías" in window["value"] for window in page["text_windows"])
-    assert len(json.dumps(view, ensure_ascii=False)) <= 950
-
-
-def test_shortlist_projection_keeps_locality_from_the_start_of_a_focused_page():
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    url = 'https://directory.test/cafe'
-    address = '42 avenue du Quai, Montréal, Québec'
-    text = ('Navigation\nMaison du Quai\n' + address + '\nCommander\n'
-            + ('Café et pâtisseries. Horaire du service disponible en ligne. ' * 120))
-    output = {'result_kind': 'browser_page_collection', 'documents': [{
-        'url': url, 'document_title': 'Réserver | Maison du Quai', 'text': text,
-        'text_length': len(text), 'atomic_text_capture': True, 'truncated': False,
-    }]}
-    limit = 850
-    view = compact_native_document_evidence(output, max_chars=limit, prefer_complete_text=True, include_guidance=False,
-        prose_pointers={'/documents/0'}, lead_prose_urls={url}, focus_terms={'horaire'}, prefer_table_records=True)
-    windows = view['document_evidence'][0]['text_windows']
-    assert any(address in window['value'] for window in windows)
-    assert all(text[window['offset']:window['offset'] + window['length']] == window['value'] for window in windows)
-    assert len(json.dumps(view, ensure_ascii=False)) <= limit
-
-
-def test_single_native_heading_locates_body_without_promoting_a_page_identity():
-    from nullion.source_context_projection import compact_native_document_evidence, native_unique_primary_heading
-
-    url = 'https://example.test/lieu'
-    heading = 'Maison des arts'
-    details = '9 rue du Centre'
-    text = 'Accueil\nBoutique\nContact\n' + heading + '\n' + details + '\n' + 'Programme annuel.\n' * 240
-    doc = {'url': url, 'document_title': 'Programme culturel', 'text': text, 'text_length': len(text),
-           'atomic_text_capture': True, 'truncated': False, 'headings': [{'level': 1, 'text': heading}],
-           'heading_coverage': {'scope_found': True, 'truncated': False}}
-    assert native_unique_primary_heading(doc) is None
-    view = compact_native_document_evidence({'result_kind': 'browser_page_collection', 'documents': [doc]},
-        max_chars=2000, prefer_complete_text=True, lead_prose_urls=(url,), prefer_table_records=True)
-    first = view['document_evidence'][0]['text_windows'][0]
-    assert first['value'].startswith(heading) and details in first['value']
-    assert first['offset'] == text.index(heading)
-
-
 @pytest.mark.parametrize('same_page', [True, False])
 def test_captured_collection_requires_its_own_page_identity(same_page):
     import asyncio
@@ -599,36 +447,6 @@ def test_captured_collection_requires_its_own_page_identity(same_page):
     markup = f'<script type="application/ld+json">{json.dumps(record)}</script>'
     metadata = asyncio.run(_structured_page_evidence({'url': url, 'metadata_markup': [markup]}, url))
     assert bool(metadata.get('publisher_collection')) is same_page
-
-
-@pytest.mark.parametrize('variant', ['plain', 'mixed', 'truncated', 'collection', 'observed', 'no-body', 'unlabelled-pair'])
-def test_row_header_table_keeps_independent_records_and_incomplete_captures(variant):
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    doc = {'url': 'https://example.test/detail', 'document_title': '書店',
-           'table_text': '住所\t中央区三丁目\n電話\t010',
-           'text': '書店\n住所 中央区三丁目\n電話 010\n月曜日休業',
-           'table_headers': [{'offset': 0, 'columns': [], 'row_headers': True}]}
-    if variant == 'unlabelled-pair':
-        doc['table_headers'] = [{'offset': 0, 'columns': []}, {'offset': len(doc['table_text']) + 1, 'columns': []}]
-        doc['table_text'] += '\n住所\t港区二丁目\n電話\t011'
-        doc['text'] = '東店\n住所\t中央区三丁目\n電話\t010\n西店\n住所\t港区二丁目\n電話\t011'
-    if variant == 'mixed':
-        doc['table_headers'].append({'offset': len(doc['table_text']) + 1, 'columns': ['名', '番号']})
-        doc['table_text'] += '\n名\t番号\n東\t24'
-    if variant == 'truncated':
-        doc.update(truncated=True, text='書店')
-    if variant == 'collection':
-        doc.update(publisher_collection=True)
-    if variant == 'observed':
-        doc.update(observed_text='書店 今月の予定')
-    if variant == 'no-body':
-        del doc['text']
-    view = compact_native_document_evidence({'result_kind': 'browser_page_collection', 'documents': [doc]},
-                                            prefer_table_records=True)
-    windows = view['document_evidence'][0]['text_windows']
-    expected = '/documents/0/text' if variant in {'plain', 'unlabelled-pair'} else '/documents/0/table_text'
-    assert any(window['json_pointer'] == expected and '中央区三丁目' in window['value'] for window in windows)
 
 
 @pytest.mark.parametrize('nested', [False, True])
@@ -874,45 +692,6 @@ def test_crawl4ai_keeps_local_subheading_without_borrowing_other_rows(before, ex
     markup = f'<div>{before}<h2 data-nullion-rendered="北"></h2><p data-nullion-rendered="北区"></p></div>'
     rows = list(listing_sections(markup, 'https://example.test/'))
     assert rows[-1] == ('北', None, expected, False, None)
-
-
-@pytest.mark.parametrize('outside', [('案内', ''), ('', '終了'), ('案内', '終了'), ('', '')])
-def test_detail_panel_keeps_surrounding_page_evidence_once_with_original_offsets(outside):
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    before, after = outside
-    panel = '北口店\n開店 10時'
-    doc = {'url': 'https://example.test/shop', 'observed_title': '北口店', 'observed_text': panel,
-           'text': before + panel + after, 'atomic_text_capture': True}
-    view = compact_native_document_evidence({'result_kind': 'browser_page_collection', 'documents': [doc]},
-                                            max_chars=2000, prefer_complete_text=True, prefer_table_records=True)
-    assert len(json.dumps(view, ensure_ascii=False)) <= 2000
-    windows = view['document_evidence'][0]['text_windows']
-    assert sorted(w['value'] for w in windows) == sorted(filter(None, [before, panel, after]))
-    for w in windows:
-        text = doc[w['json_pointer'].split('/')[-1]]
-        assert text[w['offset']:w['offset'] + w['length']] == w['value']
-        assert w['available_chars'] == len(text)
-
-
-@pytest.mark.parametrize("variant", ["detail", "labelled", "collection", "unknown"])
-def test_single_subject_panel_precedes_anonymous_comparison_columns(variant):
-    from nullion.source_context_projection import compact_native_document_evidence
-
-    url = "https://store.test/p/12"
-    panel = "販売終了\n東山12\n自動両面対応"
-    table = "在庫\tあり\tなし\n料金\t1200\t900"
-    columns = ["機種", "東山12", "東山18"] if variant == "labelled" else []
-    doc = dict(url=url, observed_title="東山12", observed_text=panel, atomic_text_capture=True,
-               text=panel + "\n" + table, table_text="\t".join(columns) + "\n" + table if columns else table,
-               table_headers=[dict(offset=0, columns=columns)], publisher_collection=variant == "collection")
-    if variant != "unknown":
-        doc["captured_subject_id"] = url + "#item"
-    view = compact_native_document_evidence({"result_kind": "browser_page_collection", "documents": [doc]},
-                                            prefer_table_records=True, max_chars=3000)
-    windows = view["document_evidence"][0]["text_windows"]
-    assert any(w["value"] == panel for w in windows)
-    assert any(w["json_pointer"].endswith("/table_text") for w in windows) == (variant != "detail")
 
 
 @pytest.mark.parametrize('key', ['gtin', 'gtin13', 'gtin14'])

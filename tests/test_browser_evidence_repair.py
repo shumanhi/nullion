@@ -756,13 +756,8 @@ def test_a_look_counts_as_empty_only_when_every_line_was_shown_before():
     second = evidence.page_state(start_line=cut)
     evidence.note_shown(first)
     assert evidence.adds_nothing(evidence.page_state(queries=['Zeile 7'])) and not evidence.adds_nothing(second)
-    assert evidence.unread_part(0)['text_lines'][0]['index'] == cut
     evidence.note_shown(second)
-    assert second['next_start_line'] is None
-    # Everything was shown, so the part that no report was written from comes next.
-    evidence.note_shown(first)
-    evidence.note_reported()
-    assert evidence.unread_part(0)['text_lines'][0]['index'] == cut
+    assert second['next_start_line'] is None and evidence.adds_nothing(second)
 
 
 def dates(*, marked):
@@ -997,7 +992,8 @@ def test_a_value_that_names_no_item_is_open_when_items_are_reported(rows, note):
 
 
 @pytest.mark.parametrize('name,note', [
-    ('Dune', 'Shown on the page headed "Dune", but the page does not mark that it belongs to Dune: 時間, 評価'),
+    ('Dune', 'Read on the page whose main heading is "Dune", where no row ties them to it: 時間, 評価. '
+             'If you give them, say that they stand on that page'),
     ('Emma', 'Not confirmed on the page: 時間 (Emma)')])
 def test_the_warning_says_when_a_value_is_on_the_page_of_the_item(name, note):
     evidence = captured('Dune\nLesung\nAbends\n19:00\nEmma\n4.7')
@@ -1007,5 +1003,39 @@ def test_the_warning_says_when_a_value_is_on_the_page_of_the_item(name, note):
         {'label': '時間', 'semantic_role': 'attribute', 'entity_index': 0, 'value': '19:00', 'text_selection': lines(3)},
         {'label': '評価', 'semantic_role': 'attribute', 'entity_index': 0, 'value': '4.7', 'text_selection': lines(5)}]))
     result = evidence.result(error=None, elapsed=1, steps=1, done=True)
-    assert note in result['unknowns'] and result['report_status'] == 'partial'
+    assert any(row.startswith(note) for row in result['unknowns']) and result['report_status'] == 'partial'
     assert all(row.get('native_entity_index') is None for row in result['observations'])
+
+
+def test_the_report_view_cuts_one_endless_line_and_says_what_is_missing():
+    from nullion.plugins.browser_plugin.adaptive_browser import _grounding
+
+    evidence = captured('x' * 100000)
+    evidence.note_shown(evidence.page_state())
+    view = evidence.read_again(0)
+    assert view['text_lines'][0]['truncated'] and len(view['text_lines'][0]['text']) == 40000
+    assert '[line cut here]' in _grounding(evidence, {'inspected_capture': view}, final=True)
+    long = captured('\n'.join('y' * 1000 for _ in range(60)))
+    assert 'part_of_what_you_read_is_missing' not in long.read_again(0)
+    for start in range(0, 60, 10):
+        long.note_shown(long.page_state(start_line=start))
+    view = long.read_again(0)
+    assert view['part_of_what_you_read_is_missing'] and view['next_start_line'] == len(view['text_lines'])
+
+
+def test_the_report_view_holds_every_line_of_the_earlier_looks():
+    evidence = captured('\n'.join(f'ホテル {n} ' + 'x' * 90 for n in range(900)))
+    for start in (500, 700):
+        evidence.note_shown(evidence.page_state(start_line=start))
+    seen = {index for kind, index in evidence._seen[0] if kind == 'text_lines'}
+    shown = [row['index'] for row in evidence.read_again(0)['text_lines']]
+    assert seen <= set(shown) and shown == sorted(shown)
+    assert 0 in shown and len(shown) < 900  # The rest of the page follows as far as it fits.
+
+
+def test_the_report_view_is_numbered_and_keeps_the_controls():
+    from nullion.plugins.browser_plugin.adaptive_browser import _grounding
+
+    evidence = captured('ROOST\n$251\nMorris House\n$239')
+    text = _grounding(evidence, {'inspected_capture': evidence.read_again(0)}, final=True)
+    assert '0 ROOST\\n1 $251\\n2 Morris House\\n3 $239' in text and '"controls"' in text and 'read_again' not in text

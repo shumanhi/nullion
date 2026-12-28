@@ -65,7 +65,7 @@ asyncio.run(main())
 
 
 @pytest.mark.parametrize('failure', ['capacity','root_stalled','captured_alternate','verified_alternate'])
-def test_interrupted_controller_uses_the_same_signed_in_browser(tmp_path, monkeypatch, source_summary_model_reply, failure):
+def test_interrupted_controller_uses_the_same_signed_in_browser(tmp_path, monkeypatch, source_summary_model_reply, failure, work_states):
     from playwright.sync_api import sync_playwright
     from fastapi.testclient import TestClient
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -241,21 +241,18 @@ def test_interrupted_controller_uses_the_same_signed_in_browser(tmp_path, monkey
                 assert 'browser_run_task' not in handoff['continuation']['tool_names']
                 assert model.worker_observations == [True], model.worker_observations
                 if verify_alternate:
-                    import sqlite3
 
                     visible = response.json()['text']
                     assert "Opción directa" in visible and "$37" in visible and "$999" not in visible
                     assert "localhost" in visible and "127.0.0.1" in visible
                     assert turns[-1].get("response_fulfilled") is False
-                    records = next(r["output"] for r in results if r["tool_name"] == "browser_read_pages")
+                    # The preflight visit of the task's own page is an earlier batch.
+                    records = next(r["output"] for r in results if r["tool_name"] == "browser_read_pages"
+                                   and r["output"]["requested_pages"] == 2)
                     assert records["completed_pages"] == 1
                     assert {page["failure_reason"] for page in records["pages"] if page["status"] == "failed"} == {
                         "source_context_unverified"}
-                    with sqlite3.connect(runtime.checkpoint_path) as connection:
-                        row = connection.execute("""select json_extract(payload,'$.browser_provider_snapshots')
-                            from workflow_checkpoints where conversation_id=? order by updated_at desc limit 1""",
-                            ("web:shared-login",)).fetchone()
-                    snapshots = json.loads(row[0])
+                    snapshots = work_states["web:shared-login"]["browser_provider_snapshots"]
                     assert len(snapshots) == 1 and snapshots[0]["context"] == ["CUZ → NYC · 2027-02-11"]
                     assert snapshots[0]["captured_at"] > 0
                     assert snapshots[0]["records"] == [{"title": name, "price_text": "$37"} for name in

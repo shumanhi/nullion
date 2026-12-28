@@ -258,3 +258,20 @@ def native_browser_source(monkeypatch):
     yield serve
     for server in servers:
         server.shutdown();server.server_close()
+
+
+@pytest.fixture
+def work_states(monkeypatch):
+    """The last work state of each conversation. It lives in memory only, so a test can't read it from the database."""
+    import json
+
+    from nullion.workflow_recovery import WorkflowCheckpoint
+
+    states, finish = {}, WorkflowCheckpoint.finish
+
+    def watched(self, *args, **kwargs):
+        finish(self, *args, **kwargs)
+        states[self.conversation_id] = json.loads(json.dumps(self.to_dict()))
+
+    monkeypatch.setattr(WorkflowCheckpoint, 'finish', watched)
+    return states

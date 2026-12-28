@@ -389,21 +389,22 @@ async def test_progress_skips_unchanged_edits_and_recovers_the_owned_message_aft
 @pytest.mark.asyncio
 async def test_queued_progress_stops_at_publication_revocation_and_preserves_the_other_request():
     from nullion.request_progress import RequestProgressDelivery
-    allowed = {'a': True, 'b': True}
+    from nullion.turn_dispatch_graph import TurnPublicationGate
+    gates = {'a': TurnPublicationGate(), 'b': TurnPublicationGate()}
     calls = []
     def delivery(owner):
         async def send(text): calls.append((owner,'send',text)); return owner
         async def edit(handle,text): calls.append((owner,'edit',text)); return True
         async def remove(handle): calls.append((owner,'remove',handle))
         return RequestProgressDelivery(loop=asyncio.get_running_loop(), send=send, edit=edit,
-            remove=remove, can_publish=lambda:allowed[owner], delay=0, interval=.08)
+            remove=remove, publication_gate=gates[owner], delay=0, interval=.08)
     a, b = delivery('a'), delivery('b')
     a.emit({'status_kind':'request_progress','text':'Started A'})
     b.emit({'status_kind':'request_progress','text':'Started B'})
     await asyncio.sleep(.03)
     a.emit({'status_kind':'request_progress','text':'Queued A'})
     b.emit({'status_kind':'request_progress','text':'Updated B'})
-    allowed['a'] = False
+    gates['a'].revoke()
     await asyncio.sleep(.12)
     assert ('a','edit','Queued A') not in calls
     assert ('b','edit','Updated B') in calls

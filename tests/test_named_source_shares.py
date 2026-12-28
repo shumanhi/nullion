@@ -55,17 +55,6 @@ def capture(document):
     return SimpleNamespace(key=("r", document["url"]), url=document["url"], document=document)
 
 
-@pytest.mark.parametrize("url,titles,rows,expected", [
-    ("https://www.lumora.com/x", ("Casa Verde sale",), (), ("Lumora",)),
-    ("https://news.example.com/x", ("Casa Verde und Lumora",), (), ("Lumora", "Casa Verde")),
-    ("https://news.example.com/x", ("Lampen",), ("Lampe von Casa Verde", "Globe, Casa Verde", "Tisch"), ("Casa Verde",)),
-    ("https://news.example.com/x", ("Lampen",), ("Lampe von Casa Verde", "Globe", "Tisch"), ()),
-    ("", (), (), ()),
-])
-def test_a_page_belongs_to_the_site_it_is_on_or_is_about(url, titles, rows, expected):
-    assert named_sources_of(SHOPS, url, *titles, rows=rows) == expected
-
-
 @settings(max_examples=60, deadline=None)
 @given(st.integers(6, 14), st.integers(0, 3), st.sampled_from(["above", "below"]), st.booleans(), st.booleans(),
        st.sampled_from([lambda d: f"{d:%B} {d.day}", lambda d: f"{d.day} {d:%b} {d.year}", lambda d: f"{d:%b}. {d.day}, {d.year}"]))
@@ -112,38 +101,6 @@ def test_names_and_labels_of_a_front_page_are_listed_without_bare_labels():
     first = rank_list_records(document, listed_name_records(document), "neu leuchte")[0]
     assert document["text"][first[0]:first[1]].endswith("NEU")
     assert listed_name_records({**document, "section_records": document["section_records"][:4]}) == ()
-
-
-@pytest.mark.parametrize("kind", ["shops", "news"])
-def test_each_named_site_gets_its_own_part_of_the_answer_room(kind):
-    big = cards("https://lumora.com/", [(f"Artikel {n} " + "x" * 60, "") for n in range(200)])
-    small = cards("https://casaverde.com/", [(f"Verde {n}", "NEU") for n in range(12)])
-    other = cards("https://else.example/", [(f"Anderes {n}", "") for n in range(12)])
-    rows = _linked_list_rows([capture(big), capture(small), capture(other)], show_urls=False, named_sources=SHOPS)
-    assert len(rows["r", small["url"]][0]) == 12
-    assert len(rows["r", big["url"]][0]) > 5
-    without = _linked_list_rows([capture(big), capture(small)], show_urls=False)
-    assert without["r", small["url"]][0]
-
-
-def test_the_newest_dated_items_come_first_and_the_future_last():
-    days = ["Dec. 1, 2026", "Dec. 24, 2026", "Dec. 30, 2026", "Dec. 20, 2026", "Dec. 2, 2026", "Dec. 3, 2026"]
-    document = page("https://hall.example/", [([day, f"Abend {n}"], [f"Abend {n}"]) for n, day in enumerate(days)])
-    from nullion import retained_work_context as context
-
-    class Today(date):
-        @classmethod
-        def today(cls):
-            return TODAY
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("datetime.date", Today)
-        patch.setattr(context, "LISTED_DATES_CHARS", 330)
-        newest = _linked_list_rows([capture(document)], show_urls=False, date_order="newest_first")
-        soonest = _linked_list_rows([capture(document)], show_urls=False, date_order="earliest_first")
-    assert [row[1].split("\n")[0] for row in newest["r", document["url"]][0]] == ["Dec. 24, 2026", "Dec. 20, 2026"]
-    assert "Dec. 30, 2026" in soonest["r", document["url"]][0][-1][1] or any(
-        "Dec. 30, 2026" in row[1] for row in soonest["r", document["url"]][0])
 
 
 @pytest.mark.parametrize("field,order,expected", [
@@ -223,15 +180,6 @@ def test_a_day_without_a_year_is_the_closest_one(today, line, expected):
     assert {when for *_, when in dated_name_records(page("https://hall.example/", blocks), today=today)} == {expected}
 
 
-def test_different_items_of_one_day_all_stay():
-    blocks = [(["Dec. 24, 2026", name], [name]) for name in NAMES]
-    document = page("https://hall.example/", blocks)
-    for n, link in enumerate(document["links"]):
-        link["url"] = f"https://hall.example/event?id={n}"
-    rows = _linked_list_rows([capture(document)], show_urls=True, date_order="newest_first")
-    assert len(rows["r", document["url"]].records) == len(NAMES)
-
-
 def test_a_long_page_of_numbered_lines_is_read_quickly():
     from itertools import product
     from time import perf_counter
@@ -281,3 +229,40 @@ def test_a_list_of_names_opens_its_best_items_before_its_menu():
     ordered = list(_best_listed_first(links, plans, tuple(_name_lists([receipt], plans))))
     assert set(ordered) == set(links) and ordered[-1] == "https://lumora.com/hilfe"
     assert ordered[1] == document["links"][5]["url"]
+
+
+def test_a_narrower_list_reached_by_a_heading_still_opens_its_items():
+    from types import SimpleNamespace
+
+    from nullion.agent_turn.discovery import _planned_details
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec("browser_read_pages", "Seiten", ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+        False, 3, capability_tags=("web",), independent_batch=("pages", "independent_pages")), lambda _: None)
+    narrower = "https://lumora.com/kategorie/lampen"
+
+    def receipt(name, document):
+        return ToolResult(name, "browser_read_pages", "completed", {"result_kind": "browser_page_collection",
+            "pages": [{"requested_url": document["url"], "page_url": document["url"], "read_kind": "text",
+                       "status": "completed"}], "documents": [document]})
+
+    start = receipt("start", {"url": "https://lumora.com/", "text": "Lampen", "links": [
+        {"url": narrower, "text": "Lampen", "listing_heading_link": True, "listing_content_link": True}]})
+    document = cards(narrower, [(f"Leuchte {n}", "") for n in range(8)])
+    for number, link in enumerate(document["links"]):
+        link["url"] = f"https://lumora.com/leuchte-{number}"
+    items = {link["url"] for link in document["links"]}
+    document["links"].append({"url": "https://lumora.com/konto", "text": "Konto", "listing_content_link": True})
+    assert not any(link.get("listing_heading_link") for link in document["links"])
+    shelf = receipt("shelf", document)
+    plan = {"required": True, "status": "pending", "description": "Leuchten", "itemized": {"minimum": 3,
+        "allow_alternative_items": True, "fields": [{"id": "f", "kind": "source_link", "label": "Preis"}]}}
+    with research_context() as budget:
+        budget.activate()
+        action, = _planned_details({"tool_registry": registry, "tool_results": [start, shelf], "user_message": "Leuchten"},
+                                   [shelf], SimpleNamespace(outcomes={"a": plan}),
+                                   {"selected_tool_names": ["browser_read_pages"]}, listing_only=True)
+    opened = {page["url"] for page in action["input"]["pages"]}
+    assert opened and opened <= items

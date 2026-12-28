@@ -37,6 +37,7 @@ from nullion.agent_turn.policy import (
     _completion_review_original_request,
     _scope_required_tool_names,
     _state_is_scheduled_task_run,
+    _tool_registry_names,
 )
 from nullion.agent_turn.receipts import _bind_deferred_setup_action
 from nullion.agent_turn.reports import _selected_artifact_tool_results
@@ -147,7 +148,8 @@ def _agent_turn_tools_node(state: _AgentTurnGraphState) -> dict[str, object]:
     if not initial:
         _reconcile_artifacts(candidate_state, workflow, new_results, messages, update)
         step = _research_transition(candidate_state, workflow, new_results,
-                                    linked_read=_planned_linked_history_read(candidate_state, new_results, workflow))
+                                    planned_read=_planned_linked_history_read(candidate_state, new_results, workflow)
+                                    or _planned_change_lookup(candidate_state, new_results))
         update.update(step)
         if step.get("pending_tool_batch") or "result" in step:
             return {**update, "workflow_checkpoint": workflow}
@@ -205,7 +207,7 @@ def _reconcile_artifacts(candidate_state, workflow, new_results, messages, updat
                         "text": "Runtime attachment candidate (current producer receipt): "
                         + json.dumps(ready, ensure_ascii=False)
                         + ". The finalizer verifies the bytes and binds this file if it remains the selected output. "
-                        "Use any preview to check the content and provide the final reply. "
+                        "Use any preview to check the content. Finish any step the task still asks for, then provide the final reply. "
                         "Do not call request_tool_scope just to bind this same file.",
                     }
                 ],
@@ -420,6 +422,30 @@ def _planned_linked_history_read(state, new_results, workflow):
             "artifact_extensions": scope["artifact_extensions"],
         },
     }
+
+
+def _planned_change_lookup(state, new_results):
+    """Read the saved items that a planned change needs an ID from, beside the plan instead of in a step of its own.
+
+    The model still picks the item, or asks when several or none fit. This only brings the list.
+    """
+    if len(new_results) != 1 or _state_is_scheduled_task_run(state):
+        return None
+    receipt = new_results[0]
+    if (receipt.tool_name != "request_tool_scope" or receipt.status != "completed"
+            or not isinstance(scope := receipt.output, Mapping)
+            or (receipt.response_requirements or {}).get("_planned_reads")
+            or any(scope.get(key) for key in ("source_selection_required", "source_resolution_required",
+                                              "missing_connector_app_scope"))):
+        return None
+    registry, required = state["tool_registry"], set(scope.get("required_tool_names") or ())
+    read = {row.tool_name for row in state.get("tool_results") or ()}
+    lookups = [name for name in scope.get("selected_tool_names") or () if name in _tool_registry_names(registry)
+               and (spec := registry.get_spec(name)).lookup_before_change
+               and spec.side_effect_class == ToolSideEffectClass.READ and required.intersection(spec.continuation_tools)]
+    if len(lookups) != 1 or lookups[0] in read:
+        return None
+    return {"type": "tool_use", "id": "native-change-lookup-" + uuid4().hex, "name": lookups[0], "input": {}}
 
 
 def _bind_linked_history_artifact(state, workflow, reply=None):
@@ -709,7 +735,7 @@ def _verified_artifact_summary_update(state, workflow, new_results):
 
 def _current_attachment_for_summary(state, workflow, new_results):
     """Surface native file proof before captioning, without committing selection."""
-    if not state.get("artifacts") or _state_is_scheduled_task_run(state):
+    if not state.get("artifacts"):
         return None
     outcome_id = _pending_current_artifact_id(state, workflow)
     if outcome_id is None:

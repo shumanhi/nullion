@@ -768,7 +768,7 @@ def _parse_github_repo_url(source: str) -> tuple[str, str, str, str] | None:
         return None
     owner = parts[0]
     repo = parts[1].removesuffix(".git")
-    return owner, repo, "main", ""
+    return owner, repo, "HEAD", ""  # The default branch, whatever its name is.
 
 
 def _parse_github_source_url(source: str) -> tuple[str, str, str, str] | None:
@@ -777,7 +777,7 @@ def _parse_github_source_url(source: str) -> tuple[str, str, str, str] | None:
 
 def _install_github_archive_source(source: tuple[str, str, str, str], destination: Path) -> None:
     owner, repo, ref, subpath = source
-    archive_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{ref}"
+    archive_url = f"https://codeload.github.com/{owner}/{repo}/zip/{ref}"
     with tempfile.TemporaryDirectory(prefix="nullion-skill-pack-") as tmp:
         tmp_path = Path(tmp)
         archive_path = tmp_path / "source.zip"

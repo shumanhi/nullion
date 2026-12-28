@@ -146,7 +146,6 @@ class TurnResult:
     model_response_failed: bool = False
     approval_checkpoint_error: Literal["missing", "invalid"] | None = None
     research_budget_pause: dict[str, Any] | None = None
-    research_findings: tuple[str, ...] = ()
     research_browser_resume: tuple[str, str] | None = None
     expired_browser_receipts: tuple[str, ...] = ()
     budget_continuation_scope: dict[str, object] = field(default_factory=dict)
@@ -236,7 +235,6 @@ class _AgentTurnGraphState(TypedDict, total=False):
     request_started_utc: str
     completed_history: tuple[dict, ...]
     research_evidence_incomplete: bool
-    research_findings: list[str]
     research_answer_applied: bool
     research_final_text: bool
     research_final_closed_tools: tuple[str, ...]
@@ -259,9 +257,13 @@ class _AgentTurnGraphState(TypedDict, total=False):
     answered_menu_retried: bool
     single_cron_nudged: bool
     refused_proof_warned: str
-    refused_alert_proof: dict[str, list[str]]
+    refused_alert_proof: dict[str, object]
     public_destination_recovery_attempted: bool
     destination_research_draft: str
+    # What the writer has already asked for before it wrote: linked pages, a search, its one website.
+    extra_looks: tuple[str, ...]
+    # What it wanted from the website, while the pages already read are checked for it.
+    missing_part: str
     retained_itemized_results: tuple
     itemized_layout: Annotated[dict, merge_itemized_layout]
     public_search_pages: tuple[str, ...]

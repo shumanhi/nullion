@@ -71,6 +71,9 @@ def test_cron_report_ui_and_terminal_status_skip_slow_full_checkpoints(tmp_path,
     assert not full_calls,'Cron delivery waited on a whole-runtime snapshot'
     assert statistics.mean(samples)<4 and max(samples)<6,samples
     restored=bootstrap_persistent_runtime(tmp_path/'home/runtime.db')
-    saved=[e for e in restored.store.events if e.event_type=='cron.delivery.saved'];assert {e.payload['cron_id'] for e in saved}=={job for cid,job in identities}
-    audits=[a for a in restored.store.list_audit_records() if a.action=='cron.delivery.saved'];assert {a.details['cron_id'] for a in audits}=={job for cid,job in identities}
+    # Events and audit records stay in the database after a start.
+    from nullion.saved_history import saved_events
+    from tests.saved_records import saved_audit_records
+    saved=saved_events(restored.store,'cron.delivery.saved');assert {e.payload['cron_id'] for e in saved}=={job for cid,job in identities}
+    audits=[a for a in saved_audit_records(tmp_path/'home/runtime.db') if a['action']=='cron.delivery.saved'];assert {a['details']['cron_id'] for a in audits}=={job for cid,job in identities}
     for cid,job in identities:assert any(e.get('source')=='cron' and e.get('cron_id')==job for e in restored.store.list_conversation_events(cid))

@@ -1,4 +1,5 @@
 """Shared recovery consumes typed evidence, never user language or tool prose."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -6,7 +7,7 @@ from hypothesis import example, given, settings, strategies as st
 
 from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult
 from nullion.workflow_recovery import (
-    WorkflowCheckpoint, WorkflowCheckpointStore, observe_state, persist_state,
+    WorkflowCheckpoint, observe_state, persist_state,
     recovered_failure_ids,
 )
 from nullion.execution_outcome import build_execution_outcome, ExecutionStatus
@@ -269,24 +270,19 @@ def test_receipts_require_runtime_top_level_and_present_success():
     assert not recovered_failure_ids([failed, success])
 
 
-def test_budget_no_progress_and_identity_survive_restore(tmp_path):
+def test_budget_no_progress_and_identity_survive_restore():
     reg = registry()
     checkpoint = WorkflowCheckpoint('w', 'c', 'g')
     checkpoint.observe([failure()], {}, reg)
     assert checkpoint.recovery_context(reg)
     assert checkpoint.recovery_context(reg) is None
-    store = WorkflowCheckpointStore(tmp_path / 'runtime.db')
-    store.save(checkpoint)
-    saved = store.load('w', 'c', 'g')
+    saved = json.loads(json.dumps(checkpoint.to_dict()))
     resumed = WorkflowCheckpoint.restore(saved, workflow_id='w', conversation_id='c', goal_digest='g')
     resumed.observe([failure('f2')], {}, reg)
     assert resumed.recovery_context(reg)
     resumed.observe([failure('f3')], {}, reg)
     assert resumed.recovery_context(reg) is None
-    store.save(resumed)
-    store.save(checkpoint)  # stale writer cannot replenish the budget
-    assert store.load('w', 'c', 'g')['recovery_rounds'] == 2
-    assert store.load('w', 'another-chat', 'g') is None
+    assert resumed.to_dict()['recovery_rounds'] == 2
     assert not WorkflowCheckpoint.restore(saved, workflow_id='w', conversation_id='another-chat', goal_digest='g').observations
     assert not WorkflowCheckpoint.restore({**saved, 'issues': []}, workflow_id='w', conversation_id='c', goal_digest='g').observations
 

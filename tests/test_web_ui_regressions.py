@@ -4062,12 +4062,6 @@ def test_web_status_surfaces_memory_full_card_and_cleanup_actions(monkeypatch, t
     assert not any(item["decision_type"] == "memory_full" for item in refreshed["builder_proposals"])
 
 
-def test_web_auto_skill_background_flow_auto_accepts_by_default() -> None:
-    assert "async def analyze_conversation_for_skills(conv_id: str, auto_accept: bool = True)" in _SOURCE
-    assert "if (data.ok && data.auto_accepted && data.accepted && data.accepted.length)" in _HTML
-    assert "function _showAutoSkillAcceptedBanner(skills)" in _HTML
-
-
 @pytest.mark.parametrize('enabled',[False,True])
 def test_task_status_card_ignores_progress_notes(tmp_path,monkeypatch,enabled) -> None:
     assert "const statusKind = String(data.status_kind || 'task_summary');" in _HTML
@@ -5253,8 +5247,13 @@ def test_task_cards_expose_kill_controls_and_doctor_cleanup_copy() -> None:
     assert "onclick=\"killTaskFromButton(this)\"" in _HTML
     assert "onclick=\"killTask('${escAttr(kind)}','${escAttr(id)}','${escAttr(title)}')\"" not in _HTML
     assert '<div class="control-actions"><button class="mini-btn danger" title="Stop this task and clear it from active work."' not in _HTML
-    assert "cleanup_dead_task_frame" in _HTML
-    assert "Doctor cleared the stale task frame" in _HTML
+    # The words for a cleared task come with the finding, and the page shows them.
+    from nullion.doctor_notices import doctor_notice
+
+    cleared = doctor_notice({"recommendation_code": "cleanup_dead_task_frame", "status": "completed"})
+    assert cleared.title == "An old unfinished task was cleared" and not cleared.needs_you
+    assert "const notice = doctorNotice(item);" in _HTML
+    assert '<span class="control-title">${escHtml(notice.title)}</span>' in _HTML
 
 
 def test_task_frame_kill_endpoint_cancels_active_frame(tmp_path) -> None:

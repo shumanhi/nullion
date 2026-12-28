@@ -7,6 +7,7 @@ the selected conversation/turn has been revalidated.
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from pydantic import AwareDatetime, BaseModel, StrictStr, ValidationError
 
@@ -23,6 +24,9 @@ class _PendingDispatchChoice(BaseModel):
     targets: tuple[tuple[StrictStr, StrictStr], ...]
     effect: ConversationTurnDisposition = ConversationTurnDisposition.CONTINUE
     valid_until: AwareDatetime
+
+    def for_model(self):
+        return {"original_message": self.original_message, "asked": self.question or ""}
 
 
 def _events(store, conversation_id, event_type, limit):
@@ -42,7 +46,89 @@ def _eligible(store, conversation_id, turn_id):
     return branch is None or str(getattr(branch.status, "value", branch.status)) not in {"cancelled", "superseded"}
 
 
-def dispatch_candidates(store, conversation_id, active_ids, active_texts):
+def sent_files(attachments, *, without_words):
+    """What a running request was sent with, for messages that come while it is still being read."""
+    names = [str(row.get("name") or row.get("media_type") or "file") for row in attachments or () if isinstance(row, dict)]
+    return {"attachments": names[:8], **({"sent_without_words": True} if without_words else {})} if names else {}
+
+
+def open_dispatch_question(store, conversation_id):
+    """The question "Which request?" if the user's last message got it and it is still open."""
+    rows = _events(store, conversation_id, CHOICE_EVENT, 1) if store is not None else []
+    if not rows or rows[-1].get("status") != "pending":
+        return None
+    try:
+        pending = _PendingDispatchChoice.model_validate(rows[-1])
+    except ValidationError:
+        return None
+    last = _events(store, conversation_id, "conversation.message_received", 1)
+    if pending.valid_until <= datetime.now(timezone.utc) or not last or last[-1].get("turn_id") != pending.turn_id:
+        return None
+    return pending
+
+
+def settled_without_asking(store, conversation_id, decision, message, *, active_ids, files_by_id, files, question, edited):
+    """Settle what the saved facts already answer, so that the user is asked at most once.
+
+    A file sent without words is still waiting for its wish, and the next message is that
+    wish unless it clearly is a request of its own. After one question, an answer that is
+    still unclear goes to the newest running request that fits, as a new result that changes nothing.
+    With nothing running, it may have nothing to do with the question and is looked at like any other message.
+    An unclear wish to stop something is always asked about, because neither would stop it.
+    """
+    from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
+
+    fitting = [identity for identity, _ in decision.clarification_targets]
+    unclear = (decision.reason == "ambiguous_dispatch_target" and bool(fitting)
+               and ConversationTurnDisposition.INTERRUPT not in (decision.clarification_effect, question and question.effect))
+    newest = active_ids[-1] if active_ids else None
+    if unclear and not files and newest in fitting and files_by_id.get(newest, {}).get("sent_without_words"):
+        decision = replace(decision, policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE, dependency_turn_ids=(newest,),
+            disposition=ConversationTurnDisposition.REVISE, reason="words_for_sent_file", clarification_targets=())
+    elif unclear and question is not None:
+        running = [identity for identity in fitting if identity in active_ids]
+        if not running:
+            return TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL, reason="no_active_turn")
+        decision = replace(decision, policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE, dependency_turn_ids=(running[-1],),
+            disposition=ConversationTurnDisposition.BACKGROUND_FOLLOW_UP, reason="asked_only_once",
+            clarification_targets=())
+    if question is None or not decision.dependency_turn_ids:
+        return decision
+    store.add_conversation_event({**question.model_dump(mode="json"), "event_type": CHOICE_EVENT,
+        "conversation_id": conversation_id, "status": "answered", "created_at": datetime.now(timezone.utc).isoformat()})
+    # The answer names the request. What to do there is in the message the question was about.
+    return decision if edited else replace(decision, resolved_message=f"{question.original_message}\n{message}")
+
+
+def edited_request_decision(store, conversation_id, edited_turn_id):
+    """An edited message is a new version of its own request and keeps that request's files and context.
+
+    A changed request retires its whole branch. With later messages in it, the edit gets
+    its own new answer instead, so that those stay as they are.
+    """
+    from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
+
+    if store is None or not edited_turn_id or not _eligible(store, conversation_id, edited_turn_id):
+        return None
+    turn = store.get_conversation_turn(edited_turn_id)
+    if _only_asked_which_request(turn):
+        return None
+    last = next((row for row in reversed(_events(store, conversation_id, "conversation.message_received", 50))
+                 if row.get("branch_id") == turn.branch_id), None)
+    continued = last is not None and last.get("turn_id") != edited_turn_id
+    return TurnDispatchDecision(policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE, dependency_turn_ids=(edited_turn_id,),
+        disposition=ConversationTurnDisposition.BACKGROUND_FOLLOW_UP if continued else ConversationTurnDisposition.REVISE,
+        reason="edited_message")
+
+
+def request_of_message(store, conversation_id, message_id):
+    """The newest request that this chat message started, if it is a recent one."""
+    row = next((row for row in reversed(_events(store, conversation_id, "conversation.message_received", 50))
+                if message_id and row.get("message_id") == message_id), None)
+    return store.get_conversation_turn(row.get("turn_id")) if row else None
+
+
+def dispatch_candidates(store, conversation_id, active_ids, active_texts, *, question=None):
     """Include the current conversation alongside genuinely active requests.
 
     Historical requests are available to recall, but are not all candidates
@@ -58,7 +144,83 @@ def dispatch_candidates(store, conversation_id, active_ids, active_texts):
             ids.append(turn.turn_id)
             texts.append(_request_label(store, turn))
             break
+    # An answer to "Which request?" can name any request that was offered.
+    for identity, label in question.targets if question else ():
+        if identity not in ids and _eligible(store, conversation_id, identity):
+            ids.append(identity)
+            texts.append(label)
     return tuple(ids), tuple(texts)
+
+
+def other_recent_requests(store, conversation_id, shown):
+    """The newest request of each other branch in this chat, newest first: identities, labels and what came of them.
+
+    A person moves between several subjects in one chat. A check that only sees the last one can only pick that one.
+    """
+    from nullion.connections import workspace_id_for_principal
+    from nullion.conversation_history_tools import _parse_created_at
+
+    now, workspace_id = datetime.now(timezone.utc), workspace_id_for_principal(conversation_id)
+    branches = {turn.branch_id for identity in shown if (turn := store.get_conversation_turn(identity))}
+    ids, texts, contexts, events = [], [], [], _turns_by_id(store, conversation_id)
+    # The same list of the person's own messages and files that a request without a link gets.
+    for row in reversed(store.list_recent_requests_after_reset(conversation_id, limit=16)):
+        event, turn = events.get(row["turn_id"]), store.get_conversation_turn(row["turn_id"])
+        if (event is None or turn is None or turn.branch_id in branches or event.get("workspace_id") != workspace_id
+                or _only_asked_which_request(turn) or not _eligible(store, conversation_id, turn.turn_id)):
+            continue
+        branches.add(turn.branch_id)
+        ids.append(turn.turn_id)
+        texts.append(_request_label(store, turn))
+        card, allowed = request_card(store, conversation_id, turn.turn_id, events=events)
+        contexts.append({"is_running": bool(allowed), "earlier_in_chat": True,
+                         **({"attachments": [Path(path).name for path in row["files"][:8]]} if row["files"] else {}),
+                         **({"waits_for_approval": True} if card and not allowed else {}),
+                         "minutes_ago": max(0, int((now - _parse_created_at(row["at"])).total_seconds() // 60)),
+                         "last_reply": str(event.get("assistant_reply") or "")[:300]})
+        if len(ids) == 8:
+            break
+    return tuple(ids), tuple(texts), tuple(contexts)
+
+
+def first_targets_only(decision, identities):
+    """An unnamed "continue" and a failed check stay with the requests in question, not with one from earlier in the chat."""
+    checked = decision.model_confidence is not None
+    if decision.reason != "ambiguous_dispatch_target" or checked and not decision.unnamed_continuation:
+        return decision
+    first = tuple(row for row in decision.clarification_targets if row[0] in identities)
+    # Only an older request fits, so this is no plain "continue" and the message is unclear like any other.
+    return replace(decision, clarification_targets=first) if first else replace(decision, unnamed_continuation=False)
+
+
+def needs_no_question(decision, store, conversation_id, registry):
+    """Whether an unclear target can be left to the request itself, because nothing runs that it could change.
+
+    The request sees the recent chat with its files, finds what is meant there, and asks about that itself if several
+    things fit. Still asked here: a wish to stop something and anything unclear while an allowed request runs. After a failed
+    check, and for a bare "continue", a request that already acted or waits for its card is asked about too.
+    """
+    if (decision.reason != "ambiguous_dispatch_target" or decision.dependency_turn_ids
+            or decision.clarification_effect is ConversationTurnDisposition.INTERRUPT):
+        return False
+    from .request_lineage import selected_ancestor_turns
+
+    identities, events = {identity for identity, _ in decision.clarification_targets}, _turns_by_id(store, conversation_id)
+    cards = [request_card(store, conversation_id, identity, events=events) for identity in identities]
+    if any(allowed for _, allowed in cards):
+        return False
+    if decision.model_confidence is not None and not decision.unnamed_continuation:
+        return True
+    # What a "continue" takes up can have begun in an earlier step.
+    steps = identities | {turn.turn_id for identity in identities if decision.unnamed_continuation
+                          for turn in selected_ancestor_turns(store, store.get_conversation_turn(identity))}
+    return not (decision.unnamed_continuation and any(card for card, _ in cards)) and not any(
+        _may_have_acted(row, registry) for identity in steps
+        for row in (events.get(identity) or {}).get("tool_results") or ())
+
+
+def _only_asked_which_request(turn):
+    return turn.disposition_reason in {"dispatch_target_clarification", "dispatch:dispatch_target_clarification"}
 
 
 def _recent_requests(store, conversation_id, limit):
@@ -67,7 +229,7 @@ def _recent_requests(store, conversation_id, limit):
         identity = event.get("turn_id")
         if identity and _eligible(store, conversation_id, identity):
             turn = store.get_conversation_turn(identity)
-            if turn.disposition_reason not in {"dispatch_target_clarification", "dispatch:dispatch_target_clarification"}:
+            if not _only_asked_which_request(turn):
                 yield turn, event
 
 
@@ -137,15 +299,20 @@ def _approval_status(approval):
     return str(getattr(approval.status, "value", approval.status))
 
 
-def request_card(store, conversation_id, turn_id):
+def _turns_by_id(store, conversation_id):
+    return {row.get("turn_id"): row for row in _events(store, conversation_id, "conversation.chat_turn", 50)}
+
+
+def request_card(store, conversation_id, turn_id, *, events=None):
     """The card this request still waits for, or the allowed one it is running on: (approval id, running).
 
     A turn that only pointed to the card left no answer of its own, so the
-    request it belongs to is looked up through its parent.
+    request it belongs to is looked up through its parent. For several requests, `events` is read only once.
     """
     if store is None:
         return None, False
-    events = {row.get("turn_id"): row for row in _events(store, conversation_id, "conversation.chat_turn", 50)}
+    if events is None:
+        events = _turns_by_id(store, conversation_id)
     seen = set()
     while turn_id and turn_id not in events and turn_id not in seen:
         seen.add(turn_id)
@@ -415,7 +582,47 @@ def conversation_choice_event(store, conversation_id, message):
     latest = _events(store, conversation_id, "conversation.chat_turn", 1)
     question = latest[-1] if latest else None
     identity = question.get("turn_id") if question else None
-    return (question, int(numeric)) if identity and _eligible(store, conversation_id, identity) else (None, 0)
+    return ((_as_shown(store, conversation_id, question), int(numeric))
+            if identity and _eligible(store, conversation_id, identity) else (None, 0))
+
+
+def _as_shown(store, conversation_id, turn):
+    """This reply with the text and the choices that the person really got."""
+    from nullion.table_delivery import text_shown_instead
+
+    shown = text_shown_instead(store, conversation_id, turn.get("turn_id"))
+    if shown is None:
+        return turn
+    return {**{key: value for key, value in turn.items() if key not in {"numbered_choices", "choice_settings"}},
+            "assistant_reply": shown, "shown_instead": True}
+
+
+def _has_option(turn, message):
+    from .intent_router import has_unambiguous_numbered_selection
+
+    if "numbered_choices" in turn:
+        return recorded_choice_label(turn, int(message)) is not None
+    return has_unambiguous_numbered_selection(message, turn.get("assistant_reply"))
+
+
+def number_belongs_to_later_reply(store, conversation_id, message, offer):
+    """Whether a reply after this offer takes the number.
+
+    A numbered list that has the number does. So does any reply to a request that began after the offer: the person
+    has moved on, and the number can answer what that reply asked.
+    """
+    number = str(message or "").strip()
+    if not number.isdecimal() or len(number) > 2:
+        return False
+    offered_at = offer["offered_at"] or offer["created_at"]
+
+    def began_later(turn):
+        request = store.get_conversation_turn(turn.get("turn_id"))
+        return request is not None and request.created_at > datetime.fromisoformat(offered_at)
+
+    return any(began_later(turn) or _has_option(_as_shown(store, conversation_id, turn), number)
+               for turn in _events(store, conversation_id, "conversation.chat_turn", 8)
+               if turn.get("turn_id") != offer["source_turn_id"] and str(turn.get("created_at") or "") > offered_at)
 
 
 def _choices_were_shown(choices, reply):
@@ -538,16 +745,10 @@ def tracking_choice_answer(store, conversation_id, turn, *, option=None, label=N
 
 
 def selected_conversation_option(store, conversation_id, message):
-    from .intent_router import has_unambiguous_numbered_selection
     from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
 
     question, option = conversation_choice_event(store, conversation_id, message)
-    if question is None:
-        return None
-    if "numbered_choices" in question:
-        if recorded_choice_label(question, option) is None:
-            return None
-    elif not has_unambiguous_numbered_selection(message, question.get("assistant_reply")):
+    if question is None or not _has_option(question, str(option)):
         return None
     return TurnDispatchDecision(policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE,
         dependency_turn_ids=(question["turn_id"],), disposition=ConversationTurnDisposition.CONTINUE,

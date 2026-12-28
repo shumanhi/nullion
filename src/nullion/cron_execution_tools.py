@@ -38,8 +38,12 @@ CRON_CONNECTOR_SCOPE_TIMEOUT_SECONDS = 5.0
 CRON_EXECUTION_CONTRACT_TIMEOUT_SECONDS = 30.0
 
 
-def scheduled_model_tool(tool):
-    """Present the producer's responsibilities without the foreground dispatch instructions."""
+def scheduled_model_tool(tool, *, nothing_new=False):
+    """Present the producer's responsibilities without the foreground dispatch instructions.
+
+    A run writes its report as text, so nothing can prove an itemized goal item by item.
+    Each item is a fact of its own instead.
+    """
     if tool.get('name') != 'request_tool_scope':
         return tool
     from copy import deepcopy
@@ -63,19 +67,31 @@ def scheduled_model_tool(tool):
     outcomes = properties['required_outcomes']
     fields = outcomes.get('items', {}).get('properties', {})
     fields.pop('cron_write', None)
+    fields.pop('itemized', None)
+    if 'request_excerpt' in fields:
+        # The rest of this text is about links inside an itemized goal.
+        fields['request_excerpt'] = {**fields['request_excerpt'], 'description': (
+            'For a required standalone source link or source-coverage report, quote the exact words asking to '
+            'receive that separate deliverable. Instructions to search, open, or check sources only describe how to research.')}
     kind = fields.get('kind', {})
     if 'enum' in kind:
         kind['enum'] = [name for name in kind['enum'] if name not in SCHEDULED_DISPATCH_OUTCOME_KINDS]
     outcomes['description'] = (
-        'Declare the underlying findings as facts, requested files as artifacts and only separately '
-        'requested changes as actions. The scheduler already owns dispatch, schedule state and report '
+        'Declare the underlying findings as facts, one for each item or page that the task names. Declare requested '
+        'files as artifacts and only separately requested changes as actions. The scheduler already owns dispatch, schedule state and report '
         'delivery. Exclude those from your outcomes. Reuse existing IDs when updating evidence.')
+    guidance = ''
+    if nothing_new and 'outcome_updates' in properties:
+        from nullion.nothing_new import GUIDANCE, add_field
+
+        add_field(properties['outcome_updates'])
+        guidance = GUIDANCE
     return {**tool, 'input_schema': schema, 'description': (
         'You are producing the report inside a running scheduled task. Request missing capabilities '
         'or update outcomes using completed reads. Return the report directly. The scheduler delivers it. '
         'Include exact required tools for separately authorized changes, preserve approval requirements, '
         'and verify those changes with native receipts. Use displayed evidence_ref IDs for facts. '
-        'Use empty capabilities for evidence updates alone.')}
+        'Use empty capabilities for evidence updates alone.' + guidance)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,8 +138,10 @@ class CronExecutionToolRegistry:
         browser_session_id: str | None = None,
         source_scope_contract: dict[str, object] | None = None,
         scheduled_delivery_history: ScheduledDeliveryHistory | None = None,
+        mail_memory=None,
     ) -> None:
         self._delegate = delegate
+        self._mail_memory = mail_memory
         self._checkpoint_journal = checkpoint_journal
         self._browser_session_id = browser_session_id
         # Describes an already validated selection, never a permission grant.
@@ -299,7 +317,8 @@ class CronExecutionToolRegistry:
             )
         if spec is not None and self._is_connector_spec(spec):
             if invocation.tool_name in self._allowed_structured_tool_names:
-                return self._delegate.invoke(invocation)
+                result = self._delegate.invoke(invocation)
+                return self._mail_memory.project(result) if self._mail_memory is not None else result
             if self._is_structured_connector_write_spec(spec):
                 return ToolResult(
                     invocation_id=invocation.invocation_id,

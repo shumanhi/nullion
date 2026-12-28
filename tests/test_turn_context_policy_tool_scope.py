@@ -355,10 +355,15 @@ def test_plain_turn_with_active_connector_app_id_forces_structured_scope_decisio
         user_message="acceso a example-drive?",
     )
 
+    assert not client.calls
+    assert not scoped.can_invoke_tool("connector_request")
+    result, scoped = scoped.apply_scope_request(ToolInvocation("app", "request_tool_scope", "user:test", {
+        "capabilities": ["connector", "skill_pack"], "tool_names": ["connector_request", "skill_pack_read"],
+        "source_user_requested": True, "source_evidence": "example-drive", "connector_app_ids": ["example-drive"]}))
+    assert result.status == "completed"
     names = {definition["name"] for definition in scoped.list_tool_definitions()}
     assert {"request_tool_scope", "connector_request", "skill_pack_read"} <= names
     assert tool_registry_allows_connector_context(scoped) is True
-    assert client.calls
 
 
 def test_plain_text_turn_hides_source_media_tools_even_when_exact_requested() -> None:
@@ -728,7 +733,7 @@ def test_explicit_connector_identifier_overrides_wrong_weather_scope(monkeypatch
     )
 
     names = {definition["name"] for definition in scoped.list_tool_definitions()}
-    assert client.calls
+    assert not client.calls
     assert "calendar_list" in names
     assert "weather_forecast" not in names
 
@@ -768,7 +773,7 @@ def test_context_linked_saved_conversation_history_exposes_history_search_withou
 
     names = {definition["name"] for definition in scoped.list_tool_definitions()}
 
-    assert names == {"request_tool_scope", "chat_history_search", "terminal_exec"}
+    assert names == {"request_tool_scope", "chat_history_search", "terminal_exec", "file_read", "archive_extract"}
 
 
 def test_prior_tool_scopes_do_not_force_scope_classifier_with_structured_context() -> None:
@@ -810,12 +815,11 @@ def test_prior_skill_scopes_do_not_load_full_skill_pack_prompt_context() -> None
 def test_structured_scope_decision_allows_requested_special_tool_families() -> None:
     client = _ScopeClient('{"web_action":"live_research","scheduler_action":"run","skill_pack_action":"reference","confidence":0.88}')
 
-    scoped = scoped_turn_tool_registry(
-        _registry(),
-        evidence=build_turn_tool_evidence(user_message="https://scope-decision.example.com/research", conversation_result=None),
-        model_client=client,
-        user_message="https://scope-decision.example.com/research",
-    )
+    registry = _registry()
+    evidence = build_turn_tool_evidence(user_message="https://scope-decision.example.com/research", conversation_result=None)
+    scoped = ScopedTurnToolRegistry(registry, evidence=evidence, tool_scope_decision=build_turn_tool_scope_decision(
+        model_client=client, user_message="https://scope-decision.example.com/research", evidence=evidence,
+        registry=registry, force_model_decision=True))
 
     names = {definition["name"] for definition in scoped.list_tool_definitions()}
     assert {"list_crons", "run_cron", "skill_pack_read", "browser_navigate"} <= names
@@ -835,15 +839,14 @@ def test_tool_scope_classifier_uses_short_timeout(monkeypatch) -> None:
     monkeypatch.setattr(turn_context_policy.runtime_cache, "set_json", lambda *args, **kwargs: None)
     client = _ScopeClient('{"web_action":"live_research","scheduler_action":"none","skill_pack_action":"none","confidence":0.88}')
 
-    scoped = scoped_turn_tool_registry(
-        _registry(),
-        evidence=build_turn_tool_evidence(
-            user_message="https://scope-timeout-contract.example.com",
-            conversation_result=None,
-        ),
-        model_client=client,
+    registry = _registry()
+    evidence = build_turn_tool_evidence(
         user_message="https://scope-timeout-contract.example.com",
+        conversation_result=None,
     )
+    scoped = ScopedTurnToolRegistry(registry, evidence=evidence, tool_scope_decision=build_turn_tool_scope_decision(
+        model_client=client, user_message="https://scope-timeout-contract.example.com", evidence=evidence,
+        registry=registry, force_model_decision=True))
 
     assert "browser_navigate" in {definition["name"] for definition in scoped.list_tool_definitions()}
     assert client.calls
@@ -1635,11 +1638,11 @@ def test_local_file_scope_cannot_promote_listing_target_into_artifact_delivery()
     assert result.status == "completed"
     assert result.output["artifact_extensions"] == []
     assert "file_search" in result.output["available_tools"]
-    assert "pdf_create" not in result.output["available_tools"]
+    assert "pdf_create" not in result.output["required_tool_names"]
     assert widened.turn_tool_scope_decision.requested_artifact_extensions == ()
     names = {definition["name"] for definition in widened.list_tool_definitions()}
     assert "file_search" in names
-    assert "pdf_create" not in names
+    assert "pdf_create" in names
 
 
 def test_internal_scope_request_uses_embedded_media_extension_as_artifact_contract() -> None:
@@ -1874,7 +1877,7 @@ def test_exact_web_artifact_scope_does_not_keep_image_collector_without_embedded
     assert "browser_image_collect" not in names
 
 
-def test_exact_visual_browser_tools_are_blocked_without_visual_artifact_contract() -> None:
+def test_named_visual_browser_tools_open_without_visual_artifact_contract() -> None:
     scoped = scoped_turn_tool_registry(
         _registry(),
         evidence=build_turn_tool_evidence(
@@ -1899,12 +1902,12 @@ def test_exact_visual_browser_tools_are_blocked_without_visual_artifact_contract
 
     assert result.status == "completed"
     assert "browser_navigate" in result.output["available_tools"]
-    assert "browser_screenshot" not in result.output["available_tools"]
-    assert "browser_image_collect" not in result.output["available_tools"]
+    assert "browser_screenshot" in result.output["available_tools"]
+    assert "browser_image_collect" in result.output["available_tools"]
     names = {definition["name"] for definition in widened.list_tool_definitions()}
     assert "browser_navigate" in names
-    assert "browser_screenshot" not in names
-    assert "browser_image_collect" not in names
+    assert "browser_screenshot" in names
+    assert "browser_image_collect" in names
 
 
 def test_web_media_spreadsheet_scope_includes_browser_extraction_companions() -> None:
@@ -2533,7 +2536,7 @@ def test_web_scope_with_prior_browser_context_keeps_screenshot_exact_only() -> N
     assert "browser_assert_page_state" in names
 
 
-def test_exact_web_scope_blocks_screenshot_without_png_artifact_contract() -> None:
+def test_named_screenshot_opens_without_png_artifact_contract() -> None:
     scoped = scoped_turn_tool_registry(
         _registry(),
         evidence=build_turn_tool_evidence(user_message="neutral", conversation_result=None),
@@ -2551,10 +2554,10 @@ def test_exact_web_scope_blocks_screenshot_without_png_artifact_contract() -> No
     )
 
     assert result.status == "completed"
-    assert "browser_screenshot" not in result.output["available_tools"]
+    assert "browser_screenshot" in result.output["available_tools"]
     assert "browser_assert_page_state" in result.output["available_tools"]
     names = {definition["name"] for definition in widened.list_tool_definitions()}
-    assert "browser_screenshot" not in names
+    assert "browser_screenshot" in names
     assert "browser_assert_page_state" in names
 
 
@@ -3497,7 +3500,7 @@ def test_numbered_source_selection_runs_tool_scope_classifier(monkeypatch) -> No
         force_model_decision=True,
     )
 
-    assert turn_tool_evidence_needs_model_scope_decision(evidence) is True
+    assert turn_tool_evidence_needs_model_scope_decision(evidence) is False
     assert client.calls
     prompt = client.calls[0]["messages"][0]["content"][0]["text"]
     assert '"numbered_option_selected": true' in prompt
@@ -4046,11 +4049,17 @@ def test_email_address_target_exposes_email_send_scope(monkeypatch) -> None:
         user_message=user_message,
     )
 
-    names = {definition["name"] for definition in scoped.list_tool_definitions()}
     assert evidence.has_email_address_target is True
-    assert scoped.turn_tool_scope_decision.connector_app_ids == ("google-mail",)
-    assert scoped.turn_tool_scope_decision.required_tool_names == ("email_send",)
-    assert "email_send" in names
+    # The address alone plans nothing. The main model selects mail and quotes the message for it.
+    assert not scoped.can_invoke_tool("email_send")
+    result, planned = scoped.apply_scope_request(ToolInvocation("mail", "request_tool_scope", "user:test", {
+        "capabilities": ["connector"], "tool_names": ["email_send"], "required_tool_names": ["email_send"],
+        "source_user_requested": True, "source_evidence": "recipient@example.com",
+        "connector_app_ids": ["google-mail"]}))
+    assert result.status == "completed"
+    assert planned.turn_tool_scope_decision.connector_app_ids == ("google-mail",)
+    assert planned.turn_tool_scope_decision.required_tool_names == ("email_send",)
+    assert planned.can_invoke_tool("email_send")
 
 
 def test_email_address_target_with_sentence_punctuation_exposes_email_send_scope(monkeypatch) -> None:
@@ -4084,11 +4093,17 @@ def test_email_address_target_with_sentence_punctuation_exposes_email_send_scope
         user_message=user_message,
     )
 
-    names = {definition["name"] for definition in scoped.list_tool_definitions()}
     assert evidence.has_email_address_target is True
-    assert scoped.turn_tool_scope_decision.connector_app_ids == ("google-mail",)
-    assert scoped.turn_tool_scope_decision.required_tool_names == ("email_send",)
-    assert "email_send" in names
+    # The address alone plans nothing. The main model selects mail and quotes the message for it.
+    assert not scoped.can_invoke_tool("email_send")
+    result, planned = scoped.apply_scope_request(ToolInvocation("mail", "request_tool_scope", "user:test", {
+        "capabilities": ["connector"], "tool_names": ["email_send"], "required_tool_names": ["email_send"],
+        "source_user_requested": True, "source_evidence": "recipient@example.com",
+        "connector_app_ids": ["google-mail"]}))
+    assert result.status == "completed"
+    assert planned.turn_tool_scope_decision.connector_app_ids == ("google-mail",)
+    assert planned.turn_tool_scope_decision.required_tool_names == ("email_send",)
+    assert planned.can_invoke_tool("email_send")
 
 
 def test_structured_email_target_requested_send_becomes_required(monkeypatch) -> None:
@@ -5253,7 +5268,7 @@ def test_source_image_replacement_retires_unavailable_intermediate_producer(monk
 
 
 @pytest.mark.parametrize('prompt',['設定してください','Configura la tarea','اضبط المهمة'])
-def test_scheduler_configuration_does_not_require_hidden_future_producers(prompt):
+def test_scheduler_configuration_does_not_require_future_producers(prompt):
     scoped=ScopedTurnToolRegistry(_registry(),
         evidence=build_turn_tool_evidence(user_message=prompt,conversation_result=None),
         tool_scope_decision=TurnToolScopeDecision(valid=True))
@@ -5265,8 +5280,29 @@ def test_scheduler_configuration_does_not_require_hidden_future_producers(prompt
     assert result.status=='completed'
     assert result.output['required_tool_names']==['create_cron']
     assert result.output['artifact_extensions']==[]
-    assert not {'file_write','pdf_create','browser_navigate'}.intersection(result.output['available_tools'])
+    # Named tools stay within reach, but the plan does not oblige anyone to use the job's tools now.
+    assert {'file_write','pdf_create','browser_navigate'}.issubset(result.output['available_tools'])
     assert widened.turn_tool_scope_decision.required_tool_names==('create_cron',)
+
+
+@pytest.mark.parametrize('goals, offered', [
+    ([{'id': 'r', 'kind': 'action', 'description': '提醒'}, {'id': 'w', 'kind': 'fact', 'description': '天气'}], True),
+    ([{'id': 'r', 'kind': 'action', 'description': '提醒'}, {'id': 'w', 'description': '天气'}], True),
+    ([{'id': 'r', 'kind': 'action', 'description': '每天报告天气'}], False),
+])
+def test_an_answer_asked_for_beside_a_reminder_gets_its_read_tools(goals, offered):
+    scoped = ScopedTurnToolRegistry(_registry(), evidence=TurnToolEvidence(), tool_scope_decision=TurnToolScopeDecision(valid=True))
+    result, widened = scoped.apply_scope_request(ToolInvocation('both', 'request_tool_scope', 'member', {
+        'capabilities': ['scheduler_mutate', 'weather', 'web'], 'scheduler_action': 'mutate', 'required_outcomes': goals,
+        'tool_names': ['set_reminder', 'weather_forecast', 'browser_navigate', 'file_write'],
+        'required_tool_names': ['set_reminder', 'weather_forecast']}))
+    assert result.status == 'completed', result
+    assert set(result.output['required_tool_names']) == {'set_reminder', *(['weather_forecast'] if offered else [])}
+    assert widened.can_invoke_tool('set_reminder') and widened.can_invoke_tool('weather_forecast')
+    # The read tool can also be asked for in a later step of the same request.
+    later, last = widened.apply_scope_request(ToolInvocation('later', 'request_tool_scope', 'member', {
+        'capabilities': ['weather'], 'tool_names': ['weather_forecast'], 'required_tool_names': ['weather_forecast']}))
+    assert later.status == 'completed' and last.can_invoke_tool('weather_forecast')
 
 
 @pytest.mark.parametrize('extensions', [[], ['.csv']])
@@ -5328,3 +5364,22 @@ def test_supplied_only_survives_scope_amendments(capabilities):
         assert not scoped.can_invoke_tool("web_search")
         assert "web_search" not in scoped.turn_tool_scope_decision.requested_tool_names
         assert "web_search" not in scoped.turn_tool_scope_decision.required_tool_names
+
+
+@pytest.mark.parametrize("message", [
+    "Make it about a train instead.", "¿Nos vemos el Monday?", "Was passt in die Box?", "Der Front-Text ist zu lang, front bitte kurz.",
+])
+def test_an_ordinary_word_that_is_also_an_app_name_does_not_wake_the_scope_classifier(monkeypatch, message) -> None:
+    from nullion.connector_prompt_context import mentioned_connector_app_ids
+
+    providers = ({"active_app_ids": ("make", "monday", "box", "front", "example-drive"),
+                  "app_inventory_kind": "supported_catalogue"},)
+    monkeypatch.setattr(
+        turn_context_policy, "cached_active_connector_app_id_providers", lambda *args, **kwargs: providers)
+    evidence = build_turn_tool_evidence(user_message=message, conversation_result=None)
+
+    assert turn_tool_scope_decision_may_apply(evidence, user_message=message) is False
+    assert mentioned_connector_app_ids(message, providers) == ()
+    # A caller with other evidence for the app still finds it by its plain name.
+    assert len(mentioned_connector_app_ids(message, providers, single_words=True)) == 1
+    assert mentioned_connector_app_ids(message + " example-drive", providers) == ("example-drive",)

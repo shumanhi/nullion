@@ -118,10 +118,11 @@ def _recent_event_payloads(
     params.append(row_limit)
     with sqlite3.connect(str(runtime_db)) as connection:
         rows = connection.execute(query, params).fetchall()
+    from nullion.chat_row_encryption import decrypt_chat_row
     payloads: list[dict[str, Any]] = []
     for (raw_payload,) in rows:
         try:
-            payload = json.loads(raw_payload)
+            payload = json.loads(decrypt_chat_row(runtime_db, raw_payload))
         except (TypeError, json.JSONDecodeError):
             continue
         normalized = _normalize_event_payload(payload)

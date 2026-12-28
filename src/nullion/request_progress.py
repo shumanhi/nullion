@@ -13,6 +13,8 @@ from nullion.chat_streaming import LatestTextUpdateQueue
 
 logger = logging.getLogger(__name__)
 PROGRESS_KIND = 'request_progress'
+# Long enough to read that the change took over. Then only the notice of the changed request is left.
+STOPPED_STATUS_SECONDS = 6
 OPERATION_KIND = 'operation_progress'
 _PROGRESS_PHASE_IDS = frozenset({'prepare', 'source', 'operation', 'phase-check-task-state',
     'phase-load-memory', 'phase-check-attachments', 'phase-select-tools', 'phase-build-context',
@@ -262,6 +264,16 @@ class RequestProgress:
                 'status': 'running', 'text': text, 'completion_scope': 'operation', 'phase_id':self.phase_id})
 
 
+def replaced_request_status(message):
+    """The last progress text of a request that the person changed while it was running."""
+    from nullion.chat_text import UserMessage, render_user_message
+
+    words = ' '.join(message.split())
+    words = words if len(words) <= 80 else words[:79].rstrip() + '…'
+    return render_user_message(UserMessage(kind='update', summary='Stopped. ' + (
+        f'Now working on your change: “{words}”' if words else 'Now working on your new message.')))
+
+
 def approval_resume_progress(activity_callback, registry):
     """Use the same native phase and tool facts as a regular chat turn."""
     if activity_callback is None:
@@ -288,16 +300,17 @@ class RequestProgressDelivery:
     """One editable notice; coalesced, delayed for fast turns, never final output.
 
     A failed status transport cannot block execution/final delivery or cause a
-    second speculative send. Closing stops updates and removes the notice.
+    second speculative send. Closing stops updates and removes the notice. If the
+    person changed the request, the notice says so at once and goes a moment later.
     """
-    def __init__(self, *, loop, send, edit, remove, delay=2.5, interval=1.5, can_publish=None,
+    def __init__(self, *, loop, send, edit, remove, delay=2.5, interval=1.5, publication_gate=None,
                  on_published=None):
         self.send, self.edit, self.remove = send, edit, remove
         self.handle = None
         self.published_text = None
         self.closed = threading.Event()
         self.loop = loop
-        self.can_publish = can_publish
+        self.can_publish = publication_gate.can_publish if publication_gate is not None else None
         self.on_published = on_published
         self.phases = {}
         self.phase_lock = threading.Lock()
@@ -306,6 +319,14 @@ class RequestProgressDelivery:
         self.queue = LatestTextUpdateQueue(loop, self._publish, interval=interval, initial_delay=delay)
         self.cleanup = None
         self.drain_task = None
+        self.stopped_status = ''
+        if publication_gate is not None:
+            publication_gate.when_stopped(self._stopped)
+
+    def _stopped(self, status):
+        self.stopped_status = status
+        self.closed.set()
+        self.loop.create_task(self.finish())
 
     def emit(self, event):
         if event.get('status_kind') == PROGRESS_KIND and event.get('status') == 'done':
@@ -402,6 +423,12 @@ class RequestProgressDelivery:
                 except Exception:
                     logger.debug('Progress queue drain failed', exc_info=True)
                 if self.handle is not None:
+                    if self.stopped_status:
+                        try:
+                            await self.edit(self.handle, self.stopped_status)
+                            await asyncio.sleep(STOPPED_STATUS_SECONDS)
+                        except Exception:
+                            logger.debug('Stopped status could not be shown', exc_info=True)
                     try:
                         await self.remove(self.handle)
                     except Exception:

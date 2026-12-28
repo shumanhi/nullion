@@ -7,7 +7,8 @@ from nullion.sqlite_connections import sqlite_connection
 
 from contextlib import closing, contextmanager
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
+from itertools import count
 import json
 import logging
 import os
@@ -32,8 +33,12 @@ from portalocker.exceptions import AlreadyLocked
 from nullion.approvals import ApprovalRequest, ApprovalStatus, BoundaryPermit, PermissionGrant
 from nullion.audit import AuditRecord
 from nullion.builder import BuilderDecisionType, BuilderProposal, BuilderProposalRecord
+from nullion.chat_row_encryption import (
+    UnreadableChatRow, decrypt_chat_row, encrypted_chat_sample, readable_or_stored, same_chat_row,
+)
 from nullion.conversation_runtime import ConversationBranchStatus, ConversationTurnDisposition
 from nullion.events import Event
+from nullion.saved_history import loaded_rows, saved_events, stays_on_disk
 from nullion.intent import IntentCapsule, IntentState
 from nullion.mini_agent_runs import MiniAgentRun, MiniAgentRunStatus
 from nullion.memory import UserMemoryEntry, UserMemoryKind, memory_has_expired
@@ -50,14 +55,14 @@ from nullion.progress import ProgressState, ProgressUpdate
 from nullion.reminders import ReminderRecord
 from nullion.suspended_turns import SuspendedTurn
 from nullion.runtime_database_backup import backup_path_for as _backup_path_for
-from nullion.runtime_database_backup import rotate_runtime_backups as _rotate_runtime_store_backups
+from nullion.runtime_database_backup import keep_database_private, rotate_runtime_backups as _rotate_runtime_store_backups
 from nullion.runtime_store import ConversationBranch, ConversationTurn, RuntimeStore
 from nullion.scheduler import ScheduleKind, ScheduledTask
-from nullion.secure_storage import database_key_storage, load_or_create_fernet_key
+from nullion.secure_storage import KeyStorageError, database_key_storage, load_or_create_fernet_key
 from nullion.sentinel_escalations import EscalationStatus, SentinelEscalationArtifact
 from nullion.signals import SignalRoute, SignalTarget
 from nullion.skill_planner import SkillExecutionPlan
-from nullion.skills import BrowserSkillSource, SkillRecord, SkillRevision, SkillWorkflowSignal
+from nullion.skills import BrowserSkillSource, SiteStep, SkillRecord, SkillRevision, SkillWorkflowSignal
 from nullion.task_frames import (
     TaskFrame,
     TaskFrameExecutionContract,
@@ -86,11 +91,38 @@ logger = logging.getLogger(__name__)
 CheckpointFileSignature = tuple[int, int, bytes]
 
 
+_HEADER_FILES: dict[str, int] = {}
+_HEADER_FILES_LOCK = threading.Lock()
+_HEADER_FILES_KEPT = 32
+
+
+def _read_database_header(path: Path) -> tuple[os.stat_result, bytes]:
+    """Read the start of a database without closing it again.
+
+    On POSIX, closing any descriptor of a file drops all locks this process has on it. SQLite would lose
+    the lock of a write that is still running in another thread, and a second process could write into it.
+    """
+    if os.name != "posix":
+        with path.open("rb", buffering=0) as database:
+            return os.fstat(database.fileno()), database.read(28)
+    name = str(path)
+    with _HEADER_FILES_LOCK:
+        current = os.stat(path)
+        descriptor = _HEADER_FILES.pop(name, None)
+        if descriptor is not None and not os.path.samestat(os.fstat(descriptor), current):
+            os.close(descriptor)  # The file was replaced, so nobody relies on locks on the old one.
+            descriptor = None
+        if descriptor is None:
+            descriptor = os.open(path, os.O_RDONLY)
+        _HEADER_FILES[name] = descriptor
+        if len(_HEADER_FILES) > _HEADER_FILES_KEPT:  # A service has one database; only test runs have many.
+            os.close(_HEADER_FILES.pop(next(iter(_HEADER_FILES))))
+        return os.fstat(descriptor), os.pread(descriptor, 28, 0)
+
+
 def runtime_checkpoint_file_signature(path: Path) -> CheckpointFileSignature | None:
     try:
-        with path.open("rb", buffering=0) as checkpoint:
-            stat = os.fstat(checkpoint.fileno())
-            header = checkpoint.read(28)
+        stat, header = _read_database_header(path)
     except FileNotFoundError:
         return None
     # SQLite rollback-journal commits increment this counter even when an
@@ -335,7 +367,91 @@ def _builder_proposal_merge_value(
     return current
 
 
-def _merge_previous_checkpoint_records(store: RuntimeStore, previous: RuntimeStore) -> None:
+def _doctor_action_merge_value(current: dict[str, object], previous: dict[str, object]) -> dict[str, object]:
+    """A closed finding never opens again, and a notice that was sent stays sent."""
+    from nullion.doctor_notices import CLOSED_STATUSES
+
+    def rank(action):
+        return str(action.get("status")) in CLOSED_STATUSES, str(action.get("updated_at") or "")
+
+    winner, other = (previous, current) if rank(previous) > rank(current) else (current, previous)
+    if other.get("announced_at") and not winner.get("announced_at"):
+        return {**winner, "announced_at": other["announced_at"]}
+    return winner
+
+
+def _merge_doctor_actions(store: RuntimeStore, previous: RuntimeStore, known: frozenset[str]) -> None:
+    from nullion.doctor_notices import CLOSED_STATUSES
+
+    def closed(action):
+        return str(action.get("status")) in CLOSED_STATUSES
+
+    saved = {str(action["action_id"]): action for action in previous.doctor_actions}
+    taken = set(saved) | {str(action["action_id"]) for action in store.doctor_actions}
+    merged = []
+    for action in store.doctor_actions:
+        action_id = str(action["action_id"])
+        other = saved.get(action_id)
+        if other is not None and closed(action) != closed(other) and action.get("created_at") != other.get("created_at"):
+            # An id comes from the content, so two processes can give it to two findings.
+            if action_id in store._removed_doctor_actions:
+                saved.pop(action_id)
+                merged.append(action)
+            elif action_id not in known:
+                number = next(n for n in count(2) if f"{action_id}-{n}" not in taken)
+                taken.add(f"{action_id}-{number}")
+                merged.append({**action, "action_id": f"{action_id}-{number}"})
+            # A known one was replaced by another process. The saved finding is added below.
+        elif other is not None:
+            merged.append(_doctor_action_merge_value(action, saved.pop(action_id)))
+        elif action_id not in known:
+            merged.append(action)
+    merged.extend(action for action_id, action in saved.items() if action_id not in store._removed_doctor_actions)
+    store.doctor_actions[:] = merged
+
+
+def _known_doctor_actions(store: RuntimeStore, target: Path) -> frozenset[str]:
+    path, known = store._saved_doctor_actions or (None, frozenset())
+    return known if path == str(target.resolve()) else frozenset()
+
+
+def _remember_doctor_actions(store: RuntimeStore, target: Path, action_ids) -> None:
+    store._saved_doctor_actions = (str(target.resolve()), frozenset(map(str, action_ids)))
+
+
+def list_saved_doctor_actions(path: str | Path) -> list[dict[str, object]]:
+    """Read the findings of every process, not only those this one has loaded."""
+    with sqlite_connection(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2) as conn:
+        return [json.loads(payload) for (payload,) in conn.execute(
+            "SELECT payload FROM doctor_actions WHERE collection=?", ("doctor_actions",))]
+
+
+def doctor_notices_since(path: str | Path, started_at: str) -> str:
+    """When this database first got Doctor notices. Findings from before that were told the old way."""
+    key = "doctor_notices_since"
+    with sqlite_connection(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2) as conn:
+        row = conn.execute("SELECT value FROM runtime_meta WHERE key=?", (key,)).fetchone()
+    if row is not None:
+        return str(row[0])
+    with _scoped_runtime_write(Path(path).expanduser().resolve()) as (conn, _initializing):
+        conn.execute("INSERT OR IGNORE INTO runtime_meta (key,value) VALUES (?,?)", (key, started_at))
+        return str(conn.execute("SELECT value FROM runtime_meta WHERE key=?", (key,)).fetchone()[0])
+
+
+def mark_doctor_action_announced(path: str | Path, action_id: str, announced_at: str) -> None:
+    """Note on one saved finding that its notice was sent, without touching anything else."""
+    with _scoped_runtime_write(Path(path).expanduser().resolve()) as (conn, _initializing):
+        row = conn.execute("SELECT payload FROM doctor_actions WHERE collection=? AND item_key=?",
+                           ("doctor_actions", action_id)).fetchone()
+        if row is not None:
+            payload = json.dumps({**json.loads(row[0]), "announced_at": announced_at}, sort_keys=True)
+            conn.execute("UPDATE doctor_actions SET payload=? WHERE collection=? AND item_key=?",
+                         (payload, "doctor_actions", action_id))
+
+
+def _merge_previous_checkpoint_records(store: RuntimeStore, previous: RuntimeStore, path: Path) -> None:
+    from nullion.approval_resume import request_is_over, resume_claim_saved
+
     # Memory is shared by running chat surfaces. Preserve committed updates and
     # deletions while overlaying only this process's actual pending mutations.
     pending_memory = {identity: store.get_user_memory_entry(identity)
@@ -374,7 +490,8 @@ def _merge_previous_checkpoint_records(store: RuntimeStore, previous: RuntimeSto
             if key not in current:
                 if attr == "suspended_turns":
                     approval = store.approval_requests.get(key)
-                    if approval is not None and approval.status is not ApprovalStatus.PENDING:
+                    if key in store.suspended_turns_ended or (
+                            approval is not None and approval.status is not ApprovalStatus.PENDING):
                         continue
                 current[key] = value
             elif attr == "suspended_turns":
@@ -384,17 +501,26 @@ def _merge_previous_checkpoint_records(store: RuntimeStore, previous: RuntimeSto
             elif attr in {"permission_grants", "boundary_permits", "boundary_policy_rules"}:
                 current[key] = _revocable_record_merge_value(current[key], value)
     for approval in previous.approval_requests.values():
-        if (approval.status is ApprovalStatus.PENDING
-                or not isinstance((approval.context or {}).get("research_budget"), dict)
-                or store.get_suspended_turn(approval.approval_id) is None):
+        held = store.get_suspended_turn(approval.approval_id)
+        if approval.status is ApprovalStatus.PENDING or held is None:
             continue
-        # The committed research decision also owns the exact multiplier or
-        # removal of its continuation. A stale pending snapshot owns neither.
         saved = previous.get_suspended_turn(approval.approval_id)
-        if approval.status is ApprovalStatus.APPROVED and saved is not None:
+        if saved is None:
+            # A missing row alone can also mean that the request is not saved yet. Only a No or
+            # a claimed run proves that another process has finished with it.
+            if approval.approval_id not in store.approval_resumes_running and (
+                    approval.status is ApprovalStatus.DENIED and not held.delegated_group
+                    or approval.status is ApprovalStatus.APPROVED
+                    and resume_claim_saved(store, path, approval.approval_id)):
+                store.remove_suspended_turn(approval.approval_id)
+        elif (approval.status is ApprovalStatus.APPROVED
+                and isinstance((approval.context or {}).get("research_budget"), dict)):
+            # The committed research decision also owns the exact multiplier.
             store.add_suspended_turn(saved)
-        else:
-            store.remove_suspended_turn(approval.approval_id)
+    for held in store.list_suspended_turns():
+        # Doctor removed it. An old copy here must not bring it back.
+        if previous.get_suspended_turn(held.approval_id) is None and request_is_over(store, held):
+            store.remove_suspended_turn(held.approval_id)
     for key, previous_run in getattr(previous, "mini_agent_runs", {}).items():
         current_run = store.mini_agent_runs.get(key)
         if current_run is None:
@@ -408,13 +534,6 @@ def _merge_previous_checkpoint_records(store: RuntimeStore, previous: RuntimeSto
     for attr in ("events", "audit_records", "doctor_signals", "doctor_recommendations"):
         _merge_list_records(getattr(store, attr), getattr(previous, attr))
     store.index_saved_conversation_events(_merge_list_records(store.conversation_events, previous.conversation_events))
-    saved_pauses = {action["action_id"]: action for action in previous.doctor_actions
-                    if action["recommendation_code"] == "research_budget_paused"}
-    for index, action in enumerate(store.doctor_actions):
-        saved = saved_pauses.pop(action["action_id"], None)
-        if saved and str(saved["updated_at"]) > str(action["updated_at"]):
-            store.doctor_actions[index] = saved
-    store.doctor_actions.extend(saved_pauses.values())
     for key, previous_proposal in getattr(previous, "builder_proposals", {}).items():
         current_proposal = store.builder_proposals.get(key)
         if current_proposal is None:
@@ -574,14 +693,34 @@ def _runtime_memory_key_path(db_path: Path) -> Path:
 
 
 
-def _runtime_memory_cipher_for(db_path: Path) -> Fernet:
-    key = load_or_create_fernet_key(
-        _runtime_memory_key_path(db_path),
+def saved_memory_key(db_path: Path) -> dict[str, object]:
+    """Where the key of the saved memory is, for secure_storage."""
+    return dict(
+        local_key_path=_runtime_memory_key_path(db_path),
         storage=database_key_storage(db_path, DEFAULT_NULLION_HOME),
         keychain_service=MEMORY_KEYCHAIN_SERVICE,
         keychain_account=MEMORY_KEYCHAIN_ACCOUNT,
+        encrypted_sample=lambda: _encrypted_memory_sample(db_path),
     )
-    return Fernet(key)
+
+
+def _runtime_memory_cipher_for(db_path: Path) -> Fernet:
+    return Fernet(load_or_create_fernet_key(**saved_memory_key(db_path)))
+
+
+def _encrypted_memory_sample(db_path: Path) -> str | None:
+    """One saved row that only the existing key opens. Rows set aside earlier can have a lost key."""
+    if not db_path.exists():
+        return None
+    with sqlite_connection(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as conn:
+        tables = {name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "memory" not in tables:
+            return None
+        row = conn.execute("SELECT payload FROM memory WHERE payload LIKE ? ORDER BY rowid DESC LIMIT 1",
+                           (_ENCRYPTED_RUNTIME_MEMORY_PREFIX + "%",)).fetchone()
+        if row:
+            return row[0].removeprefix(_ENCRYPTED_RUNTIME_MEMORY_PREFIX)
+        return encrypted_chat_sample(conn)
 
 
 def _encode_sqlite_runtime_payload(
@@ -962,6 +1101,14 @@ def _serialize_suspended_turn(suspended_turn: SuspendedTurn) -> dict[str, object
     }
 
 
+def _saved_suspended_turn(path: Path, row: tuple[str] | None) -> SuspendedTurn | None:
+    """Read one row of a transaction. A row that the key does not open can't be continued."""
+    try:
+        return _deserialize_suspended_turn(json.loads(decrypt_chat_row(path, row[0]))) if row else None
+    except UnreadableChatRow:
+        return None
+
+
 def _deserialize_suspended_turn(payload: dict[str, object]) -> SuspendedTurn:
     return SuspendedTurn(
         approval_id=str(payload["approval_id"]),
@@ -1316,14 +1463,30 @@ def _deserialize_mission(payload: dict[str, object]) -> MissionRecord:
 
 
 def _deserialize_browser_skill_source(value: object) -> BrowserSkillSource | None:
-    if isinstance(value, dict) and isinstance(value.get("owner"), str) and isinstance(value.get("start_url"), str):
-        return BrowserSkillSource(owner=value["owner"], start_url=value["start_url"])
-    return None
+    if not (isinstance(value, dict) and isinstance(value.get("owner"), str) and isinstance(value.get("start_url"), str)):
+        return None
+    return BrowserSkillSource(
+        owner=value["owner"],
+        start_url=value["start_url"],
+        result_path=str(value.get("result_path") or ""),
+        # Only the known fields, so a record of a newer version still loads.
+        steps=tuple(SiteStep(*(str(step.get(name) or "") for name in ("kind", "name", "method", "leads_to")))
+                    for step in value.get("steps") or () if isinstance(step, dict)),
+        obstacles=tuple(value.get("obstacles") or ()),
+        last_worked_at=_parse_dt(value.get("last_worked_at")),
+        last_failed_at=_parse_dt(value.get("last_failed_at")),
+        failures=int(value.get("failures") or 0),
+    )
+
+
+def _serialize_browser_skill_source(source: BrowserSkillSource) -> dict[str, object]:
+    return {**asdict(source), "steps": [asdict(step) for step in source.steps], "obstacles": list(source.obstacles),
+            "last_worked_at": _dt(source.last_worked_at), "last_failed_at": _dt(source.last_failed_at)}
 
 
 def _serialize_builder_proposal(proposal: BuilderProposal) -> dict[str, object]:
     return {
-        **({"browser_source": {"owner": proposal.browser_source.owner, "start_url": proposal.browser_source.start_url}}
+        **({"browser_source": _serialize_browser_skill_source(proposal.browser_source)}
            if proposal.browser_source else {}),
         "decision_type": proposal.decision_type.value,
         "title": proposal.title,
@@ -1448,7 +1611,7 @@ def _deserialize_skill_workflow_signal(payload: dict[str, object]) -> SkillWorkf
 
 def _serialize_skill(skill: SkillRecord) -> dict[str, object]:
     return {
-        **({"browser_source": {"owner": skill.browser_source.owner, "start_url": skill.browser_source.start_url}}
+        **({"browser_source": _serialize_browser_skill_source(skill.browser_source)}
            if skill.browser_source else {}),
         "skill_id": skill.skill_id,
         "title": skill.title,
@@ -2246,6 +2409,43 @@ def restore_sqlite_auxiliary_rows_from_candidates(
     return restored
 
 
+def _restore_unloaded_history(sources: Iterable[Path], target: Path) -> int:
+    """Bring back the history that was never in memory, after a damaged database was written anew.
+
+    The damaged file comes first, as far as it can be read, and the newest readable backup adds what is missing.
+    """
+    restored = 0
+    for source in dict.fromkeys(Path(source).resolve() for source in sources):
+        complete = True
+        try:
+            with sqlite_connection(source.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=10) as old, \
+                    sqlite_connection(str(target), timeout=10) as conn:
+                for collection in _SQLITE_HISTORY_COLLECTIONS:
+                    table = _SQLITE_RUNTIME_TABLES[collection]
+                    condition, values = loaded_rows(collection)
+                    rows = old.execute(f"SELECT collection, item_key, payload, updated_at FROM {table} NOT INDEXED "
+                                       "WHERE collection = ?", (collection,))
+                    while True:
+                        try:
+                            row = rows.fetchone()
+                        except sqlite3.DatabaseError:
+                            complete = False
+                            break
+                        if row is None:
+                            break
+                        if conn.execute(f"SELECT 1 FROM (SELECT ? AS payload) WHERE json_valid(payload) AND NOT ({condition})",
+                                        (row[2], *values)).fetchone():
+                            restored += conn.execute(
+                                f"INSERT OR IGNORE INTO {table} (collection, item_key, payload, updated_at) VALUES (?, ?, ?, ?)",
+                                tuple(row)).rowcount
+        except sqlite3.Error as exc:
+            logger.warning("Could not read saved history from %s: %s", source, exc)
+            continue
+        if complete:
+            break
+    return restored
+
+
 def restore_sqlite_auxiliary_rows(source: str | Path, target: str | Path) -> int:
     """Restore sidecar runtime rows that are not serialized in RuntimeStore."""
 
@@ -2310,7 +2510,7 @@ def _sqlite_collection_item_key(collection: str, index: int, item: object) -> st
                 if isinstance(event_type, str) and event_type:
                     return f"{created_at}:{event_type}:{digest}"
                 return f"{created_at}:{digest}"
-            return f"{index:012d}"
+            return _undated_key(item)
         for key in (
             "approval_id",
             "grant_id",
@@ -2335,7 +2535,18 @@ def _sqlite_collection_item_key(collection: str, index: int, item: object) -> st
             value = item.get(key)
             if isinstance(value, str) and value:
                 return value
+    if collection in _SQLITE_HISTORY_COLLECTIONS:
+        return _undated_key(item)
     return f"{index:012d}"
+
+
+def _undated_key(item: object) -> str:
+    """The key of a history row without an id or a date.
+
+    Its position is no key: a start does not load every row, so the same position can belong to an old one.
+    """
+    payload = json.dumps(item, sort_keys=True, default=str, separators=(",", ":"))
+    return "undated:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _validate_sqlite_runtime_row(collection: str, decoded: dict[str, object]) -> None:
@@ -2415,7 +2626,7 @@ _HISTORY_RECHECK_ROWS = 256
 
 
 class SavedHistory(NamedTuple):
-    """One history list as the last commit left it, in memory and in the database.
+    """One history list as the last commit left it, in memory and in the database, which can hold more rows.
 
     The database side proves that nobody removed, replaced or renumbered the saved rows.
     Any difference sends the save back to the full comparison.
@@ -2456,9 +2667,6 @@ def _encode_history_tail(target: Path, store: RuntimeStore, collection: str, sta
             for index, item in enumerate(items[start:end], start):
                 row = serialize(item)
                 key = _sqlite_collection_item_key(collection, index, row)
-                if key == f"{index:012d}":
-                    # A key made from the position is not stable. Compare everything.
-                    raise _HistoryChanged(collection)
                 rows[key] = _encode_sqlite_runtime_payload(collection, target, row)
             return end, rows
         except RuntimeError:
@@ -2476,6 +2684,22 @@ def _measure_history(conn: sqlite3.Connection, collection: str, position: int, l
     return SavedHistory(position, last_item, count, rowid, tuple(row) if row else None)
 
 
+def _saved_history_rows(conn, collection, rows) -> dict[str, str]:
+    """What the database holds of these rows, by key. Everything else in the list is none of this save's business."""
+    table, saved, keys = _SQLITE_RUNTIME_TABLES[collection], {}, list(rows)
+    for start in range(0, len(keys), 500):
+        batch = keys[start:start + 500]
+        saved.update((str(key), str(payload)) for key, payload in conn.execute(
+            f"SELECT item_key, payload FROM {table} WHERE collection = ? AND item_key IN ({','.join('?' * len(batch))})",
+            (collection, *batch)))
+    for key in keys:
+        # Earlier versions saved such a row under its position. It is not written a second time.
+        if key.startswith("undated:") and key not in saved and conn.execute(
+                f"SELECT 1 FROM {table} WHERE collection = ? AND payload = ?", (collection, rows[key])).fetchone():
+            saved[key] = rows[key]
+    return saved
+
+
 def _write_new_history(conn, target, collection, mark, rows, now) -> list[dict[str, object]]:
     """Write the new rows of one list. Return those that another process saved since the last commit."""
     table = _SQLITE_RUNTIME_TABLES[collection]
@@ -2489,22 +2713,18 @@ def _write_new_history(conn, target, collection, mark, rows, now) -> list[dict[s
                                  (collection, mark.last_rowid)):
         if key not in rows:
             try:
-                decoded = _decode_sqlite_runtime_payload(collection, target, raw)
+                decoded = _decode_sqlite_runtime_payload(collection, target, decrypt_chat_row(target, raw))
                 _validate_sqlite_runtime_row(collection, decoded)
             except Exception:
                 logger.warning("Unreadable %s row left in place (item_key=%s)", collection, key, exc_info=True)
             else:
-                others.append(decoded)
-    keys = list(rows)
-    saved = {}
-    for start in range(0, len(keys), 500):
-        batch = keys[start:start + 500]
-        saved.update(conn.execute(
-            f"SELECT item_key, payload FROM {table} WHERE collection = ? AND item_key IN ({','.join('?' * len(batch))})",
-            (collection, *batch)))
+                if not stays_on_disk(collection, decoded):
+                    others.append(decoded)
+    saved = _saved_history_rows(conn, collection, rows)
     conn.executemany(
         f"INSERT OR REPLACE INTO {table} (collection,item_key,payload,updated_at) VALUES (?,?,?,?)",
-        [(collection, key, raw, now) for key, raw in rows.items() if saved.get(key) != raw])
+        [(collection, key, raw, now)
+         for key, raw in rows.items() if not same_chat_row(target, saved.get(key), raw)])
     return others
 
 
@@ -2573,7 +2793,8 @@ def _commit_runtime_store_sqlite(
                 previous_store.environment_facts.clear()
                 for entry in verified_memory:
                     previous_store._user_memory_collection_for_kind(entry.kind)[entry.entry_id] = entry
-            _merge_previous_checkpoint_records(store, previous_store)
+            _merge_previous_checkpoint_records(store, previous_store, target)
+            _merge_doctor_actions(store, previous_store, _known_doctor_actions(store, target))
             merged_previous = True
         except Exception:
             merge_failed = True
@@ -2608,6 +2829,7 @@ def _commit_runtime_store_sqlite(
             encoded_collections.append((table_name, collection, encoded_rows))
     sqlite_write_started_at = perf_counter()
     with sqlite_connection(str(target), timeout=10) as conn:
+        keep_database_private(target)
         # Backups remain self-contained SQLite files.
         conn.execute("PRAGMA journal_mode=DELETE")
         conn.execute("PRAGMA foreign_keys=ON")
@@ -2624,9 +2846,11 @@ def _commit_runtime_store_sqlite(
 
         # Read the long lists before taking the write lock, and again only if somebody wrote meanwhile.
         version = conn.execute("PRAGMA data_version").fetchone()[0]
-        scanned = {} if incremental else {name: saved_rows(_SQLITE_RUNTIME_TABLES[name], name)
-                                          for name in _SQLITE_HISTORY_COLLECTIONS}
+        history = {name: rows for _, name, rows in encoded_collections if name in _SQLITE_HISTORY_COLLECTIONS}
+        scanned = {name: _saved_history_rows(conn, name, rows) for name, rows in history.items()}
+        waiting_started_at = perf_counter()
         conn.execute("BEGIN IMMEDIATE")
+        lock_wait_ms = (perf_counter() - waiting_started_at) * 1000
         if conn.execute("PRAGMA data_version").fetchone()[0] != version:
             scanned.clear()
         others = {name: _write_new_history(conn, target, name, marks[name], rows, now)
@@ -2639,23 +2863,26 @@ def _commit_runtime_store_sqlite(
         for table_name, collection, encoded_rows in encoded_collections:
             existing_rows = scanned.pop(collection, None)
             if existing_rows is None:
-                existing_rows = saved_rows(table_name, collection)
+                existing_rows = (_saved_history_rows(conn, collection, encoded_rows) if collection in history
+                                 else saved_rows(table_name, collection))
             # After a failed merge, a missing row can belong to another process.
             stale_keys = (set() if merge_failed or collection in _SQLITE_APPEND_ONLY_COLLECTIONS
                           else set(existing_rows) - set(encoded_rows))
             changed_rows = []
             for item_key, row_payload in encoded_rows.items():
                 previous = existing_rows.get(item_key)
-                if previous == row_payload:
+                if same_chat_row(target, previous, row_payload):
                     continue
+                if previous is not None and merged_previous and collection == "audit_records":
+                    continue  # Another process revised it. The merge doesn't load it, so memory still holds the old version.
                 if previous is not None and collection in _CONVERSATION_STATE_COLLECTIONS:
                     try:
                         row_payload = _merge_conversation_checkpoint_row(
-                            conn, store, target, collection, row_payload, previous,
+                            conn, store, target, collection, row_payload, readable_or_stored(target, previous),
                         )
                     except (TypeError, ValueError, KeyError):
                         logger.debug("Could not reconcile existing %s row", collection, exc_info=True)
-                if row_payload != previous:
+                if not same_chat_row(target, previous, row_payload):
                     changed_rows.append((collection, item_key, row_payload, now))
             if collection in {"scheduled_tasks", "reminders"}:
                 # The current DB pair owns native reminder state, including
@@ -2680,11 +2907,15 @@ def _commit_runtime_store_sqlite(
             items = getattr(store, name)
             if position <= len(items):
                 measured[name] = _measure_history(conn, name, position, items[position - 1] if position else None)
+        commit_started_at = perf_counter()
+    # The commit waits until no other process is reading.
+    commit_ms = (perf_counter() - commit_started_at) * 1000
     _add_history_from_others(store, others)
     # Only a finished commit moves the marks. After a failed one the same rows are written again.
     store._saved_history = ((str(target.resolve()), measured)
                             if len(measured) == len(_SQLITE_HISTORY_COLLECTIONS) else None)
     store._merge_owed = merge_failed
+    _remember_doctor_actions(store, target, (row["action_id"] for row in payload.get("doctor_actions", ())))
     sqlite_write_ms = (perf_counter() - sqlite_write_started_at) * 1000
     record_count = sum(
         len(rows) if isinstance(rows, list) else 0
@@ -2696,12 +2927,14 @@ def _commit_runtime_store_sqlite(
     total_ms = (perf_counter() - started_at) * 1000
     if total_ms >= RUNTIME_CHECKPOINT_SLOW_MS:
         logger.warning(
-            "runtime checkpoint phase timing path=%s total_ms=%.1f merge_ms=%.1f payload_ms=%.1f sqlite_write_ms=%.1f records=%s merge_existing=%s incremental=%s",
+            "runtime checkpoint phase timing path=%s total_ms=%.1f merge_ms=%.1f payload_ms=%.1f sqlite_write_ms=%.1f lock_wait_ms=%.1f commit_ms=%.1f records=%s merge_existing=%s incremental=%s",
             target.name,
             total_ms,
             merge_ms,
             payload_ms,
             sqlite_write_ms,
+            lock_wait_ms,
+            commit_ms,
             record_count,
             merge_existing,
             incremental,
@@ -2709,7 +2942,7 @@ def _commit_runtime_store_sqlite(
     return target
 
 
-def _conversation_checkpoint_state_rows(store, conversation_id, conn, receipt_turn_ids=()):
+def _conversation_checkpoint_state_rows(store, conversation_id, conn, path, receipt_turn_ids=()):
     """Snapshot one current thread without scanning unrelated runtime history."""
     def persisted(collection, identity):
         table = _SQLITE_RUNTIME_TABLES[collection]
@@ -2719,7 +2952,7 @@ def _conversation_checkpoint_state_rows(store, conversation_id, conn, receipt_tu
             row = conn.execute(f"SELECT payload FROM {table} WHERE collection=? "
                 "AND json_extract(payload, '$.frame_id')=? ORDER BY json_extract(payload, '$.updated_at') DESC LIMIT 1",
                 (collection, identity)).fetchone()
-        return json.loads(row[0]) if row else None
+        return json.loads(readable_or_stored(path, row[0])) if row else None
 
     # A stopped frame is no longer in active_task_frames. Persist its explicit
     # identity as well as clearing the active pointer, including background
@@ -2976,8 +3209,8 @@ def checkpoint_pending_approvals(store: RuntimeStore, path: str | Path, approval
                 if collection == "suspended_turns":
                     previous = conn.execute(f"SELECT payload FROM {table} WHERE collection=? AND item_key=?",
                                             (collection, identity)).fetchone()
-                    if previous:
-                        saved = _deserialize_suspended_turn(json.loads(previous[0]))
+                    saved = _saved_suspended_turn(target, previous)
+                    if saved is not None:
                         incoming = _deserialize_suspended_turn(payload)
                         if _suspension_merge_value(incoming, saved) is saved:
                             continue
@@ -3104,14 +3337,14 @@ def _commit_ordinary_approval_decision(store, path, expected, decide, *, reconsi
             suspended_table = _SQLITE_RUNTIME_TABLES["suspended_turns"]
             saved_row = conn.execute(f"SELECT payload FROM {suspended_table} WHERE collection=? AND item_key=?",
                                      ("suspended_turns", identity)).fetchone()
-            saved = _deserialize_suspended_turn(json.loads(saved_row[0])) if saved_row else None
+            saved = _saved_suspended_turn(path, saved_row)
             local_turn = store.get_suspended_turn(identity)
             if can_decide and saved is None and local_turn is not None:
                 # Deserializing gives the staged graph a detached resume token.
                 staged.add_suspended_turn(_deserialize_suspended_turn(
                     json.loads(json.dumps(_serialize_suspended_turn(local_turn)))))
             elif saved is not None:
-                staged.add_suspended_turn(_deserialize_suspended_turn(json.loads(saved_row[0])))
+                staged.add_suspended_turn(_saved_suspended_turn(path, saved_row))
 
             if can_decide:
                 if approval.status is ApprovalStatus.DENIED:
@@ -3126,7 +3359,7 @@ def _commit_ordinary_approval_decision(store, path, expected, decide, *, reconsi
                             "audit_records": [_serialize_audit(record) for record in staged.audit_records]}
                     if (turn := staged.get_suspended_turn(identity)) is not None and turn != saved:
                         rows["suspended_turns"] = [_serialize_suspended_turn(turn)]
-                    elif saved is not None and turn is None:
+                    elif saved_row and turn is None:
                         conn.execute(f"DELETE FROM {suspended_table} WHERE collection=? AND item_key=?",
                                      ("suspended_turns", identity))
                     for collection, serialize, _ in _APPROVAL_DECISION_COLLECTIONS:
@@ -3212,7 +3445,7 @@ def checkpoint_research_budget_decision(
             suspended_table = _SQLITE_RUNTIME_TABLES["suspended_turns"]
             saved_row = conn.execute(f"SELECT payload FROM {suspended_table} WHERE collection=? AND item_key=?",
                                      ("suspended_turns", approval_id)).fetchone()
-            saved = _deserialize_suspended_turn(json.loads(saved_row[0])) if saved_row else None
+            saved = _saved_suspended_turn(path, saved_row)
             if saved is not None:
                 if saved.conversation_id != approval.requested_by or not has_research_budget_checkpoint(saved):
                     raise ValueError("This research approval has no matching saved request.")
@@ -3400,13 +3633,9 @@ def _check_conversation_event_transition(expected, latest, *, allow_pending_prev
     raise ConversationEventConflict
 
 
-def _check_conversation_source(expected, latest, active_turn=None):
-    if (latest is not None
-            and (latest.get("event_type") != "conversation.chat_turn" or latest.get("turn_id") != expected["turn_id"])
-            and str(latest.get("created_at") or "") >= str(expected["created_at"])):
-        raise ConversationEventConflict
-    if (active_turn is not None and active_turn.get("turn_id") != expected["turn_id"]
-            and str(active_turn.get("created_at") or "") > str(expected.get("started_at") or expected["created_at"])):
+def _check_conversation_source(expected, latest):
+    """Another process may have reset or stopped the chat since. A request that began later changes nothing here."""
+    if latest is not None and str(latest.get("created_at") or "") >= str(expected["created_at"]):
         raise ConversationEventConflict
 
 
@@ -3447,16 +3676,14 @@ def checkpoint_runtime_conversation_events(
             conversation = str(rows[-1]["conversation_id"])
             controls = ("conversation.session_reset", "conversation.session_stopped")
             if expected_previous is not None:
-                events = durable.list_conversation_events(conversation, event_types=(
+                events = [event for event in durable.list_conversation_events(conversation, event_types=(
                     str(expected_previous["event_type"]), *controls))
+                    if event["event_type"] in controls or event.get("offer_id") == expected_previous.get("offer_id")]
                 _check_conversation_event_transition(expected_previous, events[-1] if events else None,
                     allow_pending_previous=allow_pending_previous)
             if expected_source is not None:
-                events = durable.list_conversation_events(conversation, event_types=("conversation.chat_turn", *controls))
-                head = durable.get_conversation_head(conversation) or {}
-                turn = durable.get_conversation_turn(head.get("active_turn_id"))
-                _check_conversation_source(expected_source, events[-1] if events else None,
-                    _serialize_conversation_turn(turn) if turn else None)
+                events = durable.list_conversation_events(conversation, event_types=controls)
+                _check_conversation_source(expected_source, events[-1] if events else None)
             if new_event_only and any(row.get("event_id") == rows[-1]["event_id"]
                                       for row in durable.list_conversation_events(conversation,
                                           event_types=(str(rows[-1]["event_type"]),))):
@@ -3486,10 +3713,11 @@ def checkpoint_runtime_conversation_events(
             predecessor = conn.execute(
                 """SELECT payload FROM conversation_events WHERE collection = 'conversation_events'
                     AND json_extract(payload, '$.conversation_id') = ?
-                    AND json_extract(payload, '$.event_type') IN (
-                        ?, 'conversation.session_reset', 'conversation.session_stopped')
+                    AND (json_extract(payload, '$.event_type') IN (
+                            'conversation.session_reset', 'conversation.session_stopped')
+                        OR json_extract(payload, '$.event_type') = ? AND json_extract(payload, '$.offer_id') IS ?)
                     ORDER BY json_extract(payload, '$.created_at') DESC, rowid DESC LIMIT 1""",
-                (scope, event_type),
+                (scope, event_type, expected_previous.get("offer_id")),
             ).fetchone()
             _check_conversation_event_transition(expected_previous,
                 json.loads(predecessor[0]) if predecessor else None,
@@ -3501,20 +3729,11 @@ def checkpoint_runtime_conversation_events(
                 """SELECT payload FROM conversation_events WHERE collection = 'conversation_events'
                     AND json_extract(payload, '$.conversation_id') = ?
                     AND json_extract(payload, '$.event_type') IN (
-                        'conversation.chat_turn', 'conversation.session_reset', 'conversation.session_stopped')
+                        'conversation.session_reset', 'conversation.session_stopped')
                     ORDER BY json_extract(payload, '$.created_at') DESC, rowid DESC LIMIT 1""",
                 (source_conversation,),
             ).fetchone()
-            head = conn.execute(
-                "SELECT payload FROM conversation_events WHERE collection = 'conversation_heads' AND item_key = ?",
-                (source_conversation,),
-            ).fetchone()
-            turn = conn.execute(
-                "SELECT payload FROM conversation_events WHERE collection = 'conversation_turns' AND item_key = ?",
-                (json.loads(head[0]).get("active_turn_id"),),
-            ).fetchone() if head else None
-            _check_conversation_source(expected_source, json.loads(latest_source[0]) if latest_source else None,
-                json.loads(turn[0]) if turn else None)
+            _check_conversation_source(expected_source, json.loads(latest_source[0]) if latest_source else None)
         if new_event_only and conn.execute(
                 "SELECT 1 FROM conversation_events WHERE collection = 'conversation_events' AND item_key = ?",
                 (rows[-1]["event_id"],)).fetchone():
@@ -3537,7 +3756,7 @@ def checkpoint_runtime_conversation_events(
             changed_rows = [
                 (collection, item_key, row_payload, updated_at)
                 for collection, item_key, row_payload, updated_at in encoded_rows
-                if existing_rows.get(item_key) != row_payload
+                if not same_chat_row(target, existing_rows.get(item_key), row_payload)
             ]
             if changed_rows:
                 changed_event_keys = {row[1] for row in changed_rows}
@@ -3555,14 +3774,14 @@ def checkpoint_runtime_conversation_events(
                 and _sqlite_collection_item_key("conversation_events", index, row) in changed_event_keys
             ))
             for collection, payload in _conversation_checkpoint_state_rows(
-                store, conversation_id, conn, receipt_turn_ids,
+                store, conversation_id, conn, target, receipt_turn_ids,
             ):
                 identity = _sqlite_collection_item_key(collection, 0, payload)
                 encoded = _encode_sqlite_runtime_payload(collection, target, payload)
                 table = _SQLITE_RUNTIME_TABLES[collection]
                 previous = conn.execute(f"SELECT payload FROM {table} WHERE collection=? AND item_key=?",
                                         (collection, identity)).fetchone()
-                if previous is None or previous[0] != encoded:
+                if previous is None or not same_chat_row(target, previous[0], encoded):
                     conn.execute(f"INSERT OR REPLACE INTO {table} (collection,item_key,payload,updated_at) VALUES (?,?,?,?)",
                                  (collection, identity, encoded, now))
             if store.active_task_frames.get(conversation_id) is None:
@@ -3618,25 +3837,37 @@ def _load_runtime_store_sqlite_payload(
                 if collection == "conversation_events"
                 else "rowid"
             )
+            condition, values = loaded_rows(collection)
+            # Rows that another process adds from here on belong to the next save, not to this list.
+            saved = (_measure_history(conn, collection, 0, None)
+                     if saved_history is not None and collection in _SQLITE_HISTORY_COLLECTIONS else None)
+            if saved is not None:
+                condition, values = f"rowid <= ? AND {condition}", (saved.last_rowid, *values)
             rows = conn.execute(
-                f"SELECT rowid, item_key, payload FROM {table_name} WHERE collection = ? ORDER BY {order_clause}",
-                (collection,),
+                f"SELECT rowid, item_key, payload FROM {table_name} WHERE collection = ? AND {condition} ORDER BY {order_clause}",
+                (collection, *values),
             ).fetchall()
             decoded_rows: list[dict[str, object]] = []
             memory_cipher = None
+            unreadable = 0
             for row in rows:
                 try:
                     raw_payload = str(row["payload"])
                     # Keys may be reused for revisions to a single record.
                     # Only the exact SQLite payload can bypass hydration.
-                    if known_content.get(row["item_key"]) == raw_payload:
+                    if same_chat_row(source, raw_payload, known_content.get(row["item_key"])):
                         continue
+                    raw_payload = decrypt_chat_row(source, raw_payload)
                     if (collection in _ENCRYPTED_SQLITE_COLLECTIONS and memory_cipher is None
                             and raw_payload.startswith(_ENCRYPTED_RUNTIME_MEMORY_PREFIX)):
                         memory_cipher = _runtime_memory_cipher_for(source)
                     decoded = _decode_sqlite_runtime_payload(collection, source, raw_payload, memory_cipher)
                     _validate_sqlite_runtime_row(collection, decoded)
                     decoded_rows.append(decoded)
+                except UnreadableChatRow:
+                    unreadable += 1
+                except KeyStorageError:
+                    raise  # The rows are fine. Without their key, nothing may be moved or saved.
                 except Exception as exc:
                     _quarantine_sqlite_runtime_row(
                         conn,
@@ -3648,12 +3879,11 @@ def _load_runtime_store_sqlite_payload(
                         payload=str(row["payload"]),
                         reason=str(exc) or exc.__class__.__name__,
                     )
+            if unreadable:
+                logger.warning("%d saved %s rows were left in place, because the saved key does not open them", unreadable, collection)
             payload[collection] = decoded_rows
-            if saved_history is not None and collection in _SQLITE_HISTORY_COLLECTIONS and len(rows) == len(decoded_rows):
-                last = max(rows, key=lambda row: row["rowid"], default=None)
-                saved_history[collection] = SavedHistory(
-                    len(rows), None, len(rows), last["rowid"] if last else 0,
-                    (last["item_key"], last["payload"]) if last else None)
+            if saved is not None and len(rows) == len(decoded_rows):
+                saved_history[collection] = saved._replace(position=len(rows))
     record_count = sum(
         len(rows) if isinstance(rows, list) else 0
         for rows in payload.values()
@@ -3676,6 +3906,7 @@ def _load_runtime_store_sqlite(path: str | Path) -> RuntimeStore:
         store._saved_history = (str(Path(path).resolve()), {
             name: mark._replace(last_item=getattr(store, name)[-1] if mark.position else None)
             for name, mark in saved.items()})
+    _remember_doctor_actions(store, Path(path), (row["action_id"] for row in store.doctor_actions))
     store._memory_checkpoint_path = Path(path)
     return store
 
@@ -3821,6 +4052,7 @@ def save_runtime_store(
                         if source is not None
                     ]
                     restore_sqlite_auxiliary_rows_from_candidates(restore_sources, saved_target)
+                    _restore_unloaded_history(restore_sources, saved_target)
                     return saved_target
     with _runtime_store_file_lock(target):
         previous_payload = target.read_text(encoding="utf-8") if target.exists() else None
@@ -3828,7 +4060,8 @@ def save_runtime_store(
         if merge_existing and previous_payload is not None:
             try:
                 previous_store = _runtime_store_from_payload(json.loads(previous_payload))
-                _merge_previous_checkpoint_records(store, previous_store)
+                _merge_previous_checkpoint_records(store, previous_store, target)
+                _merge_doctor_actions(store, previous_store, frozenset())
                 merged_previous = True
             except Exception:
                 pass
@@ -4019,9 +4252,7 @@ def list_runtime_store_backups(path: str | Path) -> list[dict[str, object]]:
 
 
 def get_latest_runtime_restore_metadata(store: RuntimeStore) -> dict[str, object] | None:
-    for event in reversed(store.list_events()):
-        if event.event_type != "runtime.store_restored":
-            continue
+    for event in reversed(saved_events(store, "runtime.store_restored")):
         payload = dict(event.payload)
         return {
             "checkpoint_path": payload.get("checkpoint_path"),
@@ -4045,6 +4276,7 @@ def restore_runtime_store_backup(path: str | Path, *, generation: int | str = 0)
         database = target.resolve() if _is_sqlite_runtime_path(target) else target
         temp_target = database.with_name(f"{database.name}.restore.tmp")
         try:
+            temp_target.touch(mode=0o600)
             temp_target.write_bytes(backup_target.read_bytes())
             with runtime_store_replacement_lock(target):
                 temp_target.replace(database)

@@ -45,7 +45,7 @@ def test_settings_read_and_write_require_verified_admin(settings_runtime):
 
 
 @pytest.mark.parametrize("name,value", [
-    ("planner_feed", False), ("activity_display", True), ("chat_streaming", False),
+    ("planner_feed", False), ("activity_display", True), ("chat_streaming", False), ("setup_tips", False),
     ("live_tracker_concurrency", 7),
 ])
 def test_one_time_settings_review_and_applied_value(settings_runtime, name, value):

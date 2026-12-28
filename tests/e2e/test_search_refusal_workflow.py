@@ -37,7 +37,6 @@ def test_refused_searches_use_the_plans_own_site_or_end_early(tmp_path, monkeypa
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
     monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", " ".join(f"{engine}{{searchTerms}}" for engine in ENGINES))
     monkeypatch.setattr(browser_config, "_refused_until", {})
-    monkeypatch.setattr(browser_config, "_refusal_waits", {})
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule("read", GLOBAL_PERMISSION_PRINCIPAL,
         BoundaryKind.OUTBOUND_NETWORK, PolicyMode.ALLOW, "*", "fixture", datetime.now(UTC)))
     body = "\n".join(f"{name}\n{place}" for name, place in SHOWS.items())
@@ -119,6 +118,12 @@ def test_refused_searches_use_the_plans_own_site_or_end_early(tmp_path, monkeypa
             reads.clear()
             requests.clear()
     (first, first_reads, first_calls), (second, second_reads, second_calls) = replies
+    # No engine answered: with a known site read, each answer says so. Without one, the tip about a key comes once.
+    from nullion.tips import SEARCH_REFUSED_TIP
+    known_site_only = bool(backup_opens) and not home_pages
+    assert [reply.count(SEARCH_REFUSED_TIP) for reply in (first, second)] == [
+        int(not home_pages and not known_site_only), 0], replies
+    assert ["The search engines need a short break" in reply for reply in (first, second)] == [known_site_only] * 2, replies
     # The first engine is asked, then the next one together with the site the plan named.
     assert first_reads[0].startswith(ENGINES[0]) and first_reads.count(GUIDE) == 1
     assert sum(url.startswith(ENGINES[1]) for url in first_reads) == 1, first_reads

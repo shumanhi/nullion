@@ -179,3 +179,78 @@ def test_a_path_on_the_line_after_the_marker_stays_back_too(tmp_path, monkeypatc
     assert prepare_reply_for_platform_delivery(reply, **sent).attachments
     _hold(reply, [], results)
     assert not prepare_reply_for_platform_delivery(reply, **sent).attachments
+
+
+@pytest.mark.parametrize('plan', ['', 'schick sie mir'])
+def test_a_file_that_a_command_listed_by_name_only_stays_back(tmp_path, plan):
+    old = tmp_path / 'steuer.csv'
+    old.write_text('Jahr,Betrag\n2025,37\n')
+    results = [_scope(plan), ToolResult('list', 'terminal_exec', 'completed', {'stdout': 'notizen.txt\nsteuer.csv\n'})]
+    kept = _hold(f'Steuer\nMEDIA:{old}', [str(old)], results, 'Finde die Steuer und schick sie mir.',
+                 started_utc='2999-01-01T00:00:00+00:00')[1]
+    assert kept == ([str(old)] if plan else [])
+
+
+@pytest.mark.parametrize('end', [{'reached_iteration_limit': True}, {'model_timed_out': True}, {'response_fulfilled': False}])
+def test_a_turn_that_ends_early_sends_no_found_file(files, end):
+    from nullion.agent_turn.completion import _complete_agent_turn
+    from nullion.tools import ToolRegistry
+
+    results = [ToolResult('found', 'file_search', 'completed', {'matches': files[:1]}), *_made(files[1:2])]
+    state = {'user_message': '税金のファイルはどこ？', 'tool_results': results, 'artifacts': files[:2], 'messages': [],
+             'tool_registry': ToolRegistry(), 'principal_id': 'operator', 'conversation_id': 'web:frueh', 'cleanup_scope': 'x'}
+    done = _complete_agent_turn(state, final_text=f'Alt\nMEDIA:{files[0]}\nNeu\nMEDIA:{files[1]}', **end)
+    assert files[0] not in str(done.get('final_text')), done.get('final_text')
+    assert files[0] not in (done.get('artifacts') or [])
+
+
+def test_a_second_look_keeps_the_mark(tmp_path):
+    from nullion.artifacts import filter_source_artifact_paths
+
+    old, other = tmp_path / 'steuer.csv', tmp_path / 'notiz.csv'
+    for path in (old, other):
+        path.write_text('Jahr,Betrag\n2025,37\n')
+    results = [_scope(''), ToolResult('list', 'terminal_exec', 'completed', {'stdout': 'steuer.csv\n'}),
+               ToolResult('found', 'file_search', 'completed', {'matches': [str(other)]})]
+    text, artifacts, _ = _hold(f'Steuer\nMEDIA:{old}', [str(old)], results)
+    assert (text, artifacts) == ('Steuer\n`steuer.csv`', [])
+    assert _hold(text, artifacts, results) == (text, [], [])
+    assert filter_source_artifact_paths([str(old), str(other)], results) == []
+
+
+@pytest.mark.parametrize('printed, held', [
+    ('data-a.csv', False), ('data.a.csv', False), ('a.csv-alt', False), ('a.csv', True), ('- a.csv, 3 KB', True)])
+def test_only_the_whole_name_counts(tmp_path, printed, held):
+    path = tmp_path / 'a.csv'
+    path.write_text('x,y\n1,2\n')
+    results = [ToolResult('list', 'terminal_exec', 'completed', {'stdout': printed})]
+    assert _hold(f'Datei\nMEDIA:{path}', [str(path)], results)[1] == ([] if held else [str(path)])
+
+
+def test_a_file_that_a_command_made_before_a_pause_goes_out(tmp_path):
+    import time
+    from nullion.response_fulfillment_contract import terminal_changed_files
+
+    old, new = tmp_path / 'alt.csv', tmp_path / 'neu.csv'
+    old.write_text('x,y\n1,2\n')
+    time.sleep(2.2)
+    started = time.time()
+    new.write_text('x,y\n3,4\n')
+    command = f'cp {old} {new}'
+    changed = terminal_changed_files(command, 'neu.csv\n', cwd=tmp_path, started_at=started)
+    assert changed == [str(new.resolve())]
+    results = [ToolResult('make', 'terminal_exec', 'completed',
+                          {'stdout': '', 'local_files': [str(old), str(new)], 'changed_files': changed})]
+    # The request went on after an approval, so its start is later than the command.
+    kept = _hold(f'Neu\nMEDIA:{new}\nAlt\nMEDIA:{old}', [str(new), str(old)], results, started_utc='2999-01-01T00:00:00+00:00')[1]
+    assert kept == [str(new)]
+
+
+def test_the_mark_does_not_undo_a_prepared_answer(files):
+    from nullion.workflow_reasoning import outcome_binding
+
+    results = [ToolResult('found', 'file_search', 'completed', {'matches': files[:1]})]
+    before = outcome_binding('税金は？', {}, 'Antwort', results, [])
+    assert _hold(f'Alt\nMEDIA:{files[0]}', files[:1], results)[1] == []
+    assert 'found_files_not_sent' in results[0].output
+    assert outcome_binding('税金は？', {}, 'Antwort', results, []) == before

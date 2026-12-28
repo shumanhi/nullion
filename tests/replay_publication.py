@@ -1,4 +1,12 @@
-"""Offline only. python -m tests.replay_publication RECORDING_DIRECTORY EXECUTION_ID"""
+"""Replay kept real answers offline, without a model. Run it for every change that touches an answer.
+
+python -m tests.replay_publication ANSWERS             show each kept answer that comes out differently, and fail
+python -m tests.replay_publication ANSWERS --accept    take what comes out now, after reading every difference
+python -m tests.replay_publication ANSWERS --keep RECORDINGS RUN NAME
+
+ANSWERS is a private, encrypted folder outside of the repository. RECORDINGS is the .research-replay folder of an
+installation, and RUN the beginning of a folder name in it.
+"""
 from pathlib import Path
 import sys
 
@@ -107,18 +115,6 @@ class CaptureIndex:
         return [self.rows[i] for i in self.index.search(query, limit)]
 
 
-if __name__ == '__main__':
-    events = list(read_recording(Path(sys.argv[1]), sys.argv[2]))
-    if len(sys.argv) > 3:
-        import json
-
-        index = CaptureIndex(events)
-        for query in sys.argv[3:]:
-            print(json.dumps(index.search(query), ensure_ascii=False))
-    else:
-        print(check(events), 'matching publications')
-
-
 def replay_writer(exchange, submission, outcomes, views):
     """Replay a recorded public document answer from the raw provider return, offline."""
     from copy import deepcopy
@@ -155,3 +151,101 @@ def replay_writer(exchange, submission, outcomes, views):
                               outcomes=outcomes, candidates=candidates, opened_refs=submission.get('opened', ()))
     call, = [b for b in response['content'] if b.get('name') == definition['name']]
     return call['input']
+
+
+def replay_answer(entries):
+    """What the person reads, from the model's recorded return and the recorded pages, through the code of a real turn."""
+    from nullion.page_answer import PageEvidence, prepare_prose
+    from nullion.request_outcomes import apply_research_answer, name_unopened_pages_once
+    from nullion.tools import ToolResult
+    from nullion.workflow_recovery import WorkflowCheckpoint
+
+    entry = next((row for row in reversed(entries) if row['event'] == 'submit'), entries[-1])
+    exchange = next((row for row in reversed(entries) if row['event'] == 'exchange' and row.get('response')
+                     and row['timestamp'] < entry['timestamp']), None)
+    results = [ToolResult(**row) for row in entry['results']]
+    done = set(entry.get('completed') or [row.invocation_id for row in results if row.status == 'completed'])
+    if saved := entry.get('checkpoint'):
+        checkpoint = WorkflowCheckpoint.restore(saved, **{key: saved[key] for key in ('workflow_id', 'conversation_id', 'goal_digest')})
+    else:
+        # A turn that ended without a submission kept only its plan.
+        plan = next(row.output['request_outcomes']['outcomes'] for row in reversed(results)
+                    if row.tool_name == 'request_tool_scope' and (row.output or {}).get('request_outcomes'))
+        checkpoint = WorkflowCheckpoint('replay', 'replay', 'replay', outcomes={
+            row['id']: {**row, 'status': 'pending', 'evidence': []} for row in plan})
+    request = entry.get('request') or ''
+    pages = PageEvidence(results, lambda row: row.invocation_id in done,
+                         request=' '.join((request, *(row['description'] for row in checkpoint.outcomes.values()))))
+    proposal, itemized = entry.get('proposal'), bool((entry.get('proposal') or {}).get('items'))
+    if not itemized:
+        form = {'name': 'present_research_answer', 'input_schema': {'type': 'object', 'properties': {}}}
+        response = prepare_prose({'tools': [form], 'messages': []}, form, outcomes=checkpoint.outcomes, evidence=pages,
+                                 native={row.invocation_id: row for row in results}).decode(exchange['response'])
+        proposal = next((block['input'] for block in response['content'] if block.get('type') == 'tool_use'), None)
+        if proposal is None:
+            return ''.join(block.get('text') or '' for block in response['content'])
+    clock = entry.get('time_context') or {}
+    lists = dict(verified_items=[], item_diagnostics={}, ranking_reviews=[], headline=proposal.get('headline')) if itemized else {}
+    answer = apply_research_answer(
+        proposal, checkpoint, results, None, lambda row: row.invocation_id in done, read_attempts=results,
+        citation_catalog=pages.addresses, displayed_excerpts=entry.get('displayed') or {}, request_text=request,
+        request_day=clock.get('accepted_local_date'), request_zone=clock.get('timezone'), pages=pages, **lists)
+    checks = {key: value for key in ('unknown_prices', 'split_values', 'search_only', 'still_open') if (value := getattr(pages, key, None))}
+    return name_unopened_pages_once(answer) + (f'\n\nChecks: {checks}' if checks else '') + '\n'
+
+
+def keep(answers, recordings, run, name):
+    """Copy one recorded run into the kept set, because recordings expire after a week."""
+    import json
+    import zlib
+
+    from nullion.research_recording import _cipher
+
+    found, = [folder for folder in recordings.iterdir() if folder.is_dir() and folder.name.startswith(run)]
+    answers.mkdir(mode=0o700, parents=True, exist_ok=True)
+    reader, writer = _cipher(recordings), _cipher(answers)
+    (answers / name).mkdir(mode=0o700)
+    for path in sorted(found.glob('*.enc')):
+        entry = json.loads(zlib.decompress(reader.decrypt(path.read_bytes())))
+        # The model's instructions hold saved memory, and no replay needs them.
+        entry.pop('payload', None)
+        (answers / name / path.name).write_bytes(writer.encrypt(zlib.compress(json.dumps(entry).encode())))
+
+
+def replay_kept(answers, accept=False):
+    """The names of the kept answers that come out differently."""
+    import difflib
+    import json
+    import zlib
+
+    from nullion.research_recording import _cipher
+
+    cipher, different = _cipher(answers), []
+    for folder in sorted(row for row in answers.iterdir() if row.is_dir()):
+        entries = [json.loads(zlib.decompress(cipher.decrypt(path.read_bytes()))) for path in sorted(folder.glob('*.enc'))]
+        wanted = folder / 'answer'
+        before = cipher.decrypt(wanted.read_bytes()).decode() if wanted.exists() else ''
+        now = replay_answer(entries)
+        if now != before:
+            different.append(folder.name)
+            print(f'\n=== {folder.name}', *difflib.unified_diff(before.splitlines(), now.splitlines(), 'before', 'now', lineterm=''), sep='\n')
+            if accept:
+                wanted.write_bytes(cipher.encrypt(now.encode()))
+    return different
+
+
+if __name__ == '__main__':
+    import os
+    import tempfile
+
+    folder, options = Path(sys.argv[1]).absolute(), sys.argv[2:]
+    if options[:1] == ['--keep']:
+        keep(folder, Path(options[1]), *options[2:])
+    else:
+        # Neither this Mac's settings nor its other files belong to the replay.
+        os.environ.update(NULLION_HOME=tempfile.mkdtemp(), NULLION_BROWSER_SEARCH_ENGINES=' '.join(
+            f'https://{engine}?q={{searchTerms}}' for engine in (
+                'search.brave.com/search', 'www.google.com/search', 'www.bing.com/search', 'html.duckduckgo.com/html/')))
+        changed = replay_kept(folder, accept='--accept' in options)
+        print(f'{len(changed)} of {sum(row.is_dir() for row in folder.iterdir())} kept answers differ')
+        sys.exit(bool(changed) and '--accept' not in options)

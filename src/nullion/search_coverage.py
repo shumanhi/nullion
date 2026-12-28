@@ -472,8 +472,12 @@ def _rendered_hits(output, include_directories):
             query = heading or origin
         if not isinstance(query, str) or not query.strip():
             continue
+        links = [link for link in links if isinstance(link, Mapping)]
+        # A plain results page marks no main part. Its results are then the links in its headings.
+        mark = 'listing_content_link' if directory or any(
+            link.get('listing_content_link') is True for link in links) else 'heading_link'
         for link in links:
-            if not isinstance(link, Mapping) or (not single and link.get('listing_content_link') is not True):
+            if not single and link.get(mark) is not True:
                 continue
             title, url = link.get('text'), link.get('url')
             if not isinstance(title, str) or not title.strip() or not public_source_url(url) or url == origin:
@@ -674,10 +678,6 @@ def constraint_definitions(plan):
     """Opaque request-owned identities; descriptions are display text only."""
     return [{'constraint_id': 'c-' + hashlib.sha256(value.encode()).hexdigest()[:16],
              'description': value} for value in plan['constraints']]
-
-
-def review_context(ledger, plan):
-    return {**ledger, 'plan': plan, 'constraint_definitions': constraint_definitions(plan)}
 
 
 def assessment_schema(context, *, model_contract=False):

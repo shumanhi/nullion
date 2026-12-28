@@ -129,6 +129,8 @@ def format_user_datetime(value: datetime | str, *, prefs: Preferences | None = N
     local = instant.astimezone(zone)
     if date_style == 'day_month':
         date = f'{local.day} {local:%b}'
+    elif date_style == 'day_month_year':
+        date = f'{local.day} {local:%b} {local.year}'
     elif date_style == 'long':
         date = f'{local:%B} {local.day}, {local.year}'
     elif date_style == 'configured':

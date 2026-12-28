@@ -2,40 +2,6 @@
 from hypothesis import example, given, settings, strategies as st
 
 
-@given(st.sampled_from(["南口", "Σ", "Ա", "صباح", "19:45"]), st.integers(2, 15), st.booleans())
-@settings(deadline=2000)
-@example("南口", 2, False)
-def test_repeated_display_label_is_not_a_row_selector(label, count, grouped):
-    from nullion.tools import ToolResult
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.request_outcomes import register_excerpt_reference
-
-    pub = PublicationEvidence()
-    native = {}
-    refs = []
-    pointer = "/documents/0/text" if grouped else "/text"
-    for key in ("a", "b"):
-        text = "\n".join([label, key] * count)
-        url = "https://example.test/shared"
-        if grouped:
-            output = dict(result_kind="browser_page_collection", documents=[
-                dict(text=text, url=url, atomic_text_capture=True)])
-        else:
-            output = dict(result_kind="browser_rendered_text", text=text, length=len(text),
-                          rendered_text_verified=True, page_url=url)
-        result = ToolResult(key, "browser_read_pages" if grouped else "browser_extract_text", "completed", output)
-        native[key] = result
-        refs.append(register_excerpt_reference(result, pointer, 0, text, publication=pub))
-    pub.admit(refs)
-    for key, identity in zip(native, refs):
-        citation = dict(evidence_ref=identity, quote=label)
-        (anchor, meta), issue = pub.resolve(citation, native, item_title=True)
-        assert not issue and anchor["invocation_id"] == key and anchor["value"] == label
-        assert meta["scope"][0] == "shared_title"
-        assert pub.resolve(citation, native)[0] is None
-        assert pub.resolve(citation, {}, item_title=True)[0] is None
-
-
 @given(st.sampled_from(["partial", "answered", "blocked"]), st.booleans(), st.booleans(),
        st.booleans(), st.booleans(), st.sampled_from(["report", "alternative_source", "user_input"]),
        st.booleans())

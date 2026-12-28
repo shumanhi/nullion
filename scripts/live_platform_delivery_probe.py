@@ -37,7 +37,11 @@ def _read_env_file(path: Path) -> dict[str, str]:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1]
         values[key] = value
-    return values
+    try:
+        from nullion.env_secrets import add_secrets
+    except ImportError:  # An app version that keeps everything in the settings file.
+        return values
+    return add_secrets(path, values)
 
 
 def _install_app_repo(app_repo: Path) -> None:

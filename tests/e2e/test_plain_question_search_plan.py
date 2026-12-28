@@ -54,7 +54,6 @@ def test_a_plain_question_goes_from_its_planned_searches_to_one_answer(tmp_path,
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
     monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", ENGINE + "{searchTerms}")
     monkeypatch.setattr(browser_config, "_refused_until", {})
-    monkeypatch.setattr(browser_config, "_refusal_waits", {})
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule("read", GLOBAL_PERMISSION_PRINCIPAL,
         BoundaryKind.OUTBOUND_NETWORK, PolicyMode.ALLOW, "*", "fixture", datetime.now(UTC)))
     reads, requests = [], []

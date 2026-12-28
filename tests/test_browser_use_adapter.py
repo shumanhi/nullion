@@ -862,6 +862,26 @@ def test_a_page_search_of_any_length_runs_and_names_the_terms_it_left_out(terms)
     assert found.get("queries_not_searched", []) == unique[MAX_PAGE_QUERIES:]
 
 
+@pytest.mark.parametrize("kind,wide,whole", [(1, 0, True), (4, 0, True), (0, 0, False), (3, 1500, False)])
+def test_a_page_search_shows_the_whole_row_of_each_hit(kind, wide, whole):
+    names = [f"Hôtel {number}" for number in range(12)]
+    rows = ["\n".join([name, *(f"détail {line} " + "x" * (wide // 10) for line in range(10)), f"{100 + number} €", "Voir", "Photos", "Plan"])
+            for number, name in enumerate(names)]
+    text = "Hôtels à Lyon\n" + "\n".join(rows)
+    marks, start = [], len("Hôtels à Lyon\n")
+    for row in rows:
+        marks.append((start, start + len(row), 1, kind))
+        start += len(row) + 1
+    page = {"url": "https://example.com", "title": "", "text_lines": text.splitlines(), "visible_text": text,
+            "marks": marks, "controls": []}
+    found = PageEvidence._batch_page_search(page, 0, 0, 0, ("€",))
+    shown = [line["text"] for line in found["text_lines"]]
+    assert [name in shown for name in names] == [whole] * 12
+    # A search that goes on below a line does not bring back what stands above it.
+    later = PageEvidence._batch_page_search(page, 0, 30, 0, ("€",))
+    assert min(line["index"] for line in later["text_lines"]) >= 30
+
+
 @pytest.mark.parametrize("role,value,explained", [("combobox", "東京", True), ("combobox", "", False), (None, "東京", False)])
 def test_text_in_a_choice_field_is_reported_as_not_chosen(role, value, explained):
     from nullion.plugins.browser_plugin.adaptive_browser import _remaining_interaction
@@ -873,7 +893,7 @@ def test_text_in_a_choice_field_is_reported_as_not_chosen(role, value, explained
     assert row["control_index"] == 0 and (row.get("typed") == value) == explained and ("next" in row) == explained
 
 
-def _decide(contents, *, image=None, fail_images=False):
+def _decide(contents, *, image=None, fail_images=False, task="予約"):
     from nullion.plugins.browser_plugin.adaptive_browser import BrowserDecisionModel
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserControlSelection, BrowserPageRead
     from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationControls
@@ -889,13 +909,51 @@ def _decide(contents, *, image=None, fail_images=False):
     model = BrowserDecisionModel(SimpleNamespace(create=provider), BrowserReport, BrowserPageRead,
                                  BrowserControlSelection, lambda *a, **kw: None)
     model.image = image
-    name, value = asyncio.run(model.choose([{"role": "user", "content": "予約"}], "予約",
+    name, value = asyncio.run(model.choose([{"role": "user", "content": task}], "予約",
                                            actions=NavigationControls({"a1": "n1", "a2": "n2"})))
     return model, calls, name, value
 
 
 def _call(target, method="click", **fields):
     return {"type": "tool_use", "name": "browser_control_action", "input": {"target": target, "method": method, **fields}}
+
+
+def test_steps_are_written_only_into_a_folder_that_exists(monkeypatch, tmp_path):
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    _decide([[_call("a1")]])
+    assert not list(tmp_path.iterdir())
+    folder = tmp_path / "browser-step-log"
+    folder.mkdir()
+    _decide([[_call("a1")]], image="secretpixels")
+    file, = folder.iterdir()
+    step = json.loads(file.read_text(encoding="utf-8"))
+    assert file.stat().st_mode & 0o077 == 0 and "secretpixels" not in file.read_text(encoding="utf-8")
+    assert step["shown"][0] == "予約" and step["response"]["content"] == [_call("a1")]
+
+
+def test_steps_are_written_only_into_a_folder_that_exists(monkeypatch, tmp_path):
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    _decide([[_call("a1")]])
+    assert not list(tmp_path.iterdir())
+    folder = tmp_path / "browser-step-log"
+    folder.mkdir()
+    key = "sk-proj-" + "Ab3dEf6hIj" * 5
+    _, _, _, action = _decide([[_call("a1", "fill", arguments=[key])]], image="secretpixels", task=f"予約 {key}")
+    file, = folder.iterdir()
+    text = file.read_text(encoding="utf-8")
+    assert action.arguments == [key]
+    assert file.stat().st_mode & 0o077 == 0 and "secretpixels" not in text and key not in text
+    step = json.loads(text)
+    assert step["shown"][0].startswith("予約") and step["response"]["content"][0]["input"]["target"] == "a1"
+
+
+def test_an_unavailable_step_log_costs_no_step(monkeypatch):
+    def broken():
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr("nullion.runtime_home.nullion_runtime_home", broken)
+    _, _, _, action = _decide([[_call("a1")]])
+    assert action.target == "n1"
 
 
 @pytest.mark.parametrize("reply,expected", [

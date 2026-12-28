@@ -28,7 +28,6 @@ from nullion.runtime import (
 )
 from nullion.runtime_store import RuntimeStore
 from nullion.skills import SKILL_WRITE_DELETE_CONSENT_STEP
-from nullion.skill_usage import build_learned_skill_usage_hint
 from nullion.task_planner import TaskPlanner
 from nullion.telegram_app import _is_telegram_message_not_modified_error, _stop_telegram_status_typing_for_group
 from nullion.turn_context_policy import TurnToolScopeDecision
@@ -99,7 +98,7 @@ def test_plain_text_approval_words_do_not_route_to_approval_command(tmp_path):
 
 def test_prompt_words_do_not_route_to_learned_skills():
     store = RuntimeStore()
-    skill = create_skill(
+    create_skill(
         store,
         title="Check tonight weather",
         summary="Fetches weather details.",
@@ -109,15 +108,6 @@ def test_prompt_words_do_not_route_to_learned_skills():
     )
 
     assert recommend_skills(store, "what is the weather tonight?") == []
-    assert build_learned_skill_usage_hint(store, "what is the weather tonight?") is None
-
-    explicit_hint = build_learned_skill_usage_hint(
-        store,
-        "what is the weather tonight?",
-        skill_ids=[skill.skill_id],
-    )
-    assert explicit_hint is not None
-    assert explicit_hint.titles == ("Check tonight weather",)
 
 
 def test_auto_learned_skill_duplicate_identity_ignores_captured_prompt_text():

@@ -462,3 +462,48 @@ def test_delegated_multi_source_reads_require_typed_independence(independent):
     assert result.status==('completed' if independent else 'failed')
     assert bool(calls)==independent
     if independent:assert [p['url'] for p in calls[0]['pages']]==['https://a.test','https://b.test']
+
+
+def test_a_task_whose_address_leads_to_another_site_goes_on_there_in_the_next_call(monkeypatch):
+    from dataclasses import replace
+    from nullion.plugins.browser_plugin import browser_use_adapter as adapter, browser_use_worker as worker
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_session import BrowserSessionPool
+    from nullion.plugins.browser_plugin.browser_tools import BrowserTools
+    from nullion.tools import ToolInvocation
+
+    asked, opened = 'https://city.example/statue', 'https://tickets.example/kronen'
+
+    class Browser:
+        BACKEND_NAME = 'cdp'
+        final = opened
+        async def wait_for(self, *_): pass
+        async def navigate(self, session, url): return self.final
+        async def extract_text(self, session, selector): return '王冠 25'
+        async def run_js(self, session, script):
+            return self.final if script == '() => location.href' else {
+                'url': self.final, 'links': [], 'text': '王冠 25', 'readiness_matched': True}
+        async def close_session(self, session): pass
+
+    tasks = []
+    def external(task, **_):
+        tasks.append(task.url)
+        return {'artifact_paths': [], 'report_status': 'completed', 'goal_status': 'answered', 'observations': []}
+    monkeypatch.setattr(adapter, 'browser_use_python', lambda: '/test/python')
+    monkeypatch.setattr(worker, 'run_isolated_browser_task', external)
+    owner = BrowserTools(Browser(), BrowserSessionPool(), BrowserPolicy())
+    handler = adapter.browser_task_handler(lambda: object(), BrowserPolicy(), read_preflight=owner.browser_task_read_preflight,
+                                           read_policy=owner._read_first_policy)
+    call = ToolInvocation('first', 'browser_run_task', 'member', {
+        'task': '王冠の値段', 'url': asked, 'execution_kind': 'adaptive_interaction', 'interaction_reason': '日付', 'max_steps': 9},
+        capsule_id='turn', flow_context={'user_request': '王冠の値段', '_planned_browser_steps': 'when_read'})
+    first = handler(call)
+    state = first.output['strategy']['continuation']
+    assert not tasks and state['url'] == opened and 'native_step' not in state and 'another site' in state['guidance']
+    # The same call with the address it names reaches the worker.
+    handler(replace(call, invocation_id='second', arguments={**call.arguments, 'url': state['url']}))
+    assert tasks == [opened]
+    # Another part of the domain counts as another site too.
+    Browser.final = 'https://login.city.example/statue'
+    other = handler(replace(call, invocation_id='third', capsule_id='next'))
+    assert other.output['strategy']['continuation']['url'] == Browser.final and tasks == [opened]

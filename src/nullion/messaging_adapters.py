@@ -40,7 +40,7 @@ from nullion.builder import format_builder_proposal_notification
 from nullion.chat_attachments import guess_media_type, image_media_type_from_bytes
 from nullion.chat_text import UserMessage, render_user_message, WORKING_ACK_TEXT
 from nullion.config import NullionSettings
-from nullion.remediation import remediation_buttons_for_recommendation_code
+from nullion.doctor_notices import CLOSE_COMMAND, doctor_notice
 from nullion.response_sanitizer import _sanitize_local_paths, sanitize_user_visible_reply
 from nullion.users import shared_chat_id, is_authorized_messaging_identity, resolve_messaging_user
 from nullion.workspace_storage import workspace_storage_roots_for_principal
@@ -832,7 +832,7 @@ def _new_builder_proposal_text_fallbacks(runtime, before_ids: frozenset[str]) ->
     return tuple(fallbacks)
 
 
-def _new_doctor_action_text_fallbacks(runtime, before_ids: frozenset[str]) -> tuple[str, ...]:
+def _new_doctor_action_text_fallbacks(runtime, before_ids: frozenset[str], *, settings=None) -> tuple[str, ...]:
     store = getattr(runtime, "store", None)
     list_actions = getattr(store, "list_doctor_actions", None)
     if list_actions is None:
@@ -851,26 +851,15 @@ def _new_doctor_action_text_fallbacks(runtime, before_ids: frozenset[str]) -> tu
         action_id = str(action.get("action_id") or "")
         if not action_id:
             continue
-        summary = str(action.get("summary") or "Doctor found a health issue that needs attention.")
-        severity = str(action.get("severity") or "unknown")
-        lines = [
-            "Doctor action pending",
-            f"Severity: {severity}",
-            f"Summary: {summary}",
-        ]
-        remediation_actions = remediation_buttons_for_recommendation_code(str(action.get("recommendation_code") or ""))
-        if remediation_actions:
-            lines.extend(["", "Actions you can run from this chat:"])
-            lines.extend(
-                f"{index}. {label}: /doctor run latest {command}"
-                for index, (label, command) in enumerate(remediation_actions, start=1)
-            )
-        lines.extend([
-            "",
-            "Inspect: /doctor latest",
-            "Hide: /doctor dismiss latest",
-        ])
-        fallbacks.append("\n".join(lines))
+        notice = doctor_notice(action, settings=settings)
+        if not notice.push:
+            continue
+        fallbacks.append("\n\n".join(part for part in (
+            f"Doctor: {notice.title}", notice.happened, notice.done,
+            "\n".join(f"{index}. {label} ({effect}): "
+                      + (f"/doctor dismiss {action_id}" if command == CLOSE_COMMAND else f"/doctor run {action_id} {command}")
+                      for index, (label, command, effect) in enumerate(notice.choices, 1)),
+        ) if part))
     return tuple(fallbacks)
 
 
@@ -928,7 +917,8 @@ def _new_decision_text_fallbacks(
         *_new_approval_text_fallbacks(runtime, before.pending_approval_ids, conversation_id=ingress.operator_chat_id,
                                       own_requests_only=False),
         *_new_builder_proposal_text_fallbacks(runtime, before.pending_builder_proposal_ids),
-        *_new_doctor_action_text_fallbacks(runtime, before.pending_doctor_action_ids),
+        *_new_doctor_action_text_fallbacks(runtime, before.pending_doctor_action_ids,
+                                          settings=getattr(service, "settings", None)),
         *_new_reminder_text_fallbacks(runtime, before.reminder_ids),
     )
 

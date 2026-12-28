@@ -100,6 +100,10 @@ Review imported `SKILL.md` files before enabling packs from public marketplaces.
 The installer scans for suspicious text such as shell commands or secret/token
 references and surfaces warnings, but review is still required.
 
+Shell commands do not get the keys and tokens of Nulliøn's settings. A skill whose
+scripts read such a key from the environment needs a connector instead. A key that
+you export yourself, under a name that Nulliøn's settings do not use, stays available.
+
 ## Auth and workspace availability
 
 Skill packs are installed globally, but account access is not. Nulliøn uses the

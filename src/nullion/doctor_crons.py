@@ -18,6 +18,7 @@ class CronNotice:
 # These are internal result-schema codes, never classifications of user prose.
 ISSUES = {
     'model_timeout': 'The model/provider did not respond before the check timed out.',
+    'empty_answer': 'The model returned an empty answer after reading the sources, so the result stayed unclear.',
     'source_unverified': 'The source evidence could not be verified.',
     'review_timeout': 'The final review timed out, so completion could not be confirmed.',
     'review_unavailable': 'The final review was unavailable, so completion could not be confirmed.',
@@ -29,6 +30,13 @@ ISSUES = {
     'interrupted': 'The worker stopped before recording a completed result.',
     'incomplete': 'The check did not produce a verified, complete outcome. No more specific cause was recorded.',
 }
+
+def unread_sites_text(sites) -> str:
+    """Name the websites a check could not read. Only their host names, as plain text and never as links."""
+    names = [str(site)[:80] for site in sites if site]
+    more = f' and {len(names) - 5} more' if len(names) > 5 else ''
+    return f"The check could not read these websites: {', '.join(names[:5])}{more}. So it can't say whether something new is there."
+
 
 def scheduled_check_summary(facts: dict, next_check: str) -> str:
     if facts.get('state') == 'running':
@@ -77,7 +85,8 @@ def cron_notice(job, facts: dict, *, label: str, schedule: str, last_success: st
         text=render_user_message(UserMessage(kind='error',
             summary=summary,
             sections=(ReplySection('Latest recorded problem', paragraphs=(
-                ISSUES.get(facts.get('last_issue'), ISSUES['incomplete']),)),),
+                unread_sites_text(facts['last_unread_sites']) if issue == 'source_unverified' and facts.get('last_unread_sites')
+                else ISSUES.get(issue, ISSUES['incomplete']),)),),
             footer=f'Last successful check: {last_success}.\nThe task remains enabled. {timing}'
                 + (f' {advice}' if advice else '')))
     elif (empty >= limit and facts.get('state') != 'running'
@@ -95,11 +104,45 @@ def cron_notice(job, facts: dict, *, label: str, schedule: str, last_success: st
     return CronNotice(kind,str(episode),text)
 
 
+UNSEEN_APPROVAL_CODE = 'cron_approval_unseen'
+
+
+def report_unseen_approval(runtime, job, approval_id: str) -> None:
+    """A job waits for an answer, but its question is not known to have reached anybody."""
+    from dataclasses import asdict
+    from nullion.doctor_actions import create_doctor_action
+
+    identity = 'cron-approval-' + hashlib.sha256(approval_id.encode()).hexdigest()[:24]
+    if runtime.store.get_doctor_action(identity) is not None:
+        return
+    record = asdict(create_doctor_action(action_id=identity, recommendation_code=UNSEEN_APPROVAL_CODE,
+        summary=f'"{job.name}" is waiting for an answer.', severity='warning', owner='doctor',
+        source_reason=f'approval_id={approval_id}'))
+    record.update(action_type='review_scheduled_task', details={'cron_id': job.id, 'job_name': str(job.name),
+        'workspace_id': job.workspace_id, 'approval_id': approval_id})
+    runtime.store.add_doctor_action(record)
+    runtime.checkpoint()
+
+
+def _close_answered_approvals(runtime) -> bool:
+    from nullion.approvals import ApprovalStatus
+
+    changed = False
+    for action in runtime.store.list_doctor_actions():
+        if action.get('recommendation_code') != UNSEEN_APPROVAL_CODE or action.get('status') not in {'pending', 'in_progress'}:
+            continue
+        approval = runtime.store.get_approval_request(str((action.get('details') or {}).get('approval_id')))
+        if approval is not None and approval.status is not ApprovalStatus.PENDING:
+            runtime.cancel_doctor_action(action['action_id'], reason='The question was answered.')
+            changed = True
+    return changed
+
+
 def sync_cron_doctor_action(runtime, job, facts: dict, notice: CronNotice | None, *, scope: str) -> None:
     """Persist one actionable Doctor incident and resolve it on verified success."""
     from nullion.doctor_actions import create_doctor_action
     from dataclasses import asdict
-    changed=False
+    changed=_close_answered_approvals(runtime)
     actions=runtime.store.list_doctor_actions()
     for action in actions:
         try:
@@ -125,6 +168,10 @@ def sync_cron_doctor_action(runtime, job, facts: dict, notice: CronNotice | None
             record.update(action_type='review_scheduled_task',details={'cron_id':job.id,'cron_scope':scope,
                 'workspace_id':job.workspace_id,'episode':notice.episode,'consecutive_failures':facts['consecutive_failures']})
             runtime.store.add_doctor_action(record)
+            changed=True
+        saved=runtime.store.get_doctor_action(identity)
+        if facts.get('failure_notice_lost') and not (saved.get('details') or {}).get('notice_lost'):
+            runtime.store.update_doctor_action({**saved,'details':{**(saved.get('details') or {}),'notice_lost':True}})
             changed=True
     if changed:
         runtime.checkpoint()

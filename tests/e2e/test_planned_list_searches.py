@@ -60,7 +60,8 @@ def test_a_writer_that_ignores_an_unread_time_confirms_nothing(tmp_path, monkeyp
     assert len(reads) == 2, reads
     # Every place is still shown, with what its page says. The answer says that the time was not confirmed,
     # above the list or beside each place.
-    assert "**Not confirmed:**" in replies[0] or replies[0].count("I couldn’t confirm this on the page") >= 2, replies[0]
+    assert ("**I couldn’t confirm this on the page:** Quand" in replies[0]
+            or replies[0].count("I couldn’t confirm this on the page") >= 2), replies[0]
 
 
 def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, said=None, replies=None):
@@ -77,15 +78,18 @@ def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, 
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
     monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", ENGINE + "{searchTerms}")
     monkeypatch.setattr(browser_config, "_refused_until", {})
-    monkeypatch.setattr(browser_config, "_refusal_waits", {})
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule("read", GLOBAL_PERMISSION_PRINCIPAL,
         BoundaryKind.OUTBOUND_NETWORK, PolicyMode.ALLOW, "*", "fixture", datetime.now(UTC)))
     reads, requests = [], []
 
+    def landed(url):
+        """An engine's redirect leads to the site that its result showed."""
+        return f"https://site{list(HIDDEN).index(url)}.test/page" if url in HIDDEN else url
+
     def opened(url):
         if url in pages:
             name, address = PLACES.get(pages[url], ("Archives", "Fermé"))
-            return {"url": url, "document_title": name, "atomic_text_capture": True, "links": [],
+            return {"url": landed(url), "document_title": name, "atomic_text_capture": True, "links": [],
                     "text": f"{name}\nAdresse : {address}\n" + (f"{said}\n" if said else "")}
         query = parse_qs(urlsplit(url).query)["q"][0]
         found = [page for page, key in pages.items() if len(queries) == 1 or key == query.split()[-1]]
@@ -103,7 +107,7 @@ def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, 
         reads.append(urls)
         return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
             "result_kind": "browser_page_collection", "documents": [opened(url) for url in urls],
-            "pages": [{"status": "completed", "read_kind": "text", "page_url": url, "requested_url": url}
+            "pages": [{"status": "completed", "read_kind": "text", "page_url": landed(url), "requested_url": url}
                       for url in urls]})
 
     registry = ToolRegistry()

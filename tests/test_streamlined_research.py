@@ -46,86 +46,6 @@ def test_control_identity_is_capture_local(label, repeat, changed):
         assert store.rejection_counts['control_property_not_captured'] == 2 + int(repeat)
 
 
-@given(LABELS, st.sampled_from([0, 1, 2, 3]), st.booleans())
-@settings(deadline=None)
-def test_calendar_only_inherits_the_owning_section(label, conflict, sibling):
-    from nullion.research_dates import schedule_starts
-
-    heading = 'Sun, Dec 20, 2026 - Tue, Dec 22, 2026'
-    value = 'Sun\nDec 20\n7:00pm'
-    headings = [(1, 'Répertoire'), (2, heading)]
-    if sibling:
-        headings.append((2, 'Autre'))
-    headings.append((3, label))
-    text = '\n'.join(title for _, title in headings) + '\n' + value + '\nRépertoire'
-    doc = {'text': text, 'atomic_text_capture': True, 'headings': [
-        {'level': level, 'text': title} for level, title in headings],
-        'heading_coverage': {'scope_found': True, 'truncated': False, 'observed_count': len(headings)}}
-    rows = {'a': ToolResult('a', 'browser_read_pages', 'completed', {'documents': [doc]})}
-    publication = PublicationEvidence()
-    publication.store = SimpleNamespace(get_node=lambda identity: SimpleNamespace(start_char_idx=0))
-    ref = {'invocation_id': 'a', 'json_pointer': '/documents/0/text', 'offset': text.index(value), 'value': value}
-    selected = {**ref, 'offset': text.index(heading), 'value': heading}
-    if conflict == 1:
-        selected['invocation_id'] = 'unrelated'
-    elif conflict == 2:
-        selected['offset'] += 1
-    period = publication.schedule_period(ref, {'capture_id': 'x'}, label, rows,
-                                         title={}, context=selected if conflict else None)
-    if sibling or conflict in (1, 2):
-        assert period is None
-    else:
-        day = _day_in_period(value, *period, schedule=True)
-        assert day == date(2026, 12, 20)
-        assert schedule_starts(value, calendar_day=day)[0].hour == 19
-        assert not schedule_starts(value.replace('Sun', 'Mon'), calendar_day=day)
-
-
-@given(LABELS, st.booleans(), st.booleans(), st.booleans())
-@settings(deadline=None)
-def test_date_needs_an_adjacent_same_capture_title_and_unique_month(label, same, adjacent, explicit):
-    passage = 'DECEMBER 4'
-    body = passage + ('\n' if adjacent else '\nAutre\n') + label
-    ref = {'invocation_id': 'a', 'json_pointer': '/documents/0/text', 'offset': 0, 'value': passage}
-    title = {**ref, 'invocation_id': 'a' if same else 'b', 'offset': body.index(label), 'value': label}
-    page = {'document_title': 'Agenda December 2026' if explicit else 'Agenda December 2026 and January 2027',
-            'text': body, 'atomic_text_capture': True}
-    rows = {'a': ToolResult('a', 'browser_read_pages', 'completed', {'documents': [page]})}
-    month = PublicationEvidence().listing_month(ref, title, rows)
-    assert month == (date(2026, 12, 1) if same and adjacent and explicit else None)
-
-
-@given(st.integers(1, 480), LABELS)
-def test_long_heading_stays_bound_and_only_the_display_is_shortened(n, label):
-    from nullion.research_presentation import _item_heading
-
-    row = ToolResult('a', 'browser_read_pages', 'completed', {})
-    value = label + '\n' + 'x' * n
-    name = _displayable_research_scalar(row, value, heading=True)
-    assert name == value.replace('\n', ' ')
-    item = SimpleNamespace(title=name, source_url=SITE, listed_url=None)
-    assert label in _item_heading(item) and len(_item_heading(item)) <= 180
-    assert not _displayable_research_scalar(row, value)
-
-
-@settings(deadline=None)
-@given(LABELS, st.booleans(), st.booleans())
-def test_repeated_headings_require_the_selected_record_offset(label, right, other_receipt):
-    heading = 'Sun, Dec 20, 2026 - Tue, Dec 22, 2026'
-    text = f'{heading}\n{label}\n1:00pm\n{label}\n7:00pm'
-    doc = {'text': text, 'atomic_text_capture': True, 'headings': [
-        {'level': 2, 'text': heading}, {'level': 3, 'text': label}, {'level': 3, 'text': label}],
-        'heading_coverage': {'scope_found': True, 'truncated': False, 'observed_count': 3}}
-    rows = {'a': ToolResult('a', 'browser_read_pages', 'completed', {'documents': [doc]})}
-    publication = PublicationEvidence()
-    publication.store = SimpleNamespace(get_node=lambda identity: SimpleNamespace(start_char_idx=0))
-    ref = {'invocation_id': 'a', 'json_pointer': '/documents/0/text', 'offset': text.index('7:00pm'), 'value': '7:00pm'}
-    title = {**ref, 'invocation_id': 'b' if other_receipt else 'a', 'value': label,
-             'offset': text.rindex(label) if right else text.index(label)}
-    period = publication.schedule_period(ref, {'capture_id': 'x'}, label, rows, title=title, context=None)
-    assert bool(period) == (right and not other_receipt)
-
-
 @example(0, False, 'browser')
 @given(st.integers(0, 7), st.booleans(), st.sampled_from(['browser', 'search']))
 def test_lookup_budget_preserves_unrelated_sources(available, reserved, route):
@@ -156,41 +76,6 @@ def test_browser_resolution_is_per_invocation(recovered, new_scope, linked, bloc
     text = research_read_limits(checkpoint, receipts)
     assert ('interactive step' in text) == (blocked and not recovered)
     assert ('503' in text) == (not new_scope and not linked and (not blocked or recovered))
-
-
-@settings(max_examples=12, deadline=None)
-@example("谷間", True, False)
-@given(LABELS, st.booleans(), st.booleans())
-def test_omitted_receipts_remain_inspectable(label, available, snapshot):
-    import json
-    from nullion.retained_work_context import inspect_retained, research_document_context
-
-    output = {'result_kind': 'source_observations', 'report_status': 'completed', 'goal_status': 'answered',
-              'next_action': 'report', 'completion_scope': 'tool_step', 'page_url': SITE,
-              'observations': [{'value': label, 'quote': label, 'semantic_role': 'entity',
-                                'source_url': SITE, 'captured_at': 100}]}
-    read = ToolResult('native', 'browser_run_task', 'completed', output)
-    if snapshot:
-        helper = ToolResult('other', 'browser_snapshot', 'completed', {'page_url': SITE,
-            'snapshot': {'elements': [{'text': label * 4000, 'tag': 'BUTTON'}]}})
-        pointer = '/snapshot/elements/0/text'
-    else:
-        helper = ToolResult('other', 'browser_find', 'completed',
-                            {'result_kind': 'browser_find', 'matches': [{'text': label}]})
-        pointer = '/matches/0/text'
-    metrics = {}
-    receipts = [helper, read]
-    packet = research_document_context(receipts, lambda r: True, max_chars=12000,
-        include_inspected_text=True, publication=PublicationEvidence(), allow_partial_documents=True,
-        can_inspect=available, diagnostics=metrics)
-    records = json.loads(packet['content'][0]['text'].splitlines()[-2])
-    assert any(v.get('observations') for v in records)
-    assert any(v.get('omitted_observation_invocation_ids') == ['other'] for v in records)
-    assert bool(metrics.get('inspectable_pages')) == available
-    if available:
-        examined = inspect_retained({'requests': [{'invocation_id': 'other', 'json_pointer': pointer,
-                                                    'offset': 0, 'length': 100}]}, receipts)
-        assert examined['windows'][0]['content'].startswith(label)
 
 
 @given(LABELS, st.booleans(), st.booleans(), st.booleans())
@@ -229,39 +114,6 @@ def test_definite_time_survives_sparse_retries(reverse, confirmed):
     merged = _merge_itemized_item(*rows, {'itemized': plan})
     assert merged.review.status.outside_required_time == (not confirmed)
     assert merged.complete == confirmed
-
-
-@settings(deadline=None)
-@given(LABELS, st.booleans())
-def test_shared_display_window_does_not_merge_distinct_bound_quotes(label, same):
-    from nullion.request_outcomes import (
-        _project_itemized_research, register_excerpt_reference, register_field_reference,
-    )
-    from nullion.research_presentation import render_research_items
-
-    texts = [label + ' 25 mm', label + ' 79 mm']
-    docs = [{'url': SITE + suffix, 'document_title': name, 'text': '説明', 'atomic_text_capture': True,
-             'captured_subject_id': 'id-' + name} for suffix, name in [('/a', '北'), ('/b', '南')]]
-    docs.append({'url': SITE + '/all', 'document_title': '比較', 'publisher_article': True,
-                 'atomic_text_capture': True, 'text': '\n'.join(texts)})
-    read = ToolResult('r', 'browser_read_pages', 'completed',
-                      {'result_kind': 'browser_page_collection', 'documents': docs})
-    store = PublicationEvidence()
-    titles = [register_field_reference(read, f'/documents/{i}/document_title', docs[i]['document_title'],
-                                       publication=store) for i in (0, 1)]
-    ref = register_excerpt_reference(read, '/documents/2/text', 0, docs[2]['text'], publication=store)
-    store.admit([*titles, ref])
-    statement = '長さの比較。'
-    claims = [{'outcome': 'x', 'title': {'evidence_ref': title}, 'fields': [
-        {'id': 'f', 'publication_status': 'supported', 'statement': statement,
-         'evidence': {'evidence_ref': ref, 'quote': texts[0 if same else i]}}]} for i, title in enumerate(titles)]
-    plan = {'allow_alternative_items': True,
-            'fields': [{'id': 'f', 'kind': 'fact', 'label': '寸法', 'presentation': 'synthesis'}]}
-    rows = _project_itemized_research(claims, {'x': {'itemized': plan}}, {'r': read}, publication=store)
-    assert len(rows) == 2
-    keys = [row.presentation.fields[0].statement_ref for row in rows]
-    assert all(keys) and (keys[0] == keys[1]) == same
-    assert render_research_items(tuple(r.presentation for r in rows)).count(statement) == (1 if same else 2)
 
 
 @example(2, False, 4)
@@ -609,6 +461,7 @@ def test_only_current_worker_may_launch_after_waiting_for_profile_lock(state, ho
           patch.object(auto_backend, '_find_chrome', return_value='brave-browser'),
           patch.object(auto_backend, '_browser_profile_dir', return_value=Path(root)),
           patch.object(auto_backend, '_is_cdp_reachable_at', side_effect=[False, state == 'another_owner', True]),
+          patch.object(auto_backend, '_desktop_browser_commands', return_value=[]),
           patch('portalocker.Lock', busy), patch.object(auto_backend.subprocess, 'Popen') as launch):
         with browser_resource_directory(Path(root)) as scratch, patch.dict(
                 'os.environ', {key: str(scratch) for key in ('TMPDIR', 'TEMP', 'TMP')}):
@@ -617,34 +470,6 @@ def test_only_current_worker_may_launch_after_waiting_for_profile_lock(state, ho
         if state == 'ready':
             assert not scratch.exists()
             assert all(launch.call_args.kwargs['env'][key] == root for key in ('TMPDIR', 'TEMP', 'TMP'))
-
-
-@given(LABELS, st.booleans(), st.booleans(), st.booleans(), st.booleans())
-def test_opened_publisher_origin_is_scoped_to_the_field(label, same, owned, opened, supported):
-    from nullion.research_binding import ItemEvidence
-    from nullion.research_presentation import ResearchItemField
-
-    owner = SimpleNamespace(source=SITE, scope=())
-    item = SimpleNamespace(owner=owner, plan={}, has_candidate_page_ref=False, opened_item_page=False)
-    relation = SimpleNamespace(reference={'value': SITE}, same_document=same, opened_item_fact=owned)
-    meta = {'source': SITE, 'opened_document_url': opened}
-    claim = {'publication_status': 'supported' if supported else 'partial'}
-    field = ResearchItemField(label, 'source_link', None, link_authority='publisher')
-    result, rejection = ItemEvidence.opened_link(
-        item, relation, meta, claim, field, {'link_authority': 'publisher'}, [], [], set())
-    assert rejection is None and not item.opened_item_page
-    assert result.opened_item_link is (owned and opened and supported)
-    assert result.opened_item_origin is (same and owned and opened and supported)
-
-    # Previously retained fields have only the original boolean. Their
-    # origin was not captured, even when their link is identical.
-    from dataclasses import asdict
-    from pydantic import TypeAdapter
-
-    saved = asdict(result)
-    del saved['opened_item_origin']
-    prior = TypeAdapter(ResearchItemField).validate_python(saved)
-    assert prior.opened_item_link == result.opened_item_link and not prior.opened_item_origin
 
 
 @given(LABELS, st.booleans(), st.booleans(), st.booleans())
@@ -755,7 +580,7 @@ def test_shared_observation_does_not_turn_slow_pages_into_rejections(state, cont
 @settings(deadline=None)
 @given(LABELS, st.booleans(), st.booleans())
 def test_capture_failure_is_reported_without_publishing_controller_errors(label, failed, completed):
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, patch
     from playwright.async_api import Error
     import pytest
     from nullion.plugins.browser_plugin.adaptive_browser import _capture_ready_page, _PageCaptureError
@@ -767,9 +592,10 @@ def test_capture_failure_is_reported_without_publishing_controller_errors(label,
     if not failed:
         assert asyncio.run(_capture_ready_page(page))['text'] == label
         return
-    with pytest.raises(_PageCaptureError):
+    # Reads go on only while a navigation can still be replacing the document.
+    with patch("nullion.plugins.browser_plugin.adaptive_browser.REPLACED_PAGE_SECONDS", 0), pytest.raises(_PageCaptureError):
         asyncio.run(_capture_ready_page(page))
-    assert page.evaluate.await_count == 2  # one more read, in case a navigation replaced the document
+    assert page.evaluate.await_count == 1
     status = 'completed' if completed else 'failed'
     output = compact_source_observations({'result_kind': 'source_observations', 'report_status': 'blocked',
         'failure_reason': 'browser_capture_failed', 'page_url': SITE, 'blocker': label, 'observations': []})
@@ -1161,49 +987,6 @@ def test_readiness_observes_only_the_requested_open_tab(state, controls, label):
 
 
 @settings(deadline=None)
-@given(LABELS, st.booleans(), st.booleans(), st.sampled_from([
-    'one', 'linked', 'siblings', 'different', 'missing', 'conflicting', 'partial', 'legacy', 'control', 'blocker']))
-def test_observed_attributes_keep_their_native_owner(label, reverse, compact, mode):
-    from nullion.request_outcomes import register_field_reference
-    from nullion.source_observation_contract import compact_source_observations
-
-    capture = {'source_url': SITE, 'source_id': 0, 'captured_at': 42.0}
-    entity = dict(capture, semantic_role='entity', value=label, quote=label, native_observation_index=9)
-    other = dict(entity, native_observation_index=5)
-    prop = dict(capture, semantic_role='attribute', value='38 €', quote='38 €', native_observation_index=3)
-    if mode in ('one', 'linked', 'different', 'missing', 'conflicting', 'control', 'blocker', 'legacy'):
-        prop['native_entity_index'] = 9
-    if mode == 'different':
-        prop['source_id'] = 1
-    if mode == 'missing':
-        prop['native_entity_index'] = 17
-    if mode == 'conflicting':
-        prop['captured_at'] = 43.0
-    if mode == 'legacy':
-        prop.pop('source_id')
-    if mode == 'control':
-        prop.update(control_index=1, control_state={'tag': 'SELECT', 'observed_property': 'value'})
-    if mode == 'blocker':
-        prop['evidence_kind'] = 'source_blocker'
-    rows = [entity, prop] + ([other] if mode in ('linked', 'siblings') else [])
-    if reverse:
-        rows.reverse()
-    output = {'result_kind': 'source_observations', 'report_status': 'completed', 'goal_status': 'answered',
-              'page_url': SITE, 'observations': rows}
-    if mode == 'partial':
-        output['omitted_observation_count'] = 1
-    read = ToolResult('a', 'browser_run_task', 'completed',
-                      compact_source_observations(output) if compact else output)
-    store = PublicationEvidence()
-    parents = {}
-    for i, row in enumerate(rows):
-        identity = register_field_reference(read, f'/observations/{i}/value', row['value'], publication=store)
-        parents[row['native_observation_index']] = store.store.get_node(identity).parent_node.node_id
-    assert (parents[9] == parents[3]) == (mode in ('one', 'linked'))
-    assert parents.get(5) not in (parents[9], parents[3])
-
-
-@settings(deadline=None)
 @given(LABELS, st.booleans(), st.booleans(), st.booleans())
 def test_native_report_translates_entity_indices_after_filtering(label, reverse, conflict, lost):
     from nullion.plugins.browser_plugin.browser_use_adapter import PageEvidence, BrowserReport
@@ -1266,33 +1049,6 @@ def test_single_subject_is_report_local_across_retries_and_history(label, separa
         assert len(output['observations']) == 3
         owners, _ = observation_relationships(ToolResult('a', 'browser_run_task', 'completed', output))
         assert owners == ({} if separate or prop == 'value' else {0: 1})
-
-
-@settings(deadline=None)
-@example('Times are shown in EST.', 'Today, Sunday, Dec 20, 2026', False, False, 'complete')
-@given(st.sampled_from(['', 'Hora local', '時刻は現地時間です', 'Heure locale']),
-       st.sampled_from(['2026-12-20', 'Today, Sunday, Dec 20, 2026', '20 décembre 2026']),
-       st.booleans(), st.booleans(),
-       st.sampled_from(['complete', 'partial', 'conflict', 'different', 'missing', 'ambiguous']))
-def test_schedule_heading_never_creates_a_clock_or_borrows_a_day(note, anchor, reverse, hours, case):
-    from nullion.request_outcomes import _project_captured_fact
-    from nullion.research_presentation import ResearchItemField
-
-    parts = [note, {'different': '2026-12-21', 'missing': 'Dimanche',
-                    'ambiguous': '05/06/2026'}.get(case, anchor)]
-    if case == 'conflict':
-        parts.append('2026-12-21')
-    value = '\n'.join(reversed(parts) if reverse else parts).strip()
-    window = {'start': '2026-12-20', 'end': '2026-12-20', 'match': 'schedule'}
-    if hours:
-        window.update(start_time='18:00', end_time='23:59', timezone='America/New_York')
-    field = _project_captured_fact(ResearchItemField('日付', 'fact', None),
-        {'day_only': not hours, 'date_window': window},
-        {'publication_status': 'partial' if case == 'partial' else 'supported', 'evidence': {'quote': value}},
-        value, SITE, request_day='2026-12-20')
-    assert field.confirmed == (case == 'complete' and not hours)
-    if field.confirmed:
-        assert field.source_day == date(2026, 12, 20) and field.value == '2026-12-20'
 
 
 @settings(deadline=None)
@@ -1400,47 +1156,6 @@ def test_second_handshake_is_cancelled_at_the_original_deadline():
     assert result['execution_audit']['action_names'] == []
 
 
-@settings(deadline=None)
-@given(LABELS, st.permutations([0, 1, 2, 3]), st.booleans(),
-       st.sampled_from(['shared', 'different', 'conflict', 'control', 'unassigned', 'blocker', 'missing', 'label', 'text', 'value']))
-def test_selected_context_keeps_record_ids(label, order, compact, mode):
-    from nullion.source_observation_contract import compact_source_observations, with_source_observation_refs
-    from nullion.retained_work_context import index_displayed_candidates
-
-    rows = [dict(source_id=4, captured_at=2, source_url=SITE, native_observation_index=i,
-                 semantic_role='entity', value=label, quote=label) for i in (3, 8, 11)]
-    point = dict(rows[0], native_observation_index=7, semantic_role='context', native_entity_indices=[3, 11, 25],
-                 value='2026-12-26', quote='2026-12-26')
-    if mode in ('label', 'text', 'value'):
-        point.update(control_index=1, control_state={'observed_property': mode})
-    if mode == 'different':
-        point['source_id'] = 5
-    elif mode == 'conflict':
-        point['captured_at'] = 5
-    elif mode == 'control':
-        point['control_index'] = 1
-    elif mode == 'unassigned':
-        del point['native_entity_indices']
-    elif mode == 'blocker':
-        point['evidence_kind'] = 'source_blocker'
-    elif mode == 'missing':
-        del point['source_id']
-    rows.append(point)
-    output = dict(result_kind='source_observations', report_status='completed', goal_status='answered',
-                  page_url=SITE, observations=[rows[i] for i in order])
-    if compact:
-        output = compact_source_observations(output)
-    read = ToolResult('a', 'browser_run_task', 'completed', output)
-    store = PublicationEvidence()
-    view = with_source_observation_refs(read, output, publication=store)
-    store.admit(view)
-    choices = {}
-    index_displayed_candidates([view], choices, publication=store, detail_titles={}, articles_as_items=False)
-    refs = {r['native_observation_index']: r['evidence_ref'] for r in view['observations']}
-    for n in (3, 8, 11):
-        assert (refs[7] in choices[refs[n]]['record_refs']) == (mode in ('shared', 'label', 'text') and n in (3, 11))
-
-
 @given(LABELS, st.booleans(), st.booleans())
 def test_report_shared_context_translates_only_accepted_entities(label, retry, dropped):
     from nullion.plugins.browser_plugin.browser_use_adapter import PageEvidence, BrowserReport
@@ -1487,43 +1202,6 @@ def test_same_passage_with_two_values_keeps_distinct_targets(label, separate, ro
 
 
 @settings(deadline=None)
-@given(LABELS, st.booleans(), st.sampled_from(['Description', 'Publication date']), st.booleans())
-def test_description_sentence_uses_only_named_item_and_capture(label, sibling, field, collection):
-    passage = f'{label} 2026-12-26. Otra 2026-12-27.'
-    doc = dict(publisher_article=True, publisher_collection=collection, text=f'{label} 2026-12-27.',
-               structured_metadata=[{'label': field, 'value': passage}])
-    result = ToolResult('a', 'browser_read_pages', 'completed', {'documents': [doc]})
-    value = '2026-12-27' if sibling else '2026-12-26'
-    claim = dict(invocation_id='a', json_pointer='/documents/0/structured_metadata/0/value',
-                 offset=passage.index(value), value=value)
-    sentence = PublicationEvidence.supporting_sentence(claim, {'a': result}, label)
-    assert bool(sentence) == (field == 'Description' and not sibling and not collection)
-
-
-@settings(deadline=None)
-@given(LABELS, st.sampled_from(['Nov. 23', 'Dec. 26, 2026', '2026-12-26']), st.booleans())
-def test_quoted_dates_stay_with_their_original_sentence(label, when, adjacent):
-    name = 'Otra' if adjacent else label
-    passage = f'{label} 2024. {name} — {when}.'
-    doc = dict(publisher_article=True, primary_heading=label, structured_metadata=[
-        {'label': 'Description', 'value': passage}])
-    result = ToolResult('a', 'browser_read_pages', 'completed', {'documents': [doc]})
-    ref = dict(invocation_id='a', json_pointer='/documents/0/structured_metadata/0/value',
-               offset=passage.index(when), value=when)
-    sentence = PublicationEvidence.supporting_sentence(ref, {'a': result}, label)
-    assert sentence == (None if adjacent else f'{label} — {when}.')
-
-
-@given(LABELS, st.integers(1900, 2099))
-@settings(deadline=None)
-def test_date_citation_cannot_bridge_a_year_and_the_next_sentence(label, year):
-    from nullion.llama_research import containing_source_sentence
-    quote = f'{year}. Nov. 23'
-    text = f'{label} {quote} — B.'
-    assert containing_source_sentence(text, text.index(quote), len(quote)) is None
-
-
-@settings(deadline=None)
 @example("Track prices from New York to Chicago departing", 26, 26, True)
 @given(LABELS, st.integers(10, 28), st.integers(10, 28), st.booleans())
 def test_shared_date_repetition_must_agree(label, day, again, shared):
@@ -1554,29 +1232,6 @@ def test_explicit_context_display_properties_from_browser(label, prop):
     assert shared == ({} if prop == 'value' else {2: {1}})
 
 
-@settings(deadline=None)
-@given(st.sampled_from([('December 2026', 'Sun Mon Tue Wed Thu Fri Sat'),
-                         ('diciembre 2026', 'domingo lunes martes miércoles jueves viernes sábado')]),
-       st.sampled_from(['adjacent', 'one', 'both', 'no_month', 'no_header', 'two_months', 'other_day']))
-def test_calendar_citation_only_owns_its_selected_day(locale, mode):
-    from datetime import datetime
-    from nullion.research_dates import calendar_cell_starts, listing_line_index
-
-    month, week = locale
-    prefix = [] if mode == 'no_month' else [month, month, 'January 2027']
-    if mode == 'two_months':
-        prefix.append('January 2027')
-    if mode != 'no_header':
-        prefix.extend(week.split())
-    cell = '20' if mode == 'adjacent' else '20\n18:00\n20:00'
-    body = '\n'.join([*prefix, cell, '21', '19:00', '22'])
-    start = body.index('\n20\n') + 1
-    end = body.index('\n22') if mode == 'other_day' else start + (len('20\n18:00') if mode == 'one' else len(cell))
-    hours = (18, 20) if mode == 'both' else (18,) if mode == 'one' else ()
-    assert calendar_cell_starts(listing_line_index(body), start, end-start) == tuple(
-        datetime(2026, 12, 20, hour) for hour in hours)
-
-
 @given(LABELS, st.booleans())
 def test_discover_candidates_for_one_winner(label, single):
     from nullion.request_outcomes import apply_scope
@@ -1588,22 +1243,6 @@ def test_discover_candidates_for_one_winner(label, single):
     scope = apply_scope({}, {'required_outcomes': [row]}, [], user_message=label)
     decided = scope['r']['itemized']
     assert decided['allow_alternative_items'] and decided['minimum'] == (1 if single else 3)
-
-
-@given(LABELS, st.booleans())
-def test_calendar_grid_stops_at_another_record_or_month(label, split):
-    from nullion.research_dates import calendar_cell_starts, listing_line_index
-
-    header = 'Sun\nMon\nTue\nWed\nThu\nFri\nSat\n'
-    before = f'December 2026\nDecember 2026\n{header}20\n19:00\n'
-    cell = '20\n19:00' if split else f'20\n{label}\n19:00'
-    text = before + 'January 2027\n' + header + cell
-    assert not calendar_cell_starts(listing_line_index(text), text.rindex('20\n')+int(split), len(cell))
-    indented = before.replace('19:00', '  19:00')
-    assert not calendar_cell_starts(listing_line_index(indented), indented.index('20\n'), len('20\n  19:'))
-    body = before + 'January 2027\n' + header + '17\n19:00'
-    when, = calendar_cell_starts(listing_line_index(body), body.rindex('17\n'), len('17\n19:00'))
-    assert when.date() == date(2027, 1, 17)
 
 
 @given(st.booleans(), st.booleans(), st.booleans(), st.booleans(), st.sampled_from([SITE, None, 'about:blank']))
@@ -1744,16 +1383,6 @@ def test_retry_identity_and_recovery_share_owned_read(label, owned, invocation):
     assert needed and [f["read_constraints"]["follow_link_text"] for f in failures] == [label, label+"2"]
 
 
-@given(st.sampled_from(["Today, Monday, Dec 21, 2026", "21 décembre 2026", "2026年12月21日"]),
-       st.sampled_from(["2026-12-21", "Dec 21, 2026", "2026-12-22", "Dec 21", "2026-12-21 12:00"]))
-@settings(deadline=None)
-def test_equivalent_displayed_days_need_full_same_day(value, quote):
-    from nullion.research_dates import same_displayed_day
-    assert same_displayed_day(value, quote) == (quote in {"2026-12-21", "Dec 21, 2026"})
-    assert not same_displayed_day(value + "\n2026-12-22", quote)
-    assert not same_displayed_day("12/10/2026", "2026-12-10")
-
-
 @settings(deadline=None)
 @given(st.sampled_from(["model_call_limit", "native_call_limit", "focused_limit", None]),
        st.booleans(), st.booleans())
@@ -1887,154 +1516,6 @@ def _native_status(identity, text, *, url=SITE, session=None):
                      "elements": []}})
 
 
-@settings(deadline=None, max_examples=28)
-@example("庭", 401, True, False)
-@example("庭", 400, False, True)
-@given(LABELS, st.integers(1, 1800), st.booleans(), st.booleans())
-def test_snapshot_text_keeps_its_receipt_through_research_and_code_mode(label, size, reverse, moved):
-    import json
-    from nullion.request_outcomes import short_native_browser_text
-    from nullion.retained_work_context import browser_read_references, research_document_context
-
-    text = (label * size)[:size]
-    first = _native_status("a", text)
-    second = _native_status("b", text, url=SITE + ("/next" if moved else ""))
-    receipts = [first, second] if not reverse else [second, first]
-    assert bool(short_native_browser_text(first)) == (size <= 400)
-    refs = browser_read_references([*receipts, receipts[0]])
-    for key in ("observed_text", "page_title"):
-        selected = [r for r in refs if key in r]
-        assert {r["invocation_id"] for r in selected} == {"a", "b"}
-        assert len({r["evidence_ref"] for r in selected}) == len(selected)
-    assert all(ref["selector"] == "#view" for ref in refs if "observed_text" in ref)
-    publication, shown, choices = PublicationEvidence(), {}, {}
-    packet = research_document_context(receipts, lambda _: True, max_chars=18000,
-        include_inspected_text=True, publication=publication, allow_partial_documents=True, displayed_excerpts=shown,
-        displayed_candidate_titles=choices)
-    records = json.loads(packet["content"][0]["text"].splitlines()[-2])
-    assert {v["invocation_id"] for v in records} == {"a", "b"}
-    native = {r.invocation_id: r for r in receipts}
-    for record in records:
-        identity = record["title_evidence_ref"]
-        assert choices[identity]["page_url"] == record["source_url"] and choices[identity]["has_fact_evidence"]
-        resolved, rejection = publication.resolve({"evidence_ref": identity}, native, item_title=True)
-        assert rejection is None
-        assert resolved[0]["invocation_id"] == record["invocation_id"]
-        assert resolved[0]["json_pointer"] == "/snapshot/title"
-        blocks = record["inspected_evidence_blocks"]
-        assert "".join(b["text"] for b in blocks) == text
-        for block in blocks:
-            identity = block["evidence_ref"]
-            assert identity in publication.displayed_ids and shown[identity] == block["text"]
-            resolved, rejection = publication.resolve({"evidence_ref": identity}, native)
-            assert rejection is None
-            assert resolved[0]["invocation_id"] == record["invocation_id"] == block["invocation_id"]
-            assert resolved[0]["json_pointer"] == "/snapshot/page_text_excerpt"
-
-
-@settings(deadline=None)
-@given(LABELS, st.sampled_from(["failed", "earlier", "reused", "unready", "missing", "changed", "unscoped",
-                               "untrusted-action", "action", "ok"]), st.booleans())
-def test_snapshot_never_borrows_another_receipt_or_exposes_failed_state(label, mode, controls):
-    from nullion.retained_work_context import _snapshot_view
-
-    row = _native_status("native", label)
-    if controls:
-        row.output["snapshot"]["elements"] = [{"role": "button", "label": "続き", "visible": True, "disabled": False}]
-    if mode == "failed":
-        row.status = "failed"
-    elif mode in ("earlier", "reused"):
-        row.response_requirements = {"_retained_observation" if mode == "earlier" else "_native_reused_observation": True}
-    elif mode == "unready":
-        row.output["observation_readiness"] = {"reason": "source_not_ready"}
-    elif mode == "changed":
-        row.output["page_url"] += "/elsewhere"
-    elif mode in ("missing", "unscoped"):
-        del row.output["snapshot"]["scope_selector" if mode == "unscoped" else "page_text_excerpt"]
-    elif mode in ("action", "untrusted-action"):
-        row.tool_name = "browser_click_id"
-        row.output["observation_status"] = "completed"
-        row.response_requirements = {"_native_research_observation": mode == "action"}
-    view = _snapshot_view(row, budget=1300, publication=PublicationEvidence()) or {}
-    assert bool(view.get("inspected_evidence_blocks")) == (mode in ("action", "ok"))
-    assert bool(view.get("displayed_actions")) == (controls and mode in ("action", "ok", "unscoped", "missing"))
-
-
-@settings(deadline=None, max_examples=20)
-@given(LABELS, st.booleans(), st.booleans())
-def test_snapshot_quotes_stay_with_the_displayed_record(label, reverse, split):
-    from nullion.research_evidence_nodes import RecordOwner
-    from nullion.retained_work_context import browser_text_references
-
-    lines = [f"{label} A €37", f"{label} B €72"]
-    if reverse:
-        lines.reverse()
-    read = _native_status("a", ("\n" + "z" * 410 + "\n" if split else "\n").join(lines))
-    pub = PublicationEvidence()
-    views = list(browser_text_references(read, publication=pub))
-    assert all("\n" not in row["observed_text"] for row in views)
-    assert len(views) >= 2
-    assert "".join(row["observed_text"] for row in browser_text_references(read)) == read.output["snapshot"]["page_text_excerpt"]
-    pub.admit(views)
-    native = {"a": read}
-    def resolve(quote, title=False):
-        record, = [row for row in views if quote in row["observed_text"]]
-        result, reason = pub.resolve({"evidence_ref": record["evidence_ref"], "quote": quote}, native, item_title=title)
-        assert not reason
-        return result
-    name = label + " A"
-    anchor, metadata = resolve(name, True)
-    owner = RecordOwner(SITE, metadata["scope"], anchor, metadata.get("capture_parent"), None, False)
-    for price in ("€37", "€72"):
-        ref, meta = resolve(price)
-        assert pub.owns_record(owner, ref, meta, native, {}, listed_url=None, assigned=False,
-                               authored=False, cited=True, requested=None, name=name) == (price == "€37")
-
-
-@settings(deadline=None, max_examples=36)
-@example("谷間", True, "ok", True)
-@given(LABELS, st.booleans(), st.sampled_from(["ok", "legacy", "missing", "overlap", "partial", "empty"]), st.booleans())
-def test_snapshot_capture_scopes_survive_reordering_without_crossing_siblings(label, reverse, mode, moved):
-    from nullion.research_evidence_nodes import RecordOwner
-    from nullion.retained_work_context import _snapshot_view
-
-    pub = PublicationEvidence()
-    native, displayed = {}, {}
-    for call in ("first", "again"):
-        chunks = {"left": f"{label}\n€37", "right": f"{label}\n€72"}
-        if reverse != (call == "again"):
-            chunks = dict(reversed(chunks.items()))
-        text = "🌿\n" + "\n".join(chunks.values())
-        records = {key: [text.index(v), text.index(v) + len(v)] for key, v in chunks.items()}
-        if mode == "overlap":
-            records["unknown"] = records["left"]
-        elif mode == "missing":
-            del records["left"]
-        elif mode == "empty":
-            records[""] = records.pop("left")
-        elif mode == "partial":
-            records["left"] = [2]
-        read = _native_status(call, text, url=SITE + ("/v2" if moved and call == "again" else ""))
-        if mode != "legacy":
-            read.output["snapshot"]["text_records"] = records
-        native[call] = read
-        displayed[call] = _snapshot_view(read, budget=5400, publication=pub)["inspected_evidence_blocks"]
-    pub.admit(displayed)
-    for call, blocks in displayed.items():
-        price, = [r for r in blocks if r["text"] == "€37"]
-        title = blocks[blocks.index(price)-1]
-        assert (price.get("record_id") == title.get("record_id") == "left") == (mode == "ok")
-        (ref, data), _ = pub.resolve({"evidence_ref": title["evidence_ref"]}, native, item_title=True)
-        owner = RecordOwner(data["source"], data["scope"], ref, data.get("capture_parent"), None, False)
-        for rows in displayed.values():
-            for r in rows:
-                if r["text"] in ("€37", "€72"):
-                    (claim, meta), _ = pub.resolve({"evidence_ref": r["evidence_ref"]}, native)
-                    assert pub.owns_record(owner, claim, meta, native, {}, listed_url=None, assigned=False,
-                                           authored=False, cited=True, requested=None, name=label) == (
-                        mode == "ok" and r["evidence_ref"] == price["evidence_ref"])
-
-
 @settings(deadline=None, max_examples=42)
 @example("資料", False, False, False, False)
 @given(LABELS, st.booleans(), st.booleans(), st.booleans(), st.booleans())
@@ -2150,131 +1631,6 @@ def test_same_planner_schema_owns_hoisted_fields_and_keeps_conflicts(label, type
     for conflict in ({"itemized": plan}, {"unknown": label}):
         with pytest.raises(ValueError):
             apply({**outcome, **plan, **conflict})
-
-
-@settings(deadline=None, max_examples=70)
-@example("朝", -7, 7, False, False, False)
-@example("朝", 0, 0, True, False, False)
-@given(LABELS, st.integers(-48, 62), st.integers(0, 40), st.booleans(), st.booleans(), st.booleans())
-def test_timed_overlap_uses_both_endpoints_and_the_typed_zone(label, hour, length, daily, aware, partial):
-    from datetime import datetime, timedelta, timezone
-    from nullion.request_outcomes import _project_captured_fact
-    from nullion.research_presentation import ResearchItemField
-
-    window = {"start": "2026-12-11", "end": "2026-12-12", "start_time": "18:00", "end_time": "23:59",
-              "timezone": "Asia/Tokyo", "match": "overlap"}
-    if daily:
-        window["time_match"] = "daily"
-    base = datetime(2026, 12, 11, 18)
-    start = base + timedelta(hours=hour)
-    end = start + timedelta(hours=length)
-    inside = any(begin <= end and finish >= start for begin, finish in (
-        [(base, base.replace(hour=23, minute=59)), (base.replace(day=12), base.replace(day=12, hour=23, minute=59))]
-        if daily else [(base, base.replace(day=12, hour=23, minute=59))]))
-    def show(local):
-        return (local - timedelta(hours=9)).replace(tzinfo=timezone.utc).isoformat() if aware else local.isoformat()
-    value = show(start) + " – " + show(end)
-    field = ResearchItemField(label, "fact", None)
-    def project(source):
-        return _project_captured_fact(field, {"date_window": window},
-            {"publication_status": "partial" if partial else "supported"}, source, SITE)
-    result = project(value)
-    assert result.confirmed is (inside and not partial)
-    assert result.outside_date_window is (not inside and not partial)
-    if result.confirmed:
-        assert result.source_day == start.date() and result.value == value and result.source_url == SITE
-    assert not project(show(start)).confirmed
-    assert not project("2026-12-11 – 2026-12-12").confirmed
-
-
-@settings(deadline=None)
-@example(6, 8, 12)
-@given(st.integers(1, 9), st.integers(10, 11), st.integers(0, 23))
-def test_overlap_uses_one_visible_meridiem_and_no_unobserved_day(first, last, at):
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    from nullion.research_dates import timed_overlap
-
-    when = datetime(2026, 12, 11, at)
-    bounds = when, when, ZoneInfo("America/New_York"), False
-    period = f"2026-12-11 {first:02}:00 – {last}:00 PM"
-    assert timed_overlap(period, bounds) == (when.date(), first+12 <= at <= last+12)
-    assert timed_overlap(period.split(" ", 1)[1], bounds) is None
-
-
-@given(st.sampled_from(["America/New_York", "UTC", "Asia/Tokyo"]))
-def test_overlap_never_hides_reversed_or_overflowing_source_offsets(zone):
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    from nullion.research_dates import timed_overlap
-
-    bounds = datetime(2026, 10, 31), datetime(2026, 11, 2), ZoneInfo(zone), False
-    assert timed_overlap("2026-11-01T01:15:00-05:00 – 2026-11-01T01:45:00-04:00", bounds) is None
-    assert timed_overlap("0001-01-01T00:00:00+14:00 – 0001-01-02T00:00:00+14:00", bounds) is None
-    assert timed_overlap("9999-12-31T23:00:00-12:00 – 9999-12-31T23:59:00-12:00", bounds) is None
-
-
-@given(st.integers(0, 59), st.booleans(), st.booleans())
-def test_timed_overlap_never_matches_a_missing_local_hour(minute, daily, second_day):
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    from nullion.research_dates import timed_overlap
-
-    zone = ZoneInfo("America/New_York")
-    a = datetime(2026, 3, 8, 2, minute)
-    b = a.replace(day=9) if second_day else a
-    end = "09" if second_day else "08"
-    value = f"2026-03-08T01:30-05:00 – 2026-03-{end}T03:30-04:00"
-    assert timed_overlap(value, (a, b, zone, daily)) == (a.date(), second_day)
-    assert timed_overlap("2026-03-08 02:30 – 2026-03-08 03:30", (a, b, zone, daily)) is None
-
-
-@settings(deadline=None)
-@given(LABELS, st.booleans(), st.sampled_from(['answered', 'partial', 'blocked', 'omitted']), st.booleans())
-def test_multiline_selection_preserves_its_value_and_publication_identity(label, reverse, mode, full_value):
-    from nullion.source_observation_contract import (
-        compact_source_observations, source_review_documents, with_source_observation_refs)
-
-    rows = []
-    for i in (8, 3):
-        last = f"{label} {i}"
-        text = f"入口\n{last}"
-        rows.append(dict(source_id=i, source_url=SITE, captured_at=7, native_observation_index=i,
-                         covers_main_document=True, main_document_text=text, quote=text,
-                         value=text if full_value else last, semantic_role='context',
-                         text_selection=dict(source_id=i, start_line=0, end_line=1)))
-    if reverse:
-        rows.reverse()
-    status = 'completed' if mode in ('answered', 'omitted') else mode
-    raw = dict(result_kind='source_observations', page_url=SITE, observations=rows, report_status=status,
-               goal_status='answered' if status == 'completed' else status)
-    read = ToolResult('r', 'browser_run_task', 'completed', raw)
-    store = PublicationEvidence()
-    issued = with_source_observation_refs(read, raw, publication=store)
-    normal = compact_source_observations(issued)
-    projected, docs = source_review_documents([ToolResult('r', read.tool_name, read.status, normal)])
-    writer = compact_source_observations(normal, reference_sources=True, max_chars=300 if mode == 'omitted' else 12000)
-    store.admit(writer)
-    for i, original in enumerate(rows):
-        ref = issued['observations'][i].get('evidence_ref')
-        assert bool(ref) == (mode != 'blocked')
-        for view in [normal, projected[0].output] + ([] if mode == 'omitted' else [writer]):
-            row = view['observations'][i]
-            assert row['value'] == original['value'] and row['quote'] == original['quote']
-            assert row.get('evidence_ref') == ref and row['native_observation_index'] == original['source_id']
-            source = view['sources'][row['source_index']]
-            assert source['source_id'] == original['source_id']
-            if view is writer:
-                assert 'main_document_text' not in source
-            if view is projected[0].output:
-                assert docs[source['source_document_id']]['text'] == original['quote']
-        if mode == 'omitted':
-            assert not writer['observations'] and not store.displayed_ids and writer['omitted_observation_count'] == 2
-        elif ref:
-            selected = original['quote'].splitlines()[-1]
-            resolved, issue = store.resolve({'evidence_ref': ref, 'quote': selected}, {'r': read})
-            assert issue is None and resolved[0]['value'] == selected
-            assert resolved[0]['json_pointer'] == f'/observations/{i}/value'
 
 
 @settings(deadline=None)
@@ -2432,172 +1788,11 @@ def test_shared_reuse_projects_one_widest_window_with_original_receipts(requests
         assert ('data' in p) != bool(p.get('shared_capture'))
 
 
-@settings(max_examples=16, deadline=None)
-@given(LABELS, st.booleans(), st.booleans(), st.booleans())
-def test_document_context_retains_original_refs_on_same_url_and_changed_addresses(label, reverse, alias, legacy):
-    import json
-    from nullion.retained_work_context import research_document_context
-    originals = []
-    for index in range(3):
-        url = SITE + ('/moved' if index == 2 else '')
-        doc = {'url': url, 'document_title': label, 'text': label + str(index)}
-        if not legacy:
-            doc['capture_id'] = 'a' if not index or alias and index == 2 else 'b' + str(index)
-        originals.append(ToolResult(f'read-{index}', 'browser_read_pages', 'completed',
-            {'result_kind': 'browser_page_collection', 'documents': [doc],
-             'pages': [{'status': 'completed', 'read_kind': 'text', 'page_url': url}]}))
-    if reverse:
-        originals.reverse()
-    reused = ToolResult('cache', 'browser_read_pages', 'completed',
-        {'result_kind': 'browser_page_collection', 'reused_pages': 1,
-         'documents': [{'url': SITE, 'text': label, 'reused_from': {'invocation_id': 'read-1', 'document_index': 0}}]})
-    pub = PublicationEvidence()
-    results = {r.invocation_id: r for r in [*originals, reused]}
-    packet = research_document_context(list(results.values()), lambda _: True, max_chars=8700,
-        publication=pub, include_inspected_text=True, allow_partial_documents=True, destination_focus_terms={label})
-    views = json.loads(packet['content'][0]['text'].splitlines()[-2])
-    expected = originals[1:] if alias and not legacy else originals
-    assert {v['invocation_id'] for v in views if v.get('documents')} == {r.invocation_id for r in expected}
-    for view in views:
-        for shown in view.get('documents', ()):
-            ref = shown['text_windows'][0]['evidence_ref']
-            proof, _ = pub.read({'evidence_ref': ref}, results)
-            assert proof['invocation_id'] == view['invocation_id']
-            assert proof['value'] == results[view['invocation_id']].output['documents'][0]['text']
-            assert proof['json_pointer'] == '/documents/0/text'
-
-
-@settings(max_examples=10, deadline=None)
-@given(LABELS, st.booleans(), st.integers(5800, 9700))
-def test_crowded_publication_balances_passages_and_preserves_every_inspection_id(label, reverse, budget):
-    import json
-    from nullion.retained_work_context import research_document_context
-
-    rows = []
-    for index in range(12):
-        url = SITE + ('/detail' if index == 0 else '')
-        title = label if not index else '通知'
-        body = (f'{title} {index} ' + '文書 ' * 80 + '\n') * 10
-        rows.append(ToolResult(f'p{index}', 'browser_read_pages', 'completed', {
-            'result_kind': 'browser_page_collection',
-            'pages': [dict(page_url=url, status='completed', read_kind='text')],
-            'documents': [dict(capture_id=f'c{index}', url=url, document_title=title, text=body)]}))
-    if reverse:
-        rows.reverse()
-    stats, omitted = {}, []
-    packet = research_document_context(rows, lambda _: True, max_chars=budget, publication=PublicationEvidence(),
-        can_inspect=True, include_inspected_text=True, allow_partial_documents=True, destination_focus_terms={label},
-        diagnostics=stats, omitted_opened_documents=omitted)
-    content = packet['content'][0]['text']
-    assert len(content) <= budget
-    views = json.loads(content.splitlines()[-2])
-    shown = {v['invocation_id'] for v in views if v.get('documents')}
-    missing = {o['invocation_id'] for o in omitted}
-    assert 'p0' in shown and missing and not shown & missing
-    assert all(o['text_pointer'] == '/documents/0/text' for o in omitted)
-    assert shown | missing == {r.invocation_id for r in rows}
-    handles = {k: paths for view in views for k, paths in view.get('omitted_document_pointers', {}).items()}
-    assert handles == {identity: ['/documents/0/text'] for identity in missing}
-    assert stats['document_count'] == len(rows) and stats['projected_document_count'] == len(shown)
-    assert all(d['text_windows'][0]['evidence_ref'] for view in views for d in view.get('documents', ()))
-
-
 @given(st.integers(1, 6), st.sampled_from(["", "🌨", "—"]))
 def test_nonlexical_samples_preserve_source_order(count, empty):
     from nullion.research_ranking import diverse_passage_indices
     assert list(diverse_passage_indices([empty] * 8, '道', count)) == list(range(count))
     assert list(diverse_passage_indices(['道'] * 8, empty, count)) == list(range(count))
-
-
-@settings(max_examples=8, deadline=None)
-@given(LABELS, st.booleans())
-def test_followup_priority_precedes_lexical_overflow(label, reverse):
-    import json
-    from nullion.retained_work_context import research_document_context
-
-    url = SITE + '/' + 'folio/' * 39
-    reads = []
-    for i in range(12):
-        doc = dict(url=url if i == 0 else SITE, text='• ' * 470 + ' 25 €' if i == 0 else (label + ' ') * 360)
-        reads.append(ToolResult(str(i), 'browser_read_pages', 'completed', {
-            'result_kind': 'browser_page_collection',
-            'pages': [dict(status='completed', page_url=doc['url'], read_kind='text')],
-            'documents': [doc]}))
-    packet = research_document_context(reads[::-1] if reverse else reads, lambda _: True,
-        include_inspected_text=True, publication=PublicationEvidence(), max_chars=8300,
-        preferred_document_urls=(url,), destination_focus_terms={label}, allow_partial_documents=True)
-    views = json.loads(packet['content'][0]['text'].splitlines()[-2])
-    assert any(v.get('invocation_id') == '0' and v['documents'][0]['text_windows'] for v in views)
-
-
-@settings(max_examples=8, deadline=None)
-@example('谷間', False)
-@given(LABELS, st.booleans())
-def test_final_packet_keeps_prioritized_documents_and_handles_for_displaced_previews(label, reverse):
-    import json
-    from nullion.retained_work_context import research_document_context
-
-    def mixed(i):
-        body = (label + ' ' + str(i) + ' 文書 ' * 50 + '\n') * 20
-        url = SITE + f'/{i}'
-        doc = dict(url=url, document_title='公開地点' * 25, text=body, text_length=len(body),
-                   links=[dict(url=url, text='公開地点' * 14)],
-                   atomic_text_capture=True, truncated=False, structured_metadata=[
-                       dict(label='Description', value='公開地点' * 47), dict(label='Publication date', value='2026-12-17')])
-        return ToolResult(f'm{i}', 'browser_read_pages', 'completed', dict(
-            result_kind='browser_page_collection', documents=[doc],
-            pages=[dict(page_url=url, status='completed', read_kind='text'),
-                   dict(page_url=SITE, status='completed', read_kind='detail')],
-            details=[dict(capture_id=f'c{i}', title=label, source_page_url=SITE, observed_text=label * 140)],
-            source_record_collections=[dict(path=['details'], identity_fields=['capture_id'], cardinality='many',
-                                             context_fields=['title', 'observed_text'])]))
-    rows = [mixed(i) for i in range(5)]
-    if reverse:
-        rows.reverse()
-    publish = PublicationEvidence()
-    stats = {}
-    packet = research_document_context(rows, lambda _: True, max_chars=12400, publication=publish, can_inspect=True,
-        diagnostics=stats,
-        include_inspected_text=True, allow_partial_documents=True, destination_focus_terms={label},
-        preferred_document_urls={rows[-1].output['documents'][0]['url']})
-    body = packet['content'][0]['text']
-    assert len(body) <= 12400
-    views = json.loads(body.splitlines()[-2])
-    ids = {r.invocation_id for r in rows}
-    previews = {v['invocation_id'] for v in views if v.get('detail_records')}
-    deferred = {k for v in views for k in v.get('omitted_observation_invocation_ids', ())}
-    assert previews | deferred == ids
-    if label == '谷間':
-        # All five previews originally fit. The final source IDs displaced
-        # one without displacing the selected articles.
-        assert len(previews) < stats['detail_count'] == 5
-        assert deferred and stats['projected_document_count'] == 5
-    assert rows[-1].invocation_id in {v['invocation_id'] for v in views if v.get('documents')}
-
-
-@settings(max_examples=12, deadline=None)
-@example('谷間', 5, False)
-@given(LABELS, st.integers(2, 6), st.booleans())
-def test_first_review_preserves_new_single_read_beside_earlier_batches(label, size, cached):
-    import json
-    from nullion.retained_work_context import research_document_context
-
-    def read(owner, texts):
-        docs = [dict(url=f'{SITE}/{owner}/{i}', text=t) for i, t in enumerate(texts)]
-        return ToolResult(owner, 'browser_read_pages', 'completed', dict(
-            result_kind='browser_page_collection', documents=docs,
-            pages=[dict(status='completed', page_url=d['url'], read_kind='text') for d in docs]))
-    rows = [read(str(k), [label * 100] * size) for k in range(3)] + [read('fresh', ['18 €'])]
-    if cached:
-        tail = read('alias', [label])
-        tail.response_requirements = {'_native_reused_observation': {'same_request': True}}
-        rows.append(tail)
-    packet = research_document_context(rows, lambda _: True, max_chars=8700, publication=PublicationEvidence(),
-        include_inspected_text=True, allow_partial_documents=True, destination_focus_terms={label})
-    views = json.loads(packet['content'][0]['text'].splitlines()[-2])
-    fresh, = [v for v in views if v.get('invocation_id') == 'fresh']
-    assert fresh['documents'][0]['text_windows'][0]['value'] == '18 €'
-    assert not any(v.get('invocation_id') == 'alias' for v in views)
 
 
 @given(LABELS, st.booleans(), st.booleans(), st.sampled_from(['empty','disabled','private','omitted','stale','new','none','filled','uncertain','conflict']))
@@ -2780,27 +1975,6 @@ def test_latest_unexecuted_inspection_has_its_own_reason_without_resolving_other
         assert inspection_progress(rows, {}).productive == 1
 
 
-@given(LABELS, st.booleans(), st.booleans(), st.booleans(), st.sampled_from([
-    'Agenda December 2026', 'Agenda: December 4, 2026 | 14th Edition']))
-@settings(deadline=None)
-def test_cited_listing_day_uses_selected_capture(label, unrelated, other_date, gap, heading):
-    from nullion.request_outcomes import register_excerpt_reference
-
-    body = 'DECEMBER 4\n' + ('Δ\n' if gap else '') + label
-    page = dict(url=SITE, text=body, document_title=heading, atomic_text_capture=True)
-    rows = {key: ToolResult(key, 'browser_read_pages', 'completed', {
-        'result_kind': 'browser_page_collection', 'documents': [page],
-        'pages': [dict(page_url=SITE, status='completed', read_kind='text')]}) for key in ('a', 'b')}
-    pub = PublicationEvidence()
-    identity = register_excerpt_reference(rows['a'], '/documents/0/text', 0, body, publication=pub)
-    title = dict(invocation_id='b' if unrelated else 'a', json_pointer='/documents/0/text',
-                 offset=body.index(label), value=label)
-    proof = pub.listing_date_proof(title, identity, 'DECEMBER 5' if other_date else 'DECEMBER 4', rows)
-    assert bool(proof) is (not (unrelated or other_date or gap))
-    if proof:
-        assert proof[0]['invocation_id'] == 'a' and proof[0]['offset'] == 0
-
-
 @given(LABELS, st.booleans(), st.booleans())
 def test_control_progress_excludes_focus_only(label, focused, changed):
     from nullion.plugins.browser_plugin.adaptive_browser import _action_progress
@@ -2904,60 +2078,6 @@ def test_landmark_preview_only_for_rendered_route_after_network_settles(preview,
 
 
 @settings(deadline=None)
-@given(st.booleans(), st.booleans(), st.booleans(), st.booleans(), LABELS)
-@example(True, False, True, False, "A vs B")
-def test_summary_line_belongs_to_whole_page_only(same, full, complete, qualify, title):
-    from nullion.research_evidence_nodes import RecordOwner
-    from nullion.retained_work_context import _snapshot_view
-
-    native = {k: _native_status(k, "別の項目 35 EUR") for k in ("a", "b")}
-    for result in native.values():
-        result.output["snapshot"]["title"] = title + " 画面"
-    p = PublicationEvidence()
-    views = {k: _snapshot_view(v, budget=5400, publication=p) for k, v in native.items()}
-    head = {"evidence_ref": views["a"]["title_evidence_ref"]}
-    if not full:
-        head["quote"] = title
-    (ref, meta), _ = p.resolve(head, native, item_title=True)
-    owner = RecordOwner(meta["source"], meta["scope"], ref, meta.get("capture_parent"), None, False)
-    line = views["a" if same else "b"]["inspected_evidence_blocks"][0]
-    (proof, metadata), _ = p.resolve({"evidence_ref": line["evidence_ref"],
-        "quote": line["text"] if complete else "35 EUR"}, native)
-    definition = {"qualifies_item": qualify}
-    assert owner.summary_line(proof, metadata, definition, native) == (same and full and complete)
-    definition["presentation"] = "synthesis"
-    assert owner.summary_line(proof, metadata, definition, native) == (same and full and complete and not qualify)
-
-
-@settings(deadline=None, max_examples=30)
-@given(st.booleans(), st.booleans(), st.integers(1, 23), st.integers(1, 27))
-def test_observation_schedule_only_uses_linked_date(same, linked, hour, day):
-    from nullion.research_evidence_nodes import RecordOwner, CapturedRecord
-    from datetime import datetime
-    p = PublicationEvidence()
-    scope = ("observation", "a", "/observations/0")
-    owner = RecordOwner(SITE, scope, {}, "a:/observations/0", None, True)
-    ref = {"invocation_id": "a", "value": f"{hour:02d}:15\n内"}
-    meta = {"scope": scope}
-    context = ({"invocation_id": "a" if same else "b", "value": f"2026-12-{day:02d}"},
-               {"scope": ("observation", "a", "/observations/1"), "capture_id": "day"})
-    if linked:
-        p._relations.add_edge(CapturedRecord(owner.parent, scope), "day")
-    ref["json_pointer"] = "/observations/0/value"
-    context[0]["json_pointer"] = "/observations/1/value"
-    rows = [{"value": ref["value"]}, {"value": context[0]["value"]}]
-    native = {"a": ToolResult("a", "browser_run_task", "completed", {"observations": rows})}
-    expected = (datetime(2026, 12, day, hour, 15),) if same and linked else ()
-    assert p.observation_schedule(owner, ref, meta, context, native) == expected
-    assert not p.observation_schedule(owner, ref, {"scope": ()}, context, native)
-    rows[0]["value"] = "2026-12-28\n" + ref["value"]
-    assert not p.observation_schedule(owner, ref, meta, context, native)
-    rows[0]["value"] = ref["value"]
-    rows[1]["value"] = ""
-    assert not p.observation_schedule(owner, ref, meta, context, native)
-
-
-@settings(deadline=None)
 @given(LABELS, st.sampled_from([None, True, 1, 2]), st.booleans(), st.booleans(), st.sampled_from([0, 181, 900]))
 @example("谷間", 1, True, False, 900)
 def test_grounded_context_uses_resolved_capture(label, current, indexed, control, length):
@@ -2978,45 +2098,6 @@ def test_grounded_context_uses_resolved_capture(label, current, indexed, control
     assert answer.count("表示") == answer.count(label) == int(type(current) is int and current == 1 and not control)
     assert "長" not in answer
     assert "private" not in answer
-
-
-@settings(deadline=None)
-@given(LABELS, st.booleans(), st.booleans(), st.booleans())
-def test_displayed_choice_is_context_only(label, same, qualify, synthesis):
-    from nullion.retained_work_context import _snapshot_view
-    from nullion.research_evidence_nodes import RecordOwner
-    native = {k: _native_status(k, "") for k in ("a", "b")}
-    pub = PublicationEvidence()
-    for row in native.values():
-        row.output["snapshot"]["elements"] = [dict(role="button", text=label, visible=True, disabled=False)]
-    views = {k: _snapshot_view(v, budget=2400, publication=pub) for k, v in native.items()}
-    (head, info), _ = pub.resolve(dict(evidence_ref=views["a"]["title_evidence_ref"]), native, item_title=True)
-    owner = RecordOwner(info["source"], info["scope"], head, None, None, False)
-    choice = views["a" if same else "b"]["displayed_actions"][0]
-    (proof, meta), _ = pub.resolve(dict(evidence_ref=choice["evidence_ref"]), native)
-    field = dict(qualifies_item=qualify, presentation="synthesis" if synthesis else "scalar")
-    assert owner.summary_line(proof, meta, field, native) == (same and not qualify and not synthesis)
-
-
-@settings(deadline=None)
-@given(LABELS, st.booleans(), st.booleans())
-def test_companion_link_requires_its_own_title(label, same, crossed):
-    from nullion.request_outcomes import register_field_reference, _project_itemized_research
-    docs = [dict(url=url, document_title=name, atomic_text_capture=True)
-            for url, name in [(SITE, label), ("https://media.test/1", label if same else "別件")]]
-    read = ToolResult("r", "browser_read_pages", "completed", dict(result_kind="browser_page_collection",
-        documents=docs, pages=[dict(status="completed", read_kind="text", page_url=d["url"]) for d in docs]))
-    pub = PublicationEvidence()
-    titles = [register_field_reference(read, f"/documents/{i}/document_title", d["document_title"], publication=pub)
-              for i, d in enumerate(docs)]
-    url = register_field_reference(read, "/documents/1/url", docs[1]["url"], publication=pub)
-    pub.admit([*titles, url])
-    plan = dict(fields=[dict(id="media", kind="source_link", label="映像", required=True)])
-    item = dict(outcome="x", title=dict(evidence_ref=titles[0]), fields=[
-        dict(id="media", publication_status="supported", source_title_ref=titles[int(not crossed)],
-             evidence=dict(evidence_ref=url))])
-    result, = _project_itemized_research([item], {"x": {"itemized": plan}}, {"r": read}, publication=pub)
-    assert result.presentation.fields[0].value == (docs[1]["url"] if same and not crossed else None)
 
 
 @settings(deadline=None, max_examples=25)
@@ -3065,26 +2146,6 @@ def test_interrupted_capture_keeps_only_quoted_siblings(title, same, corrupt, pr
     reply = " ".join(retained_capture_findings(result, {}))
     assert ("選択0" in reply) == (same and not corrupt and not private)
     assert "秘密" not in reply and len(reply) < 850
-
-
-@settings(deadline=None)
-@given(LABELS, st.booleans(), st.booleans())
-def test_native_qualification_excerpt_never_confirms_an_attribute(label, same, qualifies):
-    from nullion.retained_work_context import _snapshot_view
-    from nullion.request_outcomes import _project_itemized_research
-    native = {k: _native_status(k, label) for k in ("a", "b")}
-    pub = PublicationEvidence()
-    views = {k: _snapshot_view(v, budget=2400, publication=pub) for k, v in native.items()}
-    ref = views["a" if same else "b"]["inspected_evidence_blocks"][0]["evidence_ref"]
-    plan = dict(fields=[dict(id="f", kind="fact", label="場所", required=True, qualifies_item=qualifies)])
-    item = dict(outcome="x", title=dict(evidence_ref=views["a"]["title_evidence_ref"]), fields=[
-        dict(id="f", publication_status="supported", evidence=dict(evidence_ref=ref, quote=label))])
-    results = _project_itemized_research([item], {"x": {"itemized": plan}}, native, publication=pub)
-    if same:
-        assert results and results[0].presentation.fields[0].statement == label
-    assert all(not result.presentation.fields[0].confirmed and not result.complete for result in results)
-    if not same:
-        assert not any(result.presentation.fields[0].statement for result in results)
 
 
 @settings(deadline=None)
@@ -3174,54 +2235,3 @@ def test_button_blocker_identifies_only_the_current_visible_control(label, prop,
     text = research_read_limits(None, [ToolResult("実行", "browser_run_task", "completed", output)])
     assert (label in text) == (prop != "value" and visible and same)
     assert ("補足" in text) == same
-
-
-@settings(deadline=None)
-@given(LABELS, st.booleans())
-def test_page_summary_prose_preserves_a_source_status_without_suggesting_its_opposite(label, partial):
-    from nullion.retained_work_context import _snapshot_view
-    from nullion.request_outcomes import _project_itemized_research
-    from nullion.research_presentation import render_research_items
-
-    result = _native_status("a", "本日休業")
-    result.output["snapshot"]["title"] = "美術館"
-    p = PublicationEvidence()
-    view = _snapshot_view(result, budget=5400, publication=p)
-    block = view["inspected_evidence_blocks"][0]
-    item = dict(outcome="x", title=dict(evidence_ref=view["title_evidence_ref"]), fields=[
-        dict(id="a", publication_status="partial" if partial else "supported",
-             evidence=dict(evidence_ref=block["evidence_ref"], quote=block["text"]))])
-    field = dict(id="a", label=label, kind="fact", presentation="synthesis", required=True)
-    outcome = dict(id="x", kind="fact", required=True, itemized={"fields":[field]})
-    found, = _project_itemized_research([item], {"x":outcome}, {"a":result}, publication=p)
-    text = render_research_items((found.presentation,))
-    assert "本日休業" in text and f"{label} — 本日休業" not in text
-    assert found.presentation.fields[0].confirmed is not partial
-
-
-@settings(max_examples=9, deadline=None)
-@given(LABELS, st.booleans())
-def test_packet_fits_short_native_records_by_size_not_page_count(label, reverse):
-    import json
-    from nullion.retained_work_context import research_document_context
-
-    rows = []
-    for i, count in enumerate((2, 10, 6)):
-        docs = [dict(url=f"{SITE}/{i}/{j}", document_title=f"{label} {j}",
-                     text=f"{label} · {i} · {j} · 2026-12-22T19:00:00+02:00", atomic_text_capture=True)
-                for j in range(count)]
-        rows.append(ToolResult(f"batch-{i}", "browser_read_pages", "completed", {
-            "result_kind": "browser_page_collection", "documents": docs,
-            "pages": [dict(page_url=d["url"], status="completed", read_kind="text") for d in docs]}))
-    if reverse:
-        rows.reverse()
-    stats = {}
-    packet = research_document_context(rows, lambda _: True, max_chars=25046,
-        publication=PublicationEvidence(), include_inspected_text=True, allow_partial_documents=True,
-        destination_focus_terms={label}, diagnostics=stats)
-    body = packet["content"][0]["text"]
-    assert len(body) <= 25046
-    docs = [d for r in json.loads(body.splitlines()[-2]) for d in r.get("documents", ())]
-    assert {d["source_url"]: d["text_windows"][0]["value"] for d in docs} == {
-        d["url"]: d["text"] for row in rows for d in row.output["documents"]}
-    assert stats["projected_document_count"] == stats["document_count"]

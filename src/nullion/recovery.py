@@ -31,11 +31,11 @@ DEFAULT_RECOVERY_PORT = 8020
 NULLION_HOME = Path.home() / ".nullion"
 DEFAULT_ENV_FILE = NULLION_HOME / ".env"
 DEFAULT_CHECKPOINT = NULLION_HOME / "runtime.db"
-DEFAULT_LOG_DIR = NULLION_HOME / "logs"
 DEFAULT_CONFIG_BACKUP_DIR = NULLION_HOME / "config-backups"
 
 CONFIG_BACKUP_FILES = (
     ".env",
+    ".env.encrypted",
     "credentials.json",
     "users.json",
     "preferences.json",
@@ -80,6 +80,15 @@ def _load_env_file(path: Path = DEFAULT_ENV_FILE) -> None:
         key = key.strip()
         value = value.strip().strip('"').strip("'")
         if key and key not in os.environ:
+            os.environ[key] = value
+    try:
+        from nullion.env_secrets import load_secrets
+
+        secrets = load_secrets(path)
+    except Exception:
+        return  # Recovery also has to work when the rest of Nullion does not.
+    for key, value in secrets.items():
+        if not os.environ.get(key):
             os.environ[key] = value
 
 
@@ -265,7 +274,8 @@ def recovery_status(*, host: str = DEFAULT_HOST, web_port: int = DEFAULT_WEB_POR
         "config": {
             "env_file": str(DEFAULT_ENV_FILE),
             "env_file_exists": env_exists,
-            "telegram_token_present": "NULLION_TELEGRAM_BOT_TOKEN=" in env_text,
+            "telegram_token_present": "NULLION_TELEGRAM_BOT_TOKEN=" in env_text
+                                      or bool(os.environ.get("NULLION_TELEGRAM_BOT_TOKEN")),
             "backups": list_config_backups(),
         },
     }
@@ -283,17 +293,6 @@ def _telegram_recovery_identity() -> tuple[str, set[str], str]:
     )
     allowed = {part.strip() for part in allowed_raw.split(",") if part.strip()}
     return token, allowed, source
-
-
-def telegram_recovery_readiness() -> dict[str, Any]:
-    token, allowed, source = _telegram_recovery_identity()
-    return {
-        "ready": bool(token and allowed),
-        "token_source": source if token else None,
-        "has_token": bool(token),
-        "allowed_chat_ids": sorted(allowed),
-        "takeover_required": source == "main",
-    }
 
 
 def handle_recovery_command(text: str, *, checkpoint: Path = DEFAULT_CHECKPOINT) -> str:

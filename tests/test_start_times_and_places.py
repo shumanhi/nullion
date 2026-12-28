@@ -103,3 +103,9 @@ def test_an_event_on_two_days_is_not_settled_by_one_address():
     listing = "SATURDAY DEC 26\nLichterfest\nMOOD RING 8:00PM\nSUNDAY DEC 27\nLichterfest\nMOOD RING 10:00PM"
     links = [(SITE + "2026/12/26/lichterfest", "Lichterfest"), (SITE + "2026/12/27/lichterfest", "Lichterfest")]
     assert not start("Lichterfest", "10 PM", "MOOD RING 10:00PM", "2026-12-26T22:00", listing, links=links).eligible
+
+
+def evening(text, quote, start_at, end_at, spec=None):
+    row = item("Lichterfest", ("day", text, "P1", quote, start_at, end_at))
+    found, = answer(plan(spec or night()), [row], read(page(f"Lichterfest\n{quote}")))
+    return found, next((line for line in render_research_items((found.presentation,)).splitlines() if "Datum" in line), "")

@@ -19,7 +19,6 @@ from typing import Mapping
 
 logger = logging.getLogger(__name__)
 MAX_RECOVERY_ROUNDS = 2
-MAX_CHECKPOINT_BYTES = 64_000
 # The outer scheduler owns these receipts after the report producer returns.
 SCHEDULED_DISPATCH_OUTCOME_KINDS = frozenset({'scheduled_delivery', 'schedule_disabled'})
 
@@ -315,6 +314,69 @@ def _reuse_single_report_outcome(outcomes, arguments, result, earlier_results, r
     return arguments, canonical, alias_paths, new_aliases
 
 
+def _day_fields(itemized):
+    fields = itemized.get('fields')
+    return [field for field in (fields if isinstance(fields, list) else ()) if isinstance(field, Mapping) and field.get('date_window')]
+
+
+def _with_days(itemized, days):
+    """Add earlier day conditions to a list that names no day itself."""
+    from nullion.request_outcomes import MAX_RESEARCH_FIELDS
+
+    fields = itemized.get('fields')
+    if (not days or itemized.get('timing') or not isinstance(fields, list)
+            or any(not isinstance(field, Mapping) or field.get('date_window') for field in fields)):
+        return itemized
+    missing = {field['id']: field for field in days}
+    fields = [missing.pop(field.get('id'), field) for field in fields]
+    return {**itemized, 'fields': [*fields[:MAX_RESEARCH_FIELDS - len(missing)], *missing.values()]}
+
+
+def _without_items(goal, request):
+    """The same goal as plain facts, one for each page or item that it names, so that each needs its own proof."""
+    from nullion.request_outcomes import _explicit_source_urls
+
+    plan = goal.get('itemized') if isinstance(goal, Mapping) else None
+    if not plan:
+        return [goal]
+    fact = {key: value for key, value in goal.items() if key != 'itemized'}
+    names = []
+    if isinstance(plan, Mapping):
+        names = [(row.get('title') or row.get('name')) for key in ('item_sources', 'requested_subjects')
+                 if isinstance(plan.get(key), list) for row in plan[key] if isinstance(row, Mapping)]
+        if plan.get('one_item_per_explicit_url') is True:
+            names = names or _explicit_source_urls(str(request or ''))
+    names = list(dict.fromkeys(name for name in names if isinstance(name, str) and name))
+    if len(names) < 2 or goal.get('status') == 'verified' or not all(isinstance(goal.get(key), str) for key in ('id', 'description')):
+        return [fact]
+    return [{**fact, 'id': f"{goal['id'][:110]}-{number}", 'description': f"{name[:300]}: {goal['description'][:890]}"}
+            for number, name in enumerate(names, 1)]
+
+
+def _with_details_named(row):
+    """A list's goal in words, with the details that it asked for each item. Proof of single items doesn't carry over."""
+    fields = (row.get('itemized') or {}).get('fields') or ()
+    labels = [field['label'] for field in fields if field.get('required', True) and field.get('label')]
+    words = row['description']
+    missing = [label for label in dict.fromkeys(labels) if label.casefold() not in words.casefold()]
+    return {**row, 'evidence': [], 'description': (f"{words} ({', '.join(missing)})" if missing else words)[:1200]}
+
+
+def without_item_lists(checkpoint, request):
+    """Ask for every open list as plain facts from now on. Returns whether there was one."""
+    if not any(row.get('itemized') and row['status'] != 'verified' for row in checkpoint.outcomes.values()):
+        return False
+    outcomes = {}
+    for key, row in checkpoint.outcomes.items():
+        if not row.get('itemized') or row['status'] == 'verified':
+            outcomes[key] = row
+            continue
+        outcomes.update((fact.pop('id'), fact) for fact in _without_items({**_with_details_named(row), 'id': key}, request))
+    checkpoint.outcomes = outcomes
+    checkpoint.revision += 1
+    return True
+
+
 @dataclass
 class WorkflowCheckpoint:
     workflow_id: str
@@ -329,9 +391,13 @@ class WorkflowCheckpoint:
     discovered_sources: dict = field(default_factory=dict)
     browser_provider_snapshots: list = field(default_factory=list)
     outcomes: dict = field(default_factory=dict)
+    # Checked sentences that name no goal, each with its evidence. `notebook` writes and reads them.
+    findings: dict = field(default_factory=dict)
     # Process-local only. Restoring a checkpoint must always observe the live receipts.
     _discovery_snapshot: tuple | None = field(default=None, init=False, repr=False, compare=False)
     _fact_snapshot: tuple | None = field(default=None, init=False, repr=False, compare=False)
+    # Days that a narrowed list took over from the earlier one, by goal. The planner does not know about them.
+    _kept_days: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def _refresh_evidence(self, results, registry, *, allow_retained, sourced_report):
         from nullion.request_outcomes import refresh
@@ -396,15 +462,82 @@ class WorkflowCheckpoint:
             self._require(name, True)
         return reopened
 
+    def _first_plan(self, earlier, metadata):
+        """No plan of this message has named a goal yet."""
+        return not any(row.tool_name == 'request_tool_scope' and row.status == 'completed' and self._accepted_goals(
+            (metadata.get(row.invocation_id) or {}).get('arguments') or {},
+            row.output.get('outcome_validation_errors') if isinstance(row.output, Mapping) else ()) for row in earlier)
+
+    def _changed_carried_goals(self, carried, plan, strict):
+        """Open questions of an earlier message that this message asks in another form, such as a narrower list.
+
+        They may change because the person wrote again. Within one message a goal stays as it is, and so do
+        actions, files and goals that already have evidence. New words alone are applied here. A list with a
+        new form is returned with its earlier goal.
+        """
+        rows = plan.get('required_outcomes')
+        changed, reads = {}, self._carried_reads(carried)
+        for row in rows if isinstance(rows, list) else ():
+            name = row.get('id') if isinstance(row, Mapping) else None
+            if not isinstance(name, str) or name not in reads or row.get('required') is False:
+                continue
+            old = self.outcomes[name]
+            listed = old.get('itemized') or {}
+            if not listed.get('allow_alternative_items') or listed.get('requested_subjects') or listed.get('item_sources'):
+                continue  # Items that the person named are not an open list to narrow.
+            if old['status'] != 'pending' or old.get('evidence') or row.get('kind', 'fact') != old['kind']:
+                continue
+            scope = {**plan, 'required_outcomes': [row]}
+            if not isinstance(row.get('itemized'), Mapping):
+                # Other words alone change what is asked, and every check of the list stays.
+                if isinstance(words := row.get('description'), str) and words.strip() and words != old['description']:
+                    renamed = {**self.outcomes, name: {**old, 'description': words}}
+                    try:
+                        if strict(renamed, scope) == renamed:
+                            self.outcomes = renamed
+                            if days := _day_fields(listed):
+                                self._kept_days[name] = days
+                    except (ValueError, TypeError, KeyError, IndexError):
+                        pass
+                continue
+            try:
+                strict(self.outcomes, scope)
+            except (ValueError, TypeError, KeyError, IndexError):
+                try:
+                    strict({key: value for key, value in self.outcomes.items() if key != name}, scope)
+                except (ValueError, TypeError, KeyError, IndexError):
+                    continue  # A form that needs repair does not replace one that was understood.
+                changed[name] = old
+        return changed
+
+    @staticmethod
+    def _keep_unmentioned_limits(name, old, new, plan):
+        """The day, the sources, the number and the format still hold when the new form says nothing about them.
+
+        Returns the new goal, how many other conditions of the old list it no longer has, and the earlier days it took over.
+        """
+        from copy import deepcopy
+
+        before, after = old['itemized'], dict(new['itemized'])
+        rows = plan.get('required_outcomes')
+        said = next(row['itemized'] for row in rows if isinstance(row, Mapping) and row.get('id') == name)
+        if not {'minimum', 'requested_count'} & said.keys() and 'minimum' in before:
+            after.update({key: before[key] for key in ('minimum', 'minimum_stated') if key in before})
+        for key in ('named_sources', 'exact_format_excerpt'):
+            if key in before:
+                after.setdefault(key, deepcopy(before[key]))
+        days = [] if _day_fields(after) else deepcopy(_day_fields(before))
+        after = _with_days(after, days)
+        kept = {field['id'] for field in after['fields']}
+        lost = sum(field.get('qualifies_item') is True and field['id'] not in kept for field in before['fields'])
+        return {**new, 'itemized': after}, lost, days
+
     def _settle_carried_goals(self, carried, plan, errors, reopened, earlier, metadata):
         """An earlier question's open goal is still asked for only if the plan of this message names it again.
 
         Otherwise it stays as context. Actions and files always stay required. The first plan that names a goal decides.
         """
-        named = self._accepted_goals(plan, errors)
-        first = not any(row.tool_name == 'request_tool_scope' and row.status == 'completed' and self._accepted_goals(
-            (metadata.get(row.invocation_id) or {}).get('arguments') or {},
-            row.output.get('outcome_validation_errors') if isinstance(row.output, Mapping) else ()) for row in earlier)
+        named, first = self._accepted_goals(plan, errors), self._first_plan(earlier, metadata)
         asks = any(self.outcomes[name]['required'] for name in named if name in self.outcomes)
         for name in self._carried_reads(carried):
             if name not in named and (first and asks or name in reopened):
@@ -421,8 +554,10 @@ class WorkflowCheckpoint:
             def owns_outcome(row):
                 return row.get('kind') not in SCHEDULED_DISPATCH_OUTCOME_KINDS
 
-            producer_outcomes = {key: row for key, row in self.outcomes.items() if owns_outcome(row)}
-            if len(producer_outcomes) != len(self.outcomes):
+            # A run writes text, so nothing can prove a list item by item. A plan saved by an older run may still have one.
+            producer_outcomes = {fact.pop('id'): fact for key, row in self.outcomes.items() if owns_outcome(row)
+                                 for fact in _without_items({**row, 'id': key}, user_message)}
+            if producer_outcomes != self.outcomes:
                 self.outcomes = producer_outcomes
                 self.revision += 1
         known = set(self.observations)
@@ -441,12 +576,22 @@ class WorkflowCheckpoint:
             # A proposed question is control flow. Its speculative outcome
             # declarations must not become answer gates, even when the model
             # subsequently corrects the source and completes the read.
+            # A plan sent back for the watched fact comes again as a whole. Its
+            # tracking action waits for the user and must not stay open.
             if (result.tool_name == 'request_tool_scope' and arguments.get('source_choice_requested') is not True
+                    and not (isinstance(result.output, dict) and result.output.get('reason') == 'tracked_fact_missing')
                     and (any(key in arguments for key in ('required_outcomes', 'outcome_updates'))
                          or not self.outcomes and status == 'completed' and isinstance(result.output, dict)
                          and result.output.get('initial_public_search'))):
                 from nullion.plan_repair import apply_new_plan
-                from nullion.request_outcomes import align_initial_search, apply_scope, snapshot
+                from nullion.request_outcomes import (
+                    RUNTIME_PROVEN_KINDS,
+                    accepted_record,
+                    align_initial_search,
+                    apply_scope,
+                    refusal_record,
+                    snapshot,
+                )
                 from jsonschema.exceptions import ValidationError
                 try:
                     declared = arguments if status == 'completed' else {
@@ -454,16 +599,16 @@ class WorkflowCheckpoint:
                     # Declarations and updates belong to the same execution phase.
                     if isinstance(rows := declared.get('required_outcomes'), list):
                         deferred = (result.output.get('deferred_outcome_ids', ())
-                                    if status == 'completed' and isinstance(result.output, Mapping)
-                                    and result.output.get('tracking_question_deferred') is True else ())
+                                    if status == 'completed' and isinstance(result.output, Mapping) else ())
                         if deferred or scheduled_producer:
                             outer_ids = set(deferred)
                             if scheduled_producer:
                                 outer_ids.update(row['id'] for row in rows if isinstance(row, Mapping)
                                                  and isinstance(row.get('id'), str) and not owns_outcome(row))
                             declared = {**declared, 'required_outcomes': [
-                                row for row in rows if not isinstance(row, Mapping)
-                                or (row.get('id') not in deferred and (not scheduled_producer or owns_outcome(row)))]}
+                                fact for row in rows if not isinstance(row, Mapping)
+                                or (row.get('id') not in deferred and (not scheduled_producer or owns_outcome(row)))
+                                for fact in (_without_items(row, user_message) if scheduled_producer else [row])]}
                             if isinstance(updates := declared.get('outcome_updates'), list):
                                 declared['outcome_updates'] = [
                                     row for row in updates if not isinstance(row, Mapping)
@@ -496,16 +641,40 @@ class WorkflowCheckpoint:
                         return applied
 
                     reopened = self._reopen_named_goals(carried, arguments) if status == 'completed' else []
-                    self.outcomes, declared, plan_notes, refused = apply_new_plan(strict, self.outcomes,
-                        {**{key: value for key, value in declared.items() if key != 'outcome_updates'
-                            and (key != 'capabilities' or isinstance(value, list))},
-                         **{key: result.output[key] for key in ('capabilities', 'public_source_scope')
-                            if status == 'completed' and isinstance(result.output, Mapping) and result.output.get(key)}},
+                    own_days = ()
+                    if self._kept_days and isinstance(rows := declared.get('required_outcomes'), list):
+                        # A day that was only taken over can still be corrected, once, by a plan that names one.
+                        own_days = tuple(row['id'] for row in rows if isinstance(row, Mapping) and isinstance(row.get('id'), str)
+                                         and row['id'] in self._kept_days and isinstance(row.get('itemized'), Mapping)
+                                         and (row['itemized'].get('timing') or _day_fields(row['itemized'])))
+                        # The same list sent again says nothing about the day that it took over.
+                        declared = {**declared, 'required_outcomes': [
+                            {**row, 'itemized': _with_days(row['itemized'], self._kept_days.get(row.get('id')))}
+                            if isinstance(row, Mapping) and isinstance(row.get('id'), str)
+                            and isinstance(row.get('itemized'), Mapping) else row for row in rows]}
+                    scope = {**{key: value for key, value in declared.items() if key != 'outcome_updates'
+                                and (key != 'capabilities' or isinstance(value, list))},
+                             **{key: result.output[key] for key in ('capabilities', 'public_source_scope')
+                                if status == 'completed' and isinstance(result.output, Mapping) and result.output.get(key)}}
+                    open_goals = () if status != 'completed' else (
+                        carried if self._first_plan(results[:index], metadata) else own_days)
+                    changed = self._changed_carried_goals(open_goals, scope, strict)
+                    planned, declared, plan_notes, refused = apply_new_plan(strict,
+                        {name: row for name, row in self.outcomes.items() if name not in changed}, scope,
                         clock=request_time_context, updates=declared.get('outcome_updates'), request=user_message,
                         **({'searches': result.output.get('initial_public_search'),
                             'tools': result.output.get('selected_tool_names') or ()}
                            if status == 'completed' and isinstance(result.output, Mapping)
                            and not (scheduled_producer or sourced_report) else {}))
+                    for name, old in changed.items():
+                        if name in planned:
+                            planned[name], lost, days = self._keep_unmentioned_limits(name, old, planned[name], declared)
+                            self._kept_days.pop(name, None)
+                            if days:
+                                self._kept_days[name] = days
+                            field_decisions['narrowed_list_conditions_gone'] += lost
+                    # A changed form that could not be read leaves the earlier one open.
+                    self.outcomes = {**{name: row for name, row in changed.items() if name not in planned}, **planned}
                     if plan_notes:
                         result.response_requirements = {**(result.response_requirements or {}),
                             '_plan_repairs': list(plan_notes)}
@@ -514,7 +683,7 @@ class WorkflowCheckpoint:
                             and isinstance(searches := result.output.get('initial_public_search'), list)):
                         result.output['initial_public_search'] = align_initial_search(
                             searches, declared.get('required_outcomes'), self.outcomes)
-                    if field_decisions:
+                    if field_decisions := +field_decisions:
                         result.response_requirements = {**(result.response_requirements or {}),
                             '_outcome_field_decisions': dict(field_decisions)}
                     if new_aliases and not refused:
@@ -529,6 +698,8 @@ class WorkflowCheckpoint:
                                 alias_path = None
                             if alias_path and row.get('status') in ('pending', 'blocked'):
                                 continue
+                            if not alias_path and self.outcomes.get(row['id'], {}).get('kind') in RUNTIME_PROVEN_KINDS:
+                                continue  # The runtime proves these itself, so there is nothing to refuse.
                             requested = {**row, 'id': canonical} if alias_path else row
                             updated = apply_scope(self.outcomes, {'outcome_updates': [requested]}, results[:index],
                                 allow_retained=allow_retained, registry=registry, sourced_report=sourced_report)
@@ -539,10 +710,16 @@ class WorkflowCheckpoint:
                                        for ref in updated[canonical]['evidence']):
                                     raise ValueError('A report revision must bind the same native report path')
                             self.outcomes = updated
+                            result.response_requirements = {**(result.response_requirements or {}), '_goal_updates': [
+                                *(result.response_requirements or {}).get('_goal_updates', ()),
+                                accepted_record(requested, updated, results[:index])]}
                         except (ValueError, TypeError, KeyError, IndexError, ValidationError) as error:
                             outcome_id = row.get('id') if isinstance(row, Mapping) else None
                             detail = {'id': outcome_id, 'error': str(error)[:600], 'error_type': type(error).__name__}
                             errors.append(detail)
+                            result.response_requirements = {**(result.response_requirements or {}), '_goal_refusals': [
+                                *(result.response_requirements or {}).get('_goal_refusals', ()),
+                                refusal_record(error, row, self.outcomes, results[:index])]}
                     if status == 'completed':
                         self._settle_carried_goals(carried, arguments, errors, reopened, results[:index], metadata)
                     if errors:
@@ -752,7 +929,8 @@ class WorkflowCheckpoint:
                 **({'discovered_sources': self.discovered_sources} if self.discovered_sources else {}),
                 **({'browser_provider_snapshots': self.browser_provider_snapshots}
                    if self.browser_provider_snapshots else {}),
-                **({'outcomes': self.outcomes} if self.outcomes else {})}
+                **({'outcomes': self.outcomes} if self.outcomes else {}),
+                **({'findings': self.findings} if self.findings else {})}
 
     @classmethod
     def restore(cls, value, *, workflow_id, conversation_id, goal_digest):
@@ -774,6 +952,7 @@ class WorkflowCheckpoint:
             # Persisted obligations survive a malformed/stale evidence entry.
             # Discard its authority, rather than dropping the required work.
             from jsonschema import validate, ValidationError
+            from nullion.notebook import readable
             from nullion.request_outcomes import scope_properties, valid_selected_artifact_binding
             schema = scope_properties()
             evidence_schema = schema['outcome_updates']['items']['properties']['evidence']
@@ -817,7 +996,7 @@ class WorkflowCheckpoint:
                 browser_snapshots = []
             return cls(workflow_id, conversation_id, goal_digest, phase=str(value.get('phase', 'executing')),
                        outcomes={key: dict(row) for key, row in outcomes.items()},
-                       browser_provider_snapshots=browser_snapshots,
+                       browser_provider_snapshots=browser_snapshots, findings=readable(value.get('findings')),
                        observations=dict(observations), issues={k: dict(v) for k, v in issues.items()},
                        recovery_rounds=min(MAX_RECOVERY_ROUNDS, max(0, int(value.get('recovery_rounds') or 0))),
                        last_recovery_digest=str(value.get('last_recovery_digest') or ''),
@@ -830,7 +1009,10 @@ class WorkflowCheckpoint:
 
 
 class WorkflowCheckpointStore:
-    """Small independent row writes; no whole-runtime snapshot on a chat turn."""
+    """Which requests are at work right now, so that Nullion isn't restarted in the middle of one.
+
+    No goal, proof or page is saved here. A running request has them in memory, a paused one in its own record.
+    """
     def __init__(self, path):
         self.path = Path(path)
         with self.connect() as db:
@@ -843,39 +1025,24 @@ class WorkflowCheckpointStore:
         # Longer than a short write by another thread, short enough for a busy chat turn.
         return sqlite_connection(str(self.path), timeout=2)
 
-    def load(self, workflow_id, conversation_id, goal_digest):
-        from nullion.request_outcomes import expand_stored_outcomes
-
-        with self.connect() as db:
-            row = db.execute('SELECT payload FROM workflow_checkpoints WHERE workflow_id=? AND conversation_id=? AND goal_digest=?',
-                             (workflow_id, conversation_id, goal_digest)).fetchone()
-        return expand_stored_outcomes(json.loads(row[0])) if row else None
-
     def save(self, checkpoint):
-        value = checkpoint.to_dict()
-        if checkpoint.outcomes:
-            from nullion.request_outcomes import stored_outcomes
-
-            value.update(stored_outcomes(checkpoint.outcomes)[0])
-        payload = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-        if len(payload.encode()) > MAX_CHECKPOINT_BYTES:
-            # Keep all unresolved facts and the recovery budget. Completed
-            # evidence receipts already remain in normal turn persistence.
-            value['observations'] = dict(list(value['observations'].items())[-48:])
-            value['issues'] = {key: row for key, row in value['issues'].items() if row['state'] == 'open'}
-            payload = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-        if len(payload.encode()) > MAX_CHECKPOINT_BYTES:
-            raise ValueError('Workflow checkpoint exceeded its bounded state budget')
+        payload = json.dumps({'phase': checkpoint.phase, 'revision': checkpoint.revision})
         with self.connect() as db:
             db.execute("""INSERT INTO workflow_checkpoints VALUES (?,?,?,?,?)
                 ON CONFLICT(workflow_id) DO UPDATE SET
-                    payload=excluded.payload, updated_at=excluded.updated_at
-                WHERE conversation_id=excluded.conversation_id
-                    AND goal_digest=excluded.goal_digest
-                    AND CAST(json_extract(excluded.payload, '$.revision') AS INTEGER)
-                        > CAST(json_extract(workflow_checkpoints.payload, '$.revision') AS INTEGER)""",
+                    payload=excluded.payload, updated_at=excluded.updated_at""",
                        (checkpoint.workflow_id, checkpoint.conversation_id, checkpoint.goal_digest, payload,
                         datetime.now(timezone.utc).isoformat()))
+
+    def remove(self, workflow_ids):
+        with self.connect() as db:
+            db.executemany('DELETE FROM workflow_checkpoints WHERE workflow_id=?', [(key,) for key in workflow_ids])
+
+    def remove_older(self, limit):
+        """Rows that a crash left behind, and rows of earlier versions, which still held passages of what was read."""
+        with self.connect() as db:
+            db.execute('PRAGMA secure_delete=ON')
+            return db.execute('DELETE FROM workflow_checkpoints WHERE updated_at<?', (limit.isoformat(),)).rowcount
 
 
 @lru_cache(maxsize=8)
@@ -937,14 +1104,34 @@ def observe_state(state):
     return checkpoint
 
 
+def _progress_store(state):
+    path = getattr(state.get('runtime_store'), '_memory_checkpoint_path', None)
+    return None if path is None else _checkpoint_store(str(path))
+
+
 def persist_state(state):
     checkpoint = state.get('workflow_checkpoint')
-    path = getattr(state.get('runtime_store'), '_memory_checkpoint_path', None)
-    if checkpoint is None or path is None:
+    if checkpoint is None:
         return
     try:
-        _checkpoint_store(str(path)).save(checkpoint)
-    except (sqlite3.Error, OSError, ValueError):
+        if (store := _progress_store(state)) is not None:
+            store.save(checkpoint)
+    except (sqlite3.Error, OSError):
         # Progress remains in graph/resume state. A busy diagnostics row must
         # never abort an otherwise completed action or restart that action.
         logger.warning('Could not persist workflow progress', exc_info=True)
+
+
+def end_progress(started, final):
+    """Remove the row on every way a request can end. A plain chat turn never had one."""
+    checkpoint = final.get('workflow_checkpoint')
+    if checkpoint is None and final is not started:
+        return
+    saved = started.get('workflow_checkpoint_snapshot') or {}
+    keys = {started.get('cleanup_scope'), saved.get('workflow_id'), getattr(checkpoint, 'workflow_id', None)} - {None}
+    try:
+        if (store := _progress_store(started)) is not None:
+            store.remove(keys)
+    except (sqlite3.Error, OSError):
+        # Doctor removes a row that stays behind.
+        logger.warning('Could not remove the progress of an ended request', exc_info=True)

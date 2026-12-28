@@ -143,7 +143,8 @@ def test_fresh_install_verifies_pdf_runtime_dependencies() -> None:
     assert "import PIL" in install_sh
     assert "import pypdf" in install_sh
     assert "import pypdfium2" in install_sh
-    assert '& $VENV_PYTHON -c "import PIL; import pypdf; import pypdfium2"' in install_ps1
+    assert "import pdfplumber" in install_sh
+    assert '& $VENV_PYTHON -c "import PIL; import pypdf; import pypdfium2; import pdfplumber"' in install_ps1
     assert 'throw "PDF runtime dependency check failed."' in install_ps1
 
 

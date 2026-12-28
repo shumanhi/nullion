@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from nullion.secure_storage import KEY_STORAGE_ENV, KeyStorageError
 from nullion.sqlite_connections import sqlite_connection
 
 import base64
 import json
+import logging
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -16,7 +18,9 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from nullion.secure_storage import database_key_storage, load_or_create_fernet_key
+from nullion.secure_storage import (
+    KeyStorageError, database_key_storage, load_or_create_fernet_key, read_fernet_key, saved_key_storage,
+)
 
 
 DEFAULT_NULLION_HOME = Path.home() / ".nullion"
@@ -25,6 +29,7 @@ DEFAULT_CREDENTIALS_KEY_PATH = DEFAULT_NULLION_HOME / "credentials.key"
 KEYCHAIN_SERVICE = "Nullion Credentials Key"
 KEYCHAIN_ACCOUNT = "credentials"
 _ROW_ID = "default"
+logger = logging.getLogger(__name__)
 _DDL = """
 CREATE TABLE IF NOT EXISTS encrypted_credentials (
     credential_id TEXT PRIMARY KEY,
@@ -54,8 +59,8 @@ def _credentials_db_path() -> Path:
     return DEFAULT_CREDENTIALS_DB_PATH
 
 
-def _credentials_key_path(db_path: Path) -> Path:
-    explicit = os.environ.get("NULLION_CREDENTIALS_KEY_PATH")
+def _credentials_key_path(db_path: Path, env_values: Mapping[str, str] = {}) -> Path:
+    explicit = os.environ.get("NULLION_CREDENTIALS_KEY_PATH") or env_values.get("NULLION_CREDENTIALS_KEY_PATH")
     if explicit:
         return Path(explicit).expanduser()
     if db_path.parent != DEFAULT_NULLION_HOME:
@@ -63,16 +68,83 @@ def _credentials_key_path(db_path: Path) -> Path:
     return DEFAULT_CREDENTIALS_KEY_PATH
 
 
+def saved_key(db_path: Path, env_path: Path | None = None) -> dict[str, Any]:
+    """Where the key of these credentials is, for secure_storage.
 
+    With ``env_path``, choices that are only in this settings file count too. It is opened before they reach the process.
+    """
+    from nullion.config import _read_env_lines
 
-def _cipher_for(db_path: Path) -> Fernet:
-    key = load_or_create_fernet_key(
-        _credentials_key_path(db_path),
-        storage=database_key_storage(db_path, DEFAULT_NULLION_HOME),
+    env_values = _read_env_lines(env_path) if env_path is not None else {}
+    return dict(
+        local_key_path=_credentials_key_path(db_path, env_values),
+        storage=(os.environ.get(KEY_STORAGE_ENV) or env_values.get(KEY_STORAGE_ENV)
+                 or database_key_storage(db_path, DEFAULT_NULLION_HOME)),
         keychain_service=KEYCHAIN_SERVICE,
         keychain_account=KEYCHAIN_ACCOUNT,
+        encrypted_sample=lambda: _encrypted_sample(db_path) or _settings_sample(db_path),
     )
-    return Fernet(key)
+
+
+def _cipher_for(db_path: Path, env_path: Path | None = None) -> Fernet:
+    return Fernet(load_or_create_fernet_key(**saved_key(db_path, env_path)))
+
+
+def _settings_sample(db_path: Path) -> str | None:
+    """The settings file's secrets need the same key."""
+    from nullion.env_secrets import encrypted_file
+
+    try:
+        return encrypted_file(db_path.with_name(".env")).read_text(encoding="ascii")
+    except FileNotFoundError:
+        return None
+
+
+def _encrypted_sample(db_path: Path) -> str | None:
+    if not db_path.exists():
+        return None
+    with sqlite_connection(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'encrypted_credentials'").fetchone():
+            return None
+        row = conn.execute("SELECT payload FROM encrypted_credentials WHERE credential_id = ?", (_ROW_ID,)).fetchone()
+        return row[0] if row else None
+
+
+class CredentialsUnreadable(KeyStorageError, InvalidToken):
+    """The saved row exists, but the current key does not open it."""
+
+
+def require_readable_credentials(db_path: Path | None = None) -> None:
+    """Tell a sign-in that cannot be opened from one that was never saved."""
+    target = _credentials_db_path() if db_path is None else db_path
+    try:
+        saved = _encrypted_sample(target)
+    except sqlite3.Error as exc:
+        raise CredentialsUnreadable(f"The saved keys and sign-ins could not be read: {exc}") from exc
+    if saved is not None and EncryptedCredentialRow(target, saved).decrypt() is None:
+        raise CredentialsUnreadable("The saved keys and sign-ins can't be opened with the current key. "
+                                    "Nothing was changed. Put the old key back, or sign in again.")
+
+
+def _set_aside_unreadable_row(conn, cipher) -> None:
+    """Keep a row that does not open under another name, so that a new sign-in can be saved."""
+    row = conn.execute("SELECT payload FROM encrypted_credentials WHERE credential_id = ?", (_ROW_ID,)).fetchone()
+    try:
+        if row is not None:
+            _decode_payload(cipher, row)
+    except (InvalidToken, ValueError):
+        logger.error("The saved keys and sign-ins can't be opened. They were set aside, not deleted.")
+        conn.execute("UPDATE encrypted_credentials SET credential_id = ? WHERE credential_id = ?",
+                     (f"{_ROW_ID}:unreadable:{datetime.now(UTC).isoformat()}", _ROW_ID))
+
+
+def set_aside_unreadable_row(db_path: Path) -> None:
+    if encrypted_credential_row(db_path) is None:
+        return
+    cipher = _cipher_for(db_path)
+    with sqlite_connection(str(db_path), timeout=10) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _set_aside_unreadable_row(conn, cipher)
 
 
 def _first_env_value(env: Mapping[str, str], *names: str) -> str:
@@ -293,7 +365,11 @@ def _merge_encrypted_row(target: Path, merge) -> dict[str, Any]:
         conn.executescript(_DDL)
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT payload FROM encrypted_credentials WHERE credential_id = ?", (_ROW_ID,)).fetchone()
-        current = _decode_payload(cipher, row) if row is not None else {}
+        try:
+            current = _decode_payload(cipher, row) if row is not None else {}
+        except InvalidToken as exc:
+            raise CredentialsUnreadable("The saved keys and sign-ins can't be opened with the current key. "
+                                        "Nothing was changed. Put the old key back, or sign in again.") from exc
         updated = merge(current)
         _store_payload(conn, cipher, updated)
     return updated
@@ -317,6 +393,8 @@ def save_encrypted_credentials(creds: dict[str, Any], *, db_path: str | Path | N
     cipher = _cipher_for(target)
     with sqlite_connection(str(target), timeout=10) as conn:
         conn.executescript(_DDL)
+        conn.execute("BEGIN IMMEDIATE")
+        _set_aside_unreadable_row(conn, cipher)
         _store_payload(conn, cipher, creds)
     return target
 
@@ -354,6 +432,19 @@ def load_encrypted_credentials(*, db_path: str | Path | None = None) -> dict[str
     target = Path(db_path).expanduser() if db_path is not None else _credentials_db_path()
     row = encrypted_credential_row(target)
     return row.decrypt() if row is not None else None
+
+
+def read_other_install_credentials(home: Path) -> dict[str, Any] | None:
+    """The saved credentials of another Nullion on this computer. None of its saved data, keys or settings change."""
+    row = encrypted_credential_row(home / "runtime.db")
+    if row is None:
+        return None
+    try:
+        key = read_fernet_key(home / "credentials.key", storage=saved_key_storage(home),
+                              keychain_service=KEYCHAIN_SERVICE, keychain_account=KEYCHAIN_ACCOUNT)
+        return _decode_payload(Fernet(key), (row.payload,)) if key else None
+    except (InvalidToken, KeyStorageError, OSError, ValueError):
+        return None
 
 
 def credentials_from_env(env: Mapping[str, str] | None = None) -> dict[str, Any]:

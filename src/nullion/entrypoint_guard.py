@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+import logging
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 import warnings
 from collections.abc import Callable
 from typing import TypeVar
@@ -14,6 +17,7 @@ from portalocker import Lock
 from portalocker.exceptions import LockException
 
 
+logger = logging.getLogger(__name__)
 T = TypeVar("T")
 _NULLION_HOME_ENV = "NULLION_HOME"
 _SINGLE_INSTANCE_WAIT_ENV = "NULLION_SINGLE_INSTANCE_WAIT_SECONDS"
@@ -122,6 +126,114 @@ def run_single_instance_entrypoint(
             print(f"{label} is already running; not starting another instance.", file=sys.stderr)
             return None
         return func()
+
+
+def start_when_keys_open(
+    start: Callable[[], T],
+    *,
+    while_waiting: Callable[[str], AbstractContextManager[object]] = lambda reason: nullcontext(),
+    pause_seconds: float = 30.0,
+    checkpoint_path: str | Path | None = None,
+    env_path: str | Path | None = None,
+) -> T:
+    """Keep the process and try again while the key of the saved data can't be read, for example in a locked Keychain.
+
+    Leaving would only make the service manager start the next process, which fails the same way.
+    A service that has not loaded its settings yet names its database and settings file.
+    """
+    from nullion.secure_storage import KeyStorageError
+
+    said = None
+    while True:
+        try:
+            _wait_for_locked_credentials(checkpoint_path, env_path)
+            return start()
+        except KeyStorageError as exc:
+            reason = str(exc)
+        if reason != said:
+            said = reason
+            logger.error("Nullion is waiting and tries again every %d seconds. %s", pause_seconds, reason)
+        with while_waiting(reason):
+            time.sleep(pause_seconds)
+
+
+def wait_for_saved_keys(
+    while_waiting: Callable[[Callable[[], str]], AbstractContextManager[object]],
+    *,
+    grace_seconds: float = 3.0,
+    pause_seconds: float = 30.0,
+) -> None:
+    """Have the keys in this process before the start needs them.
+
+    A locked Keychain can hold every read until somebody unlocks it. So a thread reads them, and
+    ``while_waiting`` covers the whole time without a break once that takes longer than a moment.
+    """
+    from nullion.secure_storage import KeyStorageLocked
+
+    storage = "Keychain. Unlock it if your Mac asks." if sys.platform == "darwin" else "system's key storage. Unlock it."
+    reason = f"Nullion is waiting for the {storage}"
+    settled, done = threading.Event(), False
+
+    def read() -> None:
+        nonlocal reason, done
+        for read_key in _saved_key_reads():
+            while True:
+                try:
+                    read_key()
+                except KeyStorageLocked as exc:
+                    if str(exc) != reason:
+                        reason = str(exc)
+                        logger.error("Nullion is waiting and tries again every %d seconds. %s", pause_seconds, reason)
+                    settled.set()
+                    time.sleep(pause_seconds)
+                    continue
+                except Exception:  # For example a lost key. The start itself reports it.
+                    logger.debug("A saved key could not be read before the start.", exc_info=True)
+                break
+        done = True
+        settled.set()
+
+    reader = threading.Thread(target=read, name="nullion-saved-keys", daemon=True)
+    reader.start()
+    settled.wait(grace_seconds)
+    if not done:
+        with while_waiting(lambda: reason):
+            reader.join()
+
+
+def _saved_key_reads() -> list[Callable[[], None]]:
+    from nullion import chat_store
+    from nullion.auth import _credentials_path
+    from nullion.credential_store import saved_key
+    from nullion.runtime_persistence import saved_memory_key
+    from nullion.secure_storage import read_saved_key
+    from nullion.settings import Settings
+
+    return [
+        lambda: read_saved_key(**saved_key(_credentials_path().with_name("runtime.db"))),
+        lambda: read_saved_key(**saved_memory_key(Path(Settings().checkpoint_path))),
+        lambda: read_saved_key(
+            chat_store._default_key_path(), without_data=True,
+            encrypted_sample=lambda: chat_store.encrypted_history_sample(chat_store._default_db_path())),
+    ]
+
+
+def _wait_for_locked_credentials(checkpoint_path: str | Path | None, env_path: str | Path | None) -> None:
+    """Without them Nullion would start, but without its model. A lost key is different: waiting does not help."""
+    from nullion.auth import _credentials_path
+    from nullion.credential_store import saved_key
+    from nullion.secure_storage import KeyStorageError, KeyStorageLocked, read_saved_key
+
+    if checkpoint_path is None or os.environ.get("NULLION_HOME"):
+        database = _credentials_path().with_name("runtime.db")
+    else:
+        database = Path(checkpoint_path).expanduser().with_name("runtime.db")
+    try:
+        read_saved_key(**saved_key(database, Path(env_path).expanduser() if env_path else None))
+    except KeyStorageLocked:
+        raise
+    except KeyStorageError:
+        pass  # The settings loader reports it.
 
 
 def run_user_facing_entrypoint(func: Callable[[], T]) -> T:

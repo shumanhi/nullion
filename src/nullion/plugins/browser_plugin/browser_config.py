@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from functools import lru_cache
 from urllib.parse import parse_qsl, quote_plus, urlsplit
@@ -106,12 +107,14 @@ def _preferred_browser_kind() -> str | None:
 
 
 @lru_cache(maxsize=4)
-def _search_template(preferences: Path, modified_ns: int):
-    data = json.loads(preferences.read_text(encoding="utf-8"))
-    provider = data["default_search_provider_data"]["mirrored_template_url_data"]
-    if provider.get("search_url_post_params"):
+def _search_template(preferences: Path, version: tuple[int, int]):
+    """None for a profile that names no usable engine. That is remembered too, because every link asks."""
+    try:
+        data = json.loads(preferences.read_text(encoding="utf-8"))
+        provider = data["default_search_provider_data"]["mirrored_template_url_data"]
+        return None if provider.get("search_url_post_params") else _get_template(provider["url"])
+    except (ValueError, TypeError, KeyError, AttributeError):
         return None
-    return _get_template(provider["url"])
 
 
 def _get_template(template):
@@ -135,15 +138,21 @@ def configured_search_template():
         return None
     prefs = browser_user_data_dir(kind) / "Default" / "Preferences"
     try:
-        return _search_template(prefs, prefs.stat().st_mtime_ns)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        file = prefs.stat()
+        return _search_template(prefs, (file.st_mtime_ns, file.st_size))
+    except OSError:
         return None
+
+
+# The browser's own engine first, then others for when it refuses. The last one allows automatic visits to its results.
+DEFAULT_SEARCH_ENGINES = ("default https://www.google.com/search?q={searchTerms} https://www.bing.com/search?q={searchTerms} "
+                          "https://html.duckduckgo.com/html/?q={searchTerms}")
 
 
 def _search_engines():
     """Use only explicitly ordered HTTPS GET templates and the managed profile."""
     engines = {}
-    for value in os.environ.get("NULLION_BROWSER_SEARCH_ENGINES", "default").split():
+    for value in (os.environ.get("NULLION_BROWSER_SEARCH_ENGINES") or DEFAULT_SEARCH_ENGINES).split():
         engine = configured_search_template() if value == "default" else _get_template(value)
         if engine:
             target = urlsplit(engine[0])
@@ -151,63 +160,129 @@ def _search_engines():
     return engines.values()
 
 
-# A search engine that refuses a request keeps refusing for a while. Each further
-# refusal doubles the wait, up to an hour. An answer ends it.
-SEARCH_REFUSAL_SECONDS = 600
-_MAX_REFUSAL_SECONDS = 3600
+# An engine that refuses a search or shows a check rests, for every chat and job of this installation. Web, Telegram and
+# the scheduler are programs of their own, so the end of each rest is also kept in a small file.
+SEARCH_REST_SECONDS = 900
 _refused_until = {}
-_refusal_waits = {}
+_rests_read = None
+# A results page with only its menu refused nothing. Others are only asked before that engine.
+_empty_until = {}
+EMPTY_RESULTS_SECONDS = 60
+
+
+def _rests_file():
+    return nullion_runtime_home() / "search-engine-rests.json"
+
+
+def _read_shared_rests():
+    """Take over what another program of this installation noted since the last look."""
+    global _rests_read
+    file = _rests_file()
+    try:
+        stamp = str(file), file.stat().st_mtime_ns
+        if stamp == _rests_read:
+            return
+        ahead = time.monotonic() - time.time()
+        shared = {str(engine): float(until) + ahead for engine, until in json.loads(file.read_text(encoding="utf-8")).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return  # Without the file, each program still keeps its own.
+    _rests_read = stamp
+    for engine, until in shared.items():
+        # A clock that was set back must not turn a short rest into a long one.
+        _refused_until[engine] = max(_refused_until.get(engine, 0), min(until, time.monotonic() + SEARCH_REST_SECONDS))
+
+
+def _start_rest(engine: str):
+    _read_shared_rests()
+    now, wall = time.monotonic(), time.time()
+    _refused_until[engine] = now + SEARCH_REST_SECONDS
+    file = _rests_file()
+    draft = file.with_name(f"{file.name}.{os.getpid()}.{threading.get_ident()}")
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text(json.dumps({name: wall + until - now for name, until in tuple(_refused_until.items()) if until > now}),
+                         encoding="utf-8")
+        draft.replace(file)
+    except OSError:
+        draft.unlink(missing_ok=True)
+
+
+def search_link_engine(url: str):
+    """The configured engine whose own link to a result this is, or None."""
+    host = urlsplit(url).netloc
+    return host if not configured_search_term(url) and host in {
+        urlsplit(template).netloc for template, _ in _search_engines()} else None
+
+
+def carried_result_url(url: str):
+    """The page that a DuckDuckGo result link carries in its own address. Empty for an advertisement."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return url  # One broken link must not cost the whole results page.
+    if parsed.hostname not in (None, "duckduckgo.com", "html.duckduckgo.com"):
+        return url
+    if parsed.path == "/y.js":
+        return ""
+    if parsed.path.rstrip("/") == "/l":
+        return dict(parse_qsl(parsed.query)).get("uddg", "")
+    return url
 
 
 def note_search_refusal(url: str):
-    """Remember an engine that answered HTTP 429. Other pages are ignored."""
+    """Let an engine rest that refused a search, or showed a check behind its link to a result. Other pages are ignored."""
+    if configured_search_term(url) or search_link_engine(url):
+        _start_rest(urlsplit(url).netloc)
+
+
+def note_empty_results(url: str):
+    """Prefer other engines for a moment after a results page without results."""
     if configured_search_term(url):
-        engine = urlsplit(url).netloc
-        if _refused_until.get(engine, 0) > time.monotonic():
-            return  # One batch can carry several refusals. They count once.
-        wait = _refusal_waits[engine] = min(_MAX_REFUSAL_SECONDS, _refusal_waits.get(engine, SEARCH_REFUSAL_SECONDS // 2) * 2)
-        _refused_until[engine] = time.monotonic() + wait
+        _empty_until[urlsplit(url).netloc] = time.monotonic() + EMPTY_RESULTS_SECONDS
 
 
 def note_search_answer(url: str):
-    if configured_search_term(url):
-        _refusal_waits.pop(urlsplit(url).netloc, None)
-        _refused_until.pop(urlsplit(url).netloc, None)
+    _empty_until.pop(urlsplit(url).netloc, None)
+
+
+def _rest(page: str):
+    """The seconds an engine still rests, and those it is only asked after the others. A free one has none."""
+    engine, now = urlsplit(page).netloc, time.monotonic()
+    return max(0, _refused_until.get(engine, 0) - now), max(0, _empty_until.get(engine, 0) - now)
 
 
 def search_engines_refusing():
-    """Whether every configured engine refused recently."""
-    now = time.monotonic()
-    hosts = {urlsplit(template).netloc for template, _ in _search_engines()}
-    return bool(hosts) and all(_refused_until.get(host, 0) > now for host in hosts)
+    """Whether every configured engine rests."""
+    _read_shared_rests()
+    engines = [template for template, _ in _search_engines()]
+    return bool(engines) and all(_rest(template)[0] for template in engines)
 
 
 def browser_search_page(query: str, *, after=None):
     """Return the first engine's page for a query, or the one that follows a page already tried.
 
-    Skip an engine that refused recently. When all that are left did, use the
-    one whose refusal ends first, so another request never ends this search.
+    A resting engine comes last. When all that are left rest, use the one that is free first, so another request
+    never ends this search.
     """
     if not query:
         return None
+    _read_shared_rests()
     pages = [template.replace("{searchTerms}", quote_plus(query)) for template, _ in _search_engines()]
     if after is not None:
         pages = pages[pages.index(after) + 1:] if after in pages else []
-    now = time.monotonic()
-    # A free engine counts as zero, so the configured order decides between those.
-    return min(pages, key=lambda page: max(0, _refused_until.get(urlsplit(page).netloc, 0) - now), default=None)
+    # The configured order decides between free engines.
+    return min(pages, key=_rest, default=None)
 
 
 def untried_search_page(query: str, tried):
-    """The first engine that was not asked for this query and did not refuse recently.
+    """The first engine that was not asked for this query and does not rest.
 
     `tried` holds the opened addresses. The same search can be spelled in many ways.
     """
+    _read_shared_rests()
     asked = {urlsplit(url)[:3] for url in tried if isinstance(url, str) and configured_search_term(url) == query}
-    now = time.monotonic()
-    pages = (template.replace("{searchTerms}", quote_plus(query)) for template, _ in _search_engines())
-    return next((page for page in pages if (engine := urlsplit(page))[:3] not in asked
-                 and _refused_until.get(engine.netloc, 0) <= now), None)
+    pages = [template.replace("{searchTerms}", quote_plus(query)) for template, _ in _search_engines()]
+    return min((page for page in pages if urlsplit(page)[:3] not in asked and not _rest(page)[0]), key=_rest, default=None)
 
 
 def web_search_term(url: str):

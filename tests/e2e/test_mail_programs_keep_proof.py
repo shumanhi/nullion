@@ -235,3 +235,81 @@ def test_an_amount_left_out_of_the_passages_is_found_by_a_look(tmp_path, monkeyp
     assert turn["response_fulfilled"] is True and model.calls == 4
     look, = [row for row in turn["tool_results"] if row["tool_name"] == "inspect_retained_evidence"]
     assert look["status"] == "completed"
+
+
+@pytest.mark.parametrize("prompt,words,side", [
+    ("Wer ist jeweils die Kontaktperson?", "Kontakt: Frau Muster{}.", "Vielen Dank für Ihre Nachricht und bis bald."),
+    ("それぞれの担当者は誰ですか", "担当者は{}さんです。", "ご連絡ありがとうございます。またよろしくお願いいたします。"),
+])
+def test_facts_in_words_are_not_looked_up_again_after_later_steps(tmp_path, monkeypatch, prompt, words, side):
+    """Every mail that leaves the view costs the model one more request before it can answer."""
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.tools import ToolRegistry, register_email_plugin
+    from nullion.web_app import create_app
+    from tests.e2e.test_code_mode_read_workflows import _configure_account_fixture
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv("NULLION_CODE_MODE", "read_only")
+    _configure_account_fixture(runtime, tmp_path, monkeypatch)
+    filler = "\n".join([side] * (1400 // len(side)))
+    facts = {f"mail-{i}": words.format(chr(65 + i) * 3) for i in range(14)}
+    registry = ToolRegistry()
+    register_email_plugin(registry, email_searcher=lambda query, limit: [{"id": key, "subject": key} for key in facts],
+                          email_reader=lambda key: {"id": key, "subject": key, "body": f"{filler}\n{facts[key]}\n{filler}"})
+
+    class Model:
+        calls = 0
+        looked_up = ()
+
+        def create(self, **request):
+            if reply := workflow_provider_reply(request, completion=True):
+                return reply
+            self.calls += 1
+            if self.calls == 1:
+                return call("request_tool_scope", {"capabilities": ["connector"], "tool_names": ["email_search", "email_read"],
+                    "required_tool_names": ["email_search", "email_read"], "source_user_requested": True,
+                    "connector_app_ids": ["google-mail"], "source_evidence": prompt,
+                    "required_outcomes": [{"id": "people", "kind": "fact", "description": prompt}]})
+            if self.calls == 2:
+                reply = call("code_mode", {"tool_names": ["email_search", "email_read"], "code":
+                    "hits = call_tool('email_search', {'query':'x', 'limit':14})['output']['results']\n"
+                    "for hit in hits:\n    call_tool('email_read', {'id': hit['id']})\n{'opened': len(hits)}"})
+            elif self.calls < 5:
+                reply = call("code_mode", {"tool_names": [], "code": f"[row['subject'] for row in hits][{self.calls}:]"})
+            else:
+                # Read what this request shows, as the provider gets it.
+                blocks, refs = [], {}
+                for message in request["messages"]:
+                    for block in message["content"]:
+                        if block.get("type") == "tool_result":
+                            blocks += [json.loads(part["text"]) for part in block["content"] if part["text"].startswith("{")]
+
+                def walk(value):
+                    if isinstance(value, dict):
+                        for part in value.get("evidence_blocks") or ():
+                            text = value.get("body", "")[part["offset"]:part["offset"] + part["length"]]
+                            refs.update({key: part["evidence_ref"] for key, fact in facts.items() if fact in text})
+                        for part in (*(value.get("passages") or ()), *(value.get("facts") or ())):
+                            refs.update({key: part["evidence_ref"] for key, fact in facts.items()
+                                         if fact in part["text"] and part.get("evidence_ref")})
+                        value = list(value.values())
+                    if isinstance(value, list):
+                        for item in value:
+                            walk(item)
+
+                walk(blocks)
+                self.looked_up = [key for key in facts if key not in refs]
+                assert not self.looked_up, f"{len(self.looked_up)} of {len(facts)} mails have to be looked up again"
+                return call("present_research_answer", {"answer": "\n".join(facts.values()), "outcome_updates": [
+                    {"id": "people", "status": "verified", "evidence": [{"evidence_ref": ref} for ref in refs.values()]}]})
+            reply["content"][0]["id"] = f"program-{self.calls}"
+            return reply
+
+    model = Model()
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), registry)) as client:
+        reply = client.post("/api/chat", json={"text": prompt, "conversation_id": "web:words"}).json()
+    assert model.looked_up == [], f"{len(model.looked_up)} mails left the view"
+    assert reply["type"] == "message" and all(fact in reply["text"] for fact in facts.values()), reply
+    assert model.calls == 5

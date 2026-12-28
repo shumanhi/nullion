@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache
@@ -25,6 +25,7 @@ from .turn_relationship_evidence import has_structured_turn_relationship_evidenc
 
 
 logger = logging.getLogger(__name__)
+REQUEST_ALREADY_ACTS = "running_request_already_acts"
 
 
 def _dispatch_slow_log_threshold_ms() -> float:
@@ -56,6 +57,8 @@ class TurnDispatchDecision:
     # What the model itself answered when the target stayed open. No effect means it named none.
     model_effect: str | None = None
     model_confidence: float | None = None
+    # What this decision itself cost. The request it admits counts it as its own.
+    performance: object | None = field(default=None, compare=False, repr=False)
 
     @property
     def should_wait(self) -> bool:
@@ -129,6 +132,7 @@ class _TurnDispatchState(TypedDict, total=False):
     target_context_selected: bool
     decision: TurnDispatchDecision
     candidate_contexts: tuple[dict, ...]
+    open_question: dict[str, str] | None
     plausible_target_indexes: tuple[int, ...] | None
     model_effect: str | None
     model_confidence: float | None
@@ -178,6 +182,7 @@ def _model_turn_disposition(
     incoming_followup_evidence: bool = True,
     target_context_selected: bool = False,
     candidate_contexts: tuple[dict, ...] = (),
+    open_question: dict[str, str] | None = None,
 ) -> _StructuredTurnDisposition | None:
     if model_client is None or not active_turn_texts:
         return None
@@ -194,8 +199,8 @@ def _model_turn_disposition(
         "or run as a separate request. Call SelectTurnRelationship with keys relationship, effect, confidence, "
         "target_index, target_is_explicit, background_reference, and plausible_target_indexes. "
         "relationship must be one of: follow_up, separate, ambiguous. "
-        "Use different values for relationship and effect. For an independent request set relationship=separate, "
-        "effect=null and target_index=null. For linked work set relationship=follow_up with the index of exactly "
+        "For an independent request send only relationship=separate and confidence, and omit every other field. "
+        "Use different values for relationship and effect. For linked work set relationship=follow_up with the index of exactly "
         "one active_requests item in target_index. Put the action only in effect: continue, revise, interrupt, "
         "or background_follow_up. For example, changing a specific request uses relationship=follow_up and effect=revise. "
         "target_is_explicit must be true only when the current_message itself semantically identifies, "
@@ -205,31 +210,58 @@ def _model_turn_disposition(
         "Use ambiguous when the message refers to prior work but does not identify which request it means. "
         "For ambiguous, plausible_target_indexes must list only candidates the requested work can meaningfully "
         "apply to, based on their last reply and tool evidence. Do not list every recent conversation. "
+        "For ambiguous, name the effect as well if the message shows it, because the user only picks the request: revise "
+        "for a value that takes the place of an earlier one, background_follow_up for one wanted in addition. "
         "A request can identify its target semantically through a result or page from that conversation, "
         "without repeating the original request title. A greeting with no page is not a page-work candidate. "
         "The presence of a URL, file, or running task in the candidates does not identify the user's target. "
         "Even one running candidate is not enough to resolve an unanchored, vague reference: it may refer "
         "to a recently completed request. Never guess a target for a revision or cancellation. "
+        "An active request lists the files sent with it. One marked sent_without_words has no wish of its own yet, so a "
+        "message that asks about those files or says what to do with them is its wish: follow_up with effect=revise and "
+        "target_is_explicit=true. "
         "Use continue when the active request should still produce its own result, revise when the current "
         "message changes the active request's requested output or parameters, and interrupt when the active "
         "request should be replaced. Use background_follow_up for a new result that uses the earlier request or "
         "answer as reference. The new result has its own goal and should not carry over unfinished requirements. "
+        "An additional result about it that leaves the active request's own output as it was is background_follow_up too. "
+        "Use revise only when that output itself must come out differently, because revise stops the running work. "
         "For background_follow_up, copy the exact words in current_message "
         "that depend on the earlier result into background_reference. Shared topic, location or tool use alone "
         "does not establish dependence. When the current request makes sense on its own and does not use the "
         "earlier work, choose separate and omit background_reference. "
-        "For example, asking for alternatives after checking one option is a new result; answering a clarification "
-        "or supplying a missing detail for that same option is continuation. "
+        "For example, asking for alternatives after checking one option is a new result; answering what the last reply "
+        "asked is continuation. "
         "A question about earlier work, its progress or a pending approval asks for a new answer: use "
-        "background_follow_up. Use continue only when the message asks to go on with the work itself or supplies "
-        "something it was waiting for. "
+        "background_follow_up. Use continue only when the message asks to go on with the work itself or answers what "
+        "its last reply asked. A request with is_running and no last_reply has asked nothing: it already works with its "
+        "own assumption for every detail the user left open. A message that settles such a detail, or limits or corrects "
+        "the request, makes its output come out differently, so that is revise, not continue. "
         "Use semantic understanding across languages. Do not split the current user message into multiple tasks."
     )
-    if target_context_selected:
+    earlier = any(context.get("earlier_in_chat") for context in candidate_contexts)
+    if earlier:
+        system += (" Items with earlier_in_chat are requests from before in this chat, newest first. They are finished "
+            "unless is_running or waits_for_approval says otherwise, and minutes_ago is their age. People "
+            "move between subjects, so the message can belong to any of them, not only to the first item. Compare it with "
+            "every item: the request, its files and its last reply. Choose the item where what the message says or asks "
+            "for makes sense, with target_is_explicit=true if it fits only there. The first item wins only if the message "
+            "fits it at least as well. If it fits several equally, prefer a clearly newer one, otherwise use ambiguous. "
+            "If it fits none, use separate.")
+    if target_context_selected and earlier:
+        system += (" The last reply asked the user something about the item with index 0. The message is follow_up of "
+            "that item without an explicit name only if it is an answer to that. A message that fits another item better, "
+            "or is a request of its own, does not answer it.")
+    elif target_context_selected:
         system += (" This is sequential recovery within an already selected request context, not concurrent task "
             "admission. A semantic reference to that selected context can be follow_up without an explicit name.")
+    if open_question:
+        system += (" The assistant has just asked which request open_question.original_message belongs to. "
+            "If current_message answers that, choose the request it names with target_is_explicit=true. "
+            "If it is a new request instead, choose separate.")
     user = json.dumps(
         {
+            **({"open_question": open_question} if open_question else {}),
             "active_requests": active_payload,
             "current_message": current_text,
             "allowed_relationships": ["follow_up", "separate", "ambiguous"],
@@ -310,7 +342,9 @@ def _model_turn_disposition(
         # semantic target can link ordinary follow-ups without requiring a
         # URL, filename, or attachment in either message. Ambiguous assent
         # still needs a stronger runtime anchor.
-        if not target_is_explicit and not (target_context_selected and active_turn_followup_evidence):
+        # A selected context is the first item. An older request must be named, or it could be changed by mistake.
+        if not target_is_explicit and not (target_context_selected and active_turn_followup_evidence
+                                           and payload.get("target_index") in {None, 0}):
             return _StructuredTurnDisposition(ConversationTurnDisposition.INDEPENDENT,
                 "ambiguous_dispatch_target", needs_clarification=True, clarification_effect=clarification_effect,
                 unnamed_continuation=payload["effect"] == "continue",
@@ -382,6 +416,7 @@ def _classify_node(state: _TurnDispatchState) -> dict[str, object]:
                 active_turn_followup_evidence=bool(state.get("active_turn_followup_evidence", True)),
                 target_context_selected=bool(state.get("target_context_selected", False)),
                 candidate_contexts=tuple(state.get("candidate_contexts", ())),
+                open_question=state.get("open_question"),
             )
         except Exception:
             # The user can choose a typed target even when the optional
@@ -498,6 +533,7 @@ def route_turn_dispatch_with_context(
     model_client: object | None = None,
     target_context_selected: bool = False,
     candidate_contexts: tuple[dict, ...] = (),
+    open_question: dict[str, str] | None = None,
 ) -> TurnDispatchDecision:
     if decision := _operator_control_decision(text):
         return decision
@@ -510,6 +546,7 @@ def route_turn_dispatch_with_context(
             "model_client": model_client,
             "target_context_selected": target_context_selected,
             "candidate_contexts": candidate_contexts,
+            "open_question": open_question,
         },
         config={"configurable": {"thread_id": "turn-dispatch"}},
     )
@@ -533,6 +570,13 @@ class TurnPublicationGate:
         self._ready.set()
         self._revoked = threading.Event()
         self._pending = 0
+        # What the person reads where this request showed its progress, if another request took over.
+        self.stopped_status = ""
+        self._when_stopped = []
+
+    def when_stopped(self, tell) -> None:
+        """Call ``tell`` with the final status as soon as another request takes over."""
+        self._when_stopped.append(tell)
 
     def hold(self) -> None:
         self._pending += 1
@@ -543,11 +587,14 @@ class TurnPublicationGate:
         if not self._pending:
             self._ready.set()
 
-    def revoke(self) -> None:
+    def revoke(self, status: str = "") -> None:
         if self.revoked:
             return
+        self.stopped_status = status
         self._revoked.set()
         self._ready.set()
+        for tell in self._when_stopped if status else ():
+            tell(status)
         if self._on_revoke is not None:
             try:
                 self._on_revoke()
@@ -583,13 +630,38 @@ class TurnPublicationGate:
         return not self.revoked
 
 
+class RunningWork:
+    """Whether a running request was stopped, and whether it has begun to send, book or change something.
+
+    Stopping and beginning exclude each other, so a correction never cuts an action off halfway.
+    Tools ask it like a function whether the request was stopped.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stopped = self._acting = False
+
+    def __call__(self) -> bool:
+        return self._stopped
+
+    def begin_action(self) -> bool:
+        with self._lock:
+            self._acting = self._acting or not self._stopped
+            return not self._stopped
+
+    def stop(self, *, unless_acting: bool = False) -> bool:
+        with self._lock:
+            self._stopped = self._stopped or not (unless_acting and self._acting)
+            return self._stopped
+
+
 @dataclass(slots=True)
 class ActiveTurnRegistration:
     conversation_id: str
     turn_id: str
     decision: TurnDispatchDecision
     dependency_tasks: tuple[asyncio.Future, ...]
-    cancellation_event: threading.Event
+    is_cancelled: RunningWork
     publication_gate: TurnPublicationGate
     _tracker: "AsyncTurnDispatchTracker"
     _finished: bool = False
@@ -626,9 +698,6 @@ class ActiveTurnRegistration:
         await self.publication_gate.wait()
         return self.publication_gate.revoked
 
-    def is_cancelled(self) -> bool:
-        return self.cancellation_event.is_set()
-
 
 class AsyncTurnDispatchTracker:
     """Tracks active turns per conversation and applies dispatch dependencies."""
@@ -642,8 +711,9 @@ class AsyncTurnDispatchTracker:
         self._done_callbacks: dict[tuple[str, str], object] = {}
         self._order_by_conversation: dict[str, list[str]] = {}
         self._text_by_conversation: dict[str, dict[str, str]] = {}
+        self._files_by_conversation: dict[str, dict[str, dict[str, object]]] = {}
         self._superseded_by_conversation: dict[str, set[str]] = {}
-        self._cancel_events_by_conversation: dict[str, dict[str, threading.Event]] = {}
+        self._work_by_conversation: dict[str, dict[str, RunningWork]] = {}
 
     async def register(
         self,
@@ -657,6 +727,9 @@ class AsyncTurnDispatchTracker:
         active_turn_followup_evidence: bool = False,
         finish_after_processing: bool = True,
         runtime_store=None,
+        attachments: object = (),
+        sent_without_words: bool = False,
+        edited_turn_id: str | None = None,
     ) -> ActiveTurnRegistration:
         if decision := _operator_control_decision(text):
             return await self._register(conversation_id, text, turn_id=turn_id, task=task,
@@ -672,11 +745,19 @@ class AsyncTurnDispatchTracker:
                              if not gate.operator_control)
                 for gate in held:
                     gate.hold()
+            from nullion.turn_performance import measure_turn_performance
+
             try:
-                return await self._register(conversation_id, text, turn_id=turn_id, task=task,
-                    model_client=model_client, reply_context=reply_context,
-                    active_turn_followup_evidence=active_turn_followup_evidence,
-                    finish_after_processing=finish_after_processing, runtime_store=runtime_store)
+                with measure_turn_performance() as measurement:
+                    registration = await self._register(conversation_id, text, turn_id=turn_id, task=task,
+                        model_client=model_client, reply_context=reply_context,
+                        active_turn_followup_evidence=active_turn_followup_evidence,
+                        finish_after_processing=finish_after_processing, runtime_store=runtime_store,
+                        attachments=attachments, sent_without_words=sent_without_words,
+                        edited_turn_id=edited_turn_id)
+                if measurement.calls:
+                    registration.decision = replace(registration.decision, performance=measurement)
+                return registration
             finally:
                 for gate in held:
                     gate.release()
@@ -693,6 +774,9 @@ class AsyncTurnDispatchTracker:
         active_turn_followup_evidence: bool = False,
         finish_after_processing: bool = True,
         runtime_store=None,
+        attachments: object = (),
+        sent_without_words: bool = False,
+        edited_turn_id: str | None = None,
         control_decision: TurnDispatchDecision | None = None,
     ) -> ActiveTurnRegistration:
         conversation_key = _normalize_key(conversation_id, fallback="conversation:default")
@@ -705,13 +789,26 @@ class AsyncTurnDispatchTracker:
             active_order = [turn for turn in self._order_by_conversation.get(conversation_key, ())
                             if (gate := gates.get(turn)) is not None and not gate.operator_control]
             active_texts_by_id = dict(self._text_by_conversation.get(conversation_key, {}))
+            files_by_id = dict(self._files_by_conversation.get(conversation_key, {}))
         active_turn_ids = tuple(active_order)
         active_turn_texts = tuple(active_texts_by_id.get(active_turn_id, "") for active_turn_id in active_order)
         dispatch_started_at = time.perf_counter()
-        from .turn_dispatch_choices import dispatch_candidates, dispatch_candidate_contexts, record_dispatch_choice, selected_dispatch_choice, selected_conversation_option
-        choice = control_decision or selected_dispatch_choice(runtime_store, conversation_key, text, reply_context)
+        from .request_progress import replaced_request_status
+        from .turn_dispatch_choices import (dispatch_candidates, dispatch_candidate_contexts, edited_request_decision,
+            open_dispatch_question, record_dispatch_choice, selected_conversation_option, selected_dispatch_choice,
+            settled_without_asking, sent_files)
+        files = sent_files(attachments, without_words=sent_without_words)
+        question = None
+        from .table_delivery import is_table_choice
+
+        choice = control_decision
+        if choice is None and not reply_context and is_table_choice(runtime_store, conversation_key, text):
+            choice = TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL, reason="table_format_choice")
+        choice = choice or selected_dispatch_choice(runtime_store, conversation_key, text, reply_context)
         if choice is not None:
             decision = choice
+        elif (edited := edited_request_decision(runtime_store, conversation_key, edited_turn_id)) is not None:
+            decision = edited
         elif reply_context:
             decision = TurnDispatchDecision(
                 policy=TurnDispatchPolicy.PARALLEL,
@@ -721,9 +818,10 @@ class AsyncTurnDispatchTracker:
             )
         elif (option := selected_conversation_option(runtime_store, conversation_key, text)) is not None:
             decision = option
-        elif active_turn_ids:
+        elif (question := open_dispatch_question(runtime_store, conversation_key)) is not None or active_turn_ids:
             candidate_ids, candidate_texts = dispatch_candidates(
-                runtime_store, conversation_key, active_turn_ids, active_turn_texts)
+                runtime_store, conversation_key, active_turn_ids, active_turn_texts, question=question)
+            contexts = dispatch_candidate_contexts(runtime_store, conversation_key, candidate_ids, active_turn_ids)
             decision = await asyncio.to_thread(
                 route_turn_dispatch_with_context,
                 str(text or ""),
@@ -731,8 +829,14 @@ class AsyncTurnDispatchTracker:
                 active_turn_texts=candidate_texts,
                 active_turn_followup_evidence=active_turn_followup_evidence,
                 model_client=model_client,
-                candidate_contexts=dispatch_candidate_contexts(runtime_store, conversation_key, candidate_ids, active_turn_ids),
+                candidate_contexts=tuple({**context, **files_by_id.get(identity, {})}
+                                         for identity, context in zip(candidate_ids, contexts)),
+                # An edit replaces the message the question was about, so it answers nothing.
+                open_question=question.for_model() if question and question.turn_id != edited_turn_id else None,
             )
+            decision = settled_without_asking(runtime_store, conversation_key, decision, str(text or ""),
+                active_ids=active_turn_ids, files_by_id=files_by_id, files=files, question=question,
+                edited=bool(edited_turn_id))
         else:
             # Keep the no-active-turn path synchronous. It is cheap and avoids
             # yielding before the first turn is registered, which would make a
@@ -772,10 +876,22 @@ class AsyncTurnDispatchTracker:
                 for dependency_turn_id in decision.dependency_turn_ids
                 if dependency_turn_id in active_tasks and active_tasks[dependency_turn_id] is not current_task
             )
-            if decision.disposition in {
+            replaces = decision.disposition in {
                 ConversationTurnDisposition.REVISE,
                 ConversationTurnDisposition.INTERRUPT,
-            }:
+            }
+            if replaces:
+                running_work = self._work_by_conversation.get(conversation_key, {})
+                stopped = [running_work[identity].stop(
+                    unless_acting=decision.disposition is ConversationTurnDisposition.REVISE)
+                    for identity in decision.dependency_turn_ids
+                    if identity in running_work and active_tasks.get(identity) is not current_task]
+                if not all(stopped):
+                    # It already sends, books or changes something. It ends and says so, and the change comes after it.
+                    replaces = False
+                    decision = replace(decision, disposition=ConversationTurnDisposition.CONTINUE,
+                                       reason=REQUEST_ALREADY_ACTS)
+            if replaces:
                 superseded_turns = self._superseded_by_conversation.setdefault(conversation_key, set())
                 superseded_turns.update(
                     dependency_turn_id
@@ -787,11 +903,8 @@ class AsyncTurnDispatchTracker:
                         continue
                     gate = self._publication_by_conversation.get(conversation_key, {}).get(dependency_turn_id)
                     if gate is not None:
-                        gate.revoke()
-                    cancel = self._cancel_events_by_conversation.get(conversation_key, {}).get(dependency_turn_id)
-                    if cancel is not None:
-                        cancel.set()
-            cancellation_event = threading.Event()
+                        gate.revoke(replaced_request_status(decision.resolved_message or str(text or "")))
+            work = RunningWork()
             def record_revocation():
                 if runtime_store is not None:
                     runtime_store.add_conversation_event({
@@ -811,13 +924,18 @@ class AsyncTurnDispatchTracker:
             self._done_callbacks[(conversation_key, turn_key)] = completed
             self._order_by_conversation.setdefault(conversation_key, []).append(turn_key)
             self._text_by_conversation.setdefault(conversation_key, {})[turn_key] = str(text or "")
-            self._cancel_events_by_conversation.setdefault(conversation_key, {})[turn_key] = cancellation_event
+            # A message linked to a running file message works on the same files.
+            inherited = next((files_by_id[identity].get("attachments") for identity in decision.dependency_turn_ids
+                              if identity in files_by_id), None)
+            if files or inherited:
+                self._files_by_conversation.setdefault(conversation_key, {})[turn_key] = files or {"attachments": inherited}
+            self._work_by_conversation.setdefault(conversation_key, {})[turn_key] = work
         return ActiveTurnRegistration(
             conversation_id=conversation_key,
             turn_id=turn_key,
             decision=decision,
             dependency_tasks=dependency_tasks,
-            cancellation_event=cancellation_event,
+            is_cancelled=work,
             publication_gate=publication_gate,
             _tracker=self,
             finish_after_processing=finish_after_processing,
@@ -827,6 +945,7 @@ class AsyncTurnDispatchTracker:
         conversation_key = _normalize_key(conversation_id, fallback="conversation:default")
         turn_key = _normalize_key(turn_id, fallback="")
         async with self._lock:
+            self._forget_files(conversation_key, turn_key)
             completions = self._completion_by_conversation.get(conversation_key)
             if completions is not None:
                 completed = completions.pop(turn_key, None)
@@ -861,16 +980,23 @@ class AsyncTurnDispatchTracker:
                     pass
                 if not active_order:
                     self._order_by_conversation.pop(conversation_key, None)
-            cancel_events = self._cancel_events_by_conversation.get(conversation_key)
-            if cancel_events is not None:
-                cancel_events.pop(turn_key, None)
-                if not cancel_events:
-                    self._cancel_events_by_conversation.pop(conversation_key, None)
+            running_work = self._work_by_conversation.get(conversation_key)
+            if running_work is not None:
+                running_work.pop(turn_key, None)
+                if not running_work:
+                    self._work_by_conversation.pop(conversation_key, None)
             superseded_turns = self._superseded_by_conversation.get(conversation_key)
             if superseded_turns is not None:
                 superseded_turns.discard(turn_key)
                 if not superseded_turns:
                     self._superseded_by_conversation.pop(conversation_key, None)
+
+    def _forget_files(self, conversation_key: str, turn_key: str) -> None:
+        files = self._files_by_conversation.get(conversation_key)
+        if files is not None:
+            files.pop(turn_key, None)
+            if not files:
+                self._files_by_conversation.pop(conversation_key, None)
 
     async def is_superseded(self, conversation_id: object, turn_id: object) -> bool:
         conversation_key = _normalize_key(conversation_id, fallback="conversation:default")
@@ -902,19 +1028,20 @@ class AsyncTurnDispatchTracker:
             superseded_turns.update(cancelled_turn_ids)
             active_texts = self._text_by_conversation.get(conversation_key)
             active_order = self._order_by_conversation.get(conversation_key)
-            cancel_events = self._cancel_events_by_conversation.get(conversation_key)
+            running_work = self._work_by_conversation.get(conversation_key)
             publications = self._publication_by_conversation.get(conversation_key, {})
             for turn_key, _task in tasks_to_cancel:
+                self._forget_files(conversation_key, turn_key)
                 completed = self._completion_by_conversation.get(conversation_key, {}).get(turn_key)
                 if completed is not None and not completed.done():
                     completed.set_result(None)
                 gate = publications.pop(turn_key, None)
                 if gate is not None:
                     gate.revoke()
-                if cancel_events is not None:
-                    cancel_event = cancel_events.pop(turn_key, None)
-                    if cancel_event is not None:
-                        cancel_event.set()
+                if running_work is not None:
+                    running = running_work.pop(turn_key, None)
+                    if running is not None:
+                        running.stop()
                 active_tasks.pop(turn_key, None)
                 callback = self._done_callbacks.pop((conversation_key, turn_key), None)
                 if callback is not None:
@@ -937,8 +1064,8 @@ class AsyncTurnDispatchTracker:
                 self._text_by_conversation.pop(conversation_key, None)
             if active_order is not None and not active_order:
                 self._order_by_conversation.pop(conversation_key, None)
-            if cancel_events is not None and not cancel_events:
-                self._cancel_events_by_conversation.pop(conversation_key, None)
+            if running_work is not None and not running_work:
+                self._work_by_conversation.pop(conversation_key, None)
         for _turn_key, task in tasks_to_cancel:
             task.cancel()
         return tuple(turn_key for turn_key, _task in tasks_to_cancel)

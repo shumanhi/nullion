@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import builtins
 import hashlib
 import inspect
 import json
 import logging
 import math
+import re
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any, Mapping
 from urllib.parse import urlparse
@@ -310,6 +314,95 @@ def _failure_metrics(result: ToolResult) -> dict[str, object]:
     return row
 
 
+# What Python itself says about these errors names types, names and syntax, apart from the quoted parts.
+_PYTHON_ERRORS = frozenset({
+    "program_check", "AttributeError", "ImportError", "IndentationError", "NameError", "NotImplementedError",
+    "SyntaxError", "TypeError", "UnboundLocalError", "ZeroDivisionError",
+})
+
+
+_TYPE_NAMES = frozenset(name for name, value in vars(builtins).items() if isinstance(value, type)) | {"NoneType"}
+_QUOTED = re.compile(r"""'[^']*'|"[^"]*"|`[^`]*`""")
+
+
+def _raises_errors(code: object) -> bool:
+    try:
+        return any(isinstance(node, (ast.Raise, ast.Assert)) for node in ast.walk(ast.parse(code)))
+    except (SyntaxError, TypeError, ValueError):
+        # A program that can't be parsed never ran, so the error is Python's own.
+        return False
+
+
+def _program_error(error: object, code: object) -> dict[str, Any]:
+    """Why a program failed, without its values: the kind, the place and Python's own words with quoted parts left out."""
+    if not isinstance(error, Mapping):
+        return {}
+    kind = error.get("kind")
+    frames = error.get("frames") or ()
+    row = {
+        "kind": kind,
+        "type": error.get("error_type"),
+        "line": frames[-1].get("line") if frames else None,
+        "executed": error.get("program_executed") is not False,
+        "corrections_left": error.get("remaining_corrections"),
+    }
+    lines = str(error.get("message") or "").strip().splitlines()
+    # A program can raise any of these errors itself, with a text of its own.
+    if lines and kind in _PYTHON_ERRORS and not _raises_errors(code):
+        text = _QUOTED.sub(lambda part: part[0] if part[0][1:-1] in _TYPE_NAMES else "[…]", lines[-1])
+        # A quote without its end may still open a value.
+        known = _QUOTED.sub(lambda part: "\0" * len(part[0]), text)
+        cut = min((at for mark in "'\"`" if (at := known.find(mark)) >= 0), default=len(text))
+        row["message"] = re.sub(r"\d+", "#", text[:cut])[:200]
+    return {"error": {key: value for key, value in row.items() if value is not None}}
+
+
+def record_program_timing(state: Mapping[str, Any], result: ToolResult, arguments: object, *, duration_ms: float) -> None:
+    """Say what one program step did, by kind and size. Its code and its values stay out."""
+    from nullion.latency_tracing import keeps_detailed_records
+
+    store = state.get("runtime_store")
+    add_conversation_event = getattr(store, "add_conversation_event", None)
+    if not callable(add_conversation_event) or not keeps_detailed_records():
+        return
+    try:
+        output = result.output
+        code = arguments.get("code") if isinstance(arguments, Mapping) else None
+        value = output.get("value")
+        metadata = state.get("invocation_metadata") or {}
+        earlier = [row for row in state.get("tool_results") or () if row.tool_name == result.tool_name]
+        codes = [(metadata.get(row.invocation_id, {}).get("arguments") or {}).get("code") for row in earlier]
+        add_conversation_event(
+            {
+                "event_id": f"program-timing:{result.invocation_id}",
+                "conversation_id": state.get("conversation_id"),
+                "event_type": "conversation.tool_timing",
+                "execution_id": state.get("cleanup_scope"),
+                "created_at": datetime.now(UTC).isoformat(),
+                "iteration": int(state.get("iterations") or 0),
+                "invocation_id": result.invocation_id,
+                "tool_name": result.tool_name,
+                "status": result.status,
+                "duration_ms": round(duration_ms, 1),
+                "artifact_count": 0,
+                "program": {
+                    "reason": output.get("reason"),
+                    "code_chars": len(code) if isinstance(code, str) else 0,
+                    "calls": dict(Counter(row["tool_name"] for row in output.get("operations") or ())),
+                    "value_kind": type(value).__name__,
+                    "value_chars": len(json.dumps(value, ensure_ascii=False, default=str)),
+                    "output_chars": len(json.dumps(output, ensure_ascii=False, default=str)),
+                    "same_code_as_before": code is not None and code in codes,
+                    "same_value_as_before": value not in (None, "", [], {})
+                    and any((row.output or {}).get("value") == value for row in earlier),
+                    **_program_error(output.get("execution_error"), code),
+                },
+            }
+        )
+    except Exception:
+        logger.debug("Program timing event recording failed", exc_info=True)
+
+
 def _record_agent_tool_timing(
     runtime_store: object,
     *,
@@ -388,25 +481,15 @@ def _record_agent_tool_timing(
         if isinstance(errors, list) and errors:
             diagnostics["outcome_rejection_count"] = len(errors)
             diagnostics["outcome_rejection_types"] = [
-                row["error_type"]
-                for row in errors
-                if isinstance(row, Mapping)
-                and row.get("error_type")
-                in (
-                    "_NativeFieldMismatch",
-                    "_PassageQuoteMismatch",
-                    "_PageIdentityMismatch",
-                    "_BrowserOperationEvidence",
-                    "_UnresolvableEvidenceReference",
-                    "ValidationError",
-                    "KeyError",
-                    "TypeError",
-                    "IndexError",
-                    "ValueError",
-                )
+                name[:60] for row in errors
+                if isinstance(row, Mapping) and isinstance(name := row.get("error_type"), str) and name.isidentifier()
             ]
+            if refusals := (result.response_requirements or {}).get("_goal_refusals"):
+                diagnostics["outcome_refusals"] = list(refusals)[:16]
         elif output.get("outcome_validation_error"):
             diagnostics["outcome_rejection_count"] = 1
+        if updates := (result.response_requirements or {}).get("_goal_updates"):
+            diagnostics["outcome_updates"] = list(updates)[:16]
         if reason := (result.response_requirements or {}).get("_planned_reads_skipped"):
             diagnostics["planned_reads_skipped"] = reason
         if repairs := (result.response_requirements or {}).get("_plan_repairs"):
@@ -428,6 +511,7 @@ def _record_agent_tool_timing(
                     "whole_request",
                     "detail_excerpt",
                     "context_excerpt",
+                    "narrowed_list_conditions_gone",
                     "missing_excerpt",
                     "research_context",
                     "unmatched_excerpt",
@@ -640,3 +724,24 @@ def _record_model_timing(
             )
         except Exception:
             logger.debug("Model timing event recording failed", exc_info=True)
+
+
+def _record_goals(state, checkpoint):
+    """How the goals of a request ended, so that a poor answer can be explained later. It holds none of their text."""
+    add_event = getattr(state.get("runtime_store"), "add_conversation_event", None)
+    if not checkpoint.outcomes or not callable(add_event):
+        return
+    try:
+        add_event({
+            "event_type": "conversation.goals",
+            "conversation_id": state.get("conversation_id"),
+            "turn_id": state.get("turn_id"),
+            "execution_id": state.get("cleanup_scope"),
+            "created_at": datetime.now(UTC).isoformat(),
+            "phase": checkpoint.phase,
+            "goals": [{"kind": row["kind"], "status": row["status"], "required": row["required"],
+                       "list": bool(row.get("itemized")), "proofs": len(row["evidence"])}
+                      for row in checkpoint.outcomes.values()],
+        })
+    except Exception:
+        logger.debug("The goals of a request could not be recorded", exc_info=True)

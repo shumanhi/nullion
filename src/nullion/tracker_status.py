@@ -75,7 +75,8 @@ def _scope(job: object) -> str:
     descriptor["tracker"] = is_tracker(job)
     descriptor["requirements"] = {k: v for k, v in (getattr(job, "artifact_delivery_options", {}) or {}).items()
                                   if k not in {"tracker_status_notifications", "tracker_health_notifications",
-                                               "tracker_no_match_notifications", "doctor_monitoring_enabled", "doctor_streak_limit"}}
+                                               "tracker_no_match_notifications", "doctor_monitoring_enabled", "doctor_streak_limit",
+                                               "research_model_calls"}}
     return hashlib.sha256(json.dumps(descriptor, sort_keys=True).encode()).hexdigest()
 
 
@@ -201,10 +202,13 @@ def finish_check(path: Path, job: object, run_id: str, result: dict, *, now: dat
              ("review_timeout" if presentation.get("outcome_review_timeout") is True else "review_unavailable")
              if presentation.get("outcome_review_status") == "unavailable" and presentation.get('outcome_review_role') != 'helper' else
              "model_timeout" if result.get("reason") == "cron_run_model_timeout" or result.get("model_timed_out") is True else
+             "source_unverified" if status == "incomplete" and result.get("cron_unread_sites") else
+             "empty_answer" if status == "incomplete" and presentation.get("empty_answer") is True else
              "source_unverified" if (result.get("cron_source_verification_required") is True
                  and result.get("cron_source_verification_satisfied") is not True
                  or status == "incomplete" and result.get("cron_alert_delivery_reason") == "insufficient_evidence") else
              "incomplete" if status == "incomplete" else None)
+    unread_sites = tuple(result.get("cron_unread_sites") or ())
     if defer_if_busy:
         from functools import partial
         from nullion.cron_scheduler_state import _STATUS_WRITE_SECONDS, _checkpoint_status_write
@@ -212,11 +216,12 @@ def finish_check(path: Path, job: object, run_id: str, result: dict, *, now: dat
         path = path.resolve()
         _checkpoint_status_write(path, ('tracker-outcome', run_id), partial(
             _persist_finished_check, path, scope, run_id, status, run_status, now, mode, delivered, issue,
-            timeout_seconds=_STATUS_WRITE_SECONDS, settle_failure_notice=settle_failure_notice,
+            timeout_seconds=_STATUS_WRITE_SECONDS, settle_failure_notice=settle_failure_notice, unread_sites=unread_sites,
         ))
     else:
         _persist_finished_check(path, scope, run_id, status, run_status, now, mode, delivered, issue,
-                                timeout_seconds=timeout_seconds, settle_failure_notice=settle_failure_notice)
+                                timeout_seconds=timeout_seconds, settle_failure_notice=settle_failure_notice,
+                                unread_sites=unread_sites)
 
 
 def _queue_failure_recovery(conn, scope, state, outcome, now):
@@ -241,10 +246,10 @@ def _queue_failure_recovery(conn, scope, state, outcome, now):
 
 
 def _persist_finished_check(path, scope, run_id, status, run_status, now, mode, delivered, issue, *,
-                           timeout_seconds=5, settle_failure_notice=False):
+                           timeout_seconds=5, settle_failure_notice=False, unread_sites=()):
     with _db(path, timeout_seconds=timeout_seconds) as conn:
         _write_finished_check(conn, scope, run_id, status, run_status, now, mode, delivered, issue,
-                              settle_failure_notice=settle_failure_notice)
+                              settle_failure_notice=settle_failure_notice, unread_sites=unread_sites)
 
 
 def check_waiting_for_approval(conn, job, run_id):
@@ -264,7 +269,7 @@ def record_approval_state(conn, job, run_id, state):
 
 
 def _write_finished_check(conn, scope, run_id, status, run_status, now, mode, delivered, issue, *,
-                          settle_failure_notice=False, approved_send=False):
+                          settle_failure_notice=False, approved_send=False, unread_sites=()):
     row = conn.execute("SELECT started_at,finished_at,status FROM cron_tracker_runs WHERE run_id=? AND scope=?", (run_id, scope)).fetchone()
     if not row:
         return
@@ -298,6 +303,7 @@ def _write_finished_check(conn, scope, run_id, status, run_status, now, mode, de
             state.update(consecutive_no_matches=0, no_match_since=None)
         state["last_delivery_succeeded"] = delivered
         state["last_issue"] = issue
+        state["last_unread_sites"] = list(unread_sites)
         if status in SUCCESS:
             _queue_failure_recovery(conn, scope, state, status, now)
             state.update(last_success_at=now.isoformat(), consecutive_failures=0, failure_since=None)
@@ -439,7 +445,7 @@ def _status_snapshot(job, now, state, counts, running):
             "consecutive_failures": failures,
             "consecutive_no_matches": int(state.get("consecutive_no_matches", 0)),
             "no_match_since": state.get("no_match_since"), "failure_since": state.get("failure_since"),
-            "last_issue": state.get("last_issue"),
+            "last_issue": state.get("last_issue"), "last_unread_sites": state.get("last_unread_sites") or [],
             "last_delivery_succeeded": state.get("last_delivery_succeeded") is True,
             "overdue": bool(overdue), "next_check_due": bool(next_check and next_check <= now),
             "last_outcome": state.get("outcome")}
@@ -486,11 +492,6 @@ def _time(value: object, job: object) -> str:
     return format_user_datetime(dt)
 
 
-def _details(job: object, status: dict) -> str:
-    return (f"Last successful check: {_time(status['last_success_at'], job)}\n"
-            f"{'Scheduled check' if status['overdue'] else 'Next check'}: {_time(status['next_check_at'], job)}")
-
-
 def _notice_receipt(conn: sqlite3.Connection, key: str) -> dict:
     row = conn.execute("SELECT payload FROM cron_tracker_notices WHERE notice_key=?", (key,)).fetchone()
     return json.loads(row[0]) if row else {}
@@ -523,6 +524,7 @@ def _claim(conn: sqlite3.Connection, key: str, now: datetime, *, repeat: bool = 
     if (_date(payload.get("retry_at")) or now) > now:
         return False
     payload["retry_at"] = (now + timedelta(minutes=5)).isoformat()
+    payload.setdefault("first_tried_at", now.isoformat())
     conn.execute("INSERT INTO cron_tracker_notices VALUES (?,?) ON CONFLICT(notice_key) DO UPDATE SET payload=excluded.payload", (key, json.dumps(payload)))
     return True
 
@@ -536,6 +538,25 @@ def _notified_today(conn, notice_prefix, now):
                    coalesce(json_extract(payload, '$.attempted_at'), '')) > ? LIMIT 1""",
         (prefix, f"{notice_prefix}:failure;", (now - DAY).isoformat()),
     ).fetchone() is not None
+
+
+def _failure_notice_lost(path, job, notice, destination, now) -> bool:
+    """Whether a job's failure notice has no chat, is not known to have arrived, or keeps failing.
+
+    A connection error is not a loss: the notice is sent again every five minutes. Telegram
+    stays out of the last case, because Doctor itself could not get through there either.
+    """
+    channel, target = destination
+    if not channel or not target:
+        return True
+    key = f"{_scope(job)}:{_route_scope((str(job.workspace_id), channel, target))}:doctor:failure:{notice.episode}"
+    with _db(path, write=False) as conn:
+        receipt = _notice_receipt(conn, key)
+    if receipt.get("sent_at"):
+        return False
+    first = _date(receipt.get("first_tried_at"))
+    return (receipt.get("delivery_status") == "unknown"
+            or channel != "telegram" and first is not None and now - first >= timedelta(hours=1))
 
 
 def _claim_recovery(conn, notice_prefix, now):
@@ -592,6 +613,8 @@ def dispatch_tracker_updates(path: Path | None, jobs: Iterable[object], *,
         for job in current:
             status = facts[job.id]
             notice = notice_for(job, status) if notifications_enabled(job) else None
+            if notice is not None and notice.kind == "failure":
+                status["failure_notice_lost"] = _failure_notice_lost(path, job, notice, resolve_route(job), now)
             observe(job, status, notice, _scope(job))
 
     jobs = tuple(j for j in all_jobs if getattr(j,"enabled",False) and notifications_enabled(j))
@@ -603,6 +626,9 @@ def dispatch_tracker_updates(path: Path | None, jobs: Iterable[object], *,
         channel, target = resolve_route(job)
         if channel and target:
             groups[(str(job.workspace_id), channel, target)].append(job)
+        else:
+            # Nobody can be told in a chat, so Doctor has to know.
+            observations.append(job)
     pending = []
     with _db(path) as conn:
         for route, group in groups.items():

@@ -90,6 +90,9 @@ def test_slack_table_delivery_reaches_the_original_channel_and_thread(tmp_path, 
             return
         offer = runtime.store.latest_conversation_event_after_reset("slack:C1:user:U1", scope.event_type())
         assert offer and offer["status"] == "offered" and offer["message_id"] == "10.121", replies
+        shown = [event for event in runtime.store.list_conversation_events("slack:C1:user:U1",
+            event_types=(scope.event_type(),)) if event["status"] == "prepared"]
+        assert len(shown) == 1 and "HTML file" in shown[0]["shown_text"]
         selection = "1" if delivery == "partial_rows" else "2"
         await send("10.102", selection, origin_thread or offer["message_id"])
 

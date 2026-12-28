@@ -119,18 +119,21 @@ def test_a_dropped_command_that_never_ran_does_not_leave_finished_files_unfinish
 
 @pytest.mark.parametrize('changes', [
     {'kinds': ('artifact', 'action')}, {'kinds': ('artifact', 'computation')}, {'kinds': ('fact',)}, {'kinds': ()},
-    {'attempted': 'failed'}, {'attempted': 'denied'}, {'status': 'pending'}, {'plans': 1}])
+    {'attempted': 'failed'}, {'attempted': 'denied'}, {'status': 'pending'}])
 def test_a_command_that_may_still_be_owed_stays_required(tmp_path, monkeypatch, changes):
     from nullion.agent_turn.artifacts import _required_delivery_tools
     state = command_state(tmp_path, monkeypatch, **changes)
     assert 'terminal_exec' in _required_delivery_tools(state, state['tool_results'], state['artifacts'])
 
 
-def test_a_command_the_first_plan_could_not_use_stays_required(tmp_path, monkeypatch):
+@pytest.mark.parametrize('plans', [1, 2])
+def test_a_command_no_plan_could_use_is_not_owed_once_the_files_are_there(tmp_path, monkeypatch, plans):
+    """The finished files count, not how many plans there were or whether one of them had offered the command."""
     from nullion.agent_turn.artifacts import _required_delivery_tools
-    state = command_state(tmp_path, monkeypatch)
-    state['tool_results'][0].output['selected_tool_names'] = []
-    assert 'terminal_exec' in _required_delivery_tools(state, state['tool_results'], state['artifacts'])
+    state = command_state(tmp_path, monkeypatch, plans=plans)
+    if plans == 2:
+        state['tool_results'][0].output['selected_tool_names'] = []
+    assert 'terminal_exec' not in _required_delivery_tools(state, state['tool_results'], state['artifacts'])
 
 
 def test_a_missing_file_keeps_the_dropped_command_required(tmp_path, monkeypatch):
@@ -139,3 +142,27 @@ def test_a_missing_file_keeps_the_dropped_command_required(tmp_path, monkeypatch
     state = command_state(tmp_path, monkeypatch)
     Path(state['artifacts'][0]).unlink()
     assert 'terminal_exec' in _required_delivery_tools(state, state['tool_results'], state['artifacts'])
+
+
+@pytest.mark.parametrize('case', ['unused', 'tried', 'tried in a program', 'fact open', 'calculation', 'action', 'no file', 'no goals', 'job'])
+def test_a_planned_command_is_not_needed_once_other_tools_made_the_file(tmp_path, monkeypatch, case):
+    from nullion.agent_turn.artifacts import _required_delivery_tools
+
+    state = state_for_output(tmp_path, monkeypatch)
+    state['tool_registry']._delegate.register(ToolSpec('terminal_exec', 'Command', ToolRiskLevel.LOW,
+        ToolSideEffectClass.DANGEROUS_EXEC, True, 5), lambda inv: pytest.fail('Cannot execute'))
+    plan, made = state['tool_results']
+    plan.output.update(required_tool_names=['terminal_exec'], selected_tool_names=['terminal_exec'],
+                       unavailable_required_tool_names=[])
+    outcomes = {} if case == 'no goals' else {'chart': {'kind': 'artifact', 'required': True, 'status': 'verified'}}
+    if other := {'fact open': ('fact', 'pending'), 'calculation': ('computation', 'verified'),
+                 'action': ('action', 'verified')}.get(case):
+        outcomes['more'] = {'required': True, 'kind': other[0], 'status': other[1]}
+    tried = {'tried': [ToolResult('c', 'terminal_exec', 'failed', {})],
+             'tried in a program': [ToolResult('p', 'code_mode', 'failed', {'failures': [{'tool_name': 'terminal_exec'}]})]}
+    results = [plan, made, *tried.get(case, ())]
+    if case == 'job':
+        state['tool_flow_context'] = {'scheduled_task_run': True}
+    state.update(tool_results=results, workflow_checkpoint=SimpleNamespace(outcomes=outcomes))
+    left = _required_delivery_tools(state, results, [] if case == 'no file' else state['artifacts'])
+    assert ('terminal_exec' in left) is (case != 'unused')

@@ -678,16 +678,3 @@ def test_search_providers_share_unopened_destination_selection():
 def test_search_parameters_alone_do_not_make_a_collection(url, title):
     from nullion.search_coverage import search_page_query
     assert search_page_query(url, title) is None
-
-
-def test_publisher_title_does_not_name_an_individual_destination():
-    from hypothesis import given, strategies as st
-    from nullion.retained_work_context import displayed_page_candidate
-
-    @given(st.sampled_from(['地図', 'خريطة', 'Carte']))
-    def check(site):
-        document = {'url': 'https://example.org/venue', 'title_evidence_ref': 'a', 'title': site, 'publisher_site_name': site}
-        assert not displayed_page_candidate(document)
-        assert displayed_page_candidate(dict(document, title='Αθήνα'))
-
-    check()

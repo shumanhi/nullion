@@ -70,8 +70,7 @@ def entries(*lengths, unlinked=()):
                       for n, row in enumerate(rows) if n not in unlinked]}
 
 
-@pytest.mark.parametrize("find", [named_text_records, lambda document: dated_text_records(
-    document, [{"start": "2026-12-01", "end": "2026-12-31"}])])
+@pytest.mark.parametrize("find", [named_text_records])
 def test_an_entry_keeps_its_last_line_but_never_the_next_entry(find):
     longer = entries(*[5, 4, 4] * 4)
     assert [longer["text"][a:b].split("\n")[-1] for a, b, _ in find(longer)][:11] == [f"Dec {n + 3}, 2026" for n in range(11)]

@@ -12,6 +12,7 @@ from functools import lru_cache
 from typing import Any, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from nullion.doctor_notices import finding_facts
 from nullion.health_action_notices import health_action_notice
 
 
@@ -43,13 +44,7 @@ def _get_doctor_action(runtime: Any, action_id: str) -> dict[str, Any]:
 
 
 def doctor_reason_fields(action: dict[str, Any]) -> dict[str, str]:
-    raw = str(action.get("reason") or action.get("source_reason") or "")
-    fields: dict[str, str] = {}
-    for part in raw.split(";"):
-        key, separator, value = part.partition("=")
-        if separator and key.strip():
-            fields[key.strip()] = value.strip()
-    return fields
+    return finding_facts(action)
 
 
 def _cancel_related_runtime_work(runtime: Any, action: dict[str, Any], *, source: str) -> list[str]:
@@ -199,7 +194,6 @@ def format_doctor_action_inspection(runtime: Any, action: dict[str, Any]) -> str
         ("Last status", fields.get("last_status")),
         ("Stage", fields.get("stage")),
         ("Detail", fields.get("detail") or fields.get("backend_detail") or fields.get("error") or action.get("error")),
-        ("Message preview", fields.get("message_preview")),
     ]
     evidence = [(label, str(value).strip()) for label, value in evidence_pairs if str(value or "").strip()]
     if evidence:
@@ -438,7 +432,7 @@ def _compiled_doctor_playbook_graph():
         "switch_model",
         _doctor_static_node(
             "Model switch needed",
-            "Choose a configured fallback provider in Models, then retry the request.",
+            "Send /models to see the models you can use, then /model with the name of the one you want. Then send your question again.",
         ),
     )
     graph.add_node(

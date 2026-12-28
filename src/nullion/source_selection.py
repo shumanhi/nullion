@@ -269,6 +269,12 @@ def compact_scope_evidence(output: Mapping[str, object], *, original_chars: int)
     message=output.get('message')
     if isinstance(message,str) and len(message)<=2000:
         compact['message']=message
+    record = output.get('terminal_request_outcomes') or output.get('request_outcomes')
+    if isinstance(record, Mapping) and isinstance(record.get('outcomes'), list):
+        from nullion.request_outcomes import final_state
+
+        # The next follow-up needs what is still open, also after a long plan.
+        compact['terminal_request_outcomes'] = final_state(record, max_chars=5000)
     compact.update(result_kind='tool_scope_evidence', truncated=True, original_chars=original_chars)
     return compact
 

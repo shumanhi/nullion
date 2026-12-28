@@ -27,7 +27,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field, ValidationError
 
 from nullion.builder import BuilderDecisionType, BuilderProposal
-from nullion.builder_observer import PatternSignal, TurnSignal
+from nullion.builder_observer import TurnSignal
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, BrowserPolicyViolation, _is_private_host
 from nullion.redaction import redact_text
 from nullion.search_coverage import browser_navigation_destinations, observed_source_urls, public_source_url, source_authentication_url
@@ -292,60 +292,6 @@ def _distinct_tool_count(tool_names) -> int:
     return len({str(name) for name in tool_names if str(name or "").strip()})
 
 
-def reflect_on_pattern(
-    *,
-    model_client,
-    pattern: PatternSignal,
-) -> ReflectionResult:
-    """Ask the LLM to generate a skill from a detected repeated pattern.
-
-    Called when the Pattern Detector finds a sequence used ≥N times.
-    """
-    if _distinct_tool_count(pattern.tool_sequence) < _MIN_DISTINCT_TOOLS_FOR_REFLECTION:
-        return ReflectionResult(should_propose=False)
-
-    tool_list = " → ".join(pattern.tool_sequence)
-    examples = "\n".join(f"- {msg}" for msg in pattern.example_user_messages)
-    confidence_pct = int(pattern.confidence * 100)
-
-    user_content = (
-        f"Repeated tool sequence detected ({pattern.occurrence_count}x): {tool_list}\n\n"
-        f"Example user messages that triggered this pattern:\n{examples}\n\n"
-        f"Pattern confidence: {confidence_pct}%\n\n"
-        f"Generate a reusable skill for this workflow."
-    )
-
-    try:
-        response = model_client.create(
-            messages=[
-                {
-                    "role": "system",
-                    "content": [{"type": "text", "text": _REFLECTION_SYSTEM_PROMPT}],
-                },
-                {
-                    "role": "user",
-                    "content": [{"type": "text", "text": user_content}],
-                },
-            ],
-            tools=[],
-            max_tokens=_MAX_REPLY_TOKENS,
-        )
-    except Exception as exc:
-        logger.debug("Builder pattern reflection failed: %s", exc)
-        return ReflectionResult(should_propose=False)
-
-    content = response.get("content") or []
-    raw = "".join(
-        block.get("text", "")
-        for block in content
-        if isinstance(block, dict) and block.get("type") == "text"
-    ).strip()
-
-    # For patterns, we synthesize the user_message from example messages
-    example_msg = pattern.example_user_messages[0] if pattern.example_user_messages else str(pattern.tool_sequence)
-    return _parse_reflection_response(raw, user_message=example_msg)
-
-
 def _parse_reflection_response(
     raw: str,
     *,
@@ -394,6 +340,5 @@ def _parse_reflection_response(
 
 __all__ = [
     "ReflectionResult",
-    "reflect_on_pattern",
     "reflect_on_turn",
 ]

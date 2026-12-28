@@ -736,10 +736,18 @@ function Save-MessagingCheckpoint {
     Write-Ok "Messaging setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
+# The ChatGPT sign-in lives in the encrypted store, which renews it. A copy in .env would go stale.
+# Older installers saved it only there, so it stays until the store has one.
+function Test-ModelKeyBelongsInEnv {
+    if (-not $OPENAI_KEY) { return $false }
+    if ($MODEL_PROVIDER -ne "codex" -or ([string]$OPENAI_KEY).StartsWith("sk-")) { return $true }
+    return (-not (Get-StoredCredentialValue "codex_key"))
+}
+
 function Save-ProviderCheckpoint {
     Set-EnvValue "NULLION_SETUP_PROVIDER_DONE" "true" -Raw
     if ($ANTHROPIC_KEY) { Set-EnvValue "ANTHROPIC_API_KEY" $ANTHROPIC_KEY }
-    if ($OPENAI_KEY) { Set-EnvValue "OPENAI_API_KEY" $OPENAI_KEY }
+    if (Test-ModelKeyBelongsInEnv) { Set-EnvValue "OPENAI_API_KEY" $OPENAI_KEY }
     if ($MODEL_PROVIDER) { Set-EnvValue "NULLION_MODEL_PROVIDER" $MODEL_PROVIDER }
     if ($MODEL_BASE_URL) { Set-EnvValue "NULLION_OPENAI_BASE_URL" $MODEL_BASE_URL }
     if ($MODEL_NAME) { Set-EnvValue "NULLION_MODEL" $MODEL_NAME }
@@ -946,6 +954,73 @@ print(json.dumps({"ok": True, "warnings": details.get("warnings") or []}, sort_k
     }
 }
 
+# The setup questions read earlier answers from the settings file, so saved secrets are also there
+# for the time of the installation. The encrypted file stays, and every way out moves them back.
+$script:EnvSecretsLent = $false
+# An older installation still has them there. It keeps them unless somebody says yes.
+$script:EnvSecretsReadableBefore = $false
+function Move-EnvSecrets {
+    param([Parameter(Mandatory=$true)][string[]]$Options, [switch]$Quiet)
+    $output = @(& $VENV_PYTHON -m nullion.env_secrets $NULLION_ENV_FILE @Options)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "Keys and tokens could not be moved. They stay where they are."
+        return $false
+    }
+    if (-not $Quiet) { $output | ForEach-Object { Write-Info $_ } }
+    return $true
+}
+
+function Return-EnvSecrets {
+    if (-not $script:EnvSecretsLent) { return }
+    $script:EnvSecretsLent = $false
+    [void](Move-EnvSecrets @("--move"))
+}
+
+function Protect-EnvSecrets {
+    if ($script:EnvSecretsReadableBefore) {
+        & $VENV_PYTHON -m nullion.env_secrets $NULLION_ENV_FILE | ForEach-Object { Write-Info $_ }
+        Write-Info "They can move to $NULLION_ENV_FILE.encrypted. An older version of Nullion can't read that file,"
+        Write-Info "so before going back to one: $VENV_PYTHON -m nullion.env_secrets $NULLION_ENV_FILE --undo"
+        $person = $env:NULLION_INSTALLER_SMOKE -ne "true" -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+        if (-not $person -or -not (Confirm-Prompt "Move them now?")) {
+            Write-Info "They stay readable in $NULLION_ENV_FILE. The same command with --move moves them later."
+            return
+        }
+    }
+    if (Move-EnvSecrets @("--move", "--installed")) { $script:EnvSecretsLent = $false }
+}
+
+function Save-ConnectorConnections {
+    $code = @'
+import sys
+
+from nullion.config import load_env_file_into_environ
+from nullion.connections import save_installer_connections
+
+try:
+    load_env_file_into_environ(sys.argv[1])
+    save_installer_connections(["maton", "composio", "nango", "activepieces", "n8n", "custom"], path=sys.argv[2])
+except Exception as exc:
+    print(exc)
+    sys.exit(1)
+'@
+    $connectionScript = [System.IO.Path]::ChangeExtension([System.IO.Path]::GetTempFileName(), ".py")
+    $reason = ""
+    $saved = $false
+    try {
+        Set-Content -Path $connectionScript -Value $code -Encoding UTF8
+        $reason = & $VENV_PYTHON $connectionScript $NULLION_ENV_FILE (Join-Path $NULLION_DIR "connections.json") | Select-Object -Last 1
+        $saved = ($LASTEXITCODE -eq 0)
+    } catch {
+        $reason = "$_"
+    } finally {
+        Remove-Item -Force $connectionScript -ErrorAction SilentlyContinue
+    }
+    if (-not $saved) {
+        Write-Err "Connector connections were not saved: $reason Add them in Settings > Users > Workspace connections."
+    }
+}
+
 function Get-StoredCredentialValue {
     param([Parameter(Mandatory=$true)][string]$Field)
     if (-not (Test-Path $VENV_PYTHON)) { return "" }
@@ -974,6 +1049,7 @@ values = {
     "provider": provider,
     "api_key_prefix": api_key[:8],
     "api_key": api_key,
+    "codex_key": str(keys.get("codex") or "").strip(),
     "model": str(creds.get("model") or models.get(provider) or "").strip(),
     "base_url": str(creds.get("base_url") or "").strip(),
 }
@@ -1793,7 +1869,7 @@ try {
     Install-WindowsProxyToolsWheel
     & $VENV_PYTHON -m pip install --quiet --no-cache-dir -e $SOURCE_DIR
     if ($LASTEXITCODE -ne 0) { throw "Nullion dependency install failed." }
-    & $VENV_PYTHON -c "import PIL; import pypdf; import pypdfium2"
+    & $VENV_PYTHON -c "import PIL; import pypdf; import pypdfium2; import pdfplumber"
     if ($LASTEXITCODE -ne 0) { throw "PDF runtime dependency check failed." }
 } catch {
     if (-not (Invoke-FreshResetAfterInstallFailure $_.Exception.Message)) {
@@ -1808,6 +1884,16 @@ if (-not (Install-PlaywrightRuntime)) { throw "Visual browser navigation setup f
 
 $NULLION_KEY_STORAGE = Choose-KeyStorage
 Initialize-KeyStorage $NULLION_KEY_STORAGE
+if (Test-Path "$NULLION_ENV_FILE.encrypted") {
+    $script:EnvSecretsLent = $true
+} elseif (Test-Path $NULLION_ENV_FILE) {
+    $script:EnvSecretsReadableBefore = -not ([string](& $VENV_PYTHON -m nullion.env_secrets $NULLION_ENV_FILE)).StartsWith("0 ")
+}
+try {
+# Setup would ask for everything again and then save without the keys it could not read.
+if ($script:EnvSecretsLent -and -not (Move-EnvSecrets @("--undo", "--keep") -Quiet)) {
+    throw "The saved keys and tokens could not be opened. Nothing was changed."
+}
 
 # Step 3: Capabilities
 Write-Header "Step 3 of 4 - Capabilities (optional)"
@@ -2362,11 +2448,10 @@ if ($ExistingProviderBindings -match 'search_plugin=([^,]+)') {
 }
 
 if (-not $SKIP_SEARCH_SETUP) {
-Write-Info "For the best web-search experience, use Brave Search API. It includes monthly free credits and is faster than browser-only research."
-Write-Info "Create a key at https://api-dashboard.search.brave.com/app/keys"
-Write-MenuItem "1" "Brave Search API" "Monthly free credits; better live search results" "[recommended]"
+Write-Info "Search works without a key. A search API key makes it faster and more reliable. Providers can charge for searches, so check their prices first."
+Write-MenuItem "1" "Brave Search API" "Fast live search results; needs an API key" "[default]"
 Write-MenuItem "2" "Built-in browser search (free)" "No extra key; uses the browser instead of direct fetch"
-Write-MenuItem "3" "Google Custom Search API" "Requires API key plus search engine ID"
+Write-MenuItem "3" "Google Custom Search API" "Existing customers only; Google ends it on January 1, 2027"
 Write-MenuItem "4" "Perplexity Search API" "Ranked AI-oriented web results"
 Write-MenuItem "5" "DuckDuckGo Instant Answers" "Legacy keyless adapter; browser remains the default fallback"
 Write-Host ""
@@ -2383,7 +2468,7 @@ switch ($SearchChoice) {
     }
     "2" {
         $SEARCH_PROVIDER = "builtin_search_provider"
-        Write-Info "Using the built-in browser search. You can switch to Brave Search API later from Settings for faster web research."
+        Write-Info "Using the built-in browser search. You can add a search API key later in Settings."
     }
     "3" {
         $SEARCH_PROVIDER = "google_custom_search_provider"
@@ -2902,7 +2987,7 @@ if ($DISCORD_ENABLED) {
     $envLines += "NULLION_DISCORD_ENABLED=false"
 }
 if ($ANTHROPIC_KEY)    { $envLines += "ANTHROPIC_API_KEY=`"$ANTHROPIC_KEY`"" }
-if ($OPENAI_KEY)       { $envLines += "OPENAI_API_KEY=`"$OPENAI_KEY`"" }
+if (Test-ModelKeyBelongsInEnv) { $envLines += "OPENAI_API_KEY=`"$OPENAI_KEY`"" }
 if ($MODEL_PROVIDER)   { $envLines += "NULLION_MODEL_PROVIDER=`"$MODEL_PROVIDER`"" }
 if ($MODEL_BASE_URL)   { $envLines += "NULLION_OPENAI_BASE_URL=`"$MODEL_BASE_URL`"" }
 if ($MODEL_NAME)       { $envLines += "NULLION_MODEL=`"$MODEL_NAME`"" }
@@ -2985,6 +3070,11 @@ Protect-EnvFile
 
 Write-Ok "Configuration saved to $NULLION_ENV_FILE"
 Invoke-NullionRuntimeFinalization
+Save-ConnectorConnections
+Protect-EnvSecrets
+} finally {
+    Return-EnvSecrets
+}
 
 # Step 4: Auto-start via Task Scheduler
 Write-Header "Step 4 of 4 - Auto-start"
@@ -3021,7 +3111,7 @@ if (Confirm-PromptDefaultYes "Set up auto-start at login?") {
 for /f "usebackq tokens=1,* delims==" %%A in ("$NULLION_ENV_FILE") do (
     if not "%%A"=="" if not "%%A:~0,1%"=="#" set "%%A=%%B"
 )
-"$NULLION_EXE" --port $NULLION_WEB_PORT --checkpoint "$NULLION_DIR\runtime.db" >> "$logFile" 2>> "$errFile"
+"$NULLION_EXE" --port $NULLION_WEB_PORT --checkpoint "$NULLION_DIR\runtime.db" --env-file "$NULLION_ENV_FILE" >> "$logFile" 2>> "$errFile"
 "@ | Set-Content -Path $wrapperBat -Encoding ASCII
 
     @"
@@ -3158,7 +3248,7 @@ if ($AUTOSTART_CONFIGURED) {
 if (-not $AUTOSTART_CONFIGURED) {
     Write-Info "Skipped auto-start. To start manually, run:"
     Write-Host ""
-    Write-Host "    $NULLION_EXE --port $NULLION_WEB_PORT --checkpoint $NULLION_DIR\runtime.db" -ForegroundColor Cyan
+    Write-Host "    $NULLION_EXE --port $NULLION_WEB_PORT --checkpoint $NULLION_DIR\runtime.db --env-file $NULLION_ENV_FILE" -ForegroundColor Cyan
     Write-Host "    $NULLION_TRAY_EXE --port $NULLION_WEB_PORT --env-file $NULLION_ENV_FILE" -ForegroundColor Cyan
     if ($TELEGRAM_ENABLED) {
         Write-Host ""
@@ -3204,7 +3294,7 @@ if (Confirm-Prompt "Open Nullion in your browser now?") {
 
         $proc = Start-Process `
             -FilePath $NULLION_EXE `
-            -ArgumentList "--port", $NULLION_WEB_PORT, "--checkpoint", "$NULLION_DIR\runtime.db" `
+            -ArgumentList "--port", $NULLION_WEB_PORT, "--checkpoint", "$NULLION_DIR\runtime.db", "--env-file", "$NULLION_ENV_FILE" `
             -RedirectStandardOutput (Join-Path $NULLION_LOG_DIR "nullion.log") `
             -RedirectStandardError  (Join-Path $NULLION_LOG_DIR "nullion-error.log") `
             -WindowStyle Hidden `
@@ -3226,7 +3316,7 @@ if (Confirm-Prompt "Open Nullion in your browser now?") {
 } else {
     Write-Host ""
     Write-Info "To start manually:"
-    Write-Host "    $NULLION_EXE --port $NULLION_WEB_PORT --checkpoint $NULLION_DIR\runtime.db" -ForegroundColor Cyan
+    Write-Host "    $NULLION_EXE --port $NULLION_WEB_PORT --checkpoint $NULLION_DIR\runtime.db --env-file $NULLION_ENV_FILE" -ForegroundColor Cyan
     Write-Host "    $NULLION_TRAY_EXE --port $NULLION_WEB_PORT --env-file $NULLION_ENV_FILE" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "  Then open:  http://localhost:$NULLION_WEB_PORT" -ForegroundColor Green

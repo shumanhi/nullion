@@ -709,7 +709,7 @@ def test_live_stage_recent_recommendations_open_underlying_sources(live_web, rec
     response, turn, elapsed = _submit(live_web,
         'Find true crime documentary on hbo max to watch that are recently added', timeout=180)
     tools = turn.get('tool_results') or []
-    opened = _fresh_recommendation_source_urls(turn, _recommendation_observations(live_web, turn))
+    opened = _fresh_recommendation_source_urls(turn)
     if not opened:
         failures = [t for t in tools if t['status'] == 'failed' and t.get('output', {}).get('reason') == 'web_search_failed']
         if failures:
@@ -721,16 +721,6 @@ def test_live_stage_recent_recommendations_open_underlying_sources(live_web, rec
     Path(os.environ['NULLION_LIVE_EVIDENCE_DIR'], 'recent-recommendations.json').write_text(
         json.dumps({'elapsed_ms': elapsed, 'turn': turn}, ensure_ascii=False))
     record_property('recent_recommendations_seconds', elapsed / 1000)
-
-
-def _recommendation_observations(live_web, turn):
-    if any(row['tool_name'] == 'browser_read_pages'
-           and (row.get('output') or {}).get('result_kind') == 'source_identity_inventory'
-           for row in turn.get('tool_results', ())):
-        from tests.e2e.test_live_stage_web_batched_research import _stage_native_record
-        record = _stage_native_record(live_web[4], 'workflow-outcomes', include_observed_sources=1)
-        return record.get('observed_sources', ())
-    return ()
 
 
 def _fresh_recommendation_source_urls(turn, observed_sources=()):
@@ -781,7 +771,7 @@ def test_live_stage_recommendation_followup_reads_destinations(live_web, record_
         parent = turn
         response, turn, continued = _submit(live_web, '1', timeout=180)
         elapsed += continued
-    _assert_fresh_recommendation_destinations(response, parent, turn, _recommendation_observations(live_web, turn))
+    _assert_fresh_recommendation_destinations(response, parent, turn)
     record_property('recommendation_followup_seconds', elapsed / 1000)
 
 

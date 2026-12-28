@@ -296,6 +296,12 @@ def _external_provider_credential_candidates(connection: "ProviderConnection") -
     return tuple(dict.fromkeys(candidate for candidate in candidates if candidate))
 
 
+def connection_secret_names() -> set[str]:
+    """The settings that can hold the key of a saved connection."""
+    return {name for connection in load_connection_registry().connections
+            for name in _external_provider_credential_candidates(connection)}
+
+
 def _imap_env_prefix(connection: "ProviderConnection") -> str:
     ref = connection.credential_ref or connection.provider_profile
     text = re.sub(r"[^A-Z0-9_]+", "_", normalize_connection_text(ref).upper()).strip("_") or "ACCOUNT"
@@ -431,20 +437,55 @@ def _append_inferred_env_connections(registry: ConnectionRegistry) -> None:
     ):
         _append_inferred_skill_pack_connections(registry)
         return
-    registry.connections.append(
-        ProviderConnection(
-            connection_id=f"env_{gateway}_connector_admin",
-            workspace_id=_ADMIN_WORKSPACE_ID,
-            provider_id=provider_id,
-            display_name=f"{gateway} connector",
-            provider_profile=_connector_profile_for_gateway(gateway),
-            credential_ref=_connector_credential_ref_for_gateway(gateway),
-            notes="Inferred from local environment.",
-            credential_scope="shared",
-            permission_mode=_clean_permission_mode(os.environ.get("NULLION_CONNECTOR_PERMISSION_MODE")),
-        )
-    )
+    registry.connections.append(_env_gateway_connection(gateway, notes="Inferred from local environment."))
     _append_inferred_skill_pack_connections(registry)
+
+
+def _env_gateway_connection(gateway: str, *, notes: str, credential_scope: str = "shared") -> ProviderConnection:
+    return ProviderConnection(
+        connection_id=f"env_{gateway}_connector_admin",
+        workspace_id=_ADMIN_WORKSPACE_ID,
+        provider_id=f"{gateway}_connector_provider",
+        display_name=f"{gateway} connector",
+        provider_profile=_connector_profile_for_gateway(gateway),
+        credential_ref=_connector_credential_ref_for_gateway(gateway),
+        notes=notes,
+        credential_scope=credential_scope,
+        permission_mode=_clean_permission_mode(os.environ.get("NULLION_CONNECTOR_PERMISSION_MODE")),
+    )
+
+
+def save_installer_connections(gateways: list[str], *, path: Path | str) -> list[str]:
+    """Save a connection for each key entered in the installer. The settings file can name only one gateway."""
+    if Path(path).exists():
+        # The loader shows a damaged file as empty. Saving on top of that would lose every connection.
+        try:
+            current = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{path} could not be read, so it was left unchanged.") from exc
+        if not isinstance(current, dict) or not isinstance(current.get("connections"), list):
+            raise ValueError(f"{path} has no list of connections, so it was left unchanged.")
+    saved = load_connection_registry(path=path)
+    # Those listed without being saved: the named gateway, and skill packs that name their key.
+    listed = ConnectionRegistry(connections=list(saved.connections))
+    _append_inferred_env_connections(listed)
+    main = _clean_id(os.environ.get("NULLION_CONNECTOR_GATEWAY"), default="").lower()
+    added = []
+    for name in gateways:
+        gateway = _clean_id(name, default="").lower()
+        key = _connector_credential_ref_for_gateway(gateway)
+        if not key or any(connection.provider_id == f"{gateway}_connector_provider"
+                          or (connection.credential_ref or "").removeprefix("env:") == key
+                          for connection in listed.connections):
+            continue
+        # Only the admin could use these keys until now.
+        added.append(_env_gateway_connection(gateway, notes="Saved by the installer.", credential_scope="workspace"))
+    if added:
+        # First in the list is the default for mail, so the named gateway stays ahead of the new ones.
+        first = [connection for connection in listed.connections
+                 if main and connection.provider_id == f"{main}_connector_provider" and connection not in saved.connections]
+        save_connection_registry(ConnectionRegistry([*saved.connections, *first, *added]), path=path)
+    return [connection.provider_id for connection in added]
 
 
 def save_connection_registry(
@@ -464,7 +505,15 @@ def save_connection_registry(
     else:
         cleaned = registry
     registry_path.parent.mkdir(parents=True, exist_ok=True)
-    registry_path.write_text(json.dumps(cleaned.to_dict(), indent=2) + "\n", encoding="utf-8")
+    # Other processes read this file at any time. A half-written one would look like no connections.
+    temporary = registry_path.with_name(f".{registry_path.name}.{uuid.uuid4().hex}")
+    try:
+        temporary.write_text(json.dumps(cleaned.to_dict(), indent=2) + "\n", encoding="utf-8")
+        if registry_path.exists():
+            temporary.chmod(registry_path.stat().st_mode & 0o777)
+        os.replace(temporary, registry_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def workspace_id_for_principal(principal_id: str | None) -> str:
@@ -591,6 +640,14 @@ def default_email_connector_provider_id(
         if not fallback_provider_id:
             fallback_provider_id = provider_id
     return fallback_provider_id or None
+
+
+def connector_names_for_principal(principal_id: str | None) -> dict[str, str]:
+    """The external connectors that this person can use: the name a request takes and the name people see."""
+    names = dict.fromkeys(row.provider_id for row in load_connection_registry().connections
+                          if row.active and _provider_id_looks_external_connector(row.provider_id))
+    return {name: own.display_name for name in names if (own := connection_for_principal(principal_id, name)) is not None
+            and connection_has_runtime_credentials(own)}
 
 
 def require_workspace_connection_for_principal(principal_id: str | None, provider_id: str) -> ProviderConnection | None:

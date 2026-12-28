@@ -31,7 +31,7 @@ Usage
 """
 from __future__ import annotations
 
-from nullion.sqlite_connections import sqlite_connection
+from nullion.sqlite_connections import sqlite_connection, storage_busy_error
 
 import json
 import logging
@@ -70,6 +70,23 @@ def _default_db_path() -> Path:
 
 def _default_key_path() -> Path:
     return _nullion_home() / "chat_history.key"
+
+
+def encrypted_history_sample(db_path: Path) -> str | None:
+    """One saved text that only the existing key opens."""
+    if not db_path.exists():
+        return None
+    with sqlite_connection(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table, column in (("messages", "text"), ("conversations", "title")):
+            row = table in tables and conn.execute(
+                f"SELECT {column} FROM {table} WHERE {column} LIKE ? ORDER BY rowid DESC LIMIT 1",
+                (_ENCRYPTED_PREFIX + "%",)).fetchone()
+            if row:
+                return row[0].removeprefix(_ENCRYPTED_PREFIX)
+    return None
+
+
 _ENCRYPTED_PREFIX = "enc:v1:"
 CHAT_SQLITE_MEASURE_ENABLED = os.environ.get("NULLION_SQLITE_MEASURE", "").lower() in {"1", "true", "yes"}
 _INTERNAL_SCHEDULED_TASK_PREFIXES = (
@@ -398,7 +415,8 @@ class ChatStore:
         The SQLite database stores encrypted message/title fields. This key stays
         outside SQLite so a copied database is not directly readable.
         """
-        return load_or_create_fernet_key(self._key_path)
+        return load_or_create_fernet_key(
+            self._key_path, encrypted_sample=lambda: encrypted_history_sample(self._path))
 
     def _alternate_decryption_keys(self, primary_key: bytes) -> list[bytes]:
         """Return legacy keys that may decrypt older chat rows.
@@ -532,7 +550,7 @@ class ChatStore:
     @contextmanager
     def _connect(self, *, timeout: float = 10) -> Iterator[sqlite3.Connection]:
         if not self._lock.acquire(timeout=timeout):
-            raise sqlite3.OperationalError('database is locked')
+            raise storage_busy_error()
         try:
             with sqlite_connection(str(self._path), timeout=timeout) as conn:
                 conn.row_factory = sqlite3.Row
@@ -1255,7 +1273,7 @@ def get_chat_store(*, timeout_seconds: float = 10) -> ChatStore:
     global _store
     if _store is None:
         if not _store_lock.acquire(timeout=timeout_seconds):
-            raise sqlite3.OperationalError("database is locked")
+            raise storage_busy_error()
         try:
             if _store is None:
                 _store = ChatStore(timeout_seconds=timeout_seconds)

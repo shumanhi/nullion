@@ -90,6 +90,16 @@ def test_every_client_gets_the_accent_of_the_turns_own_facts(monkeypatch, level,
     assert graph.run_platform_chat_request(SimpleNamespace(store=None), request).text == 'Listo.'
 
 
+def test_a_setup_tip_keeps_the_answers_own_accent(monkeypatch, level):
+    monkeypatch.setattr(graph, '_run_platform_chat_request', lambda *_: PlatformChatResponse(text='Listo.'))
+    monkeypatch.setattr('nullion.web_research_policy.search_key_tip', lambda *_, **__: '💡 Setup tip: x')
+    request = PlatformChatRequest(platform='web', text='hola', chat_id='1')
+    level('expressive')
+    assert graph.run_platform_chat_request(SimpleNamespace(store=None), request).text == '💬 Listo.\n\n💡 Setup tip: x'
+    level('none')
+    assert graph.run_platform_chat_request(SimpleNamespace(store=None), request).text == 'Listo.\n\nSetup tip: x'
+
+
 @pytest.mark.parametrize('facts', [{'reply_already_sent': True}, {'suspended_for_approval': True}, {'native_table_markdown': '|a|'}])
 def test_a_streamed_answer_an_approval_and_a_native_table_stay_as_they_are(monkeypatch, level, facts):
     level('expressive')

@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-import re
 from typing import Any, TypedDict
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -17,10 +16,6 @@ from langgraph.graph import END, START, StateGraph
 from nullion.artifacts import artifact_descriptor_for_path, artifact_path_for_generated_workspace_file, artifact_root_for_principal
 from nullion.runtime import invoke_tool
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, normalize_tool_status
-
-
-_EXPLICIT_URL_RE = re.compile(r"https?://[^\s<>()\]]+", re.IGNORECASE)
-_DOMAIN_RE = re.compile(r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)

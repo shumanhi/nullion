@@ -79,7 +79,9 @@ def test_web_chat_pins_runtime_store_while_status_sync_observes_external_write(t
         assert not app.state.nullion_runtime_turns_active()
         assert client.get('/api/status?full=1').status_code==200
         assert runtime.store.get_permission_grant(grant.grant_id) is not None
-    restored=bootstrap_persistent_runtime(tmp_path/'runtime.db')
+    from tests.everything_saved import runtime_with_everything_saved
+
+    restored=runtime_with_everything_saved(tmp_path/'runtime.db')
     events=restored.store.list_conversation_events(conversation)
     model_events=[row for row in events if row.get('event_type')=='conversation.model_timing']
     assert [row['iteration'] for row in model_events]==[1,2,3],model_events
@@ -132,7 +134,9 @@ def test_dashboard_partial_reload_preserves_other_surface_audit_on_full_checkpoi
         assert runtime.store.get_permission_grant(grant.grant_id) is not None
 
         runtime.checkpoint(force=True)
-        restored = bootstrap_persistent_runtime(path).store
+        from tests.everything_saved import everything_saved
+
+        restored = everything_saved(path)
         assert [row for row in restored.list_events() if row.event_id == event.event_id] == [event]
         assert [row for row in restored.list_audit_records() if row.record_id == audit.record_id] == [audit]
 

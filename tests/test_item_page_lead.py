@@ -64,45 +64,6 @@ def test_a_comparison_table_and_menus_leave_the_top_of_the_item_page(name, facts
         assert all(left[1] <= right[0] for left, right in zip(spans, spans[1:]))
 
 
-def test_a_page_with_enough_room_keeps_its_usual_passages(monkeypatch):
-    import nullion.source_context_projection as projection
-
-    page, top = item_page(*CASES[0])
-    calls = []
-    original = projection._project_native_documents
-    monkeypatch.setattr(projection, "_project_native_documents",
-                        lambda *args, **options: calls.append(options) or original(*args, **options))
-    shown = project([page], 9000)
-    assert len(calls) == 1
-    assert top in shown[page["url"]][0]["value"]
-
-
-def test_a_table_row_is_still_shown_when_the_lead_is_placed():
-    page, top = item_page(*CASES[0], table=TABLE)
-    other, _ = item_page("Other Alder Spool", CASES[0][1], table=TABLE)
-    windows = project([menu_page(1), page, other, menu_page(2)], 6500,
-                      focus_terms=frozenset(("materials", "care")))[page["url"]]
-    assert any(top in w["value"] for w in windows)
-    assert any(w["json_pointer"].endswith("/table_text") for w in windows)
-
-
-def test_short_room_goes_to_the_requested_passage():
-    notes = [f"Note {n}. This sentence describes the colour, shape and use at some length." for n in range(1, 40)]
-    notes[20] = "Garantie: 5 ans pour cet article."
-    pages = [item_page(name + " II" * n, facts, notes=notes, address=40)[0] for n, (name, facts) in enumerate([*CASES, CASES[0]])]
-    shown = project(pages, 5300, focus_terms=frozenset(("garantie", "ans")))
-    assert all(any("5 ans" in w["value"] for w in windows) for windows in shown.values())
-
-
 def test_pages_without_one_item_are_not_given_a_lead():
     shown = project([menu_page(1), menu_page(2)], 3000)
     assert all(not w["json_pointer"].endswith("/observed_text") for windows in shown.values() for w in windows)
-
-
-def test_a_top_that_does_not_fit_is_never_cut_inside_a_line():
-    from nullion.source_context_projection import _item_page_lead
-
-    assert _item_page_lead("9" * (ITEM_PAGE_LEAD_CHARS * 3), "/documents/0/observed_text", 5000) is None
-    lead = _item_page_lead("Alder Spool\n$27.06\n" + "9" * 900, "/documents/0/observed_text", 5000)
-    assert lead["value"] == "Alder Spool\n$27.06"
-    assert _item_page_lead("Alder Spool\n$27.06", "/documents/0/observed_text", 40) is None

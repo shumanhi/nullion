@@ -696,16 +696,20 @@ def account_records(value, *, locate=False):
             for index, child in enumerate(node):
                 yield from walk(child, (*path, str(index)))
 
+    def own_fields(message):
+        # The links of a message are parts of it, not records of the account.
+        return {key: child for key, child in message.items() if key != "links"}
+
     # Scope is the owning tool receipt. Never equate two anonymous rows or
     # two revisions solely because their display strings happen to match.
     seen = set()
     if isinstance(value, dict) and value.get("result_kind") == "email_message_batch":
         for prefix, native in native_mail_messages(value, require_body=False):
-            for row in account_records(native["message"], locate=locate):
+            for row in account_records(own_fields(native["message"]), locate=locate):
                 yield row.model_copy(update={"source_pointer": prefix + "/message" + (row.source_pointer or "")})
         return
     elif isinstance(value, dict) and isinstance(value.get("message"), dict):
-        values, path = value["message"], ("message",)
+        values, path = own_fields(value["message"]), ("message",)
     else:
         values, path = value, ()
     for native, row in walk(values, path):
@@ -1149,6 +1153,40 @@ def _mail_json_size(value, *, utf8=False):
     return len(serialized.encode() if utf8 else serialized)
 
 
+# The rest of a message's links is opened or searched, never carried along.
+SHORT_LINKS = 8
+SHORT_LINKS_CHARS = 4_000
+
+
+def short_email_links(message, *, max_chars=SHORT_LINKS_CHARS, utf8=False):
+    """The first links of a message and how many others it has. Reading puts those with a label first."""
+    links = message.get('links')
+    links = links if isinstance(links, list) else []
+    shown, room = [], min(max_chars, SHORT_LINKS_CHARS)
+    for link in links[:SHORT_LINKS]:
+        room -= _mail_json_size(link, utf8=utf8) + 2
+        if room < 0:
+            break
+        # Only the start of the list, so that a link keeps its place in the receipt.
+        shown.append(link)
+    missing = message.get('links_omitted')
+    return shown, len(links) - len(shown) + (missing if type(missing) is int else 0)
+
+
+def with_short_email_links(output):
+    """One read message whose own fields all stay, with the short list of its links."""
+    message = output['message']
+    if 'links' not in message:
+        return output
+    shown, others = short_email_links(message)
+    message = {key: value for key, value in message.items() if key not in {'links', 'links_omitted'}}
+    return {**output, 'message': {**message, **_link_fields(shown, others)}}
+
+
+def _link_fields(shown, others):
+    return {**({'links': shown} if shown else {}), **({'links_omitted': others} if others else {})}
+
+
 def compact_email_message(output, *, max_chars, utf8=False):
     """Keep the identity and message text ahead of optional mail metadata."""
     message = output['message']
@@ -1177,6 +1215,10 @@ def compact_email_message(output, *, max_chars, utf8=False):
         remaining = max_chars - _mail_json_size(view, utf8=utf8)
         if remaining < 0:
             return None, [[]]
+        if projected.get('body_truncated') and message.get('links'):
+            # A long text must not hide that the message has links.
+            remaining -= min(remaining, max_chars // 8, 1_500)
+        for_links = max_chars - _mail_json_size(view, utf8=utf8) - remaining
         # Leave room for the two field names.
         if projected.get('body_truncated') and (room := remaining * 2 // 3 - 70) > 0:
             # The beginning of a long message seldom holds its facts.
@@ -1186,7 +1228,7 @@ def compact_email_message(output, *, max_chars, utf8=False):
                 projected['passages'] = passages
             if left_out or message.get('passages_omitted'):
                 projected['passages_omitted'] = left_out + (message.get('passages_omitted') or 0)
-            remaining = max(0, max_chars - _mail_json_size(view, utf8=utf8) - _PASSAGE_REFERENCE_CHARS * len(passages))
+            remaining = max(0, max_chars - for_links - _mail_json_size(view, utf8=utf8) - _PASSAGE_REFERENCE_CHARS * len(passages))
         # JSON escaping changes the cost of an exact prefix. Find the longest
         # prefix that fits so a single escape cannot discard half the window.
         length = min(len(body), remaining)
@@ -1196,9 +1238,16 @@ def compact_email_message(output, *, max_chars, utf8=False):
         projected[body_field] = body[:length]
     elif _mail_json_size(view, utf8=utf8) > max_chars:
         return None, [[]]
+    # The names of the two fields need room as well.
+    room = (max_chars - _mail_json_size(view, utf8=utf8) - _PASSAGE_REFERENCE_CHARS * len(projected.get('passages') or ())
+            - len(', "links": , "links_omitted": 000000'))
+    if room > 0:
+        shown, others = short_email_links(message, max_chars=room, utf8=utf8)
+        projected.update(_link_fields(shown, others))
     omitted = [[key] for key in output if key not in view]
     omitted.extend(['evidence_scope', key] for key in scope if key not in view['evidence_scope'])
-    omitted.extend(['message', key] for key in message if key not in projected)
+    omitted.extend(['message', key] for key in message if key not in projected
+                   or key == 'links' and len(projected[key]) < len(message[key]))
     if projected.get('body_truncated'):
         omitted.append(['message', body_field])
     return view, omitted
@@ -1243,6 +1292,46 @@ def compact_email_batch(output, *, max_chars, utf8=False):
             del row['output_partial']
         remaining -= cost(row) - before
     return view
+
+
+def saved_in_part(output):
+    """Whether the chat history keeps only the beginning of the pages that were read."""
+    if output.get("result_kind") != "browser_page_collection" or output.get("retained_result_page"):
+        return False
+    count = (output.get("history_projection") or {}).get("original_item_count") or 0
+    return count > len(output.get("items") or ()) or any(
+        note.get("text_truncated") or note.get("observed_text_truncated")
+        for key in ("documents", "details") for row in output.get(key) or ()
+        if isinstance(note := row.get("history_projection"), dict))
+
+
+def keep_whole_pages(conversation_id, turn_id, results, saved_rows):
+    """Keep the pages of a turn whose saved rows hold only their beginning."""
+    from nullion.kept_reads import kept_reads, time_to_keep
+    from nullion.redaction import redact_value
+
+    for index, (result, row) in enumerate(zip(results or (), saved_rows)):
+        output = result.get("output") if isinstance(result, dict) else getattr(result, "output", None)
+        if isinstance(output, dict) and isinstance(row.get("output"), dict) and saved_in_part(row["output"]):
+            kept_reads.keep(conversation_id, (turn_id, index), redact_value(output), time_to_keep(output))
+
+
+def with_whole_pages(conversation_id, turn_id, index, saved):
+    """The pages of a saved row in full if they are still kept and are the same captures, else the row as it is."""
+    from nullion.kept_reads import kept_reads
+
+    if not isinstance(saved, dict) or not saved_in_part(saved):
+        return saved
+    whole = kept_reads.find(conversation_id, (turn_id, index))
+
+    def same(part, full):
+        # The saved piece is the beginning of the captured text. Often only the row in `pages` names the capture.
+        return all(part.get(key) == full.get(key) for key in ("url", "page_url", "source_page_url", "capture_id", "captured_at") if key in part) and all(
+            str(full.get(key) or "").startswith(part[key]) for key in ("text", "observed_text") if isinstance(part.get(key), str))
+
+    return whole if whole and all(
+        len(parts := saved.get(key) or ()) <= len(full := whole.get(key) or ()) and all(map(same, parts, full))
+        for key in ("pages", "documents", "details", "items")) else saved
 
 
 def native_single_page_snapshot(output):
@@ -1360,11 +1449,15 @@ def compact_native_page_history(output, *, max_chars, include_details=True, pref
     if isinstance(strategy := output.get('strategy'), dict):
         result['strategy'] = {key: strategy[key] for key, kind in
             (('kind', str), ('adaptive_browser_started', bool)) if isinstance(strategy.get(key), kind)}
-        if step := native_browser_step(output):
-            continuation = strategy['continuation']
+        step, continuation = native_browser_step(output), native_browser_continuation(output) or {}
+        # Without a step, the address and the guidance are all that says how to go on.
+        named = all(isinstance(continuation.get(key), str) and 0 < len(continuation[key]) <= 4000
+                    for key in ('tool_name', 'url', 'guidance'))
+        if step or named:
             result['strategy']['continuation'] = {key: deepcopy(continuation[key]) for key in
-                ('tool_name', 'url', 'execution_kind', 'condition') if key in continuation}
-            result['strategy']['continuation']['native_step'] = step
+                ('tool_name', 'url', 'execution_kind', 'condition', *(() if step else ('guidance',))) if key in continuation}
+            if step:
+                result['strategy']['continuation']['native_step'] = step
     if isinstance(output.get('pages'),list):
         result['pages']=[{key:deepcopy(page[key]) for key in ('status','page_url','requested_url',
             'capture_id','read_kind','captured_at','failure_reason','reason','status_code','requires_user_choice','reused_from') if key in page}

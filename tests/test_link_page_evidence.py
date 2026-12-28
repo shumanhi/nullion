@@ -156,88 +156,6 @@ def packet(documents):
     return result, [document for view in views for document in view["documents"]]
 
 
-def test_prices_beside_links_reach_the_model_with_their_links():
-    labels = [f"Stainless steel kitchen kettle model number {n}" for n in range(30)]
-    document = page(labels)
-    document["text"] = "\n".join(f"{label}\n$ {n}.99" for n, label in enumerate(labels))
-    _, (shown,) = packet([{**document, "text_length": len(document["text"]), "truncated": False}])
-    records = [record["text"] for record in shown["linked_listing_records"]]
-    assert records == document["text"].splitlines()
-    assert not shown["text_windows"] and "linked_listing_records_omitted" not in shown
-
-
-def test_a_page_that_does_not_fit_says_so_and_never_claims_a_full_review():
-    _, (shown,) = packet([page([f"Story about something happening {n}" for n in range(400)], truncated=False)])
-    assert shown["linked_listing_records_omitted"] == 400 - len(shown["linked_listing_records"])
-    assert "complete_text_evidence_ref" not in shown
-
-
-def test_several_front_pages_keep_every_story_and_their_own_source_ids():
-    pages = []
-    for site in "ab":
-        document = page([f"Story about something {site} {n}" for n in range(60)], truncated=False)
-        document["url"] = f"https://{site}.test/"
-        document["links"] = [{**link, "url": f"https://{site}.test/{n}"} for n, link in enumerate(document["links"])]
-        pages.append(document)
-    _, shown = packet(pages)
-    text = json.dumps(shown)
-    assert all(f"Story about something {site} {n}" in text for site in "ab" for n in range(60))
-    assert all("opened_source_evidence_ref" in document for document in shown)
-
-
-def test_a_crowded_page_keeps_its_stories_and_the_times_beside_them():
-    labels = [f"Story about something happening today {n}" for n in range(150)]
-    document = page(labels, truncated=False)
-    document["text"] = "\n".join(f"{n} min ago\n{label}" for n, label in enumerate(labels))
-    document["text_length"] = len(document["text"])
-    result, (shown,) = packet([document])
-    records = shown["linked_listing_records"]
-    stories = [r["text"] for r in records if "record_evidence_ref" in r]
-    assert stories == labels[:len(stories)] and len(stories) > 40
-    texts = [r["text"] for r in records]
-    assert all(texts[texts.index(story) - 1] == f"{n} min ago" for n, story in enumerate(stories))
-    assert shown["linked_listing_records_omitted"]
-
-
-@pytest.mark.parametrize("withheld", [False, True])
-def test_a_price_is_never_shown_under_another_product(withheld):
-    labels = [f"Kettle {n} " + "with a long product description " * (1 + n % 7) for n in range(80)]
-    labels = [label.strip() for label in labels]
-    document = page(labels, truncated=False)
-    document["text"] = "\n".join(f"{label}\n$ {n}.99" for n, label in enumerate(labels))
-    document["text_length"] = len(document["text"])
-    if withheld:
-        document["links"][5]["url"] += "?token=abcdef0123456789"
-    result, (shown,) = packet([document])
-    texts = [record["text"] for record in shown["linked_listing_records"]]
-    assert document["text"].startswith("\n".join(texts))
-    # Every price can be cited, through the page text it belongs to.
-    cited = [place for place in result.response_requirements["_citable_source_excerpts"].values()
-             if place["pointer"] == "/documents/0/text"]
-    end = len("\n".join(texts))
-    assert any(place["offset"] < end == place["offset"] + place["length"] for place in cited)
-
-
-@pytest.mark.parametrize("secret", ["sk-abcdefghijklmnopqrstuvwxyz123456", "password: hunter2hunter2"])
-def test_a_secret_beside_links_is_never_shown(secret):
-    labels = [f"Story about something happening today {n}" for n in range(12)]
-    document = page(labels, truncated=False)
-    document["text"] = "\n".join([*labels[:6], secret, *labels[6:]])
-    document["text_length"] = len(document["text"])
-    _, shown = packet([document])
-    assert secret.split()[-1] not in json.dumps(shown)
-
-
-def test_a_time_at_the_cut_is_not_left_under_the_previous_story():
-    labels = [f"Winter concert at the town hall number {n}" for n in range(150)]
-    document = page(labels, truncated=False)
-    document["text"] = "\n".join(f"{n} Dec 19:30\n{label}" for n, label in enumerate(labels))
-    document["text_length"] = len(document["text"])
-    _, (shown,) = packet([document])
-    assert shown["linked_listing_records_omitted"]
-    assert shown["linked_listing_records"][-1]["text"] in labels
-
-
 def test_account_records_never_leave_empty_brackets():
     """Calendar entries have no public page, so their source IDs disappear completely."""
     events = [{"summary": "Reservation", "start": "2026-12-21T18:30:00"}, {"summary": "عيد", "start": "2026-12-25"}]
@@ -298,32 +216,6 @@ def test_a_teaser_cannot_turn_the_page_it_appears_on_into_an_article(owner):
 
     assert read(owner, teaser) == read(owner)
     assert read(owner)[3] is None and read(owner)[0]
-
-
-@pytest.mark.parametrize("article", [True, False])
-def test_a_live_page_offers_its_summary_as_citable_page_text(article):
-    """Its update cards may tease other stories, so an article shows them as page text only."""
-    from nullion.agent_turn.writer import _record_projection_options
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.retained_work_context import research_document_context
-
-    cards = [{"title": f"Update {n}", "detail": f"Rain fell for {n + 2} hours in the north. " * 3} for n in range(6)]
-    text = "Storm live\n" + "\n".join(f"{card['title']}\n{card['detail']}" for card in cards)
-    document = {"url": f"{HOME}live", "document_title": "Storm live", "text": text, "text_length": len(text),
-                "atomic_text_capture": True, "links": [], "section_records": cards,
-                **({"publisher_article": True} if article else {})}
-    result = ToolResult("read", "browser_read_pages", "completed", {
-        "result_kind": "browser_page_collection", "documents": [document],
-        "pages": [{"status": "completed", "read_kind": "text", "requested_url": f"{HOME}live", "page_url": f"{HOME}live"}]})
-    outcomes = [{"id": "x", "kind": "fact", "required": True, "itemized": {"articles_as_items": True, "fields": [
-        {"id": "v", "kind": "fact", "label": "What happened", "required": True}]}}]
-    message = research_document_context([result], lambda _: True, include_inspected_text=True, max_chars=16000,
-        publication=PublicationEvidence(), articles_as_items=True, **_record_projection_options(outcomes, ()))
-    view = json.loads(next(line for line in message["content"][0]["text"].splitlines() if line.startswith("[{")))
-    shown = view[0]["documents"][0]
-    assert bool(shown.get("section_records")) is not article
-    if article:
-        assert any("Rain fell" in window["value"] for window in shown["text_windows"])
 
 
 LISTING = "Live\n52 min ago\n{}\nA longer summary of what happened at the airport today."

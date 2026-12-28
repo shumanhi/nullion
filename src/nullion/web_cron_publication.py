@@ -16,7 +16,9 @@ from typing import Callable
 from cryptography.fernet import Fernet, InvalidToken
 
 from nullion.artifacts import artifact_format_extension, file_digest
-from nullion.chat_store import BackgroundPublicationReceipt, _default_key_path, get_chat_store
+from nullion.chat_store import (
+    BackgroundPublicationReceipt, _default_db_path, _default_key_path, encrypted_history_sample, get_chat_store,
+)
 from nullion.cron_checkpoint_journal import commit_delivered_checkpoints
 from nullion.cron_delivery import cron_delivery_job_matches, record_cron_delivery_chat_turn, scheduled_task_delivery_text
 from nullion.cron_scheduler_state import execution_lease, execution_result_label, load_job, save_result
@@ -25,6 +27,7 @@ from nullion.delivery_outbox import DeliveryOutbox
 from nullion.plugins.browser_plugin.browser_config import browser_recovery_receipts
 from nullion.redaction import redact_text
 from nullion.runtime_persistence import checkpoint_runtime_conversation_events, checkpoint_runtime_events
+from nullion.saved_history import is_saved
 from nullion.runtime_receipts import _busy
 from nullion.secure_storage import load_or_create_fernet_key
 from nullion.sqlite_connections import sqlite_connection
@@ -130,7 +133,8 @@ class WebCronPublication:
 
     @staticmethod
     def _cipher() -> Fernet:
-        return Fernet(load_or_create_fernet_key(_default_key_path()))
+        return Fernet(load_or_create_fernet_key(
+            _default_key_path(), encrypted_sample=lambda: encrypted_history_sample(_default_db_path())))
 
     def prepare(
         self, job: CronJob, conversation_id: str, target: str, visible_text: str,
@@ -363,9 +367,9 @@ class WebCronPublication:
         event.event_id = audit.record_id = f"cron-web-{run_id}"
         event.created_at = audit.created_at = stamp
         store = self.runtime.store
-        if not any(row.event_id == event.event_id for row in store.list_events()):
+        if not is_saved(store, "events", event.event_id, timeout_seconds=0.1):
             store.add_event(event)
-        if not any(row.record_id == audit.record_id for row in store.list_audit_records()):
+        if not is_saved(store, "audit_records", audit.record_id, timeout_seconds=0.1):
             store.add_audit_record(audit)
         if not failure:
             context = record_cron_delivery_chat_turn(

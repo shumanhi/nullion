@@ -18,6 +18,7 @@ from nullion.runtime_home import feature_enabled as _feature_enabled
 from nullion.sqlite_connections import sqlite_connection
 from nullion.credential_store import (
     openai_key_error, resolved_model_provider, stored_provider_base_url, stored_provider_value,
+    require_readable_credentials,
 )
 from nullion.service_control import (
     _chat_service_configured_from_env, _chat_service_enabled_from_env, _discord_access_configured_from_env,
@@ -68,6 +69,7 @@ from nullion.agent_turn_limits import (
     build_agent_turn_limit_resume_token,
     default_agent_turn_max_iterations,
     SCHEDULED_LIMIT_MULTIPLIERS,
+    is_older_scheduled_card,
     is_scheduled_limit_request,
     limit_extension_mode_for_multiplier,
     max_iterations_from_resume_token,
@@ -173,7 +175,7 @@ from nullion.cron_planner_status import (
 )
 from nullion.doctor_playbooks import DoctorPlaybookResult, execute_doctor_playbook_command
 from nullion.health_action_notices import health_action_notice
-from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint
+from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint, start_when_keys_open, wait_for_saved_keys
 from nullion.fetch_artifact_workflow import run_fetch_artifact_workflow
 from nullion.memory import (
     format_memory_context,
@@ -238,6 +240,7 @@ from nullion.session_stop import (
 )
 from nullion.response_sanitizer import sanitize_user_visible_reply
 from nullion.scheduler_context_compaction import compact_list_crons_output_for_context
+from nullion.doctor_notices import doctor_notice
 from nullion.remediation import remediation_buttons_for_recommendation_code
 from nullion.platform_activity import compact_tool_activity, should_deliver_task_status
 from nullion.run_activity import (
@@ -270,6 +273,7 @@ from nullion.task_frames import (
     TaskFrameStatus,
 )
 from nullion.task_decomposer import TaskDecomposer
+from nullion.secure_storage import KeyStorageError
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, normalize_tool_status
 from nullion.turn_relationship_evidence import has_structured_turn_relationship_evidence
 from nullion.turn_context_policy import (
@@ -278,7 +282,6 @@ from nullion.turn_context_policy import (
     materialize_mini_agent_tool_scope_registry,
     scoped_turn_tool_registry,
     should_include_prior_turn_messages,
-    turn_tool_evidence_needs_model_scope_decision,
     turn_is_context_linked,
 )
 
@@ -290,15 +293,6 @@ _WEB_ARTIFACTS: dict[str, Path] = {}
 _LOG_BUFFER: deque[dict[str, str]] = deque(maxlen=500)
 _SERVER_STARTED_AT = datetime.now(UTC).isoformat()
 
-# Cache only the stable Web prompt prefix that is expensive to render on every
-# turn. Do not put current user text, chat history, memory, task frames,
-# attachments, recent tool context, or artifact state behind this cache; those
-# are per-turn/per-conversation inputs and were the source of prior chat
-# continuity regressions.
-_WEB_TURN_SLOW_LOG_MS = 1200.0
-_WEB_AUTO_HISTORY_CONTEXT_LIMIT = 8
-_WEB_AUTO_HISTORY_CONTEXT_MIN_SCORE = 2
-_WEB_AUTO_HISTORY_EVIDENCE_CONTEXT_LIMIT = 6
 _DEFAULT_BROWSER_CDP_URL = "http://127.0.0.1:9222"
 _PREFERRED_BROWSER_DEFAULT_CDP_PORTS = {
     "chrome": 9222,
@@ -605,6 +599,9 @@ def _media_model_supports(capability: str, provider: str, model: str) -> bool:
             )
         )
     if capability == "image_generate":
+        if provider_l == "codex":
+            # The sign-in has no separate image models. Its chat models make pictures with the plan's image tool.
+            return "image" not in model_l
         if provider_l == "openai":
             return any(token in model_l for token in ("gpt-image", "dall-e", "image"))
         return provider_l == "custom" or any(
@@ -657,6 +654,9 @@ def _invalid_media_model_capabilities(media_models: dict[str, list[dict[str, obj
                 continue
             if provider.strip().lower() == "codex" and "audio_input" in caps:
                 errors.append(f"{provider} · {model} cannot use Codex OAuth for audio_input")
+            if provider.strip().lower() == "codex" and "image_output" in caps and not _media_model_supports(
+                    "image_generate", provider, model):
+                errors.append(f"{provider} · {model} is not a chat model. With the ChatGPT sign-in, the chat model makes images")
             for cap in caps:
                 if cap not in known_caps:
                     errors.append(f"{provider} · {model} has unknown model type {cap}")
@@ -772,6 +772,13 @@ def _media_capability_keys(capability: str) -> set[str]:
     return {capability}
 
 
+def _chat_model_makes_images(provider: str, model: str) -> bool:
+    """Whether Nullion can ask this chat model for a picture. A self-hosted model says nothing about itself."""
+    return provider.strip().lower() in {
+        "codex", "openai", "openrouter", "openrouter-key", "gemini", "xai", "together",
+    } and _media_model_supports("image_generate", provider, model)
+
+
 def _media_model_options(
     capability: str,
     *,
@@ -803,8 +810,13 @@ def _media_model_options(
                         "label": f"{provider} · {model}",
                     }
                 )
-    if options:
-        return options
+    if (capability == "image_generate" and media_enabled.get(active_provider) is not False
+            and providers_configured.get(active_provider, False)
+            and _chat_model_makes_images(active_provider, active_model)
+            and not any((row["provider"], row["model"]) == (active_provider, active_model) for row in options)):
+        # Offered, not saved with the media models: it changes with the chat model.
+        options.insert(0, {"provider": active_provider, "model": active_model,
+                           "label": f"{active_provider} · {active_model} (chat model)"})
     return options
 
 
@@ -865,14 +877,13 @@ def _sync_runtime_chat_history_to_store(runtime: Any, store: Any, *, force: bool
                        ORDER BY json_extract(payload, '$.created_at'), rowid""",
                     ("conversation_events", "conversation.chat_turn", "conversation.session_reset"),
                 ).fetchall()
+            from nullion.chat_row_encryption import read_chat_rows
             events = []
             for (payload,) in rows:
                 try:
-                    event = json.loads(str(payload))
+                    events.extend(event for event in read_chat_rows(checkpoint_path, [str(payload)]) if isinstance(event, dict))
                 except Exception:
                     continue
-                if isinstance(event, dict):
-                    events.append(event)
         else:
             data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
             events = data.get("conversation_events") if isinstance(data, dict) else None
@@ -4107,6 +4118,24 @@ _HTML = r"""<!DOCTYPE html>
     #composer-mode { grid-column: 1 / 4; width: 100%; }
     #send-btn { grid-column: 4 / 5; grid-row: 2 / 3; height: 42px; align-self: end; }
   }
+  /* Every button stays on screen in a narrow window. Its name is still in the tooltip and for screen readers. */
+  @media (max-width: 720px) {
+    .status-pill { padding: 0 8px; }
+    #status-label, #settings-btn span {
+      position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+    }
+    #settings-btn { width: 40px; padding: 0; }
+  }
+  @media (max-width: 600px) {
+    header { gap: 6px; padding: 8px 10px; }
+    .header-right { gap: 5px; }
+    .version-tag { display: none; }
+    .brand-mark { width: 36px; height: 36px; }
+  }
+  @media (max-width: 480px) {
+    header h1 { display: none; }
+    .header-icon-btn, #settings-btn { width: 34px; height: 34px; }
+  }
   .bubble .message-heading { font-size: 1em; line-height: inherit; margin: 0.6em 0 0.3em; font-weight: 650; }
 </style>
 <script src="/assets/d3-force.bundle.min.js"></script>
@@ -4830,7 +4859,7 @@ _HTML = r"""<!DOCTYPE html>
                 <div class="pref-row">
                   <div>
                     <div class="pref-row-title">Skill learning</div>
-                    <div class="pref-row-desc">Learn and save repeatable workflows from completed conversations.</div>
+                    <div class="pref-row-desc">Remember a way through a website that worked, and offer it for the next question.</div>
                   </div>
                   <label class="toggle-switch"><input type="checkbox" id="cfg-skill-learning" checked><span class="toggle-slider"></span></label>
                 </div>
@@ -5028,6 +5057,13 @@ _HTML = r"""<!DOCTYPE html>
                   <div class="pref-row-desc">Show provider reasoning summaries and structured thinking separately from final replies.</div>
                 </div>
                 <label class="toggle-switch"><input type="checkbox" id="cfg-show-thinking"><span class="toggle-slider"></span></label>
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-row-title">Setup tips</div>
+                  <div class="pref-row-desc">Now and then, show a tip below an answer when a missing setting made it worse.</div>
+                </div>
+                <label class="toggle-switch"><input type="checkbox" id="cfg-setup-tips"><span class="toggle-slider"></span></label>
               </div>
             </div>
 
@@ -5429,7 +5465,7 @@ _HTML = r"""<!DOCTYPE html>
             </div>
             <div class="form-group" id="new-connection-token-group" style="display:none">
               <label id="new-connection-token-label">API key / token</label>
-              <input type="password" id="new-connection-token-value" autocomplete="off" placeholder="Paste key or token to store in local .env">
+              <input type="password" id="new-connection-token-value" autocomplete="off" placeholder="Paste key or token to save on this computer">
               <div class="form-hint" id="new-connection-token-hint">Stored under the reference name above; never saved to the connection registry.</div>
             </div>
             <div class="form-group" id="new-connection-auth-header-group" style="display:none">
@@ -5484,7 +5520,7 @@ _HTML = r"""<!DOCTYPE html>
             </div>
             <div class="form-group" id="new-connection-password-group" style="display:none">
               <label>Password / app password</label>
-              <input type="password" id="new-connection-password" autocomplete="new-password" placeholder="Stored in local .env">
+              <input type="password" id="new-connection-password" autocomplete="new-password" placeholder="Saved on this computer">
             </div>
             <div class="form-group" id="new-connection-smtp-username-group" style="display:none">
               <label>SMTP username</label>
@@ -5702,7 +5738,7 @@ _HTML = r"""<!DOCTYPE html>
             <div class="setup-hero-title">Connect Nullion to this machine</div>
             <div class="setup-hero-copy">Start with the workspace folder. Search keys and local media commands stay tucked away until you need them.</div>
           </div>
-          <div class="setup-save-note">Saved to local .env</div>
+          <div class="setup-save-note">Saved on this computer</div>
         </div>
 
         <div class="setup-layout">
@@ -5733,7 +5769,7 @@ _HTML = r"""<!DOCTYPE html>
               <div class="setup-card-head">
                 <div>
                   <div class="setup-card-title">Web search</div>
-                  <div class="setup-card-copy">Brave Search API is recommended for a better live web-search experience. It includes monthly free credits; without a search API, Nullion searches the public web in the browser you chose for it.</div>
+                  <div class="setup-card-copy">Search works without a key, in the browser you chose for it. A search API key makes it faster and more reliable, because search engines sometimes turn browsers away.</div>
                 </div>
                 <div class="setup-card-kicker">Optional</div>
               </div>
@@ -5750,8 +5786,8 @@ _HTML = r"""<!DOCTYPE html>
                   <div class="form-hint">API-backed providers expose web_search; choices without a key use the built-in browser search.</div>
                 </div>
                 <div class="setup-muted-panel">
-                  <strong>Recommended</strong>
-                  Choose Brave Search API and create a key at api-dashboard.search.brave.com/app/keys. Without a search API, Nullion uses the built-in browser search.
+                  <strong>How to add a key</strong>
+                  Choose a provider, create a key on its website, paste it here and save. Providers can charge for searches, so check their prices first.
                 </div>
               </div>
               <div id="search-provider-credentials" class="setup-conditional-panel" hidden>
@@ -5763,12 +5799,12 @@ _HTML = r"""<!DOCTYPE html>
                 <div class="setup-provider-field" data-search-provider="google_custom_search_provider" hidden>
                   <label>Google Search API key</label>
                   <input type="password" id="cfg-google-search-key" placeholder="AIza…" autocomplete="off">
-                  <div class="form-hint">Shown only when Google Search API is selected.</div>
+                  <div class="form-hint">Google no longer accepts new customers for this API and ends it on January 1, 2027.</div>
                 </div>
                 <div class="setup-provider-field" data-search-provider="perplexity_search_provider" hidden>
                   <label>Perplexity API key</label>
                   <input type="password" id="cfg-perplexity-search-key" placeholder="pplx-…" autocomplete="off">
-                  <div class="form-hint">Shown only when Perplexity Search is selected.</div>
+                  <div class="form-hint">Create a key at perplexity.ai/settings/api.</div>
                 </div>
               </div>
             </div>
@@ -6261,12 +6297,11 @@ function markTurnStarted(turnId, text) {
     reportClientIssue('stalled', 'Web chat response appears stalled.', {
       elapsed_seconds: elapsed,
       conversation_id: conversationId,
-      message_preview: String(text || '').slice(0, 180),
       turn_id: turnId || null,
     });
     const bubble = turnId ? _botTurnBubbles.get(turnId) : botMsgEl;
     if (bubble && bubble.classList.contains('thinking')) {
-      setBotStatus('Still working… Doctor has been notified if this gets stuck.', turnId || null);
+      setBotStatus('Still working…', turnId || null);
     }
     refreshDashboard();
   }, 45000);
@@ -6355,9 +6390,12 @@ function finishTurnUi(turnId = null) {
   setSendButtonDisabled(false);
 }
 
-function discardSupersededTurn(turnId) {
+function discardSupersededTurn(turnId, stoppedStatus = '') {
   const obsolete = _botTurnBubbles.get(turnId) || findBotBubbleByTurnId(turnId);
-  if (obsolete) {
+  if (obsolete && stoppedStatus) {
+    const stopped = finalizeBotMsg(stoppedStatus, false, turnId);
+    setTimeout(() => (stopped.closest('.msg.bot') || stopped).remove(), window.__NULLION_STOPPED_STATUS_MS__);
+  } else if (obsolete) {
     const row = obsolete.closest('.msg.bot');
     if (row) row.remove();
     else obsolete.remove();
@@ -7647,7 +7685,7 @@ async function connect() {
         refreshDashboard();
       } else if (data.type === 'done') {
         if (data.superseded === true) {
-          discardSupersededTurn(data.turn_id);
+          discardSupersededTurn(data.turn_id, data.text);
           return;
         }
         if (data.turn_id && _finishedTurnIds.has(data.turn_id) && isVisibleAnswerBubble(findBotBubbleByTurnId(data.turn_id))) return;
@@ -7721,7 +7759,7 @@ async function connect() {
           active_turn_count: activeTurnIds.length,
         });
         activeTurnIds.forEach((turnId) => {
-          finalizeBotMsg('Connection dropped before Nullion responded. Doctor has been notified.', true, turnId);
+          finalizeBotMsg('The connection dropped before Nullion answered.', true, turnId);
           finishTurnUi(turnId);
         });
         if (!activeTurnIds.length) finishTurnUi();
@@ -7994,7 +8032,7 @@ async function sendHttpMessage(text, turnId = null, attachments = []) {
         error: msg.text || msg.error || 'Chat request failed.',
       });
     } else if (msg.superseded === true) {
-      discardSupersededTurn(turnId);
+      discardSupersededTurn(turnId, msg.text);
     } else if (msg.type === 'conversation_reset') {
       finalizeBotMsg(null, false, turnId);
       resetWebConversation();
@@ -9559,10 +9597,12 @@ function renderMessageText(text, options = {}) {
   html = html.replace(/```([\s\S]*?)```/g, (_, code) =>
     stash(`<pre><code>${code.replace(/^\n|\n$/g, '')}</code></pre>`)
   );
-  html = html.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code>${code}</code>`));
+  // An escaped character is text. It neither formats the message nor keeps its backslash. Code stays as written.
+  html = html.replace(/\\([\\*_`\[\]|]|&lt;|&gt;)|`([^`\n]+)`/g, (_, character, code) =>
+    stash(character || `<code>${code}</code>`));
   const link = (label, escapedTarget) => {
     const decoder = document.createElement('textarea');
-    decoder.innerHTML = escapedTarget;
+    decoder.innerHTML = escapedTarget.replace(/\u0000(\d+)\u0000/g, (_, index) => placeholders[index]);
     const target = decoder.value;
     try {
       const parsed = new URL(target);
@@ -9582,9 +9622,10 @@ function renderMessageText(text, options = {}) {
   html = html.replace(/\*\*([^*\n][\s\S]*?[^*\n]?)\*\*/g, '<strong>$1</strong>');
   html = html.replace(/(^|[^\w*])\*([^*\s\n][^*\n]*?[^*\s\n]?)\*(?!\*)/g, '$1<em>$2</em>');
   if (!options.inline) html = renderMessageBlocks(html);
-  placeholders.forEach((value, index) => {
-    html = html.replaceAll(`\u0000${index}\u0000`, value);
-  });
+  // Last first, because a link can hold an earlier escaped character.
+  for (let index = placeholders.length - 1; index >= 0; index--) {
+    html = html.replaceAll(`\u0000${index}\u0000`, () => placeholders[index]);
+  }
   return html + renderBuilderNotice(builder.skills);
 }
 
@@ -10103,8 +10144,14 @@ function attentionModalIsOpen() {
   return Boolean(overlay && overlay.style.display !== 'none');
 }
 
+function pendingApprovalsNewestFirst(list) {
+  // The newest card belongs to what just happened. Behind a page of older ones nobody would see it.
+  return (list || []).filter(a => approvalStatusValue(a.status) === 'pending')
+    .sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
+}
+
 function attentionPayload(data = {}) {
-  const pendingApprovals = (data.approvals || []).filter(a => approvalStatusValue(a.status) === 'pending');
+  const pendingApprovals = pendingApprovalsNewestFirst(data.approvals);
   const builderItems = (data.builder_proposals || []).filter(item => {
     const status = String(item.status || '').toLowerCase();
     return String(item.decision_type || '') === 'memory_full'
@@ -10114,7 +10161,7 @@ function attentionPayload(data = {}) {
   const doctorItems = [
     ...(data.doctor_actions || []),
     ...(data.sentinel_escalations || []),
-  ].filter(item => !doctorItemIsTerminal(item));
+  ].filter(doctorItemNeedsYou);
   const taskItems = [
     ...(data.task_frames || []).map(item => ({ ...item, attention_kind: 'frame' })),
     ...(data.mini_agent_tasks || []).map(item => ({ ...item, attention_kind: 'mini-agent' })),
@@ -10409,81 +10456,16 @@ async function runSmartMemoryCleanup(btn) {
   }
 }
 
-function doctorDetailText(item) {
-  const raw = String(item.reason || item.source_reason || item.severity || '');
-  const fields = {};
-  raw.split(';').forEach(part => {
-    const idx = part.indexOf('=');
-    if (idx > 0) fields[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
-  });
-  const source = fields.source ? fields.source.replaceAll('_', ' ') : '';
-  const issue = fields.issue_type ? fields.issue_type.replaceAll('_', ' ') : '';
-  const stage = fields.stage ? fields.stage.replaceAll('_', ' ') : '';
-  const detail = fields.detail || '';
-  if (detail || source || issue || stage) {
-    const parts = [];
-    if (detail) parts.push(detail);
-    const context = [source, issue, stage].filter(Boolean).join(' · ');
-    if (context) parts.push(context);
-    return parts.join(' — ');
-  }
-  return raw || (item.escalation_id ? 'Sentinel escalation' : 'Doctor action');
+function doctorNotice(item) {
+  // The server decides what a finding means. A Sentinel item brings only its summary.
+  return item.notice || {
+    title: String(item.summary || item.escalation_id || 'Health item'),
+    happened: String(item.reason || ''), done: '', choices: [], needs_you: true,
+  };
 }
 
-function doctorTitleText(item) {
-  const detail = doctorDetailText(item);
-  if (/telegram typing indicator/i.test(detail)) return 'Telegram typing indicator failed';
-  const code = String(item.recommendation_code || '').toLowerCase();
-  const reason = String(item.reason || item.source_reason || '').toLowerCase();
-  if (code === 'investigate_timeout' || reason.includes('timeout')) return 'Workflow timed out';
-  if (code === 'investigate_stall' || reason.includes('stalled')) return 'Stalled workflow detected';
-  if (code === 'repair_missing_capsule_reference' || reason.includes('missing_capsule')) return 'Missing task reference';
-  const rawTitle = String(item.summary || item.title || item.action_id || item.escalation_id || 'Health item');
-  if (/routed health issue/i.test(rawTitle) && detail) {
-    const first = detail.split(' — ')[0].trim();
-    return first || rawTitle;
-  }
-  return rawTitle;
-}
-
-function doctorDiagnosisText(item) {
-  const detail = doctorDetailText(item);
-  const code = String(item.recommendation_code || '').toLowerCase();
-  const reason = String(item.reason || item.source_reason || '').toLowerCase();
-  if (/telegram typing indicator/i.test(detail)) {
-    return 'Nullion tried to send a Telegram typing indicator and Telegram rejected or timed out the request.';
-  }
-  if (code === 'investigate_timeout' || reason.includes('timeout')) {
-    return 'A workflow ran longer than expected and crossed the timeout threshold.';
-  }
-  if (code === 'investigate_stall' || reason.includes('stalled')) {
-    return 'A workflow stopped reporting progress, so Doctor marked it as stalled.';
-  }
-  if (code === 'repair_missing_capsule_reference' || reason.includes('missing_capsule')) {
-    return 'A scheduled task points at a capsule that no longer exists.';
-  }
-  return detail || String(item.summary || 'Doctor found a health issue that needs a decision.');
-}
-
-function doctorSuggestionText(item) {
-  const code = String(item.recommendation_code || '').toLowerCase();
-  const reason = String(item.reason || item.source_reason || '').toLowerCase();
-  if (code === 'cleanup_dead_task_frame' || reason.includes('dead_task_frame')) {
-    return 'No action needed. Doctor cleared the stale task frame after confirming its approval was no longer pending.';
-  }
-  if (doctorCanTryFix(item)) {
-    return 'Restart the Telegram service, then check its health before marking this alert resolved.';
-  }
-  if (code === 'investigate_timeout' || reason.includes('timeout')) {
-    return 'Ask Doctor to inspect recent run activity and logs, then choose whether to retry the workflow, resume it, or retire it.';
-  }
-  if (code === 'investigate_stall' || reason.includes('stalled')) {
-    return 'Ask Doctor to review the stalled run, identify the blocking step, and suggest a safe retry or cleanup.';
-  }
-  if (code === 'repair_missing_capsule_reference' || reason.includes('missing_capsule')) {
-    return 'Repair the schedule by selecting a valid capsule or remove the stale scheduled task.';
-  }
-  return 'Ask Doctor to explain the evidence and suggest the safest repair path.';
+function doctorItemNeedsYou(item) {
+  return !doctorItemIsTerminal(item) && doctorNotice(item).needs_you !== false;
 }
 
 function doctorStatusText(status) {
@@ -10521,16 +10503,6 @@ function doctorTimestampText(item) {
   return '';
 }
 
-function doctorCanTryFix(item) {
-  return item.can_try_fix === true;
-}
-
-function doctorRemediationActions(item) {
-  return (item.remediation_actions || [])
-    .map(action => [String(action.label || ''), String(action.command || '')])
-    .filter(([labelText, command]) => labelText && command);
-}
-
 const doctorItemCache = new Map();
 const doctorActionFeedback = new Map();
 const pendingCardActions = new Set();
@@ -10566,12 +10538,11 @@ function askDoctorAboutItem(id) {
   const prompt = [
     'Doctor, explain this health item and recommend the safest fix.',
     '',
-    `Title: ${doctorTitleText(item)}`,
+    `Title: ${doctorNotice(item).title}`,
     `Status: ${doctorStatusText(item.status)}`,
     `Timestamp: ${doctorTimestampText(item) || 'none'}`,
-    `Diagnosis: ${doctorDiagnosisText(item)}`,
-    `Suggested next step: ${doctorSuggestionText(item)}`,
-    `Source details: ${doctorDetailText(item) || 'none'}`,
+    `What happened: ${doctorNotice(item).happened}`,
+    `What Doctor did: ${doctorNotice(item).done || 'nothing yet'}`,
     `Recommendation code: ${item.recommendation_code || 'none'}`,
     `Action id: ${item.action_id || item.escalation_id || 'none'}`,
     '',
@@ -10583,7 +10554,7 @@ function askDoctorAboutItem(id) {
 
 async function updateDoctorItem(kind, id, action) {
   const item = doctorItemCache.get(String(id));
-  const label = item ? doctorTitleText(item) : 'Health item';
+  const label = item ? doctorNotice(item).title : 'Health item';
   const stateKey = `${kind}:${id}`;
   const actionKey = pendingActionKey(kind, id, action);
   if (cardHasPendingAction(kind, id)) return;
@@ -10621,19 +10592,18 @@ function doctorItemHtml(item) {
   const statusText = doctorStatusText(status);
   const timestampText = doctorTimestampText(item);
   const feedback = doctorActionFeedback.get(`${isEscalation ? 'sentinel' : 'doctor'}:${id}`) || item.last_result || item.result_summary || item.completed_message || '';
-  const remediationActions = isEscalation ? [] : doctorRemediationActions(item);
-  const remediationHtml = remediationActions.map(([labelText, actionName]) =>
-    doctorActionButtonHtml('doctor', id, actionName, labelText, 'Run this Doctor playbook action.', 'mini-btn good')
+  const notice = doctorNotice(item);
+  const choicesHtml = (notice.choices || []).map(choice =>
+    doctorActionButtonHtml('doctor', id, String(choice.command), String(choice.label), String(choice.effect), 'mini-btn good')
   ).join('');
   const actions = isEscalation
     ? (status === 'resolved' ? '' : `${status === 'escalated' ? doctorActionButtonHtml('sentinel', id, 'acknowledge', 'Mark reviewed', 'Mark this Sentinel item as reviewed.') : ''}${doctorActionButtonHtml('sentinel', id, 'resolve', 'Mark resolved', 'Close this Sentinel item after it has been handled.', 'mini-btn good')}`)
-    : (['completed','cancelled','failed'].includes(status) ? '' : `${remediationHtml}<button class="mini-btn good" title="Open a Diagnose chat with this Doctor item and suggested next steps." onclick="askDoctorAboutItem('${escHtml(id)}')">Ask Doctor</button>${!remediationHtml && doctorCanTryFix(item) ? doctorActionButtonHtml('doctor', id, 'repair', 'Request restart', 'Request a service restart, then check whether the issue recovered.', 'mini-btn good') : ''}${doctorActionButtonHtml('doctor', id, 'complete', 'Mark resolved', 'Close this Doctor item because the issue is no longer happening.')}${doctorActionButtonHtml('doctor', id, 'dismiss', 'Dismiss', 'Close this Doctor item without marking it resolved.')}`);
+    : (['completed','cancelled','failed'].includes(status) ? '' : `${choicesHtml}<button class="mini-btn" title="Open a chat about this notice." onclick="askDoctorAboutItem('${escHtml(id)}')">Ask Doctor</button>`);
   return `<div class="control-card">
-    <div class="control-top"><span class="control-icon">${NI.pulse()}</span><span class="control-title">${escHtml(doctorTitleText(item))}</span><span class="decision-status ${escHtml(status)}">${escHtml(statusText)}</span></div>
+    <div class="control-top"><span class="control-icon">${NI.pulse()}</span><span class="control-title">${escHtml(notice.title)}</span><span class="decision-status ${escHtml(status)}">${escHtml(statusText)}</span></div>
     <div class="doctor-body">
-      <div class="doctor-note"><strong>What Doctor saw</strong>${escHtml(doctorDiagnosisText(item))}</div>
-      <div class="doctor-note"><strong>Suggested fix</strong>${escHtml(doctorSuggestionText(item))}</div>
-      <div class="control-meta">${escHtml(doctorDetailText(item))}</div>
+      <div class="doctor-note"><strong>What happened</strong>${escHtml(notice.happened)}</div>
+      ${notice.done ? `<div class="doctor-note">${escHtml(notice.done)}</div>` : ''}
       ${feedback ? `<div class="control-meta">${escHtml(feedback)}</div>` : ''}
       ${timestampText ? `<div class="control-time">${escHtml(timestampText)}</div>` : ''}
     </div>
@@ -10644,8 +10614,8 @@ function doctorItemHtml(item) {
 function renderDoctor(data) {
   const items = [...(data.doctor_actions || []), ...(data.sentinel_escalations || [])]
     .sort((a, b) => Number(doctorItemIsTerminal(a)) - Number(doctorItemIsTerminal(b)) || doctorItemSortTime(b) - doctorItemSortTime(a));
-  const activeItems = items.filter(item => !doctorItemIsTerminal(item));
-  const historyItems = items.filter(item => doctorItemIsTerminal(item));
+  const activeItems = items.filter(doctorItemNeedsYou);
+  const historyItems = items.filter(item => !doctorItemNeedsYou(item));
   const el = document.getElementById('doctor-list');
   const badge = document.getElementById('doctor-count');
   if (!el || !badge) return;
@@ -10656,33 +10626,7 @@ function renderDoctor(data) {
     delete _fullListViews.doctor;
     return;
   }
-  const htmlForItem = item => {
-    const isEscalation = Boolean(item.escalation_id);
-    const id = isEscalation ? item.escalation_id : item.action_id;
-    doctorItemCache.set(String(id), item);
-    const status = String(item.status || '');
-    const statusText = doctorStatusText(status);
-    const timestampText = doctorTimestampText(item);
-    const feedback = doctorActionFeedback.get(`${isEscalation ? 'sentinel' : 'doctor'}:${id}`) || item.last_result || item.result_summary || item.completed_message || '';
-    const remediationActions = isEscalation ? [] : doctorRemediationActions(item);
-    const remediationHtml = remediationActions.map(([labelText, actionName]) =>
-      doctorActionButtonHtml('doctor', id, actionName, labelText, 'Run this Doctor playbook action.', 'mini-btn good')
-    ).join('');
-    const actions = isEscalation
-      ? (status === 'resolved' ? '' : `${status === 'escalated' ? doctorActionButtonHtml('sentinel', id, 'acknowledge', 'Mark reviewed', 'Mark this Sentinel item as reviewed.') : ''}${doctorActionButtonHtml('sentinel', id, 'resolve', 'Mark resolved', 'Close this Sentinel item after it has been handled.', 'mini-btn good')}`)
-      : (['completed','cancelled','failed'].includes(status) ? '' : `${remediationHtml}<button class="mini-btn good" title="Open a Diagnose chat with this Doctor item and suggested next steps." onclick="askDoctorAboutItem('${escHtml(id)}')">Ask Doctor</button>${!remediationHtml && doctorCanTryFix(item) ? doctorActionButtonHtml('doctor', id, 'repair', 'Request restart', 'Request a service restart, then check whether the issue recovered.', 'mini-btn good') : ''}${doctorActionButtonHtml('doctor', id, 'complete', 'Mark resolved', 'Close this Doctor item because the issue is no longer happening.')}${doctorActionButtonHtml('doctor', id, 'dismiss', 'Dismiss', 'Close this Doctor item without marking it resolved.')}`);
-    return `<div class="control-card">
-      <div class="control-top"><span class="control-icon">${NI.pulse()}</span><span class="control-title">${escHtml(doctorTitleText(item))}</span><span class="decision-status ${escHtml(status)}">${escHtml(statusText)}</span></div>
-      <div class="doctor-body">
-        <div class="doctor-note"><strong>What Doctor saw</strong>${escHtml(doctorDiagnosisText(item))}</div>
-        <div class="doctor-note"><strong>Suggested fix</strong>${escHtml(doctorSuggestionText(item))}</div>
-        <div class="control-meta">${escHtml(doctorDetailText(item))}</div>
-        ${feedback ? `<div class="control-meta">${escHtml(feedback)}</div>` : ''}
-        ${timestampText ? `<div class="control-time">${escHtml(timestampText)}</div>` : ''}
-      </div>
-      ${actions ? `<div class="control-actions">${actions}</div>` : ''}
-    </div>`;
-  };
+  const htmlForItem = doctorItemHtml;
   _fullListViews.doctor = {
     title: `Doctor history · ${items.length}`,
     className: 'control-list',
@@ -10693,7 +10637,7 @@ function renderDoctor(data) {
     const historyButton = historyItems.length
       ? `<div class="view-all-row"><button class="view-all-btn" onclick="openFullList('doctor')">View history ${historyItems.length}</button></div>`
       : '';
-    el.innerHTML = `<div class="empty"><strong>No active Doctor actions</strong>Resolved, dismissed, and failed items are in history.</div>${historyButton}`;
+    el.innerHTML = `<div class="empty"><strong>No active Doctor actions</strong>Closed and noted items are in history.</div>${historyButton}`;
     if (_currentFullListKey === 'doctor') renderFullListPage('doctor');
     return;
   }
@@ -10885,7 +10829,7 @@ function renderMission(data) {
 function renderApprovals(list) {
   const el = document.getElementById('approvals-list');
   const badge = document.getElementById('approval-count');
-  const pending = list.filter(a => approvalStatusValue(a.status) === 'pending');
+  const pending = pendingApprovalsNewestFirst(list);
   badge.textContent = pending.length;
   badge.className = 'badge' + (pending.length > 0 ? ' yellow' : '');
   document.getElementById('metric-approvals').textContent = pending.length;
@@ -13329,6 +13273,7 @@ async function loadConfig(options = {}) {
     const verboseToggle = document.getElementById('cfg-verbose-enabled');
     if (verboseToggle) verboseToggle.checked = activityTraceEnabled;
     document.getElementById('cfg-planner-enabled').checked = cfg.task_planner_feed !== false;
+    document.getElementById('cfg-setup-tips').checked = cfg.setup_tips !== false;
     thinkingDisplayEnabled = cfg.show_thinking === true;
     localStorage.setItem('nullion_show_thinking_enabled', thinkingDisplayEnabled ? 'true' : 'false');
     if (cfg.browser_backend !== undefined) {
@@ -13590,12 +13535,15 @@ async function switchHeaderModel() {
 
 async function applyHeaderModelSelection(provider, model) {
   _headerSwitching = true;
+  // Saving replaces the provider's list, so send all of it with the chosen model first.
+  const saved = splitModelEntries((_headerConfig?.provider_models || {})[provider]);
+  const models = [model, ...saved.filter(item => item !== model)].join(', ');
   try {
     renderHeaderConfig({...(_headerConfig || {}), model_provider: provider, model_name: model});
     const res = await fetch('/api/config', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model_provider: provider, model_name: model, model_provider_enabled: true}),
+      body: JSON.stringify({model_provider: provider, model_name: models, model_provider_enabled: true}),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) throw new Error(data.error || 'Model switch failed');
@@ -14571,7 +14519,7 @@ function updateConnectionProviderHelp() {
   }
   const tokenInputEl = document.getElementById('new-connection-token-value');
   if (tokenLabelEl) tokenLabelEl.textContent = info.tokenLabel || 'API key / token';
-  if (tokenInputEl) tokenInputEl.placeholder = info.tokenPlaceholder || 'Paste key or token to store in local .env';
+  if (tokenInputEl) tokenInputEl.placeholder = info.tokenPlaceholder || 'Paste key or token to save on this computer';
   if (tokenHintEl) tokenHintEl.textContent = info.kind === 'connector'
     ? 'Stored in the local env file under this workspace credential name; never saved to the connection registry.'
     : 'Stored under the reference name above; never saved to the connection registry.';
@@ -15000,7 +14948,7 @@ async function editWorkspaceConnection(index) {
   updateConnectionProviderHelp();
   clearValues(connectionFormFieldIds().filter(id => id !== 'new-connection-profile' && id !== 'new-connection-label'));
   const passwordEl = document.getElementById('new-connection-password');
-  if (passwordEl) passwordEl.placeholder = 'Stored in local .env — paste to replace';
+  if (passwordEl) passwordEl.placeholder = 'Saved on this computer — paste to replace';
   const smtpPasswordEl = document.getElementById('new-connection-smtp-password');
   if (smtpPasswordEl) smtpPasswordEl.placeholder = 'Defaults to stored password — paste to replace separately';
   if (connection.provider_id === 'imap_smtp_provider') {
@@ -15056,7 +15004,7 @@ function cancelConnectionEdit() {
   editingConnectionIndex = null;
   clearValues(connectionFormFieldIds());
   const passwordEl = document.getElementById('new-connection-password');
-  if (passwordEl) passwordEl.placeholder = 'Stored in local .env';
+  if (passwordEl) passwordEl.placeholder = 'Saved on this computer';
   setConnectionFeedback('');
   updateConnectionFormActions();
 }
@@ -15268,7 +15216,7 @@ async function addWorkspaceConnection() {
   profileEl.value = '';
   clearValues(connectionFormFieldIds().filter(id => id !== 'new-connection-label'));
   const passwordEl = document.getElementById('new-connection-password');
-  if (passwordEl) passwordEl.placeholder = 'Stored in local .env';
+  if (passwordEl) passwordEl.placeholder = 'Saved on this computer';
   labelEl.value = '';
   setConnectionFeedback('');
   renderConnectionsTab();
@@ -15471,6 +15419,7 @@ async function saveConfig() {
     proactive_reminders: document.getElementById('cfg-proactive-reminders').checked,
     activity_trace:   document.getElementById('cfg-verbose-enabled').checked,
     task_planner_feed: document.getElementById('cfg-planner-enabled').checked,
+    setup_tips: document.getElementById('cfg-setup-tips').checked,
     show_thinking:    document.getElementById('cfg-show-thinking').checked,
     web_session_allow_duration: document.getElementById('cfg-web-session-allow-duration').value,
     browser_backend: document.getElementById('cfg-browser-backend').value,
@@ -16422,109 +16371,6 @@ async function deleteArchivedConv(convId, btn) {
 
 // Tiny helper for safe attribute values
 function escAttr(s) { return escHtml(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
-
-// ── Auto-skill background trigger ─────────────────────────────────────────────
-
-const AUTO_SKILL_INTERVAL = 20;   // analyse after every N new messages
-let _autoSkillMsgCount = 0;       // messages since last analysis
-let _autoSkillRunning = false;
-
-async function _maybeAutoSkill() {
-  _autoSkillMsgCount++;
-  if (_autoSkillRunning || _autoSkillMsgCount < AUTO_SKILL_INTERVAL) return;
-  _autoSkillMsgCount = 0;
-  _autoSkillRunning = true;
-  try {
-    const data = await fetch(`/api/chat/analyze/${encodeURIComponent(conversationId)}`, { method: 'POST' })
-      .then(r => r.json());
-    if (data.ok && data.auto_accepted && data.accepted && data.accepted.length) {
-      _showAutoSkillAcceptedBanner(data.accepted);
-    } else if (data.ok && data.proposals && data.proposals.length) {
-      _showAutoSkillBanner(data.proposals);
-    }
-  } catch (_) { /* best-effort */ }
-  _autoSkillRunning = false;
-}
-
-function _showAutoSkillAcceptedBanner(skills) {
-  let banner = document.getElementById('auto-skill-banner');
-  if (!banner) {
-    banner = document.createElement('div');
-    banner.id = 'auto-skill-banner';
-    banner.style.cssText = (
-      'background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.3);border-radius:8px;'
-      + 'padding:10px 14px;margin:6px 0;font-size:12px;color:var(--text);display:flex;'
-      + 'align-items:center;gap:10px;flex-wrap:wrap;'
-    );
-    const inputRow = document.getElementById('input-row');
-    if (inputRow) inputRow.parentNode.insertBefore(banner, inputRow);
-  }
-  const names = skills.map(skill => skill.title).filter(Boolean);
-  const label = names.length === 1 ? `Skill saved: ${names[0]}` : `${names.length} skills saved`;
-  banner.innerHTML =
-    `${NI.check()} <strong>Builder</strong> ${escHtml(label)} ` +
-    `<button onclick="this.parentNode.remove()" style="margin-left:auto;background:none;border:none;` +
-    `cursor:pointer;color:var(--muted);font-size:14px;">✕</button>`;
-  setTimeout(() => banner && banner.remove(), 5000);
-}
-
-function _showAutoSkillBanner(proposals) {
-  // Inject a subtle suggestion strip above the input row
-  let banner = document.getElementById('auto-skill-banner');
-  if (!banner) {
-    banner = document.createElement('div');
-    banner.id = 'auto-skill-banner';
-    banner.style.cssText = (
-      'background:rgba(99,102,241,.12);border:1px solid rgba(99,102,241,.3);border-radius:8px;'
-      + 'padding:10px 14px;margin:6px 0;font-size:12px;color:var(--text);display:flex;'
-      + 'align-items:center;gap:10px;flex-wrap:wrap;'
-    );
-    const inputRow = document.getElementById('input-row');
-    if (inputRow) inputRow.parentNode.insertBefore(banner, inputRow);
-  }
-  const top = proposals[0];
-  banner.innerHTML =
-    `${NI.brain()} <strong>Skill detected:</strong> "${escHtml(top.title)}" — ${escHtml(top.summary)} ` +
-    `<button onclick="_acceptAutoSkill(1)" style="background:var(--accent2);color:#fff;border:none;` +
-    `border-radius:5px;padding:3px 10px;cursor:pointer;font-size:11px;">Accept</button> ` +
-    `<button onclick="sendMessage_autoSkill()" style="background:none;border:1px solid var(--border);` +
-    `border-radius:5px;padding:3px 8px;cursor:pointer;font-size:11px;">Review all (${proposals.length})</button> ` +
-    `<button onclick="this.parentNode.remove()" style="margin-left:auto;background:none;border:none;` +
-    `cursor:pointer;color:var(--muted);font-size:14px;">✕</button>`;
-}
-
-async function _acceptAutoSkill(index) {
-  const banner = document.getElementById('auto-skill-banner');
-  try {
-    const data = await fetch(
-      `/api/chat/accept-skill/${encodeURIComponent(conversationId)}/${index}`,
-      { method: 'POST' }
-    ).then(r => r.json());
-    if (data.ok) {
-      if (banner) banner.innerHTML =
-        `${NI.check()} Skill saved: <strong>${escHtml(data.title)}</strong> — use it with /skills`;
-      setTimeout(() => banner && banner.remove(), 4000);
-    } else {
-      if (banner) banner.innerHTML = `${NI.cross()} ${escHtml(data.error || 'Accept failed')}`;
-    }
-  } catch (e) {
-    if (banner) banner.innerHTML = `${NI.cross()} Network error`;
-  }
-}
-
-function sendMessage_autoSkill() {
-  // Trigger /auto-skill in the chat so user can see all proposals
-  const input = document.getElementById('user-input');
-  if (input) { input.value = '/auto-skill'; sendMessage(); }
-}
-
-// Hook _maybeAutoSkill into the patched addMessage (fires for every user msg)
-const _autoSkillOrig = addMessage;
-addMessage = function(role, text, isError = false, metadata = null) {
-  const result = _autoSkillOrig(role, text, isError, metadata);
-  if (role === 'user' && _chatSaveEnabled) _maybeAutoSkill();
-  return result;
-};
 
 // _restoreConversation() is called from the init block at the bottom of the script
 
@@ -19054,6 +18900,7 @@ def _web_apply_recovered_completed_requested_artifacts(
         recovered_paths,
         recovered_artifacts,
         tool_results=tool_results,
+        found_after_reply=True,
     )
     recovered_text, fulfilled = _enforce_web_response_fulfillment(
         runtime,
@@ -19675,14 +19522,24 @@ def _strip_web_media_directive_lines(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+def _web_reply_presents_files(text, artifact_paths, artifact_payloads, tool_results) -> bool:
+    from nullion.artifact_lifecycle import reply_presents_files
+
+    names = [str(row.get("name") or Path(str(row.get("path") or "")).name or "").strip() for row in artifact_payloads]
+    return all(name and name in text for name in names) or reply_presents_files(
+        tool_results, artifact_paths)
+
+
 def _web_artifact_delivery_notice(
     text: str,
     artifact_paths: list[str] | tuple[str, ...],
     artifact_payloads: list[dict[str, object]],
     *,
     tool_results: list[ToolResult] | tuple[ToolResult, ...] | None = None,
+    found_after_reply: bool = False,
 ) -> str:
     from nullion.artifact_lifecycle import partial_artifact_delivery
+    from nullion.response_fulfillment_contract import EMPTY_USER_VISIBLE_TEXTS
 
     if artifact_payloads and partial_artifact_delivery(tool_results or ()):
         return _strip_web_media_directive_lines(text)
@@ -19705,15 +19562,12 @@ def _web_artifact_delivery_notice(
     if artifact_payloads:
         if len(artifact_payloads) > 1:
             stripped_text = _strip_web_media_directive_lines(text)
-            payload_names = [
-                str(payload.get("name") or Path(str(payload.get("path") or "")).name or "").strip()
-                for payload in artifact_payloads
-            ]
-            if stripped_text and all(name and name in stripped_text for name in payload_names):
-                return stripped_text
-            from nullion.artifact_lifecycle import reply_presents_files
-
-            if stripped_text and reply_presents_files(tool_results, artifact_paths):
+            # The person sees every file below the reply, so the reply keeps its own words. The receipt for all files
+            # replaces a missing sentence, our own receipt for one of them, and words from before they were found.
+            replaced = {*EMPTY_USER_VISIBLE_TEXTS, *(_web_artifact_delivery_receipt([payload]).replace("\u2014", "-")
+                                            for payload in artifact_payloads)}
+            if stripped_text.replace("\u2014", "-") not in replaced and (not found_after_reply
+                    or _web_reply_presents_files(stripped_text, artifact_paths, artifact_payloads, tool_results)):
                 return stripped_text
             return _web_artifact_package_delivery_notice(artifact_payloads)
         if _web_reply_is_local_discovery_results(text, tool_results):
@@ -20916,6 +20770,8 @@ def _approval_confirmation_text_for_web(approval, *, action: str, mode: str | No
     if isinstance(research, dict) and normalized_action in {"deny", "reject"}:
         findings = research_progress_text(research)
         return f"Stopped.\n\n{findings}" if findings else "Stopped."
+    if normalized_action in {"deny", "reject"} and is_scheduled_limit_request(approval) and not is_older_scheduled_card(approval):
+        return "Stopped."
     if normalized_action in {"deny", "reject"}:
         prefix = "Denied. Nullion will wait for your next instruction."
     elif normalized_mode == "run":
@@ -20926,7 +20782,7 @@ def _approval_confirmation_text_for_web(approval, *, action: str, mode: str | No
         approved_context = getattr(approval, "context", None)
         approved_multiplier = approved_context.get("approved_multiplier") if isinstance(approved_context, dict) else None
         label = f"{approved_multiplier}X" if approved_multiplier in SCHEDULED_LIMIT_MULTIPLIERS else normalized_mode.replace('limit_', '').upper()
-        prefix = (f"Doctor approved {label} budget. Continuing..." if is_scheduled_limit_request(approval)
+        prefix = (f"Doctor approved {label} budget. Continuing..." if is_older_scheduled_card(approval)
                   else "Continuing with one more portion...")
     elif getattr(approval, "request_kind", None) == TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND:
         prefix = "Delete approved once. Continuing..."
@@ -20936,6 +20792,30 @@ def _approval_confirmation_text_for_web(approval, *, action: str, mode: str | No
     if detail:
         return f"{prefix}\n\n{detail}"
     return prefix
+
+
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient", "testserver"}
+
+
+def _is_local_host(host: str | None) -> bool:
+    """Return True for loopback clients and Starlette's in-process test client."""
+    if not host:
+        return False
+    normalized = host.lower().strip()
+    if normalized.startswith("[") and "]" in normalized:
+        normalized = normalized[1:normalized.index("]")]
+    elif normalized.count(":") > 1:
+        pass
+    else:
+        normalized = normalized.split(":", 1)[0]
+    normalized = normalized.strip("[]")
+    if normalized.startswith("::ffff:"):
+        normalized = normalized.removeprefix("::ffff:")
+    return normalized in _LOCAL_HOSTS
+
+
+def _host_header_is_local(headers) -> bool:
+    return _is_local_host(headers.get("host"))
 
 
 def create_app(runtime, orchestrator, registry):
@@ -20951,6 +20831,11 @@ def create_app(runtime, orchestrator, registry):
     # Keep request logging on the existing app/server loggers. Native FastAPI
     # logs can break requests with a newer transitive OpenTelemetry API.
     app = FastAPI(title="Nulliøn Web UI", telemetry={"logs": False})
+
+    @app.exception_handler(KeyStorageError)
+    async def _key_unavailable(_request, exc):
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+
     from nullion.turn_dispatch_graph import AsyncTurnDispatchTracker
     web_turn_tracker = AsyncTurnDispatchTracker()
     # Transport snapshots only: execution and wording still come from the
@@ -21620,24 +21505,7 @@ def create_app(runtime, orchestrator, registry):
     from starlette.requests import Request as StarletteRequest
 
     # ── Localhost-only guard ───────────────────────────────────────────────────
-    _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient", "testserver"}
     _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-
-    def _is_local_host(host: str | None) -> bool:
-        """Return True for loopback clients and Starlette's in-process test client."""
-        if not host:
-            return False
-        normalized = host.lower().strip()
-        if normalized.startswith("[") and "]" in normalized:
-            normalized = normalized[1:normalized.index("]")]
-        elif normalized.count(":") > 1:
-            pass
-        else:
-            normalized = normalized.split(":", 1)[0]
-        normalized = normalized.strip("[]")
-        if normalized.startswith("::ffff:"):
-            normalized = normalized.removeprefix("::ffff:")
-        return normalized in _LOCAL_HOSTS
 
     def _is_local_origin(value: str | None) -> bool:
         if not value:
@@ -21649,9 +21517,6 @@ def create_app(runtime, orchestrator, registry):
         if parsed.scheme not in {"http", "https", "ws", "wss"}:
             return False
         return _is_local_host(parsed.hostname)
-
-    def _host_header_is_local(headers) -> bool:
-        return _is_local_host(headers.get("host"))
 
     def _is_local_request(request: StarletteRequest) -> bool:
         """Return True only if the request originated from localhost."""
@@ -22125,22 +21990,31 @@ def create_app(runtime, orchestrator, registry):
             delivery_conversation_id=delivery_conversation_id,
         )
 
-    def _notify_cron_approval_required(cron_job, channel: str, target: str, result: dict[str, object]) -> None:
-        _ = (cron_job, channel, target)
+    def _report_unseen_cron_approval(job, approval_id: str) -> None:
+        from nullion.doctor_crons import report_unseen_approval
+
+        report_unseen_approval(runtime, job, approval_id)
+
+    def _notify_cron_approval_required(cron_job, channel: str, target: str, result: dict[str, object]) -> bool:
+        _ = (cron_job, target)
         approval_id = str((result or {}).get("approval_id") or "").strip()
         if not approval_id:
-            return
+            return False
         try:
             from nullion.workspace_notifications import broadcast_pending_approval
 
-            broadcast_pending_approval(
+            delivered = broadcast_pending_approval(
                 runtime,
                 approval_id,
                 settings=load_settings(),
                 include_origin=True,
             )
+            # The Web app lists every pending card under Approvals, the newest first. It is not in the chat, and
+            # nothing tells whether somebody saw it.
+            return bool(delivered) or channel == "web"
         except Exception:
             logger.debug("Could not deliver manual cron approval request", exc_info=True)
+            return False
 
     def _run_cron_agent_turn(
         job,
@@ -22208,6 +22082,7 @@ def create_app(runtime, orchestrator, registry):
                 clear_background_delivery=None,
                 silent_delivery_text=manual_cron_silent_delivery_text if manual_delivery_channel is not None else None,
                 notify_approval_required=_notify_cron_approval_required,
+                report_unseen_approval=_report_unseen_cron_approval,
                 record_chat_turn=_record_cron_delivery_chat_turn,
                 performance_enabled=lambda conversation_id: performance_display_enabled_for_chat(
                     runtime, chat_id=conversation_id),
@@ -22444,6 +22319,7 @@ def create_app(runtime, orchestrator, registry):
                         clear_background_delivery=None,
                         silent_delivery_text=manual_cron_silent_delivery_text,
                         notify_approval_required=_notify_cron_approval_required,
+                        report_unseen_approval=_report_unseen_cron_approval,
                         record_chat_turn=_record_cron_delivery_chat_turn,
                         performance_enabled=lambda conversation_id: performance_display_enabled_for_chat(
                             runtime, chat_id=conversation_id),
@@ -23065,83 +22941,6 @@ def create_app(runtime, orchestrator, registry):
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
-    @app.post("/api/chat/analyze/{conv_id}")
-    async def analyze_conversation_for_skills(conv_id: str, auto_accept: bool = True):
-        """Run conversation analyser and save detected skills by default."""
-        import asyncio
-        from nullion.chat_store import get_chat_store as _get_chat_store2
-        from nullion.conversation_analyzer import (
-            analyze_conversation as _analyze_conv,
-            cache_proposals as _cache_props,
-        )
-        try:
-            store = _get_chat_store2()
-            model_client = getattr(runtime, "model_client", None)
-            if model_client is None:
-                return JSONResponse({"ok": False, "error": "no model client"}, status_code=503)
-            existing_titles = [s.title for s in runtime.list_skills()]
-            proposals = await asyncio.get_event_loop().run_in_executor(
-                None,
-                lambda: _analyze_conv(store, model_client, conv_id, existing_skill_titles=existing_titles),
-            )
-            _cache_props(conv_id, proposals)
-            accepted = []
-            if auto_accept and os.environ.get("NULLION_SKILL_LEARNING_ENABLED", "true").lower() not in ("0", "false", "no", "off"):
-                for proposal in proposals:
-                    try:
-                        skill = runtime.create_skill(**proposal.to_skill_kwargs(), actor="web-auto-skill")
-                    except Exception:
-                        logger.debug("Unable to auto-accept Builder skill proposal %r", proposal.title, exc_info=True)
-                        continue
-                    accepted.append({
-                        "skill_id": skill.skill_id,
-                        "title": skill.title,
-                        "summary": skill.summary,
-                    })
-            return JSONResponse({
-                "ok": True,
-                "conv_id": conv_id,
-                "auto_accepted": bool(accepted),
-                "accepted": accepted,
-                "proposals": [
-                    {
-                        "title": p.title,
-                        "summary": p.summary,
-                        "trigger": p.trigger,
-                        "steps": p.steps,
-                        "tags": p.tags,
-                        "confidence": p.confidence,
-                        "evidence": p.evidence,
-                        "deep_agent_validation": p.deep_agent_validation_snapshot(),
-                    }
-                    for p in proposals
-                ],
-            })
-        except Exception as exc:
-            logger.warning("Conversation analysis failed: %s", type(exc).__name__)
-            return JSONResponse({"ok": False, "error": "Conversation analysis could not be completed."}, status_code=500)
-
-    @app.post("/api/chat/accept-skill/{conv_id}/{index}")
-    async def accept_skill_proposal(conv_id: str, index: int):
-        """Accept proposal index (1-based) from the cached analysis for conv_id."""
-        from nullion.conversation_analyzer import get_cached_proposals as _get_props
-        try:
-            proposals = _get_props(conv_id)
-            if not proposals:
-                return JSONResponse({"ok": False, "error": "no cached proposals — run /auto-skill first"}, status_code=404)
-            if index < 1 or index > len(proposals):
-                return JSONResponse({"ok": False, "error": f"index {index} out of range 1–{len(proposals)}"}, status_code=400)
-            proposal = proposals[index - 1]
-            skill = runtime.create_skill(**proposal.to_skill_kwargs(), actor="web-auto-skill")
-            return JSONResponse({
-                "ok": True,
-                "skill_id": skill.skill_id,
-                "title": skill.title,
-                "summary": skill.summary,
-            })
-        except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
-
     @app.post("/api/builder/proposals/{proposal_id}/reject")
     async def reject_builder_proposal(proposal_id: str):
         try:
@@ -23158,12 +22957,14 @@ def create_app(runtime, orchestrator, registry):
     async def index():
         from nullion.preferences import time_presentation_context
         from nullion.chat_text import WORKING_ACK_SUMMARY, UserMessage, render_user_message
+        from nullion.request_progress import STOPPED_STATUS_SECONDS
         acknowledgement = render_user_message(UserMessage(summary=WORKING_ACK_SUMMARY.removesuffix('.'), kind='update'))
         bootstrap = (
             "<script>"
             f"window.__NULLION_CSRF_TOKEN__ = {json.dumps(csrf_token)};"
             f"window.__NULLION_SLASH_COMMANDS__ = {json.dumps(operator_command_suggestions())};"
             f"window.__NULLION_REQUEST_ACK__ = {json.dumps(acknowledgement)};"
+            f"window.__NULLION_STOPPED_STATUS_MS__ = {round(STOPPED_STATUS_SECONDS * 1000)};"
             f"window.__NULLION_TIME_PRESENTATION__ = {json.dumps(time_presentation_context())};"
             "</script>"
         )
@@ -23791,9 +23592,9 @@ def create_app(runtime, orchestrator, registry):
         active_permits_by_approval: dict[str, list[str]] = {}
         boundary_permit_audit_by_permit: dict[str, list[dict[str, object]]] = {}
         seen_boundary_permit_audits: set[tuple[str, str, str, str]] = set()
-        for event in store.list_events():
-            if event.event_type != "boundary_permit.wildcard_access":
-                continue
+        from nullion.saved_history import saved_events
+
+        for event in saved_events(store, "boundary_permit.wildcard_access"):
             payload = event.payload if isinstance(event.payload, dict) else {}
             permit_id = payload.get("permit_id")
             if not isinstance(permit_id, str) or not permit_id:
@@ -24074,16 +23875,10 @@ def create_app(runtime, orchestrator, registry):
             latency_timing_limit = _status_limit("latency_timings", 25)
             latency_breakdown_limit = _status_limit("latency_breakdowns", 5)
             timing_event_limit = max(25, latency_timing_limit, latency_breakdown_limit * 8)
-            for event_type in (
-                "conversation.model_timing",
-                "conversation.latency_timing",
-                "conversation.tool_timing",
-            ):
-                latency_events.extend(
-                    dict(event)
-                    for event in store.list_recent_conversation_events(event_type=event_type, limit=timing_event_limit)
-                    if isinstance(event, dict)
-                )
+            from nullion.saved_history import TIMING_EVENTS, recent_timings
+
+            for event_type in TIMING_EVENTS:
+                latency_events.extend(recent_timings(store, event_type, timing_event_limit))
             latency_events.sort(key=lambda event: str(event.get("created_at") or ""), reverse=True)
             latency_timings = latency_events[:latency_timing_limit]
         except Exception:
@@ -24135,23 +23930,21 @@ def create_app(runtime, orchestrator, registry):
         except Exception:
             logger.debug("web status: failed to evaluate memory pressure", exc_info=True)
 
+        doctor_settings = load_settings()
         doctor_actions = sorted(
             (
                 {
-                    **action,
-                    "can_try_fix": _doctor_action_can_try_fix(action),
-                    "remediation_actions": [
-                        {"label": label, "command": command}
-                        for label, command in remediation_buttons_for_recommendation_code(
-                            str(action.get("recommendation_code") or "")
-                        )
-                    ],
+                    # Older records hold what a person wrote in their reason.
+                    **{key: value for key, value in action.items() if key not in {"reason", "source_reason", "details"}},
+                    "notice": doctor_notice(action, settings=doctor_settings).as_payload(),
                 }
                 for action in store.list_doctor_actions()
             ),
             key=lambda item: (item.get("status", ""), item.get("severity", ""), item.get("action_id", "")),
         )
-        doctor_recommendations = store.list_doctor_recommendations()
+        doctor_recommendations = [
+            {key: value for key, value in item.items() if key != "reason"} for item in store.list_doctor_recommendations()
+        ]
         sentinel_escalations = []
         for esc in store.list_sentinel_escalations():
             sentinel_escalations.append({
@@ -25308,6 +25101,7 @@ def create_app(runtime, orchestrator, registry):
     def get_config():
         """Return current config (secrets masked). Reads env vars + encrypted credential fallback."""
         import os
+        from nullion.admin_settings import setup_tips_enabled
         _use_saved_model()
         creds = _read_credentials_json()
         tg_token = os.environ.get("NULLION_TELEGRAM_BOT_TOKEN", "")
@@ -25636,6 +25430,7 @@ def create_app(runtime, orchestrator, registry):
             "proactive_reminders": proactive_reminders,
             "activity_trace":   activity_trace,
             "task_planner_feed": task_planner_feed_enabled(),
+            "setup_tips": setup_tips_enabled(),
             "show_thinking":    show_thinking,
             "data_retention_days": data_retention_days,
             "data_retention_types": data_retention_types,
@@ -26275,10 +26070,19 @@ def create_app(runtime, orchestrator, registry):
 
         provider_s = str(provider or "").strip()
         model_s = str(model_name or "").strip()
-        if not provider_s and (os.environ.get("NULLION_MODEL_PROVIDER") or "").strip().lower() == "codex":
-            provider_s = "codex"  # Its sign-in is only in the stored credentials.
+        stored = {}
+        if not provider_s:
+            named = (os.environ.get("NULLION_MODEL_PROVIDER") or "").strip().lower()
+            if not named:
+                # Only the saved row knows the choice. A key in the environment can be a paid one for something else.
+                stored = _read_credentials_json() or {}
+                if not stored:
+                    require_readable_credentials(_credentials_path().with_name("runtime.db"))
+                provider_s = str(stored.get("provider") or "").strip()
+            elif named == "codex":
+                provider_s = "codex"  # Its sign-in is only in the stored credentials.
         if provider_s:
-            env = provider_environment(provider_s, model_s, stored=_read_credentials_json() or {})
+            env = provider_environment(provider_s, model_s, stored=stored or _read_credentials_json() or {})
         else:
             env = dict(os.environ)
             if model_s:
@@ -26368,17 +26172,41 @@ def create_app(runtime, orchestrator, registry):
             body = {}
         provider = str(body.get("provider") or "codex").strip().lower()
         try:
+            from nullion.config import read_env_file_values
+            from nullion.credential_store import chatgpt_account_id
+
+            def is_sign_in(name, value):
+                if not isinstance(value, str):
+                    return False
+                upper = name.upper()
+                if provider.upper() in upper and any(part in upper for part in ("TOKEN", "OAUTH", "REFRESH")):
+                    return True
+                return provider == "codex" and bool(chatgpt_account_id(value))
+
             creds = _read_credentials_json()
-            removed_keys = []
-            for key in list(creds.keys()):
-                if provider in key.lower() and ("token" in key.lower() or "oauth" in key.lower() or "refresh" in key.lower()):
-                    removed_keys.append(key)
-                    del creds[key]
-            _write_credentials_json(creds)
-            # Also clear from environment
-            for k in list(os.environ.keys()):
-                if provider.upper() in k and ("TOKEN" in k or "OAUTH" in k or "REFRESH" in k):
-                    os.environ.pop(k, None)
+            active = str(creds.get("provider") or "").strip().lower()
+            removed_keys = [key for key, value in creds.items() if is_sign_in(key, value)]
+            if provider == "codex":
+                removed_keys += [key for key in ("refresh_token", "access_token", "id_token") if key in creds]
+                # An "sk-" key is a platform key, not the sign-in.
+                if active == "codex" and creds.get("api_key") and not str(creds["api_key"]).startswith("sk-"):
+                    removed_keys.append("api_key")
+            removed_keys = list(dict.fromkeys(removed_keys))
+            for key in removed_keys:
+                del creds[key]
+            if isinstance(creds.get("keys"), dict) and provider in creds["keys"]:
+                creds["keys"] = {name: value for name, value in creds["keys"].items() if name != provider}
+                removed_keys.append(f"keys.{provider}")
+            if removed_keys:
+                _write_credentials_json(creds)
+            # Older installers also wrote the sign-in to the settings file.
+            env_file = _find_env_path()
+            saved_env = read_env_file_values(env_file) if env_file.exists() else {}
+            if stale := {name: "" for name, value in saved_env.items() if value and is_sign_in(name, value)}:
+                _write_env_updates(env_file, stale)
+            for name, value in list(os.environ.items()):
+                if is_sign_in(name, value):
+                    os.environ.pop(name, None)
             live_reload_errors = _hot_reload_live_config(reason=f"{provider} oauth disconnect")
             return JSONResponse({"ok": True, "removed": removed_keys, **live_reload_errors})
         except Exception as exc:
@@ -26461,7 +26289,7 @@ def create_app(runtime, orchestrator, registry):
         try:
             instance_switches = dict(settings_switch_env(setting, body[config_key]) for config_key, setting in (
                 ("task_planner_feed", "planner_feed"), ("activity_trace", "activity_display"),
-                ("tg_streaming_enabled", "chat_streaming")) if config_key in body)
+                ("tg_streaming_enabled", "chat_streaming"), ("setup_tips", "setup_tips")) if config_key in body)
         except ValueError as error:
             return JSONResponse({"ok": False, "error": str(error)}, status_code=400)
         provider_sent = "model_provider" in body
@@ -27234,6 +27062,12 @@ def create_app(runtime, orchestrator, registry):
                 if isinstance(raw_connection, dict)
             )
             native_email_provider: str | None = None
+            native_email_providers: list[str] = []
+            native_ids = {"google_workspace_provider", "custom_api_provider", "imap_smtp_provider"}
+            previous_email_providers = {
+                connection.provider_id for connection in load_connection_registry().connections
+                if connection.active and connection.provider_id in native_ids
+            }
             if isinstance(raw_connections, list):
                 for raw_connection in raw_connections:
                     if not isinstance(raw_connection, dict):
@@ -27263,10 +27097,9 @@ def create_app(runtime, orchestrator, registry):
                     provider_id = normalize_connection_text(raw_connection.get("provider_id") or "")
                     if (
                         bool(raw_connection.get("active", True))
-                        and provider_id in {"google_workspace_provider", "custom_api_provider", "imap_smtp_provider"}
-                        and native_email_provider is None
+                        and provider_id in native_ids
                     ):
-                        native_email_provider = provider_id
+                        native_email_providers.append(provider_id)
                     provider_policy = auth_provider_policies.get(provider_id)
                     if credential_scope in {"shared", "global", "admin_shared", "all_workspaces"}:
                         if provider_policy is not None and provider_policy.get("shared_allowed") is False:
@@ -27302,6 +27135,17 @@ def create_app(runtime, orchestrator, registry):
                     env_updates[credential_name] = credential_value
             if has_connector_connection:
                 env_updates["NULLION_CONNECTOR_ACCESS_ENABLED"] = "true"
+            bindings: dict[str, str] = {}
+            for part in os.environ.get("NULLION_PROVIDER_BINDINGS", "").split(","):
+                plugin, sep, provider_name = part.strip().partition("=")
+                if sep and plugin.strip() and provider_name.strip():
+                    bindings[plugin.strip()] = provider_name.strip()
+            bound_email = bindings.get("email_plugin")
+            # Email stays with its provider until that provider's connection is removed here.
+            email_disconnected = bound_email in previous_email_providers and bound_email not in native_email_providers
+            if native_email_providers:
+                native_email_provider = (
+                    bound_email if bound_email in native_email_providers else native_email_providers[0])
             if native_email_provider:
                 plugins = [
                     item.strip()
@@ -27312,17 +27156,20 @@ def create_app(runtime, orchestrator, registry):
                     plugins.append("email_plugin")
                     env_updates["NULLION_ENABLED_PLUGINS"] = ",".join(plugins)
                     os.environ["NULLION_ENABLED_PLUGINS"] = env_updates["NULLION_ENABLED_PLUGINS"]
-                bindings: dict[str, str] = {}
-                for part in os.environ.get("NULLION_PROVIDER_BINDINGS", "").split(","):
-                    plugin, sep, provider_name = part.strip().partition("=")
-                    if sep and plugin.strip() and provider_name.strip():
-                        bindings[plugin.strip()] = provider_name.strip()
-                if not bindings.get("email_plugin"):
+                if not bound_email or email_disconnected:
                     bindings["email_plugin"] = native_email_provider
                     env_updates["NULLION_PROVIDER_BINDINGS"] = ",".join(
                         f"{plugin}={provider_name}" for plugin, provider_name in bindings.items()
                     )
                     os.environ["NULLION_PROVIDER_BINDINGS"] = env_updates["NULLION_PROVIDER_BINDINGS"]
+            elif email_disconnected:
+                # Without this, the removed account's tools would keep a connector's email tools away.
+                bindings.pop("email_plugin")
+                env_updates["NULLION_PROVIDER_BINDINGS"] = ",".join(
+                    f"{plugin}={provider_name}" for plugin, provider_name in bindings.items())
+                env_updates["NULLION_ENABLED_PLUGINS"] = ",".join(
+                    item for raw in os.environ.get("NULLION_ENABLED_PLUGINS", "").split(",")
+                    if (item := raw.strip()) and item != "email_plugin")
             if env_updates:
                 env_path = _find_env_path()
                 _write_env_updates(env_path, env_updates)
@@ -27331,6 +27178,9 @@ def create_app(runtime, orchestrator, registry):
             save_connection_registry(body)
             _clear_web_stable_context_cache(reason="connection settings save")
             connection_registry = load_connection_registry()
+            if email_disconnected:
+                for tool_name in ("email_search", "email_read", "email_send"):
+                    registry.unregister(tool_name)
             if has_connector_connection:
                 try:
                     from nullion.tools import register_connector_plugin
@@ -27993,6 +27843,7 @@ def create_app(runtime, orchestrator, registry):
                     active_turn_followup_evidence=has_structured_turn_relationship_evidence(
                         user_text, attachments=attachments,
                     ),
+                    attachments=attachments,
                 )
                 progress_key = (conv_id, payload['turn_id'])
                 with http_progress_lock:
@@ -28022,7 +27873,7 @@ def create_app(runtime, orchestrator, registry):
             from nullion.request_progress import RequestProgressDelivery
             progress_delivery = RequestProgressDelivery(loop=loop, send=publish_http_progress,
                 edit=edit_http_progress, remove=retain_http_progress, delay=0, interval=.5,
-                can_publish=registration.publication_gate.can_publish if registration is not None else None)
+                publication_gate=registration.publication_gate if registration is not None else None)
 
             def http_activity(event):
                 progress_delivery.emit(event)
@@ -28057,7 +27908,8 @@ def create_app(runtime, orchestrator, registry):
                     return JSONResponse({"type": "message", "text": "Usage: /planner <message>"})
                 result = await loop.run_in_executor(None, lambda: _shared_platform_chat_turn(allow_mini_agents=True))
                 if registration is not None and await registration.is_superseded():
-                    return JSONResponse({"type": "message", "text": "", "superseded": True, "artifacts": []})
+                    return JSONResponse({"type": "message", "text": registration.publication_gate.stopped_status,
+                                         "superseded": True, "artifacts": []})
                 if result.suspended_for_approval:
                     return JSONResponse(_web_approval_required_payload(
                         {"approval_id": result.approval_id or "", "is_web_request": True,
@@ -28069,7 +27921,8 @@ def create_app(runtime, orchestrator, registry):
 
             result = await loop.run_in_executor(None, lambda: _shared_platform_chat_turn(allow_mini_agents=False))
             if registration is not None and await registration.is_superseded():
-                return JSONResponse({"type": "message", "text": "", "superseded": True, "artifacts": []})
+                return JSONResponse({"type": "message", "text": registration.publication_gate.stopped_status,
+                                         "superseded": True, "artifacts": []})
             if result.suspended_for_approval:
                 return JSONResponse(_web_approval_required_payload(
                     {"approval_id": result.approval_id or "", "is_web_request": True,
@@ -28081,7 +27934,8 @@ def create_app(runtime, orchestrator, registry):
         except asyncio.CancelledError:
             if registration is None or not registration.is_cancelled():
                 raise
-            return JSONResponse({"type":"message", "text":"", "superseded":True, "artifacts":[]})
+            return JSONResponse({"type":"message", "text":registration.publication_gate.stopped_status,
+                                 "superseded":True, "artifacts":[]})
         except RuntimeStoreBusy:
             return JSONResponse({"type": "error", "text": "Storage is busy. Please try again."}, status_code=503)
         except Exception as exc:
@@ -28140,6 +27994,7 @@ def create_app(runtime, orchestrator, registry):
                         async with send_lock:
                             await websocket.send_text(json.dumps({
                                 "type": "done", "turn_id": turn_id, "superseded": True, "artifacts": [],
+                                "text": registration.publication_gate.stopped_status,
                             }))
                     return
             async with send_lock:
@@ -28278,7 +28133,7 @@ def create_app(runtime, orchestrator, registry):
             # views immediately rather than delaying a new native message.
             progress_delivery = RequestProgressDelivery(loop=loop, send=publish_web_progress,
                 edit=edit_web_progress, remove=retain_web_progress, delay=0, interval=.5,
-                can_publish=registration.publication_gate.can_publish if registration is not None else None)
+                publication_gate=registration.publication_gate if registration is not None else None)
 
             def emit_activity_event(event: dict[str, str]) -> None:
                 if event.get('status_kind') == 'request_progress':
@@ -28617,6 +28472,7 @@ def create_app(runtime, orchestrator, registry):
                             str(current_payload.get("text") or ""),
                             attachments=current_payload.get("attachments"),
                         ),
+                        attachments=current_payload.get("attachments"),
                     )
                     turn_registrations[registration.turn_id] = registration
                     try:
@@ -28964,6 +28820,10 @@ def _is_new_command(text: str) -> bool:
 
 def _record_web_conversation_reset(runtime, conversation_id: str, *, history_retained: bool = False) -> None:
     reset_conversation_session(runtime, conversation_id, history_retained=history_retained, checkpoint=False)
+    if not history_retained:
+        from nullion.history_index import forget_history_indexes
+
+        forget_history_indexes()  # Its rows come from the store that just let go of this chat.
     checkpoint_events = getattr(runtime, "checkpoint_conversation_events", None)
     if callable(checkpoint_events):
         try:
@@ -29532,29 +29392,23 @@ def _dashboard_active_cron_delivery_max_age_seconds() -> int:
 
 
 def _active_cron_delivery_tasks(store, *, now: datetime | None = None) -> list[dict[str, object]]:
-    list_events = getattr(store, "list_events", None)
-    if not callable(list_events):
-        return []
-    try:
-        events = list(list_events() or [])
-    except Exception:
-        return []
-    if not events:
-        return []
+    from nullion.saved_history import saved_events
 
+    if not callable(getattr(store, "list_events", None)):
+        return []
     observed_at = now or datetime.now(UTC)
     if observed_at.tzinfo is None:
         observed_at = observed_at.replace(tzinfo=UTC)
     cutoff = observed_at - timedelta(seconds=_dashboard_active_cron_delivery_max_age_seconds())
+    try:
+        events = saved_events(store, "cron.delivery.", prefix=True, since=cutoff)
+    except Exception:
+        return []
 
     latest_by_cron: dict[str, tuple[str, datetime | None, dict[str, object]]] = {}
     for event in reversed(events):
-        event_type = str(getattr(event, "event_type", "") or "").strip()
-        if not event_type.startswith("cron.delivery."):
-            continue
+        event_type = event.event_type
         created_at = _coerce_utc_datetime(getattr(event, "created_at", None))
-        if created_at is not None and created_at < cutoff:
-            break
         payload = getattr(event, "payload", None)
         if not isinstance(payload, dict):
             continue
@@ -30352,7 +30206,9 @@ def _compact_web_tool_output_for_context(
                 "sample_files": sample_files[:50],
                 "sample_files_truncated": {"shown": 50, "total": len(sample_files)},
             }
-    from nullion.source_observation_contract import compact_source_observations
+    from nullion.source_observation_contract import compact_source_observations, visit_pages_for_history
+    if (visit_pages := visit_pages_for_history(redacted)) is not None:
+        return visit_pages
     source_output = compact_source_observations(redacted, max_chars=_MAX_STORED_TOOL_OUTPUT_CHARS)
     if source_output is not None:
         return source_output
@@ -30629,6 +30485,9 @@ def _remember_web_chat_turn(
             parent_turn_id=turn.parent_turn_id if turn else None,
         )
     store.add_conversation_event(event)
+    from nullion.source_context_projection import keep_whole_pages
+
+    keep_whole_pages(conversation_id, conversation_turn_id, tool_results, compact_tool_results)
     try:
         from nullion.chat_store import get_chat_store
 
@@ -30818,7 +30677,6 @@ def _smart_cleanup_enabled() -> bool:
 
 
 ActivityCallback = Callable[[dict[str, str]], None]
-EarlyReplyCallback = Callable[[dict[str, object]], bool]
 
 
 def _try_dispatch_web_mini_agents(
@@ -31909,7 +31767,8 @@ def _cli_impl() -> None:
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload (dev mode)")
     args = parser.parse_args()
 
-    _load_env(args.env_file)
+    # A locked Keychain can hold the secrets back. They follow once their key is read.
+    _load_env(args.env_file, secrets=False)
     if args.checkpoint:
         checkpoint_path = Path(args.checkpoint).expanduser()
         os.environ["NULLION_CHECKPOINT_PATH"] = str(checkpoint_path)
@@ -31923,10 +31782,74 @@ def _cli_impl() -> None:
     )
 
 
-def _run_web_server(args) -> None:
+@contextmanager
+def _waiting_page(host: str, port: int, reason: Callable[[], str]):
+    """Tell the person in the browser what Nullion waits for. No other part of Nullion runs yet."""
+    from html import escape
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from nullion.updater import _current_commit
+
+    # An update and the restart button ask these two whether the new process came up. It did.
+    answers = {"/api/health": {"status": "waiting", "pid": os.getpid(), "started_at": _SERVER_STARTED_AT},
+               "/api/version": {"current": _current_commit()}}
+    refusal = {"status": "waiting", "ok": False}
+    elsewhere = "The key of the saved data can't be read. Open Nullion on the computer it runs on to see why."
+    page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+            "<meta http-equiv=refresh content=10><title>Nullion is waiting</title>"
+            f"<body style='font:16px system-ui;margin:4em auto;max-width:34em;padding:0 1em'><h1>Nullion is waiting</h1>"
+            "<p>%s</p><p>Nullion tries again every 30 seconds and continues by itself.</p>")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.partition("?")[0]
+            api = path.startswith("/api/")
+            # The reason names files, so only this computer gets it.
+            here = _is_local_host(self.client_address[0]) and _host_header_is_local(self.headers)
+            answer = answers.get(path) if here and self.command == "GET" else None
+            why = reason() if here else elsewhere
+            if path == "/api/version" and answer:
+                body = json.dumps(answer).encode()
+            elif api:
+                body = json.dumps({**(answer or refusal), "error": why}).encode()
+            else:
+                body = page.replace("%s", escape(why)).encode()
+            self.send_response(200 if answer else 503)
+            self.send_header("Content-Type", "application/json" if api else "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Retry-After", "30")
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+        def log_message(self, *_args):
+            pass
 
     try:
-        runtime, orchestrator, registry = _build_runtime()
+        server = ThreadingHTTPServer((host, port), Handler)
+    except OSError:
+        logger.warning("The waiting page could not be shown on %s:%s.", host, port)
+        yield
+        return
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _run_web_server(args) -> None:
+
+    wait_for_saved_keys(lambda reason: _waiting_page(args.host, args.port, reason))
+
+    def start():
+        _load_env(args.env_file)
+        return _build_runtime()
+
+    try:
+        runtime, orchestrator, registry = start_when_keys_open(
+            start, while_waiting=lambda reason: _waiting_page(args.host, args.port, lambda: reason))
     except Exception as exc:
         print(f"\n  ✗  Could not start Nullion: {exc}", file=sys.stderr)
         print("  →  Check the Nullion logs for startup details.", file=sys.stderr)
@@ -31959,16 +31882,10 @@ def _run_web_server(args) -> None:
 
 # ── Bootstrap (shared with cli.py) ────────────────────────────────────────────
 
-def _load_env(env_file: str | None) -> None:
+def _load_env(env_file: str | None, *, secrets: bool = True) -> None:
     from nullion.config import load_default_env_file_into_environ
 
-    load_default_env_file_into_environ(env_file)
-
-
-def _parse_env_file(path: Path) -> None:
-    from nullion.config import load_env_file_into_environ
-
-    load_env_file_into_environ(path)
+    load_default_env_file_into_environ(env_file, secrets=secrets)
 
 
 def _resolve_browser_backend() -> str | None:
@@ -32284,6 +32201,8 @@ def _read_credentials_json() -> dict:
             return load_stored_credentials() or {}
         finally:
             auth_module.CREDENTIALS_PATH = original_path
+    except KeyStorageError:
+        raise  # "None saved" would let the next save replace them.
     except Exception:
         return {}
 

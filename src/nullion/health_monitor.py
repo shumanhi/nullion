@@ -23,6 +23,7 @@ from nullion.health_probes import (
 logger = logging.getLogger(__name__)
 
 PROBE_INTERVAL_SECONDS = 30
+_CLEAN_UP_INTERVAL_SECONDS = 60 * 60
 _ESCALATION_THRESHOLD = 2   # consecutive failures before creating a doctor action
 _DEFAULT_TERMINAL_AUTH_BACKOFF_SECONDS = 15 * 60
 _DEFAULT_TERMINAL_QUOTA_BACKOFF_SECONDS = 15 * 60
@@ -31,9 +32,10 @@ _DEFAULT_TERMINAL_QUOTA_BACKOFF_SECONDS = 15 * 60
 class HealthMonitor:
     """Manages background service probes and escalates failures to doctor actions."""
 
-    def __init__(self, *, runtime, settings=None) -> None:
+    def __init__(self, *, runtime, settings=None, announce: Callable[[], object] | None = None) -> None:
         self._runtime = runtime
         self._settings = settings
+        self._announce = announce
         self._task: asyncio.Task | None = None
         self._probes: list[ProbeFunc] = []
         self._model_source: Callable[[], object | None] | None = None
@@ -42,6 +44,7 @@ class HealthMonitor:
         self._failure_counts: dict[str, int] = {}
         self._pending_recovery: set[str] = set()
         self._probe_paused_until: dict[str, float] = {}
+        self._next_clean_up = 0.0
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -142,6 +145,24 @@ class HealthMonitor:
             if result is not None:
                 self._handle_result(result)
         await self._check_model()
+        await self._clean_up()
+        if self._announce is not None:
+            try:
+                await loop.run_in_executor(None, self._announce)
+            except Exception:
+                logger.warning("Health monitor: could not send Doctor notices", exc_info=True)
+
+    async def _clean_up(self) -> None:
+        """Remove ended requests and close expired cards. That is only noted in the log, nobody gets a message."""
+        from nullion.approval_resume import clean_up_requests
+
+        if time.monotonic() < self._next_clean_up:
+            return
+        self._next_clean_up = time.monotonic() + _CLEAN_UP_INTERVAL_SECONDS
+        try:
+            await asyncio.to_thread(clean_up_requests, self._runtime)
+        except Exception:
+            logger.warning("Health monitor: ended requests were not cleaned up", exc_info=True)
 
     def _handle_result(self, result: ProbeResult) -> None:
         _compiled_health_result_graph().invoke({"monitor": self, "result": result})

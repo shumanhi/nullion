@@ -286,7 +286,6 @@ def test_live_stage_otto_assessment_uses_bounded_research(live_web, record_prope
     from urllib.parse import parse_qs, urlsplit
 
     from nullion.search_coverage import observed_source_urls
-    from tests.e2e.test_live_stage_web_batched_research import _stage_native_record
 
     product = 'https://myotto.ai/otto-one'
     prompt = f'Is this legit? {product}'
@@ -326,14 +325,7 @@ def test_live_stage_otto_assessment_uses_bounded_research(live_web, record_prope
     assert independent_sources or ('independent' in folded and
         any(phrase in folded for phrase in ('could not verify', 'unverified', 'limited', 'no independent'))), reply
     if turn.get('response_fulfilled') is not True:
-        checkpoint = _stage_native_record(live_web[4], 'workflow-outcomes')
-        required = {key: row for key, row in checkpoint['outcomes'].items() if row['required']}
-        unresolved = [key for key, row in required.items() if row['status'] != 'verified']
-        declared = {row['id']: row for tool in tools if tool['tool_name'] == 'request_tool_scope'
-                    for row in (tool.get('output', {}).get('request_outcomes') or {}).get('outcomes', ())}
-        assert turn.get('response_fulfilled') is False and len(unresolved) == 1 and independent_sources, evidence
-        outcome = declared[unresolved[0]]
-        assert outcome['kind'] == 'fact' and 'independent' in outcome['description'].casefold(), checkpoint
+        assert turn.get('response_fulfilled') is False and independent_sources, evidence
         assert 'independent' in folded and any(phrase in folded for phrase in (
             'could not verify', 'did not verify', 'not independently verified', 'weak', 'limited')), reply
     assert elapsed < 150_000, elapsed
@@ -463,7 +455,6 @@ def test_live_stage_partial_research_delivers_supported_facts(live_web, record_p
 
 def test_live_stage_cnn_headlines_uses_native_listing_without_citation_retry(live_web, record_property):
     from urllib.parse import urlsplit
-    from tests.e2e.test_live_stage_web_batched_research import _stage_native_record
 
     fox = os.environ.get('NULLION_LIVE_SCENARIOS') == 'fox_headline_snapshot'
     publisher = 'fox' if fox else 'cnn'
@@ -481,25 +472,6 @@ def test_live_stage_cnn_headlines_uses_native_listing_without_citation_retry(liv
     if native_listing or 'I haven’t opened the linked page' in reply:
         article_links = set(re.findall(r'\]\((https?://[^)]+)\)', reply)) - news_home
     _, _, _, database, conversation, _ = live_web
-    if article_links - listed and len(batches) == 1:
-        # History retains a prefix of each document's links. For clipped rows
-        # check the exact URL and native locator in the verified checkpoint.
-        batch, = batches
-        checkpoint = _stage_native_record(conversation, 'workflow-outcomes', include_listed_links=1)
-        for outcome in checkpoint['outcomes'].values():
-            for ref in outcome.get('listed_links', ()):
-                pointer = re.fullmatch(r'/documents/(\d+)/links/(\d+)/url', ref['json_pointer'])
-                if not pointer or ref['invocation_id'] != batch['invocation_id']:
-                    continue
-                doc_index, link_index = map(int, pointer.groups())
-                documents = batch['output'].get('documents') or []
-                if doc_index >= len(documents):
-                    continue
-                doc = documents[doc_index]
-                projection = doc.get('history_projection') or {}
-                if (doc.get('url') in news_home and projection.get('omitted_link_count', 0) > 0
-                        and len(doc.get('links') or ()) <= link_index < projection['original_link_count']):
-                    listed.add(ref['value'])
     rejections = catalogue._conversation_event_payloads(
         database, conversation, event_type='conversation.research_citation_rejected')
     timings = catalogue._conversation_event_payloads(

@@ -459,23 +459,51 @@ def _auth_collect_credentials_node(state: _AuthCredentialWorkflowState) -> dict[
 
 
 def _auth_merge_credentials_node(state: _AuthCredentialWorkflowState) -> dict[str, object]:
-    mode = str(state.get("mode") or "setup")
-    new_creds = dict(state.get("credentials") or {})
-    if mode != "reauth_codex":
-        return {"credentials": new_creds}
     existing = load_stored_credentials() or {}
-    creds = {**existing, **new_creds}
-    keys = creds.get("keys")
-    if not isinstance(keys, dict):
-        keys = {}
-    keys["codex"] = new_creds["api_key"]
-    creds["keys"] = keys
-    models = creds.get("models")
-    if not isinstance(models, dict):
-        models = {}
-    models.setdefault("codex", str(existing.get("model") or new_creds["model"]))
-    creds["models"] = models
+    creds = merge_provider_credentials(
+        existing, dict(state.get("credentials") or {}), activate=state.get("mode") != "reauth_codex")
     return {"credentials": creds, "existing": existing}
+
+
+def merge_provider_credentials(existing: dict[str, Any], new: dict[str, Any], *, activate: bool) -> dict[str, Any]:
+    """Add one provider's credentials and keep every other saved provider and setting.
+
+    Without ``activate``, a renewed sign-in does not replace another provider that is in use.
+    """
+    from nullion.credential_store import chatgpt_account_id
+
+    creds = dict(existing)
+    provider = str(new["provider"])
+    previous = str(existing.get("provider") or "").strip().lower()
+    if previous == "openai" and chatgpt_account_id(existing.get("api_key")):
+        previous = "codex"  # Older installers saved the ChatGPT sign-in this way.
+    maps = {}
+    for name, legacy in (("keys", "api_key"), ("models", "model"), ("base_urls", "base_url")):
+        saved = existing.get(name)
+        maps[name] = saved = dict(saved) if isinstance(saved, dict) else {}
+        # The single fields belong to the provider that was in use.
+        if previous and existing.get(legacy):
+            saved.setdefault(previous, existing[legacy])
+    maps["keys"][provider] = new["api_key"]
+    if activate:
+        maps["models"][provider] = new["model"]
+    else:
+        maps["models"].setdefault(provider, new["model"])
+    if new.get("base_url"):
+        maps["base_urls"][provider] = new["base_url"]
+    elif activate:
+        maps["base_urls"].pop(provider, None)
+    creds.update({name: value for name, value in maps.items() if value})
+    if new.get("refresh_token"):
+        creds["refresh_token"] = new["refresh_token"]
+    if activate or previous in {"", provider}:
+        creds.update(provider=provider, api_key=new["api_key"],
+                     model=str(maps["models"][provider]).split(",", 1)[0].strip())
+        if new.get("base_url"):
+            creds["base_url"] = new["base_url"]
+        else:
+            creds.pop("base_url", None)
+    return creds
 
 
 def _auth_save_credentials_node(state: _AuthCredentialWorkflowState) -> dict[str, object]:
@@ -505,6 +533,48 @@ def save_credentials_for_provider(provider: dict[str, Any]) -> Path:
     return final_state.get("saved_path") or _credentials_path().with_name("runtime.db")
 
 
+def _keep_provider_from_env_file() -> None:
+    """Save the provider that the settings file names under its own name, before another one replaces it there."""
+    from nullion.admin_settings import env_path
+    from nullion.config import load_env_file_into_environ
+    from nullion.live_model import keep_active_key
+
+    path = env_path()
+    if not path.exists():
+        return
+    values = load_env_file_into_environ(path, override=True)
+    provider = str(values.get("NULLION_MODEL_PROVIDER") or "").strip().lower()
+    if not provider:
+        return
+    creds = load_stored_credentials() or {}
+    keep_active_key(creds)
+    for name, value in (("models", values.get("NULLION_MODEL")),
+                        ("base_urls", values.get("NULLION_OPENAI_BASE_URL") or values.get("OPENAI_BASE_URL"))):
+        if value:
+            saved = creds.get(name)
+            creds[name] = {provider: value, **(saved if isinstance(saved, dict) else {})}
+    _save(creds)
+
+
+def _use_saved_provider_in_env_file() -> None:
+    """The settings file wins over the saved credentials, so it must name the same provider."""
+    from nullion.admin_settings import env_path, write_env_updates
+    from nullion.config import read_env_file_values
+    from nullion.live_model import key_variables
+
+    path = env_path()
+    if not path.exists() or not read_env_file_values(path).get("NULLION_MODEL_PROVIDER"):
+        return
+    creds = load_stored_credentials() or {}
+    provider = str(creds["provider"])
+    key = creds.get("api_key")
+    write_env_updates(path, {
+        "NULLION_MODEL_PROVIDER": provider, "NULLION_MODEL": str(creds["model"]),
+        "NULLION_OPENAI_BASE_URL": str(creds.get("base_url") or ""), "OPENAI_BASE_URL": "",
+        **key_variables(provider, None if key == "none" else key, switched=True),
+    })
+
+
 def reauthenticate_codex_oauth() -> Path:
     final_state = _compiled_auth_credential_workflow_graph().invoke(
         {"mode": "reauth_codex", "provider": {"id": "codex", "kind": "oauth"}},
@@ -522,7 +592,7 @@ def load_stored_credentials() -> dict[str, Any] | None:
     if not credentials_path.exists():
         from nullion.runtime_config import _load_credentials
 
-        return _load_credentials(credentials_path) or None
+        return _load_credentials(credentials_path, strict=True) or None
     # Existing installations prefer the encrypted row to an older JSON export.
     stored = load_encrypted_credentials(db_path=credentials_path.with_name("runtime.db"))
     if stored:
@@ -531,6 +601,18 @@ def load_stored_credentials() -> dict[str, Any] | None:
 
 
 # ── CLI entry point ────────────────────────────────────────────────────────────
+
+def _check_key_before_sign_in() -> None:
+    """A sign-in in the browser is lost when it can't be saved afterwards."""
+    from nullion.credential_store import _cipher_for
+    from nullion.secure_storage import KeyStorageError
+
+    try:
+        _cipher_for(_credentials_path().with_name("runtime.db"))
+    except KeyStorageError as exc:
+        print(f"  {exc}\n  You are not signed in yet. Run this again afterwards.", file=sys.stderr)
+        sys.exit(1)
+
 
 def cli(argv: list[str] | None = None) -> None:
     return run_user_facing_entrypoint(lambda: _cli_impl(argv))
@@ -555,8 +637,11 @@ def _cli_impl(argv: list[str] | None = None) -> None:
             creds = codex_oauth_credentials()
         print(creds["api_key"])
         return
+    _check_key_before_sign_in()
     if args.write_codex_access_token:
         creds = codex_oauth_credentials()
+        # The access token alone stops working within days. The saved sign-in renews itself.
+        _save(merge_provider_credentials(load_stored_credentials() or {}, creds, activate=True))
         token_path = Path(args.write_codex_access_token)
         token_path.write_text(str(creds["api_key"]), encoding="utf-8")
         token_path.chmod(0o600)
@@ -575,13 +660,14 @@ def _cli_impl(argv: list[str] | None = None) -> None:
     try:
         _banner()
         chosen = _pick_provider()
+        _keep_provider_from_env_file()
         saved_path = save_credentials_for_provider(chosen)
+        _use_saved_provider_in_env_file()
         print()
         print(f"  Saved to {saved_path}")
         print()
-        print("  Restart the bot:")
-        print("    pkill -f nullion-telegram")
-        print("    nullion-telegram --checkpoint runtime.db --env-file .env >> /private/tmp/nullion.log 2>&1 &")
+        print("  Restart Nullion to use it:")
+        print("    nullion restart")
         print()
     except KeyboardInterrupt:
         print()

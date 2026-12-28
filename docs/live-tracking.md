@@ -49,7 +49,10 @@ There is no dedicated `/track` or `/live` slash command. The agent tools are
   saved one-shot trackers keep that policy until explicitly amended.
 - No-match checks stay silent. By default, expiry sends one closure notice;
   `notify_on_expiry=false` suppresses that notice.
-- Three consecutive failed or inconclusive checks pause the tracker and send
+- If the source can be read but doesn't clearly say whether your condition is met,
+  tracking goes on. After three such checks in a row, Nullion checks less often, at
+  least five minutes apart, and tells you once.
+- Three consecutive failed checks pause the tracker and send
   one attention notice including the specific recorded cause, how to fix it,
   and the original deadline. A successful no-match check stays silent and resets
   the failure streak. The first two unsuccessful checks retry with backoff.
@@ -198,7 +201,7 @@ reasoning settings use a separate low-effort evaluation profile; models without
 explicit reasoning settings keep their normal request format. This does not change chat reasoning settings or require another
 provider. Polls never overlap for the same tracker; its next interval begins
 when the current check finishes. Truncated or timed-out evaluations count as
-unknown, never as a successful no-match. Three consecutive unsuccessful checks
+unknown, never as a successful no-match. Three such checks in a row
 still pause tracking and send one cause-and-repair notice. Evaluation timing
 and token-budget diagnostics are retained with the latest tracker evaluation.
 
@@ -326,8 +329,9 @@ preflight does not replace account consent or grant approval.
 
 Each poll continues to use its stored observation steps, job-owned browser
 session, condition evaluator and bounded repair budget. It does not restart the
-chat agent or perform the general request review on every poll. Unknown checks
-still count toward the three-failure pause and cause-and-repair alert.
+chat agent or perform the general request review on every poll. Failed checks
+still count toward the three-failure pause and cause-and-repair alert. A source that
+can be read but leaves the condition open doesn't pause the tracker.
 
 ## Presentation and condition amendments
 

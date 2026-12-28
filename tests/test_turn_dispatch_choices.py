@@ -500,3 +500,143 @@ def test_old_cards_close_only_when_the_change_has_a_card_or_a_result(case, close
         tool_results=[ToolResult("1", "email_send", status, {})] if status else [],
         succeeded=case != "stopped", fulfilled=False if case == "not_verified" else True)
     assert found == ([card.approval_id] if closed else [])
+
+
+PHOTO = [{"name": "photo.jpg", "path": "/tmp/photo.jpg", "media_type": "image/jpeg"}]
+
+
+def relationship(**fields):
+    """A model that always gives this decision and keeps what it was asked."""
+    class Model:
+        seen = []
+
+        def create(self, **kwargs):
+            self.seen.append(json.loads(kwargs["messages"][0]["content"][0]["text"]))
+            return {"content": [{"type": "text", "text": json.dumps({"confidence": .9, **fields})}]}
+    return Model()
+
+
+def received(store, identity, message_id=None, branch=None):
+    store.add_conversation_event({"event_type": "conversation.message_received", "conversation_id": "chat:1",
+        "turn_id": identity, "message_id": message_id, "branch_id": branch or identity})
+
+
+@pytest.mark.parametrize("message", ["can they be mixed?", "¿se pueden mezclar?", "混ぜてもいい？"])
+def test_an_unclear_message_after_a_photo_without_words_belongs_to_the_photo(message):
+    store, model = RuntimeStore(), relationship(relationship="ambiguous", effect="continue")
+    add_target(store, "older", "Rucksack")
+
+    async def replay():
+        tracker = AsyncTurnDispatchTracker()
+        reading = asyncio.create_task(asyncio.sleep(60))
+        photo = await tracker.register("chat:1", "file", turn_id="photo", runtime_store=store,
+            attachments=PHOTO, sent_without_words=True, task=reading)
+        asked = await tracker.register("chat:1", message, turn_id="asked", model_client=model, runtime_store=store)
+        assert asked.decision.dependency_turn_ids == ("photo",)
+        assert asked.decision.disposition is ConversationTurnDisposition.REVISE
+        assert dispatch_choice_question(asked.decision) is None
+        assert photo.publication_gate.revoked
+        # The next message can see that the running question works on the same photo.
+        await tracker.register("chat:1", message, turn_id="more", model_client=model, runtime_store=store)
+        shown = {row["user_request"]: row.get("attachments") for row in model.seen[-1]["active_requests"]}
+        assert shown[message] == ["photo.jpg"]
+        reading.cancel()
+        for turn in ("photo", "asked", "more"):
+            await tracker.finish("chat:1", turn)
+        assert not tracker._files_by_conversation
+    asyncio.run(replay())
+
+
+def test_a_request_of_its_own_leaves_the_photo_alone():
+    async def replay():
+        tracker = AsyncTurnDispatchTracker()
+        photo = await tracker.register("chat:1", "file", turn_id="photo", attachments=PHOTO, sent_without_words=True)
+        other = await tracker.register("chat:1", "天気は？", turn_id="other", model_client=relationship(relationship="separate"))
+        assert not other.decision.dependency_turn_ids and not photo.publication_gate.revoked
+    asyncio.run(replay())
+
+
+@pytest.mark.parametrize("unclear", [
+    {"effect": "continue", "plausible_target_indexes": [1]},  # Only the older request fits.
+    {"effect": "interrupt"},  # A stop must never turn into a change of the photo request.
+])
+def test_the_photo_is_not_touched_by_an_unclear_message_about_something_else(unclear):
+    store = RuntimeStore()
+    add_target(store, "older", "Rucksack")
+
+    async def replay():
+        tracker = AsyncTurnDispatchTracker()
+        reading = asyncio.create_task(asyncio.sleep(60))
+        photo = await tracker.register("chat:1", "file", turn_id="photo", runtime_store=store,
+            attachments=PHOTO, sent_without_words=True, task=reading)
+        asked = await tracker.register("chat:1", "eso no", turn_id="asked", runtime_store=store,
+            model_client=relationship(relationship="ambiguous", **unclear))
+        assert dispatch_choice_question(asked.decision) and not photo.publication_gate.revoked
+        reading.cancel()
+    asyncio.run(replay())
+
+
+@pytest.mark.parametrize("answer, running, target, reason", [
+    ({"relationship": "follow_up", "effect": "continue", "target_index": 1, "target_is_explicit": True}, False, "a",
+     "model_structured_follow_up"),
+    # Still unclear: the newest running request that fits gets it, as a new result that changes nothing.
+    ({"relationship": "ambiguous", "effect": "revise"}, True, "b", "asked_only_once"),
+    # With nothing running it may have nothing to do with the question. It is a message like any other.
+    ({"relationship": "ambiguous", "effect": "revise"}, False, None, "no_active_turn"),
+])
+def test_which_request_is_asked_only_once(answer, running, target, reason):
+    store = RuntimeStore()
+    add_target(store, "a", "Source inspection"); add_target(store, "b", "Invitation")
+    pending(store); received(store, "question")
+
+    async def replay():
+        model, tracker = relationship(**answer), AsyncTurnDispatchTracker()
+        if running:
+            await tracker.register("chat:1", "Invitation", turn_id="b")
+        registration = await tracker.register("chat:1", "la primera", turn_id="answer",
+            model_client=model, runtime_store=store)
+        decision = registration.decision
+        assert model.seen[0]["open_question"]["original_message"] == "修正して"
+        assert (decision.dependency_turn_ids, decision.reason) == ((target,) if target else (), reason)
+        assert dispatch_choice_question(decision) is None
+        if target is None:
+            assert decision.resolved_message is None
+            return
+        assert decision.resolved_message == "修正して\nla primera"
+        assert selected_dispatch_choice(store, "chat:1", "1") is None, "The answered question must be closed"
+    asyncio.run(replay())
+
+
+def test_an_unclear_wish_to_stop_is_asked_about_again():
+    store = RuntimeStore()
+    add_target(store, "a", "Source inspection"); add_target(store, "b", "Invitation")
+    pending(store); received(store, "question")
+
+    async def replay():
+        registration = await AsyncTurnDispatchTracker().register("chat:1", "para eso", turn_id="answer",
+            model_client=relationship(relationship="ambiguous", effect="interrupt"), runtime_store=store)
+        assert dispatch_choice_question(registration.decision)
+    asyncio.run(replay())
+
+
+@pytest.mark.parametrize("continued, disposition", [
+    (False, ConversationTurnDisposition.REVISE),
+    (True, ConversationTurnDisposition.BACKGROUND_FOLLOW_UP),  # The later messages in it stay as they are.
+])
+def test_an_edited_message_is_a_new_version_of_its_own_request(continued, disposition):
+    from nullion.turn_dispatch_choices import request_of_message
+
+    store = RuntimeStore()
+    add_target(store, "first", "can i mix ant"); add_target(store, "later", "Rucksack")
+    received(store, "first", "message:7"); received(store, "later", "message:8")
+    assert request_of_message(store, "chat:1", "message:7").turn_id == "first"
+    assert request_of_message(store, "chat:1", "message:9") is None
+    if continued:
+        received(store, "second", "message:10", branch="first"); received(store, "third", "message:11", branch="first")
+
+    async def replay():
+        registration = await AsyncTurnDispatchTracker().register("chat:1", "can i mix any", turn_id="edit",
+            model_client=object(), runtime_store=store, edited_turn_id="first")
+        assert registration.decision.dependency_turn_ids == ("first",)
+        assert registration.decision.disposition is disposition
+    asyncio.run(replay())

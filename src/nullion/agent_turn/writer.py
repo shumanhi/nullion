@@ -10,8 +10,9 @@ import re
 from dataclasses import replace
 from typing import Mapping
 
-from nullion.agent_turn.artifacts import _turn_has_artifact_delivery_contract
+from nullion.agent_turn.artifacts import _job_report_form, _turn_has_artifact_delivery_contract
 from nullion.agent_turn.context import _untrusted_inventory
+from nullion import notebook
 from nullion.agent_turn.completion import (
     _complete_agent_turn,
     _finish_itemized_research,
@@ -23,7 +24,6 @@ from nullion.agent_turn.destinations import (
     _public_destination_candidates,
     _current_completed_receipts,
     _explicit_read_targets,
-    _fresh_public_link_research,
     _new_gap_destinations,
     _public_research_scope,
     _publication_receipts,
@@ -40,6 +40,7 @@ from nullion.agent_turn.discovery import (
     _preferred_link,
 )
 from nullion.agent_turn.policy import (
+    tool_request_brought_nothing,
     _completion_review_original_request,
     _public_read_request,
     _required_tool_names_from_turn_scope,
@@ -199,14 +200,21 @@ def _plan_writer(prepared: _PreparedModel):
     partial_companion = any(partial_mail_read(row) for row in companions) and any(
         row["required"] and row.get("itemized") for row in turn.checkpoint.outcomes.values()
     )
+    from nullion.nothing_new import is_offered, require_goals
+
+    account_reads = can_compose and research_has_account_reads(turn.results, turn.budget.source_completed, turn.registry)
     writer.tool = (
         research_answer_definition(
             turn.checkpoint,
-            account_reads=research_has_account_reads(turn.results, turn.budget.source_completed, turn.registry),
+            account_reads=account_reads,
+            job_report=_job_report_form(turn),
+            nothing_new=is_offered(turn.registry),
         )
         if can_compose and (partial_companion or any(turn.budget.source_completed(row) for row in turn.results))
         else None
     )
+    if is_offered(turn.registry) and not account_reads:
+        writer.tool = require_goals(writer.tool, turn.checkpoint.outcomes if turn.checkpoint is not None else {})
     if (
         writer.tool is not None
         and prompt.deferred_observation
@@ -283,7 +291,9 @@ def _plan_writer(prepared: _PreparedModel):
         or writer.fresh_links
         or (
             writer.tool is not None
-            and _fresh_public_link_research(turn.results, turn.checkpoint.outcomes, allow_fact_only=True)
+            # A follow-up from the pages of the answer before is written the same way as a new question.
+            and (_public_research_scope(source.scope, turn.checkpoint.outcomes, allow_fact_only=True)
+                 or _pages_beside_a_forecast(source.scope, turn.checkpoint.outcomes, turn.results))
         )
     )
     writer.items = (
@@ -375,6 +385,45 @@ def _plan_writer(prepared: _PreparedModel):
         and not _state_is_scheduled_task_run(turn.state)
         and not _turn_has_artifact_delivery_contract(turn.state)
     )
+
+
+def answer_stands_alone(turn, writer):
+    """Whether the written answer is the whole result, so it can wait for one more page. A job, a file or an action can't."""
+    return not (writer.sections or writer.required_action or _state_is_scheduled_task_run(turn.state)
+                or _turn_has_artifact_delivery_contract(turn.state) or _agent_turn_was_cancelled(turn.state))
+
+
+def answer_from_whole_pages(turn, scope):
+    """Turn a list of single items into an ordinary question, so that the writer gets the whole pages. Returns whether it did.
+
+    A list proves every detail of every item by itself. That fits events or shops, not the columns of a timetable."""
+    from nullion.workflow_recovery import without_item_lists
+
+    if (turn.checkpoint is None or scope.get("evidence_policy") != "fresh"
+            or not set(scope.get("capabilities") or ()) <= {"web", "weather"}
+            or _state_is_scheduled_task_run(turn.state) or _turn_has_artifact_delivery_contract(turn.state)):
+        return False
+    return without_item_lists(turn.checkpoint, _public_read_request(turn.state))
+
+
+def opened_a_wide_table(results):
+    from nullion.wide_tables import has_wide_table
+
+    return any(isinstance(text := document.get("text"), str) and has_wide_table(text)
+               for row in _current_completed_receipts(results) if browser_page_collection(row)
+               for document in row.output.get("documents") or () if isinstance(document, dict))
+
+
+def _pages_beside_a_forecast(scope, outcomes, results):
+    """Whether an answer needs public pages and the weather only. Its writer then gets whole pages and the forecast.
+
+    A forecast that failed is named as missing. It does not keep the rest of the answer back."""
+    from nullion.agent_turn.discovery import forecast_settled
+
+    kinds = {row["kind"] for row in outcomes.values() if row["required"]}
+    return (scope.get("evidence_policy") == "fresh" and set(scope.get("capabilities") or ()) == {"web", "weather"}
+            and "fact" in kinds and kinds <= {"fact", "source_link", "listed_link", "read_coverage"}
+            and forecast_settled(results))
 
 
 def _answered_capture(results):
@@ -469,7 +518,9 @@ def _compact_public_research_messages(
         or turn.scope_correction
         or provider.compact_retry
         or writer.required_action
-        or _source_reference_media_blocks(turn.state)
+        # An answer keeps the photo beside its pages or search results. A step that still reads keeps everything.
+        or _source_reference_media_blocks(turn.state) and not (
+            final_publication and (writer.itemized or writer.prose_pages))
         or turn.state.get("is_request_recovery")
     ):
         indexed.skip = "workflow_requires_full_context"
@@ -585,7 +636,7 @@ def _compact_public_research_messages(
     indexed.exact_source_urls = tuple(exact_source_urls)
     account_fields = []
     forecast_fields = []
-    if writer.itemized and any(row["kind"] == "fact" and not row.get("itemized") for row in outcomes):
+    if (writer.itemized or writer.prose_pages) and any(row["kind"] == "fact" and not row.get("itemized") for row in outcomes):
         from .receipts import daily_forecast_fields
 
         forecast_fields = list(daily_forecast_fields(packet_results))
@@ -760,9 +811,24 @@ def _compact_public_research_messages(
                 {"type": "text", "text": packet_request},
                 {"type": "text", "text": metadata_text},
                 *source_evidence["content"],
+                *_source_reference_media_blocks(turn.state),
             ],
         }
     ]
+
+
+_TOOLS_ANSWERED = (
+    "Your request for tools was answered just now. This step offers everything it brought, and nothing was read since. "
+    "Asking again changes nothing. Answer from these pages, or use an offered tool for what they leave open."
+)
+
+
+def _tools_just_answered(results):
+    """Whether the last step only chose tools. The pages alone don't show it, so the same step would come again and again."""
+    last = results[-1] if results else None
+    return bool(last is not None and last.tool_name == "request_tool_scope" and last.status == "completed" and not last.error
+                and isinstance(last.output, Mapping) and not last.output.get("outcome_validation_error")
+                and not last.output.get("outcome_validation_errors"))
 
 
 def _page_message(
@@ -781,8 +847,10 @@ def _page_message(
 
     turn, writer = prepared.turn, prepared.writer
     indexed = attempt.evidence
+    questions = packet_request, *(row['description'] for row in turn.checkpoint.outcomes.values())
     pages = PageEvidence(packet_results, turn.budget.source_completed, retained=allow_parent_observations,
-                         request=' '.join((packet_request, *(row['description'] for row in turn.checkpoint.outcomes.values()))))
+                         request=' '.join(questions), questions=questions,
+                         zone=((turn.state.get("tool_flow_context") or {}).get("request_time_context") or {}).get("timezone"))
     pages.forecast_references = {field["evidence_ref"]: field["invocation_id"] for field in metadata.get("daily_forecasts", ())}
     pages.account_references = {field["evidence_ref"]: field["invocation_id"] for field in metadata.get("native_account_fields", ())}
     indexed.metrics.update(pages.counts())
@@ -802,6 +870,10 @@ def _page_message(
         {"type": "text", "text": page_text},
         {"type": "text", "text": metadata_text},
         {"type": "text", "text": "Request to answer: " + packet_request},
+        *([{"type": "text", "text": _TOOLS_ANSWERED}] if attempt.phase == "research" and _tools_just_answered(turn.results)
+          and not tool_request_brought_nothing(turn.results) else ()),
+        *([{"type": "text", "text": places}] if (part := turn.state.get("missing_part")) and (places := pages.places_message(part)) else ()),
+        *_source_reference_media_blocks(turn.state),
     ]}]
 
 
@@ -829,13 +901,13 @@ def _index_research_evidence(
         inspection_history,
     )
 
-    if writer.tool is None or phase is None:
-        return
     if getattr(getattr(turn.registry, "turn_tool_scope_decision", None), "tracking_question_deferred", False):
         options["system"] += (
-            "\nPublish only the present findings. The runtime will ask about monitoring after your answer. "
+            "\nWhen you write the answer, give only the present findings. The runtime will ask about monitoring after your answer. "
             "Do not include a question, numbered options, or a proposed schedule in your findings."
         )
+    if writer.tool is None or phase is None:
+        return
     if writer.retained_scope_option and phase == "research" and prompt.retained_scope_repair == "pending":
         return
     inspector_available = any(tool["name"] == INSPECT_TOOL for tool in options["tools"])
@@ -1015,10 +1087,14 @@ def _index_research_evidence(
         ]
     if phase != "research" and (refused := turn.state.get("refused_alert_proof")):
         options["system"] += (
+            "\nYour last answer was plain text. Text closes no goal, so nothing from it can be sent. Submit it with "
+            "present_research_answer now, with an outcome update and its proof for each goal that the pages settle. "
+            "Leave out what they do not show. This is the last submission."
+            if refused.get("in_plain_text") else
             "\nYour last submission was not accepted, because its proof was refused: "
-            + json.dumps(refused, ensure_ascii=False)
+            + json.dumps({key: refused[key] for key in ("outcomes", "reasons")}, ensure_ascii=False)
             + ". Submit present_research_answer once more. Cite each passage by its displayed evidence ID alone, "
-            "without a quote. Leave out what the displayed evidence does not show. This is the last submission."
+            "without a quote. outcome_updates needs an entry for each open goal. Leave out what the displayed evidence does not show. This is the last submission."
         )
     if phase == "final_answer":
         committed_findings = source.published_links or _committed_public_findings(turn, source, turn.checkpoint)
@@ -1061,7 +1137,6 @@ def _retained_research_failure(
     timed_out,
     empty_answer=False,
     exhausted=False,
-    authored_findings=None,
 ):
     turn = prepared.turn
     source = prepared.source
@@ -1096,7 +1171,7 @@ def _retained_research_failure(
         turn.checkpoint,
         turn.results,
         turn.budget.source_completed,
-        authored=(turn.state.get("research_findings") or () if authored_findings is None else authored_findings),
+        noted=True,
         registry=turn.registry,
     )
     retained_publication = source.published_links or _committed_public_findings(turn, source, checkpoint)
@@ -1165,8 +1240,10 @@ def _retained_research_failure(
             **(terminal_state.get("response_presentation") or {}),
             "retained_research_findings": True,
         }
+    if checkpoint:
+        notebook.replace(checkpoint, facts)
     return _complete_agent_turn(
-        {**terminal_state, "research_findings": facts, "research_answer_applied": True},
+        {**terminal_state, "research_answer_applied": True},
         final_text=reply,
         response_fulfilled=False,
         model_timed_out=timed_out,

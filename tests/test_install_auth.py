@@ -39,7 +39,7 @@ def test_installer_initializes_secure_storage_after_editable_install() -> None:
     web_import_pos = install_sh.index("import nullion.web_app")
     playwright_pos = install_sh.index("\ninstall_playwright_runtime\n")
     installed_pos = install_sh.index('print_ok "Nullion installed."')
-    storage_pos = install_sh.index("initialize_key_storage\n\n# ── Step 3")
+    storage_pos = install_sh.index("initialize_key_storage\nlend_env_secrets\n\n# ── Step 3")
 
     assert install_pos < verify_fn_pos < compiled_check_pos < builder_import_pos < web_import_pos
     assert verify_fn_pos < repair_fn_pos < mac_refresh_pos < repair_pos
@@ -111,6 +111,9 @@ def test_codex_access_token_file_flag_keeps_device_code_visible(monkeypatch, tmp
 
     token_path = tmp_path / "token"
     monkeypatch.setattr(auth, "codex_oauth_credentials", fake_oauth_credentials)
+    # The command also saves the sign-in. It must not reach the home folder that other tests share.
+    monkeypatch.setenv("NULLION_CREDENTIALS_DB_PATH", str(tmp_path / "home" / "runtime.db"))
+    monkeypatch.setattr(auth, "CREDENTIALS_PATH", tmp_path / "home" / "credentials.json")
 
     auth._cli_impl(["--write-codex-access-token", str(token_path)])
 
@@ -118,6 +121,7 @@ def test_codex_access_token_file_flag_keeps_device_code_visible(monkeypatch, tmp
     assert "TEST-CODE" in captured.out
     assert token_path.read_text(encoding="utf-8") == "test-access-token"
     assert token_path.stat().st_mode & 0o777 == 0o600
+    assert auth.load_stored_credentials()["refresh_token"] == "test-refresh-token"
 
 
 def test_installer_oauth_shell_flow_keeps_device_code_visible_while_capturing_token(tmp_path) -> None:

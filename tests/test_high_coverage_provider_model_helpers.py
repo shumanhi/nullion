@@ -240,7 +240,7 @@ def test_anthropic_adapter_handles_none_max_tokens() -> None:
     adapter.create(messages=[{"role": "user", "content": "hi"}], tools=[], max_tokens=None)
 
     assert messages_api.kwargs is not None
-    assert messages_api.kwargs["max_tokens"] == 4096
+    assert messages_api.kwargs["max_tokens"] == 8192
     assert messages_api.kwargs["thinking"]["budget_tokens"] == 1024
 
     adapter = model_clients.AnthropicMessagesModelClient(
@@ -826,17 +826,13 @@ def test_codex_oauth_rotation_persists_for_legacy_openai_credentials(monkeypatch
         }
     )
     saved: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        credential_store,
-        "load_encrypted_credentials",
-        lambda: {
-            "provider": "openai",
-            "api_key": old_access,
-            "refresh_token": "consumed-refresh",
-            "keys": {"openai": old_access},
-        },
-    )
-    monkeypatch.setattr(credential_store, "save_encrypted_credentials", lambda creds: saved.append(dict(creds)))
+    stored = {
+        "provider": "openai",
+        "api_key": old_access,
+        "refresh_token": "consumed-refresh",
+        "keys": {"openai": old_access},
+    }
+    monkeypatch.setattr(credential_store, "_merge_encrypted_row", lambda target, merge: saved.append(merge(stored)))
 
     model_clients._persist_codex_oauth_tokens(fresh_access, "rotated-refresh")
 
@@ -856,16 +852,12 @@ def test_codex_oauth_rotation_does_not_replace_platform_openai_key(monkeypatch) 
         }
     )
     saved: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        credential_store,
-        "load_encrypted_credentials",
-        lambda: {
-            "provider": "openai",
-            "api_key": "sk-platform-key",
-            "keys": {"openai": "sk-platform-key"},
-        },
-    )
-    monkeypatch.setattr(credential_store, "save_encrypted_credentials", lambda creds: saved.append(dict(creds)))
+    stored = {
+        "provider": "openai",
+        "api_key": "sk-platform-key",
+        "keys": {"openai": "sk-platform-key"},
+    }
+    monkeypatch.setattr(credential_store, "_merge_encrypted_row", lambda target, merge: saved.append(merge(stored)))
 
     model_clients._persist_codex_oauth_tokens(fresh_access, "rotated-refresh")
 

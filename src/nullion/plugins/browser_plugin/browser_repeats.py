@@ -8,7 +8,7 @@ difference, such as another date or price, keeps both.
 """
 from __future__ import annotations
 
-from nullion.captured_rows import row_of, same_row
+from nullion.captured_rows import CARD, LIST_ROW, TABLE_ROW, row_of, same_row
 
 # What changes when a page is read again, although nothing about the page did.
 _UNSTABLE = {"node_ref", "id"}
@@ -65,6 +65,112 @@ def _chosen(page, start):
         if place is None or place[0] < start and not any(at <= place[0] and place[1] <= end for at, end in pagers):
             chosen.append({key: control.get(key) for key in ("tag", "label", "text", "value", "selected", "checked")})
     return chosen
+
+
+def _switched_on(control):
+    """Whether this is a choice that is on, or a menu with a value. A typed text says nothing about the results yet."""
+    if control.get("disabled"):
+        return False
+    return control.get("checked") in (True, "true") or control.get("selected") in (True, "true") \
+        or control.get("tag") == "SELECT" and bool(str(control.get("value") or "").strip())
+
+
+def _control_name(control):
+    """How a control is known again in another view: by its id or name, or else by its words."""
+    words = " ".join(str(control.get("label") or control.get("text") or "").split())
+    return control.get("tag"), control.get("role"), control.get("id") or control.get("name") or words
+
+
+def _same_control(page, control):
+    """The places in the page's controls of the one that ``control`` shows."""
+    return [index for index, row in enumerate(page.get("controls") or ()) if _control_name(row) == _control_name(control)]
+
+
+def _main_list(page):
+    """The rows of the longest list with several lines in each row, or None."""
+    lists = {}
+    for mark in page.get("marks") or ():
+        if mark[3] in {CARD, LIST_ROW, TABLE_ROW}:
+            lists.setdefault(mark[2], []).append(page["visible_text"][mark[0]:mark[1]])
+    lists = [rows for rows in lists.values() if len(rows) > 1 and any("\n" in row for row in rows)]
+    return max(lists, key=lambda rows: sum(map(len, rows)), default=None)
+
+
+def _changed_the_list(pages, control):
+    """Whether switching this on is what changed the list in ``pages``, the views up to the first item.
+
+    True if it was on from the start. Between the last view of the list without it and the first one where a row is gone,
+    nothing else may have changed, such as the order. Other boxes may be ticked with it, because a panel applies all of
+    them together. A box ticked after this one, which changed nothing yet, can be what changed the rows.
+    """
+    def switched_off(page):
+        found = _same_control(page, control)
+        return any(not _switched_on(page["controls"][index]) for index in found) if found else _main_list(page) is not None
+
+    def states(page):
+        held = {}
+        for row in page.get("controls") or ():
+            if row.get("role") == "slider":
+                continue  # Its ends follow the results, such as the highest price among them.
+            value = str(row.get("value") or "") if row.get("tag") in {"INPUT", "SELECT", "TEXTAREA"} else ""
+            held.setdefault(_control_name(row), []).append((row.get("checked"), row.get("selected"), value))
+        return held
+
+    start = next((index for index in range(len(pages) - 1, -1, -1) if switched_off(pages[index])), None)
+    if start is None:
+        return True
+    was = _main_list(pages[start])
+    later = range(start + 1, len(pages))
+    at = next((index for index in later if (rows := _main_list(pages[index])) is not None and set(was or ()) - set(rows)), None)
+    if at is None or not any(_switched_on(pages[at]["controls"][index]) for index in _same_control(pages[at], control)):
+        return False
+    before, last, after = states(pages[start]), states(pages[at - 1]), states(pages[at])
+
+    def ticked(view, name):
+        return name[1] in {"checkbox", "switch"} and bool(view.get(name)) and all(checked in (True, "true") for checked, *_ in view[name])
+    waited = at - 1 > start and any(_switched_on(pages[at - 1]["controls"][index]) for index in _same_control(pages[at - 1], control))
+    return all(before[name] == after[name] or ticked(after, name) and (not waited or ticked(last, name))
+               for name in before.keys() & after.keys())
+
+
+def applies_to_list(pages, source_id, control_index, items):
+    """Whether a switched-on filter is one that the list with all these ``items`` was made with. False when unsure.
+
+    ``items`` are ``(source_id, start of the item)``. The filter stands before the list, not in a row or a card of it. It
+    was on in every view that an item was read from, and no other list comes between. When this run switched it on, that is
+    what changed the rows. A filter that was ticked in a panel and not applied yet leaves them as they were.
+    """
+    control = pages[source_id]["controls"][control_index]
+    if not items or not _switched_on(control):
+        return False
+    shown = {}
+    for at, start in items:
+        page = pages[at]
+        found = _same_control(page, control)
+        rows = _rows(page, start)
+        # The item can stand in a small block inside its row. The list starts with its first row.
+        group = next((mark[2] for mark in page.get("marks") or () if mark[0] == start), None)
+        start = min((mark[0] for mark in page.get("marks") or () if mark[2] == group), default=start)
+        if len(found) != 1 or len(rows) < 2 or not _switched_on(page["controls"][found[0]]):
+            return False
+        places = (page.get("control_places") or (), page.get("control_around") or ())
+        place = next((held[found[0]] for held in places if found[0] < len(held) and held[found[0]]), None)
+        if place is None or place[1] > start or shown.setdefault(at, rows) != rows:
+            return False
+        # A choice in a row with more text, such as a saved item in another list above, is about that row.
+        around = min(((mark[1] - mark[0], mark) for mark in page.get("marks") or () if mark[3] in {CARD, LIST_ROW, TABLE_ROW}
+                      and mark[0] <= place[0] and place[1] <= mark[1]), default=None)
+        if around and len([line for line in page["visible_text"][slice(*around[1][:2])].splitlines() if line.strip()]) > 2:
+            return False
+        # A second list can hold what does not fit the filter, such as other places nearby.
+        before = {}
+        for mark in page.get("marks") or ():
+            if place[1] <= mark[0] and mark[1] <= start and mark[3] in {CARD, LIST_ROW, TABLE_ROW} \
+                    and len([line for line in page["visible_text"][slice(*mark[:2])].splitlines() if line.strip()]) > 2:
+                before[mark[2]] = before.get(mark[2], 0) + 1
+        if any(count > 1 for count in before.values()):
+            return False
+    return _changed_the_list(pages[:min(shown) + 1], control)
 
 
 def same_list(pages, starts):

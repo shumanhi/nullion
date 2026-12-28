@@ -8,6 +8,12 @@ import pytest
 
 from tests.workflow_provider_protocol import workflow_provider_reply
 
+
+@pytest.fixture
+def _one_allowance(monkeypatch):
+    """These cases are about what happens at the end. Going on before it has its own file, test_going_on_at_a_limit.py."""
+    monkeypatch.setattr("nullion.research_budget.MOST_ALLOWANCE", 1)
+
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Container E2E")
 PARTIAL = "Le rappel Météo est créé. Le deuxième point reste à vérifier."
 FINAL = "Le rappel Météo est créé et tout est vérifié."
@@ -28,6 +34,7 @@ class Model:
         self.read = "list_crons" if action == "set_reminder" else "personal_tasks_list"
         self.calls = self.portion = self.creates = self.reads = 0
         self.finish = self.scoped = self.tried = False
+        self.silent = True  # Without an answer there is something to ask.
 
     def create(self, **request):
         from tests.e2e.test_quoted_reply_review_and_cleanup import call, text
@@ -60,7 +67,10 @@ class Model:
             self.reads += 1
             return tool(self.read, {"limit": self.reads} if self.read == "list_crons"
                         else {"status": ("pending", "completed", "archived", "all")[self.reads % 4]})
-        return text(PARTIAL)
+        return text("" if self.silent else PARTIAL)
+
+
+pytestmark = [pytestmark, pytest.mark.usefixtures("_one_allowance")]
 
 
 def _app(tmp_path, monkeypatch, action="set_reminder"):
@@ -96,9 +106,9 @@ def test_web_continue_adds_one_portion_each_time_and_never_repeats_the_action(tm
     runtime, model, _, app = _app(tmp_path, monkeypatch, action)
     with TestClient(app) as client:
         first = client.post("/api/chat", json={"text": MESSAGE, "conversation_id": "web:limit"}).json()
-        assert first["type"] == "approval_required"
+        assert first["type"] == "approval_required", first
         assert first["display_choices"] == ["Continue", "Stop"]
-        assert PARTIAL in first["tool_detail"] and len(_effects(runtime, model)) == 1
+        assert len(_effects(runtime, model)) == 1
         used, seen = model.calls, set()
         for portion in (1, 2):
             card = first["approval_id"]
@@ -146,6 +156,7 @@ def test_web_stop_keeps_what_was_done_and_runs_nothing(tmp_path, monkeypatch, me
     with TestClient(app) as client:
         paused = client.post("/api/chat", json={"text": MESSAGE, "conversation_id": "web:stop"}).json()
         card, used = paused["approval_id"], model.calls
+        assert paused["type"] == "approval_required", paused
         assert paused["tool_detail"].count(warning) == 1
 
         with monkeypatch.context() as patch:
@@ -154,7 +165,7 @@ def test_web_stop_keeps_what_was_done_and_runs_nothing(tmp_path, monkeypatch, me
             listed = [row["approval_id"] for row in client.get("/api/status?full=1").json()["approvals"]]
         assert (card in listed) is not member, "A member's answer stays out of the admin's list"
         stopped = client.post(f"/api/reject/{card}").json()
-        assert PARTIAL in stopped["confirmation_text"] and stopped["confirmation_text"].count(warning) == 1
+        assert stopped["confirmation_text"].count(warning) == 1
         client.post(f"/api/approve/{card}", json={"mode": "limit_1x"})
     assert model.calls == used and len(_effects(runtime, model)) == 1
     assert runtime.store.get_suspended_turn(card) is None
@@ -224,7 +235,7 @@ def test_telegram_buttons_continue_once_or_stop(tmp_path, monkeypatch, choice):
     buttons = [button for card in markup for row in card.inline_keyboard for button in row
                if button.text in {"Continue", "Stop"}]
     assert [button.text for button in buttons] == ["Continue", "Stop"]
-    assert any(PARTIAL in text and "1. Continue" in text and "2. Stop" in text for text in sent)
+    assert any("1. Continue" in text and "2. Stop" in text for text in sent)
     used = model.calls
     model.tried, model.finish = False, True
     button = next(row for row in buttons if row.text == choice)
@@ -232,14 +243,14 @@ def test_telegram_buttons_continue_once_or_stop(tmp_path, monkeypatch, choice):
     asyncio.run(tap(button, 703))
     assert len(_effects(runtime, model)) == 1
     if choice == "Stop":
-        assert model.calls == used and any("Stopped" in text and PARTIAL in text for text in sent)
+        assert model.calls == used and any("Stopped" in text for text in sent)
     else:
         assert model.creates == 2 and sum(FINAL in text for text in sent) == 1
 
 
 @pytest.mark.parametrize("ending", ["handed_in", "text", "broken_form", "text_beside_tools", "cut_off"])
-def test_a_call_limit_card_shows_the_answer_that_was_written(tmp_path, monkeypatch, ending):
-    """The reads ran out, the answer did not. The card must not keep it back."""
+def test_an_answer_written_at_a_call_limit_is_delivered(tmp_path, monkeypatch, ending):
+    """The reads ran out, the answer did not. Only without one is there a question."""
     from fastapi.testclient import TestClient
 
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -298,12 +309,80 @@ def test_a_call_limit_card_shows_the_answer_that_was_written(tmp_path, monkeypat
             return reply
 
     with TestClient(create_app(runtime, AgentOrchestrator(model_client=Reader()), registry)) as client:
-        card = client.post("/api/chat", json={"text": "Fais un tableau des reçus", "conversation_id": "web:letters"}).json()
-        assert card["type"] == "approval_required" and len(refs) == 2
-        stopped = client.post(f"/api/reject/{card['approval_id']}").json()["confirmation_text"]
-    for shown in (card["tool_detail"], stopped):
-        assert all(line in shown for line in ("Reçu 1 : 41 €", "Reçu 2 : 42 €", "Le reçu 3")) is (ending not in ("broken_form", "cut_off")), shown
-        assert "ouvre la suite" not in shown, "A note beside another step is not the answer"
-        assert ("not confirmed" in shown) is ending.startswith("text") and '"answer"' not in shown, shown
-    assert "Tous les reçus" in card["tool_detail"] and "mois…" in card["tool_detail"], "It says what is still missing"
+        reply = client.post("/api/chat", json={"text": "Fais un tableau des reçus", "conversation_id": "web:letters"}).json()
+    assert len(refs) == 2
+    if ending in ("broken_form", "cut_off"):
+        assert reply["type"] == "approval_required" and '"answer"' not in reply["tool_detail"], reply
+        assert "Tous les reçus" in reply["tool_detail"] and "mois…" in reply["tool_detail"], "It says what is still missing"
+        return
+    shown = reply["text"]
+    assert reply["type"] == "message" and not runtime.store.list_approval_requests(), reply
+    assert all(line in shown for line in ("Reçu 1 : 41 €", "Reçu 2 : 42 €", "Le reçu 3")), shown
+    assert "ouvre la suite" not in shown, "A note beside another step is not the answer"
+    assert ("not confirmed" in shown) is ending.startswith("text") and '"answer"' not in shown, shown
+    assert shown.count("Tous les reçus") == 1, shown
     assert all(only_answer is (ending != "text_beside_tools") for only_answer in phases)
+
+
+def test_a_finished_action_is_never_called_undone(tmp_path, monkeypatch):
+    """The reminder was set, but the model never closed its goal."""
+    from fastapi.testclient import TestClient
+
+    runtime, model, _, app = _app(tmp_path, monkeypatch)
+    model.silent = False
+    with TestClient(app) as client:
+        reply = client.post("/api/chat", json={"text": MESSAGE, "conversation_id": "web:done"}).json()
+    assert reply["type"] == "message" and PARTIAL in reply["text"] and "Not done" not in reply["text"], reply
+    assert len(_effects(runtime, model)) == 1 and not runtime.store.list_approval_requests()
+
+
+# Reading a file is no web lookup, so there the number of model calls is what ends it.
+# The steps kept for the answer can still open files, eight in both cases, so only the difference counts there.
+@pytest.mark.parametrize("new, reads, kind, limit", [
+    (True, 4, "web", ("NULLION_RESEARCH_TOOL_CALLS", "2")), (False, 3, "web", ("NULLION_RESEARCH_TOOL_CALLS", "2")),
+    (True, 14, "local_files", ("NULLION_RESEARCH_MODEL_CALLS", "4")), (False, 12, "local_files", ("NULLION_RESEARCH_MODEL_CALLS", "4"))])
+def test_a_request_goes_on_by_itself_and_never_asks(tmp_path, monkeypatch, new, reads, kind, limit):
+    from fastapi.testclient import TestClient
+
+    from nullion import research_budget
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
+
+    runtime, opened, calls = isolate(tmp_path, monkeypatch), [], []
+    monkeypatch.setattr(research_budget, "MOST_ALLOWANCE", 2)
+    monkeypatch.setenv("NULLION_CODE_MODE", "off")
+    monkeypatch.setenv(*limit)
+
+    def read(invocation):
+        opened.append(invocation.arguments)
+        number = len(opened) if new else 0
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "completed",
+                          {"text": " ".join(f"lettre{number}mot{word}" for word in range(30)), "time": len(opened)})
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec("letters_read", "Read one letter", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 2,
+                               capability_tags=(kind,)), read)
+
+    class Reader:
+        def create(self, **request):
+            if reply := workflow_provider_reply(request, completion=False):
+                return reply
+            calls.append(1)
+            assert len(calls) < 20, "The request never ended"
+            names = {tool["name"] for tool in request.get("tools") or ()}
+            if len(calls) == 1:
+                reply = call("request_tool_scope", {"capabilities": [kind], "tool_names": ["letters_read"],
+                    "required_tool_names": ["letters_read"], "required_outcomes": [{"id": "all", "description": "Tous les reçus"}]})
+            elif "letters_read" in names:
+                reply = call("letters_read", {"number": len(calls)})
+            else:
+                return text("Voici les lettres lues.")
+            reply["content"][0]["id"] += str(len(calls))
+            return reply
+
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=Reader()), registry)) as client:
+        reply = client.post("/api/chat", json={"text": "Lis mes lettres", "conversation_id": "web:letters"}).json()
+    assert len(opened) == reads and reply["type"] == "message" and "Voici les lettres lues." in reply["text"], reply
+    assert not runtime.store.list_approval_requests()

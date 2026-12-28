@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import Counter
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Collection, Iterable, Literal, Mapping, NotRequired, TypedDict
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 
 from more_itertools import roundrobin
@@ -16,6 +17,7 @@ from nullion.agent_turn.destinations import (
     _backup_pages,
     _named_site_pages,
     _calendar_destinations,
+    _opens_found_pages,
     _remaining_planned_read,
     _current_completed_receipts,
     _current_read_targets,
@@ -41,7 +43,7 @@ from nullion.agent_turn.destinations import (
 from nullion.agent_turn.policy import _public_read_request, _tool_registry_names, _unavailable_public_page
 from nullion.agent_turn.state import _AgentTurnGraphState, _ItemizedSearchGap, preference_attempted, preference_plan_id
 from nullion.research_budget import ROUND_LOOKED_UP, ROUND_PLANNED, ResearchBudget
-from nullion.research_item_review import RankingCoverage, names_link_target
+from nullion.research_item_review import RankingCoverage, _itemized_field_qualifies, _open_itemized_shortlist, fits_only_in_part, names_link_target, partly_answered
 from nullion.research_ranking import search_query_key
 from nullion.search_coverage import (
     BROWSER_LISTING_TOOLS,
@@ -82,7 +84,6 @@ def _itemized_research_advanced(before, after, outcomes, *, accept_new_leads=Tru
 
 def _unresolved_itemized_fields(items, outcomes):
     """Yield missing required fields on retained, in-scope research items."""
-    from nullion.research_item_review import _itemized_field_qualifies
 
     # Prioritize eligibility across the whole batch. Earlier items can
     # otherwise consume every lookup slot with secondary details.
@@ -291,7 +292,7 @@ def _missing_itemized_search_plan(
     items, outcomes, considered=(), *, listed_items=False
 ) -> tuple[_ItemizedSearchGap, ...]:
     """Offer a named lookup and a distinct search for other eligible items."""
-    from nullion.research_item_review import _itemized_field_qualifies, open_lookup_id
+    from nullion.research_item_review import open_lookup_id
 
     named, discovery_focus = {}, {}
     seen = set(considered)
@@ -521,6 +522,15 @@ def _planned_evidence_gap_search(
     return None
 
 
+def _partly_answered(items):
+    """Details that keep their wording but have no confirmed value. The same pages say no more about them."""
+    return {item.search_gap_id(spec["id"]) for item in items for spec in partly_answered(item)}
+
+
+# Each search also opens its results.
+SECOND_LOOK_SEARCHES = 3
+
+
 def _second_round(items, outcomes, budget, gaps=None):
     """Whether every requested item is found, and whether that answer is final.
 
@@ -539,14 +549,337 @@ def _second_round(items, outcomes, budget, gaps=None):
     )
     if not complete:
         return False, False
-    # A partial answer keeps its wording but has no confirmed value.
-    partial = {
-        item.search_gap_id(spec["id"])
-        for item in items
-        for spec, shown in zip(item.review.plan["fields"], item.presentation.fields, strict=True)
-        if shown.statement and shown.value is None and not shown.date_unconfirmed
-    }
+    partial = _partly_answered(items)
     return True, budget.second_round_step >= ROUND_LOOKED_UP or bool(gaps) and all(gap["gap_id"] in partial for gap in gaps)
+
+
+# A timetable and its price list are often linked from two pages.
+LINKED_ROUNDS = 3
+# The calls that let the worker use the one website, and the actions it may take there.
+SITE_WORKER = "operate-site-"
+SITE_WORKER_STEPS = 20
+
+
+def may_ask_first(turn, scope, *, itemized=False):
+    """What the writer can still ask for before it writes: linked pages, a few times, one round of searches, and its one website.
+
+    This is the only place where a gap brings more reading for a written answer, so it is written once. A list asks for
+    linked pages once, before its second round has begun. The rest of that round is `_one_more_look`.
+    """
+    from nullion.completion_pipeline import remaining_execution_calls
+
+    budget, looks = turn.budget, tuple(turn.state.get("extra_looks") or ())
+    remaining = remaining_execution_calls({**turn.state, "work_usage": turn.usage})
+    if (budget is None or budget.reason not in (None, "planned_reads_complete") or budget.past_question_limit()
+            or scope.get("evidence_policy") == "retained" or scope.get("public_source_scope") == "supplied_only"
+            or turn.max_iterations is not None and turn.iterations + 1 >= turn.max_iterations
+            or remaining is not None and remaining <= 1):
+        return ()
+    if itemized:
+        return () if looks or budget.second_round_step else ("link",)
+    # The number of linked pages is limited, not their time: a writer that knows where the answer stands is not finished.
+    asks = {"link": looks.count("link") < LINKED_ROUNDS,
+            # The words of a search can be private, and a search engine would see them.
+            "search": "search" not in looks and not budget.second_round_over() and _only_public_results(turn.results),
+            "site": "site" not in looks and _operate_named_site(
+                {**turn.state, "tool_results": turn.results, "tool_registry": turn.registry}, turn.checkpoint.outcomes, wanted=True)}
+    return tuple(ask for ask, open_ in asks.items() if open_)
+
+
+def ask_first(turn, urls, queries, budget, *, site="", saved=False, outcomes=None):
+    """Read what the writer asked for, all in one step. If nothing can be read, it doesn't get to ask for that again.
+
+    ``site`` is the part that only the website can show. If the pages already read have places for it (``saved``),
+    the writer sees those first, and the website is used only if it still misses the part then.
+    """
+    looks = tuple(turn.get("extra_looks") or ())
+    # The places of an earlier part are shown once.
+    seen = {"missing_part": ""} if turn.get("missing_part") else {}
+    asked = (*(("link",) if urls else ()), *(("search",) if queries else ()))
+    if asked and (step := _read_open_parts(turn, urls, queries, budget)):
+        return {**step, **seen, "extra_looks": (*looks, *asked)}
+    if site and saved and "saved" not in looks:
+        return {"extra_looks": (*looks, "saved"), "missing_part": site}
+    if site and (step := _operate_named_site(turn, outcomes, wanted=True, part=site)):
+        logging.getLogger(__name__).warning("browser worker takes over reason=%s", step["pending_tool_batch"][0]["id"].split("-")[2])
+        return {**step, **seen, "extra_looks": (*looks, "site")}
+    return {"extra_looks": (*looks, *("link",) * (LINKED_ROUNDS if urls else 0), *(("search",) if queries else ()),
+                            *(("site",) if site else ())), **seen}
+
+
+def _one_more_look(turn, outcomes, budget, *, items, unopened):
+    """The one next step for a detail of a list that is still open when the planned reads are over."""
+    if budget.reason not in (None, "planned_reads_complete"):
+        return None
+    again = bool(budget.second_round_step)
+    if again and not turn.get("extra_looks"):
+        return None
+    # Items that already fit go out without the worker, which can take minutes. If each one fits only in part, such as a
+    # price for other days, or nothing fits, the pages said all they show without a choice made there.
+    unmet = _unmet_pages(turn, items, outcomes)
+    if (unmet or not items) and (step := _operate_named_site(turn, outcomes, unmet=unmet)):
+        return step
+    return None if again else _second_look(turn, items, outcomes, unopened, budget)
+
+
+def _unmet_pages(turn, items, outcomes):
+    """The pages that show no more than a part of what an open list is asked for: what fits only in part, or nothing at all.
+
+    A list without a condition of the user can't be empty because of a choice made on a website.
+    """
+    if items:
+        return [item.presentation.source_url for item in items] if all(map(fits_only_in_part, items)) else []
+    if not any(_open_itemized_shortlist(plan) and any(map(_itemized_field_qualifies, plan["fields"]))
+               for row in outcomes.values() if row["status"] != "verified" and (plan := row.get("itemized"))):
+        return []
+    return [page["page_url"] for row in turn["tool_results"] if browser_page_collection(row)
+            for page in row.output.get("pages") or () if page.get("status") == "completed" and page.get("page_url")]
+
+
+def _site_of_pages(pages, named=()):
+    """The website that most of these pages belong to. If the user named websites, only one of those counts."""
+    from nullion.evidence_alignment import publisher_key
+    from nullion.search_coverage import is_results_page
+
+    allowed = set(map(publisher_key, named))
+    pages = [url for url in pages if url and not is_results_page(url) and (not named or publisher_key(url) in allowed)]
+    most = Counter(map(publisher_key, pages)).most_common(1)
+    return next((urljoin(url, "/") for url in pages if publisher_key(url) == most[0][0]), None) if most else None
+
+
+def _only_public_results(results):
+    """Whether nothing in this turn came from an account, a file, memory or an earlier chat."""
+    from nullion.retained_work_context import INSPECT_TOOL, inspection_uses_only
+    from nullion.turn_context_policy import _DIRECT_PUBLIC_READ_CAPABILITY_TAGS, _exact_scope_tools_for_capability
+
+    names = {row.tool_name for row in results}
+    public = {"request_tool_scope", "browser_read_pages", "web_search", "web_fetch", "code_mode"}
+    public = public.union(*(_exact_scope_tools_for_capability(tag, names) for tag in _DIRECT_PUBLIC_READ_CAPABILITY_TAGS))
+    read = {row.invocation_id for row in results if row.tool_name in public}
+    # Looking into a page again is as public as the page. An earlier chat's evidence is not from this turn.
+    return all(row.tool_name in public or row.tool_name == INSPECT_TOOL and isinstance(row.output, dict)
+               and inspection_uses_only(row.output, read) for row in results)
+
+
+def _read_open_parts(turn, urls, queries, budget):
+    """One read of these linked pages and searches. The results of a search are opened like those of a planned one."""
+    from nullion.plugins.browser_plugin.browser_config import browser_search_page
+
+    results = turn["tool_results"]
+    fresh = _new_gap_destinations(linked := dict.fromkeys(urls), _current_read_targets(results), results=results)
+    pages, searches = [url for url in linked if url in fresh], []
+    if queries and _only_public_results(results):  # The words can be private, and a search engine would see them.
+        flow, request = turn.get("tool_flow_context") or {}, _public_read_request(turn)
+        searches = [page for query in dict.fromkeys(queries) if not _repeats_saved_details(
+            query, request, profile=flow.get("user_profile_context"), memory=flow.get("known_user_context"))
+            and (page := browser_search_page(query))]
+    # The form of the writer limits how many it can name, and the budget how many are read.
+    reads = _public_destination_batches([*pages, *searches], turn["tool_registry"], budget, results=results)
+    if not reads:
+        return None
+    updates = {}
+    _bind_source_reads(updates, reads)
+    if not updates["public_search_pages"]:
+        updates["public_read_batch"] = ("linked", updates["public_read_batch"][1])
+    return updates
+
+
+def _second_look(turn, items, outcomes, unopened, budget):
+    """One more read for a detail that the planned pages left open, as the state of a planned read.
+
+    It counts when no item has the detail, or when the user named the items. One gap in a longer list is only
+    named, so that answer stays fast. An item's own unread page comes first, then a search for what is open.
+    No page can confirm a limit that the plan could not read.
+    """
+    from nullion.plan_repair import LOST_LIMITS
+    from nullion.plugins.browser_plugin.browser_config import browser_search_page
+    from nullion.plugins.browser_plugin.browser_reads import MAX_PAGE_READ_BATCH
+
+    if (budget.reason != "planned_reads_complete"
+            or any(row.get(key) for row in outcomes.values() for key in LOST_LIMITS)):
+        return None
+    named = {key for key, row in outcomes.items() if (row.get("itemized") or {}).get("requested_subjects")}
+    missing = [(item, field) for item, _, field in _unresolved_itemized_fields(items, outcomes)
+               if field.get("presentation") != "synthesis"
+               and field["id"] not in item.review.status.outside_window_fields]
+    partial = _partly_answered(items)
+    missing = [(item, field) for item, field in missing if item.search_gap_id(field["id"]) not in partial]
+    count = Counter((item.outcome_id, field["id"]) for item, field in missing)
+    shown = Counter(item.outcome_id for item in items)
+    missing = [(item, field) for item, field in missing
+               if item.outcome_id in named or count[item.outcome_id, field["id"]] == shown[item.outcome_id]]
+    labels = {}
+    for item, field in missing:
+        labels.setdefault(item.identity, (item, []))[1].extend([field["label"]] if field["kind"] == "fact" else [])
+    own, queries = [], []
+    for item, wanted in labels.values():
+        if page := next((url for url in item.linked_destinations if url in unopened), None):
+            own.append(page)
+        else:
+            queries.append(" ".join((item.presentation.title, *wanted)))
+    # A named subject without any record lacks every detail.
+    queries += [" ".join((gap["subject"], *(
+        field["label"] for field in outcomes[gap["outcome"]]["itemized"]["fields"]
+        if field["kind"] == "fact" and field.get("required", True)
+        and field.get("presentation") not in {"item_identity", "synthesis"})))
+        for gap in _missing_itemized_search_plan(items, outcomes) if gap["subject"] and "source_url" not in gap]
+    flow, request = turn.get("tool_flow_context") or {}, _public_read_request(turn)
+    queries = [query for query in dict.fromkeys(queries) if not _repeats_saved_details(
+        query, request, profile=flow.get("user_profile_context"), memory=flow.get("known_user_context"))]
+    searches = [page for query in queries[:SECOND_LOOK_SEARCHES] if (page := browser_search_page(query))]
+    read = _public_destination_batch(dict.fromkeys((*own, *searches)), turn["tool_registry"], budget,
+                                     max_pages=MAX_PAGE_READ_BATCH, results=turn["tool_results"])
+    if not read:
+        return None
+    updates = {}
+    if searches:
+        _bind_source_reads(updates, [read])
+    else:
+        updates.update(public_read_batch=("linked", (read["id"],)), public_search_pages=())
+    _focus_read(read, [row for row in outcomes.values() if row.get("itemized")])
+    return {**updates, "pending_tool_batch": [read]}
+
+
+def _operate_named_site(turn, outcomes, *, wanted=False, part="", unmet=()):
+    """Let the browser worker use the one website, once, when reading its pages left the request open.
+
+    The address of a site's own search can be out of date, or the answer stands behind a form that a read cannot fill in.
+    Only the writer knows whether an opened site can still hold what is missing, so it has to have ``wanted`` it.
+    The worker then looks only for the ``part`` that the writer named, not for the whole request again. A part or a goal with a
+    saved detail of the person that the request lacks, such as a house number, never reaches the website. ``unmet`` pages
+    show no more than a part of what is asked, so the website that most of them belong to is asked if there is no other reason for a visit.
+    The scope and the worker's task go out together, like any planned read: what the worker brings,
+    also after a failure, goes to the writer beside the pages, and no model plans it a second time.
+    """
+    from nullion.evidence_alignment import one_publisher
+
+    results = turn["tool_results"]
+    named = set(_named_site_pages(_publication_scope(results) or {}))
+    read = {page.get("requested_url"): page.get("status") for row in results if browser_page_collection(row)
+            for page in row.output.get("pages") or () if page.get("requested_url") in named}
+    names = getattr(turn["tool_registry"], "_delegate_tool_names", set)()
+    metadata = turn.get("invocation_metadata") or {}
+    # A receipt can have an id of its own. The id of its call stands in the metadata.
+    calls = {str(metadata.get(row.invocation_id, {}).get("tool_use_id") or row.invocation_id) for row in results}
+    if ("browser_run_task" not in names or any(row.tool_name == "browser_run_task" for row in results)
+            or any(call.startswith(SITE_WORKER) for call in calls)):
+        return None
+    plan = next((arguments for row in reversed(results) if row.tool_name == "request_tool_scope" and row.status == "completed"
+                 and (arguments := metadata.get(row.invocation_id, {}).get("arguments"))), None)
+    # A plan that asked for the worker had its pages read first.
+    asked = "browser_run_task" in ((plan or {}).get("required_tool_names") or ()) and not (
+        _publication_scope(results) or {}).get("tracking_question_deferred")
+    left, site = _why_one_site_is_left(turn)
+    failed = read and "completed" not in read.values()
+    if failed and not site and one_publisher(read):
+        site = urljoin(next(iter(read)), "/")
+    why = "planned" if asked else "failed" if failed else (wanted or unmet and site) and left
+    if unmet and not why:
+        why, site = "unmet", _site_of_pages(unmet, [*_named_sites(turn), *_named_site_pages(_publication_scope(results) or {})])
+        if not site or not _worker_start(turn, site):
+            return None  # The worker would have to choose a website, or it could not start on this one.
+    # Only the user or the plan sends the worker to a website after private reads.
+    if not why or not asked and not _named_sites(turn) and not _only_public_results(results):
+        return None
+    flow = turn.get("tool_flow_context") or {}
+    private = lambda text: _repeats_saved_details(text, _public_read_request(turn), profile=flow.get("user_profile_context"),
+                                                  memory=flow.get("known_user_context"))
+    values = [text for row in outcomes.values() if row["required"] and row["status"] != "verified"
+              and not private(text := str(row.get("description") or "")[:200])]
+    if (not plan or not any(values) or plan.get("browser_action_confirmation")
+            or any(row.get("kind") == "action" for row in outcomes.values())):
+        return None  # An action on the site is never planned a second time.
+    if part and private(part):
+        part = ""
+    values = [part] if part else list(filter(None, values))[:8]
+    calls = [("request_tool_scope", {**plan, "site_values": values})]
+    if start := site and _worker_start(turn, site):  # Otherwise the model chooses where the worker starts.
+        calls.append(("browser_run_task", {
+            "task": "Find on this website:\n- " + "\n- ".join(values), "url": start,
+            "execution_kind": "adaptive_interaction", "max_steps": SITE_WORKER_STEPS,
+            "interaction_reason": "The pages that were read on this website leave this open."}))
+    batch = [{"type": "tool_use", "id": f"{SITE_WORKER}{why}-{uuid4().hex}", "name": name, "input": given} for name, given in calls]
+    return {"public_search_pages": (), "pending_tool_batch": batch,
+            "public_read_batch": ("linked", tuple(call["id"] for call in batch)) if start else None}
+
+
+def _named_sites(turn):
+    """The addresses that the request itself names."""
+    from nullion.task_frames import extract_url_target
+
+    return [target.value for token in _public_read_request(turn).split() if (target := extract_url_target(token))]
+
+
+def _why_one_site_is_left(turn):
+    """Why what is missing may still be on the one website that the request names or its plan holds ready, and its address.
+
+    A page of it opened, or the plan holds it ready and no page of it was tried. A site that refused or sent the read
+    elsewhere stays out. Several planned sites are places to look, unless only one of them is left: every page that was
+    tried is on it, or the others were all tried and failed, or every search hit that was opened led there. A hit that
+    nobody opened doesn't count. An address with a path is a page to read, so it names no site. If the request names
+    several sites, the reason comes without an address, because the choice between them isn't made here.
+    """
+    from nullion.evidence_alignment import one_publisher, publisher_key
+    from nullion.search_coverage import is_results_page
+
+    results = turn["tool_results"]
+    named = _named_sites(turn)
+    scope = _publication_scope(results) or {}
+    planned = [url for key in ("backup_public_pages", "named_site_search_pages") for url in scope.get(key) or () if isinstance(url, str)]
+    places = [url for url in named if not ((address := urlparse(url)).path.strip("/") or address.query)] if named else planned
+    sites, one = {publisher_key(url) for url in places} - {None, ""}, one_publisher(places)
+    pages, engines = [], set()
+    for page in (page for row in results if browser_page_collection(row) for page in row.output.get("pages") or ()):
+        if address := page.get("page_url") or page.get("requested_url"):
+            if is_results_page(address):
+                engines.add(publisher_key(address))
+            else:
+                pages.append(page)
+    opened = {publisher_key(page["page_url"]) for page in pages if page.get("status") == "completed" and page.get("page_url")}
+    shown = {publisher_key(page.get("page_url") or page["requested_url"]) for page in pages}
+    tried = shown | {publisher_key(page["requested_url"]) for page in pages if page.get("requested_url")}
+    if one and sites and not sites & tried and sites <= {publisher_key(url) for url in planned}:
+        return "untried", urljoin(places[0], "/")
+    site = next((urljoin(url, "/") for url in places if publisher_key(url) in opened and (one or not named)), None)
+    if sites & opened and (named or one or len(shown) == 1):
+        return "opened", site
+    if named or not sites <= tried:
+        return None, None
+    if len(sites & opened) == 1:
+        return "others_failed", site
+    # A hit can stay on an address of the search engine, which says nothing about where it led.
+    found = {publisher_key(page["page_url"]) for page in pages
+             if page.get("page_url") and page.get("requested_url") not in planned} - engines
+    if engines and len(found) == 1 and found <= sites & opened:
+        return "search_led", next(urljoin(url, "/") for url in places if publisher_key(url) in found)
+    return None, None
+
+
+def _worker_start(turn, site):
+    """An observed page of this website, never a document: one that was read, the site's own address, or the shortest link to it.
+
+    The browser tool accepts only an observed address. One that does something when it opens, such as signing out, is
+    never a start. If none is left, nothing is started.
+    """
+    from mimetypes import guess_type
+
+    from nullion.evidence_alignment import same_publisher
+    from nullion.plugins.browser_plugin.browser_reads import observed_interaction_url
+    from nullion.plugins.browser_plugin.press_guard import acting_address
+    from nullion.search_coverage import discovered_source_rows
+
+    results = turn["tool_results"]
+    completed = [row for row in results if row.status == "completed" and isinstance(row.output, Mapping)]
+    documents = [doc for row in completed for doc in row.output.get("documents") or () if isinstance(doc, Mapping)]
+    links = [link.get("url") for doc in documents for link in doc.get("links") or () if isinstance(link, Mapping)]
+    links += [hit.get("url") for row in completed for hit in discovered_source_rows(row.output) or () if isinstance(hit, Mapping)]
+    ends = {doc.get("url") for doc in documents if doc.get("pdf_pages")}
+    shortest = sorted((url for url in links if isinstance(url, str)), key=lambda url: (urlparse(url).path.count("/"), len(url)))
+    request = (turn.get("tool_flow_context") or {}).get("current_user_request") or turn.get("user_message")
+    return next((url for url in dict.fromkeys([*(doc.get("url") for doc in documents), site, *shortest])
+                 if url and url not in ends and same_publisher(site, url) and not acting_address(url)
+                 and (guess_type(urlparse(url).path)[0] or "text/").startswith("text/")
+                 and observed_interaction_url(url, request=request, results=results)), None)
 
 
 @dataclass(frozen=True)
@@ -1207,15 +1540,16 @@ def _bind_planned_reads(updates, receipts, batch, *, supplied=False):
     return {**updates, "pending_tool_batch": batch}
 
 
+def _search_leads(row):
+    """A search's results. A failed one can still carry links it could not describe."""
+    output = row.output if isinstance(row.output, Mapping) else {}
+    return any(part.get(key) for part in (output, *(output.get("query_outcomes") or ())) if isinstance(part, Mapping)
+               for key in ("results", "candidates"))
+
+
 def _nothing_found(turn, receipts, workflow, searches):
     """Whether no search answered, no other evidence exists, and every part of the request needed the search."""
     from nullion.search_coverage import searches_unanswered
-
-    def leads(row):
-        """A failed search can still carry links it could not describe."""
-        output = row.output if isinstance(row.output, Mapping) else {}
-        return any(part.get(key) for part in (output, *(output.get("query_outcomes") or ())) if isinstance(part, Mapping)
-                   for key in ("results", "candidates"))
 
     results = turn.get("tool_results") or receipts
     required = [row for row in workflow.outcomes.values() if row["required"]] if workflow else []
@@ -1223,9 +1557,49 @@ def _nothing_found(turn, receipts, workflow, searches):
         (searches or (_publication_scope(results) or {}).get("initial_public_search"))
         and (len(required) < 2 or len({bool(row.get("itemized")) for row in required}) == 1)
         and all(row.tool_name == "request_tool_scope" or browser_page_collection(row)
-                or row.status == "failed" and not leads(row)
+                or row.status == "failed" and not _search_leads(row)
                 for row in results)
         and searches_unanswered([row.output for row in results if browser_page_collection(row)]))
+
+
+def _search_left_open(turn, results, workflow):
+    """Whether a planned search stayed without results that could be read, at every engine that was asked."""
+    from nullion.plugins.browser_plugin.browser_config import configured_search_term
+    from nullion.search_coverage import browser_search_hits, requested_addresses
+
+    rows = [row for row in results if browser_page_collection(row)]
+    asked = {url: query for url in _read_addresses_of(rows) if url and (query := configured_search_term(url))}
+    shown = {requested_addresses(row.output).get(hit["source_page_url"], hit["source_page_url"])
+             for row in _current_completed_receipts(rows)
+             for hit in browser_search_hits(row.output, include_directories=False)}
+    lost = _searches_with_unread_results({**turn, "public_search_pages": tuple(asked), "tool_results": results}, (), workflow)[1]
+    return not shown or bool(lost) and not set(asked.values()) <= {asked.get(url) for url in shown - lost}
+
+
+def _only_a_site_answered(turn, receipts, budget, workflow=None):
+    """Whether one of the plan's searches brought nothing readable, but a page the plan named links on to its own site.
+
+    A home page rarely holds the answer itself. The planned reads are over then, not the research: the model
+    chooses which of the links to open, within the same limits. Links that were already followed had their turn.
+    """
+    from nullion.agent_turn.destinations import _destination_key
+    from nullion.evidence_alignment import same_publisher
+
+    results = turn.get("tool_results") or receipts
+    scope = _publication_scope(results) or {}
+    if not scope.get("initial_public_search") or _remaining_page_reads(budget, "browser_read_pages") < 1:
+        return False
+    rows = [row for row in _current_completed_receipts(results) if browser_page_collection(row)]
+    if any(row.tool_name == "web_search" and _search_leads(row) for row in results) or not _search_left_open(
+            turn, results, workflow):
+        return False
+    named = {*_backup_pages(scope, ()), *_named_site_pages(scope)}
+    documents = [doc for row in _listed_rows(named, rows) for doc in row.output["documents"] if doc]
+    opened = {_destination_key(url) for url in (*_read_addresses_of(results), *(doc["url"] for doc in documents)) if url}
+    onward = {_destination_key(url) for doc in documents for link in doc.get("links") or () if isinstance(link, Mapping)
+              and isinstance(url := link.get("url"), str) and same_publisher(url, doc["url"])
+              and _destination_key(url) != _destination_key(doc["url"])}
+    return bool(onward) and onward.isdisjoint(opened)
 
 
 def _browser_takeover(turn, receipts):
@@ -1275,8 +1649,10 @@ def _searches_with_unread_results(turn, receipts, workflow):
              if browser_page_collection(row) for page in row.output.get("pages") or ()
              if isinstance(page, Mapping) and page.get("requested_url") in current]
     read = {page.get("requested_url") for page in pages if _left_redirect(page)}
-    failed = {page.get("requested_url") for page in pages if page.get("status") == "failed"
-              and page.get("failure_reason") in {"source_scope_missing", "source_empty"}} - read
+    # The check can also show text of its own, so its read is complete without the result.
+    failed = {page.get("requested_url") for page in pages if page.get("status") == "completed"
+              or page.get("status") == "failed"
+              and page.get("failure_reason") in {"source_scope_missing", "source_empty", "search_check"}} - read
     if not failed:
         return set(), set()
     opened, lost = Counter(), Counter()
@@ -1342,7 +1718,8 @@ def _captured_candidates(receipts):
 
 def _note_engine_answers(receipts):
     """Remember which engines answered or refused, whoever opened their pages."""
-    from nullion.plugins.browser_plugin.browser_config import note_search_answer, note_search_refusal
+    from nullion.plugins.browser_plugin.browser_config import (
+        note_empty_results, note_search_answer, note_search_refusal, search_link_engine)
     from nullion.search_coverage import browser_search_hits
 
     for row in _current_completed_receipts(receipts):
@@ -1351,8 +1728,11 @@ def _note_engine_answers(receipts):
     # An engine that answered one page and refused another is refusing.
     for row in receipts:
         for page in (row.output.get("pages") or ()) if browser_page_collection(row) else ():
-            if page.get("status_code") == 429:
-                note_search_refusal(page.get("requested_url") or "")
+            url, checked = page.get("requested_url") or "", page.get("failure_reason") == "search_check"
+            if checked and search_link_engine(url) or page.get("status_code") in {202, 403, 429} and not search_link_engine(url):
+                note_search_refusal(url)
+            elif checked:
+                note_empty_results(url)
 
 
 def _refused_search_read(turn, receipts):
@@ -1399,6 +1779,23 @@ def _unanswered_beside_an_answer(searches, receipts):
         failed.intersection(searches) and answered.intersection(searches)) else ()
 
 
+def _never_asked_pages(searches, results):
+    """Result pages of the same questions whose browser never started, so their engine was never asked.
+
+    Each gets one more try. A page that was opened, refused or already tried again stays as it is.
+    """
+    from nullion.plugins.browser_plugin.browser_config import configured_search_term
+
+    queries, tries, unopened = set(map(configured_search_term, searches)) - {None}, Counter(), {}
+    for row in {row.invocation_id: row for row in results if browser_page_collection(row)}.values():
+        for page in row.output.get("pages") or ():
+            if isinstance(url := page.get("requested_url"), str) and configured_search_term(url) in queries:
+                tries[url] += 1
+                if page.get("status") == "failed" and page.get("browser_read_phase") == "worker_start":
+                    unopened[url] = None
+    return tuple(url for url in unopened if tries[url] == 1)
+
+
 def _next_search_read(turn, searches, receipts, needed=0, *, first=None):
     """A result page is a lead. A failed destination batch still belongs to the
     query that produced it. Never offer it to the planner for retries.
@@ -1406,15 +1803,23 @@ def _next_search_read(turn, searches, receipts, needed=0, *, first=None):
     The plan's backup pages and the next engine open together. ``first="engine"`` opens backup pages only when
     no engine is left. ``first="backup"`` opens them alone, for results that could not be read of answered searches."""
     from nullion.plugins.browser_plugin.browser_config import (
-        browser_search_page, configured_search_term, search_engines_refusing,
+        browser_search_page, configured_search_term, search_engines_refusing, untried_search_page,
     )
     from nullion.research_budget import current_budget
 
     if (not (searches or first == "backup") or not (budget := current_budget())
             or not all(browser_page_collection(row) and row.status in {"completed", "failed"} for row in receipts)):
         return None
+    # After a second try at one engine, those behind it already had this question.
+    asked = Counter(page.get("requested_url") for row in {
+        row.invocation_id: row for row in (*turn.get("tool_results", ()), *receipts)}.values()
+        if browser_page_collection(row) for page in row.output.get("pages") or ())
+    # An engine that rested was passed over, so one before this one can still be left. One that refused comes last.
     pages = tuple(dict.fromkeys(page for url in searches if (query := configured_search_term(url))
-                                and (page := browser_search_page(query, after=url))))
+                                and ((page := untried_search_page(query, asked.keys() | set(searches)))
+                                     or (page := browser_search_page(query, after=url)) and not asked[page])))
+    if not pages and first != "backup":
+        pages = _never_asked_pages(searches, (*turn.get("tool_results", ()), *receipts))
     # The plan's own pages need no engine, so they never wait for the next one to fail too.
     results = turn.get("tool_results", ())
     backup = _backup_pages(_publication_scope(results) or {}, results)
@@ -1482,30 +1887,104 @@ def _bind_source_reads(updates, reads):
 
 
 def _repeats_saved_details(text, request, *, profile, memory):
-    """Whether a text has a private number of the user that the request does not have.
+    """Whether a text has a private number of the user that the request does not have. The log gets the reason, never the text.
 
-    Every number of the profile counts, such as a house number. Memory also holds dates and counts that belong in a
-    search, so only its long numbers count, such as a phone or an account."""
+    Every number of the profile counts, such as a house number. One of up to two digits can also be any day or count, so
+    it counts only if the text shares a word with the part of the line it stands in, or a word with that line that the
+    request lacks. Memory also holds dates and counts that belong in a search, so only its long numbers count, such as a
+    phone or an account."""
     import re
     from unicodedata import normalize
 
+    def plain(value):
+        return normalize("NFKC", value) if isinstance(value, str) else ""
+
     def numbers(value):
-        value = normalize("NFKC", value) if isinstance(value, str) else ""
         # Spaces, dashes and signs inside a long number are only its layout.
-        joined = re.sub(r"(?<=\d)[\s().\-/\u2010-\u2015\u2212]+(?=\d)", "", value)
+        joined = re.sub(r"(?<=\d)[\s().\-/\u2010-\u2015\u2212]+(?=\d)", "", value := plain(value))
         return {*re.findall(r"\d+", value), *re.findall(r"\d+", joined)}
+
+    def words(value):
+        return set(re.findall(r"[^\W\d_]+", plain(value).casefold()))
 
     def long(value):
         # A written day and time are not one long number.
-        plain = re.sub(r"\d{4}-\d\d-\d\d|\d{1,2}[:/.]\d\d(?:[:/.]\d{2,4})?(?!\d)", " ", value or "")
-        return {number for number in numbers(plain) if len(number) > 6}
+        undated = re.sub(r"\d{4}-\d\d-\d\d|\d{1,2}[:/.]\d\d(?:[:/.]\d{2,4})?(?!\d)", " ", value or "")
+        return {number for number in numbers(undated) if len(number) > 6}
 
-    asked = numbers(request)
-    mentioned = numbers(text) - asked
-    private = numbers(profile) | long(memory)
-    # A long number also counts when only one of the two carries a country code.
-    return any(number in private or len(number) > 6 and any(
-        len(other) > 6 and (number in other or other in number) for other in private) for number in mentioned)
+    mentioned = numbers(text) - numbers(request)
+    def shared(left, right):
+        # A street has short and joined spellings, so words of four letters or more also match by their beginning.
+        return {one for one in left for other in right
+                if one == other or min(len(one), len(other)) > 3 and (one.startswith(other) or other.startswith(one))}
+
+    said = words(text)
+    added = said - shared(said, words(request))
+    counted = {number.lstrip("0") for number in mentioned}
+    short = any(len(number) < 3 and number.lstrip("0") in counted and (shared(said, words(part)) or shared(added, words(line)))
+                for line in plain(profile).splitlines() for part in re.split(r"[,;、]", line) for number in re.findall(r"\d+", part))
+    private = {number for number in numbers(profile) if len(number) > 2} | long(memory)
+    # A long number also counts when only one of the two carries a country code, and any piece of it that is written in groups.
+    grouped = mentioned - set(re.findall(r"\d+", plain(text)))
+    saved = any(number in private or any(len(other) > 6 and (
+        len(number) > (3 if number in grouped else 6) and number in other or len(number) > 6 and other in number)
+        for other in private) for number in mentioned)
+    if reason := "short_number_with_its_words" if short else "saved_number" if saved else "":
+        logging.getLogger(__name__).warning("text with a saved detail held back reason=%s", reason)
+    return bool(reason)
+
+
+def _goal_queries(turn, outcomes, goals):
+    """What the plan calls these open questions, as searches. Contact and saved details never leave with them."""
+    from nullion.agent_turn.destinations import _initial_public_discovery_queries
+    from nullion.redaction import redact_text
+
+    flow, request = turn.get("tool_flow_context") or {}, _public_read_request(turn)
+    texts = [row["description"][:300] for row in goals]
+    return _initial_public_discovery_queries(
+        [text for text in texts if text and redact_text(text) == text and "@" not in text
+         and not _repeats_saved_details(
+             text, request, profile=flow.get("user_profile_context"), memory=flow.get("known_user_context"))][:3],
+        outcomes, request=request) or ()
+
+
+def _name_missing_search(turn, receipts, workflow):
+    """Give a plan that needs public pages, and names neither a search nor a page, its open questions as searches.
+
+    Without them the model picks its own way through the pages, and the answer depends on that way.
+    """
+    from nullion.agent_turn.destinations import _explicit_read_targets
+    from nullion.agent_turn.artifacts import _turn_has_artifact_delivery_contract
+    from nullion.agent_turn.policy import _state_is_scheduled_task_run
+    from nullion.turn_context_policy import supplies_page
+
+    plan = next((row for row in reversed(receipts) if row.tool_name == "request_tool_scope"
+                 and row.status == "completed" and isinstance(row.output, dict)), None)
+    results, request = turn.get("tool_results") or (), _public_read_request(turn)
+    if (plan is None or workflow is None or (plan.response_requirements or {}).get("_planned_reads")
+            or _state_is_scheduled_task_run(turn) or turn.get("is_request_recovery")
+            or _turn_has_artifact_delivery_contract(turn)
+            or getattr(getattr(turn["tool_registry"], "_evidence", None), "has_attachments", False)
+            or not request or supplies_page(request) or _explicit_read_targets(request)
+            or not _only_public_results(results) or any(browser_page_collection(row) for row in results)):
+        return
+    scope, outcomes = plan.output, workflow.outcomes
+    needed = set(scope.get("required_tool_names") or ())
+    if (scope.get("evidence_policy") != "fresh" or "browser_read_pages" not in (scope.get("selected_tool_names") or ())
+            or "browser_run_task" in needed or not set(scope.get("capabilities") or ()) <= {"web", "weather"}
+            or any(scope.get(key) for key in ("public_source_scope", "listing_snapshot", "learned_browser_skill", "browser_only"))
+            or not {row["kind"] for row in outcomes.values() if row["required"]} <= {
+                "fact", "source_link", "listed_link", "read_coverage"}):
+        return
+    goals = [row for row in outcomes.values() if row["required"] and row["status"] == "pending"
+             and row["kind"] == "fact" and not row.get("itemized")]
+    # One goal whose plan only needs the forecast has nothing to search for.
+    if not goals or "browser_read_pages" not in needed and len(goals) < 2:
+        return
+    if queries := _goal_queries(turn, outcomes, goals):
+        plan.output["initial_public_search"] = list(queries)
+        plan.response_requirements = {**(plan.response_requirements or {}), "_planned_reads": {
+            "search": list(queries), "pages": [], "named_source": False}}
 
 
 def _search_after_dead_pages(turn, scope, workflow, budget):
@@ -1516,10 +1995,9 @@ def _search_after_dead_pages(turn, scope, workflow, budget):
     from urllib.parse import urlsplit
 
     from nullion.agent_turn.destinations import (
-        _explicit_read_targets, _initial_public_discovery_queries, _public_discovery_outcomes, _requested_pages,
+        _explicit_read_targets, _public_discovery_outcomes, _requested_pages,
     )
     from nullion.plugins.browser_plugin.browser_config import browser_search_page, configured_search_term
-    from nullion.redaction import redact_text
     from nullion.search_coverage import observed_source_urls
 
     results, request = turn.get("tool_results", ()), _public_read_request(turn)
@@ -1529,13 +2007,8 @@ def _search_after_dead_pages(turn, scope, workflow, budget):
             or not _public_discovery_outcomes(scope, workflow.outcomes)
             or any(observed_source_urls(row.output) for row in _current_completed_receipts(results))):
         return None
-    goals = [row["description"][:300] for row in workflow.outcomes.values() if row["required"] and row["status"] == "pending"]
-    # What the plan calls the open question is all there is to search for. Contact details never leave with it.
-    flow = turn.get("tool_flow_context") or {}
-    queries = _initial_public_discovery_queries(
-        [goal for goal in goals if redact_text(goal) == goal and "@" not in goal
-         and not _repeats_saved_details(
-             goal, request, profile=flow.get("user_profile_context"), memory=flow.get("known_user_context"))][:3], workflow.outcomes, request=request) or ()
+    queries = _goal_queries(turn, workflow.outcomes, [row for row in workflow.outcomes.values()
+                                                      if row["required"] and row["status"] == "pending"])
     # The plan can have named a result page itself. Its engine did not answer, so the next one is asked.
     tried = [url for url in _requested_pages(results) if url and configured_search_term(url)]
     if {configured_search_term(url) for url in tried}.intersection(queries):
@@ -1557,7 +2030,8 @@ def _settle_planned_reads(turn, receipts, workflow, updates, denied):
 
     phase, ids = turn["public_read_batch"]
     metadata = turn.get("invocation_metadata") or {}
-    if not ids or {metadata.get(row.invocation_id, {}).get("tool_use_id") for row in receipts} != set(ids):
+    # A failed read can bring one more receipt, for the scope that its recovery opened.
+    if not ids or not set(ids) <= {metadata.get(row.invocation_id, {}).get("tool_use_id") for row in receipts}:
         return
     budget = current_budget()
     completed = _current_completed_receipts(receipts)
@@ -1676,10 +2150,43 @@ def _settle_planned_reads(turn, receipts, workflow, updates, denied):
     elif budget:
         # Finish gathering, never mark missing facts verified.
         updates["public_search_pages"] = ()
-        if turn.get("public_reads_stay_open"):
+        if turn.get("public_reads_stay_open") or _only_a_site_answered(turn, receipts, budget, workflow):
             return
         budget.finish_research("public_search_unavailable" if _nothing_found(turn, receipts, workflow, searches)
                                else "planned_reads_complete")
+
+
+def forecast_settled(results):
+    """Whether the forecast is in, or failed again after a corrected try. The answer then names it as missing."""
+    states = [row.status for row in results if row.tool_name == "weather_forecast"]
+    return "completed" in states or sum(state in {"failed", "denied"} for state in states) > 1
+
+
+def _companion_lookups_done(turn, workflow):
+    """Whether the planned pages and every public lookup planned beside them, such as the weather, are in.
+
+    The answer is then written from all of it, as after a plan of pages alone. Account, file and other reads can
+    need several steps, so they never end the gathering.
+    """
+    from nullion.agent_turn.policy import _completed_tool_names, _state_is_scheduled_task_run
+    from nullion.agent_turn.prepare import _only_answers_open
+    from nullion.public_reading import only_reads_public_pages, reads_public_pages
+    from nullion.turn_context_policy import _DIRECT_PUBLIC_READ_CAPABILITY_TAGS, _exact_scope_tools_for_capability
+
+    if (not turn.get("public_reads_stay_open") or turn.get("public_read_batch") or workflow is None
+            or _state_is_scheduled_task_run(turn)):
+        return False
+    results = turn.get("tool_results") or ()
+    scope = _publication_scope(results) or {}
+    companions = set(scope.get("capabilities") or ()) - {"web"}
+    if (not reads_public_pages(scope) or only_reads_public_pages(scope)
+            or not companions <= _DIRECT_PUBLIC_READ_CAPABILITY_TAGS):
+        return False
+    # A plan can select a lookup without calling it required.
+    done = _completed_tool_names(results) | ({"weather_forecast"} if forecast_settled(results) else set())
+    return (set(scope.get("required_tool_names") or ()) <= done
+            and all(_exact_scope_tools_for_capability(companion, done) for companion in companions)
+            and _only_answers_open(workflow, scope, turn["tool_registry"], results))
 
 
 def _items_of_other_lists(turn, receipts, workflow, scope, selected):
@@ -1706,6 +2213,33 @@ def _items_of_other_lists(turn, receipts, workflow, scope, selected):
     lists = {url for url in _read_addresses_of(earlier) if url and not configured_search_term(url)}
     rows = _listed_rows(lists.difference(turn.get("public_item_pages") or ()), earlier)
     return _planned_details(turn, rows, workflow, scope, selected=selected, closed=closed) or [] if rows else []
+
+
+def _menu_links_of_items(results, receipts, rows):
+    """Links that an item's page has on its own site: a sign-in, a venue or a category.
+
+    An item's page, or a narrower list, was linked by a heading of an earlier list of the same site.
+    Its headings, the pages below its own address and its links to other sites still count."""
+    from nullion.plugins.browser_plugin.browser_config import configured_search_term
+    from nullion.search_coverage import page_address
+
+    current = {row.invocation_id for row in receipts}
+    # An engine links its results through its own address. They belong to other sites.
+    listed = {page_address(link["url"]) for row in results if browser_page_collection(row) and row.invocation_id not in current
+              for doc in row.output.get("documents") or () if isinstance(doc, Mapping) and doc.get("url")
+              and not configured_search_term(doc["url"])
+              for link in doc.get("links") or () if isinstance(link, Mapping) and isinstance(link.get("url"), str)
+              and link.get("listing_heading_link") and urlparse(link["url"]).netloc == urlparse(doc["url"]).netloc}
+    items = {address for row in receipts for page in row.output.get("pages") or () if isinstance(page, Mapping)
+             and page.get("requested_url") and page_address(page["requested_url"]) in listed
+             for address in (page["requested_url"], page.get("page_url"))}
+
+    def menu(url, page):
+        (host, path, _), (own_host, own_path, _) = page_address(url), page_address(page)
+        return host == own_host and not path.startswith(own_path + "/")
+
+    return [row for row in rows if not row.get("heading") and row.get("source_page_url") in items
+            and menu(row["url"], row["source_page_url"])]
 
 
 def _planned_details(turn, receipts, workflow, scope, *, listing_only=False, selected=None, closed=frozenset()):
@@ -1776,6 +2310,9 @@ def _planned_details(turn, receipts, workflow, scope, *, listing_only=False, sel
               for _, _, index in records}
     candidates = [{**row, "content_link": True, "heading": True}
                   if (row["invocation_id"], row["json_pointer"]) in listed else row for row in candidates]
+    if listing_only:
+        menus = _menu_links_of_items(turn["tool_results"], receipts, candidates)
+        candidates = [row for row in candidates if row not in menus]
     from nullion.source_context_projection import native_document_title_field
 
     titles = [doc[key] for receipt in receipts for doc in receipt.output.get("documents", ())
@@ -1787,6 +2324,8 @@ def _planned_details(turn, receipts, workflow, scope, *, listing_only=False, sel
     if listing_only and not any(window.get("match") != "opening_hours"
                                 for field in fields if (window := field.get("date_window"))):
         links = _names_of_other_sites_first(links, candidates, turn["tool_results"])
+    if listing_only:
+        links = _few_undated_per_site(links, candidates, fields, receipts, listed)
     links = _named_sources_in_turn(links, plans, turn["tool_results"])
     if listing_only and not assignments and not any(
             field.get("date_window") or field.get("kind") == "source_link" for field in fields):
@@ -2023,6 +2562,33 @@ def _shows_wanted_day(row, windows):
     return False
 
 
+def _few_undated_per_site(links, candidates, fields, receipts, listed=frozenset()):
+    """For a schedule question, keep two links per site that show neither the asked day nor an item of their own.
+
+    A site's other pages are read two at a time, and a page about another day cannot settle this one.
+    """
+    windows = [window for field in fields if (window := field.get("date_window")) and window.get("match") == "schedule"]
+    if not windows:
+        return links
+    from nullion.research_evidence_nodes import dated_record_links
+
+    dated = {(receipt.invocation_id, f"/documents/{index}/links/{link}/url") for receipt in receipts
+             for index, doc in enumerate(receipt.output.get("documents") or ()) if isinstance(doc, dict)
+             for link in dated_record_links(doc, windows)[1]}
+    # What a page lists by name is an item too, even without a date beside it.
+    known = {row["url"] for row in candidates
+             if (row["invocation_id"], row["json_pointer"]) in dated | listed
+             or row.get("record_title") or row.get("record_ref") or _shows_wanted_day(row, windows)}
+    seen, kept = Counter(), {}
+    for url, title in links.items():
+        site = urlparse(url).netloc
+        if url not in known:
+            seen[site] += 1
+        if url in known or seen[site] <= 2:
+            kept[url] = title
+    return kept
+
+
 def _views_beside_items(rows, windows=()):
     """Links of a list that lead to the same list with other filters, or once more to an item it already names.
 
@@ -2149,7 +2715,7 @@ def _record_field_leads(ranked, requirements, slots, assignments):
 
 
 def _research_transition(
-    turn: Mapping, recovery_workflow=None, receipts=None, *, linked_read=None,
+    turn: Mapping, recovery_workflow=None, receipts=None, *, planned_read=None,
     decision: _ItemizedPublicationState | None = None,
     browser_calls: Iterable[Mapping] = (),
 ) -> _AgentTurnGraphState:
@@ -2178,11 +2744,11 @@ def _research_transition(
 
         if turn.get("retained_public_scope_repair") == "requested":
             updates["retained_public_scope_repair"] = "attempted"
-        if linked_read:
+        if planned_read:
             from nullion.agent_turn.destinations import _note_first_batch
 
-            _note_first_batch(turn, receipts, [linked_read])
-            return {**updates, "pending_tool_batch": [linked_read]}
+            _note_first_batch(turn, receipts, [planned_read])
+            return {**updates, "pending_tool_batch": [planned_read]}
         from nullion.request_outcomes import _reused_observation
 
         # Prior evidence belongs to the answer, not the current dispatch batch.
@@ -2218,6 +2784,7 @@ def _research_transition(
                 updates.update(itemized_fact_search_id=read["id"], itemized_fact_search_targets=targets)
                 return _bind_planned_reads(updates, current, [read])
             return {**updates, "pending_tool_batch": [read]}
+        _name_missing_search(turn, current, recovery_workflow)
         if read := _remaining_planned_read(turn, current, recovery_workflow):
             # A page that came with the plan still counts.
             arrived = dict(_captured_candidates(_current_completed_receipts(current)))
@@ -2227,9 +2794,15 @@ def _research_transition(
                 # What the searches find is opened like that of any other plan. Only then does the model go on.
                 _bind_source_reads(updates, [read])
                 return {**updates, "public_item_pages": (), "public_reads_stay_open": True}
+            if read["name"] == "web_search" and _opens_found_pages(turn, recovery_workflow):
+                return {**updates, "pending_tool_batch": [read], "public_read_batch": ("sources", (read["id"],)),
+                        "public_search_pages": (), "public_item_pages": (), "public_reads_stay_open": True}
             return {**updates, "pending_tool_batch": [read]}
         if read := _browser_takeover(turn, receipts):
             updates.update(itemized_fact_search_id=None, itemized_fact_search_targets={})
+            if turn.get("public_reads_stay_open"):
+                _bind_source_reads(updates, [read])
+                return updates
             return _bind_planned_reads(updates, turn["tool_results"], [read])
         if not turn.get("public_read_batch") and (read := _refused_search_read(turn, current)):
             if ids := turn.get("itemized_fact_read_ids"):
@@ -2264,6 +2837,11 @@ def _research_transition(
             if budget := current_budget():
                 updates.update(_finish_itemized_research(
                     {**turn, "workflow_checkpoint": recovery_workflow}, budget.source_completed))
+        if not updates.get("pending_tool_batch") and _companion_lookups_done(turn, recovery_workflow):
+            from nullion.research_budget import current_budget
+
+            if (budget := current_budget()) and budget.reason is None:
+                budget.finish_research("planned_reads_complete")
         return updates
 
     review = decision["publication"]

@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+from nullion.item_values import Values, _Text
 from nullion.page_answer import PACKET_CHARS, PAGE_CHARS, PageEvidence, answer_items, items_schema, plain, readable_items
 from nullion.tools import ToolResult
 
@@ -133,6 +134,53 @@ def test_a_date_counts_only_if_the_page_shows_it(text, quote, start, confirmed):
     assert (found.eligible, bool(found.presentation.fields[0].confirmed)) == (confirmed, confirmed)
 
 
+def _day_shown(text, *sessions, day_only=True):
+    from nullion.research_presentation import _reading_policy, _schedule_parts
+    found, = answer(plan({**when(match='schedule'), 'day_only': day_only}, NOTE), [item('Konzert Nord', *[
+        ('day', 'Konzert', 'P1', quote, start) for quote, start in sessions])], read(page(text)))
+    field = found.presentation.fields[0]
+    return _schedule_parts(field, _reading_policy(None)) if field.confirmed else None
+
+
+@pytest.mark.parametrize('day_only', [True, False])
+@pytest.mark.parametrize('between, kept', [
+    ('Stadtpark', True), ('$20 bis $35', True), ('December 26', True),
+    ('Konzert Nord Zugabe\n6 PM', False),  # Another time comes first.
+    ('December 27', False), ('Sonntag', False), ('Saturday', True), ('Morgen', False),
+    ('\nLesung Süd\nSaal 2', False), ('Saal 2\n', True)])  # A new paragraph can be the next event.
+def test_a_time_from_the_later_part_of_a_quote_is_the_next_one_on_the_page(between, kept, day_only):
+    day, clocks = _day_shown(f'December 26\nKonzert Nord\n{between}\n8 PM – 10 PM\nDecember 28\nLesung\n9 PM',
+                             ('December 26 Konzert Nord ... 8 PM – 10 PM', '2026-12-26T20:00'), day_only=day_only)
+    assert day == date(2026, 12, 26) and clocks == ('8:00 PM' if kept else '')
+    # The time of the next event is never this one's.
+    assert _day_shown('December 26\nKonzert Nord\n8 PM\nLesung\n9 PM', ('December 26 Konzert Nord ... 9 PM', '2026-12-26T21:00'))[1] == ''
+
+
+@pytest.mark.parametrize('links, kept', [
+    ([('e/1', 'Konzert Nord'), ('e/2', 'Lesung im Park')], False), ([('e/1', 'Konzert Nord'), ('orte/2', 'Lesung im Park')], True)])
+def test_the_time_of_the_next_event_in_a_list_is_not_taken(links, kept):
+    pages = read(page('December 26\nKonzert Nord\nLesung im Park\n9 PM', links=[(SITE + at, label) for at, label in links]))
+    found, = answer(plan(when(match='schedule'), NOTE), [
+        item('Konzert Nord', ('day', 'Konzert', 'P1', 'December 26 Konzert Nord ... 9 PM', '2026-12-26T21:00'))], pages)
+    assert found.presentation.fields[0].occurrence == ('2026-12-26T21:00' if kept else '2026-12-26')
+
+
+def test_an_unlinked_next_event_keeps_its_time_on_a_page_with_a_menu():
+    pages = read(page('December 26\nKonzert Nord\n\nLesung im Park\n9 PM', links=[(SITE + 'menu', 'Programm')]))
+    found, = answer(plan(when(match='schedule'), NOTE), [
+        item('Konzert Nord', ('day', 'Konzert', 'P1', 'December 26 Konzert Nord ... 9 PM', '2026-12-26T21:00'))], pages)
+    assert found.presentation.fields[0].occurrence == '2026-12-26'
+
+
+@pytest.mark.parametrize('second, shown', [
+    ('8 PM', 'Sat, Dec 26 & Sun, Dec 27, 8:00 PM'), ('3 PM', 'Sat, Dec 26, 8:00 PM · Sun, Dec 27, 3:00 PM'), ('', 'Sat, Dec 26, 8:00 PM · Sun, Dec 27')])
+def test_an_event_on_two_requested_days_names_both(second, shown):
+    text = f'December 26\nKonzert Nord\n8 PM\n\nDecember 27\nKonzert Nord\n{second or "Stadtpark"}'
+    clock = {'8 PM': 'T20:00', '3 PM': 'T15:00', '': ''}[second]
+    assert _day_shown(text, ('December 26\nKonzert Nord\n8 PM', '2026-12-26T20:00'),
+                      (f'December 27\nKonzert Nord\n{second}'.strip(), '2026-12-27' + clock)) == (None, shown)
+
+
 def test_the_day_after_the_window_leaves_the_item_out():
     found, = answer(plan(when(end='2026-12-26'), NOTE), [item('Konzert Nord', ('day', 'Sonntag', 'P1', 'December 27', '2026-12-27'))],
                     read(page('Konzert Nord\nDecember 27')))
@@ -164,6 +212,74 @@ def test_a_link_to_another_item_is_not_this_items_page():
     found, = answer(plan(NOTE, LINK), [item('Lampe Aurora klein', ('note', 'Im Regal', 'P1', 'Regal'), links=[{'link': 'P1-1', 'field': 'link'}])],
                     read(page(SHELF, links=SHELF_LINKS)))
     assert shown(found, 'Seite') == SITE + 'p/1'
+
+
+@pytest.mark.parametrize('authority', ['item_page', 'publisher'])
+@pytest.mark.parametrize('field', [{'field': 'link'}, {}])
+def test_a_link_that_says_the_same_at_every_item_takes_the_name_beside_it(authority, field):
+    names = ('Lampe Aurora klein', 'Lampe Borealis gross')
+    links = [(f'{SITE}p/{number}', label) for number, name in enumerate(names) for label in ('Schnellansicht', name, f'{name} kaufen')]
+    pages = read(page(SHELF, links=links))
+    assert [link.label for link in PageEvidence([pages]).pages[0].links] == list(names)
+    # With one place for a link, the writer need not say which one it means.
+    found, = answer(plan(NOTE, {**LINK, 'link_authority': authority}), [
+        item(names[1], ('note', 'Im Regal', 'P1', 'Regal'), links=[{'link': 'P1-2', **field}])], pages)
+    assert shown(found, 'Seite') == SITE + 'p/1'
+
+
+A, B, SHOWN = 'Lampe Aurora klein', 'Lampe Borealis gross', 'Schnellansicht'
+
+
+@pytest.mark.parametrize('links, labels', [
+    ([('p/1', '19:30')], ['19:30']),
+    ([('p/1', A), ('p/1#r', '(6)'), ('p/2', '(7)')], [A, '(7)']),
+    ([('p/1', '(6)'), ('p/1', A)], [A]),
+    ([('p/1', '1984'), ('p/1', 'In den Korb')], ['1984']),
+    ([('p/1', A), ('p/1#bewertungen', A), ('p/1', '20 € sparen')], [A, A]),
+    ([('p/1', SHOWN), ('p/1', f'Vergleichen mit {B}'), ('p/2', SHOWN), ('p/2', B)], [SHOWN, B]),
+    ([('p/1?c=1', A), ('p/1?c=1', 'Rot'), ('p/1?c=2', A), ('p/1?c=2', 'Blau')], [A, A])])
+def test_the_name_of_a_link(links, labels):
+    pages = read(page(SHELF, links=[(SITE + at, label) for at, label in links]))
+    assert [link.label for link in PageEvidence([pages]).pages[0].links] == labels
+
+
+def test_a_link_that_says_its_place_goes_before_one_that_does_not():
+    pages = read(page(SHELF, links=[(SITE + 'p/1', A), (SITE + 'karten', f'{A} Karten')]))
+    row = item(A, ('note', 'Im Regal', 'P1', 'Regal'), links=[{'link': 'P1-1'}, {'link': 'P1-2', 'field': 'link'}])
+    for authority in ('item_page', 'publisher'):
+        found, = answer(plan(NOTE, {**LINK, 'link_authority': authority}), [row], pages)
+        assert shown(found, 'Seite') == SITE + 'karten'
+    found, = answer(plan(NOTE, {**LINK, 'link_authority': 'supporting_source'}), [{**row, 'links': row['links'][:1]}], pages)
+    assert shown(found, 'Seite') != SITE + 'p/1'
+
+
+def test_two_cells_of_a_table_and_a_saving_are_no_price_range():
+    table = read(page(f'\t{A}\tLampe Leer\t{B}\nPreis\t$25\t-\t$38'))
+    items = [item(name, ('note', 'Preis', 'P1', 'Preis'), ('price', '$38', 'P1', '$38')) for name in (A, 'Lampe Leer', B)]
+    assert [shown(row, 'Preis') for row in answer(plan(NOTE, PRICE), items, table)] == [None, None, '$38']
+    prices = Values(_Text('$1,299 -$190 $1,109'), ()).kinds['price']
+    assert [len(values) for _, values in prices] == [1, 1, 1]
+
+
+@pytest.mark.parametrize('written, text', [('$\n1,109\n.99', '$1,109.99'), ('$\n677\n.99', '$677.99'), ('€\n1.109\n,99', '1.109,99 €')])
+def test_a_price_with_its_cents_on_a_line_of_their_own(written, text):
+    def found(said):
+        row, = answer(plan(NOTE, PRICE), [item('Lampe Aurora', ('note', 'Warm', 'P1', 'Warmes Licht'), ('price', said, 'P1', written))],
+                      read(page(f'Lampe Aurora\nWarmes Licht\n{written}\nIn den Warenkorb', title='Lampe Aurora')))
+        return shown(row, 'Preis')
+    assert found(text) == text
+    assert found(re.sub(r'[.,]99', '', text)) is None
+
+
+@pytest.mark.parametrize('written', ['$25.95-$38.49', '$25.95 – $38.49'])
+def test_both_ends_of_a_price_range_belong_to_the_event_of_the_page(written):
+    text = f'Folge Trio Aurora\nTrio Aurora\nHeute 19 Uhr\nKeller am Park\nIn den Kalender +\nKarten: {written}\nBald auch hier\nQuartett Borealis\n$70.00'
+    pages = read(page(text, title='Trio Aurora in Berlin', links=[(SITE + 'k', 'In den Kalender +'), (SITE + 'v', 'Keller am Park'), (SITE + 'b', 'Quartett Borealis')]))
+    def found(said, quote):
+        row, = answer(plan(NOTE, PRICE), [item('Trio Aurora', ('note', '19 Uhr', 'P1', 'Heute 19 Uhr'), ('price', said, 'P1', quote))], pages)
+        return shown(row, 'Preis')
+    assert found('$25.95–$38.49', f'Karten: {written}') == '$25.95–$38.49'
+    assert found('$70.00', '$70.00') is None
 
 
 def test_two_items_that_share_an_address_stay_apart():
@@ -345,6 +461,23 @@ def test_a_notice_the_writer_already_gave_is_not_repeated():
         assert shown(found, 'Datum') == expected
 
 
+def test_a_search_page_gives_no_notice_for_a_day(monkeypatch):
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://www.google.com/search?q={searchTerms}')
+    text = 'Museum Nord\nOpen Tue-Sun 10-18\nhttps://zeitung.example › 2026/12/26 › muse'
+    found, = answer(plan(when(match='opening_hours')), [item('Museum Nord', ('day', '10-18', 'P1', 'Open Tue-Sun 10-18'))],
+                    read(page(text, url='https://www.google.com/search?q=museum')))
+    assert '›' not in shown(found, 'Datum')
+
+
+@pytest.mark.parametrize('text, expected', [('Open 10-18.', 'Open 10-18'), ('10 a.m.–5 p.m.', '10 a.m.–5 p.m.'), ('In the U.S.', 'In the U.S.'),
+                                            ('Warten...', 'Warten'), ('9.5', '9.5'),
+                                            ('Rating 4.5.', 'Rating 4.5'), ('10 a 5 p. m.', '10 a 5 p. m.')])
+def test_only_a_full_stop_is_left_out_behind_a_label(text, expected):
+    from nullion.item_values import without_full_stop
+
+    assert without_full_stop(text) == expected
+
+
 def test_an_event_that_began_earlier_is_open_and_not_outside():
     found, = answer(plan(when(match='overlap')), [item('Konzert Nord', ('day', 'd', 'P1', 'December 1, 2026', '2026-12-01'))],
                     read(page('Konzert Nord\nSince December 1, 2026')))
@@ -373,10 +506,10 @@ def test_invisible_characters_never_hide_a_quote(raw, quote):
 FACT = {'kind': 'fact', 'required': True, 'status': 'pending', 'description': 'Öffnungszeiten'}
 
 
-def written(draft, *results):
+def written(draft, *results, request=''):
     from nullion.page_answer import prepare_prose
 
-    outcomes, evidence = {'hours': FACT, 'source': {**FACT, 'kind': 'source_link'}}, PageEvidence(results)
+    outcomes, evidence = {'hours': FACT, 'source': {**FACT, 'kind': 'source_link'}}, PageEvidence(results, request=request)
     tool = {'name': 'present_research_answer', 'input_schema': {'type': 'object', 'properties': {}}}
     request = prepare_prose({'tools': [tool], 'messages': []}, tool, outcomes=outcomes, evidence=evidence,
                             native={row.invocation_id: row for row in results})
@@ -397,6 +530,17 @@ def test_a_written_answer_binds_its_quotes_and_marks():
     # The answer links a page once, by its own words if it has them, and an unknown page leaves no trace.
     assert found['answer'].count(f'[[{own}]]') == 1 and 'P9' not in found['answer'] and f'[Haus]([[{own}]])' in found['answer']
     assert '[Anfahrt]([[E' in found['answer'] or 'Anfahrt' in found['answer']
+
+
+@pytest.mark.parametrize('answer, search_only', [
+    ('**36 Exemplare** sind da. [P1]', True), ('**36 Exemplare** sind da. [P1, P2]', False), ('28 Exemplare sind da. [P2]', False),
+    ('Das Buch ist da. [P1]', False), ('28 Exemplare. [P2]\nDavon 5 in Nord. [P1]', True), ('36 Exemplare sind da.', False),
+    ('1. Nord [P1]\n2. Süd [P1]', False), ('1. Nord hat 36. [P1]', True), ('28 Exemplare sind da. [P1]', False), ('128 Exemplare sind da. [P1]', True)])
+def test_a_number_that_only_a_search_page_gives_is_noticed(monkeypatch, answer, search_only):
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://www.google.com/search?q={searchTerms}')
+    pages = read(page('Übersicht: 36 Exemplare', url='https://www.google.com/search?q=exemplare'), page('28 Exemplare', url=SITE + 'katalog'))
+    _, evidence = written({'answer': answer, 'outcomes': []}, pages)
+    assert evidence.search_only is search_only
 
 
 @pytest.mark.parametrize('suggestions', [True, False])
@@ -442,12 +586,13 @@ def test_a_job_offers_no_menu_in_either_form(monkeypatch, scheduled):
     asked = []
     for name in ('prepare_prose', 'prepare_items'):
         monkeypatch.setattr(page_answer, name, lambda *args, **options: asked.append(options['suggestions']))
-    turn = Row(state={'tool_flow_context': {'scheduled_task_run': True} if scheduled else {}}, results=[], checkpoint=Row(outcomes={}))
+    turn = Row(state={'tool_flow_context': {'scheduled_task_run': True} if scheduled else {}}, results=[], checkpoint=Row(outcomes={}), usage={}, budget=None)
     for prose in (True, False):
-        writer = Row(tool={'name': 'form'}, prose_pages=prose, itemized=not prose, lookup='search', cited_scope=None, bounded=True, sections=None)
+        writer = Row(tool={'name': 'form'}, prose_pages=prose, itemized=not prose, lookup='search', cited_scope=None, bounded=True, sections=None,
+                     required_action=None)
         attempt = Row(evidence=Row(pages=object(), metrics={}, section_refs=None, compact=True, skip=None, displayed=[]), phase='final_answer',
                       planning_lookup=False, review_alternatives=False, publish_items=True)
-        provider._publication_request(Row(turn=turn, writer=writer), attempt, {'tools': [{'name': 'form'}]}, suggestions=True)
+        provider._publication_request(Row(turn=turn, writer=writer, source=Row(scope={})), attempt, {'tools': [{'name': 'form'}]}, suggestions=True)
     assert asked == [not scheduled] * 2
 
 
@@ -465,6 +610,39 @@ def test_a_cut_page_still_shows_the_passage_the_reader_marked():
     document = {'url': SITE + 'lang', 'text': text, 'links': [], 'research_passage_offsets': [{'start': at, 'end': at + 13}]}
     pages = PageEvidence([read(document)])
     assert 'Gebühr 42 EUR' in pages.message() and pages.message().index('Anfang') < pages.message().index('Gebühr')
+
+
+@pytest.mark.parametrize(('rows', 'names'), [(5, True), (900, True)])
+def test_a_place_in_a_table_keeps_the_names_of_its_columns(rows, names):
+    """A row far down in a long page says nothing without the line that names its columns."""
+    table = 'Klasse\tFrist\n' + ''.join(f'Gut {row}\t{row % 7 + 3} Jahre\n' for row in range(rows)) + 'Zaun\t7 Jahre\nStall\t10 Jahre\n'
+    table = table.replace('\t', '\t|\t')
+    text = 'Anfang ' + 'x ' * 70_000 + '\n\n' + table + '\n\n' + 'y ' * 40_000
+    at = text.index('Zaun')
+    message = PageEvidence([read({'url': SITE + 'lang', 'text': text, 'links': [],
+                                  'research_passage_offsets': [{'start': at, 'end': at + 4}]})]).message()
+    assert ('Klasse' in message) is names and 'Zaun\t|\t7 Jahre' in message and 'Stall\t|\t10 Jahre' in message
+    assert len(message) < 125_000
+
+
+def test_a_long_page_is_kept_whole_and_its_last_part_is_found():
+    from nullion.plugins.browser_plugin.browser_reads import MAX_PAGE_TEXT_CHARS, PageRead, _text_room
+    from nullion.plugins.browser_plugin.browser_research import rank_captured_document
+
+    text = 'Einleitung. ' + '\n\n'.join(f'Abschnitt {row} regelt andere Fragen.' for row in range(9_000)) + '\n\nZaun: 7 Jahre.'
+    assert _text_room(PageRead(url=SITE + 'lang', read_kind='text', max_text_chars=MAX_PAGE_TEXT_CHARS)) > len(text) > 300_000
+    assert _text_room(PageRead(url=SITE + 'lang', read_kind='text', max_text_chars=2_000)) == 2_000
+    document = {'url': SITE + 'lang', 'text': text, 'links': []}
+    # Opened without a search, so the reader marked nothing.
+    assert 'Zaun: 7 Jahre.' in PageEvidence([read(document)], request='Zaun Frist').message()
+    # Opened with a search for something else, which must not hide the place.
+    rank_captured_document(other := dict(document), 'Abschnitt 8000')
+    assert other['research_passage_offsets'] and 'Zaun: 7 Jahre.' in PageEvidence([read(other)], request='Zaun Frist').message()
+    for question in ('Welche Zäune? Welche Fristen für Zaunbau?', '栅栏的折旧年限是多少'):
+        line = '栅栏折旧：7年。' if question[0] == '栅' else 'Zaun: 7 Jahre.'
+        assert line in PageEvidence([read({**document, 'text': text + '\n\n栅栏折旧：7年。' + ' Ende' * 9_000})], request=question).message()
+    rank_captured_document(document, 'Zaun Frist')
+    assert 'Zaun: 7 Jahre.' in PageEvidence([read(document)]).message()
 
 
 def test_a_short_observed_part_does_not_hide_the_whole_page():
@@ -1125,7 +1303,6 @@ def test_a_passage_may_start_where_the_page_glued_two_fields_together(raw, quote
     assert bool(_Text(raw).finds_quote(quote)) is kept
 
 
-
 # --- Places that may have closed ---
 
 @pytest.mark.parametrize('first', [True, False])
@@ -1391,9 +1568,9 @@ def test_a_reply_names_each_open_part_of_the_question_once(named, added):
 
     # A goal that came along from an earlier question is not required.
     outcomes = {'time': {**FACT, 'status': 'verified'}, 'booking': FACT, 'price': FACT, 'extra': {**FACT, 'required': False}}
-    pages = SimpleNamespace(unproven=[], unknown_prices=[], still_open=named, follow_up=None)
+    pages = SimpleNamespace(unproven=[], unknown_prices=[], split_values=[], still_open=named, follow_up=None)
     owner = next(value for value in vars(reply).values() if hasattr(value, '_prose_reply'))
-    turn = SimpleNamespace(prepared=SimpleNamespace(turn=SimpleNamespace(checkpoint=SimpleNamespace(outcomes=outcomes), results=())), answer='Offen ab 9.',
+    turn = SimpleNamespace(_look_again=lambda answer: None, prepared=SimpleNamespace(turn=SimpleNamespace(checkpoint=SimpleNamespace(outcomes=outcomes), results=())), answer='Offen ab 9.',
                            attempt=SimpleNamespace(evidence=SimpleNamespace(pages=pages)), parsed=SimpleNamespace(errors=[]), _publish_partial=lambda: None)
     owner._prose_reply(turn)
     assert turn.partial_reply == '\n\n'.join(['Offen ab 9.', *added])
@@ -1508,10 +1685,10 @@ def test_sources_of_a_list_stand_below_their_entry_when_one_has_several():
     first, second = one[5:].strip(), two[5:].strip()
     assert linked('1. **Perle** – offen [P1]\n2. Kugel [P2] mit Garten') == f'1. **Perle** – offen {first}\n2. Kugel {second} mit Garten'
     assert linked('Teeläden:\n1. **Perle** [P1] – offen [P2]\n10. Kugel [P2]\n\nMehr dazu. [P1, P2]') == (
-        f'Teeläden:\n1. **Perle** – offen\n   {first} {second}\n10. Kugel\n    {second}\n\nMehr dazu.')
+        f'Teeläden:\n1. **Perle** {first} – offen\n10. Kugel {second}\n\nMehr dazu.')
     # However many marks an entry has, none of them reaches the reader.
-    many = linked('- ' + 'Offen. [P1, P2] ' * 7 + '\n- Kugel [P2]')
-    assert many == f"- {'Offen. ' * 7}".rstrip() + f'\n  {first} {second}\n- Kugel\n  {second}' and not re.search(r'P\d', many)
+    many = linked('- ' + 'Offen. [P1, P2] ' * 7 + '\n- Kugel')
+    assert many == f"- {'Offen. ' * 7}".rstrip() + f'\n  {first} {second}\n- Kugel' and not re.search(r'P\d', many)
     # A name that carries its link keeps it.
     assert '[Perle]([[' in linked('- [Perle](P1-1) [P1] und Kugel [P2]').splitlines()[0]
 
@@ -1522,10 +1699,58 @@ def test_an_answer_links_each_page_once():
     assert linked('Heute offen. [P1]\n\nMorgen zu. [P1, P2]\n\nEintritt frei. [P2, P1]') == f'Heute offen. {first}\n\nMorgen zu. {second}\n\nEintritt frei.'
     # A link with its own words is the better one, and the second one is only words.
     assert linked('Heute offen. [P1]\n\n[Zum Haus](P1) oder [Karten](P1).') == f'Heute offen.\n\n[Zum Haus]({first}) oder Karten.'
-    # Entries with one common source name it once. Otherwise each keeps its own.
-    assert linked('- Perle [P1]\n- Kugel [P1]\n- Rose [P1]') == f'- Perle\n- Kugel\n- Rose {first}'
-    assert linked('- Perle [P1]\n- Kugel [P2]\n- Rose [P1]') == f'- Perle {first}\n- Kugel {second}\n- Rose {first}'
-    assert linked('- Perle [P1]\n- Kugel\n- Rose [P1]') == f'- Perle {first}\n- Kugel\n- Rose {first}'
+    # Every entry has its source beside it, also if others share it. The text around the list repeats none of them.
+    assert linked('- Perle [P1]\n- Kugel [P1]\n- Rose [P1]') == f'- Perle {first}\n- Kugel {first}\n- Rose {first}'
+    assert linked('Tee: [P1]\n\n- Perle [P1]\n- Kugel [P2]\n- Rose [P1]\n  offen [P1]\n\nMehr. [P1]') == (
+        f'Tee:\n\n- Perle {first}\n- Kugel {second}\n- Rose {first}\n  offen\n\nMehr.')
+    assert linked('- 東京 [P1, P2]\n- 大阪 [P2, P1]') == f'- 東京\n  {first} {second}\n- 大阪\n  {second} {first}'
+    # The overview adds nothing beside an entry's own page. It stands once below the list, also if the opening cites it.
+    for opening in ('', 'Tee gibt es hier. [P2]\n\n'):
+        below = linked(opening + '- [Perle](P1-1) offen [P2]\n- [Kugel](P1) offen [P2]\nMehr dazu.')
+        assert below.startswith(opening.replace(' [P2]', '') + '- [Perle](')
+        assert below.endswith(f' offen\n\n{second}\n\nMehr dazu.') and below.count(second) == 1
+    # Words of the opening keep their link, and so does a text below the list.
+    assert linked('[Perle](P1-1) und mehr. [P2]\n\n- [Kugel](P1)').startswith('[Perle]([[')
+    assert linked('- [Kugel](P1)\n\nMehr dazu. [P2]').endswith(f'Mehr dazu. {second}')
+    again = linked('Heute zu. [P2]\n\n- [Kugel](P1)\n\nKarten kosten 5. [P2]')
+    assert again.startswith('Heute zu.\n\n') and again.endswith(f'\n\nKarten kosten 5. {second}') and again.count(second) == 1
+    # Details below an entry do not repeat its page, but keep one that the entry does not name.
+    assert linked('1. Perle [P1]\n   - 5 € [P1]\n   - offen [P2]\n2. Kugel [P1]\n   - 7 € [P1]') == (
+        f'1. Perle {first}\n   - 5 €\n   - offen {second}\n2. Kugel {first}\n   - 7 €')
+    # A page that the entry leaves out, because others share it, stays on the detail.
+    lost = linked('- [Perle](P1-1) offen [P2]\n  - 5 € [P2]\n- Kugel [P2]')
+    assert lost.endswith(f' offen\n  - 5 € {second}\n- Kugel {second}')
+    assert linked('- 朝\n  - 9:14 [P1]\n  - 10:14 [P1]') == f'- 朝\n  - 9:14 {first}\n  - 10:14 {first}'
+
+
+@pytest.mark.parametrize('own', ['b?q=zug', 'b/zug'])
+def test_an_address_that_only_leads_to_the_named_page_is_left_out_of_an_entry(own):
+    pages = read(page('Zug', links=((SITE + own, 'Karten'), (SITE + 'c?id=2', 'Zwei')), url=SITE + 'a'), page('Zug', url=SITE + 'b'),
+                 page('Zug', url=SITE + 'c?id=1'))
+    said = written({'answer': '- Zug [Karten](P1-1) [P2]\n- Bahn [Zwei](P1-2) [P3]', 'outcomes': []}, pages)[0]['answer']
+    # Two different queries name two pages.
+    assert said.splitlines()[0].count('[[') == 1 and said.count('[[') == 3
+
+
+@pytest.mark.parametrize('text, is_answer', [
+    ('- Perle [P1]\n- [Kugel](P2), offen [P2, P9]', True), ('今日は休み。[P1]', True), ('Ich sehe nach.', False)])
+def test_an_answer_sent_as_plain_text_gets_its_links_too(text, is_answer):
+    from nullion.page_answer import prepare_prose
+
+    pages = read(page('Perle'), page('Kugel', url=SITE + 'b'))
+    tool, evidence, diagnostics = {'name': 'present_research_answer', 'input_schema': {'type': 'object', 'properties': {}}}, PageEvidence((pages,)), {}
+    request = prepare_prose({'tools': [tool], 'messages': []}, tool, outcomes={'hours': FACT}, evidence=evidence,
+                            native={pages.invocation_id: pages}, diagnostics=diagnostics)
+    response = {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': text}]}
+    reply = request.decode(response)
+    if not is_answer:
+        assert reply == response
+        return
+    said = reply['content'][0]['input']
+    ids = re.compile(r'E\w+')
+    assert ids.sub('', said['answer']) == ids.sub('', linked(text)) and '[[E' in said['answer'] and not re.search(r'P\d', said['answer'])
+    # Without quotes it proves no part of the request.
+    assert said['outcome_updates'] == [] and diagnostics['writer_submission_state'] == 'plain_answer'
 
 
 def test_a_results_page_is_never_a_source(monkeypatch):
@@ -1533,6 +1758,20 @@ def test_a_results_page_is_never_a_source(monkeypatch):
     pages = read(page('Offen', url='https://suche.test/finden?q=tee', links=((SITE + 'b', 'Perle'),)), page('Offen', url=SITE + 'a?q=tee'))
     found, _ = written({'answer': 'Offen. [P1, P2] Mehr: [Suche](P1) und [Perle](P1-1). [P1]', 'outcomes': []}, pages)
     assert re.fullmatch(r'Offen\. \[\[E\w+\]\] Mehr: Suche und \[Perle\]\(\[\[E\w+\]\]\)\.', found['answer']), found['answer']
+
+
+def test_an_item_from_a_results_page_gets_the_opened_page_of_its_venue(monkeypatch):
+    from nullion.research_presentation import render_research_items
+
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://suche.test/finden?q={searchTerms}')
+    pages = read(page('Teeabend\nHaus Perle, 20 Uhr', url='https://suche.test/finden?q=tee'), page('Haus Perle', url=SITE + 'perle', title='Haus Perle'),
+                 page('Teefest\n19 Uhr', url=SITE + 'fest', title='Teefest'))
+    rows = answer(plan(NOTE), [
+        {**item('Teeabend', ('note', '20 Uhr', 'P1', 'Haus Perle, 20 Uhr')), 'links': [{'link': 'P1'}, {'link': 'P2'}]},
+        {**item('Teefest', ('note', '19 Uhr', 'P3', '19 Uhr')), 'links': [{'link': 'P3'}, {'link': 'P2'}]}], pages)
+    assert [row.presentation.related_links for row in rows] == [(SITE + 'perle',), ()]
+    said = render_research_items([row.presentation for row in rows])
+    assert said.count(SITE + 'perle') == 1 and 'suche.test' not in said
 
 
 @pytest.mark.parametrize(('text', 'kept'), [
@@ -1561,3 +1800,424 @@ def test_a_number_inside_another_one_stays_and_the_link_is_the_page_of_the_shown
     field, = row.presentation.fields
     dropped = long.startswith(short + ' ')
     assert (field.value, field.source_url) == ((long, SITE + 'b') if dropped else (f'{short} · {long}', SITE + 'a'))
+
+
+RATING = {'id': 'rating', 'label': 'Bewertung', 'kind': 'fact', 'required': False}
+
+
+def shelf(boots, *, linked=True):
+    """A shop's list: the brand on a line of its own, a menu word as a badge, and an address with a number for each item."""
+    text = 'Damen Stiefel\nREI Outlet\n' + '\n'.join(
+        f'{brand}\n{name}\n$69.87\nREI OUTLET\n41 reviews with an average rating of {stars} out of 5 stars\n' for brand, name, stars in boots)
+    links = [(SITE + 'sale/outlet', 'REI Outlet')] + [
+        (SITE + f"product/C{number}/{brand} {name}".lower().replace(' ', '-'), f'{brand}\n{name}')
+        for number, (brand, name, _) in enumerate(boots, 101) if linked]
+    return read(page(text, url=SITE + 'c/stiefel', links=links))
+
+
+BOOTS = [('Nordlicht', 'Tempo Wanderstiefel', '4.3'), ('Nordlicht', 'Eco Wanderstiefel', '4.7'), ('Aurora', 'Gipfel Bergstiefel', '4.1')]
+
+
+@pytest.mark.parametrize('name, stars, proven', [
+    ('Nordlicht Tempo Wanderstiefel', '4.3', True), ('Nordlicht Eco Wanderstiefel', '4.7', True),
+    ('Nordlicht Eco Wanderstiefel', '4.1', False), ('Nordlicht Tempo Wanderstiefel', '4.7', False)])
+def test_a_badge_between_a_name_and_its_rating_is_no_item(name, stars, proven):
+    found = answer(plan(PRICE, RATING), [item(name, ('price', '$69.87', 'P1', f'{name[10:]} $69.87'), (
+        'rating', f'{stars} out of 5', 'P1', f'41 reviews with an average rating of {stars} out of 5 stars'))], shelf(BOOTS))
+    ratings = [field for row in found for field in row.presentation.fields if field.label == 'Bewertung' and field.confirmed and (field.value or field.statement)]
+    assert bool(ratings) is proven
+
+
+@pytest.mark.parametrize('address', ['https://other.example.org/sony-xm5', SITE + 'deals/sony-xm5'])
+@pytest.mark.parametrize('name, price, proven', [('Bose Ultra Kopfhörer', '$299', True), ('Bose Ultra Kopfhörer', '$329', False)])
+def test_an_item_linked_elsewhere_keeps_its_own_price(address, name, price, proven):
+    text = """Kopfhörer im Vergleich
+Sony XM5
+Bose Ultra Kopfhörer
+Sehr bequem.
+$299
+Sony XM5
+Sehr leise.
+$329
+Sennheiser Momentum Kopfhörer
+Langer Akku.
+$279
+Fazit: Sony XM5 gewinnt. Sony XM5 ist leicht."""
+    links = [(SITE + 'reviews/bose-ultra', 'Bose Ultra Kopfhörer'), (SITE + 'reviews/sennheiser-momentum', 'Sennheiser Momentum Kopfhörer'), (address, 'Sony XM5')]
+    found = answer(plan(PRICE), [item(name, ('price', price, 'P1', price))], read(page(text, url=SITE + 'reviews', links=links)))
+    prices = [field for row in found for field in row.presentation.fields if field.label == 'Preis' and field.confirmed and (field.value or field.statement)]
+    assert bool(prices) is proven
+
+
+def test_the_price_of_the_next_item_is_not_that_of_a_sold_out_one():
+    text = """Sony XM5 im Angebot
+Bose Ultra Kopfhörer
+Ausverkauft
+Sony XM5
+$329
+Sennheiser Momentum Kopfhörer
+$279
+Tipp: Sony XM5 ist leicht."""
+    links = [(SITE + 'reviews/bose-ultra', 'Bose Ultra Kopfhörer'), (SITE + 'reviews/sennheiser-momentum', 'Sennheiser Momentum Kopfhörer'),
+             (SITE + 'deals/sony-xm5', 'Sony XM5')]
+    found = answer(plan(PRICE), [item('Bose Ultra Kopfhörer', ('price', '$329', 'P1', '$329'))], read(page(text, url=SITE + 'reviews', links=links)))
+    assert not [field for row in found for field in row.presentation.fields if field.label == 'Preis' and field.confirmed and (field.value or field.statement)]
+
+
+@pytest.mark.parametrize('prices, proven', [(('€80', '€95', '€70'), 3), (('€95', '€70', '€80'), 0)])
+def test_a_price_above_its_name_stays_there_when_the_menu_has_numbers_too(prices, proven):
+    text = 'Damen Schuhe Winter\n€80\nRoter Lederstiefel\n€95\nBlauer Lederstiefel\n€70\nGrüner Lederstiefel'
+    names = ('Roter Lederstiefel', 'Blauer Lederstiefel', 'Grüner Lederstiefel')
+    links = [(SITE + 'de/12/schuhe', 'Damen Schuhe Winter')] + [(SITE + f'de/{number}/stiefel', name) for number, name in enumerate(names, 4567)]
+    found = answer(plan(PRICE), [item(name, ('price', price, 'P1', price)) for name, price in zip(names, prices)],
+                   read(page(text, url=SITE + 'de/12/schuhe', links=links)))
+    assert sum(field.label == 'Preis' and field.confirmed and bool(field.value or field.statement)
+               for row in found for field in row.presentation.fields) == proven
+
+
+@pytest.mark.parametrize('one, two, together', [
+    ('product/C1/roter-stiefel', 'product/C22/blauer-stiefel', True), ('2026/12/26/konzert', '2026/12/27/lesung', True),
+    ('product/C1/roter-stiefel', 'help/C2/versand', False), ('events/a', 'events/b', True), ('12/a', '13/b', False)])
+def test_items_with_a_numbered_folder_each_lie_beside_each_other(one, two, together):
+    from nullion.item_values import Card
+
+    assert Card(0, 'Roter Stiefel', SITE + one).beside(SITE + two, numbered=True) is together
+
+
+@pytest.mark.parametrize('label, address, title', [
+    ('Nordlicht\nEco Stiefel', 'product/1/nordlicht-eco-stiefel', 'Nordlicht Eco Stiefel'),
+    ('On\nWolke 2 Stiefel', 'product/2/on-wolke-stiefel', 'On Wolke 2 Stiefel'), ('Ab\nWolke Stiefel', 'product/2/wolke-stiefel', 'Ab'),
+    ('Konzert Nord\nSaal 2', 'events/konzert-nord', 'Konzert Nord'), ('Nordlicht\n$69', 'product/1/nordlicht', 'Nordlicht')])
+def test_a_brand_above_the_name_belongs_to_the_link(label, address, title):
+    from nullion.page_answer import _link_title
+
+    assert _link_title(label, SITE + address) == title
+
+
+@pytest.mark.parametrize('unit, said, unknown', [
+    ('millions', '$74.355 billion', 0), ('Millionen', '74,355 Mio. $', 0), ('millions', '$74.4 billion', 1), ('millions', '$743.55 million', 1),
+    ('millions', '$7.4355 billion', 1), ('millions', '$74.355-80.1 billion', 1), ('thousands', '$74.355 million', 0), ('thousands', '$74.355 billion', 1),
+    ('Stück', '$74.355 billion', 1)])
+def test_an_amount_can_be_written_in_another_scale_than_on_its_page(unit, said, unknown):
+    _, evidence = written({'answer': f'Umsatz: {said}. [P1]', 'outcomes': []}, read(page(f'Angaben in {unit}\nNettoumsatz $ 74,355 $ 65,978')))
+    assert len(evidence.unknown_prices) == unknown
+
+
+@pytest.mark.parametrize('text, value', [
+    ('$74.355 billion', '74355000000'), ('€1.234 Mio.', '1234000000'), ('1.234 Millionen €', '1234000000'), ('$74,355 million', '74355000000'),
+    ('$1.299', '1299'), ('€1.234 million', '1234000')])
+def test_a_point_before_an_english_scale_word_parts_the_decimals(text, value):
+    from decimal import Decimal
+    from nullion.item_values import _amounts
+
+    assert {amount for _, amount in _amounts(text.lower())} == {Decimal(value)}
+
+
+@pytest.mark.parametrize('search_only', [True, False])
+def test_a_finished_answer_says_that_a_number_is_only_from_a_search_summary(search_only):
+    from types import SimpleNamespace
+    from nullion.agent_turn.reply import _ResearchReply
+
+    pages = SimpleNamespace(unproven=[], unknown_prices=[], split_values=[], still_open={}, search_only=search_only, follow_up=None)
+    reply = SimpleNamespace(
+        prepared=SimpleNamespace(turn=SimpleNamespace(results=[], checkpoint=SimpleNamespace(outcomes={'o': {'required': True, 'status': 'verified'}}))),
+        attempt=SimpleNamespace(evidence=SimpleNamespace(pages=pages)), parsed=SimpleNamespace(errors=[], choices=None),
+        answer='36 Exemplare sind da.', _accept_answer=lambda: None)
+    _ResearchReply._prose_reply(reply)
+    assert reply.answer.startswith('36 Exemplare sind da.') and ('search summary' in reply.answer) is search_only
+
+
+def worked(*rows, sources=None, url=SITE + 'search'):
+    """A browser worker's result. A row is (role, quote, index of its item, its page)."""
+    observations = []
+    for index, (role, quote, *rest) in enumerate(rows):
+        owner, source = (*rest, None, None)[:2]
+        observations.append({'label': 'Gesehen', 'quote': quote, 'value': quote, 'semantic_role': role, 'source_index': source or 0,
+                             'native_observation_index': index, **({'native_entity_index': owner} if type(owner) is int else {}),
+                             **({'native_entity_indices': owner} if isinstance(owner, list) else {})})
+    return ToolResult('worker', 'browser_run_task', 'completed', {
+        'result_kind': 'source_observations', 'report_status': 'completed', 'page_url': url, 'observations': observations,
+        'sources': sources or [{'source_id': 3, 'captured_at': 1.0, 'page_url_ref': True}]})
+
+
+def test_two_items_of_a_browser_worker_can_have_the_same_times():
+    slots = '19:15\n19:30\n19:45'
+    result = worked(('entity', 'Trattoria Nove'), ('attribute', slots, 0), ('entity', 'Giano'), ('attribute', slots, 2),
+                    ('context', '8. Januar 2027', [0, 2]))
+    shown_page, = PageEvidence([result]).pages
+    assert [text for _, text in shown_page.parts].count(slots) == 2
+    assert '(Gesehen of Giano)\n' + slots in PageEvidence([result]).message()
+    found = answer(plan(NOTE), [item('Trattoria Nove', ('note', '19:15, 19:30, 19:45', 'P1', slots)),
+                                item('Giano', ('note', '19:15, 19:30, 19:45', 'P1', 'Giano\n' + slots))], result)
+    assert [row.presentation.title for row in found] == ['Trattoria Nove', 'Giano']
+    assert [shown(row, 'Hinweis') for row in found] == ['19:15, 19:30, 19:45'] * 2
+
+
+@pytest.mark.parametrize('name, quote, kept', [
+    ('Hotel Adler', '$251', True), ('Hotel Adler', 'Hotel Adler $251', True), ('Hotel Krone', '$251', False),
+    ('Hotel Krone', '$180', True), ('Hotel Adler', 'Hotel Krone\n$180', False), ('Hotel Adler', '$99', False)])
+def test_a_price_of_a_browser_worker_belongs_to_the_item_it_was_seen_with(name, quote, kept):
+    result = worked(('entity', 'Hotel Adler'), ('attribute', '$251', 0), ('entity', 'Hotel Krone'), ('attribute', '$180', 2), ('attribute', '$99'))
+    stats = {}
+    found = answer(plan(PRICE), [item(name, ('price', quote.split()[-1], 'P1', quote))], result, stats=stats)
+    assert any(field.label == 'Preis' and field.value for row in found for field in row.presentation.fields) is kept, stats
+
+
+@pytest.mark.parametrize('price, kept', [('$166', True), ('$138', False)])
+def test_rooms_that_differ_in_one_word_keep_their_own_prices(price, kept):
+    result = worked(('entity', '1 King Junior Suite Hearing Accessible'), ('attribute', '$166', 0),
+                    ('entity', '1 King Studio Suite Hearing Accessible'), ('attribute', '$138', 2))
+    found = answer(plan(PRICE), [item('1 King Junior Suite Hearing Accessible', ('price', price, 'P1', price))], result)
+    assert any(field.label == 'Preis' and field.value for row in found for field in row.presentation.fields) is kept
+
+
+def checked(result, name, text, quote, *others):
+    """How a fact of a browser worker's result comes out: 'proven', 'unclear' or why it is refused."""
+    from nullion.page_answer import _ItemCheck
+
+    proof = _ItemCheck(PageEvidence([result]), {result.invocation_id: result}, name, TODAY, 'America/New_York', (name, *others)).prove(
+        {'field': 'x', 'text': text, 'page': 'P1', 'quote': quote})
+    return proof if isinstance(proof, str) else 'unclear' if proof.fact.get('unclear') else 'proven'
+
+
+def test_a_longer_name_is_another_item():
+    result = worked(('entity', 'Laden 5'), ('attribute', '$10', 0), ('entity', 'Laden 5 Nord'), ('attribute', '$20', 2))
+    assert [checked(result, 'Laden 5', price, price) for price in ('$10', '$20')] == ['proven', 'value_of_another_item']
+    # Without rows of its own the name fits two others.
+    result = worked(('entity', 'Laden 5 Nord'), ('attribute', '$10', 0), ('entity', 'Laden 5 Ost'), ('attribute', '$20', 2))
+    assert checked(result, 'Laden 5', '$20', '$20') == 'unclear'
+    assert checked(result, 'Laden 5', '$20', '$20', 'Laden 5 Nord', 'Laden 5 Ost') == 'value_of_another_item'
+    # A quote that joins two rows of one of them doesn't say which one is meant.
+    result = worked(('entity', 'Laden 5 Nord'), ('attribute', '256 GB', 0), ('attribute', '$10', 0),
+                    ('entity', 'Laden 5 Ost'), ('attribute', '512 GB', 3), ('attribute', '$20', 3))
+    assert checked(result, 'Laden 5', '$10', '256 GB\n$10') == 'unclear'
+
+
+def test_a_name_counts_as_the_worker_gave_it_not_with_all_of_its_line():
+    result = worked(('entity', 'Hotel Adler · 4 Sterne'), ('attribute', '$10', 0), ('entity', 'Hotel Adler Nord'), ('attribute', '$20', 2))
+    result.output['observations'][0]['value'] = 'Hotel Adler'
+    assert [checked(result, 'Hotel Adler', price, price) for price in ('$10', '$20')] == ['proven', 'value_of_another_item']
+
+
+def test_an_item_that_the_worker_calls_by_its_number_is_known_by_its_line():
+    result = worked(('entity', '2190\nAcela\nab 5:27'), ('attribute', '$95', 0), ('entity', '2150\nAcela\nab 7:57'), ('attribute', '$117', 2))
+    for index, number in ((0, '2190'), (2, '2150')):
+        result.output['observations'][index]['value'] = number
+    assert [checked(result, 'Acela 2190', price, price) for price in ('$95', '$117')] == ['proven', 'value_of_another_item']
+    assert checked(result, 'Acela', '$95', '$95') == 'unclear'
+
+
+def test_a_row_that_nobody_gave_to_the_item_is_shown_as_unclear():
+    result = worked(('entity', 'Trattoria Nove'), ('attribute', '19:15', 0), ('attribute', '20:30'), ('attribute', '21:45'))
+    result.output['observations'][3]['not_confirmed_for'] = 'Giano'
+    assert checked(result, 'Giano', '19:15', '19:15') == 'unclear'
+    assert checked(result, 'Giano', '19:15', '19:15', 'Trattoria Nove') == 'value_of_another_item'
+    assert checked(result, 'Giano', '21:45', '21:45') == 'unclear'
+    assert checked(result, 'Trattoria Nove', '21:45', '21:45') == 'value_of_another_item'
+    # The page has only this item.
+    assert checked(result, 'Trattoria Nove', '20:30', '20:30') == 'proven'
+
+
+def test_what_holds_for_the_whole_page_holds_for_each_item():
+    result = worked(('entity', 'Giano'), ('entity', 'Trattoria Nove'), ('context', '8. Januar 2027'), ('context', '$30'), ('attribute', '20:30'))
+    assert checked(result, 'Giano', '8. Januar 2027', '8. Januar 2027') == 'proven'
+    assert checked(result, 'Giano', '20:30', '20:30') == 'unclear'
+    # A price needs its item all the same.
+    assert checked(result, 'Giano', '$30', '$30') == 'price_of_another_item'
+
+
+def test_two_items_with_one_name_stay_two():
+    result = worked(('entity', 'Filiale'), ('attribute', 'Hauptstr. 5', 0), ('attribute', '$10', 0),
+                    ('entity', 'Filiale'), ('attribute', 'Marktplatz 1', 3), ('attribute', '$20', 3))
+    assert checked(result, 'Filiale', '$10', '$10') == 'unclear'
+    assert checked(result, 'Filiale', '$10', 'Hauptstr. 5\n$10') == 'proven'
+    assert checked(result, 'Filiale', '$20', 'Hauptstr. 5\n$20') == 'quote_not_on_page'
+
+
+def test_a_price_in_the_row_below_its_room_is_found():
+    result = worked(('entity', 'Hotel Adler'), ('attribute', 'Deluxe room', 0), ('attribute', '$251', 0))
+    assert checked(result, 'Hotel Adler', 'Deluxe room $251', 'Deluxe room\n$251') == 'proven'
+
+
+def test_a_browser_worker_names_the_page_of_each_row_and_its_own_words_prove_nothing():
+    result = worked(('entity', 'Hotel Adler', None, 0), ('attribute', '$251', 0, 0), ('entity', 'Museum', None, 1), sources=[
+        {'source_id': 1, 'captured_at': 1.0, 'source_url': SITE + 'hotel'}, {'source_id': 2, 'captured_at': 2.0, 'source_url': SITE + 'museum'}])
+    evidence = PageEvidence([result])
+    assert {page.url: [text for _, text in page.parts] for page in evidence.pages} == {
+        SITE + 'hotel': ['Hotel Adler', '$251'], SITE + 'museum': ['Museum']}
+    assert not any(evidence.places(page, 'Gesehen') for page in evidence.pages)
+
+
+def test_an_answer_written_without_the_form_shows_links_instead_of_page_marks(monkeypatch):
+    from nullion.page_answer import link_page_marks
+
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://www.google.com/search?q={searchTerms}')
+
+    results = read(page('36 Exemplare', url='https://www.google.com/search?q=buch'), page('Katalog', url=SITE + 'katalog'))
+    evidence, native = PageEvidence([results]), {results.invocation_id: results}
+    marks = {entry.url: entry.id for entry in evidence.pages}
+    catalog, search = marks[SITE + 'katalog'], marks['https://www.google.com/search?q=buch']
+    text = link_page_marks(f'36 Exemplare. [{search}]\n\nDer [Katalog]({catalog}) ist leer. [{search}] [{catalog}]', evidence, native)
+    assert f'[Katalog]({SITE}katalog)' in text and not re.search(r'\bP\d', text) and 'google' not in text
+    assert text.startswith('36 Exemplare.\n\nDer ')
+    # Words in brackets and an unknown mark's words stay.
+    assert link_page_marks('Siehe [Anhang] und [1].', evidence, native) == 'Siehe [Anhang] und [1].'
+    assert link_page_marks('Der [Bericht](P9) fehlt.', evidence, native) == 'Der Bericht fehlt.'
+
+
+def test_each_part_of_a_question_finds_its_own_place():
+    filler = '\n\n'.join(f'Zeitraum und Frist nach Tabelle {row}.' for row in range(9_000))
+    document = {'url': SITE + 'lang', 'text': filler + '\n\nZaun: 7 Jahre.' + '\n\nEnde.' * 300, 'links': []}
+    detail = 'Zeitraum, Frist und Tabelle ' * 3
+    assert 'Zaun: 7 Jahre.' in PageEvidence([read(document)], request='Zaun ' + detail, questions=(detail, 'Wie lange beim Zaun?')).message()
+
+
+def worker_rows(*rows):
+    """Rows of a browser worker, given as (number, value, number of the item's row)."""
+    return ToolResult('w', 'browser_run_task', 'completed', {
+        'result_kind': 'source_observations', 'page_url': SITE + 'liste', 'sources': [{'source_id': 3, 'captured_at': 1.0, 'page_url_ref': True}],
+        'observations': [
+            {'source_index': 0, 'native_observation_index': number, 'label': 'x', 'value': value, 'quote': value,
+             **({'semantic_role': 'entity'} if of is None else {'semantic_role': 'attribute', 'native_entity_index': of})}
+            for number, value, of in rows]})
+
+
+def test_a_value_that_the_browser_worker_linked_to_an_item_is_that_items():
+    # Row 3 was left out of the saved result, so places and numbers differ. Both items have the same score.
+    work = worker_rows((0, 'Hotel Aurora', None), (1, '8.1/10', 0), (2, '217 €', 0), (4, 'Pension Birke', None), (5, '255 €', 4),
+                       (6, '8.1/10', 4), (7, '9.4/10', 0))
+    fields = PRICE, {'id': 'score', 'label': 'Note', 'kind': 'fact', 'required': False}
+    found = answer(plan(*fields), [item(name, ('price', price, 'P1', price), ('score', '8.1/10', 'P1', '8.1/10'))
+                                   for name, price in (('Hotel Aurora', '217 €'), ('Pension Birke', '255 €'))], work)
+    assert [(shown(row, 'Preis'), shown(row, 'Note')) for row in found] == [('217 €', '8.1/10'), ('255 €', '8.1/10')]
+    # Each value is read with the name of its item.
+    assert '(x of Pension Birke)\n255 €' in PageEvidence([work]).message()
+
+
+@pytest.mark.parametrize('first, second', [('Hotel Aurora', 'Pension Birke'), ('Hilton Boston', 'Hilton Boston Downtown'),
+                                           ('Hotel Aurora', 'Hotel Aurora Süd')])
+@pytest.mark.parametrize('alone', [False, True])
+def test_a_value_linked_to_a_similar_name_is_not_this_items(first, second, alone):
+    work = worker_rows((0, first, None), (1, '217 €', 0), (2, 'Frühstück inklusive', 0),
+                       (3, second, None), (4, '255 €', 3), (5, 'Parkplatz kostenlos', 3))
+
+    def values(*wanted):
+        found = answer(plan(PRICE, NOTE), [item(name, ('price', price, 'P1', price), ('note', note, 'P1', note))
+                                           for name, price, note in (wanted[:1] if alone else wanted)], work)
+        return [str(row.presentation) for row in found]
+
+    right = values((first, '217 €', 'Frühstück inklusive'), (second, '255 €', 'Parkplatz kostenlos'))
+    assert '217 €' in right[0] and 'Frühstück' in right[0] and (alone or '255 €' in right[1] and 'Parkplatz' in right[1])
+    wrong = str(values((first, '255 €', 'Parkplatz kostenlos'), (second, '217 €', 'Frühstück inklusive')))
+    assert not any(value in wrong for value in ('217 €', '255 €', 'Frühstück', 'Parkplatz'))
+
+
+def test_a_short_name_that_fits_two_rows_gets_their_price_only_with_a_mark():
+    work = worker_rows((0, 'Hotel Aurora Nord', None), (1, '217 €', 0), (2, 'Hotel Aurora Süd', None), (3, '255 €', 2))
+    found, = answer(plan(PRICE), [item('Hotel Aurora', ('price', '217 €', 'P1', '217 €'))], work)
+    field, = found.presentation.fields
+    assert not field.confirmed
+
+
+@pytest.mark.parametrize('request_text, said, unknown', [
+    ('under 600 dollars total', 'Each total is under $600.', []), ('unter 600 Euro', 'Alle liegen unter 600 €.', []),
+    ('600ドル以下', '合計は $600 以下です。', []), ('under $1,200', 'Both stay below $1,200.', []),
+    ('under 600 dollars total', 'Each total is under $700.', ['$700']), ('', 'Each total is under $600.', ['$600']),
+    ('under 600 dollars total', '| Birch House | $600 |', ['$600']), ('under 600 dollars total', '- Birch House: $600', ['$600']),
+    ('under 600 dollars total', '### Birch House, $600', ['$600']), ('under $50', 'Both stay below $50.', []),
+    ('tickets on January 15 for 2 adults', 'A ticket costs $15.', ['$15']), ('tickets on January 15 for 2 adults', 'Parking costs $2 per hour.', ['$2']),
+    ('a hotel in January 2027', 'The room costs $2,027.', ['$2,027']), ('a hotel in January 2027', 'The room costs $2027.', ['$2027'])])
+def test_a_sentence_can_repeat_a_number_from_the_question(request_text, said, unknown):
+    _, evidence = written({'answer': f'{said} [P1]', 'outcomes': []}, read(page('Birch House $447 total')), request=request_text)
+    assert evidence.unknown_prices == unknown
+
+
+def test_an_open_detail_is_looked_up_on_the_items_own_unread_page_first():
+    from nullion.agent_turn.discovery import _select_itemized_action
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    outcomes = plan({'id': 'price', 'label': 'Preis', 'kind': 'fact', 'required': True},
+                    {'id': 'size', 'label': 'Größe', 'kind': 'fact', 'required': True, 'qualifies_item': True})
+    own, other = SITE + 'p/nordlicht', SITE + 'hilfe'
+    listing = read(page('Nordlicht Stiefel\n12 €', url=SITE + 'liste', title='Stiefel', links=((own, 'Nordlicht Stiefel'), (other, 'Hilfe'))))
+    asked = [item('Nordlicht Stiefel', ('price', '12 €', 'P1', '12 €'), links=[{'field': 'price', 'link': 'P1-1'}, {'field': 'price', 'link': 'P1-2'}])]
+    found, = answer(outcomes, asked, listing)
+    assert found.linked_destinations == (own,)
+    tools = ToolRegistry()
+    tools.register(ToolSpec('browser_read_pages', 'Read', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 5,
+                            independent_batch=('pages', 'independent_pages')), lambda _: None)
+    with research_context() as budget:
+        budget.activate()
+        step = _select_itemized_action({'verified_items': (found,), 'results': [listing], 'registry': tools, 'budget': budget, 'scope': {},
+                                        'submission': {}, 'outcomes': outcomes, 'unopened_links': {own, other}})
+    assert [row['url'] for row in step['selected'][0]['input']['pages']] == [own]
+    # Once it was read, nothing asks for it again.
+    opened = read(page('Nordlicht Stiefel\n12 €', url=own, title='Nordlicht Stiefel'), call='call-2')
+    assert answer(outcomes, asked, listing, opened)[0].linked_destinations == ()
+
+
+@pytest.mark.parametrize('text,quote,price,of', [
+    # The quote starts with its own heading, goes on into the next one, covers both, or has none.
+    ('Hall Ticket + Film\nAdult\n$44.95\nHall Ticket\nBook ahead.\nAdult\n$39.95\nTickets', 'Hall Ticket Book ahead. Adult $39.95', '$39.95', 'Hall Ticket'),
+    ('Hall Ticket\nAdult\n$39.95\nHall Ticket + Film\nAdult\n$44.95', 'Hall Ticket Adult $39.95 Hall Ticket + Film', '$39.95', 'Hall Ticket'),
+    ('Hall Ticket\nAdult\n$39.95\nHall Ticket + Film\nAdult\n$44.95', 'Hall Ticket Adult $39.95 Hall Ticket + Film Adult $44.95', '$39.95', 'Hall Ticket'),
+    ('Hall Ticket + Film\nAdult\n$44.95\nHall Ticket\nBook ahead.\nAdult\n$39.95\nTickets', 'Adult $39.95', '$39.95', 'Hall Ticket')])
+def test_a_price_is_labelled_with_its_own_heading(text, quote, price, of):
+    pages = read(page(text, url='https://nordmarkt.example/tickets', title='Tickets - Nordmarkt'))
+    found, = answer(at_places('Nordmarkt'), [offer('Nordmarkt', price, quote, of='Hall Ticket')], pages)
+    assert shown(found, 'Preis') == f'{price} ({of})'
+
+
+@pytest.mark.parametrize('asked,written,host,title', [
+    ('Naturhaus in Bergstadt', 'Naturhaus', 'nhb.example', 'Öffnungszeiten und Preise | Naturhaus'),
+    ('Haus der Meere, Bergstadt', 'Haus der Meere', 'hdm.example', 'Preise | Haus der Meere'),
+    ('東京の科学館', '科学館', 'kagaku.example', '料金 | 科学館')])
+def test_a_remark_in_the_request_does_not_hide_the_places_own_price(asked, written, host, title):
+    subjects = [{'name': asked, 'evidence_name': written}, {'name': 'Aquarium', 'evidence_name': 'Aquarium'}]
+    pages = read(page('Menu\nVisit\nHall Ticket\nBook ahead to be sure of a place.\nAdult\n$33.00\n', url=f'https://www.{host}/prices', title=title))
+    found, = answer(plan(PRICE, requested_subjects=subjects), [offer(written, '$33.00', of='Hall Ticket')], pages)
+    assert found.presentation.title == asked and shown(found, 'Preis') == '$33.00 (Hall Ticket)'
+
+
+def test_a_remark_in_the_request_does_not_take_another_places_price():
+    subjects = [{'name': 'Naturhaus in Bergstadt', 'evidence_name': 'Naturhaus'}, {'name': 'Aquarium', 'evidence_name': 'Aquarium'}]
+    pages = read(page('Naturhaus\nClosed\nAquarium\n$33.00\n', url='https://guide.example/list', title='Guide'))
+    items = [offer('Naturhaus', '$33.00', of=None), offer('Aquarium', '$33.00', of=None)]
+    found = {row.presentation.title: shown(row, 'Preis') for row in answer(plan(PRICE, requested_subjects=subjects), items, pages)}
+    assert found['Aquarium'] == '$33.00' and not found.get('Naturhaus in Bergstadt')
+
+
+@pytest.mark.parametrize('asked,short,text,title', [
+    ('Museum of Science in Boston', 'Museum of Science', 'Museum of Science and Industry\nChicago\n$26.00\n', 'Guide'),
+    ('Museum of Science in Boston', 'Museum of Science', 'Museum of Science\nClosed\nMuseum of Science and Industry\n$26.00\n', 'Guide'),
+    ('Museum of Science in Boston', 'Museum of Science', 'Tickets\nAdult\n$26.00\n', 'Tickets | Museum of Science and Industry'),
+    ('Hilton Garden Boston', 'Hilton Garden', 'Rooms\n$26.00\n', 'Hilton Garden Chicago'),
+    ('Stadtmuseum in Bonn', 'Stadtmuseum', 'Stadtmuseum Köln\n$26.00\nStadtmuseum Bonn\n$7.00\n', 'Guide'),
+    ('Naturhaus in Bergstadt', 'Naturhaus', 'Naturhaus\nClosed\nAquarium\n$26.00\n', 'Guide')])
+def test_a_short_name_does_not_take_the_price_of_something_else(asked, short, text, title):
+    # The writer leaves the Aquarium out, but the request names it.
+    subjects = [{'name': asked, 'evidence_name': short}, {'name': 'Aquarium', 'evidence_name': 'Aquarium'}]
+    pages = read(page(text, url='https://guide.example/list', title=title))
+    assert not any(shown(found, 'Preis') for found in answer(plan(PRICE, requested_subjects=subjects), [offer(short, '$26.00', of=None)], pages))
+
+
+@pytest.mark.parametrize('subjects,text', [
+    ((('Sony WH-5 headphones', 'WH-5', '$300.00'), ('Bose QC headphones', 'QC', '$200.00')), 'Sony WH-5\n$300.00\nBose QC\n$200.00\n'),
+    ((('Hotel Park Bonn', 'Park', '$80.00'), ('Hotel Rhein Bonn', 'Rhein', '$90.00')), 'Hotel Rhein\nPark on site\n$90.00\nHotel Park\n$80.00\n')])
+def test_the_short_name_of_another_thing_takes_no_price_away(subjects, text):
+    requested = [{'name': name, 'evidence_name': short} for name, short, _ in subjects]
+    items = [offer(name, price, of=None) for name, _, price in subjects]
+    found = {row.presentation.title: shown(row, 'Preis') for row in answer(
+        plan(PRICE, requested_subjects=requested), items, read(page(text, url='https://guide.example/list', title='Guide')))}
+    assert found == {name: price for name, _, price in subjects}
+
+
+def test_a_quote_that_starts_with_the_heading_keeps_that_heading_and_not_the_one_above():
+    text = 'Hall Ticket + Film\nAdult\n$44.95\nHall Ticket\nBook ahead.\nAdult\n$39.95\nTickets'
+    pages = read(page(text, url='https://nordmarkt.example/tickets', title='Tickets - Nordmarkt'))
+    found, = answer(at_places('Nordmarkt'), [offer('Nordmarkt', '$39.95', 'Hall Ticket Book ahead. Adult $39.95', of='Hall Ticket')], pages)
+    assert shown(found, 'Preis') == '$39.95 (Hall Ticket)'
+    # A quote without the heading takes the one above it.
+    found, = answer(at_places('Nordmarkt'), [offer('Nordmarkt', '$39.95', 'Adult $39.95', of='Hall Ticket')], pages)
+    assert shown(found, 'Preis') == '$39.95 (Hall Ticket)'

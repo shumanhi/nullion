@@ -2,6 +2,7 @@
 
 from datetime import date
 from functools import lru_cache
+import re
 from unicodedata import normalize
 from urllib.parse import unquote, urlsplit
 
@@ -376,6 +377,17 @@ def in_date_order(rows, order, *, today, when):
             day = when(row)
             return (0, tuple(day)) if day >= now else (1, ()) if day == this_year else (2, tuple(-part for part in day))
     return sorted(rows, key=key)
+
+
+def character_pairs(text):
+    """Chinese and Japanese put no spaces between words, so their characters are compared in pairs."""
+    return re.sub(r'[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]{2,}',
+                  lambda run: f" {' '.join(map(''.join, zip(run[0], run[0][1:])))} ", text)
+
+
+def word_beginnings(text):
+    """Each word and its beginning, so that "trees" also finds "tree". It needs no word list of any language."""
+    return re.sub(r'\w{5,}', lambda word: f'{word[0]} {word[0][:4]}', character_pairs(text))
 
 
 def rank_evidence(texts, query, *, matches_only=False):

@@ -115,8 +115,9 @@ def main():
                     AND json_extract(payload,'$.event_type') IN
                     ('conversation.model_timing','conversation.tool_timing','conversation.chat_turn','conversation.latency_timing')
                     ORDER BY updated_at""", (since, *ids))
+                from nullion.chat_row_encryption import decrypt_chat_row
                 for (payload,) in rows:
-                    event = json.loads(payload)
+                    event = json.loads(decrypt_chat_row(args.database, payload))
                     events_by_conversation[event["conversation_id"]].append(event)
     report = []
     for case in cases:

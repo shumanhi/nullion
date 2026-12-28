@@ -1,4 +1,5 @@
 """A search engine that refuses requests is left alone for a while."""
+import tempfile
 from types import SimpleNamespace
 from urllib.parse import quote_plus
 
@@ -16,7 +17,6 @@ def clock(monkeypatch):
     now = SimpleNamespace(value=1000.0)
     monkeypatch.setattr(config.time, "monotonic", lambda: now.value)
     monkeypatch.setattr(config, "_refused_until", {})
-    monkeypatch.setattr(config, "_refusal_waits", {})
     return now
 
 
@@ -24,7 +24,7 @@ def test_the_next_search_skips_a_refusing_engine_and_later_tries_it_again(clock)
     assert config.browser_search_page("本") == FIRST + "%E6%9C%AC"
     config.note_search_refusal(FIRST + "x")
     assert config.browser_search_page("本") == SECOND + "%E6%9C%AC"
-    clock.value += config.SEARCH_REFUSAL_SECONDS - 1
+    clock.value += config.SEARCH_REST_SECONDS - 1
     assert config.browser_search_page("a").startswith(SECOND)
     clock.value += 2
     assert config.browser_search_page("a").startswith(FIRST)
@@ -53,7 +53,7 @@ def test_when_every_engine_refused_the_one_free_first_is_used(clock):
 
 
 def test_only_a_configured_search_page_counts(clock):
-    config.note_search_refusal("https://one.test/article")
+    config.note_search_refusal("https://museum.test/article")
     config.note_search_refusal("https://shop.test/find?q=a")
     assert config.browser_search_page("a") == FIRST + "a"
     assert config.browser_search_page("") is None
@@ -155,17 +155,153 @@ def test_research_ends_early_only_when_no_engine_answered(clock, last, reason):
     assert "pending_tool_batch" not in updates
 
 
-def test_each_further_refusal_doubles_the_wait_until_the_engine_answers(clock):
-    def waited():
+def test_every_rest_lasts_a_quarter_of_an_hour_and_an_answer_from_the_results_page_does_not_end_it(clock):
+    for _ in range(3):
         config.note_search_refusal(FIRST + "a")
-        config.note_search_refusal(FIRST + "b")  # The same batch.
-        until, start = config._refused_until["one.test"], clock.value
-        clock.value = until + 1
-        return round(until - start)
+        config.note_search_answer(FIRST + "a")
+        assert config.browser_search_page("b") == SECOND + "b"
+        clock.value += 899
+        assert config.browser_search_page("b") == SECOND + "b"
+        clock.value += 2
+        assert config.browser_search_page("b") == FIRST + "b"
 
-    assert [waited() for _ in range(5)] == [600, 1200, 2400, 3600, 3600]
-    config.note_search_answer(FIRST + "a")
-    assert waited() == 600
+
+def test_a_check_behind_a_result_link_skips_that_engine(clock):
+    from nullion.agent_turn.discovery import _note_engine_answers
+    from nullion.tools import ToolResult
+
+    link = "https://one.test/go?to=1"
+    pages = [{"status": "failed", "read_kind": "text", "requested_url": link, "failure_reason": "search_check"}]
+    # The results page itself still answers, and that must not end the rest.
+    shown = batch(results(FIRST, "本", "a.test"))
+    _note_engine_answers([ToolResult("r", "browser_read_pages", "completed", {**shown, "pages": shown["pages"] + pages})])
+    assert config.browser_search_page("b") == SECOND + "b"
+    assert config.untried_search_page("b", [SECOND + "b"]) is None
+    config.note_search_refusal(SECOND + "a")
+    assert config.search_engines_refusing()
+
+
+def test_an_empty_results_page_only_moves_its_engine_back_for_a_moment(clock):
+    config.note_empty_results(FIRST + "a")
+    assert config.browser_search_page("b") == SECOND + "b"
+    assert config.untried_search_page("b", [SECOND + "b"]) == FIRST + "b"
+    clock.value += 61
+    assert config.browser_search_page("b") == FIRST + "b"
+
+
+@pytest.mark.parametrize("status, rests", [(429, True), (403, True), (202, True), (500, False)])
+def test_a_page_behind_a_result_link_can_refuse_without_its_engine(clock, status, rests):
+    from nullion.agent_turn.discovery import _note_engine_answers
+    from nullion.tools import ToolResult
+
+    def refused(url):
+        _note_engine_answers([ToolResult("r", "browser_read_pages", "failed", {"result_kind": "browser_page_collection", "pages": [
+            {"status": "failed", "read_kind": "text", "requested_url": url, "status_code": status}]})])
+        return config.browser_search_page("b") == SECOND + "b"
+
+    assert not refused("https://one.test/go?to=1")
+    assert refused(FIRST + "a") is rests
+
+
+def test_another_program_of_this_installation_shares_the_rest(clock, tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
+    # The other program must load this code, not a version that is installed on the machine.
+    source = Path(config.__file__).resolve().parents[3]
+    code = f"from nullion.plugins.browser_plugin import browser_config as c; c.note_search_refusal({FIRST + 'a'!r})"
+    subprocess.run([sys.executable, "-c", code], check=True, env={**os.environ, "PYTHONPATH": str(source)})
+    assert config.browser_search_page("b") == SECOND + "b"
+    clock.value += 901
+    assert config.browser_search_page("b") == FIRST + "b"
+    # A damaged file never stops a search.
+    config._rests_file().write_text("[")
+    assert config.browser_search_page("b") == FIRST + "b"
+
+
+def test_the_order_without_a_setting(clock, monkeypatch):
+    monkeypatch.delenv("NULLION_BROWSER_SEARCH_ENGINES")
+    monkeypatch.setattr(config, "configured_search_template", lambda: ("https://own.test/s?q={searchTerms}", "q"))
+    asked, page = [], None
+    while page := config.browser_search_page("本", after=page):
+        asked.append(page.split("/")[2])
+    assert asked == ["own.test", "www.google.com", "www.bing.com", "html.duckduckgo.com"]
+
+
+@pytest.mark.parametrize("url, target", [
+    ("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fa.test%2Fx%3Fb%3D1&rut=9", "https://a.test/x?b=1"),
+    ("https://duckduckgo.com/y.js?ad_domain=a.test&u3=https%3A%2F%2Fa.test", ""),
+    ("http://[", "http://["),
+    ("https://a.test/l/?uddg=https%3A%2F%2Fb.test", "https://a.test/l/?uddg=https%3A%2F%2Fb.test")])
+def test_a_result_link_gives_the_page_it_carries(url, target):
+    assert config.carried_result_url(url) == target
+
+
+def test_a_plain_results_page_gives_the_links_in_its_headings(clock):
+    from nullion.search_coverage import browser_search_hits
+
+    page = results(FIRST, "a", "museum.test")
+    page["links"] = [{"text": "地域", "url": "https://one.test/regions"},
+                     {"text": "美術館", "url": "https://museum.test/a", "heading_link": True},
+                     {"text": "museum.test/a", "url": "https://museum.test/a"}]
+    assert [hit["url"] for hit in browser_search_hits(batch(page))] == ["https://museum.test/a"]
+    # Where the page marks its main part, a heading outside of it is no result.
+    page["links"].append({"text": "本", "url": "https://museum.test/b", "listing_content_link": True})
+    assert [hit["url"] for hit in browser_search_hits(batch(page))] == ["https://museum.test/b"]
+
+
+@pytest.mark.parametrize("resting, planned, note", [(True, True, True), (False, True, False), (True, False, False)])
+def test_an_answer_says_when_every_engine_rested(clock, resting, planned, note):
+    from nullion.tools import ToolResult
+    from nullion.web_research_policy import search_rest_note
+
+    plan = ToolResult("p", "request_tool_scope", "completed", {"initial_public_search": ["本"] if planned else []})
+    page = {"url": "https://venue.test/", "status": "completed", "document_title": "本", "text": "土曜 20:00", "links": []}
+    read = ToolResult("r", "browser_read_pages", "completed", batch(page))
+    if resting:
+        config.note_search_refusal(FIRST + "a")
+        config.note_search_refusal(SECOND + "a")
+    assert bool(search_rest_note([plan, read])) is note
+    # Results of a search that did answer need no such line.
+    assert search_rest_note([plan, read, ToolResult("s", "browser_read_pages", "completed", batch(results(FIRST, "本", "a.test")))]) is None
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_a_search_accepted_without_results_is_a_refusal(clock, monkeypatch, answered):
+    import asyncio
+
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, execute_page_batch
+
+    monkeypatch.undo()  # Real time for the batch.
+    monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", "https://example.com/find?q={searchTerms}")
+    url, target = "https://example.com/find?q=a", "https://example.org/a" if answered else "https://example.com/help"
+
+    class Browser:
+        uses_leased_public_tabs = True
+
+        async def navigate(self, session, url):
+            pass
+
+        def http_status(self, session):
+            return 202
+
+        async def run_js(self, session, script):
+            return url if script == "() => location.href" else {
+                "url": url, "text": "確認してください " * 20, "links": [{"url": target, "text": "本"}], "link_coverage": {"scope_found": True}}
+
+        async def close_session(self, session):
+            pass
+
+    pages = PageReadBatch.model_validate({"independent_pages": True, "pages": [{"url": url, "read_kind": "text"}]})
+    (found,), _, _ = asyncio.run(execute_page_batch(
+        Browser(), BrowserPolicy(), pages, parent_session="read", invocation_id="one", reused_pages={},
+        allow_private=False, flow_context={"_public_research_page_read": True}, budget=10, focus_public_text=True))
+    assert found["status"] == ("completed" if answered else "failed"), found
+    assert found.get("status_code") == (None if answered else 202)
 
 
 @pytest.mark.parametrize("independent, path, asked", [
@@ -351,6 +487,7 @@ def test_a_refused_search_moves_on_when_another_one_was_answered(clock, refused,
 def test_a_refused_search_opens_the_backup_pages_when_no_engine_is_left(clock):
     from nullion.tools import ToolResult
 
+    config.note_search_refusal(FIRST + "x")
     output = batch(results(SECOND, "a", "museum.test"))
     output["pages"].append({"status": "failed", "read_kind": "text", "requested_url": SECOND + "b", "status_code": 429})
     plan = {"initial_public_search": ["a", "b"], "backup_public_pages": BACKUP}
@@ -494,7 +631,6 @@ def test_exactly_the_unanswered_searches_move_to_the_next_engine(case):
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("NULLION_BROWSER_SEARCH_ENGINES", f"{FIRST}{{searchTerms}} {SECOND}{{searchTerms}}")
         patch.setattr(config, "_refused_until", {})
-        patch.setattr(config, "_refusal_waits", {})
         answered = [query for query, fate in zip(queries, fates) if fate == "answered"]
         output = batch(*(results(FIRST, query, "museum.test") for query in answered))
         output = batch(*output["documents"], *(results(FIRST, query) for query, fate in zip(queries, fates) if fate == "empty"))
@@ -575,19 +711,22 @@ FATES = st.lists(st.sampled_from(["read", "empty", "error", "wall"]), min_size=1
 @given(st.dictionaries(st.sampled_from(["展覧会", "cine nuevo", "أفلام", "b"]), FATES, min_size=1, max_size=3), st.booleans(), st.booleans())
 def test_another_engine_opens_only_for_a_search_without_enough_readable_results(fates, has_backup, listed):
     """A list needs several results of a search. Without a list one is enough beside a backup page, or else two."""
-    with pytest.MonkeyPatch.context() as patch:
+    # An engine that refused in one example must not rest in the next one, neither in memory nor in the shared file.
+    with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory() as home:
         patch.setenv("NULLION_BROWSER_SEARCH_ENGINES", f"{FIRST}{{searchTerms}} {SECOND}{{searchTerms}}")
+        patch.setenv("NULLION_HOME", home)
         patch.setattr(config, "_refused_until", {})
-        patch.setattr(config, "_refusal_waits", {})
+        patch.setattr(config, "_empty_until", {})
         opened, pending, _ = after_results(fates, {"backup_public_pages": BACKUP if has_backup else []},
                                            workflow_for() if listed else plain_workflow())
     if not any({"read", "wall"} & set(rows) for rows in fates.values()):
         # Nothing could be read, so every search goes on, beside the plan's own pages.
         assert opened == [*(BACKUP if has_backup else []), *(SECOND + quote_plus(query) for query in fates)]
         return
-    unread = [query for query, rows in fates.items() if "empty" in rows]
+    lost = {query: rows.count("empty") + rows.count("wall") for query, rows in fates.items()}
+    unread = [query for query in fates if lost[query]]
     missed = [query for query in unread
-              if fates[query].count("read") <= (fates[query].count("empty") if listed else 0 if has_backup else 1)]
+              if fates[query].count("read") <= (lost[query] if listed else 0 if has_backup else 1)]
     # The plan's own pages stand in for any unreadable result, beside the next engine if one is asked.
     assert opened == [*(BACKUP if has_backup and unread else []), *(SECOND + quote_plus(query) for query in missed)]
     assert not opened or list(pending) == [SECOND + quote_plus(query) for query in missed]
@@ -619,6 +758,23 @@ def test_an_engines_own_links_do_not_answer_a_search(clock, picks):
 def test_a_wall_never_ends_a_plain_question(clock, rows, backup, asked_again):
     opened, _, _ = after_results({"博物館": rows}, {"backup_public_pages": BACKUP if backup else []}, plain_workflow())
     assert (SECOND + quote_plus("博物館") in opened) is asked_again
+
+
+def test_a_check_with_text_of_its_own_is_not_a_result(clock):
+    """The redirect never left the engine, so what it showed is not the page that was searched for."""
+    from nullion.agent_turn.discovery import _searches_with_unread_results
+    from nullion.tools import ToolResult
+
+    listed = redirects(FIRST, "a", 2)
+    urls = [link["url"] for link in listed["links"]]
+    read = batch(*({"url": url, "status": "completed", "text": "請稍候", "document_title": "M"} for url in urls))
+    leave(read)
+    read["pages"][1]["page_url"] = urls[1]
+    read["documents"][1]["url"] = urls[1]
+    turn = plan_turn([ToolResult("r1", "browser_read_pages", "completed", batch(listed))], {"backup_public_pages": BACKUP},
+                     searches=(FIRST + "a",))
+    opened = [ToolResult("r2", "browser_read_pages", "completed", read)]
+    assert _searches_with_unread_results(turn, opened, workflow_for()) == ({FIRST + "a"}, {FIRST + "a"})
 
 
 def test_a_second_read_counts_the_results_of_every_call(clock):
@@ -679,7 +835,6 @@ def test_blank_results_open_once_more_before_any_other_source(first, second, has
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("NULLION_BROWSER_SEARCH_ENGINES", f"{FIRST}{{searchTerms}} {SECOND}{{searchTerms}}")
         patch.setattr(config, "_refused_until", {})
-        patch.setattr(config, "_refusal_waits", {})
         pages = [{"url": url, "read_kind": "text", "research_query": "日付"} for url in links]
         fates = dict(zip(links, first))
         receipts = [ToolResult("r1", "browser_read_pages", "completed", batch(shown)), collected("r2", fates)]
@@ -788,3 +943,193 @@ def test_lists_found_without_a_backup_page_are_still_followed(clock, route):
     followed, _, _ = step(receipts, [listing(url, f"作品甲{n}", f"作品乙{n}") for n, url in enumerate(opened)], [], scope, workflow,
                           searches=(), phase="details", items=updates.get("public_item_pages", ()))
     assert followed and all(url.startswith(tuple(f"{page}/" for page in opened)) for url in followed)
+
+
+def unopened(url, phase="worker_start"):
+    return {"status": "failed", "read_kind": "text", "requested_url": url, "failure_reason": "source_timeout",
+            "failure_scope": "invocation", "browser_read_phase": phase}
+
+
+@pytest.mark.parametrize("query", ["本", "horario de hoy", "open today"])
+@pytest.mark.parametrize("first, expected", [
+    ([unopened], [FIRST]),                                       # The browser never started: its engine was never asked.
+    ([lambda url: unopened(url, "navigation")], []),             # It was asked and did not answer.
+    ([lambda url: {**unopened(url), "status_code": 429, "browser_read_phase": None}], []),
+    ([unopened, unopened], []),                                  # One more try, never a third.
+])
+def test_an_engine_that_was_never_asked_gets_the_question_when_no_other_is_left(clock, query, first, expected):
+    from nullion.tools import ToolResult
+
+    def receipt(name, *pages, documents=()):
+        return ToolResult(name, "browser_read_pages", "completed" if documents else "failed", {
+            "result_kind": "browser_page_collection", "pages": list(pages), "documents": list(documents)})
+
+    asked = [engine + quote_plus(query) for engine in (FIRST, SECOND)]
+    earlier = [receipt(f"r{n}", page(asked[0])) for n, page in enumerate(first)]
+    # The last engine shows only its own menu.
+    menu = {"url": asked[1], "document_title": "Search", "text": "All Images Maps", "links": []}
+    last = receipt("last", {"status": "completed", "read_kind": "text", "requested_url": asked[1], "page_url": asked[1]},
+                   documents=[menu])
+    opened = settle([*earlier, last], (asked[1],), {})
+    assert opened == ([engine + quote_plus(query) for engine in expected] or "planned_reads_complete")
+
+
+@pytest.mark.parametrize("name", ["Find your club", "Trouver un club", "店舗を探す"])
+@pytest.mark.parametrize("links, answered, ending", [
+    (["https://example.com/clubs"], False, None),                        # The model can open the site's own list.
+    (["https://example.com/clubs"], True, "planned_reads_complete"),     # A search answered, so the plan is done.
+    (["https://example.com/new-books"], False, "planned_reads_complete"),  # Only a link to the page itself.
+    (["https://elsewhere.test/ad"], False, "planned_reads_complete"),
+    ([], False, "planned_reads_complete"),
+])
+def test_a_site_that_links_on_keeps_the_research_open_when_no_search_answered(clock, name, links, answered, ending):
+    from nullion.tools import ToolResult
+
+    home = {"url": BACKUP[0], "document_title": "本", "text": "Welcome", "atomic_text_capture": True,
+            "links": [{"text": name, "url": url, "listing_candidate": True, "listing_content_link": True} for url in links]}
+    menu = {"url": SECOND + "a", "document_title": "a", "text": "All Images Maps", "links": []}
+    found = results(SECOND, "a", "shop.test") if answered else menu
+    first = ToolResult("r1", "browser_read_pages", "completed", batch(home, found))
+    plan = {"initial_public_search": ["a"], "backup_public_pages": BACKUP[:1]}
+    # The engine before this one is free and was never asked, so it still gets the question.
+    assert settle([first], (SECOND + "a",), plan) == [FIRST + "a"]
+    config.note_search_refusal(FIRST + "a")
+    assert settle([first], (SECOND + "a",), plan) == ending
+
+
+def test_a_second_try_that_fails_asks_no_engine_the_same_question_again(clock):
+    from nullion.tools import ToolResult
+
+    def failed(name, page):
+        return ToolResult(name, "browser_read_pages", "failed", {"result_kind": "browser_page_collection", "pages": [page]})
+
+    first, second = failed("r1", unopened(FIRST + "a")), failed("r2", unopened(SECOND + "a", "navigation"))
+    plan = {"initial_public_search": ["a"]}
+    assert settle([first], (FIRST + "a",), plan) == [SECOND + "a"]
+    assert settle([first, second], (SECOND + "a",), plan) == [FIRST + "a"]
+    again = failed("r3", unopened(FIRST + "a", "navigation"))
+    assert settle([first, second, again], (FIRST + "a",), plan) == "public_search_unavailable"
+
+
+@pytest.mark.parametrize("status, carried", [("completed", "results"), ("failed", "candidates")])
+def test_a_page_opened_from_search_results_does_not_keep_the_research_open(clock, status, carried):
+    from nullion.tools import ToolResult
+
+    row = {"title": "Result", "url": "https://shop.test/item"}
+    search = ToolResult("w", "web_search", status, {"result_kind": "public_search_results", carried: [row]})
+    page = {"url": row["url"], "document_title": "本", "text": "Item", "atomic_text_capture": True,
+            "links": [{"text": "More", "url": "https://shop.test/more", "listing_content_link": True}]}
+    plan = {"initial_public_search": ["a"], "backup_public_pages": BACKUP}
+    assert settle([search, ToolResult("p", "browser_read_pages", "completed", batch(page))], (), plan) == "planned_reads_complete"
+    # A page that only a result led to is not the plan's own either.
+    assert settle([ToolResult("p", "browser_read_pages", "completed", batch(page))], (), plan) == "planned_reads_complete"
+
+
+@pytest.mark.parametrize("content", ["{}", "not json", '{"default_search_provider_data": {"mirrored_template_url_data": null}}'])
+def test_a_browser_profile_without_an_engine_is_read_once_not_for_every_link(tmp_path, monkeypatch, content):
+    from pathlib import Path
+
+    profile = tmp_path / "Default" / "Preferences"
+    profile.parent.mkdir()
+    profile.write_text(content, encoding="utf-8")
+    monkeypatch.setenv("NULLION_BROWSER_PREFERRED", "brave")
+    monkeypatch.setenv("NULLION_BROWSER_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", "default")
+    reads, read_text = [], Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda path, *args, **kwargs: (reads.append(path), read_text(path, *args, **kwargs))[1])
+    assert not any(config.configured_search_term(f"https://engine.test/?q={number}") for number in range(50))
+    assert reads == [profile]
+    # An engine that the person chooses later counts at once.
+    profile.write_text('{"default_search_provider_data": {"mirrored_template_url_data": '
+                       '{"url": "https://engine.test/?q={searchTerms}"}}}', encoding="utf-8")
+    assert config.configured_search_term("https://engine.test/?q=x") == "x"
+
+
+@pytest.mark.parametrize("lost, second, stays_open", [
+    # Most results of the only search were lost to checks. The page that the plan named links on to its own site.
+    (2, None, True), (1, None, False),
+    # Another engine answered the same question, or showed nothing either.
+    (2, "answered", False), (2, "empty", True)])
+def test_a_named_page_is_followed_when_the_results_of_a_search_were_lost(clock, lost, second, stays_open):
+    from nullion.agent_turn.discovery import _only_a_site_answered
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolResult
+
+    links = [f"https://one.test/go?to={n}" for n in range(3)]
+    shown = results(FIRST, "本")
+    shown["links"] = [{"text": f"資料 https://s{n}.test/", "url": url, "listing_content_link": True} for n, url in enumerate(links)]
+    venue = {"url": BACKUP[0], "status": "completed", "document_title": "店", "text": "本 店", "links": [
+        {"text": "暦", "url": "https://example.com/calendar"}]}
+    opened = [{"url": f"https://s{n}.test/", "status": "completed", "document_title": "本", "text": "本", "links": []}
+              for n in range(lost, 3)]
+    pages = batch(*opened)
+    for page, url in zip(pages["pages"], links[lost:]):
+        page["requested_url"] = url
+    pages["pages"] += [{"status": "failed", "read_kind": "text", "requested_url": url, "failure_reason": "search_check",
+                        "page_url": url} for url in links[:lost]]
+    rows = [ToolResult("a", "browser_read_pages", "completed", batch(shown, venue)),
+            ToolResult("b", "browser_read_pages", "completed", pages)]
+    if second:
+        rows.append(ToolResult("c", "browser_read_pages", "completed", batch(
+            results(SECOND, "本", *(["a.test", "b.test"] if second == "answered" else [])))))
+    turn = plan_turn(rows, {"initial_public_search": ["本"], "backup_public_pages": BACKUP[:1]})
+    with research_context() as budget:
+        budget.activate()
+        assert _only_a_site_answered(turn, rows[-1:], budget) is stays_open
+
+
+@pytest.mark.parametrize("check_at, opened_links", [(None, 9), (4, 6)])
+def test_an_engines_links_open_a_few_at_a_time_and_none_after_a_check(clock, monkeypatch, check_at, opened_links):
+    """The total stays the same: every link gets its turn, and pages lost to a check do not count as reads."""
+    import asyncio
+    from types import SimpleNamespace as Row
+
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_reads import PageReadBatch, execute_page_batch
+    from nullion.research_budget import after_tool, before_tool, research_context
+    from nullion.tools import ToolInvocation, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    monkeypatch.undo()  # Real time for the batch.
+    monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", "https://example.com/find?q={searchTerms}")
+    state = Row(opened=[], now=0, most=0, urls={})
+
+    class Browser:
+        uses_leased_public_tabs = True
+
+        async def navigate(self, session, url):
+            state.opened.append(url)
+            state.now, state.most = state.now + 1, max(state.most, state.now + 1)
+            await asyncio.sleep(.02)
+            state.now -= 1
+            checked = check_at is not None and len(state.opened) >= check_at
+            state.urls[session] = url if checked else f"https://site{url[-1]}.test/a"
+
+        async def run_js(self, session, script):
+            url = state.urls[session]
+            if "location.href" in script and "captured" not in script:
+                return url
+            text = "確認" if "example.com" in url else "本 " * 50
+            return {"url": url, "title": "本", "text": text, "links": [], "atomic_text_capture": True,
+                    "text_visible": True, "text_truncated": False}
+
+        async def close_session(self, session):
+            pass
+
+    urls = [f"https://example.com/go?to={n}" for n in range(9)]
+    pages = {"independent_pages": True, "pages": [{"url": url, "read_kind": "text"} for url in urls]}
+    found, _, _ = asyncio.run(execute_page_batch(
+        Browser(), BrowserPolicy(), PageReadBatch.model_validate(pages), parent_session="read", invocation_id="one",
+        reused_pages={}, allow_private=False, budget=10, focus_public_text=True,
+        flow_context={"_public_research_page_read": True,
+                      "_search_result_sites": {url: f"site{n}.test" for n, url in enumerate(urls)}}))
+    assert state.most <= 3 and len(state.opened) <= opened_links and (check_at or len(state.opened) == 9)
+    lost = sum(page.get("failure_reason") == "search_check" for page in found)
+    assert bool(lost) is bool(check_at)
+
+    spec = ToolSpec("browser_read_pages", "Read pages", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 3,
+                    capability_tags=("web",), independent_batch=("pages", "independent_pages"))
+    call = ToolInvocation("r", spec.name, "operator", pages)
+    with research_context() as budget:
+        assert before_tool(spec, call) is None
+        after_tool(spec, call, ToolResult("r", spec.name, "completed", {"pages": found}))
+        assert budget.native_calls == 9 - lost

@@ -69,6 +69,7 @@ from nullion.agent_turn.policy import (
     _reset_repaired_precondition_streaks,
     _scheduled_source_write_guard,
     _planned_scheduler_creation,
+    _planned_start_after_change,
     _scheduler_creation_guard_result,
     _scheduler_scope_guard_result,
     _scope_outputs,
@@ -116,6 +117,7 @@ from nullion.agent_turn.resources import (
     _prepared_browser_confirmation,
     _restore_live_observation_preparations,
 )
+from nullion.agent_turn.saved_items import unclear_saved_item
 from nullion.agent_turn.selection import (
     _artifact_selection_update,
     _retained_artifact_reproposal_paths,
@@ -578,8 +580,30 @@ class _ToolBatch:
         if pending is not None:
             presentation["pending_request"] = pending
         return self.complete(
-            render_user_message(menu), response_fulfilled=False, changes={"response_presentation": presentation}
+            render_user_message(menu),
+            response_fulfilled=False, changes={"response_presentation": presentation}
         )
+
+    def _answer_comes_first(self, result) -> bool:
+        """Whether this request still has something to answer. Then the tracking question waits below that answer.
+
+        This is the one place where a tool's tracking question could end a request before it is answered. It holds the
+        question back once: from then on the turn only reads, and completion puts the question under the answer.
+        """
+        from nullion.search_coverage import browser_page_collection
+        from nullion.turn_context_policy import TRACKING_QUESTION_WAITS, answer_before_tracking
+
+        checkpoint = self.state.get("workflow_checkpoint")
+        goals = (checkpoint.outcomes if checkpoint else None) or {}
+        open_answer = any(row["kind"] != "action" and row["required"] and row["status"] == "pending" for row in goals.values())
+        if (not (open_answer or any(browser_page_collection(row) for row in self.results))
+                or _state_is_scheduled_task_run(self.state)
+                or (held := answer_before_tracking(self.registry, goals)) is None):
+            return False
+        self.registry = held
+        self.state["tool_registry"] = self.registry
+        result.output["message"] = TRACKING_QUESTION_WAITS
+        return True
 
     def requested_input(self, call: _ToolCall) -> dict | None:
         from nullion.chat_text import tool_user_choice
@@ -596,6 +620,8 @@ class _ToolBatch:
         if tracking and not output.get("extension_choice_id"):
             if call.name != "request_tool_scope":
                 self.activity(call.result)
+            if self._answer_comes_first(call.result):
+                return None
             return self.complete(output.get("clarification"), response_fulfilled=False)
         choice = tool_user_choice(output)
         if choice is None and not tracking:
@@ -945,7 +971,10 @@ def _public_page_capture(results, scope):
     """Keep the public capture profile on fresh web follow-ups without rescoping tools."""
     selection = next((row for row in _scope_outputs(reversed(results)) if "available_tools" in row), None)
     if selection is not None:
-        return (set(selection.get("capabilities") or ()) == {"web"}
+        # A job, a reminder, the weather or a file beside it changes nothing about reading a public page.
+        # Account work can need the browser session that is signed in.
+        families = set(selection.get("capabilities") or ())
+        return ("web" in families and families.isdisjoint({"connector", "settings", "skill_pack"})
                 and "browser_read_pages" in (selection.get("available_tools") or ()))
     if not (getattr(scope, "valid", False) and scope.evidence_policy == "fresh"
             and scope.web_action == "live_research" and not scope.connector_app_ids):
@@ -1313,6 +1342,8 @@ def _preflight_invocation(batch, call, argument_error, scope_inspection_only):
 
 
 def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_request):
+    from nullion.turn_context_policy import start_waits_for_change
+
     batch.activity(
         ToolResult(
             invocation_id=call.invocation.invocation_id,
@@ -1335,6 +1366,11 @@ def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_reques
         batch.messages.append({"role": "system", "content": [{"type": "text", "text": confirmation_notice}]})
     tool_started_at = time.perf_counter()
     call.result, widened_registry = apply_scope_request(call.invocation)
+    if start_waits_for_change(widened_registry, batch.results):
+        widened_registry = batch.registry
+        call.result = ToolResult(call.invocation.invocation_id, call.name, "denied",
+                                 {"reason": "change_not_completed", "executed": False, "suppress_activity": True},
+                                 "Make the planned change to the job first. It can be started after that change has completed.")
     if call.result.status == "completed" and (call.invocation.flow_context or {}).get("_page_output_plan"):
         batch.recovery_scopes.append(f"page-output-plan:{call.result.invocation_id}")
     evidence = getattr(batch.registry, "_evidence", None)
@@ -1404,6 +1440,7 @@ def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_reques
                         "approval_bypass": False,
                         "instruction": "Recheck the current request. If the user selected several account "
                         "reads, request each exact read with the user's quoted source evidence. "
+                        "Request a change the user asked for, such as sending, the same way with its exact tool. "
                         "Use a metadata-only choice only if the user asks to choose first.",
                     },
                 },
@@ -1508,6 +1545,12 @@ def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_reques
     batch.state["tool_registry"] = widened_registry
     _refresh_scoped_delivery_context(batch.state, widened_registry)
     new_policy = getattr(getattr(widened_registry, "turn_tool_scope_decision", None), "evidence_policy", None)
+    flow_context = batch.state.get("tool_flow_context") or {}
+    if (call.result.status == "completed" and new_policy == "fresh"
+            and (flow_context.get("retained_read_context") or {}).get("evidence_policy") in ("retained", "mixed")):
+        # The plan replaced the earlier pages, so a retry or a review must not count on them.
+        batch.state["tool_flow_context"] = {
+            key: value for key, value in flow_context.items() if key != "retained_read_context"}
     if call.result.status == "completed" and new_policy in ("retained", "mixed"):
         selected_ids = set(call.result.output.get("selected_retained_receipt_ids", ()))
         selected_parent_results = [
@@ -1684,6 +1727,9 @@ def _guard_proposal(batch: _ToolBatch, call: _ToolCall):
     if _planned_scheduler_creation(call.invocation, batch.results, batch.state.get("workflow_checkpoint")):
         call.invocation = replace(call.invocation, flow_context={
             **(call.invocation.flow_context or {}), "allow_multiple_scheduler_creations": True})
+    if _planned_start_after_change(call.invocation, batch.results, batch.state.get("workflow_checkpoint"), batch.registry):
+        call.invocation = replace(call.invocation, flow_context={
+            **(call.invocation.flow_context or {}), "allow_scheduler_run_after_mutation": True})
     scheduler_mutation_guarded_result = _scheduler_creation_guard_result(call.invocation, batch.results)
     if scheduler_mutation_guarded_result is not None:
         batch.results.append(scheduler_mutation_guarded_result)
@@ -1710,6 +1756,13 @@ def _guard_proposal(batch: _ToolBatch, call: _ToolCall):
             batch.activity(scheduler_scope_guarded_result)
         batch.append(call.call_id, batch.render_receipt(scheduler_scope_guarded_result))
         return None
+    if not call.exact_approval_resume and not _state_is_scheduled_task_run(batch.state):
+        unclear = unclear_saved_item(call.invocation, batch.registry, batch.results, batch.store)
+        if unclear is not None:
+            batch.results.append(unclear)
+            batch.activity(unclear)
+            batch.append(call.call_id, batch.render_receipt(unclear))
+            return None
     current_scope_guarded_result = _current_scope_guard_result(call.invocation, batch.registry)
     if current_scope_guarded_result is not None:
         if batch.state.get("code_mode_active") or not _should_hide_guarded_tool_result(
@@ -1864,6 +1917,27 @@ def _dispatch_invocation(call: _ToolCall, registry, store):
     call.duration_ms = (time.perf_counter() - started_at) * 1000
 
 
+def _keep_pages_of_blocked_visit(batch, call):
+    """Give the pages of a blocked site visit a receipt of their own, before the visit's, which stays the latest step.
+
+    A program pairs its receipts with its steps one by one, so it gets none. Neither does a request for an action,
+    because no page read may look like a step of it.
+    """
+    from nullion.source_observation_contract import pages_of_blocked_visit
+
+    checkpoint = batch.state.get("workflow_checkpoint")
+    if (batch.state.get("code_mode_active") or call.guarded_result is not None
+            or any(row["kind"] == "action" for row in (checkpoint.outcomes if checkpoint else {}).values())):
+        return
+    if pages := pages_of_blocked_visit(call.result, f"visit-pages-{uuid4().hex}"):
+        batch.state.setdefault("invocation_metadata", {})[pages.invocation_id] = {
+            "tool_use_id": pages.invocation_id, "arguments": {"pages": [
+                {"url": page["requested_url"], "read_kind": "text"} for page in pages.output["pages"]]},
+            "model_iteration": batch.state.get("iterations"),
+        }
+        batch.results.append(pages)
+
+
 def _receive_invocation(batch: _ToolBatch, call: _ToolCall):
     """Record one returned receipt in the shared batch, in proposal order."""
     from nullion.code_mode import enabled as code_mode_enabled
@@ -1879,6 +1953,7 @@ def _receive_invocation(batch: _ToolBatch, call: _ToolCall):
         and isinstance(call.result.output, dict)
     ):
         call.result.output["navigation_receipt"] = dict(call.prior_navigation.output)
+    _keep_pages_of_blocked_visit(batch, call)
     batch.results.append(call.result)
     _capture_producer_bytes(batch.state, call.result, batch.registry)
     call.preparation_receipt = None
@@ -2287,6 +2362,9 @@ def _record_tool_completion(batch: _ToolBatch, call: _ToolCall):
         return batch.complete(browser_evidence_completion_text)
 
 
+MAX_LOOKUP_TRIES = 3
+
+
 def _handle_tool_failure(batch: _ToolBatch, call: _ToolCall):
     # A composed program owns its selected scope until it yields. Native
     # policy still enforces each action, but legacy recovery must not retire
@@ -2344,16 +2422,21 @@ def _handle_tool_failure(batch: _ToolBatch, call: _ToolCall):
     if (
         terminal_failure_text is not None
         and call.safe_read_failure
-        and _state_is_scheduled_task_run(batch.state)
         and (call.result.output or {}).get("reason") != "storage_exhausted"
-        and not any(row.tool_name == call.result.tool_name and row.status == "failed"
-                    and row.invocation_id != call.result.invocation_id
-                    # Calls made together are one try.
-                    and (metadata.get(row.invocation_id) or {}).get("model_iteration") != batch.state.get("iterations")
-                    for row in batch.results)
     ):
-        # Nobody is there to ask again. The model may repeat or correct a first failed read.
-        terminal_failure_text = None
+        # Calls made together are one try.
+        earlier = {tried for row in batch.results
+                   if row.tool_name == call.result.tool_name and row.status == "failed"
+                   and row.invocation_id != call.result.invocation_id
+                   and (tried := (metadata.get(row.invocation_id) or {}).get("model_iteration")) != batch.state.get("iterations")}
+        # The model may repeat or correct a first failed read, such as a place that the weather service does not know.
+        # Once a page is open, the rest of the request can be answered, and the answer names what is missing.
+        if not earlier or _can_answer_without(batch):
+            terminal_failure_text = None
+        if terminal_failure_text is None and len(earlier) + 1 >= MAX_LOOKUP_TRIES:
+            # This lookup is not offered again. Everything else goes on.
+            batch.stalled_read = True
+            batch.stalled_read_tools.add(call.result.tool_name)
     if terminal_failure_text is not None:
         return batch.failed(terminal_failure_text)
     if not call.defer:
@@ -2363,6 +2446,48 @@ def _handle_tool_failure(batch: _ToolBatch, call: _ToolCall):
         if text is not None and not batch.outcomes_pending():
             return batch.complete(text)
     return call
+
+
+def _can_answer_without(batch):
+    """Whether a chat answer can name a lookup that failed. A job says that it failed, so Doctor hears of it."""
+    return not _state_is_scheduled_task_run(batch.state) and _opened_a_page(batch.results)
+
+
+def _opened_a_page(results):
+    """Whether this request has read a public page. The results of a search engine alone answer nothing."""
+    from nullion.plugins.browser_plugin.browser_config import configured_search_term
+    from nullion.search_coverage import browser_page_collection
+
+    return any(page.get("status") == "completed" and not configured_search_term(page.get("page_url") or "")
+               for row in results if browser_page_collection(row) for page in row.output.get("pages") or ())
+
+
+def _missed_a_redrawn_control(results, failed):
+    """Whether a control was gone again although the page was read anew for it. Then the page redraws itself.
+
+    Nothing was pressed or typed, so this is not the same step failing twice. It still ends after a few tries."""
+    def miss(row):
+        output = row.output if isinstance(row.output, Mapping) else {}
+        validation = output.get("validation")
+        if (row.tool_name != failed.tool_name or output.get("executed") is not False
+                or not isinstance(validation, Mapping) or validation.get("code") != "element_not_found"):
+            return None
+        target = output.get("target")
+        return output.get("session_id"), target.get("element_id") if isinstance(target, Mapping) else None
+
+    now = miss(failed)
+    if now is None or not all(now):
+        return False
+    read_again = False
+    for row in reversed(results):
+        if row.invocation_id == failed.invocation_id:
+            continue
+        if before := miss(row):
+            return read_again and before[0] == now[0] and before[1] != now[1]
+        output = row.output if isinstance(row.output, Mapping) else {}
+        read_again |= (row.tool_name == "browser_snapshot" and normalize_tool_status(row.status) == "completed"
+                       and output.get("session_id") == now[0])
+    return False
 
 
 def _record_repeated_tool_failure(batch: _ToolBatch, call: _ToolCall):
@@ -2418,6 +2543,8 @@ def _record_repeated_tool_failure(batch: _ToolBatch, call: _ToolCall):
             # tool or replacing the research scope on the first miss.
             scoped_miss = bool(_tool_source_failure_urls(call.result) or empty_search_queries(call.result))
             failure_limit = max(2 if scoped_miss else 1, int(batch.state.get("repeated_failure_limit") or 1))
+            if _missed_a_redrawn_control(batch.results, call.result):
+                failure_limit += 2
             if repair_kind == "revise_plan":
                 revisions = unresolved_plan_revision_count(batch.results, call.result.tool_name)
                 if revisions >= MAX_UNEXECUTED_PLAN_REVISIONS:
@@ -2453,7 +2580,7 @@ def _record_repeated_tool_failure(batch: _ToolBatch, call: _ToolCall):
             if repeated_count >= failure_limit:
                 if call.safe_read_failure and (blank_session or _has_retained_read_evidence(
                     batch.state, batch.results, batch.registry
-                )):
+                ) or _terminal_tool_failure_text(call.result) and _can_answer_without(batch)):
                     batch.stalled_read = True
                     batch.stalled_read_signatures.add(call.signature)
                     if (
@@ -2583,35 +2710,48 @@ def _settle_tool_proposal(batch: _ToolBatch, call: _ToolCall):
     return None
 
 
-# One mail search already opens several requests to the same account.
+# One mail search or group of messages already opens several requests to the same account.
 MAX_CONCURRENT_READS = 2
+
+
+def _batch_entries(batch: _ToolBatch, call: _ToolCall):
+    """The single entries of a lookup that reads several at once, such as message IDs."""
+    contract = getattr(batch.registry.get_spec(call.name), "independent_batch", ())
+    entries = call.arguments.get(contract[0]) if contract else None
+    return entries if isinstance(entries, list) else ()
 
 
 def _concurrent_read_group(batch: _ToolBatch, proposals, start: int):
     """Adjacent, distinct lookups whose adapters declared overlapping safe."""
     from nullion.tools import allows_concurrent_read
 
-    group, seen = [], set()
+    group, seen, entries = [], set(), set()
     for block, call in proposals[start:]:
         if not isinstance(call, _ToolCall) or not allows_concurrent_read(batch.registry, call.name):
             break
         signature = _tool_invocation_signature(tool_name=call.name, tool_input=call.arguments)
         if signature in seen:
             break  # The repeat reuses the first receipt, so it must wait for it.
+        listed = {(call.name, json.dumps(entry, sort_keys=True, default=str)) for entry in _batch_entries(batch, call)}
+        if entries & listed:
+            break  # Entries that an earlier group reads are reused as well.
         seen.add(signature)
+        entries |= listed
         group.append((block, call))
     return group
 
 
 def _run_concurrent_reads(batch: _ToolBatch, group):
-    """Overlap only the outside waits. Admission and receipts stay in proposal order.
+    """Overlap only the outside waits. Admission, the count of lookups and receipts stay in proposal order.
 
     A lookup that may still ask for permission runs alone, so a person never
     gets more than one open request from the same group.
     """
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
+    from threading import Event
 
+    from nullion.research_budget import dispatch_and_tell_when_counted
     from nullion.runtime import tool_runs_without_asking
 
     def settle_waiting():
@@ -2641,8 +2781,12 @@ def _run_concurrent_reads(batch: _ToolBatch, group):
                 if (update := _settle_tool_proposal(batch, call)) is not None:
                     return update
             elif admitted is call:
-                future = pool.submit(copy_context().run, _dispatch_invocation, call, batch.registry, batch.store)
-                waiting.append((call, future))
+                counted = Event()
+                waiting.append((call, pool.submit(
+                    copy_context().run, dispatch_and_tell_when_counted, counted, _dispatch_invocation, call,
+                    batch.registry, batch.store)))
+                # A group of messages takes the reads that the lookups before it left over.
+                counted.wait()
             elif admitted is not None:
                 outcome = admitted
                 break
@@ -2656,12 +2800,16 @@ def _execute_agent_turn_direct_tool_uses(state, content):
     batch = _ToolBatch(state, content)
     proposals = [(block, _proposal(block)) for block in batch.calls]
     valid = any(isinstance(row, _ToolCall) for _, row in proposals)
-    if len(proposals) > 1 and state.get("retained_inspection_available"):
-        from nullion.retained_work_context import INSPECT_TOOL, inspection_demand
+    if proposals and state.get("retained_inspection_available"):
+        from nullion.retained_work_context import INSPECT_TOOL, inspection_demand, opens_whole_sources
 
         inspections = [call for _, call in proposals if isinstance(call, _ToolCall) and call.name == INSPECT_TOOL]
         if len(inspections) > 1:
             batch.inspection_demand = sum(inspection_demand(call.arguments) for call in inspections)
+        if "code_mode_inspection_remaining" not in state and any(opens_whole_sources(call.arguments) for call in inspections):
+            from nullion.workflow_reasoning import RETAINED_INSPECTION_CHAR_BUDGET
+
+            batch.inspection_remaining = RETAINED_INSPECTION_CHAR_BUDGET
     batch.acknowledge(valid)
     if not valid and content and not _agent_turn_was_cancelled(state):
         if (terminal := batch.finish_artifacts()) is not None:

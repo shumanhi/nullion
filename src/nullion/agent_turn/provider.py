@@ -70,6 +70,10 @@ def _publication_request(
             diagnostics=indexed.metrics,
         )
 
+    from nullion.agent_turn.discovery import may_ask_first
+    from nullion.agent_turn.writer import answer_stands_alone
+
+    ask_first = may_ask_first(turn, prepared.source.scope, itemized=writer.itemized) if indexed.pages is not None and answer_stands_alone(turn, writer) else ()
     if writer.prose_pages and indexed.pages is not None:
         from nullion.page_answer import prepare_prose
 
@@ -82,6 +86,7 @@ def _publication_request(
             diagnostics=indexed.metrics,
             headline=not _state_is_scheduled_task_run(turn.state),
             suggestions=suggestions,
+            ask_first=ask_first,
         )
     if not writer.itemized:
         return prepare_research(options, writer.tool, diagnostics=indexed.metrics)
@@ -99,6 +104,7 @@ def _publication_request(
         headline=not _state_is_scheduled_task_run(turn.state),
         search_only=attempt.planning_lookup and not attempt.review_alternatives,
         review=attempt.review_alternatives,
+        ask_first=ask_first,
     )
 
 
@@ -299,7 +305,7 @@ def _page_reader_ready_for_plan(turn: _ModelRequest, attempt: _ModelAttempt):
 
 def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
     """One submission boundary for both chat and workflow profiles."""
-    from nullion.model_clients import model_prompt_context
+    from nullion.model_clients import model_prompt_context, model_silence_limit
     from nullion.research_budget import call_model
     from nullion.preferences import build_presentation_prompt, load_preferences
     from nullion.agent_turn.limits import _agent_model_timeout_seconds
@@ -342,7 +348,7 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
             )
             # Record the final schemas including the writer’s evidence IDs.
             attempt.tools = payload.get("tools") or ()
-            client = provider.client
+            client, silence = provider.client, None
             closed_form = (publication and plan.writer.itemized
                            and [tool.get("name") for tool in attempt.tools] == ["present_research_answer"])
             if closed_form and not attempt.planning_lookup:
@@ -359,8 +365,12 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
                 client = answer_writing_client(client, last_chance=last_chance)
                 if last_chance and isinstance(payload.get("timeout"), (int, float)):
                     limit = _agent_model_timeout_seconds(getattr(client, "reasoning_effort", None))
-                    payload["timeout"] = min(payload["timeout"], limit)
-            with _page_reader_ready_for_plan(turn, attempt):
+                    if getattr(client, "ends_when_silent", False):
+                        # A long list can take more than this to write. Only a call that sends nothing is stuck.
+                        silence = limit
+                    else:
+                        payload["timeout"] = min(payload["timeout"], limit)
+            with _page_reader_ready_for_plan(turn, attempt), model_silence_limit(silence):
                 response = client.create(**payload)
             if snapshot := snapshot_exchange(turn, payload, response):
                 exchanges.append(snapshot)

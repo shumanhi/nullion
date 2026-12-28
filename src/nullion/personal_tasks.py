@@ -193,8 +193,9 @@ class PersonalTaskToolRegistry(ToolRegistryOverlay):
                         "AND json_extract(payload,'$.event_type')='conversation.chat_turn' "
                         "AND json_extract(payload,'$.turn_id')=?", (source_turn_id,)).fetchall()
                     from nullion.conversation_history_tools import _event_matches_workspace
-                    if not any(_event_matches_workspace(json.loads(row[0]), workspace_id=self._workspace_id)
-                               and json.loads(row[0]).get('user_message') for row in rows):
+                    from nullion.chat_row_encryption import read_chat_rows
+                    if not any(_event_matches_workspace(event, workspace_id=self._workspace_id)
+                               and event.get('user_message') for event in read_chat_rows(path, (row[0] for row in rows))):
                         return self._failure(invocation, 'source_turn_not_found', 'Source user turn not found in this workspace.')
                     task_id = 'task-' + hashlib.sha256(f'{self._workspace_id}:{source_turn_id}:{title.strip()}'.encode()).hexdigest()[:32]
                     if task_id in records:

@@ -26,7 +26,8 @@ with runtime_store_file_lock(path):
         runtime.checkpoint(force=True)
     write_limit(path,3)
 restored=load_runtime_store(path)
-events=[e for e in restored.list_events() if e.event_type=='checkpoint.regression']
+from nullion.saved_history import saved_events
+events=saved_events(restored,'checkpoint.regression')
 assert len(events)==1 and events[0].payload=={'value':7}
 assert read_limit(path)==3
 print(json.dumps({'events':len(events),'limit':read_limit(path)}))
@@ -88,7 +89,9 @@ def test_checkpoints_load_changed_history_for_each_external_write(tmp_path, monk
     assert validated == ["events", "conversation_events"] * 3
     assert sum(durations) / len(durations) < 1.5, durations
     restored = persistence.load_runtime_store(checkpoint)
-    assert [row.event_type for row in restored.list_events()[-3:]] == [
+    from nullion.saved_history import saved_events
+
+    assert [row.event_type for row in saved_events(restored, "external-", prefix=True)] == [
         "external-0", "external-1", "external-2",
     ]
     assert [row["event_type"] for row in restored.list_recent_conversation_events(conversation, limit=3)] == [

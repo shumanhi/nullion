@@ -364,7 +364,8 @@ def test_real_worker_delivers_failure_and_verified_recovery_to_web(tmp_path,monk
         assert any('could not finish its last check' in message['text'] and '確認' in message['text'] for message in history)
         assert any('確認' in message['text'] and 'works again' in message['text']
                    and 'Nothing met the saved conditions.' in message['text'] for message in history)
-        events=[e for e in load_runtime_store(db).events if e.event_type=='cron.tracker_status.sent']
+        from nullion.saved_history import saved_events
+        events=saved_events(load_runtime_store(db),'cron.tracker_status.sent')
         assert [e.payload['notification_kind'] for e in events]==['failure','recovery']
         # Web committed the visible message before the worker could record its acknowledgement.
         get_chat_store().save_message('web:fixture','user','確認しました')

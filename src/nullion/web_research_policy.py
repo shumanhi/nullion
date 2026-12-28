@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
-from nullion.tips import WEB_RESEARCH_SETUP_TIP, setup_tip_instruction
+from nullion.tips import SEARCH_KEY_MISSING_TIP, SEARCH_REFUSED_TIP, claim_setup_tip, format_setup_tip
 
 
 _API_BACKED_SEARCH_PROVIDERS = {
@@ -100,11 +101,59 @@ def default_browser_backend_for_web_research(settings: Any) -> str | None:
     return "playwright"
 
 
-def search_setup_needed(settings: Any) -> bool:
-    """Distinguish a missing key from intentionally browser-only research."""
+def _search_api_key_missing(settings: Any) -> bool:
+    """Whether a search API is selected without its key. Searching in the browser on purpose is no such case."""
     provider = configured_search_provider(settings)
-    return (web_access_enabled() and "search_plugin" in (getattr(settings, "enabled_plugins", ()) or ())
+    return ("search_plugin" in (getattr(settings, "enabled_plugins", ()) or ())
             and provider in _API_BACKED_SEARCH_PROVIDERS and not search_provider_has_api_credentials(provider))
+
+
+def _page_batches(tool_results):
+    return [output for row in tool_results or () if isinstance(output := getattr(row, "output", None), dict)
+            and output.get("result_kind") == "browser_page_collection"]
+
+
+def search_rest_note(tool_results) -> str | None:
+    """One line for an answer whose planned searches found nothing because every engine rests, so only known sites were read."""
+    from nullion.plugins.browser_plugin.browser_config import search_engines_refusing
+    from nullion.search_coverage import browser_search_hits, observed_source_urls
+
+    outputs = _page_batches(tool_results)
+    planned = any(isinstance(output := getattr(row, "output", None), dict) and output.get("initial_public_search")
+                  for row in tool_results or ())
+    if (not planned or not any(map(observed_source_urls, outputs)) or not search_engines_refusing()
+            or any(True for output in outputs for _ in browser_search_hits(output, include_directories=False))):
+        return None
+    return "The search engines need a short break, so I only looked on sites I already know."
+
+
+def search_key_tip(runtime, tool_results, *, settings) -> str | None:
+    """The tip about a search API key for this chat answer, if a key would have helped it.
+
+    A key helps when an engine refused a search of this turn, or two showed no result, and none answered one.
+    Only the admin's own chat gets the tip, because nobody else can add a key. Jobs have no such actor.
+    """
+    from nullion.admin_settings import current_settings_actor, setup_tips_enabled
+    from nullion.plugins.browser_plugin.browser_config import web_search_term
+    from nullion.search_coverage import browser_search_hits
+
+    outputs = _page_batches(tool_results)
+    database = getattr(runtime, "checkpoint_path", None)
+    if (not outputs or database is None or current_settings_actor() is None or not setup_tips_enabled()
+            or not web_access_enabled() or api_backed_search_configured(settings)):
+        return None
+    searches = [(urlsplit(url).hostname, page) for output in outputs for page in output.get("pages") or ()
+                if web_search_term(url := page.get("requested_url") or "")]
+    # One empty page can be the honest answer. Two engines without a result are more likely showing check pages.
+    fruitless = (any(page.get("status_code") == 429 for _, page in searches)
+                 or len({engine for engine, page in searches if page.get("status") == "completed"}) > 1)
+    if fruitless and not any(True for output in outputs for _ in browser_search_hits(output, include_directories=False)):
+        tip = SEARCH_REFUSED_TIP
+    elif _search_api_key_missing(settings):
+        tip = SEARCH_KEY_MISSING_TIP
+    else:
+        return None
+    return format_setup_tip(tip) if claim_setup_tip(database, "search_api_key") else None
 
 
 def format_web_research_guidance(*, tool_registry: Any, settings: Any) -> str | None:
@@ -123,9 +172,6 @@ def format_web_research_guidance(*, tool_registry: Any, settings: Any) -> str | 
     if "browser_read_pages" in available:
         guidance.append("Capture discovery links as items and read relevant destinations together. "
                         "If discovery returns no usable leads, try a different source.")
-    if not available.intersection({"web_search", "web_fetch"}) and search_setup_needed(settings):
-        guidance.append("The selected search API is configured without usable API credentials. When browser research "
-                        f"is used for the final answer, {setup_tip_instruction(WEB_RESEARCH_SETUP_TIP)}")
     guidance.append("Cite direct source URLs beside the findings they support.")
     guidance.append(RESEARCH_STOPPING_GUIDANCE)
     return "\n- ".join(guidance)

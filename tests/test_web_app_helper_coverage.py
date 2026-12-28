@@ -5020,6 +5020,7 @@ def test_active_cron_delivery_tasks_uses_latest_non_terminal_events(monkeypatch)
     store = FakeStore()
     store.add_event(
         SimpleNamespace(
+            event_id="event-1",
             event_type="cron.delivery.started",
             created_at=now - timedelta(hours=3),
             payload={"cron_id": "old-cron", "cron_name": "Old cron", "delivery_channel": "telegram"},
@@ -5027,6 +5028,7 @@ def test_active_cron_delivery_tasks_uses_latest_non_terminal_events(monkeypatch)
     )
     store.add_event(
         SimpleNamespace(
+            event_id="event-2",
             event_type="cron.delivery.started",
             created_at=now - timedelta(minutes=3),
             payload={"cron_id": "sent-cron", "cron_name": "Sent cron", "delivery_channel": "telegram"},
@@ -5034,6 +5036,7 @@ def test_active_cron_delivery_tasks_uses_latest_non_terminal_events(monkeypatch)
     )
     store.add_event(
         SimpleNamespace(
+            event_id="event-3",
             event_type="cron.delivery.sent",
             created_at=now - timedelta(minutes=2),
             payload={"cron_id": "sent-cron", "cron_name": "Sent cron", "delivery_channel": "telegram"},
@@ -5041,6 +5044,7 @@ def test_active_cron_delivery_tasks_uses_latest_non_terminal_events(monkeypatch)
     )
     store.add_event(
         SimpleNamespace(
+            event_id="event-4",
             event_type="cron.delivery.agent_preflight",
             created_at=now - timedelta(minutes=4),
             payload={"cron_id": "running-cron", "cron_name": "Running cron", "delivery_channel": "telegram"},
@@ -5048,6 +5052,7 @@ def test_active_cron_delivery_tasks_uses_latest_non_terminal_events(monkeypatch)
     )
     store.add_event(
         SimpleNamespace(
+            event_id="event-5",
             event_type="cron.delivery.blocked",
             created_at=now - timedelta(minutes=1),
             payload={"cron_id": "blocked-cron", "cron_name": "Blocked cron", "delivery_channel": "telegram"},
@@ -5071,6 +5076,7 @@ def test_active_cron_delivery_tasks_drops_default_stale_non_terminal_events(monk
     store = FakeStore()
     store.add_event(
         SimpleNamespace(
+            event_id="event-6",
             event_type="cron.delivery.agent_preflight",
             created_at=now - timedelta(minutes=31),
             payload={"cron_id": "stale-cron", "cron_name": "Stale cron", "delivery_channel": "telegram"},
@@ -5078,6 +5084,7 @@ def test_active_cron_delivery_tasks_drops_default_stale_non_terminal_events(monk
     )
     store.add_event(
         SimpleNamespace(
+            event_id="event-7",
             event_type="cron.delivery.agent_preflight",
             created_at=now - timedelta(minutes=29),
             payload={"cron_id": "running-cron", "cron_name": "Running cron", "delivery_channel": "telegram"},
@@ -5101,7 +5108,7 @@ def test_run_web_server_bounds_graceful_shutdown(monkeypatch) -> None:
     monkeypatch.setattr(web_app, "create_app", lambda runtime, orchestrator, registry: object())
     monkeypatch.setattr("uvicorn.run", fake_run)
 
-    web_app._run_web_server(SimpleNamespace(host="127.0.0.1", port=8742, reload=False))
+    web_app._run_web_server(SimpleNamespace(host="127.0.0.1", port=8742, reload=False, env_file=None))
 
     assert calls == [
         {
@@ -5477,3 +5484,33 @@ def test_filtered_file_caption_preserves_independent_findings_and_native_failure
         "Cedar value: 37.\n\nA prepared file changed before delivery and was withheld.",
         selected_paths=["/artifacts/notes.txt"], candidate_paths=["/artifacts/report.html", "/artifacts/notes.txt"])
     assert cleaned == "Cedar value: 37.\n\nA prepared file changed before delivery and was withheld."
+
+
+@pytest.mark.parametrize("reply", ["Here are two red panda photos.", "Aquí tienes dos fotos.", "写真を二枚どうぞ。"])
+def test_a_reply_with_several_files_keeps_its_own_words(tmp_path, reply):
+    paths = [str(tmp_path / name) for name in ("a.jpg", "b.jpg")]
+    payloads = [{"path": path, "name": Path(path).name} for path in paths]
+    text = "\n\n".join((reply, *(f"MEDIA:{path}" for path in paths)))
+    assert web_app._web_artifact_delivery_notice(text, paths, payloads) == reply
+    # Without a sentence, or with our receipt for only one file, the receipt names them all.
+    for text in ("", "(no reply)", f"MEDIA:{paths[0]}", web_app._web_artifact_delivery_receipt(payloads[:1])):
+        assert web_app._web_artifact_delivery_notice(text, paths, payloads).startswith("Created and attached 2 artifacts")
+
+
+def test_files_found_after_the_reply_replace_only_words_that_miss_them(tmp_path) -> None:
+    paths = [str(tmp_path / name) for name in ("a.pdf", "b.pdf")]
+    payloads = [{"path": path, "name": Path(path).name} for path in paths]
+
+    def notice(text, results=()):
+        return web_app._web_artifact_delivery_notice(text, paths, payloads, tool_results=results, found_after_reply=True)
+
+    assert notice("Eine Datei fehlt.").startswith("Created and attached 2 artifacts")
+    assert notice("a.pdf und b.pdf sind fertig.") == "a.pdf und b.pdf sind fertig."
+    partial = ToolResult("p", "request_tool_scope", "completed", {"artifact_delivery_manifest": {
+        "version": 1, "selected_paths": paths, "candidate_paths": paths, "review_status": "partial"}})
+    observed = ToolResult("o", "file_search", "completed", {"result_kind": "source_observations"})
+    from nullion.artifact_lifecycle import partial_artifact_delivery
+
+    assert partial_artifact_delivery([partial])
+    for kept in (partial, observed):
+        assert notice("Eine Datei fehlt.", [kept]) == "Eine Datei fehlt."

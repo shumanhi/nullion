@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import wraps
+import logging
 from pathlib import Path
 import sqlite3
 import threading
@@ -23,6 +24,9 @@ _BROWSER_CHECKPOINT = "_browser_approval_checkpoint"
 _NATIVE_CLAIM_INITIAL_WAIT_SECONDS = 0.1
 _CLAIM_WAIT_SECONDS = 10.0
 _UNSEEN_RESUME_LIMIT = timedelta(minutes=10)
+_CARD_LIFETIME = timedelta(days=30)
+EXPIRED_REASON = "This card expired after 30 days without an answer."
+_LEFTOVER_AGE = timedelta(days=1)
 _RESUMING: ContextVar[object | None] = ContextVar("nullion_approval_resuming", default=None)
 
 
@@ -232,12 +236,19 @@ def approved_browser_checkpoint(store, rows, *, conversation_id, principal_id):
     return checkpoint
 
 
-def release_denied_approval_browser(store, approval_id, registry):
+def end_denied_request(store, approval_id):
+    """Drop the saved request with the denial. The dispatcher of a delegated task still settles that task first."""
+    held = store.get_suspended_turn(approval_id)
+    if held is not None and not held.task_id:
+        store.remove_suspended_turn(approval_id)
+    return held
+
+
+def release_denied_approval_browser(suspended, registry):
     from nullion.agent_turn.resources import _browser_resource
 
-    suspended = store.get_suspended_turn(approval_id)
     checkpoint = _approval_browser_checkpoint(suspended.pending_tool_calls) if suspended else None
-    if (isinstance(checkpoint, dict) and checkpoint.get("approval_id") == approval_id
+    if (isinstance(checkpoint, dict) and checkpoint.get("approval_id") == suspended.approval_id
             and (lease := checkpoint.get("lease_id")) and (browser := _browser_resource(registry)) is not None):
         browser.close_paused_lease(lease)
 
@@ -345,7 +356,6 @@ def resume_after_calendar_change(resume_turn, receipt):
         try:
             return resume_turn(**kwargs)
         except Exception:
-            import logging
             from nullion.agent_turn.state import TurnResult
 
             logging.getLogger(__name__).exception("Scheduled job could not continue after its calendar change")
@@ -737,7 +747,10 @@ def claim_approval_resume(runtime, approval_id: str) -> bool:
 
 
 def tracks_approval_resume(resume):
-    """Know which allowed requests are running here. Only the call that owns the claim ends its entry."""
+    """Know which allowed requests are running here. Only the call that owns the claim ends its entry.
+
+    The claim allows one run, so the saved request goes with it, also after an error.
+    """
     @wraps(resume)
     def run(runtime, *args, **kwargs):
         owner = object()
@@ -746,31 +759,155 @@ def tracks_approval_resume(resume):
             return resume(runtime, *args, **kwargs)
         finally:
             _RESUMING.reset(token)
+            store = getattr(runtime, "store", None)
             with _LOCK:
-                running = getattr(getattr(runtime, "store", None), "approval_resumes_running", None) or {}
-                for approval_id in [key for key, value in running.items() if value is owner]:
+                running = getattr(store, "approval_resumes_running", None) or {}
+                finished = [key for key, value in running.items() if value is owner]
+                for approval_id in finished:
                     del running[approval_id]
-                    runtime.store.approval_resumes_ended.add(approval_id)
+            for approval_id in finished:
+                held = store.get_suspended_turn(approval_id)
+                if held is not None and not _continues_in_background(held):
+                    end_request(runtime, approval_id)
     return run
+
+
+def _continues_in_background(held) -> bool:
+    from nullion.scheduled_budget import is_scheduled_budget_turn
+
+    return bool(held.task_id) or is_scheduled_budget_turn(held)
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+def approval_expired(store, approval) -> bool:
+    """A card without an answer for 30 days. A job card that got newer progress counts from that progress."""
+    from nullion.approvals import ApprovalStatus
+
+    if approval is None or approval.status is not ApprovalStatus.PENDING:
+        return False
+    held = store.get_suspended_turn(approval.approval_id)
+    newest = max(_utc(approval.created_at), _utc(held.created_at)) if held is not None else _utc(approval.created_at)
+    return newest < datetime.now(UTC) - _CARD_LIFETIME
+
+
+def _job_ran_again(runtime, held, approval) -> bool:
+    """A Continue or Stop card belongs to one run, so a newer run replaces it.
+
+    Every other approval of a job still waits for its answer: a newer run doesn't always ask again.
+    """
+    from nullion.agent_turn_limits import is_agent_turn_limit_extension_request, is_scheduled_limit_request
+    from nullion.scheduled_budget import _current_job
+
+    cron_id = (approval.context or {}).get("cron_id")
+    if (not cron_id or not is_scheduled_limit_request(approval) or not is_agent_turn_limit_extension_request(approval)
+            or _claim_database(runtime.checkpoint_path) != Path(runtime.checkpoint_path)):
+        return False
+    job = _current_job(runtime, cron_id)
+    if job is not None and job.last_result == "running":
+        return False  # At its own limit this run renews the same card without a new message.
+    return job is None or bool(job.last_run) and _utc(datetime.fromisoformat(job.last_run)) > _utc(held.created_at)
+
+
+def _task_is_over(store, held) -> bool:
+    """Only final facts count, because the task can be running in another process."""
+    from nullion.mini_agent_runs import MiniAgentRunStatus
+
+    run = store.get_mini_agent_run(held.task_id)
+    return not held.delegated_group or (run is not None and run.status in {
+        MiniAgentRunStatus.COMPLETED, MiniAgentRunStatus.FAILED, MiniAgentRunStatus.CANCELLED})
+
+
+def _reason_to_close(runtime, approval) -> str | None:
+    held = runtime.store.get_suspended_turn(approval.approval_id)
+    if approval_expired(runtime.store, approval):
+        return EXPIRED_REASON
+    if held is None or _utc(held.created_at) >= datetime.now(UTC) - _LEFTOVER_AGE:
+        return None
+    if held.task_id:
+        return "The task of this card has ended." if _task_is_over(runtime.store, held) else None
+    return "A newer run of this task replaced this card." if _job_ran_again(runtime, held, approval) else None
+
+
+def request_is_over(store, held) -> bool:
+    """A request without a card ends with its task. Another process can still be saving or running a recent one."""
+    from nullion.approvals import ApprovalStatus
+
+    approval, limit = store.get_approval_request(held.approval_id), datetime.now(UTC) - _LEFTOVER_AGE
+    if _utc(held.created_at) >= limit or (approval is not None and approval.status is ApprovalStatus.PENDING):
+        return False
+    if (approval is not None and approval.status is ApprovalStatus.APPROVED
+            and approval.decided_at is not None and _utc(approval.decided_at) >= limit):
+        return False
+    return not held.task_id or _task_is_over(store, held)
+
+
+def _remove_left_progress(store) -> None:
+    from nullion.workflow_recovery import WorkflowCheckpointStore
+
+    path = getattr(store, "_memory_checkpoint_path", None)
+    if path is None or _claim_database(path) != Path(path):
+        return
+    try:
+        WorkflowCheckpointStore(path).remove_older(datetime.now(UTC) - _LEFTOVER_AGE)
+    except (sqlite3.Error, OSError):
+        logging.getLogger(__name__).warning("Old progress could not be removed", exc_info=True)
+
+
+def clean_up_requests(runtime) -> tuple[int, int]:
+    """Doctor's regular clean-up. Return how many cards it closed and how many saved requests it removed.
+
+    An open card closes with the same No that a person gives, so a decision made in another process wins.
+    """
+    from nullion.approvals import ApprovalStatus
+
+    store, closed, removed = runtime.store, 0, 0
+    log = logging.getLogger(__name__)
+    for approval in store.list_approval_requests():
+        if approval.status is not ApprovalStatus.PENDING:
+            continue
+        try:
+            if reason := _reason_to_close(runtime, approval):
+                runtime.deny_approval_request(approval.approval_id, actor="runtime", reason=reason)
+                closed += 1
+        except Exception:
+            log.warning("An old approval card could not be closed", exc_info=True)
+    for held in store.list_suspended_turns():
+        try:
+            if request_is_over(store, held):
+                store.remove_suspended_turn(held.approval_id)
+                removed += 1
+        except Exception:
+            log.warning("An ended request could not be removed", exc_info=True)
+    if removed:
+        runtime.checkpoint()
+    _remove_left_progress(store)
+    if closed or removed:
+        log.info("Closed %d old approval cards, removed %d ended requests", closed, removed)
+    return closed, removed
+
+
+def end_request(runtime, approval_id: str) -> None:
+    from nullion.runtime_checkpoints import schedule_runtime_checkpoint
+
+    runtime.store.remove_suspended_turn(approval_id)
+    schedule_runtime_checkpoint(runtime)
 
 
 def approval_resume_running(store, approval) -> bool:
     """An allowed request that is still paused in the store is running, or about to.
 
-    A run that ended here is known to be over. Otherwise it is about to start, belongs
+    A run that ended here took its saved request with it. Otherwise it is about to start, belongs
     to another process or went on in the background, so only a recent decision counts.
     """
-    from nullion.scheduled_budget import is_scheduled_budget_turn
-
     held = store.get_suspended_turn(approval.approval_id) if approval is not None else None
     if held is None or getattr(approval.status, "value", approval.status) != "approved":
         return False
     with _LOCK:
         if approval.approval_id in (getattr(store, "approval_resumes_running", None) or {}):
             return True
-        if (approval.approval_id in store.approval_resumes_ended
-                and not held.task_id and not is_scheduled_budget_turn(held)):
-            return False
     decided = approval.decided_at
     return decided is not None and datetime.now(UTC) - decided < _UNSEEN_RESUME_LIMIT
 
@@ -850,9 +987,13 @@ def _claim_approved_execution(store, checkpoint_path, approval_id: str, *, check
 
 
 def approval_resume_claimed(runtime, approval_id: str) -> bool:
-    if approval_id in getattr(runtime.store, "approval_resume_claims", ()):
+    return resume_claim_saved(runtime.store, getattr(runtime, "checkpoint_path", None), approval_id)
+
+
+def resume_claim_saved(store, checkpoint_path, approval_id: str) -> bool:
+    if approval_id in getattr(store, "approval_resume_claims", ()):
         return True
-    path = _claim_database(getattr(runtime, "checkpoint_path", None))
+    path = _claim_database(checkpoint_path)
     if path is None or not path.is_file():
         return False
     with sqlite_connection(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as conn:

@@ -131,3 +131,31 @@ def test_missing_calendar_helper_does_not_claim_the_calendar_tool(tmp_path, monk
     assert not providers.plugin_provider_available(**binding)
     (tmp_path / "google_api.py").touch()
     assert providers.plugin_provider_available(**binding)
+
+
+def test_an_unknown_connector_is_corrected_before_anyone_is_asked(monkeypatch, tmp_path):
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    monkeypatch.setenv("ACME_TOKEN", "secret")
+
+    def ask(name, person="workspace_admin"):
+        return tools._unknown_connector(tools.ToolInvocation("c", "connector_request", f"workspace:{person}",
+                                                             {"provider_id": name, "url": "https://api.acme.test/tasks"}))
+
+    assert ask("asana") is None  # Nothing is saved, so there is no name to offer.
+    connections.save_connection_registry({"connections": [
+        _saved().to_dict(), {**_saved().to_dict(), "connection_id": "c2", "provider_id": "off_connector_provider", "active": False}]})
+    assert ask("acme_connector_provider") is None and ask("") is None
+    refused = ask("asana")
+    assert refused.status == "failed" and refused.output["executed"] is False
+    assert refused.output["recovery"]["argument_constraints"] == {"provider_id": {"enum": ["acme_connector_provider"]}}
+    # The saved one can serve another app, so the model is told that this one may not be connected.
+    assert set(refused.output["saved_connectors"]) == {"acme_connector_provider"} and "not connected" in refused.output["recovery"]["instruction"]
+    monkeypatch.setenv("OFF_CONNECTOR_PROVIDER_API_KEY", "hidden")
+    # Another name for the saved connector itself, known by its key.
+    assert ask("acme").output["saved_connectors"].keys() == {"acme_connector_provider"}
+    off = ask("off_connector_provider")
+    assert "Settings" in off.error and "hidden" not in off.error and "recovery" not in off.output
+    # A member never learns the names of the owner's keys.
+    monkeypatch.setattr(connections, "multi_user_connections_active", lambda: True)
+    member = ask("off_connector_provider", "workspace_anna")
+    assert "Settings" not in member.error and "API_KEY" not in member.error and not member.output.get("saved_connectors")

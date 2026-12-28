@@ -18,6 +18,10 @@ rest of this file explains the details. The matching rules for reviewers are in 
 | 7. Writer | Write one answer from the reviewed evidence | `agent_turn/writer.py`, `page_answer.py` for lists and plain questions, `llama_research_writer.py` for the turns named below | Call a model, run a tool or reopen research |
 | 8. Presentation | Format and deliver that answer the same way in every client | `research_presentation.py`, `response_sanitizer.py`, `messaging_adapters.py` | Read sources, start lookups or decide what is complete |
 
+`public_reading.py` answers two questions about a plan. `reads_public_pages` is enough to
+search and open pages. Only `only_reads_public_pages` lets research end the turn, choose its
+tools or treat all evidence as public. New code uses these instead of comparing capabilities.
+
 `agent_turn/provider.py` makes the model calls. The writer only prepares the input
 and reads the reply.
 
@@ -50,12 +54,26 @@ and reads the reply.
   first. A supplied page that opens without readable text is the one exception: the
   worker still opens it. Without a plan for several steps, the page read is returned and the model
   decides what comes next.
+- When the writer asks for the use of the one website, or its named page could not be opened,
+  `_operate_named_site` in `discovery.py` sends the scope and the worker's task as one planned
+  read. `_settle_planned_reads` ends it like any other, so everything goes to the writer, also after
+  a failed visit. No model plans it again. `_worker_start` takes only an address that the browser
+  tool accepts as observed: an opened page of that site that is no PDF, its own address, or the
+  shortest link to it. `acting_address` in `press_guard.py` rules out addresses that do something
+  when they open, such as signing out. `_why_one_site_is_left` names
+  the site and the reason. Without an address, or when several sites are named, the model chooses the start.
+  A list also gets one visit and is then written, because `read_again` counts it as the second round.
+  After a failed visit the writer can still open a linked page. It can't search again or try another
+  site (`_next_site_step`), and the answer names what is open.
 - `browser_use_adapter.py` follows the settled route. It never reads the step count or
   changes the mode to pick another. It still refuses addresses nobody supplied and
   pages outside the supplied sources, which is an access check. It links a detail to a
   result only when the report or the captured lines show it.
 - `adaptive_browser.py` carries out the steps and reports what the page shows. It never
   books, signs in or decides whether the whole request is complete.
+- `page_answer.py` tells the writer what it can ask for before it writes. A shown link comes before
+  using the website, also when it leads to the answer through one more page. The website is for what
+  stands behind a form. That sentence is only there while links can still be asked for.
 
 **Known exceptions, to be removed**
 
@@ -142,6 +160,13 @@ and reads the reply.
 - Opening hours are shown as the page writes them, with their quote. If the page writes one of the
   asked days, or a run of days around it, right beside those hours but not in the quote, the hours
   stay unconfirmed, because that is how closures are shown. No rule in code reads the word for it.
+- A plan can describe a visit today as a schedule, an overlap or only a period. For an `event` of
+  `schedule`, `dated` reads the same kinds of proof in each: the written day, a day inside a run such as
+  "December 26-30" (`in_a_run`), and a weekly schedule under a quoted heading. `_shown_days` reads each
+  day of a list such as "December 5, 11 & 27". Hours above such a list hold for each of its days
+  (`_stands_over_the_days`), if only the quote and other dates stand between them and no time follows below.
+  Limit: code knows no words for closing. A closure that the writer quotes as an opening is not noticed, and
+  a list of closed days outside the quote does not block the hours, but a closed run does.
 - `_own_link` in `page_answer.py` decides which submitted link belongs to an item: its label,
   page title or address has to name the item. Search pages are never an item's link. After every
   decision about an item, `with_listed_provider_link` in `research_item_review.py` fills a
@@ -184,6 +209,7 @@ and reads the reply.
   newest submission owns the pick, so `_release_moved_picks` clears it from earlier items.
 - `reviewed_gaps` counts the shown items that lack a requested detail, for every kind of list, and `render_research_items`
   says it in one line below them. The general judgment about an item, a `synthesis` as the plan's first field, is named only if no item has it. A compared item names its own open details instead (`with_open_details`).
+  A list with fewer entries than the user asked for says so in one line (`fewer_than_asked`), whether the rest was not read, not found or not provable. The number has to come from the request: written there, as that many addresses, or as a list that holds names of the shown entries.
 - `render_research_items` lays out every list, for all clients: a headline, then for each item
   its name, a lead sentence, its details as labelled bullets and its own links on a last line.
   A detail that the page does not settle stays in its row and says so. The lists of open details
@@ -224,7 +250,8 @@ and reads the reply.
   the rewrite. `second_round_step` records how far the round has got.
 - That round lasts at most `SECOND_ROUND_SECONDS`, kept in `research_budget.py`. When it ends,
   the answer that was already checked is sent, with what isn't confirmed. A saved run keeps
-  the time it has used. Approving more research starts a new allowance. A read that is
+  the time it has used. A visit to a website can take longer than that, so the time starts when it is back. Approving more
+  research starts a new allowance. A read that is
   already running can finish after the limit, but what it found is not added.
 - No round starts if every missing detail already has a partial answer from its page. The
   item's saved wording without a confirmed value shows that, not the diagnostic counts.
@@ -259,6 +286,11 @@ and reads the reply.
   A full list leaves out only a bare link without any fact, and an item whose own passage writes nothing but days
   outside the requested period (`other_day`).
 - A bare amount with a lower price right beside it keeps the page's own words, such as "Was $150" (`_named_price`).
+- In running text, an amount that no page shows is named once below the answer (`_unproven_amounts`). Rounded amounts are not,
+  and neither is the total of two or three shown amounts in the same line or the one beside it. Entries of a
+  list are not added up, because each states the value of its own item. A small "ft" means feet.
+  An amount raised by a percentage counts too, when its line and a page state that percentage.
+  A sentence may also repeat a price from the request, such as a limit (`_asked_numbers`), but no date or count from it.
 
 **Agreed, not built yet**
 
@@ -353,7 +385,10 @@ the plain text says anything beyond the day.
 
 Every step of a chat uses the saved model. The first step can use a lighter
 reasoning effort. So does the closed form of an itemized answer, where
-long reasoning can otherwise use up the writing window.
+long reasoning can otherwise use up the writing window. The last try of that form
+ends early only if the model sends nothing for the time of its effort
+(`model_silence_limit`). While it writes, it may use the whole window, so a long
+list is finished. A client that cannot tell the two apart gets the shorter time.
 
 A read can lose its page to a redirect or reload. The read waits for the new
 document under one shared limit. It never repeats a failed script on the same
@@ -363,7 +398,8 @@ page forwards by script only at the end of the wait, the page it leads to gets h
 of that wait once more.
 
 Read-only public workers can share a browser through individually leased
-tabs. Interactive workers and profile maintenance require exclusive access.
+tabs, also beside one interactive worker in its own tab. Interactive workers take
+turns. Profile maintenance requires exclusive access.
 An independent batch of public text pages can open up to five tabs, and at most
 two for one site. A search engine's result link counts toward the site displayed
 with that result, or toward the engine if none is displayed.
@@ -396,10 +432,11 @@ is unavailable, preserve the supported siblings and leave the gap open.
 `page_answer.py` owns the one writing call for a list or a plain question and the check of its reply.
 
 1. `PageEvidence` numbers the pages that were read, in reading order, and gives the writer their
-   text: up to 60,000 characters a page and 360,000 in all, with links. If they don't fit, every page
+   text: up to 120,000 characters a page and 360,000 in all, with links. If they don't fit, every page
    keeps its beginning and the pages that fit the question best get the rest. Search result pages come last. A cut page shows its beginning and the passages that the reader marked
-   as relevant. A page opened through two links is shown once. The oldest page comes first, so a later call repeats the same beginning
+   as relevant. A passage in a table brings the whole table, and a longer table brings the names of its columns. A page opened through two links is shown once. The oldest page comes first, so a later call repeats the same beginning
    and can reuse the provider's cache. A page that was cut says so and names the place to inspect.
+   A page that an earlier answer read says when, in the person's time zone (`Page.read_before`), so the writer can name the day of a fact that can change.
 2. `items_schema` is a small form: a name, links by page or link number, and facts. Each fact has
    the planned field, the text for the reader, the page number and an exact quote. The writer
    never handles evidence IDs.
@@ -410,10 +447,13 @@ is unavailable, preserve the supported siblings and leave the gap open.
    from the page and the offset of the quote. A fact that fails is left out or shown as not
    confirmed, and the item keeps its other facts. Capture IDs, never names or addresses, identify pages.
 
+If no item of a list can be proven, `_write_without_items` gives the same pages to the writer of plain questions. After an action whose page
+update was never confirmed it does not, because the page can still show what it said before. The reply names the unconfirmed update instead.
+
 A plain question uses `prepare_prose`: the answer as Markdown with marks such as `[P3]`, and for each
 outcome the page and quote that prove it. If the text opens with a headline too, `_one_headline` keeps one, with the fuller wording.
 Unless suggestions are turned off, the form requires a question with options (`follow_up_field`, the same menu as below a list), also
-for a short or partial answer. An answer without one is still delivered, and `writer_follow_up` in the timing record says what became of it.
+for a short or partial answer. An answer without one is still delivered, and `writer_follow_up` in the timing record says what became of it. `writer_chars` there says how long each part of the submitted form was, without any of its text.
 A reply from pages read earlier in the conversation has no form, so its instructions ask for the menu (`_ask_for_next_questions`).
 Only these options are numbered then, so a number as a reply means one of them. The runtime turns the marks into source links. If a quote is
 not on its page, that outcome stays open. The answer is still delivered, with one line that says so. A price in the answer
@@ -421,6 +461,59 @@ that no page shows is named. The writer names an open part in its answer
 and copies that sentence into `still_open`. If the answer lacks it, `_prose_reply` adds it. Only required outcomes count. `writer.prose_pages` turns this on. The older packet of excerpts and
 `llama_research_writer.py` remain for turns that read no page, scheduled reports, file deliveries,
 required actions, and answers bound to sections of given addresses.
+
+A page can show the values of the coming days, such as the hours of a holiday week, without saying so. Code cannot tell that, so both writers get
+the same instruction (`_CURRENT_VALUES_RULE`): work out the date of each shown day, never give the value of an exceptional day as the usual one, and leave
+that part open. In a written answer, the open part can then bring one more page or search like any other.
+
+**The writer asks before it writes.** For a chat answer, `may_ask_first` in `agent_turn/discovery.py` is the only place
+that says what a gap may still bring: linked pages (at most `LINKED_ROUNDS` times), one round of searches, and use of the
+one website of the request. The writer asks in the first fields of its form with an empty answer (`open_first`,
+`search_first`, `find_on_site_first`), for everything it misses at once, and `ask_first` reads it in one step. For the website it
+names the one missing part. The pages already read are searched for that part first (`PageEvidence.places_of`). If a passage has at
+least half of its words, and two if it has more than one, the writer sees those places (`missing_part`) and the website stays closed. If the writer names a part again,
+or no page has such a place, the worker looks for that part only. If nothing new can be read, only the writer runs again. Nothing is
+read again because of a written answer. One request names up to `MAX_LINKS` pages, because several named things can each need
+a page of their own. Otherwise it is one per open part. A list asks the same way, but only for linked pages and only once, and
+only if the list is of given things. For picks (`_open_itemized_shortlist`) the writer chooses from what the pages support.
+A named thing that no page showed anything about is handed in with its name alone, and `subjects_without_items` lists it as not confirmed.
+So every answer is written once, and a question to the user never has to carry a
+draft. A number that only a search summary shows is looked up on its page first. A list that did not ask first can still get its own
+second look (`_one_more_look`). If every item of an open list meets a condition of the user only in part, such as a price for other days, the
+pages have said all they show (`fits_only_in_part`). The worker then asks one website, once: the one the request or its plan leaves,
+or else the one that most of these items stand on. The same goes for an open list with a condition of the user that stays empty
+although pages were opened (`_unmet_pages`); there the opened pages decide which website it is. The writer never judges
+whether a fact is for other days or another size: it copies the page's words that name those (`only_for`), and only if they
+stand on the page does the fact count as a part. If the visit brings enough items that fit, these earlier ones give way.
+Otherwise they still go out. `_operate_named_site` starts every such visit. No goal with a saved detail of the person that the
+request lacks reaches a website, and after private reads only a website that the user or the plan chose is visited. A job, a file delivery and an account answer have other forms and don't ask this way.
+
+A scheduled run writes with its own tools. An alert job writes no file and only has to decide. In the step that
+can open nothing more, `closed_job_pages` in `retained_work_context.py` shows it all pages of the run whole, texts and links together up
+to 96,000 characters. If they don't all fit, the newest reads stay whole and the older pages are named with their place in the receipts.
+Beside each text stand its place and, when the whole text is shown, the evidence ID that `present_research_answer` takes. While every
+page stands there whole with such an ID, the older excerpts of the same pages are left out. Before that step, a page is shown whole once
+and then opened by its ID, as in every request (see [Sources of a request](#sources-of-a-request)). Over public pages its form asks for an entry for every open goal (`require_goals`), and an answer that
+names no goal is refused, because nothing of it could be sent. If the job ends in plain text while a finding is open, or its form is
+refused, `_correct_alert_proof` asks for the form once more, once for each of the two. A report job writes a file over many steps and
+opens saved pages by their ID.
+
+A failed read can't prove a goal, but a file that isn't there can be the whole answer. `absent_files.py` is the one place that says so.
+After a command that only shows files, and after a failed `file_read`, our own code looks at the named paths. Those where nothing is go
+into the receipt as `absent_files`. Only that field proves a fact goal on such a receipt, never the error text. A path we may not look
+at is not absent. `tool_boundaries.read_only_targets` decides which commands only show something. Such a command may also stand in an
+`if`. Every other command in an `if`, a loop or a function is still refused.
+
+While a read has failed and nothing took its place, the writer doesn't get the whole pages, because the turn may still have to recover
+(`_public_research_source_recovery`). A failed page read is settled when that page opens. A failed start of the website worker is
+settled by the worker's next success, also at another address, because its first address can be a guess. A visit that was blocked,
+or that only asks the user something, settles nothing.
+
+`_publication_scope` says which plan an answer is written from. A page that can't be read can make a later plan add the terminal,
+for example to read a PDF. If the goals stay the same, that same page was read after all and the terminal was never used, the answer
+counts as one from public pages (`_without_an_unused_helper`), and the whole pages go to the writer. The turn keeps its tools. A
+file, an account, a reminder, the weather or anything that changes something never counts this way: it may be a part that the first
+plan forgot.
 
 `request_outcomes` merges, selects and renders a list as before. Nothing in this step calls a
 model, reads category names or decides whether to look further.
@@ -444,7 +537,7 @@ mode, or a request that reached its call limit. A missing wanted link stays unco
 A phrase lookup in a saved page is owned by `inspect_review_evidence` in
 `workflow_reasoning.py`. It prefers a place whose following text was not shown yet, then a
 place where the phrase stands alone on its line, which is usually the item's own entry.
-`other_match_offsets` lists the remaining places. Neighbouring windows may overlap. A
+The answer lists the remaining places. Neighbouring windows may overlap. A
 lookup is shortened to the text around the name only when one earlier window in the same answer
 already holds the whole entry, so a line split over two windows is sent again in full.
 
@@ -452,6 +545,27 @@ A receipt establishes what ran. A claim establishes what the source supports.
 An upload acknowledgement establishes what reached the destination. These
 are separate decisions. Changing one must not cause the others to run again
 unless their inputs also changed.
+
+`pdf_tables.py` writes a note that runs along the columns of a PDF table beside the rows it covers. Two timetables on one page
+keep their own notes. A note stays whole. If its pieces can't be put together for certain, or the edge of the table cuts it, its
+column says that a note is unclear, because half of a note can say the opposite. Numbers that end at the same place stand in one
+column, also where the guessed edge of a column runs through them.
+
+A step that only chose tools leaves no trace in the pages. If it brought no new tool, app, search, page or goal (`tool_request_brought_nothing`),
+the next step is the writer alone. Its form can still ask for a page, a search or the website. If it brought something new, the
+page message says that the request was answered. Elsewhere two requests that bring nothing get one correction, and only a real
+step earns another one. A look into saved text doesn't count as one if the request can end in an answer. A job or an owed file
+has to be finished instead.
+
+Pages come first. The plan fills in `site_values`, what a website needs entered before it shows the answer, only if the user
+names or links that website, or if pages already read leave the answer open. The form of the plan says so. The writer then asks
+for the website, or a second plan does.
+
+`wide_tables.py` owns what a table's columns say, for every kind of table. The writer sees the number of each column. If an entry of
+the answer still puts values of two columns side by side while most entries read one column, `split_values` names them and the
+answer asks the reader to check them. It also names two values of one column if one stands in another row than for most entries and
+that row is empty there, because then the nearest value was taken instead. A list whose entries are the table's rows is read the
+same way. Nothing is removed: two columns can belong together.
 
 ## One assistant across every client
 
@@ -502,6 +616,11 @@ HTML source previews enforce the same filesystem read boundary as the send.
 Denied paths cannot be copied into preview artifacts before approval; exact
 approved reads authorize only the reviewed invocation and file selectors.
 
+An app identifier in a message, such as `google-drive`, opens the reads of that
+connected app. A single word doesn't, because the supported catalogue also has
+apps named Make, Monday or Box. An email address opens nothing. The main model
+selects any connector with `request_tool_scope`, quoting the message for it.
+
 Scheduled destination selection uses the scheduler's actual supported-channel
 metadata. Delivery outside those channels requires the selected connector write
 and its native transport receipt; a scheduler notification cannot stand in for
@@ -518,6 +637,10 @@ and do not equate file size with reclaimed disk space. Approval resumptions use
 the same receipt presenter across clients without another formatting model call.
 Unlink observations retain the selected final symlink rather than describing
 its referent as deleted; approval canonicalization remains independent.
+A command that deletes asks first, also if commands have a saved permission. So `tool_boundaries` looks through runners such as
+`timeout`, `sudo` and `watch` (`_SHELL_RUNNERS`, one table with their options) and reads what `trap` keeps for later. What it can't
+read for certain is refused, such as an unknown option of a runner, an alias that changes files, or a command hidden in a word like
+`${ …; }` or a quoted subscript in shell arithmetic. What other programs do inside, such as `git clean`, isn't seen.
 Terminal boundary extraction preserves shell quoting and token positions.
 Redirections and adjacent file descriptors are separated from command operands
 before deletion previews are built, including operands after `--`. Output files
@@ -562,6 +685,16 @@ continuation runs the original text or refuses. It never runs the masked copy, a
 an older masked approval without a fingerprint must be asked for again.
 
 Approval continuation uses the saved action or the exact suspended program.
+The saved request lives only as long as something can continue it. A denial removes
+it in the same transaction, and the one run that a claim allows takes it along when
+it ends, also after an error. A delegated task keeps its record until its dispatcher
+has settled the task. A save never brings a record back that ended here or was
+finished by another process.
+A card without an answer for 30 days expires (`approval_expired`), and an Allow after
+that is refused. Doctor's health monitor closes expired cards once an hour with
+`clean_up_requests`. It also closes Continue or Stop cards that a newer run of the same
+job replaced and cards of ended tasks, and removes requests and progress rows older than a day that a
+crash left behind. Any other approval of a job waits for its answer. It sends no message.
 When a foreground graph pauses for an approval, the same runtime process can
 hold its request-owned browser tabs for the bounded approval wait. Approved
 continuations reclaim those tabs. Denial or expiry releases them. Saved evidence
@@ -624,14 +757,30 @@ model can choose Extended for dependent source steps or independent live checks
 across required targets. Extended and Exhaustive scale the Standard call limits.
 An action that was only partly done keeps a completed receipt with `not_done` rows, and its
 goal is recorded as blocked with those rows, unless a later step finished them. A goal that
-is opened again for this carries the reason in `reopened_because`.
+is opened again for this carries the reason in `reopened_because`. So does any goal whose
+proof no longer holds when it is read again (`refresh`). The timing record of `request_tool_scope` holds what each goal update
+asked for: its status, the tools and the first field names, never a value (`outcome_updates`, `outcome_refusals`).
+What delivery notes on a result (`DELIVERY_NOTES`) is not part of the evidence, so it never opens a proven goal again.
 One request also has a total, `QUESTION_LIMITS` in `research_budget.py`: 22 model
 calls, 700,000 model tokens and 300 seconds of model time, scaled by effort and by an
 approved extension. A request without research gets the same. Past any of them research ends.
-If something required is still open, Doctor shows the answer so far with Continue and Stop.
+Before a limit ends the reading, the request goes on by itself if it got somewhere since the last time
+(`ResearchBudget._add_allowance`, for chats and jobs, and for calls, lookups, tokens and time together). Each addition is
+half of its allowance, and `MOST_ALLOWANCE` (2) times the allowance is the end. Getting somewhere means a read with
+new text, whatever it read, an action not done before, or a goal closed. The same page read again, a failed step and a repeated action
+do not count. A turn also keeps enough steps for its answer.
+At the end the request delivers what it has (`_reply_at_a_limit`): the answer, or else the proven findings, and what is
+still missing. An action that was not done is named in the first line. If a change ran but its goal was never closed, the
+line says that it is not confirmed. With several open actions nothing tells which one ran, so it says "Not done or not
+confirmed". No "Keep looking" choice follows such a reply.
+Only if nothing usable came out, Doctor asks with Continue and Stop.
 Continue allows one more portion of the same size, counted from what was used so far
 (`research_continued_from_*`). It uses the saved results, and nothing runs until it is chosen. The next limit asks again. A request that ended
 because it went in circles gets no Continue. Scheduled jobs keep their own choices.
+A job at its limit tells the person once. A delivered message ends with the open goals (`_open_parts_note`), and no card follows.
+A report says "Couldn’t confirm", because its text or file can still hold what the goal could not prove.
+Doctor's card is only for a run whose message did not arrive. `scheduled_budget.ContinuationCard` keeps it to one open card per job:
+a later run that also ends at its limit renews the saved progress behind that card and counts as a failed check.
 Only the final answer is left, with no tools and at most two attempts. A file or action
 that is still required keeps its local tools within the writing limits. Time spent on pages and scheduled jobs are not counted.
 Model calls inside a browser tool (`count_browser_model_call`) are recorded as their own stage and appear in the
@@ -685,6 +834,39 @@ not claim full user-request completion. Pending required controls and rejected
 observations still prevent termination. The parent retains responsibility for
 coverage and any further source work; the child does not need another model turn
 just to issue a redundant `done` action.
+
+### History that stays in the database
+
+A start loads no events, no audit records and no timings. They were two thirds of the memory of each process, and almost
+nothing reads them again. `saved_history.py` decides what stays out (`loaded_rows`, `stays_on_disk`) and answers for it:
+`saved_events` for one kind of event, `is_saved` for one id, `recent_timings` for the status page. Each also sees what this
+process has added and not saved yet. `store.list_events()` and `store.list_audit_records()` hold only what came since the
+start, so code that needs an older record asks `saved_history.py`. The export of the debug page shows these lists, so it
+ends at the start, too. An import of old records asks `not_saved` first and takes each only once.
+
+A save writes what is new and never deletes or replaces another row of these lists. A row without an id or a date is saved
+under a key made from its content, never under its position, because the same position can belong to a row that was not
+loaded. If a damaged database is written anew from memory, `_restore_unloaded_history` brings these rows back from the
+damaged file and the newest readable backup.
+
+### Secrets of the settings file
+
+`env_secrets.py` keeps them in `.env.encrypted`. `_read_env_file` in `config.py` adds them to the readable settings and
+`write_env_updates` splits them off, so no other code has to know. The settings file is replaced on every save, also when
+only a secret changed, because running processes watch it. Without the encrypted file everything stays in `.env`.
+
+### Encrypted chat turns
+
+`chat_row_encryption.py` reads turns of `conversation_events` whose text is encrypted with the memory key. Nothing writes
+them yet. Code that reads chat text with SQL opens the rows with `read_chat_rows`, and a save compares them with
+`same_chat_row`, since each encryption of the same text differs. A row that the key does not open stays where it is.
+
+### Looking up the newest event
+
+`RuntimeStore` keeps the newest event of each kind for each chat in an index. Code that needs one, such as the last reset,
+asks `list_recent_conversation_events` with the kind and `limit=1`, and gets it from there. Ask for several events only of a
+kind that comes often, such as chat turns. A search for several of a rare kind still walks through the whole chat: a long one
+has over 100,000 events, and on a full Mac each comes back from the disk.
 
 ### Changing the model
 
@@ -772,11 +954,60 @@ A check of public sources may send one proven match while another finding is ope
 A check of mail may do so only when every finding has its proof and some messages
 could not be read. The message then names what was not checked. An open finding is
 never sent as a match, and unread mail never ends as "nothing found".
+A match is whatever the job makes its condition for sending. That can also be something that no longer applies, such as
+a concert that is not sold out any more.
+A job saved with a `fixed_message`, such as a weekly question that skips holidays, sends exactly these words. It is decided by its
+instructions and the time of the run alone, as long as the run plans no finding and reads no source. Every other job, and
+one whose instructions changed without setting it again, needs its source.
 
 A scheduled job may do 128 lookups in a run, unless `NULLION_RESEARCH_TOOL_CALLS` is set.
 Once its lookups are used up, the next step is the answer, unless a file or an
 action is still required. That step sees the key lines of every mail the job read, can
 report up to 64 findings and names what was not read.
+
+An alert job can close a goal in two ways: with the proof of a match, or as `nothing_new` (`nothing_new.py`) with the passages
+that list the current items. The mark is refused in any other run, after a read of a personal account, without a passage from an
+opened page, and while a page that the run planned or tried to open has not been read. The refusal names that page. The delivery
+decision still compares the passages with the messages already sent. If it sees a match there, the run stays unconfirmed. An
+empty final text can mean "nothing new" or be a fault. After a check of public pages, the delivery decision judges the pages
+then (`_empty_alert_answer`). A step that is still open and isn't a finding keeps the run failed.
+
+A scheduled report over mail remembers which messages it has dealt with. Only message ids and
+dates are kept, in `job_mail_memory` of the runtime database, never text. Its searches leave those
+messages out and say how many. A message behind a reported item is opened in every run until its
+date is over. Two reports in a row settle a message that they leave out. At most 20 second looks
+at messages without a coming day go into one run, so they never take the lookups of new mail. A
+message with a day ahead never waits for its second look, and a settled one is opened once more in
+the three days before a day that it names. Only written dates count. A cut text or an attachment
+leaves the days unknown, and such a message never waits either. A new reply is a new message. Only
+a report that arrived counts, and an edited job starts over. Alerts judge every message anew and
+keep no such memory.
+
+If a confirmed passage of a message names a day still ahead and the report shows no such day,
+the report gets one more line with the sender, the subject and that day. Days that only stand
+elsewhere in a message add nothing.
+
+An alert job compares what it found with its own earlier messages (`_cron_prior_delivery_context`). It sees the newest
+different ones that fit into `DELIVERED_CHARS`, and how many older ones are missing. The same text sent again counts once, so
+messages without news never push out a real alert.
+
+A job may also use 1.5 million model tokens, unless `NULLION_JOB_TOKENS` is set. When a job
+reaches its limit of lookups, steps or tokens with work left to do, its findings and files go
+out first, as its normal message, and the end of that message names the goals that are still open.
+Doctor's card with Continue and Stop comes only if no message arrived. Continue adds one more
+portion of the same size and starts from the saved progress. Without an answer the run stays
+ended. If the card is not known to have arrived, the run takes its normal failure path, so an
+early end is never silent. A check that found nothing to alert about brings no card. A card saved before this rule keeps its 2x, 5x and 10x choices.
+
+A page that can't be opened closes its goal as `blocked` instead, so the run ends without rereading it or asking Continue or
+Stop. `failed_page` accepts that after a lasting refusal (such as 403, 404 or a sign-in page) or a second failed try, and never
+for a page that opened in the same run. It decides the same way whether the page was alone in its call or
+not. A proven match elsewhere is still sent. Otherwise the run is a failed check, never
+"nothing new", and Doctor's notice names the website that the blocked goal cites. A run that the
+runtime stops after the same failed read twice has no step left to close its goal, so the notice names the pages that failed twice. The same holds if the run also hands in an empty
+answer. A page that opens but shows a robot check, a sign-in or a refusal is recorded as read. The delivery decision sees the
+opened pages themselves and must leave such a run unconfirmed. Doctor's own rule decides how often: once when the failures start, a
+reminder after a week, and again only after a check that worked in between.
 
 Web terminal history saves carry a typed terminal-reply kind and runtime turn
 identity. Runtime import and browser persistence reconcile that one logical reply
@@ -839,12 +1070,50 @@ amendment. A status question does not authorize changing a saved job. A short
 cancellation can use the recent verified job receipt; ambiguous candidates need
 clarification rather than a guessed deletion.
 
-A message that this relationship check finds separate starts fresh. Its request gets the person's own earlier messages as
-background, but none of Nullion's earlier answers and no picks by number (`_starts_a_new_request`).
+A request can change a job and start it. The start waits until the change is done, and it runs only when the plan opened
+both actions and holds more required actions than changes and starts have completed (`_planned_start_after_change` in
+`agent_turn/policy.py`). So a new job never runs just because it was created, and a start never happens twice.
+
+A message that this relationship check finds separate starts fresh: it gets none of Nullion's earlier answers and no
+picks by number (`_starts_a_new_request`). Every message without a linked request also gets a short list of the
+person's earlier messages in the chat and the files they sent
+(`_earlier_messages_prompt`), each with its local date. Reports of scheduled jobs and approval receipts are not in it, and
+neither are files of another person's workspace. A message that points back without a name, such as to a trip or a photo, is resolved from
+that list. For a lookup or a new file the likeliest match is taken and named. Changes, costs and messages still ask.
+
+A change to one of several active jobs or reminders is checked before it runs (`agent_turn/saved_items.py`). The model
+states how the user pointed to the item (`identified_by`). Unless the message names it, the user replied to a message or
+picked a number, the item belongs to the exchange just before, or it is the only active one, nothing is changed and
+Nullion asks which one. Turning a job on is compared with the paused jobs. For a deleted reminder the message has to show
+its text or time, because it cannot be brought back. One word that only this reminder has is
+enough, so an ordinary word can still point to the wrong one if the model also wrongly says that the message names it.
+Deleting a job keeps its own confirmation card.
+
+A follow-up that needs a fact which the earlier pages do not give, such as the way to a place, reads a source for it
+(`evidence_policy=mixed`) instead of answering from memory.
+A public follow-up that reuses a page of the answer before is written by the same whole-page writer as a new question,
+so a quote that does not match its source is named below the answer and never removes it.
+The chat keeps only the beginning of a long page (`compact_native_page_history`). The whole page stays in memory
+(`kept_reads.py`; only a follow-up that pauses for an approval saves it with its other results): 10 minutes if its data gives a price or stock, 30 minutes if it gives a publication
+date, 3 days for a PDF, 6 hours otherwise. A follow-up in the same chat gets it in place of the saved piece if it is
+the same capture (`with_whole_pages`). Later, or after a restart, it is gone. The page readers then stay available beside the saved
+part (`saved_in_part`), so a missing row can be read again.
+
+A command that a plan names as a way to make a file is not required any more once other tools made every file
+(`_unused_commands`). A plan with a goal of another kind, such as an action or a calculation, keeps it required,
+and so does a scheduled task.
 
 Unquoted, vague follow-ups do not amend the only running request by default.
 The shared admission graph uses its existing structured relationship decision
 to ask which request is meant, with numbered running/recent request choices.
+The check sees the newest request of each earlier subject in the chat (`other_recent_requests`), not only the last one,
+because people move between subjects. When nothing is running and the target is still unclear, nobody is asked at this
+point: the request itself gets the recent chat with its files, finds what is meant, and asks only if several things fit.
+A wish to stop something still asks. A bare "continue" is left to the request in the same way, unless a request that may
+be meant, or an earlier step of it, may have changed something or waits for its card. Only the request that asked something can be linked without being named. An older one
+has to be named by the message, before anything about it changes. An open question never pulls an unrelated message to a
+finished request. A short message is checked in this one place. The check in `_chat_ambiguity_classifier` is left for a
+message with a file, a link, a quote or an open task.
 A bare continuation links to the last request without asking when nothing is
 running, one request fits, and its receipts prove it only read or changed
 nothing. A request that sent, booked, or may have changed anything still asks.
@@ -852,14 +1121,47 @@ The link adds context. It never repeats an action or counts as an approval.
 No cancellation token or publication gate is revoked until the user selects a
 validated target. Choices retain the original message, survive restart, expire,
 and cannot cross conversations, resets or explicit replies to another message.
+The user picks only the request. The model names the effect with its question,
+so a value that replaces an earlier one changes the picked request, and a value
+wanted in addition gets its own result after it.
+A change to a running request, directly or after the pick, stops it at once
+(`RunningWork` in `turn_dispatch_graph.py`); the new turn keeps its completed
+reads. Its progress notice ends with a short status that quotes the change and
+goes a few seconds later; the changed request shows a notice of its own. This is the same in every chat
+app, because `RequestProgressDelivery` hears it from the publication gate.
+Once a request has begun to send, book or change something, it is not cut off:
+it ends, says what it did, and the change follows. `ToolRegistry.invoke` records
+that beginning. New files and browser steps do not count, because a file is the
+request's own result and the press guard holds each press that could buy, book,
+pay, cancel or send. A confirmed press counts.
 Numeric selections resolve locally; plain turns add no relationship model call
 or history scan. A selected choice is durably checkpointed even without tools.
+A bare number picks only from a list the person really got. If the question how
+to show a table replaced an answer, a list at the end of that answer takes no
+number. The newest list wins, by arrival and not by the start of its request. A
+table question gives the number up to a later list that has it, and to any reply
+to a request that began after the question; a quoted reply or a file format
+still reaches it (`number_belongs_to_later_reply`).
 
 Native approval pauses execution, not presentation of completed deliverables.
 The shared chat handoff retains current-turn tool receipts and selected files
 with the pending action. Telegram renders the existing confirmation card with
 the message and attachment; Web renders the same draft and downloadable file.
 Sending remains pending and the request is not recorded as fulfilled.
+A saved reminder adds its Cancel and Edit time buttons to the reply. The reply can
+answer more than the reminder, so its text is never replaced, neither by the card nor
+by a button press. Several new reminders get no buttons, because one pair could not say which it changes. `completion.py` takes the marks that this request's reads issued out
+of every final text.
+`file_search` reads a pattern as a part of the name or as a wildcard. History search
+matches words only. Without a match it returns `latest_turns`, an overview of this chat
+that is no search result. Turns name the files that came with them, so a photo can be
+opened again. `OPEN_DETAIL_GUIDANCE` decides when an open detail is taken as most likely
+meant and when Nullion asks first.
+It stands beside the question tool on every step of a chat request. `RECENT_REFERENCE_GUIDANCE` says when a
+short follow-up may take its subject from the recent chat. A change to a saved job that finds
+an empty list ends with the model's answer. An empty search
+or filtered list does not count as empty. If jobs are saved, only the runtime's own line is
+shown, because the answer could claim a change that did not happen.
 An exact source quote in the selected request ancestry can keep account tools
 visible across clarification answers. Account writes can use this continuation
 only when their registered metadata requires native approval. This restores the
@@ -910,10 +1212,32 @@ is not an absolute exactly-once guarantee across third-party systems.
 A linked turn can reuse verified observations from its selected parent, gather
 fresh observations, or combine both. If the initial scope is undecided, the
 running turn can select an evidence policy through its existing scope tool.
+The main model starts without a separate scope decision before it. It sees the
+message, links, files, the waiting request and earlier results as reference, and
+selects its tools and the evidence policy itself. Only file formats named beside
+a link or file, or several at once, are settled first, because the turn must
+deliver every requested format; that wait is in the timing record
+(`tool_scope_decision_start`, `tool_scope_decision_done`).
+A message that continues an answer made from public pages alone
+(`earlier_web_answer_registry`) has those pages in its first model step, and `request_tool_scope` for new reading and any other tool,
+with the usual approvals. A plan for `fresh` pages replaces the earlier ones.
+If that answer left parts open, the step also has its open outcomes; this needs
+an answer made without clicks or programs. The saved scope
+receipt of a finished turn also has the final state of each part
+(`terminal_request_outcomes`), so an answered part is not handed on as open. A question that stayed open is handed to later follow-ups of
+the same chain as `earlier_open_parts` until an answer proves it. It requires
+nothing there, so a different question can finish without it.
+The planning form goes along with every model call. Once a turn has selected
+tools and neither selected nor used any for the web, the form leaves out the
+list plan, which is meant for finds on the web. Selecting the web brings it back,
+and the plan can then be added to an open goal by repeating its ID.
 Historical observations retain their timestamp and original receipt. Browser
 compaction can omit rows while preserving their native indexes and exact
 citation references. File verification binds a selected final attachment to
 its native producer or to the authorized saved file version.
+While a finished file is the only thing left open, `_current_attachment_for_summary` tells the model, in chats and in jobs, that the
+finalizer closes this goal, so no step is spent on it. The note never ends the run by itself: steps without a goal of their own,
+such as saving numbers for the next run, still come first.
 
 Uploaded source descriptors are recorded before model work and retained only on
 the selected request ancestry. In-flight amendments can reuse the source even
@@ -1081,13 +1405,21 @@ through `web_search`, and each failure has one owner:
 | The plan leaves out or misnames an optional detail, such as whether a list is open | Its searches still run, as many as the read limit allows (`_initial_public_discovery_queries`, `_public_discovery_outcomes`). Only a plan with its own assigned pages keeps to those |
 | A plan names only pages, and none of them can be read | `_search_after_dead_pages` starts the first search, for what the plan calls the open question. An address in a plan can be a guess. A page that the user named is never replaced |
 | No other step takes on the searches or pages of a new plan, such as when it also needs another tool, an action or a file | `_remaining_planned_read` runs them right after the plan, or notes the reason in `planned_reads_skipped`. What does not fit the first batch is noted there too. When they run as `browser_read_pages`, the pages they find are opened like those of any plan (`public_reads_stay_open`). Results of `web_search` are not. It never ends the research, and the model keeps every tool with its approvals. Pages saved from an earlier question join such a plan as `mixed` and never replace it |
-| A follow-up continues a question whose answer left something open | The new plan decides. A reading goal that it names again by ID stays required, any other stays as context (`_settle_carried_goals`). Open actions and files always stay required |
+| A follow-up continues a question whose answer left something open | The new plan decides. A reading goal that it names again by ID stays required, any other stays as context (`_settle_carried_goals`). A list may change its form under the same ID, such as when a pick narrows it (`_changed_carried_goals`). This holds only for the first plan of a message (a day that was only taken over can be corrected once by a later one), and new words alone keep every check. The day, named sources, number and format of the earlier list still hold when the new form does not mention them (`_keep_unmentioned_limits`). Open actions and files always stay required |
 | One browser engine refuses, finds nothing, or lists mostly home pages | `_settle_planned_reads` moves those searches to the next engine and opens the plan's `backup_public_pages` beside them |
 | Some results of a search cannot be read | The unread `backup_public_pages` open beside the item links. The next engine is asked beside them only for a search without enough readable results: for a list, one that lost at least half of the results its engine redirects to, and for a question without a list, one with no readable result, or with only one when no backup page is left. A redirect that stayed at its own address showed a check, so it is not a readable result (`_searches_with_unread_results`). When a replacement would open, results whose redirect was still blank open again first, once and with the same question, unless no result of that call opened (`_blank_results_read`) |
 | Every browser engine refuses, or none is left | The `backup_public_pages` that are still unread are opened, once |
 | No search answered, nothing else was found, and every part of the request needed the search | Research ends with `public_search_unavailable`, and the model step says so without another model call |
 
 A key saved for a provider that is not selected is never used, because it can cost money.
+
+`search_key_tip` in `web_research_policy.py` decides on the tip about a search API key, and
+`_finished_response` in `messaging_turn_graph.py` puts it below the chat answer. It shows when an engine
+answered a search of the turn with HTTP 429, or two engines showed no result, and none answered one, or when the selected search API has no
+key and the browser was used. It needs no model call. Only the admin's own chat gets it, never a scheduled
+job, and at most once in 14 days across all processes (table `setup_tips`). The switch
+`NULLION_SETUP_TIPS_ENABLED` turns it off. An answer that was streamed to the screen gets no tip,
+because it is already complete there.
 
 The first search on each engine goes out alone, and the engine's other searches wait up to 6 seconds
 for it. After a 429 they are not sent. A refused search then goes to the engine that `untried_search_page` in
@@ -1107,13 +1439,23 @@ What such a page or a backup page lists is read together with the engine's resul
 named site's items, search results, backup pages' items, then the next search. Text after `#` counts as part of an address, except in an engine's own redirects.
 Two redirects that show the same result, or a redirect that shows the whole address of another link in the batch, probably lead to one page. The later one waits until the other pages have a place. It is never merged or dropped, because what a result shows is no identity.
 
-`_settle_planned_reads` is the only place that records a browser engine's HTTP 429.
-`browser_config.browser_search_page` then skips that engine for ten minutes, and each further refusal
-doubles the wait up to an hour. An answer ends it. Within a batch, `execute_page_batch` opens no
-further result page of an engine that just answered 429. If every remaining engine refused and the plan has no
-backup pages, the one that is free first is used, so one request never ends another's search. No
-other failure changes the order.
+Without a setting, the engines are the browser's own, Google, Bing and DuckDuckGo's plain results page, in this order
+(`browser_config.DEFAULT_SEARCH_ENGINES`). `_note_engine_answers` is the only place that records an engine's refusal: an
+HTTP 429 or 403 for a search, an HTTP 202 without any result, or a check behind the engine's own link to a result. That engine then rests for 15 minutes
+and is skipped, in every chat and job. Web, Telegram and the scheduler are programs of their own, so the rests are also
+kept in `search-engine-rests.json` in the installation's folder. A results page without results only moves its engine
+behind the others for a minute. Nothing tries to get past a check. After a failure, `untried_search_page` picks the next
+engine on every route, also one that stands before the failed one and was only passed over. No engine gets the same
+question twice.
 
+Within a batch, `execute_page_batch` opens no further result page of an engine that just answered 429, at most three
+links of one engine at once, and none of its links after a check. The other links follow as places get free. Pages lost
+to a check do not count as reads (`research_budget.after_tool`), so the next engine or the plan's own pages take their
+place. A DuckDuckGo link carries its target, so that page opens directly (`carried_result_url`). If every engine rests, the plan's backup pages are read, and one line below the answer
+says so (`web_research_policy.search_rest_note`). Only a plan without backup pages still asks the engine that is free
+first.
+
+On a results page that marks no main part, the results are the links in its headings (`search_coverage._rendered_hits`).
 An engine can also answer and ignore the query. `browser_search_hits` in
 `search_coverage.py` judges that only by the `site:` limits of the query itself: a result page
 with no result from the site it was limited to is dropped, and when an engine does that for two
@@ -1135,12 +1477,11 @@ A non-idempotent upload has distinct acknowledged, rejected, and unconfirmed out
 An unconfirmed/partially acknowledged send propagates through the cron LangGraph and persists a receipt with confirmed, uncertain and unsent paths. It never becomes a successful upload or a definitive statement that nothing arrived. The delivery owner may send one status notice, without automatically replaying the uncertain upload. A confirmed SDK response remains authoritative if later client cleanup fails. Durable group delivery stores an in-flight item before calling the transport; restart with an unacknowledged in-flight item becomes unconfirmed, rather than repeating that item. This avoids blind replay, but cannot promise exactly-once remote acceptance when a platform supplies no recoverable acknowledgement.
 
 A numbered choice attached to an owned pending request with a registered
-effectful tool uses the existing structured scope decision with that request's
-context. It bypasses the safe-read preflight, which cannot establish a mutation
-scope. This is a gated replacement for that preflight, not a classifier on
-ordinary turns. A decline must retain its selected no-action scope; blindly
-restoring the parent's mutation tools would recreate the stale action duty.
-Existing artifact-format follow-ups retain their dedicated typed route. Historical tool context remains visible as evidence, but cannot widen or replace this validated current-choice scope with an older inventory or mutation duty.
+effectful tool goes to the main model with that request's context. Code opens
+none of the waiting tools for it, so a decline finds none of them ready. To act
+on the choice, the main model selects the tool with `request_tool_scope`, and
+approvals apply as usual.
+Existing artifact-format follow-ups retain their dedicated typed route. Historical tool context remains visible as evidence, but cannot open tools for this choice.
 
 The same acknowledgement policy covers non-idempotent text sends. A format
 fallback requires transport evidence that the first message was not accepted;
@@ -1310,8 +1651,18 @@ Identical adjacent citations collapse within a line. A cited passage links to it
 own page and a cited listing record links to its target. A marker without a source is
 removed with its brackets, and so is a source name that stands alone behind a sentence.
 While an answer is built, "(not opened)" stands beside such a link. At the end of a chat
-turn `name_unopened_pages_once` replaces it with one sentence below the answer. In a list
-where an entry cites several pages, the sources stand on a line below each entry.
+turn `name_unopened_pages_once` replaces it with one sentence below the answer.
+`page_answer._with_sources` is the one place that turns the page marks of a written answer into links, also when the model
+sent plain text instead of the form. Every list entry has its own links, also if entries share a page, and names each page
+once. Details below an entry do not repeat its page. Left out is a page beside an entry's own page that others share or
+whose address only leads to it. In a list where an entry cites several pages, the sources stand on a line below each entry.
+Text outside of entries links a page once, and only if no entry does. Above a list with links only words are linked, so the
+opening shows no bare source. A source that is missing then stands once below the list. Rows of a table are not entries
+yet: a page that several rows share is linked in the first one.
+An item that only a search engine's results page names gets the opened page of its venue as a "Related page", because that
+page does not state the item (`ResearchItem.related_links`).
+`python -m tests.replay_publication ANSWERS` replays kept real answers through this code without a model. Run it before every
+install of a change that touches answers. It fails if a kept answer comes out differently.
 Publication derives link
 status from native opened pages, typed discovery records, and captured links.
 For HTTP HTML, Parsel extracts anchors from the retained body without refetching.
@@ -1357,15 +1708,98 @@ view is explicitly unavailable; shortened handles cannot become new tool input.
 These are model-view and recovery rules, not another grader or permission grant.
 Plain turns gain no model call, source fetch or broad database scan.
 
+## Sources of a request
+
+`request_sources.py` gives every page, mail, file, table, list and result that a request
+has read one short ID. The ID comes from the receipt and the place in it, so it stays the
+same in every step. Nothing is stored: the list is worked out from the receipts and ends
+with the request. `inspect_retained_evidence` opens a source whole by its ID, or searches
+all of them with the in-memory Tantivy index (`PassageIndex`). Both become exact windows of
+the original receipts and use the one reader, its size limits and its proof IDs. A table
+is one piece, so a hit in one row brings all rows. A search never proves anything, and no
+hit never means that a source doesn't say it. Neither one counts as a lookup.
+
+The links that a search or a page showed stand in a list behind everything that changes, so every step pays for it again.
+Only the list stands there. The lasting rules on found links (`DISCOVERED_SOURCE_GUIDANCE`) stand once with the
+instructions, where the provider can reuse them.
+
+This is no second reader beside the older ways. IDs and searches extend the one existing
+tool, and the view of older results builds on them (`producer_context`):
+
+- A long read names its sources in the next message, so a step opens them by ID.
+- The search in everything read compares each word together with its beginning, and Chinese and Japanese in pairs
+  of characters, like the ranking of page passages (`word_beginnings`).
+- Text opened by ID stays in view, up to what one look can open, until the run writes a file
+  or does something else (`opened_text_chars`). This is the same for chats and all jobs.
+- What a step read is shown whole once, in the next step (`shown_once.py`), also when a program read it and
+  printed only a part. After that its line in the source list stays, and its ID opens it. The note takes its
+  room from the page excerpts of that step.
+- An opened passage that stays in the index (`previously_inspected_evidence`) keeps its proof marks beside it
+  (`_with_proofs`), so nobody opens it again just to cite it. Marks only use room that is left and never shorten a text. A list with
+  many short fields gets marks for about a quarter of its size. A mark that stands there isn't listed a second time.
+- A step of a job that can open nothing more (`job_can_open_nothing`) gets the pages the job
+  opened, with their proof IDs (`closed_job_pages`), as it gets the key lines of its mails.
+  A chat hands its pages to the writer.
+- Many opened mails keep one short row each with ID, sender, dates, amounts and proof IDs.
+  Mail texts stay whole up to 96,000 characters together (`MAIL_TEXT_CHARS`), because a deadline in words
+  stands in no row.
+- Every event of the calendar lists stands once in the index (`calendar_rows`), because a
+  reminder that is not visible looks like a missing one.
+  If not all fit, the earliest are shown, the others are counted, and the ID of the whole list is named.
+
+The writer still gets whole pages, with page numbers that count for one answer only. A follow-up
+that only uses saved pages, or that compares and calculates with them, has the same writer. It marks
+what it can't match to a page and never drops the answer for it. Values that a program returns in Code Mode are Nullion's own output, not a copy of a source. They have an ID in the same list and
+the same search (`OWN_OUTPUT`), stand after every source in a small room of their own, and are marked as own output.
+They can prove a goal of kind `computation`, never a fact; `apply_scope` decides that. A value that only repeats one read is not listed twice.
+
+## Notebook of a request
+
+`notebook.py` keeps what a request found out, so nobody works it out again from the receipts:
+
+- A goal update can carry one sentence (`finding`) in the call that proves the goal, so no step is added. It lies on the
+  goal beside the evidence and goes when the goal opens again. If a number in it stands in no cited passage, it is marked
+  unconfirmed, and the proven value is shown instead. Other words are not checked, so an answer shows the proven value
+  beside the sentence.
+- Checked sentences of an answer form that name no goal lie in `WorkflowCheckpoint.findings` with their evidence. They are
+  shown only while each cited result is unchanged.
+
+While the request runs, the confirmed sentences of proven goals stand in the index of everything read (`own_notes`), so
+they stay visible when older results are shortened. Each has the IDs that open its sources.
+
+`research_findings` is the one reader for answers. An answer at a limit, a timeout, an unfinished answer and the Continue card all use it.
+A goal without a sentence shows its proven value. The notebook is part of the checkpoint: a paused request goes on with it,
+and it ends with the request. It is a note and never proof, so an answer still cites the passage behind it.
+
 ## Request-owned Code Mode execution
+
+Before a program runs, `code_mode_check.for_sandbox` writes `next(x for x in y)` as `next(iter(...))`, because the sandbox
+turns a generator expression into a list. After a failed program, the next step also gets the native reads that this
+program named in `tool_names`, and before the last correction all scoped reads. A program that only worked on saved data
+brings none back, since every definition sent once stays in all later requests of the run.
+A program's value also carries an `evidence_ref` for each text that exactly one opened mail, file, command, page or list
+row holds, so nobody opens a row again just to prove it. A whole list row stands for that row, also when its own page as
+text, or an entry of that page with several whole rows, shows it once more. If the words stand anywhere else too, such as
+at the start of another row, they get none, because a program can cut texts.
+
+Once the goals stand, the planning form leaves out what only the first plan decides (`plan_form.form_after_plan`): how the
+request was worded, and the lookups that start together with the plan. Goals and tools can still be added. A job changes
+its form in the step that first offers the saved results, because the start of the request changes there anyway.
+
+A program is written before its first receipt. So a reading tool declares where its output keeps what was asked for
+(`ToolSpec.output_fields`), and the program's signature shows it. A test compares each declaration with a real receipt.
 
 `call_tools([...])` runs several independent lookups and returns one receipt per
 call, in the same order. Neighboring lookups in one model reply overlap the same
-way without Code Mode. At most two wait at once. A tool joins only when its spec
+way without Code Mode. At most two wait at once. A group of messages counts as one
+and opens three at a time, so an account sees at most six message reads of a request.
+Groups that name the same message do not overlap. A message refused with status 429
+is asked for once more after a second. A tool joins only when its spec
 declares `concurrent_read`, it is a read, and a standing permission of that person
 already covers the exact call. Otherwise it runs alone, so a group never opens a
-second approval card or spends a one-time permission twice. Admission, approvals
-and program results keep their order. Completed lookups are recorded before a
+second approval card or spends a one-time permission twice. Admission, approvals,
+the count of lookups and program results keep their order, so a group of messages
+only takes the reads that the lookups before it left over. Completed lookups are recorded before a
 failed or paused one, and are reused when the program resumes. After a restart a
 finished lookup may run again. Actions cannot join a group.
 
@@ -1383,6 +1817,12 @@ then calls the tools directly and can look into everything already read. Known
 difference: a Deep Agents task still ends at every such stop. After any completed or
 unconfirmed action, the run ends instead. The reply then lists what was done and
 what is uncertain, and never asks for details because of a technical failure.
+
+A scheduled report keeps its native file tool. Only a change whose result nobody knows takes it away, not a command
+that ran to its end and reported an exit code. The same command is still never repeated by itself. If programs fail
+until the report is due, the step for the missing file gets the text of the last failed program as a draft. Its last
+round offers the file tool without another lookup. The timing record of a failed program holds the kind of error, the
+line and Python's own words, without quoted parts or numbers.
 
 Research programs return selected findings, dates, regional scope, supporting
 passages, exact source URLs and unresolved questions together. The model view
@@ -1409,6 +1849,11 @@ Pydantic projections. Gmail FULL responses and IMAP messages use Python's
 MIME body selection, so attached messages cannot replace the current message
 body. Attachment descriptors retain their source IDs for a separate read.
 
+`document_text.py` is the one reader for Word, PowerPoint and Excel files, in the workspace and as
+attachments. A file, an attachment and the text of a connected service are kept whole up to one limit
+(`KEPT_TEXT_CHARS`), with rows and lines as they are, and a receipt says how much a cut left out. The
+model sees a short part and opens or searches the rest by its ID.
+
 
 The primary's structured scope decision also owns output and media format
 selection. Preparation does not run separate format/media model calls or scan
@@ -1425,7 +1870,9 @@ Designed PDF producers expose up to three bounded previews rendered from the
 actual PDF bytes, bound to both PDF and image hashes. These internal previews
 reach the existing composer, including through Code Mode; they are not delivered
 as attachments and rendering does not certify visual quality. PDFium rendering
-is serialized because its native API is not thread safe. Images preserve their
+is serialized because its native API is not thread safe. The text of the last six
+PDFs read stays in memory, by their exact bytes, unless one of their tables
+failed. Images preserve their
 full frame unless the author marks decorative art with `data-nullion-crop=true`.
 An inspection read cannot revoke a producer's embedded-media receipt or cause a
 replacement PDF. Shared attachment presentation supplies a readable caption if
@@ -1433,6 +1880,15 @@ cleanup leaves only an icon or punctuation.
 Media checks use the latest completed producer at each path. The shared delivery
 manifest may select a separate plain memo beside an illustrated document without
 causing another image-only fallback file.
+`image_render` makes one PNG on the computer itself, from either a card page or `drawing_svg`.
+When no image model is connected, a request for a picture gets this tool and the model draws
+the picture as one SVG. The drawing is limited to 200,000 characters, needs a `viewBox`, and is
+shown as an image source, so it can neither run scripts nor load anything. The reply says in
+one line that it is a drawing because no image model is connected. With `photo_path` the same
+drawing lies over a photo, for example a color over one marked area. The result is always a new
+file without the photo's metadata, at the photo's size up to 2,880 pixels wide, and the photo
+itself is never overwritten.
+
 `pdf_create.card_pages` accepts bounded page titles, subtitles and content cards
 with optional local images. It renders the same designed-PDF pipeline without
 requiring the model to generate repeated CSS, fixed-height panels or oversized
@@ -1599,6 +2055,10 @@ than unsupported structured exception arguments.
 Resource failures while draining a failed feed also prevent checkpoint reuse.
 Only runtime-owned, compatible checkpoints may be restored; suspension state
 and native approval receipts remain authoritative across restarts.
+Opened mails keep their full text in view until the answer is written, not only
+for the step after they were opened (`mail_history_chars`). The room follows
+their real length and ends at 96,000 characters. Without it the model looked the
+same mails up again, one request for each piece.
 When older results are shortened and the normal view would hide what one of
 several opened mails is about, the read becomes one short row per mail
 (`_mail_key_lines`): sender, subject, date and up to three key numbers as exact

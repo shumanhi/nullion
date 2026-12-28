@@ -107,7 +107,44 @@ def test_alert_deduplication_requires_complete_current_day_history(
     assert evidence['current_local_day'] == {'date':'2026-11-07', 'timezone':'America/New_York',
         'absence_verified':absence_verified}
     assert evidence['no_prior_delivered_messages'] is absence_verified
-    assert len(evidence['receipts']) == min(receipts, 5)
+    assert len(evidence['receipts']) == receipts
+
+
+ALERT_JOB = SimpleNamespace(id='due', delivery_channel='telegram', delivery_target='123',
+                            artifact_delivery_options={'alert_delivery_mode': 'verified_matches_only'})
+
+
+@pytest.mark.parametrize('nothing', ['There was nothing new to report.', 'Es gab nichts Neues.'])
+def test_messages_without_news_never_push_out_the_alert_that_named_an_event(tmp_path, nothing):
+    from nullion.cron_delivery import _cron_prior_delivery_context
+    from nullion.runtime import bootstrap_persistent_runtime
+
+    runtime = bootstrap_persistent_runtime(tmp_path/'history.db')
+    messages = ['Treffen am 14.03.2027, 19:00', *[nothing] * 70, 'Meetup 2027-04-02', *[nothing] * 9]
+    for index, message in enumerate(messages):
+        runtime.store.add_conversation_event({'event_type': 'conversation.chat_turn', 'conversation_id': 'telegram:123',
+            'cron_id': 'due', 'assistant_reply': message, 'created_at': f'2026-11-07T{index // 60:02}:{index % 60:02}:00+00:00'})
+    runtime.checkpoint(force=True)
+    evidence = _cron_prior_delivery_context(ALERT_JOB, runtime, 'web:operator')
+    assert [row['report'] for row in evidence['receipts']] == [messages[0], 'Meetup 2027-04-02', nothing]
+    assert evidence['receipts'][-1]['created_at'] == '2026-11-07T01:20:00+00:00'
+    assert evidence['receipt_count'] == 3 and evidence['older_messages_not_shown'] == 0
+
+
+@pytest.mark.parametrize(('sizes', 'shown', 'left_out', 'cut'), [
+    ([], [], 0, False),
+    ([10] * 70, [10] * 60, 10, False),
+    ([10, 9_000, 9_000, 9_000], [9_000, 9_000], 2, False),
+    ([10, 25_000], [20_000], 1, True),
+])
+def test_the_newest_messages_that_fit_are_shown_and_the_others_counted(sizes, shown, left_out, cut):
+    from nullion.cron_delivery import _delivered_messages
+
+    rows = [{'created_at': str(index), 'assistant_reply': f'{index:03}'.ljust(size, 'x')} for index, size in enumerate(sizes)]
+    receipts, older = _delivered_messages(rows)
+    assert ([len(row['report']) for row in receipts], older) == (shown, left_out)
+    assert [row['report_truncated'] for row in receipts] == [cut] * len(shown)
+    assert [row['created_at'] for row in receipts] == [str(index) for index in range(len(sizes))][len(sizes) - len(shown):]
 
 
 def test_interrupted_run_restores_unacknowledged_checkpoint(monkeypatch, tmp_path):

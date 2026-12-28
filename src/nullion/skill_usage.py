@@ -1,119 +1,120 @@
-"""Shared learned-skill usage hints for chat surfaces."""
+"""Ways through websites that worked: saved per site, found by address, set aside when they stop working."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import replace
+from datetime import UTC, datetime
 from heapq import nlargest
-from typing import TypedDict
+import re
+from urllib.parse import urlsplit, urlunsplit
 
-from langgraph.graph import END, START, StateGraph
+from nullion.redaction import redact_text
+from nullion.skills import SKILL_WRITE_DELETE_CONSENT_STEP, BrowserSkillSource, SiteStep, SkillRecord
 
-from nullion.skills import SKILL_WRITE_DELETE_CONSENT_STEP, SkillRecord
-
-LEARNED_SKILL_INJECT_MIN_SCORE = 4
-DEFAULT_LEARNED_SKILL_USAGE_LIMIT = 3
-
-@dataclass(frozen=True, slots=True)
-class LearnedSkillUsageHint:
-    title: str
-    titles: tuple[str, ...]
-    prompt: str
+MAX_SITE_FAILURES = 2
+_MAX_STEPS = 20
+_NUMBER = re.compile(r"\d{5,}")
+_STEP_RESULTS = frozenset({"choices", "another_page", "page_changed"})
 
 
-class _SkillUsageState(TypedDict, total=False):
-    skill_id: str
-    explicitly_selected: bool
-    should_include: bool
+def _site(url: str) -> tuple[str, str]:
+    parts = urlsplit(url)
+    return (parts.hostname or "").removeprefix("www."), parts.path.rstrip("/") or "/"
 
 
-def _skill_usage_selection_node(state: _SkillUsageState) -> dict[str, object]:
-    return {
-        "should_include": bool(state.get("explicitly_selected") and state.get("skill_id")),
-    }
+def _still_works(skill: SkillRecord) -> bool:
+    return skill.browser_source.failures < MAX_SITE_FAILURES
 
 
-@lru_cache(maxsize=1)
-def _compiled_skill_usage_graph():
-    graph = StateGraph(_SkillUsageState)
-    graph.add_node("selection", _skill_usage_selection_node)
-    graph.add_edge(START, "selection")
-    graph.add_edge("selection", END)
-    return graph.compile()
+def _last_used(skill: SkillRecord) -> float:
+    moment = skill.browser_source.last_worked_at or skill.updated_at
+    return moment.timestamp() if moment else 0
 
 
-def _skill_usage_decision(skill_id: str) -> bool:
-    final_state = _compiled_skill_usage_graph().invoke(
-        {"skill_id": skill_id, "explicitly_selected": True},
-        config={"configurable": {"thread_id": "learned-skill-usage"}},
-    )
-    return bool(final_state.get("should_include"))
+def site_skills(store, *, owner: str, url: str, limit: int = 3) -> tuple[SkillRecord, ...]:
+    """Saved ways through the site of this address, closest page first."""
+    host, path = _site(url)
+
+    def closeness(skill: SkillRecord) -> tuple[int, float]:
+        shared = 0
+        for ours, saved in zip(path.split("/"), _site(skill.browser_source.start_url)[1].split("/")):
+            if ours != saved:
+                break
+            shared += 1
+        return shared, _last_used(skill)
+
+    return tuple(nlargest(limit, (
+        skill for skill in getattr(store, "skills", {}).copy().values()
+        if host and skill.browser_source and skill.browser_source.owner == owner
+        and _site(skill.browser_source.start_url)[0] == host and _still_works(skill)
+    ), key=closeness))
 
 
-def build_learned_skill_usage_hint(
-    store,
-    user_message: str,
-    *,
-    skill_ids: Iterable[str] | None = None,
-    min_score: int = LEARNED_SKILL_INJECT_MIN_SCORE,
-    limit: int | None = DEFAULT_LEARNED_SKILL_USAGE_LIMIT,
-) -> LearnedSkillUsageHint | None:
-    """Build a learned-skill prompt only from explicit structured skill IDs.
+def _clean(value: object, limit: int = 120) -> str:
+    return redact_text(" ".join(str(value or "").split()))[:limit]
 
-    Free-form user prompts are intentionally not token-matched here. Callers that
-    want a learned skill to influence routing must pass IDs selected by a typed
-    UI action, command, runtime plan, or another verified structured signal.
-    """
-    if not skill_ids:
+
+def record_site_result(
+    store, *, owner: str, start_url: str, title: str, worked: bool, steps=(), obstacles=(), result_path: str = "",
+) -> SkillRecord | None:
+    """Keep one record per owner, site, start page and result page. A failure only marks a record that exists."""
+    from nullion.builder_memory import _page_can_be_saved
+
+    title = _clean(title)
+    try:
+        parts = urlsplit(start_url)
+        host = parts.hostname if parts.port is None else f"{parts.hostname}:{parts.port}"
+        start_url = urlunsplit((parts.scheme, host or "", parts.path or "/", "", ""))
+        result_path = _NUMBER.sub("*", _clean(urlsplit(result_path).path, 300))
+    except ValueError:
         return None
-    stored_skills = getattr(store, "skills", None)
-    if not isinstance(stored_skills, dict):
+    # A page of one account or order is no start for the next question, and its number is private.
+    if not owner or not title or _NUMBER.search(parts.path) or not _page_can_be_saved(start_url):
         return None
-    selected = []
-    seen: set[str] = set()
-    for skill_id in skill_ids:
-        normalized_id = str(skill_id or "").strip()
-        if not normalized_id or normalized_id in seen:
-            continue
-        skill = stored_skills.get(normalized_id)
-        if skill is None:
-            continue
-        if not _skill_usage_decision(normalized_id):
-            continue
-        selected.append(skill)
-        seen.add(normalized_id)
-        if limit is not None and len(selected) >= limit:
-            break
-    if not selected:
+    now = datetime.now(UTC)
+    found = next((
+        skill for skill in store.skills.values()
+        if (known := skill.browser_source) and known.owner == owner and known.result_path == result_path
+        and _site(known.start_url) == _site(start_url)
+    ), None)
+    if not worked:
+        if found is not None:
+            found.browser_source = replace(
+                found.browser_source, last_failed_at=now, failures=found.browser_source.failures + 1)
+            found.updated_at = now
+        return found
+    way = tuple(
+        SiteStep(_clean(step.kind, 40), _clean(step.name), _clean(step.method, 40),
+                 step.leads_to if step.leads_to in _STEP_RESULTS else "")
+        for step in tuple(steps)[:_MAX_STEPS] if _clean(step.name))
+    if not way:
         return None
-    prompt_sections: list[str] = ["Relevant learned skills:"]
-    for skill_index, skill in enumerate(selected, start=1):
-        steps_text = "\n".join(f"    {index + 1}. {step}" for index, step in enumerate(skill.steps))
-        prompt_sections.append(
-            f"{skill_index}. {skill.title}\n"
-            f"   Trigger: {skill.trigger}\n"
-            f"   Follow these steps:\n{steps_text}"
-        )
-    prompt_sections.append(f"Consent guard: {SKILL_WRITE_DELETE_CONSENT_STEP}")
-    titles = tuple(skill.title for skill in selected)
-    return LearnedSkillUsageHint(
-        title=titles[0],
-        titles=titles,
-        prompt=(
-            "\n".join(prompt_sections)
-            + "\n"
-            f"Adapt as needed for the user's specific request."
-        ),
-    )
+    source = BrowserSkillSource(
+        owner, start_url, result_path, way,
+        tuple(dict.fromkeys(text for item in tuple(obstacles)[:5] if (text := _clean(item)))),
+        last_worked_at=now, last_failed_at=found.browser_source.last_failed_at if found else None)
+    readable = [" ".join(filter(None, (step.method, step.kind, f'"{step.name}"'))) for step in way]
+    if found is not None:
+        found.browser_source, found.steps, found.updated_at = source, readable, now
+        return found
+    from nullion.runtime import create_skill_result
+
+    site = _site(start_url)[0]
+    return create_skill_result(
+        store, title=title, summary=f"A way through {site} that worked", trigger=f"Tasks on {site}",
+        steps=readable, tags=["website"], actor="builder_auto", browser_source=source,
+    ).skill
 
 
 def recent_browser_skills(store, *, owner: str) -> tuple[SkillRecord, ...]:
+    """Ways through a website that worked. A skill that only describes an answer has none, and its start page is no search."""
     records = getattr(store, "skills", {})
     return tuple(nlargest(
         8,
-        (skill for skill in records.copy().values() if skill.browser_source and skill.browser_source.owner == owner),
-        key=lambda skill: skill.updated_at.timestamp() if skill.updated_at else 0,
+        (skill for skill in records.copy().values()
+         if skill.browser_source and skill.browser_source.steps
+         and skill.browser_source.owner == owner and _still_works(skill)),
+        key=_last_used,
     ))
 
 
@@ -196,12 +197,10 @@ def selected_browser_skill(skills: tuple[SkillRecord, ...], skill_id: object) ->
 
 __all__ = [
     "BrowserSkillUsage",
-    "DEFAULT_LEARNED_SKILL_USAGE_LIMIT",
-    "LEARNED_SKILL_INJECT_MIN_SCORE",
-    "LearnedSkillUsageHint",
-    "build_learned_skill_usage_hint",
-    "recent_browser_skills",
     "browser_skills_for_principal",
     "fresh_browser_receipt",
+    "recent_browser_skills",
+    "record_site_result",
     "selected_browser_skill",
+    "site_skills",
 ]

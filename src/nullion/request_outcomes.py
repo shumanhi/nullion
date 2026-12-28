@@ -40,7 +40,10 @@ from nullion.research_dates import research_source_timestamp
 from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_source_link
 
 
-MAX_OUTCOME_BYTES = 24_000
+# From here on, repeated evidence counts once.
+POOLED_OUTCOME_BYTES = 24_000
+# Sixteen whole passages of 1,500 characters fit, also in a script with three bytes per character.
+MAX_OUTCOME_BYTES = 84_000
 DEFAULT_SHORTLIST_MINIMUM = 3
 SCHEDULED_DELIVERY_ABSENCE = 'scheduled_delivery_absence'
 
@@ -54,51 +57,21 @@ def _scheduled_delivery_absence_evidence(registry):
         'receipt': _digest([history.run_id, history.job_id, history.conversation_id, history.local_date, history.timezone])}]
 
 
-def stored_outcomes(outcomes):
-    """Store identical evidence records once when expanded state exceeds its budget."""
-    expanded = {'outcomes': outcomes}
-    expanded_size = len(json.dumps(expanded, ensure_ascii=False, separators=(',', ':')).encode())
-    if expanded_size <= MAX_OUTCOME_BYTES:
-        return expanded, expanded_size
+def outcome_bytes(outcomes):
+    """Size of the goals and their proof. Above POOLED_OUTCOME_BYTES, proof that several goals share counts once."""
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode())
 
-    pool, indexes, compact = [], {}, {}
+    expanded = size({'outcomes': outcomes})
+    if expanded <= POOLED_OUTCOME_BYTES:
+        return expanded
+    pool, compact = {}, {}
     for identity, outcome in outcomes.items():
-        references = []
-        for proof in outcome['evidence']:
-            key = json.dumps(proof, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-            index = indexes.get(key)
-            if index is None:
-                index = indexes[key] = len(pool)
-                pool.append(proof)
-            references.append(index)
-        compact[identity] = {**outcome, 'evidence': references}
-    packed = {'outcomes': compact, 'outcome_evidence_pool': pool}
-    packed_size = len(json.dumps(packed, ensure_ascii=False, separators=(',', ':')).encode())
-    return (packed, packed_size) if packed_size < expanded_size else (expanded, expanded_size)
-
-
-def expand_stored_outcomes(checkpoint):
-    """Decode storage-only indexes without changing the runtime receipt contract."""
-    if not isinstance(checkpoint, Mapping) or 'outcome_evidence_pool' not in checkpoint:
-        return checkpoint
-    pool = checkpoint['outcome_evidence_pool']
-    outcomes = checkpoint.get('outcomes')
-    if not isinstance(outcomes, dict):
-        return checkpoint
-    # Corruption does not retire a request's required outcomes.
-    expanded = {}
-    for identity, row in outcomes.items():
-        if not isinstance(row, dict):
-            expanded[identity] = row
-            continue
-        indexes = row.get('evidence')
-        if (isinstance(pool, list) and len(pool) <= 32 * 16 and isinstance(indexes, list) and len(indexes) <= 16
-                and all(type(index) is int and 0 <= index < len(pool) and isinstance(pool[index], dict) for index in indexes)
-                and (indexes or row.get('status') == 'pending')):
-            expanded[identity] = {**row, 'evidence': [deepcopy(pool[index]) for index in indexes]}
-        else:
-            expanded[identity] = {**row, 'status': 'pending', 'evidence': []}
-    return {**{key: value for key, value in checkpoint.items() if key != 'outcome_evidence_pool'}, 'outcomes': expanded}
+        keys = [json.dumps(proof, ensure_ascii=False, sort_keys=True, separators=(',', ':')) for proof in outcome['evidence']]
+        for key, proof in zip(keys, outcome['evidence']):
+            pool.setdefault(key, (len(pool), proof))
+        compact[identity] = {**outcome, 'evidence': [pool[key][0] for key in keys]}
+    return min(expanded, size({'outcomes': compact, 'outcome_evidence_pool': [proof for _, proof in pool.values()]}))
 
 
 class _ItemSourceAssignment(TypedDict):
@@ -364,6 +337,8 @@ class _ResearchPlan(_PlanContext):
     # Stored checkpoints use the resolved count and never send the user quote to the writer.
     minimum: NotRequired[Annotated[int, Field(ge=1, le=MAX_RESEARCH_ITEMS)]]
     minimum_request_excerpt: NotRequired[Annotated[str, Field(min_length=1, max_length=200)]]
+    # The user named the number, so the answer says when it has fewer.
+    minimum_stated: NotRequired[bool]
     named_sources: NotRequired[list[_NamedSource]]
     timing: NotRequired[_Timing]
     answer: NotRequired[_ResearchField]
@@ -423,6 +398,9 @@ def saved_link_decision(outcomes, *, required):
 
 
 def scope_properties(*, validate_update_tokens=True, planner=False):
+    from nullion.nothing_new import MARK
+    from nullion.notebook import SHAPE
+
     # Scope applies updates independently. Admit bounded token typos at the
     # tool boundary so one malformed update cannot discard valid sibling updates.
     token_constraint = {'pattern': '^E[0-9a-f]{16}$'} if validate_update_tokens else {'maxLength': 256}
@@ -455,6 +433,7 @@ def scope_properties(*, validate_update_tokens=True, planner=False):
                                    'Use one outcome per collection. Keep attributes and links for each item together '
                                    'as fields on that item, never as parallel lists. '
                                    'For one subject’s status or available choices under given conditions, use ordinary facts. '
+                                   'The departures of one route, or the rows of one timetable or price list, are one ordinary fact. '
                                    'Preserve the exact conditions and synthesize the answer across captured evidence. '
                                    'For one best choice in open discovery use allow_alternative_items=true with requested_count.count=1, '
                                    'even when comparing many sources. Otherwise specify requested_count only for an explicit quantity. '
@@ -465,7 +444,7 @@ def scope_properties(*, validate_update_tokens=True, planner=False):
                     'description': 'For an action that creates scheduled jobs or reminders: how many new ones the user asks '
                                    'for in it. Live trackers do not count. Prefer one action per job.'},
                 'cron_write': {'type': 'object', 'additionalProperties': False, 'required': ['fields'],
-                    'description': 'Optional exact saved-state expectations for a standalone cron write. Include every requested field and the cron ID for an update.',
+                    'description': 'Optional exact saved-state expectations for a standalone cron write. Include every requested field and the cron ID for an update. Delivery fields only when the user names another place than this chat.',
                     'properties': {'id': {'type': 'string', 'minLength': 1, 'maxLength': 120},
                         'fields': {'type': 'object', 'additionalProperties': False, 'minProperties': 1,
                             'properties': {'name': {'type': 'string'}, 'schedule': {'type': 'string'},
@@ -492,6 +471,7 @@ def scope_properties(*, validate_update_tokens=True, planner=False):
             'type': 'object', 'additionalProperties': False, 'required': ['id', 'status'],
             'properties': {'id': {'type': 'string', 'minLength': 1, 'maxLength': 120},
                 'status': {'enum': ['pending', 'verified', 'blocked']},
+                **({**MARK, **SHAPE} if validate_update_tokens else {}),
                 'evidence': {'type': 'array', 'maxItems': MAX_OUTCOME_EVIDENCE, 'items': {
                     'type': 'object', 'additionalProperties': False,
                     'oneOf': [{'required': ['evidence_ref'], 'not': {'anyOf': [
@@ -519,7 +499,9 @@ def scope_properties(*, validate_update_tokens=True, planner=False):
                 'the position in the displayed list can differ from the original receipt. '
                 'Verified requires a completed receipt and an established requested outcome. Blocked requires a failed or denied '
                 'receipt that establishes a blocker. A recoverable prerequisite leaves the outcome pending. This grants no '
-                'permission and does not replace file, action or delivery checks. The runtime owns read_coverage, source_checks and inline_draft completion. To update native outcomes only, send empty capabilities and outcome_updates.'},
+                'permission and does not replace file, action or delivery checks. The runtime owns read_coverage, source_checks and inline_draft completion. To update native outcomes only, send empty capabilities and outcome_updates. '
+                'Do this in the same reply as the next call, or with the answer when present_research_answer is offered. '
+                'A code_mode program must be the only call of its reply, so never put the update beside one.'},
     }
 
 
@@ -529,6 +511,41 @@ def _source_parts(pointer):
         return JsonPointer(pointer).get_parts()
     except JsonPointerException:
         return []
+
+
+_LOGGED_PATH_STARTS = frozenset({
+    'absent_files', 'action_receipt', 'content', 'details', 'documents', 'items', 'messages', 'output', 'pages', 'results', 'stderr', 'stdout',
+    'text', 'value', 'verified_pages'})
+
+
+def refusal_record(error, row, outcomes, results) -> dict:
+    """Where a goal update was refused, for the log. It holds no quote, value, id or error text."""
+    trace, place = error.__traceback__, None
+    while trace is not None:
+        code = trace.tb_frame.f_code
+        if code.co_filename.endswith(('request_outcomes.py', 'workflow_recovery.py')):
+            place = f'{code.co_name}:{trace.tb_lineno}'
+        trace = trace.tb_next
+    return {'error': type(error).__name__, 'place': place, **_update_record(row, outcomes, results)}
+
+
+def accepted_record(row, outcomes, results) -> dict:
+    """What an accepted goal update asked for, for the log. A goal that stays open can be explained later."""
+    return {'status': row['status'], **_update_record(row, outcomes, results)}
+
+
+def _update_record(row, outcomes, results) -> dict:
+    row = row if isinstance(row, Mapping) else {}
+    goal = outcomes.get(row.get('id')) if isinstance(row.get('id'), str) else None
+    refs = [ref for ref in row.get('evidence') or () if isinstance(ref, Mapping)] if isinstance(row.get('evidence'), list) else []
+    tools = {result.invocation_id: result.tool_name for result in results}
+    # The model writes the path, so only names that Nullion's own results use are kept.
+    heads = {head if (head := str(ref.get('json_pointer') or '')[1:].partition('/')[0]) in _LOGGED_PATH_STARTS
+             else 'other' for ref in refs}
+    return {'goal_kind': (goal or {}).get('kind'),
+            'tools': sorted({tools[ref.get('invocation_id')] for ref in refs
+                             if isinstance(ref.get('invocation_id'), str) and ref.get('invocation_id') in tools})[:6],
+            'path_starts': sorted(heads)}
 
 
 def _pointer(value, pointer):
@@ -596,6 +613,8 @@ def displayed_document_fields(result, view, *, displayed_data=None, max_chars=No
         pointer = JsonPointer.from_parts(['content', key]).path
         if len(pointer) > 1024 or not validator.is_valid(value):
             continue
+        if len(fields) >= MAX_DISPLAYED_DOCUMENT_FIELDS:
+            break
         identity = _remember_evidence_reference(result, pointer, None, value, receipt)
         if identity is None:
             break
@@ -619,6 +638,10 @@ def _read_evidence_value(result, pointer, *, document_field=False):
 
 _EXCERPT_REFERENCES = '_citable_source_excerpts'
 MAX_CITABLE_EXCERPT = 1500
+# Bounds what a stored read keeps. Past it, text on screen can't be cited any more,
+# so it has to cover a long page with its links and controls, read in several parts.
+MAX_EVIDENCE_REFERENCES = 512
+MAX_DISPLAYED_DOCUMENT_FIELDS = 128
 
 
 def _excerpt_id(receipt, pointer, offset, value, *, reviewed_scope=False):
@@ -684,6 +707,16 @@ def register_reviewed_scope_reference(result, text_pointer, *, receipt):
     return _remember_evidence_reference(result, pointer, None, False, receipt, reviewed_scope=True)
 
 
+def without_evidence_references(rows):
+    """Copies of serialized tool results that leave out the references their reads have issued."""
+    copies = []
+    for row in rows:
+        kept = {key: value for key, value in (row.get('response_requirements') or {}).items() if key != _EXCERPT_REFERENCES}
+        row = {key: value for key, value in row.items() if key != 'response_requirements'}
+        copies.append({**row, 'response_requirements': kept} if kept else row)
+    return copies
+
+
 def excerpt_references(result):
     """The references this read has issued so far."""
     return (result.response_requirements or {}).get(_EXCERPT_REFERENCES, {})
@@ -699,7 +732,7 @@ def _remember_evidence_reference(result, pointer, offset, value, receipt, *, rev
         requirements = {}
         result.response_requirements = requirements
     references = requirements.setdefault(_EXCERPT_REFERENCES, {})
-    if identity not in references and len(references) >= 128:
+    if identity not in references and len(references) >= MAX_EVIDENCE_REFERENCES:
         return None
     locator = {'pointer': pointer}
     if reviewed_scope:
@@ -809,14 +842,16 @@ def _matches_reference(identity, result, pointer, offset, value, *, reviewed_sco
     return identity == _excerpt_id(_receipt(result), pointer, offset, value, reviewed_scope=reviewed_scope)
 
 
+DELIVERY_NOTES = frozenset({'artifact_delivery_manifest', 'found_files_not_sent'})
+
+
 def _receipt(result):
     output = result.output
-    if isinstance(output, Mapping) and (
-            'artifact_delivery_manifest' in output or output.get('artifact_producer_receipt_id') == result.invocation_id):
-        # Delivery annotates existing receipts with its own manifest and can
-        # repeat the same producer ID. Neither changes the native evidence.
-        output = dict(output)
-        output.pop('artifact_delivery_manifest', None)
+    if isinstance(output, Mapping) and (DELIVERY_NOTES & output.keys()
+            or output.get('artifact_producer_receipt_id') == result.invocation_id):
+        # Delivery notes on existing receipts which files go out, which found files
+        # stay here, and the same producer ID. None of it changes the native evidence.
+        output = {key: value for key, value in output.items() if key not in DELIVERY_NOTES}
         if output.get('artifact_producer_receipt_id') == result.invocation_id:
             output.pop('artifact_producer_receipt_id', None)
     if result.tool_name == 'chat_history_search' and isinstance(output, Mapping):
@@ -852,6 +887,26 @@ def _artifact_producer(spec):
     effect = getattr(getattr(spec, 'side_effect_class', None), 'value', None)
     return (effect in {'write', 'account_write', 'external_write', 'dangerous_exec'}
             or effect == 'read' and getattr(spec, 'source_artifact_only', False))
+
+
+def _requested_source_versions(receipts, results):
+    """Saved source files, such as found pictures, when the plan asks to deliver them as they are.
+
+    They stay marked as sources until the reply is finished. The goal check runs earlier.
+    """
+    if not any(row.tool_name == 'request_tool_scope' and row.status == 'completed' and isinstance(row.output, Mapping)
+               and row.output.get('source_artifact_delivery_requested') is True for row in results):
+        return {}
+    from nullion.artifact_lifecycle import identity
+
+    versions = {}
+    for row in receipts:
+        if row.status != 'completed' or not isinstance(row.output, Mapping):
+            continue
+        for item in row.output.get('artifact_descriptors') or ():
+            if isinstance(item, Mapping) and item.get('role') == 'source' and isinstance(item.get('path'), str):
+                versions[identity(item['path'])] = row.output.get('artifact_producer_receipt_id') or row.invocation_id
+    return versions
 
 
 def _scheduled_state_artifact_evidence(result, ref, results):
@@ -989,9 +1044,14 @@ def _content_reference(ref, by_id):
 
 class _BrowserOperationEvidence(ValueError):
     def __init__(self, page, *, exact):
-        super().__init__('Browser operation metadata cannot establish a source fact. Cite the native observation.')
+        super().__init__('Browser operation metadata cannot establish a source fact. Cite the native observation '
+                         'under /documents, /items, /details or /verified_pages of this read, and leave this reference out')
         self.page = page
         self.exact = exact
+
+
+class _MissingNativeField(ValueError):
+    """The cited path does not exist in the native output."""
 
 
 class _NativeFieldMismatch(ValueError):
@@ -1085,9 +1145,10 @@ def _finished_parts(result, later):
             if isinstance(row, Mapping) and isinstance(row.get('id'), str)}
 
 
-def _reopen(row):
-    """Shown with the goal, so an open action never lacks its reason."""
-    row.update(status='pending', evidence=[], reopened_because=_PARTLY_DONE)
+def _reopen(row, reason):
+    """Shown with the goal and saved with it, so a goal never goes back to open without its reason."""
+    row.update(status='pending', evidence=[], reopened_because=reason)
+    row.pop('finding', None)
 
 
 def _verified_past_left_out_parts(outcomes, results):
@@ -1112,8 +1173,65 @@ def _verified_past_left_out_parts(outcomes, results):
     return wrong
 
 
+_COMMAND_UNSEEN = ('The command ended without an error, but its result does not show the effect. If the effect can be seen on this '
+                   'computer, let a command print the new state, such as the created file, and cite that passage of its stdout. '
+                   'What a command did over the network cannot be confirmed this way: say that it ran and that its effect is not confirmed')
+
+
+def _shows_what_a_command_did(result, ref, results):
+    """Whether this field of a command's own result shows its effect. The plan must have needed nothing but commands.
+
+    The end of a command alone says nothing: a site can refuse a form and curl still ends well. So a changed file or a
+    printed passage is needed, and never after network use. A later command that shows nothing or used the network can be
+    the action itself, so what an earlier one shows is no proof of it. Known limits: a command that itself prints that
+    something was sent is believed, and so is a visible result that follows a network or mail command.
+    """
+    output, pointer = result.output, ref['json_pointer']
+    planned = {name for row in results if row.tool_name == 'request_tool_scope' and isinstance(row.output, Mapping)
+               for name in row.output.get('required_tool_names') or ()}
+    if planned != {'terminal_exec'} or output.get('egress_attempts'):
+        return False
+    if not (pointer.startswith('/changed_files') and output.get('changed_files') and output.get('exit_code') == 0
+            or pointer == '/stdout' and terminal_stdout_observed(result)):
+        return False
+    # Proven once, a goal stays proven when more commands follow.
+    if ref.get('receipt') == _receipt(result):
+        return True
+    rows = list(results)
+    later = rows[next(at for at, row in enumerate(rows) if row is result) + 1:]
+    return all(not row.output.get('egress_attempts') and (row.output.get('changed_files') or terminal_stdout_observed(row))
+               for row in later if row.tool_name == 'terminal_exec' and row.status == 'completed' and isinstance(row.output, Mapping))
+
+
+def _same_command_passage(outcomes, key, refs, results):
+    """Whether another action already rests on the same field and passage of a command."""
+    commands = {row.invocation_id for row in results if row.tool_name == 'terminal_exec'
+                and not (isinstance(row.output, Mapping) and row.output.get('action_receipt'))}
+
+    def places(rows):
+        return {(ref['invocation_id'], ref['json_pointer'], ref.get('offset'), str(ref.get('value')))
+                for ref in rows if ref['invocation_id'] in commands}
+    return any(places(refs) & places(other['evidence']) for name, other in outcomes.items()
+               if name != key and other['kind'] == 'action' and other['status'] == 'verified')
+
+
+def _without_column_numbers(quote, result, pointer):
+    """A quote from a wide table as the page writes it. The column numbers are only in what the model was shown."""
+    from nullion.wide_tables import as_on_the_page
+
+    try:
+        text = _pointer(result.output, pointer) if result is not None else None
+    except (ValueError, TypeError, KeyError, IndexError):
+        return quote
+    if not isinstance(text, str) or quote in text:
+        return quote
+    return as_on_the_page(quote, [text]) or quote
+
+
 def _evidence(refs, status, results, *, allow_retained=False, kind='fact', registry=None,
               research_answer=False, sourced_report=False, displayed_excerpts=None, pages=None):
+    from nullion.absent_files import proves_absence
+
     by_id = {r.invocation_id: r for r in results}
     if not isinstance(refs, list) or not refs:
         raise ValueError('Native evidence is required')
@@ -1123,14 +1241,15 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
 
         producer_receipts = [row for row in results if row.status != 'completed'
                              or _artifact_producer(native_tool_metadata(registry, row.tool_name))]
-        current_versions = artifact_candidate_versions(producer_receipts)
+        current_versions = {**_requested_source_versions(producer_receipts, results),
+                            **artifact_candidate_versions(producer_receipts)}
         invalid_versions = invalid_candidate_identities(producer_receipts)
     for ref in refs:
         # The schema admits a passage quote with a native pointer only for a
         # unique text match. Resolve it through the same receipt as value.
         if ref.get('text_match') == 'unique_substring' and 'quote' in ref:
             ref = ref.copy()
-            ref['value'] = ref.pop('quote')
+            ref['value'] = _without_column_numbers(ref.pop('quote'), by_id.get(ref.get('invocation_id')), ref.get('json_pointer'))
         partial_account_field = False
         if (pages is not None and kind == 'fact' and research_answer
                 and (account_owner := pages.account_references.get(ref.get('evidence_ref'))) is not None):
@@ -1189,7 +1308,8 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
             from nullion.tool_partial_capture import partial_capture_blocker
 
             partial_stdout = partial_capture_blocker(result) is not None
-        if status == 'verified' and not (diagnostic or partial_stdout or partial_account_field) and (result.status != 'completed' or result.error
+        absence = status == 'verified' and kind == 'fact' and proves_absence(result, ref['json_pointer'])
+        if status == 'verified' and not (diagnostic or partial_stdout or partial_account_field or absence) and (result.status != 'completed' or result.error
                 or source_execution_blocked(result.output)
                 and not (kind in {'fact', 'computation'} and result.output.get('executed') is not False
                          and result.output.get('terminal_user_action_required') is not True
@@ -1211,22 +1331,16 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
             if kind == 'fact' and result.tool_name == 'code_mode' and not diagnostic:
                 raise ValueError('Cite the native observation, not the execution wrapper')
             sourced_fact = sourced_report and kind in {'fact', 'computation'}
-            if ((research_answer or sourced_fact) and result.tool_name == 'terminal_exec'
+            if ((research_answer or sourced_fact) and result.tool_name == 'terminal_exec' and not absence
                     and (ref['json_pointer'] != '/stdout' or not terminal_stdout_observed(result))):
                 raise ValueError('Use the stdout of a successful terminal observation')
             if (sourced_fact and (result.tool_name in {'file_write', 'file_patch'}
                     or result.tool_name != 'terminal_exec' and getattr(spec, 'produced_artifact_extensions', ())
                     and _artifact_producer(spec))):
                 raise ValueError('Cite current file-read content for findings and use the write receipt for the artifact')
-            if (sourced_fact and result.tool_name == 'file_read'
+            if (sourced_fact and result.tool_name == 'file_read' and not absence
                     and ref['json_pointer'].lstrip('/').partition('/')[0] not in {'content', 'logical_content'}):
-                initial_state_absent = (
-                    ref['json_pointer'] == '/state_status' and ref['value'] == 'absent'
-                    and isinstance(result.output, Mapping) and result.output.get('content_available') is False
-                    and isinstance(result.output.get('state_file'), str)
-                )
-                if not initial_state_absent:
-                    raise ValueError('Cite the observed file content or the native scheduled state absence for this finding')
+                raise ValueError('Cite the observed file content, or absent_files if the file is not there')
             if (sourced_fact and result.tool_name == 'web_search'
                     and not (ref['json_pointer'].startswith('/results/')
                              or ref['json_pointer'] == '/result_count')):
@@ -1238,10 +1352,13 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
                     or not isinstance(result.output, Mapping)
                     or not isinstance(result.output.get('action_receipt'), Mapping)
                     or (result.output.get('action_receipt') or {}).get('type') != 'action_receipt'):
-                raise ValueError('An action requires its native write receipt')
+                if result.tool_name != 'terminal_exec' or not isinstance(result.output, Mapping):
+                    raise ValueError('An action requires its native write receipt')
+                if not _shows_what_a_command_did(result, ref, results):
+                    raise ValueError(_COMMAND_UNSEEN)
             if kind == 'artifact':
                 from nullion.artifact_lifecycle import identity
-                versions = artifact_candidate_versions([result])
+                versions = {**_requested_source_versions([result], results), **artifact_candidate_versions([result])}
                 history_binding = _history_artifact_binding(result, ref)
                 ref_path = identity(ref['value']) if isinstance(ref['value'], str) else None
                 current_produced = (_artifact_producer(spec) and ref_path in versions
@@ -1259,7 +1376,8 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
         if status == 'verified' and not allow_retained and _reused_observation(result):
             raise ValueError('Retained observations cannot establish a fresh required outcome')
         if status == 'blocked':
-            if (result.status not in {'failed', 'denied'} and not _terminal_captured_blocker(result)
+            page_closed = kind == 'fact' and _page_stayed_closed(result, ref, results, registry)
+            if (result.status not in {'failed', 'denied'} and not page_closed and not _terminal_captured_blocker(result)
                     and not (kind == 'action' and any(_cites_left_out(result, _content_reference(other, by_id)) for other in refs))):
                 raise ValueError('A successful read is not a native blocker')
             if isinstance(result.output, Mapping) and result.output.get('executed') is False:
@@ -1267,8 +1385,13 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
                 if (result.output.get('terminal_user_action_required') is not True
                         and (prerequisite_recovery_tools(result) or tool_repair_kind(result))):
                     raise ValueError('The call did not execute and has a recoverable prerequisite. Keep this outcome pending.')
-        actual = _read_evidence_value(result, ref['json_pointer'],
-            document_field=status == 'verified' and kind in {'fact', 'computation'})
+        try:
+            actual = _read_evidence_value(result, ref['json_pointer'],
+                document_field=status == 'verified' and kind in {'fact', 'computation'})
+        except (KeyError, IndexError) as error:
+            from nullion.source_json_pointer import missing_field_message
+
+            raise _MissingNativeField(missing_field_message(result.output, ref['json_pointer'])) from error
         if status == 'verified' and kind == 'source_link':
             if (not isinstance(actual, str) or ref.get('offset') is not None or ref.get('text_match')
                     or (result.tool_name in _PAGE_IDENTITY_TOOLS
@@ -1291,7 +1414,7 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
             if actual == [] and pointer in {'/items', '/details'} and result.output.get('documents'):
                 raise ValueError('An empty extraction bucket cannot establish a fact about captured documents. Cite the native text.')
         text_match = ref.get('text_match')
-        if (status == 'verified' and kind in {'fact', 'computation'}
+        if (status == 'verified' and kind in {'fact', 'computation', 'action'}
                 and text_match is None and 'offset' not in ref and ref['json_pointer'] == '/stdout'
                 and (partial_stdout or terminal_stdout_observed(result)) and isinstance(ref['value'], str)
                 and ref['value'].strip() and ref['value'] != actual and ref['value'] in actual):
@@ -1844,7 +1967,7 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
                 research_answer=False, sourced_report=False, displayed_excerpts=None, user_message=None,
                 request_time_context=None, pages=None, field_decisions=None, preference_sources=(),
                 binding_request=None, coverage_scopes: Mapping[str, _ReadCoverageScope] | None = None,
-                scope_receipt=None):
+                scope_receipt=None, run_results=None):
     """Apply an admitted scope, checking any quoted user evidence by literal match."""
     from jsonschema import ValidationError
 
@@ -1975,6 +2098,9 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
                 itemized['named_sources'] = sources
             # Counts come from the planner or its checkpoint. A quote is diagnostic only.
             count_excerpt = itemized.pop('minimum_request_excerpt', None)
+            if open_shortlist and (prior_plan.get('minimum_stated') if prior_plan is not None
+                                   else count_excerpt and count_excerpt in (current_request or '')):
+                itemized['minimum_stated'] = True
             if open_shortlist:
                 if field_decisions is not None and prior_plan is None:
                     if count_excerpt:
@@ -2037,8 +2163,7 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
     for row in arguments.get('outcome_updates', ()):
         if row['id'] not in updated:
             raise ValueError('Unknown outcome ID')
-        if updated[row['id']]['kind'] in {'read_coverage', 'source_checks', 'inline_draft', 'setup_preparation',
-                                          'scheduled_delivery', 'schedule_disabled', SCHEDULED_DELIVERY_ABSENCE}:
+        if updated[row['id']]['kind'] in RUNTIME_PROVEN_KINDS:
             raise ValueError('This outcome is completed by the runtime')
         outcome = updated[row['id']]
         if outcome.get('itemized') and row['status'] == 'verified':
@@ -2077,6 +2202,8 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
                 raise ValueError('The saved cron receipt does not match the expected job and fields')
         if row['status'] != 'pending' and not refs:
             raise ValueError('Native evidence is required')
+        if row['status'] == 'verified' and outcome['kind'] == 'action' and _same_command_passage(updated, row['id'], refs, results):
+            raise ValueError('Another action already cites this passage. Cite the passage that shows this one')
         if row['status'] == 'verified' and not _artifact_binding_matches(outcome, refs):
             raise ValueError('The selected artifact changed after its native receipt was bound')
         # Individual message fields can be shown while a sibling read is
@@ -2085,8 +2212,20 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
                          and any(result.tool_name == 'email_read' and result.status == 'failed'
                                  and any(ref['invocation_id'] == result.invocation_id for ref in refs)
                                  for result in results))
+        if row.get('nothing_new') and row['status'] == 'verified':
+            from nullion.nothing_new import check
+
+            check(outcome, refs, results if run_results is None else run_results, registry)
         outcome.update(status='pending' if partial_batch else row['status'], evidence=refs)
+        outcome.pop('nothing_new', None)
+        if row.get('nothing_new') and outcome['status'] == 'verified':
+            outcome['nothing_new'] = True
         outcome.pop('reopened_because', None)
+        outcome.pop('finding', None)
+        if row.get('finding') and outcome['status'] == 'verified':
+            from nullion.notebook import goal_finding
+
+            outcome['finding'] = goal_finding(row['finding'], refs)
         if outcome['kind'] == 'artifact' and row['status'] == 'verified' and len(refs) == 1:
             native = next((result for result in results if result.invocation_id == refs[0]['invocation_id']), None)
             if native is not None and (binding := _history_artifact_binding(native, refs[0])):
@@ -2095,8 +2234,8 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
         if wrong.intersection(row['id'] for row in arguments.get('outcome_updates', ())):
             raise ValueError(_PARTLY_DONE)
         for key in wrong:
-            _reopen(updated[key])
-    if stored_outcomes(updated)[1] > MAX_OUTCOME_BYTES:
+            _reopen(updated[key], _PARTLY_DONE)
+    if outcome_bytes(updated) > MAX_OUTCOME_BYTES:
         raise ValueError('Keep outcome descriptions and evidence fields compact')
     return updated
 
@@ -2294,6 +2433,21 @@ def _scheduled_handoff_refs(result, kind):
              'value': value, 'receipt': _receipt(result)}]
 
 
+def _saved_disabled_refs(results):
+    """The native proof that the only job saved in this request was left switched off."""
+    saved = {}
+    for row in results:
+        if (row.tool_name in {'create_cron', 'update_cron', 'toggle_cron'} and not _reused_observation(row)
+                and not (row.status == 'failed' and isinstance(row.output, Mapping) and row.output.get('executed') is False)):
+            saved[row.output.get('id') if isinstance(row.output, Mapping) else None] = row
+    if len(saved) != 1:
+        return []
+    (job, row), = saved.items()
+    if not job or row.status != 'completed' or row.error or row.output.get('enabled') is not False:
+        return []
+    return [{'invocation_id': row.invocation_id, 'json_pointer': '/enabled', 'value': False, 'receipt': _receipt(row)}]
+
+
 def refresh(outcomes, results, *, allow_retained=False, registry=None, sourced_report=False):
     """Changed/missing receipts invalidate only the outcomes that depend on them."""
     by_id = {r.invocation_id: r for r in results}
@@ -2309,6 +2463,8 @@ def refresh(outcomes, results, *, allow_retained=False, registry=None, sourced_r
             continue
         if row['kind'] in {'scheduled_delivery', 'schedule_disabled'}:
             refs = _scheduled_handoff_refs(handoff, row['kind'])
+            if not refs and handoff is None and row['kind'] == 'schedule_disabled':
+                refs = _saved_disabled_refs(results)
             row.update(status='verified' if refs else 'pending', evidence=refs)
             continue
         if row['kind'] == 'read_coverage':
@@ -2357,7 +2513,7 @@ def refresh(outcomes, results, *, allow_retained=False, registry=None, sourced_r
         pending_proof = row['status'] == 'pending'
         if pending_proof and not refs:
             continue
-        status = 'verified' if pending_proof else row['status']
+        status, reason = 'verified' if pending_proof else row['status'], 'The result behind it changed'
         try:
             checked = _evidence(refs, status, results, allow_retained=allow_retained,
                 kind=row.get('kind', 'fact'), registry=registry, sourced_report=sourced_report)
@@ -2365,14 +2521,14 @@ def refresh(outcomes, results, *, allow_retained=False, registry=None, sourced_r
             # previously confirmed result must still match its saved receipt.
             valid = (pending_proof or all(ref.get('receipt') == new['receipt']
                      for ref, new in zip(refs, checked, strict=True))) and _artifact_binding_matches(row, checked)
-        except (ValueError, KeyError, IndexError, TypeError):
-            valid = False
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            valid, reason = False, str(error) if type(error) is ValueError else 'Its passage is no longer there'
         if valid:
             row.update(status=status, evidence=checked)
         elif not pending_proof:
-            row.update(status='pending', evidence=[])
+            _reopen(row, f'Its proof no longer holds: {reason}'[:300])
     for key in _verified_past_left_out_parts(outcomes, results):
-        _reopen(outcomes[key])
+        _reopen(outcomes[key], _PARTLY_DONE)
 
 
 def _new_history_artifact_producer(history, path, results, registry):
@@ -2546,6 +2702,8 @@ def bind_selected_artifact(checkpoint, record, results, registry, *, selected_pa
     return True
 
 
+RUNTIME_PROVEN_KINDS = frozenset({'read_coverage', 'source_checks', 'inline_draft', 'setup_preparation',
+                                  'scheduled_delivery', 'schedule_disabled', SCHEDULED_DELIVERY_ABSENCE})
 READ_GOALS = frozenset({'fact', 'computation', 'source_link', 'read_coverage'})
 
 
@@ -2566,6 +2724,7 @@ def satisfied(outcomes):
 
 def model_scope_view(output):
     """Leave document values on the original read. The scope acknowledgement needs only its locator."""
+    output = {key: value for key, value in output.items() if key != 'terminal_request_outcomes'}
     snapshot = output.get('request_outcomes')
     rows = snapshot.get('outcomes') if isinstance(snapshot, dict) else None
     if not isinstance(rows, list):
@@ -2591,6 +2750,33 @@ def snapshot(outcomes):
     return {'version': 1, 'satisfied': satisfied(outcomes), 'outcomes': [
         {'id': key, **{name: value for name, value in row.items() if name != '_selected_artifact'}}
         for key, row in outcomes.items()]}
+
+
+def final_state(record, *, max_chars=None):
+    """What each part asked for and whether it was proven, without the evidence. The receipts have that.
+
+    Over the limit, proven parts keep only their name, and then the open ones lose their field plan.
+    """
+    from nullion.plan_repair import LOST_LIMITS
+
+    names = ('id', 'description', 'answer_language', 'kind', 'required', 'status', 'itemized',
+             'coverage_source', 'coverage_tools', *LOST_LIMITS)
+    rows = [{name: row[name] for name in names if name in row}
+            for row in record.get('outcomes') or () if isinstance(row, Mapping)]
+
+    def fits():
+        return max_chars is None or len(json.dumps(rows, ensure_ascii=False, default=str)) <= max_chars
+
+    for proven in (True, False):
+        if fits():
+            break
+        rows = [row if (row.get('status') == 'verified') is not proven else
+                {**{name: value for name, value in row.items() if name != 'itemized'},
+                 'description': str(row.get('description') or '')[:400]} for row in rows]
+    while rows and not fits():
+        # The last resort drops whole parts, proven ones first.
+        rows.pop(next((i for i, row in enumerate(rows) if row.get('status') == 'verified'), -1))
+    return {'version': 1, 'satisfied': record.get('satisfied') is True, 'outcomes': rows}
 
 
 def current_run_verified_evidence(outcomes, results):
@@ -2708,6 +2894,28 @@ def _bounded_anonymous_fetch_excerpt(result, ref):
 
 
 RESEARCH_ANSWER_TOOL = 'present_research_answer'
+JOB_REPORT_GUIDANCE = {
+    'findings': (
+        ' This is the report of a scheduled job. Its message shows answer first and then every row of findings as a line of '
+        'its own. State each result once, in one of the two places, whatever the guidance above says. If the report is a list '
+        'of results, or something stays open, use one row of findings per result, the most urgent first, and keep answer to '
+        'one or two short sentences. Otherwise, or if the job prescribes its own layout, leave findings out and put the whole '
+        'report in answer. Record the supported outcomes in either case.'),
+    'answer': (
+        ' This is the report of a scheduled job. Every result has to stand in answer, once, in the layout the job asks '
+        'for. Use findings only if a requested part is still open, and never to repeat a result.'),
+    'file': (
+        ' This is the message that goes along with the report file of a scheduled job. The file holds the results, so '
+        'keep the message to one or two short sentences: what matters most, and what could not be checked or created. '
+        'Do not go through the results one by one or describe the file. Follow the job instead if it asks for more in '
+        'the message.'),
+}
+JOB_FINDINGS_FIELD = (
+    'The results of the job, one short line each, shown as a list below answer. Include every result here. '
+    'No questions, next steps or status narration.')
+JOB_ANSWER_FIELD = (
+    'With findings: one or two short sentences that open the message, with what matters most and what could not be read or '
+    'checked. Never list or sum up the findings here. Without findings: the whole report.')
 # One answer can report on a whole mailbox.
 MAILBOX_FINDINGS = 64
 MAX_OUTCOME_EVIDENCE = 16
@@ -2716,6 +2924,8 @@ RESEARCH_EVIDENCE_GUIDANCE = (
     'Use the displayed evidence_ref for each supporting field or passage. To select a shorter passage, '
     'include an exact quote from that same capture. For Code Mode, use the references from its native reads. '
     'Use the IDs supplied beside account fields and inspected text. Omit unsupported claims. '
+    'Name a thing as its source names it. The words of the request prove nothing: if a source does not state a requested '
+    'property, such as a cut, size or edition, say that this part is not confirmed. '
 )
 
 
@@ -2730,13 +2940,21 @@ def research_update_schema():
     return updates
 
 
-def research_answer_definition(checkpoint, *, account_reads=False, max_findings=None):
-    """A local final reply and outcome update in the same provider response."""
+def research_answer_definition(checkpoint, *, account_reads=False, max_findings=None, job_report=None, nothing_new=False):
+    """A local final reply and outcome update in the same provider response.
+
+    A job's report says each result once: `findings` for a report over mail, whose message lists every finding below the
+    answer, or `answer` for any other report in chat.
+    """
     outcomes = checkpoint.outcomes if checkpoint is not None else {}
     kinds = {row['kind'] for row in outcomes.values()}
     if kinds.intersection({'action', 'inline_draft'}) or not kinds.intersection(RESEARCH_ANSWER_OUTCOME_KINDS):
         return None
     updates = research_update_schema()
+    if nothing_new and not account_reads:
+        from nullion.nothing_new import add_field
+
+        add_field(updates)
     evidence_item = updates['items']['properties']['evidence']['items']
     itemized = {key: row['itemized'] for key, row in outcomes.items() if row.get('itemized')}
     from nullion.llama_research_writer import destination_checks_schema, publication_submission_schema
@@ -2757,7 +2975,7 @@ def research_answer_definition(checkpoint, *, account_reads=False, max_findings=
                 follow_up=follow_up_field())}
 
     account_facts = account_reads and kinds <= {'fact', 'computation', 'read_coverage'}
-    return {'name': RESEARCH_ANSWER_TOOL,
+    definition = {'name': RESEARCH_ANSWER_TOOL,
         'description': ((
             'Give a direct, concise answer using the requested language and format. Include every requested detail. '
             'Use proofs to group the supported outcome IDs and their exact refs from the account records. '
@@ -2830,6 +3048,15 @@ def research_answer_definition(checkpoint, *, account_reads=False, max_findings=
                                    'evidence': updates['items']['properties']['evidence']}},
                     'description': 'Source-backed facts only. These are shown separately if research pauses. '
                                    'Do not include questions, suggestions to the user, next steps or status narration.'}}}}
+    if job_report == 'findings':
+        fields = definition['input_schema']['properties']
+        # Written first, so the answer that follows has nothing left to repeat.
+        findings = {**fields.pop('findings'), 'maxItems': MAILBOX_FINDINGS, 'description': JOB_FINDINGS_FIELD}
+        definition['input_schema']['properties'] = {
+            'findings': findings, **fields, 'answer': {**fields['answer'], 'description': JOB_ANSWER_FIELD}}
+    if job_report:
+        definition['description'] += JOB_REPORT_GUIDANCE[job_report]
+    return definition
 
 
 def _research_answer_updates(submission, *, outcomes=None, citation_catalog=None):
@@ -3129,6 +3356,19 @@ def _review_retained_items(previous, native, outcomes, *, diagnostics=None):
     return tuple(slots)
 
 
+def _without_replaced_candidates(items, slots, outcomes):
+    """An earlier item that met the user's conditions only in part gives way once an open list has enough that meet them.
+
+    An item about which the pages said nothing can still fit, so it stays.
+    """
+    from nullion.research_item_review import fits_only_in_part
+
+    fitting = Counter(item.outcome_id for item in items if item.eligible)
+    earlier = {item.identity for item in slots if item is not None}
+    return [item for item in items if item.identity not in earlier or not fits_only_in_part(item)
+            or fitting[item.outcome_id] < outcomes[item.outcome_id]['itemized'].get('minimum', 1)]
+
+
 def _release_moved_picks(slots, current, outcomes):
     """The newest submission owns a single pick, so an earlier item gives it up."""
     moved = {}
@@ -3359,7 +3599,7 @@ def _record_itemized_outcomes(checkpoint, outcomes, items, *, diagnostics=None, 
     updated = dict(checkpoint.outcomes)
     for key, refs in evidence.items():
         updated[key] = {**outcomes[key], 'status': 'verified' if refs else 'pending', 'evidence': refs}
-    if stored_outcomes(updated)[1] <= MAX_OUTCOME_BYTES:
+    if outcome_bytes(updated) <= MAX_OUTCOME_BYTES:
         checkpoint.outcomes = updated
     return visible
 
@@ -3370,7 +3610,8 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                           fallback_finding_groups=None, verified_finding_drafts=None, displayed_excerpts=None,
                           fallback_source_groups=None, retained_items=(), verified_items=None, item_diagnostics=None,
                           request_text='', pages=None, request_day=None, request_zone=None, ranking_reviews=None, read_attempts=None,
-                          reached_call_limit=False, control_review=None, preferred_links=None, headline=None):
+                          reached_call_limit=False, control_review=None, preferred_links=None, headline=None,
+                          unproven_findings=None, cite_findings=False):
     from jsonschema import Draft202012Validator
     from nullion.redaction import redact_text
 
@@ -3381,7 +3622,14 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
         return answer + f'\n\n{link}'
 
     itemized = {key: row for key, row in checkpoint.outcomes.items() if row.get('itemized')}
-    Draft202012Validator(research_answer_definition(checkpoint, max_findings=MAILBOX_FINDINGS)['input_schema']).validate(arguments)
+    from nullion.nothing_new import is_offered
+
+    Draft202012Validator(research_answer_definition(checkpoint, max_findings=MAILBOX_FINDINGS, nothing_new=is_offered(registry))[
+        'input_schema']).validate(arguments)
+    if is_offered(registry) and not research_has_account_reads(results, source_completed, registry):
+        from nullion.nothing_new import refuse_without_goals
+
+        refuse_without_goals(arguments, checkpoint.outcomes)
     updates = _research_answer_updates(arguments, outcomes=checkpoint.outcomes, citation_catalog=citation_catalog)
     allow_retained = getattr(getattr(registry, 'turn_tool_scope_decision', None), 'evidence_policy', None) in {'retained', 'mixed'}
     native_by_id = _research_read_receipts(results, source_completed, registry)
@@ -3401,6 +3649,7 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
         items = answer_items(arguments.get('items', ()), itemized, native_by_id,
             evidence=pages, slots=slots, today=request_day, zone=request_zone, diagnostics=item_diagnostics)
         items = _merge_reviewed_items(slots, items, itemized, diagnostics=item_diagnostics)
+        items = _without_replaced_candidates(items, slots, itemized)
         items = select_source_items(items, exact_source_urls, diagnostics=item_diagnostics)
         if preferred_links is not None:
             items = list(items)
@@ -3443,6 +3692,19 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
             answer = '\n\n'.join((ground_research_links(structured, native, source_completed,
                                                         checkpoint.discovered_sources), answer))
     authored_ref_groups = []
+
+    def finding_text(row, refs):
+        if not cite_findings:
+            return ground_research_links(redact_text(row['text'].strip()), native,
+                                         source_completed, checkpoint.discovered_sources)
+        text = row['text'].strip()
+        if refs and not _CITATION_MARKER.search(text) and not _answer_research_urls(text):
+            # A line of the message shows its page like the answer does. Mail and local output have none.
+            text += ''.join(f' [[{key}]]' for key in dict.fromkeys(ref.get('evidence_ref') for ref in row['evidence'])
+                            if key and _expects_public_source(key, native))
+        return render_answer_citations(text, citation_catalog, results, registry, source_completed,
+                                       checkpoint.discovered_sources, native=native)[1]
+
     if any(output is not None for output in
            (findings, fallback_finding_groups, verified_finding_drafts)):
         for row in (() if itemized else arguments.get('findings', ())):
@@ -3450,13 +3712,14 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                 refs = _evidence(row['evidence'], 'verified', native, allow_retained=allow_retained,
                                  registry=registry, research_answer=True, sourced_report=sourced_report)
             except (ValueError, TypeError, KeyError, IndexError):
+                if unproven_findings is not None and (fact := finding_text(row, ())):
+                    unproven_findings.append(fact)
                 continue
             if findings is not None or verified_finding_drafts is not None:
-                fact = ground_research_links(redact_text(row['text'].strip()), native,
-                                             source_completed, checkpoint.discovered_sources)
+                fact = finding_text(row, refs)
                 if fact:
-                    if findings is not None and fact not in findings:
-                        findings.append(fact)
+                    if findings is not None:
+                        findings.setdefault(fact, refs)
                     if verified_finding_drafts is not None:
                         authored_ref_groups.append((fact, refs))
             if fallback_finding_groups is not None:
@@ -3472,7 +3735,7 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
             checkpoint.outcomes = apply_scope(checkpoint.outcomes, {'outcome_updates': [row]}, receipts,
                 allow_retained=allow_retained, registry=registry, research_answer=True,
                 sourced_report=sourced_report, displayed_excerpts=displayed_excerpts,
-                pages=pages)
+                pages=pages, run_results=results)
         except (ValueError, KeyError, IndexError, TypeError) as error:
             retained_listing = False
             # A mixed proof cannot complete the fact. Its independent content
@@ -3519,7 +3782,7 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                     'retained_listed_destination': retained_listing,
                     'missing_link_in_capture': kind == 'source_link' and isinstance(error, _NativeFieldMismatch),
                     'unresolvable_reference': kind == 'fact' and isinstance(
-                        error, (KeyError, IndexError, _UnresolvableEvidenceReference, _NativeFieldMismatch)),
+                        error, (_MissingNativeField, KeyError, IndexError, _UnresolvableEvidenceReference, _NativeFieldMismatch)),
                 })
             if citation_diagnostics is not None:
                 detail = str(error)
@@ -3542,8 +3805,8 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                     'native_field_mismatch' if isinstance(error, _NativeFieldMismatch)
                     else 'invalid_outcome_update_schema' if error.__cause__ is not None
                     and type(error.__cause__).__name__ == 'ValidationError'
-                    else 'missing_native_field' if isinstance(error, (KeyError, IndexError))
-                    else type(error).__name__))
+                    else 'missing_native_field' if isinstance(error, (_MissingNativeField, KeyError, IndexError))
+                    else _refused_by(error)))
     # An explicit submission must stand on its own. A different link in
     # the prose cannot substitute for the URL that failed verification.
     explicit_source_update = any(
@@ -3571,8 +3834,8 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                     or not any(isinstance(ref['value'], str)
                                and passage in ' '.join(redact_text(ref['value']).split()) for ref in refs)):
                 continue
-            if (literal := literal_research_excerpt(passage)) and literal not in verified_finding_drafts:
-                verified_finding_drafts.append(literal)
+            if (literal := literal_research_excerpt(passage)) :
+                verified_finding_drafts.setdefault(literal, refs)
     if itemized:
         from nullion.research_presentation import render_research_items
 
@@ -3595,7 +3858,7 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
             and key not in shown_outcomes
             and all(field['kind'] == 'source_link' for field in row['itemized']['fields'])
             for field in row['itemized']['fields'])
-        from nullion.research_item_review import reviewed_gaps, sources_without_items, subjects_without_items
+        from nullion.research_item_review import fewer_than_asked, reviewed_gaps, sources_without_items, subjects_without_items
         links, details, partial_gaps = reviewed_gaps(visible_items)
         unanswered = tuple(' · '.join(f['label'] for f in (row.get('itemized') or {}).get('fields', ()) if f.get('required')) or row['description']
                            for key, row in checkpoint.outcomes.items()
@@ -3604,8 +3867,9 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
         answer = render_research_items(presentations, listing=listing,
             unavailable_links=tuple(dict.fromkeys((*requested_links, *links))), unavailable_details=details,
             partial_gaps=partial_gaps,
+            fewer_than_asked=fewer_than_asked(itemized, visible_items, request_text),
             empty_sources=sources_without_items(itemized, visible_items),
-            missing_subjects=subjects_without_items(itemized, visible_items),
+            missing_subjects=subjects_without_items(itemized, visible_items, arguments.get('items', ())),
             unanswered=unanswered, captions=arguments.get("captions"), headline=headline,
             page_titles=_read_page_titles({item.source_url for item in presentations}, native))
         if any(row['kind'] == 'fact' and not row.get('itemized') and row.get('evidence')
@@ -5129,19 +5393,22 @@ def _short_literal_document_finding(result, ref, verified_urls):
     return bool(short_document_excerpt(document, ref['value']) and document.get('url') in verified_urls)
 
 
-def research_findings(checkpoint, results, source_completed, *, authored=(), registry=None,
+def research_findings(checkpoint, results, source_completed, *, noted=False, registry=None,
                       preserve_scoped_context=False, companion_only=False):
-    """Use committed findings, verified values, or a short observed browser region."""
+    """Use the notebook of the request, verified values, or a short observed browser region.
+
+    `noted` prefers the checked sentences of an earlier answer form, which say more than single values.
+    """
+    from nullion.notebook import confirmed_finding, kept
     from nullion.redaction import redact_text
-    if authored and (not preserve_scoped_context or checkpoint is None):
-        return list(dict.fromkeys(authored))
     if checkpoint is None:
         return []
+    if noted and (sentences := kept(checkpoint, results)):
+        return sentences
     native, resolve = _research_reference_lookup(checkpoint, results, source_completed, registry)
     receipts = {}
     findings = []
     displayed_regions = set()
-    verified_regions = []
     schedule_notices = {}
     for row in checkpoint.outcomes.values():
         if row['kind'] != 'fact' or companion_only and row.get('itemized'):
@@ -5198,24 +5465,15 @@ def research_findings(checkpoint, results, source_completed, *, authored=(), reg
                     if region in displayed_regions:
                         continue
                     displayed_regions.add(region)
-                    if (preserve_scoped_context and authored and row['required'] and (scope := _scoped_rendered_text(result))
-                            and ref['value'] == scope['text']):
-                        verified_regions.append(shown)
                 values.append(shown)
-        if values:
+        if not companion_only and (sentence := confirmed_finding(row)):
+            # Only the numbers of a sentence were checked, so the proven value stands beside it.
+            value = ' · '.join(values[:3])[:510]
+            findings.append(f'{sentence} — {value}' if value and value not in sentence else sentence)
+        elif values:
             label = ' '.join(row['description'].split())[:180].rstrip('.')
             value = ' · '.join(values) if companion_only else ' · '.join(values[:3])[:510]
             findings.append(value if companion_only or omitted_navigation or label in value else f'{label} — {value}')
-    if authored:
-        # A precise quote can omit the subject on the preceding line. Use its
-        # context only when a required factual outcome also bound that entire
-        # short native region, and keep any unrelated confirmed findings.
-        contextualized = []
-        for finding in authored:
-            if finding:
-                matches = {region for region in verified_regions if finding in region}
-                contextualized.append(matches.pop() if len(matches) == 1 else finding)
-        return list(dict.fromkeys(contextualized))
     if companion_only:
         return list(dict.fromkeys(findings))
     from itertools import islice
@@ -5550,7 +5808,7 @@ def project_inline_terminal_scope(results, checkpoint):
         if (result.tool_name != 'request_tool_scope' or result.status != 'completed'
                 or not isinstance(result.output, Mapping) or not isinstance(result.output.get('request_outcomes'), Mapping)):
             continue
-        projected[index] = replace(result, output={**result.output, 'terminal_request_outcomes': snapshot(checkpoint.outcomes)})
+        projected[index] = replace(result, output={**result.output, 'terminal_request_outcomes': final_state(snapshot(checkpoint.outcomes))})
         break
     return projected
 
@@ -5606,6 +5864,14 @@ def research_recovery_documents(results, source_completed, *, requested_url=None
                 return [item]
             remaining -= len(json.dumps(item, ensure_ascii=False))
     return list(documents.values())
+
+
+def _refused_by(error):
+    """Name the check that refused a proof. Its message can hold account data, the name and line of the code can't."""
+    import traceback
+
+    frame = traceback.extract_tb(error.__traceback__)[-1]
+    return f'{type(error).__name__}:{frame.name}:{frame.lineno}'
 
 
 def incomplete_research_reply(checkpoint, facts, *, omit_outcomes=(), unresolved_heading=None):
@@ -5694,6 +5960,21 @@ def _without_research_links(text, *, keep_labels=False):
     return ''.join(parts)
 
 
+def answer_without_links(text, urls):
+    """Take these links out of an answer. Their words stay, a line that held nothing else goes."""
+    from html import unescape
+
+    parts, cursor, emptied = [], 0, '\0'
+    for start, end, raw, label in _research_links(text):
+        if unescape(raw if label is not None else raw.rstrip('.,')) in urls:
+            # An address can be its own label.
+            parts.extend((text[cursor:start], label if label and not _RECEIPT_URL.search(label) else emptied))
+            cursor = end
+    lines = ''.join((*parts, text[cursor:])).split('\n')
+    return '\n'.join(line.replace(emptied, '') for line in lines
+                     if emptied not in line or any(map(str.isalnum, line)))
+
+
 _RECEIPT_URL = re.compile(r'https?://(?:[^\s<>()\[\]{}"\'\\]|\([^\s<>()]*\))+', re.I)
 _RESEARCH_REFERENCE_ID = re.compile(r'E[0-9a-f]{16}')
 _CITATION_MARKER = re.compile(r'\[\[(E[0-9a-f]{16})\]\]')
@@ -5744,12 +6025,29 @@ def _research_public_text(answer, results, *, preserve_citation_markers=False):
         return answer
     references = {identity for row in results
                   for identity in (row.response_requirements or {}).get(_EXCERPT_REFERENCES, {})}
+    if not preserve_citation_markers:
+        # Without its mark, a link has no address left. Its words stay as text.
+        answer = _PUBLICATION_CITATION.sub(
+            lambda match: match['label'] if match['label'] else match[0], answer)
     def remove_marker(match):
         if _CITATION_MARKER.fullmatch(match[0]):
             return match[0] if preserve_citation_markers else ''
         return '' if all(identity in references for identity in _RESEARCH_REFERENCE_ID.findall(match[0])) else match[0]
 
     return _replace_research_prose_markers(answer, _RESEARCH_REFERENCE_MARKER, remove_marker)
+
+
+def without_issued_references(answer, results):
+    """Take out the marks this request's own reads have issued. Any other text in brackets is the author's."""
+    issued = {identity for result in results for identity in excerpt_references(result)}
+    if not issued or not isinstance(answer, str) or not issued.intersection(_RESEARCH_REFERENCE_ID.findall(answer)):
+        return answer
+
+    def remove_marker(match):
+        return '' if issued.issuperset(_RESEARCH_REFERENCE_ID.findall(match[0])) else match[0]
+
+    pattern = re.compile(rf'[ \t]*(?:{_RESEARCH_REFERENCE_MARKER.pattern})')
+    return _replace_research_prose_markers(answer, pattern, remove_marker)
 
 
 def _replace_research_prose_markers(answer, pattern, replace_marker):
@@ -5797,6 +6095,21 @@ def _captured_browser_link_labels(results, source_completed):
                 labels.setdefault(url, set()).update(' '.join(unescape(title).split()).casefold()
                     for title in titles if isinstance(title, str) and 0 < len(title) <= 180)
     return labels
+
+
+def _listed_link_names(results, source_completed):
+    """The names that the pages which were read give to their links, by address."""
+    from nullion.search_coverage import public_source_url
+
+    names = {}
+    for result in results:
+        if result.tool_name in BROWSER_PAGE_READERS and isinstance(result.output, Mapping) and source_completed(result):
+            for row in result.output.get('documents') or ():
+                for link in (row.get('links') or ()) if isinstance(row, Mapping) else ():
+                    if (isinstance(link, Mapping) and isinstance(link.get('text'), str) and isinstance(link.get('url'), str)
+                            and public_source_url(link['url'])):
+                        names.setdefault(link['url'], set()).add(' '.join(link['text'].split()).casefold())
+    return names
 
 
 def research_item_source_bindings(items, results, source_completed):
@@ -6032,10 +6345,29 @@ def _publication_source_urls(results, source_completed, ledger, referenced):
     return opened, linked
 
 
+# A link that opens a list item, a heading or a table row is what names it. A row may be numbered.
+_NAMES_ITS_LINE = re.compile(r'[ \t]*(?:\|(?:[ \t]*\d+[ \t]*\|)?[ \t]*|[-*•][ \t]+|\d+[.)][ \t]+|#{1,6}[ \t]+)[*_]*')
+# After these a sentence has ended, so the link that follows only says where it comes from.
+_ENDS_SENTENCE = tuple('.!?…。！？;)]')
+# Chat apps turn these into links of their own.
+_HAS_ADDRESS = re.compile(r'://|[\w-]\.[^\W\d_]{2,}(?![\w-])')
+
+
+def _titled_as(label, titles):
+    """A captured page title carries this name, in full or as one unbroken run of its words."""
+    if label.casefold() in titles:
+        return True
+    words = re.findall(r'\w+', label.casefold())
+    return len(words) > 1 and any(
+        words == title[start:start + len(words)]
+        for title in (re.findall(r'\w+', title) for title in titles) for start in range(len(title)))
+
+
 def ground_research_links(answer, results, source_completed, ledger=None, *, preserve_citation_markers=False,
                           url_allowed=None):
     """Render public citations as captured URLs with source status."""
     from html import unescape
+    from urllib.parse import urlsplit
     from nullion.redaction import redact_text
     from nullion.search_coverage import _url, public_source_url
 
@@ -6049,31 +6381,46 @@ def ground_research_links(answer, results, source_completed, ledger=None, *, pre
     referenced = {unescape(original.rstrip('.,')) for _, _, original, _ in matches}
     opened, known = _publication_source_urls(results, source_completed, ledger, referenced)
     opened_labels = _captured_browser_link_labels(results, source_completed)
+    listed_names = _listed_link_names(results, source_completed)
 
-    def render(original, label, *, already_qualified=False):
+    def render(original, label, *, already_qualified=False, names_thing=False):
         url = unescape(original.rstrip('.,'))
         suffix = original[len(original.rstrip('.,')):]
         if public_source_url(url) is None or (url_allowed is not None and not url_allowed(url)):
             return None, suffix
+        label = ' '.join(unescape(label or '').split())
+        plain = redact_text(label) == label and not set(label).intersection('[]<>\\')
+
+        def named(source):
+            # Without its name the line or the sentence would only show the site. As text it makes no claim about the page.
+            site = ''.join(filter(str.isalnum, urlsplit(url).hostname or ''))
+            keep = (names_thing and label and plain and not _HAS_ADDRESS.search(label)
+                    and ''.join(filter(str.isalnum, label.casefold())) not in site)
+            return f'{label} ({source})' if keep and source else source
+
         if _url(url) and url in opened:
             if not label:
                 return original, ''
-            label = ' '.join(unescape(label).split())
-            if (label.casefold() in opened_labels.get(url, ()) and redact_text(label) == label
-                    and not set(label).intersection('[]<>\\')):
+            if plain and _titled_as(label, opened_labels.get(url, ())):
                 return render_research_source_link(url, label), suffix
-            return render_research_source_link(url), suffix
+            return named(render_research_source_link(url)), suffix
         if _url(url) and url in known:
-            if already_qualified and label:
-                # The status says that nobody read the page, so the name before it claims nothing.
-                return render_research_source_link(url, ' '.join(unescape(label).split())), suffix
-            return _render_listed_link(url, already_qualified=already_qualified), suffix
+            # A list can name a link like another site, and that name stays out.
+            if label and (already_qualified or plain and not _HAS_ADDRESS.search(label)
+                          and label.casefold() in listed_names.get(url, ())):
+                # The status says that nobody read the page, so its name, or the one that a list gives it, claims nothing.
+                return render_research_source_link(url, label) + ('' if already_qualified else _LISTED_LINK_STATUS), suffix
+            return named(_render_listed_link(url, already_qualified=already_qualified)), suffix
         return None, suffix
 
     parts, offset = [], 0
     for start, end, original, label in matches:
         qualified = answer.startswith(_LISTED_LINK_STATUS, end)
-        link, suffix = render(original, label, already_qualified=qualified)
+        before = answer[answer.rfind('\n', 0, start) + 1:start]
+        words = before.rstrip()
+        in_sentence = any(map(str.isalnum, words)) and not words.endswith(_ENDS_SENTENCE)
+        link, suffix = render(original, label, already_qualified=qualified,
+                              names_thing=in_sentence or _NAMES_ITS_LINE.fullmatch(before) is not None)
         parts.extend((answer[offset:start], link or '', suffix))
         offset = end
     parts.append(answer[offset:])
@@ -6147,10 +6494,15 @@ def outcome_only_scope_receipt(invocation, *, research_effort, active_public_res
             or any(arguments[key] != [] for key in selection_keys.intersection(arguments))):
         return None
     from jsonschema import validate, ValidationError
+    from nullion import notebook
+    from nullion.nothing_new import add_field
     from nullion.tools import ToolResult
 
     try:
         properties = scope_properties(validate_update_tokens=False)
+        # `apply_scope` decides whether this run may use the mark.
+        add_field(properties['outcome_updates'])
+        notebook.add_field(properties['outcome_updates'])
         validate(arguments, {'type': 'object', 'required': ['capabilities', 'outcome_updates'],
             'additionalProperties': False, 'properties': {
                 'capabilities': {'const': []}, 'reason': {'type': 'string'},
@@ -6255,11 +6607,132 @@ def _live_browser_continuations(results, registry):
     return continuations
 
 
+_PLAIN_GOAL_FIELDS = frozenset({'kind', 'description', 'required', 'status', 'evidence', 'answer_language', 'new_jobs',
+                                 'cron_write'})
+
+
+def only_goal_call(state, checkpoint):
+    """The request's single open goal and the only call that worked on it, or None.
+
+    Goals that Nullion proved by itself, such as a job that stays switched off, don't count.
+    A fact needs a tool whose structured result Nullion can present itself. An action needs its native write receipt
+    with nothing left out, and that result must hold the numbers and times of the request. A tool that was picked and
+    never called, a call that failed, a result that is only a part, or more than one new job leaves the goal open.
+    Known limit: two things in one goal, without a number in the request, look like one when only one of them was done.
+    Everything else, such as pages, files, mail, programs and several goals, keeps the model's own proof.
+    """
+    from nullion.preferences import resolve_timezone, time_presentation_context
+    from nullion.stated_values import stated_fields
+    from nullion.tools import ToolSideEffectClass
+
+    goals = {} if checkpoint is None else {key: row for key, row in checkpoint.outcomes.items()
+                                          if row['kind'] not in RUNTIME_PROVEN_KINDS or row['status'] != 'verified'}
+    if (len(goals) != 1 or checkpoint.open_issues
+            or (state.get('tool_flow_context') or {}).get('scheduled_task_run') is True
+            or (state.get('response_presentation') or {}).get('needs_input')):
+        return None
+    (key, goal), = goals.items()
+    results = state.get('tool_results') or ()
+    if (goal.keys() - _PLAIN_GOAL_FIELDS or goal['kind'] not in {'fact', 'action'} or goal.get('new_jobs', 1) != 1
+            or not goal['required'] or goal['status'] != 'pending'
+            or any(row.status != 'completed' or row.error for row in results)):
+        return None
+    # A program's own calls are listed with the others, so its wrapper adds nothing.
+    native = [row for row in results if row.tool_name not in {'request_tool_scope', 'code_mode'}]
+    if goal['kind'] == 'action':
+        # Looking something up first, such as the reminder to delete, leaves one action.
+        native = [row for row in native if (looked := native_tool_metadata(state['tool_registry'], row.tool_name)) is None
+                  or looked.side_effect_class is not ToolSideEffectClass.READ]
+    if len(native) != 1:
+        return None
+    result, = native
+    spec = native_tool_metadata(state['tool_registry'], result.tool_name)
+    if (spec is None or not isinstance(result.output, Mapping) or _reused_observation(result)
+            or any(result.output.get(part) for part in ('truncated', 'has_more', 'next_page_token', 'next_page_request'))
+            or result.output.get('window_complete') is False):
+        return None
+    picked = {name for row in results if row.tool_name == 'request_tool_scope' and isinstance(row.output, Mapping)
+              for names in ('selected_tool_names', 'required_tool_names') for name in row.output.get(names) or ()}
+    unused = picked - {'request_tool_scope', 'code_mode', *(row.tool_name for row in results)}
+    if goal.get('cron_write'):
+        # Looking through the saved jobs first turned out to be needless. Any other unused lookup can be a missing part.
+        unused -= {'list_crons'}
+    if unused:
+        return None
+    if goal['kind'] == 'fact':
+        if spec.side_effect_class is not ToolSideEffectClass.READ or getattr(spec, 'read_presentation', None) is None:
+            return None
+        return key, goal, result
+    receipt = result.output.get('action_receipt')
+    if not isinstance(receipt, Mapping) or not receipt.get('object_id') or receipt.get('not_done') or result.output.get('not_done'):
+        return None
+    if goal.get('cron_write'):
+        # The plan names every field to save, so the exact comparison with the saved job replaces that of the numbers.
+        return (key, goal, result) if _keeps_saved_times(state.get('user_message'), result.output) else None
+    zone = resolve_timezone(time_presentation_context()['timezone'])
+    if stated_fields(str(state.get('user_message') or ''), result.output, zone=zone, hours=True) is None:
+        return None
+    return key, goal, result
+
+
+def _keeps_saved_times(text, job):
+    """Whether a text names no other clock time than those of the saved job. The plan could have misread the request."""
+    from nullion.stated_values import clock_times
+
+    return clock_times(str(text or '')) <= clock_times(f"{job.get('schedule_description')}\n{job.get('next_run_description')}") - {None}
+
+
+def _prove_only_goal(state, checkpoint, final_text):
+    """Prove a request's single goal without another model step, if every number and time in the answer
+    stands in the result of the only call that worked on it."""
+    from nullion.preferences import resolve_timezone, time_presentation_context
+    from nullion.stated_values import stated_fields
+
+    if not final_text or (found := only_goal_call(state, checkpoint)) is None:
+        return
+    key, goal, result = found
+    expected = goal.get('cron_write')
+    fields = ({} if expected else
+              stated_fields(final_text, result.output, zone=resolve_timezone(time_presentation_context()['timezone'])))
+    if expected and not _keeps_saved_times(final_text, result.output):
+        return
+    if fields is not None and goal['kind'] == 'action':
+        fields = {'/action_receipt/object_id': result.output['action_receipt']['object_id'],
+                  **({f'/{name}': value for name, value in cron_receipt_fields(expected, result.output).items()} if expected else {})}
+    if not fields or len(fields) > 12:
+        return
+    try:
+        checkpoint.outcomes = apply_scope(checkpoint.outcomes, {'outcome_updates': [{
+            'id': key, 'status': 'verified', 'evidence': [
+                {'invocation_id': result.invocation_id, 'json_pointer': pointer, 'value': value}
+                for pointer, value in fields.items()]}]}, state.get('tool_results') or (), registry=state['tool_registry'])
+    except (ValueError, TypeError, KeyError, IndexError):
+        return
+    checkpoint.revision += 1
+
+
+def _page_stayed_closed(result, ref, results, registry):
+    """Whether an alert job cites a page of this run that never opened. Refuses one that needs a second try."""
+    from nullion.nothing_new import failed_page, is_offered
+
+    return is_offered(registry) and not _reused_observation(result) and failed_page(result, ref['json_pointer'], results)
+
+
+def _nothing_new_guidance(registry):
+    from nullion.nothing_new import GUIDANCE, is_offered
+
+    return GUIDANCE.lstrip() + ' ' if is_offered(registry) else ''
+
+
 def continuation_update(state, final_text, content):
     """Use the existing primary loop and recovery allowance only when needed."""
     from nullion.workflow_recovery import observe_state, persist_state
     checkpoint = observe_state(state)
     if checkpoint is None or not pending(checkpoint.outcomes):
+        return None
+    _prove_only_goal(state, checkpoint, final_text)
+    if not pending(checkpoint.outcomes):
+        persist_state(state)
         return None
     # Graph nodes may run outside the model/tool ContextVar scope. Its durable
     # usage receipt still closes research; completion cannot reopen that budget.
@@ -6268,6 +6741,11 @@ def continuation_update(state, final_text, content):
     from nullion.research_budget import current_budget
     budget = current_budget()
     if budget is not None and budget.active and budget.writing():
+        return None
+    from nullion.tool_repair_contract import readers_stopped_by_sign_in
+    if (all(row['kind'] in READ_GOALS for row in pending(checkpoint.outcomes).values())
+            and readers_stopped_by_sign_in(state.get('tool_results'), open_goals=len(pending(checkpoint.outcomes)))):
+        persist_state(state)
         return None
     context = checkpoint.recovery_context(state['tool_registry'], include_outcomes=True)
     persist_state(state)
@@ -6300,6 +6778,7 @@ def continuation_update(state, final_text, content):
             '\nContinue only unresolved required outcomes. Preserve completed work and permissions. '
             + RESEARCH_EVIDENCE_GUIDANCE
             + (BLOCKED_CAPTURE_GUIDANCE + ' ' if capture_blockers else '')
+            + _nothing_new_guidance(state['tool_registry'])
             + 'When present_research_answer is available and the evidence is sufficient, submit the supported '
             'outcome_updates and public answer in that same call. If more work remains, record interim updates '
             'with request_tool_scope using empty capabilities to keep the scope. A tool finishing is not proof '

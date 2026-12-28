@@ -113,12 +113,13 @@ def test_verified_cron_upload_survives_contended_terminal_status(tmp_path, monke
             stored, = load_jobs(runtime.checkpoint_path)
             with sqlite3.connect(runtime.checkpoint_path) as inspection:
                 health = inspection.execute("SELECT status FROM cron_tracker_runs").fetchall()
-            if stored.last_result == expected_status and job.id not in leases(runtime.checkpoint_path):
+            # The run's own record is written separately, right after the job's lease ends.
+            if (stored.last_result == expected_status and job.id not in leases(runtime.checkpoint_path)
+                    and health == [("succeeded",)]):
                 break
             assert time.monotonic() < deadline, (stored, health)
             time.sleep(.03)
         assert len(deliveries) == 1
-        assert health == [("succeeded",)]
         if mode == "newer_run":
             assert stored.last_run == newer_stamp
     finally:

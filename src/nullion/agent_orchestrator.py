@@ -752,8 +752,6 @@ def _resume_execution(state, previous_result, suspended_tool_calls, selected_app
     )
     if retained_answer is not None:
         state["completion_prepared_answer"] = retained_answer
-    if retained_findings := getattr(previous_result, "research_findings", ()):
-        state["research_findings"] = list(retained_findings)
     if suspended_tool_calls:
         has_artifact_contract = _turn_has_artifact_delivery_contract(state)
         retained_artifacts = list(state["artifacts"])
@@ -968,6 +966,7 @@ def _invoke_turn(initial_state: _AgentTurnGraphState, *, restore: Callable[[], N
     """Run exactly one graph and release the turn-owned resources on every exit."""
     from nullion.code_mode import finish_request
     from nullion.producer_completion import without_quality_review
+    from nullion.workflow_recovery import end_progress
 
     final = initial_state
     try:
@@ -983,6 +982,7 @@ def _invoke_turn(initial_state: _AgentTurnGraphState, *, restore: Callable[[], N
             raise RuntimeError("Agent turn graph finished without a TurnResult")
         return result
     finally:
+        end_progress(initial_state, final)
         try:
             finish_request(final)
         finally:

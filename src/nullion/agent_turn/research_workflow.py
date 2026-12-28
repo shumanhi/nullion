@@ -14,7 +14,8 @@ from nullion.agent_turn.destinations import (
     _RETAINED_PUBLIC_RECOVERY_SCOPE,
 )
 from nullion.agent_turn.discovery import _item_details_ready, _itemized_gap_tool
-from nullion.agent_turn.policy import _public_read_request
+from nullion.agent_turn.plan_form import form_without
+from nullion.agent_turn.policy import _public_read_request, _state_is_scheduled_task_run, tool_request_brought_nothing
 from nullion.agent_turn.request import _ModelAttempt, _PreparedModel
 from nullion.agent_turn.state import _agent_turn_was_cancelled
 from nullion.agent_turn.writer import _retained_research_failure
@@ -25,19 +26,16 @@ from nullion.tool_repair_contract import recent_native_steps
 logger = logging.getLogger(__name__)
 
 
-def _scope_without_updates(scope):
-    """The answer carries its own proof, so do not offer a second place to submit it."""
-    schema = scope["input_schema"]
-    properties = {k: v for k, v in schema["properties"].items() if k != "outcome_updates"}
-    return {**scope, "input_schema": {**schema, "properties": properties}}
-
-
 def _answer_proves_every_requirement(turn):
-    """The answer can verify a finding, but only a scope update can record a source as blocked."""
+    """The answer can verify a finding, but only a scope update can record a source as blocked.
+
+    A job reads on for many steps, and this can change from one to the next. Each change of the form makes the provider
+    read the start of the request anew, so a job always keeps the updates.
+    """
     from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS, _terminal_captured_blocker
 
     checkpoint = turn.checkpoint
-    if (turn.state.get("is_request_recovery") or getattr(checkpoint, "recovery_rounds", 0)
+    if (_state_is_scheduled_task_run(turn.state) or turn.state.get("is_request_recovery") or getattr(checkpoint, "recovery_rounds", 0)
             or any(result.status != "completed" or _terminal_captured_blocker(result) for result in turn.results)):
         return False
     pending = [row for row in (checkpoint.outcomes.values() if checkpoint is not None else ())
@@ -63,7 +61,7 @@ def _research_tools(prepared: _PreparedModel, attempt: _ModelAttempt):
         tools["request_tool_scope"] = _RETAINED_PUBLIC_RECOVERY_SCOPE
         options["system"] += "\nUse request_tool_scope for requested links requiring new public evidence."
     elif source.item_pending and (scope := tools.get("request_tool_scope")):
-        tools["request_tool_scope"] = _scope_without_updates(scope)
+        tools["request_tool_scope"] = form_without(scope, "outcome_updates")
     if not source.can_inspect:
         tools.pop(INSPECT_TOOL, None)
     elif indexed.inspectable:
@@ -171,9 +169,12 @@ def _research_tools(prepared: _PreparedModel, attempt: _ModelAttempt):
         # Incomplete item projections cannot bind evidence IDs. Ordinary
         # source answers and actions continue with the scoped capabilities.
         if "items" not in writer.tool["input_schema"]["properties"]:
+            if research and writer.prose_pages and indexed.pages is not None and tool_request_brought_nothing(turn.results):
+                # Nothing is left to choose. The writer has the pages, and its form can still ask for what they leave open.
+                return [writer.tool]
             tools[writer.tool["name"]] = writer.tool
             if (scope := tools.get("request_tool_scope")) and _answer_proves_every_requirement(turn):
-                tools["request_tool_scope"] = _scope_without_updates(scope)
+                tools["request_tool_scope"] = form_without(scope, "outcome_updates")
         elif can_submit and (
             (writer.answered_invocation and indexed.pages.shows(writer.answered_invocation))
             or (source.supplied_pages_read and not source.requested_link_pending and has_prose)

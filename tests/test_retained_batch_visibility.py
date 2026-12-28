@@ -178,6 +178,78 @@ def test_inspected_facts_survive_a_later_tool_batch_with_owned_source_validation
     assert not other_packet.get('previously_inspected_evidence')
 
 
+def _step_after_looking(source, requests, *, completed=lambda result: True, **options):
+    messages, results, metadata = history(30)
+    add_batch(messages, results, metadata, [source])
+    looked = inspect_retained({'requests': [{'invocation_id': source.invocation_id, **row} for row in requests]},
+                              results, source_completed=completed)
+    cache = {}
+    remember_review_inspections(cache, looked['windows'], results=results, references={})
+    add_batch(messages, results, metadata, [ToolResult('look', INSPECT_TOOL, 'completed', looked)])
+    add_batch(messages, results, metadata, [ToolResult('later', 'opaque_check', 'completed', {'checked': True})])
+    view, _ = producer_context(messages, results, metadata, inspection_cache=cache,
+                               research_source_completed=completed, **options)
+    packet = json.loads(view[-1]['content'][0]['text'].split('\n', 1)[1])
+    return looked['windows'], packet.get('previously_inspected_evidence') or []
+
+
+@pytest.mark.parametrize('text', ['The north gate opens at 9 AM.', 'Der Eingang ist ab neun offen. ' * 90, '展览明天开始。' * 40], ids=['short', 'long', 'chinese'])
+def test_a_text_that_stays_in_view_can_still_be_cited(text):
+    source = ToolResult('page', 'browser_read_pages', 'completed', {
+        'documents': [{'url': 'https://example.test/a', 'text': text}],
+        'items': [{'title': 'Gate', 'compact_text': 'North gate, 9 AM', 'count': 3}]})
+    looked, kept = _step_after_looking(source, [{'json_pointer': '/documents/0/text', 'length': len(text)},
+                                                {'json_pointer': '/items/0'}])
+
+    def marks(windows):
+        return {row['evidence_ref'] for window in windows
+                for key in ('evidence_blocks', 'evidence_fields') for row in window.get(key, ())}
+
+    assert marks(looked) and marks(kept) == marks(looked)
+    # A value stands in its window once, not again beside its mark.
+    assert all(set(row) == {'field', 'evidence_ref'} for window in kept for row in window.get('evidence_fields', ()))
+
+
+def test_marks_never_shorten_a_text_and_only_stand_at_citable_sources():
+    text = 'One line about the gate. ' * 200
+    source = ToolResult('page', 'browser_read_pages', 'completed', {'documents': [{'url': 'https://example.test/a', 'text': text}]})
+    request = [{'json_pointer': '/documents/0/text', 'length': len(text)}]
+    for room in (3000, 6000, 9000, 12000):
+        _, plain = _step_after_looking(source, request, completed=lambda result: False, history_chars=room)
+        _, marked = _step_after_looking(source, request, history_chars=room)
+        assert [window['content'] for window in marked] == [window['content'] for window in plain]
+        assert not any('evidence_blocks' in window for window in plain)
+
+
+def test_marks_of_a_long_list_stay_small_beside_it():
+    rows = [{'title': f'Kurs {n}', 'price': f'{n} €', 'place': f'Halle {n % 7}', 'day': f'2027-03-{n % 28 + 1:02}'}
+            for n in range(400)]
+    source = ToolResult('page', 'browser_read_pages', 'completed', {'items': rows})
+    _, kept = _step_after_looking(source, [
+        {'json_pointer': '/items', 'offset': 2400 * n, 'length': 2400} for n in range(5)])
+    text = sum(len(window['content']) for window in kept)
+    marks = [window['evidence_fields'] for window in kept if window.get('evidence_fields')]
+    assert text and marks and len(json.dumps(marks, ensure_ascii=False)) < text * .3
+
+
+def test_a_mark_that_stands_beside_its_text_is_not_listed_again():
+    source = ToolResult('page', 'browser_read_pages', 'completed', {'result_kind': 'browser_page_collection',
+        'pages': [{'status': 'completed', 'page_url': 'https://example.test/a'}],
+        'documents': [{'url': 'https://example.test/a', 'text': 'The north gate opens at 9 AM.'}]})
+    looked = inspect_retained({'requests': [{'invocation_id': 'page', 'json_pointer': '/documents/0/text'}]}, [source],
+                              source_completed=lambda result: True)
+    results = [source, ToolResult('look', INSPECT_TOOL, 'completed', looked)]
+    mark = looked['windows'][0]['evidence_blocks'][0]['evidence_ref']
+
+    def listed(shown):
+        from nullion.retained_work_context import research_document_context
+
+        packet = research_document_context(results, lambda result: result is source, max_chars=6000, shown_text=shown)
+        return 'inspected_evidence_blocks' in json.dumps(packet)
+
+    assert listed('') and not listed(json.dumps({'evidence_ref': mark}))
+
+
 def test_adjacent_carryover_charges_serialized_escape_cost():
     from nullion.retained_work_context import model_evidence_chars
 
@@ -804,3 +876,31 @@ def test_archiving_one_long_result_preserves_a_smaller_unrelated_receipt(char, s
                 if block['tool_use_id'] == 'use-second')
     assert seen['output']['data'] == detail
     assert batch[1].output['data'] == detail
+
+
+def test_a_note_stays_in_the_index_with_its_source_after_the_result_that_showed_it_was_shortened():
+    from nullion.request_sources import request_sources
+    from nullion.workflow_recovery import WorkflowCheckpoint
+
+    def goal(status, text='', place='/text', **note):
+        return {'kind': 'fact', 'status': status, **({'finding': {'text': text, **note}} if text else {}),
+                'evidence': [{'invocation_id': 'page', 'json_pointer': place}] * 2}
+
+    checkpoint = WorkflowCheckpoint('run', 'chat', 'goal', outcomes={
+        'fee': goal('verified', 'Der Beitrag kostet 42,50 €.'), 'open': goal('pending'), 'raw': goal('verified'),
+        'odd': goal('verified', 'Er kostet 45 €.', unconfirmed=True)})
+    messages, results, metadata = history(30)
+    page = ToolResult('page', 'web_fetch', 'completed', {'url': 'https://club.example', 'text': 'Beitrag 42,50 €. ' * 900})
+    for batch in ([page], [ToolResult('fresh', 'opaque_check', 'completed', {'checked': True})]):
+        add_batch(messages, results, metadata, batch)
+    view, _ = producer_context(messages, results, metadata, checkpoint=checkpoint)
+    index = json.loads(view[-1]['content'][0]['text'].split('\n', 1)[1])
+    note, = index['own_notes']['goals']
+    identity, = note.pop('sources')
+    assert note == {'id': 'fee', 'finding': 'Der Beitrag kostet 42,50 €.'}
+    source, = [row for row in request_sources(results) if row.id == identity]
+    assert (source.invocation_id, source.text) == ('page', page.output['text'])
+    assert inspect_retained({'requests': [{'id': identity}]}, results, max_chars=20_000)['windows']
+    # Nothing else moves, so a request without a note looks as before.
+    plain, _ = producer_context(messages, results, metadata)
+    assert plain[:-1] == view[:-1] and 'own_notes' not in json.dumps(plain)

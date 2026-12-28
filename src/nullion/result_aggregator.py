@@ -314,8 +314,10 @@ class ResultAggregator:
 
     def _queue_delivery(self, group: TaskGroup, summary: str, files: dict[str, str], *, work_complete: bool) -> None:
         summary = _summary_with_original_request_context(group, summary)
-        if (measurement := self._turn_performance.get(group.group_id)) and summary.strip():
-            summary = f"{summary.rstrip()}\n\n{measurement.footer()}"
+        if measurement := self._turn_performance.get(group.group_id):
+            from nullion.turn_performance import with_performance
+
+            summary = with_performance(summary, measurement.visible_footer())
         self._outbox.enqueue(group.group_id, {"conversation_id": group.conversation_id,
             "summary": summary, "artifact_digests": files,
             "artifacts": list(files), "delivered_artifacts": [], "text_delivered": False,

@@ -102,4 +102,5 @@ def test_source_summary_keeps_existing_system_memory_and_delivery_context():
     _agent_turn_model_node(state)
     assert 'Saved preference: concise replies with emojis.' in str(captured[0]['messages'])
     assert 'Keep internal paths out of chat.' in str(captured[0]['messages'])
-    assert {tool['name'] for tool in captured[0]['tools']}==set()
+    # The report is longer than what stands in view, so the writer may open it by its ID. It gets nothing that acts or searches.
+    assert {tool['name'] for tool in captured[0]['tools']}=={'inspect_retained_evidence'}

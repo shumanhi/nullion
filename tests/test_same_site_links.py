@@ -79,6 +79,27 @@ def test_a_page_keeps_the_sites_name_when_the_item_shows_no_other_link_to_it():
     assert "Opens at 10." in text and f"\n[venue.test]({page})" in text and text.count(f"]({listing})") == 1
 
 
+def test_a_page_that_was_not_opened_does_not_replace_the_proof():
+    day, own = "https://other.test/today", "https://other.test/e/1"
+    text = render_research_items((
+        ResearchItem("展示一", OWN, (fact("Price", "$20", day),), "", listed_url=own),
+        ResearchItem("展示二", "https://third.test/a", (fact("Price", "Free", "https://third.test/a"),), "")))
+    assert {url for _, url in LINK.findall(text.split("**展示二**")[0])} == {OWN, own, day}
+
+
+def test_an_event_of_a_list_links_each_site_once():
+    """Two rows of 26 December: the event's page and the list of the same site, and two pages of one venue."""
+    day, own = "https://other.test/today", "https://other.test/e/1"
+    text = render_research_items((
+        ResearchItem("展示一", OWN, (fact("Info", "Dance party", day), fact("Price", "$20", "https://www.venue.test/faq")), "", listed_url=own, listed_url_opened=True),
+        ResearchItem("展示二", "https://third.test/a", (fact("Price", "Free", "https://third.test/a"),
+            ResearchItemField("Dates", "fact", None, source_url="https://third.test/b", statement="At ten")), "", related_links=("https://more.test/x",))))
+    first, second = text.split("**展示二**")
+    assert LINK.findall(first) == [("venue.test", OWN), ("other.test", own)]
+    # What is not confirmed keeps its page. A related page proves nothing and is left out beside other links.
+    assert LINK.findall(second) == [("third.test", "https://third.test/a"), ("third.test 2", "https://third.test/b")]
+
+
 def test_the_items_own_page_is_named_when_a_detail_already_links_its_site():
     listing, own = "https://other.test/list", "https://other.test/e/1"
     shown = links(fact("Address", "南一条", listing), listed_url=own)
@@ -91,26 +112,40 @@ PAGES = [OWN, "https://www.venue.test/today", "https://guide.test/list", "https:
 @settings(max_examples=80, deadline=None)
 @given(st.lists(st.tuples(st.sampled_from(PAGES), st.sampled_from([None, OWN, "https://guide.test/one"]),
                           st.lists(st.tuples(st.sampled_from(PAGES), st.sampled_from(["value", "sentence", "open"])), max_size=4)),
-                min_size=1, max_size=4))
-def test_the_links_of_an_item_stand_on_its_last_line_and_only_its_list_can_go(rows):
+                min_size=1, max_size=4), st.booleans())
+def test_the_links_of_an_item_stand_on_its_last_line_and_every_site_behind_it_stays(rows, opened):
     items = []
     for at, (source, listed, facts) in enumerate(rows):
         fields = tuple(ResearchItemField(f"L{n}", "fact", None if kind == "open" else f"v{at}{n}", source_url=url,
                                          statement=None if kind == "value" else f"v{at}{n}")
                        for n, (url, kind) in enumerate(facts))
-        items.append(ResearchItem(f"展示{at}", source, fields, "", listed_url=listed, listed_url_opened=True))
+        items.append(ResearchItem(f"展示{at}", source, fields, "", listed_url=listed, listed_url_opened=opened))
     text = render_research_items(tuple(items))
-    # The list that led to an item's own page on the same site is the only link that can be left out.
+    # Two kinds of link can be left out: the list that led to an item's own page on the same site, and in a list of
+    # several items a further page of a site that the item already links. An open detail always keeps its page.
     lists = {source for source, listed, _ in rows if listed and listed != source and urlsplit(listed).hostname == urlsplit(source).hostname}
-    assert {url for _, url in LINK.findall(text)} >= {
-        url for source, listed, facts in rows for url in (source, listed, *(url for url, _ in facts)) if url} - lists
+    linked = {url for _, url in LINK.findall(text)}
+    needed = {url for source, listed, facts in rows for url in (source, listed, *(
+        url for url, kind in facts if len(rows) == 1 or kind == "open")) if url} - lists
+    assert linked >= needed
+    assert {urlsplit(url).hostname for url in linked} >= {urlsplit(url).hostname for *_, facts in rows for url, _ in facts}
     for block in re.split(r"\n(?=\*\*展示)", text):
+        # Below the last item stands what holds for the whole list, such as a link or a mark that all items share.
+        block = block.split("\n\n")[0]
         lines = [line for line in block.split("\n") if LINK.search(line)]
-        assert not any(re.sub(LINK, "", line).strip(" ·") for line in lines)
+        assert not any(re.sub(LINK, "", line).replace("(not opened)", "").strip(" ·") for line in lines)
         assert len(lines) <= 1 or block.rstrip().endswith(lines[-1])
     for index in range(len(rows)):
         block = text.split(f"展示{index}")[1].split("展示")[0].split("\n\n")[0]
         assert len([line for line in block.split("\n") if LINK.search(line)]) <= 1
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_an_item_keeps_its_own_page_when_a_detail_names_another_page_of_that_site_first(opened):
+    details = (ResearchItemField("Hours", "fact", "9", source_url=PAGES[1]), ResearchItemField("Price", "fact", "5", source_url=OWN))
+    text = render_research_items((ResearchItem("展示0", "https://guide.test/list", details, "", listed_url=OWN, listed_url_opened=opened),
+                                  ResearchItem("展示1", "https://other.test/a", (), "")))
+    assert f"]({OWN})" in text and PAGES[1] not in text
 
 
 def test_the_saved_bagel_answer_has_one_line_of_links_for_each_place():

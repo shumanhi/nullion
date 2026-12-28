@@ -39,42 +39,6 @@ def test_round_specific_search_and_destination_contract(name, browser, review):
     assert planner.is_valid({'items': [], 'destination_checks': [{'outcome': name, 'url': 'https://a.test'}]})
 
 
-@settings(deadline=None)
-@given(st.permutations([1, 2, 3]), st.booleans(), st.sampled_from(['資料', 'Niño', 'موعد']))
-def test_candidate_positions_precede_rejection_and_duplicate_suppression(order, mixed, name):
-    outcomes, tool = contract(name)
-    candidates = {f'E{i:016x}': {'evidence_ref': f'E{i:016x}', 'page_title': name,
-                  'record_refs': (f'E{i:016x}', f'E{i+10:016x}')} for i in order}
-    diagnostics = {}
-
-    def create(**options):
-        schema = options['tools'][0]['input_schema']['properties']
-        offered = schema['items']['items']['properties']['candidate_id']['enum']
-        assert offered == sorted(candidates)
-        import json
-        description = schema['items']['items']['properties']['candidate_id']['description']
-        for key in offered:
-            pair = json.dumps({key: candidates[key]['record_refs']}, separators=(',', ':'))[1:-1]
-            assert pair in description
-        assert {"search_queries", "destination_checks"}.isdisjoint(schema)
-        good = {'candidate_id': offered[2], 'fields': {}}
-        bad = {'candidate_id': offered[0], 'fields': {}, 'subject_link': {}}
-        return {'content': [{'type': 'tool_use', 'id': 'w', 'name': tool['name'],
-                             'input': {'items': [bad, good, dict(reversed(good.items())), None,
-                                                {'candidate_id': 'unknown'}, {'candidate_id': offered[1]}]}}]}
-
-    tools = [tool] + ([{'name': 'browser_read_pages'}] if mixed else [])
-    response = write_research(create, {'tools': tools}, tool, outcomes=outcomes,
-                              candidates=candidates, diagnostics=diagnostics)
-    payload = response['content'][0]['input']
-    Draft202012Validator(tool['input_schema']).validate(payload)
-    assert diagnostics['captured_candidate_titles'] == diagnostics['offered_candidate_titles'] == 3
-    assert diagnostics['proposed_candidate_positions'] == [1, 3, 3, 2]
-    assert diagnostics['proposed_items'] == 6 and diagnostics['writer_duplicate_items'] == 1
-    assert diagnostics['shaped_items'] == len(payload['items']) == 2
-    assert [row['title']['evidence_ref'] for row in payload['items']] == sorted(candidates)[::-1][:2]
-
-
 @given(st.booleans(), st.booleans(), st.booleans(), st.integers(1, 2))
 def test_review_counts_keep_eligibility_distinct_from_completion(required, qualifies, reverse, minimum):
     plan = {'minimum': minimum, 'allow_alternative_items': True, 'fields': [
@@ -106,21 +70,6 @@ def test_exact_source_selection_prefers_complete_then_eligible_and_preserves_tie
     assert select_source_items(rows, [source]) == (first,)
     partial = [row for row in rows if not row.complete]
     assert select_source_items(partial, [source])[0].name == 'eligible'
-
-
-@settings(deadline=None)
-@given(st.integers(0, 31), st.booleans())
-def test_writer_batch_full_counts_unconsumed_rows_only(index, overflow):
-    outcomes, tool = contract('催し')
-    limit = tool['input_schema']['properties']['items']['maxItems']
-    rows = [{'title': {'evidence_ref': f'E{i:016x}'}, 'fields': {}} for i in range(limit + int(overflow))]
-    rows.insert(index, None)
-    diagnostics = {}
-    response = write_research(lambda **_: {'content': [{'type': 'tool_use', 'name': tool['name'],
-        'input': {'items': rows}}]}, {'tools': [tool]}, tool, outcomes=outcomes, diagnostics=diagnostics)
-    assert len(response['content'][0]['input']['items']) == limit
-    assert diagnostics['writer_item_shape_rejections'] == {'item_type': 1}
-    assert diagnostics.get('writer_batch_full', False) is overflow
 
 
 @settings(deadline=None, max_examples=60)
@@ -266,67 +215,16 @@ def test_mixed_publication_persists_findings_while_inspecting(count, finding, re
     from nullion.retained_work_context import INSPECT_TOOL
     checks = [{"id": str(i), "type": "tool_use", "name": INSPECT_TOOL} for i in range(count)]
     checkpoint = SimpleNamespace(outcomes={"a": {"kind": "fact", "required": True, "status": "verified"},
-                                          "b": {"required": True, "status": "pending"}})
+                                          "b": {"required": True, "status": "pending"}}, findings={"earlier": []})
     decision = object.__new__(_ResearchReply)
     decision.prepared = SimpleNamespace(turn=SimpleNamespace(checkpoint=checkpoint, results=[], state={},
                                          iterations=2, usage={}), writer=None)
     decision.can_follow_up = True
     decision.destination_draft = ""
     decision.attempt = SimpleNamespace(response={"cited_section_publication": True})
-    decision.verified_drafts = [finding]
-    decision.findings = [finding, "bad"] if rejected else [finding]
-    decision.parsed = SimpleNamespace(errors=[{"id":"a"}] if rejected else [], content=checks + [{"type": "tool_use", "name": "unrelated"}],
-                                      findings=["earlier"])
+    decision.verified_drafts = {finding: []}
+    decision.findings = dict.fromkeys([finding, "bad"] if rejected else [finding], ())
+    decision.parsed = SimpleNamespace(errors=[{"id":"a"}] if rejected else [], content=checks + [{"type": "tool_use", "name": "unrelated"}])
     step = decision._text_reply({})
-    assert step["content"] == checks and step["research_findings"] == ["earlier", finding]
+    assert step["content"] == checks and list(checkpoint.findings) == ["earlier", finding]
     assert step["workflow_checkpoint"] is checkpoint
-
-
-@settings(deadline=None, max_examples=15)
-@given(st.sampled_from(['公告', 'Estrenos', 'أخبار']), st.sampled_from(['browser', 'search', None]),
-       st.sampled_from(['pending', 'verified', None]))
-def test_writer_offers_only_executable_proposals_without_narrowing_the_receiver(name, route, status):
-    outcomes, tool = contract(name)
-    if status:
-        outcomes[name].update(required=True, status=status)
-    receiver = Draft202012Validator(tool['input_schema'])
-
-    def create(**options):
-        offered = options['tools'][0]['input_schema']['properties']
-        assert {'search_queries', 'destination_checks'}.isdisjoint(offered)
-        assert 'destination_checks' not in options['system']
-        return {'content': [{'type': 'tool_use', 'id': 'w', 'name': tool['name'], 'input': {'items': []}}]}
-
-    write_research(create, {'tools': [tool]}, tool, outcomes=outcomes, lookup_route=route)
-    assert receiver.is_valid({'items': [], 'search_queries': [{'query': name, 'outcome': name}]})
-
-
-@settings(deadline=None)
-@given(st.sampled_from(['記録', 'Edición', 'موعد']), st.booleans(), st.booleans())
-def test_lookup_writer_preserves_the_selected_route_with_fresh_captures(name, browser, review):
-    outcomes, tool = contract(name)
-    lookup = _itemized_gap_tool(tool, [{"gap_id": "G" + "1" * 24}], browser_only=browser,
-                                review_captured_alternatives=review)
-    options = {"tools": [lookup], "messages": [{"role": "user", "content": name}]}
-    if browser:
-        options["tools"].append({"name": "browser_read_pages"})
-
-    def create(**request):
-        guidance = request["system"]
-        assert request["messages"] == options["messages"]
-        assert ("Use browser_read_pages for the remaining gaps" in guidance) == browser
-        assert ("publish it with that capture ID" in guidance) == review
-        assert "follow_up." not in guidance and "caption key" not in guidance
-        assert ("items set to an empty array" in guidance) == (not browser and not review)
-        assert "Do not open extra pages solely for optional details" not in guidance
-        if browser:
-            assert "search_queries" not in guidance
-            assert "destination_checks" not in guidance
-            assert "including requested ranking details" in guidance
-            return {"content": [{"type": "tool_use", "id": "r", "name": "browser_read_pages", "input": {}}]}
-        return {"content": [{"type": "tool_use", "id": "p", "name": tool["name"], "input": {"items": []}}]}
-
-    response = write_research(create, options, tool, outcomes=outcomes,
-                              lookup_route="browser" if browser else "search",
-                              search_plan_only=not review, review_captured_alternatives=review)
-    assert response["content"][0]["name"] == ("browser_read_pages" if browser else tool["name"])

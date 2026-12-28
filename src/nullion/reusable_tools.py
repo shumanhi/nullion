@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from nullion.tools import ToolInvocation, ToolRegistry, ToolResult
 
-TOOL_NAMES = frozenset({'local_tool_save', 'local_tool_search', 'local_tool_read', 'local_tool_run'})
 _MAX_BYTES = 65_536
 
 

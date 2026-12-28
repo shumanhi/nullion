@@ -2026,3 +2026,122 @@ def test_live_probe_preparation_guides_discovery_to_a_dedicated_read(fixture):
     assert selected.can_invoke_tool("native_rows")
     assert "native_rows" in selected.turn_tool_scope_decision.requested_tool_names
     assert "sensor_read" not in selected.turn_tool_scope_decision.requested_tool_names
+
+
+def _marked_page(omitted=0, **entry):
+    return {'snapshot': {'page_text_excerpt': 'Balcony $40 Floor $50', 'marked_items_omitted': omitted, 'marked_items': [
+        {'text': 'Balcony $40', 'controls': [], **entry}, {'text': 'Floor $50', 'state_note': '販売終了', 'controls': []}]}}
+
+
+def _judged(page, **decision):
+    reply = {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': json.dumps(decision)}]}
+    return evaluate_semantic({'kind': 'semantic', 'instruction': 'x'}, [page], SimpleNamespace(create=lambda **kw: reply))
+
+
+@pytest.mark.parametrize('entry,pointer,value,status', [
+    ({}, '/snapshot/marked_items/0/text', 'Balcony $40', 'unknown'),
+    ({}, '/snapshot/page_text_excerpt', 'Balcony $40', 'unknown'),
+    ({'controls': ['Buy']}, '/snapshot/marked_items/0/controls/0', 'Buy', 'matched'),
+    ({'state_note': '販売中'}, '/snapshot/marked_items/0/state_note', '販売中', 'matched')])
+def test_an_entry_without_a_note_never_proves_a_match(entry, pointer, value, status):
+    outcome = _judged(_marked_page(**entry), status='matched', summary='Balcony',
+        evidence=[{'step': 0, 'pointer': pointer, 'kind': 'quote', 'value': value}])
+    assert outcome.status == status and (status == 'matched' or outcome.reason == 'ambiguous_data')
+
+
+_ITEM, _TEXT = '/snapshot/marked_items/', '/snapshot/page_text_excerpt'
+
+
+@pytest.mark.parametrize('evidence,state,status', [
+    # A price that also stands in an entry, and a whole entry when the condition is only about its price.
+    ([(_TEXT, '$40')], None, 'matched'),
+    ([(_TEXT, '$40')], True, 'unknown'),
+    ([(_TEXT, 'Balcony $40')], False, 'matched'),
+    ([(_ITEM + '0/text', 'Balcony $40')], False, 'matched'),
+    # The note of one entry says nothing about another.
+    ([(_ITEM + '0/text', 'Balcony $40'), (_ITEM + '1/state_note', '販売終了')], None, 'unknown'),
+    ([(_TEXT, 'Balcony $40'), (_ITEM + '1/state_note', '販売終了')], True, 'unknown'),
+    ([(_TEXT, 'Balcony'), (_ITEM + '1/state_note', '販売終了')], None, 'unknown'),
+    ([(_TEXT, 'Floor $50'), (_ITEM + '1/state_note', '販売終了')], True, 'matched')])
+def test_a_note_proves_only_its_own_entry(evidence, state, status):
+    outcome = _judged(_marked_page(), status='matched', summary='Balcony', **({} if state is None else {'marked_items_state_condition': state}),
+        evidence=[{'step': 0, 'pointer': pointer, 'kind': 'quote', 'value': value} for pointer, value in evidence])
+    assert outcome.status == status
+
+
+@pytest.mark.parametrize('state', [None, True])
+@pytest.mark.parametrize('entries,evidence,status', [
+    # The days of a calendar are no words of a sentence, but one cited in the list is that day.
+    ([str(day) for day in range(1, 32)], [(_TEXT, 'Tickets are on sale from 10:00')], 'matched'),
+    ([str(day) for day in range(1, 32)], [(_ITEM + '0/text', '1')], 'unknown'),
+    ([str(day) for day in range(1, 32)], [(_ITEM + '0/text', '1'), (_ITEM + '4/state_note', '満席')], 'unknown'),
+    (['1 Dec', 'Art', 'c', 'd', 'e'], [(_TEXT, 'Party on 11 Dec')], 'matched'),
+    (['1 Dec', 'Art', 'c', 'd', 'e'], [(_TEXT, 'Party on 1 Dec')], 'unknown'),
+    # Words without spaces between them are still found.
+    (['一階席', 'バルコニー', 'c', 'd', 'e'], [(_TEXT, '本日のバルコニー席です')], 'unknown')])
+def test_an_entry_is_named_by_its_whole_words(entries, evidence, status, state):
+    page = {'snapshot': {'page_text_excerpt': 'Tickets are on sale from 10:00. Party on 11 Dec. Party on 1 Dec. 本日のバルコニー席です',
+        'marked_items_omitted': 0, 'marked_items': [
+            {'text': text, 'controls': [], **({'state_note': '満席'} if at == 4 else {})} for at, text in enumerate(entries)]}}
+    outcome = _judged(page, status='matched', summary='x', **({} if state is None else {'marked_items_state_condition': state}),
+        evidence=[{'step': 0, 'pointer': pointer, 'kind': 'quote', 'value': value} for pointer, value in evidence])
+    assert outcome.status == status
+
+
+@pytest.mark.parametrize('omitted,relevant,status', [(0, None, 'no_match'), (3, None, 'unknown'), (3, True, 'unknown'), (3, False, 'no_match')])
+def test_a_cut_list_is_not_decided_as_nothing(omitted, relevant, status):
+    outcome = _judged(_marked_page(omitted), status='no_match', **({} if relevant is None else {'marked_items_relevant': relevant}))
+    assert outcome.status == status
+
+
+def test_page_notes_never_push_a_source_over_its_limit():
+    from nullion.live_tracking import MAX_PROBE_OUTPUT_CHARS, _encode_probe_observation
+    page = {'text': 'x' * (MAX_PROBE_OUTPUT_CHARS - 900), 'snapshot': {
+        'marked_items': [{'text': str(at) * 40, 'controls': []} for at in range(40)], 'marked_items_omitted': 2}}
+    encoded = _encode_probe_observation(page)
+    saved = json.loads(encoded)['snapshot']
+    assert len(encoded) <= MAX_PROBE_OUTPUT_CHARS and len(page['snapshot']['marked_items']) == 40
+    assert saved['marked_items'] and len(saved['marked_items']) + saved['marked_items_omitted'] == 42
+    too_long = {'text': 'x' * MAX_PROBE_OUTPUT_CHARS, 'snapshot': {'marked_items': [{'text': 'a'}]}}
+    assert len(_encode_probe_observation(too_long)) > MAX_PROBE_OUTPUT_CHARS
+
+
+def _undecided_checks(fixture, job, count, now, reason='missing_data'):
+    for _ in range(count):
+        _current, token = fixture.store.claim(1, now)
+        assert fixture.store.finish(job['id'], token, Observation('unknown', reason=reason), now)
+        now = datetime.fromisoformat(fixture.store.get(job['id'])['next_check_at'])
+    return now
+
+
+def test_three_broken_checks_in_a_row_still_pause_an_undecided_tracker(fixture):
+    start = utcnow()
+    job = create(fixture, now=start, expires_at=start + timedelta(days=5))
+    now = _undecided_checks(fixture, job, 4, start)
+    states = []
+    for _ in range(3):
+        _current, token = fixture.store.claim(1, now)
+        fixture.store.finish(job['id'], token, Observation('source_error', reason='source_error'), now)
+        saved = fixture.store.get(job['id'])
+        states.append(saved['state'])
+        now = datetime.fromisoformat(saved['next_check_at'])
+    assert states == ['active', 'active', 'blocked']
+
+
+@pytest.mark.parametrize('interval,slower', [(20, 300), (900, 3600), (7200, 7200)])
+def test_undecided_page_keeps_tracking_less_often_and_tells_once(fixture, interval, slower):
+    start = utcnow()
+    job = create(fixture, now=start, interval_seconds=interval, expires_at=start + timedelta(days=5))
+    now = _undecided_checks(fixture, job, 6, start)
+    saved = fixture.store.get(job['id'])
+    assert saved['state'] == 'active' and saved['consecutive_errors'] == 6
+    assert now - datetime.fromisoformat(saved['last_checked_at']) == timedelta(seconds=slower)
+    notice = fixture.store.claim_notice(now)
+    assert notice['kind'] == 'undecided' and f'every {slower // 60} minutes' in notice['text']
+    fixture.store.finish_notice(notice, True, now)
+    assert fixture.store.claim_notice(now + timedelta(hours=1)) is None
+    _current, token = fixture.store.claim(1, now)
+    fixture.store.finish(job['id'], token, Observation('no_match'), now)
+    saved = fixture.store.get(job['id'])
+    assert saved['consecutive_errors'] == 0 and saved['last_problem'] is None
+    assert datetime.fromisoformat(saved['next_check_at']) - now == timedelta(seconds=interval)

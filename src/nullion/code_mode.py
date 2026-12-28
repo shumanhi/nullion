@@ -5,6 +5,7 @@ path. Programs come from explicit selection or typed plans; prose is never used 
 """
 from __future__ import annotations
 
+from collections import Counter
 import importlib.util
 import json
 import logging
@@ -47,6 +48,8 @@ logger = logging.getLogger(__name__)
 # What the model reads when a request goes on without the program that ended this way.
 CONTINUES_WITHOUT_PROGRAM = {'code_mode_worker_lost': 'was lost to a technical problem',
                              'code_mode_resource_limit': 'took too long or used too much memory'}
+# The session is gone, but everything read before is still saved.
+_LOST_SESSION = frozenset({*CONTINUES_WITHOUT_PROGRAM, 'code_mode_conversion_failed', 'code_mode_host_failure'})
 _request_sessions = ContextVar('code_mode_request_sessions', default=None)
 TERMINAL_REASONS = frozenset({'code_mode_session_blocked','code_mode_import_recovery_exhausted',
     'code_mode_resource_limit','code_mode_checkpoint_unavailable','code_mode_worker_lost',
@@ -183,6 +186,20 @@ def remember_unconfirmed_write(result, spec, arguments):
     return True
 
 
+def write_outcome_open(result):
+    """Whether nobody knows how this change ended. A command that ran to its end reported its own failure."""
+    output = result.output if isinstance(result.output, dict) else {}
+    ended = output.get('command_executed') is True and output.get('execution_outcome') == 'nonzero_exit'
+    return bool((result.response_requirements or {}).get('_unconfirmed_write')) and not ended
+
+
+def _open_writes(signatures, results):
+    """The remembered changes without those of commands that ran to their end."""
+    ended = {(row.response_requirements or {}).get('_unconfirmed_write') for row in results or ()
+             if not write_outcome_open(row)}
+    return [signature for signature in signatures if _write_signature_digest(signature) not in ended]
+
+
 def unconfirmed_write_retry(invocation, arguments, prior_results):
     from nullion.tools import ToolResult
     signature = None
@@ -216,7 +233,7 @@ def _scheduled_report_writers_after_python_error(state, registry):
     results = state.get('tool_results') or ()
     failed_writers = set()
     for row in results:
-        if (row.response_requirements or {}).get('_unconfirmed_write'):
+        if write_outcome_open(row):
             return set()
         if (row.tool_name == TOOL_NAME and isinstance(row.output, dict)
                 and row.output.get('reason') == 'code_mode_python_error'):
@@ -409,6 +426,7 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
                     and (definition['name'] in scheduler_tools or definition['name'] not in names)
                     and (defer_control_visibility or observation_ready(registry, definition['name'], results))]
     from nullion.code_mode_modules import module_manifest
+    from nullion.retained_work_context import INSPECT_TOOL
     from nullion.tools import allows_concurrent_read
     if cache is not None:
         cache['_code_mode_offered'] = names
@@ -446,6 +464,10 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
             signature['required'] = schema.get('required', [])
         else:
             signature['input_schema'] = _compact_schema(schema)
+        if fields := getattr(specs[name], 'output_fields', None):
+            signature['output'] = fields
+            if cache is not None:
+                cache['_code_mode_schemas'][name]['output'] = fields
         signatures[name] = signature
     single_tool_scope = getattr(scope, 'valid', False) and len(selected) == 1 and required <= selected
     direct_selection = selected if single_tool_scope else set()
@@ -453,7 +475,7 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
 
     recovery_writers = _scheduled_report_writers_after_python_error(state or {}, registry).intersection(names)
     scheduled_file_writer = ('file_write' in specs and sourced_scheduled_report(state or {}) and not any(
-        (receipt.response_requirements or {}).get('_unconfirmed_write')
+        write_outcome_open(receipt)
         for receipt in (state or {}).get('tool_results') or ()))
     native_choices = set(native_choices) | recovery_writers | ({'file_write'} if scheduled_file_writer else set())
     # Keep the scoped writer directly callable after a page read. Code Mode
@@ -479,13 +501,18 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
             native_choices.update(page_writers)
     # Let the next decision use the existing native read schema after a
     # failed program. Never replay a call or expand the authorized menu.
+    # A program that only worked on saved data has no read to do another way.
     recover_read = bool(results and results[-1].tool_name == TOOL_NAME
                         and results[-1].status == 'failed' and isinstance(results[-1].output, dict)
                         and results[-1].output.get('reason') == 'code_mode_python_error')
+    last_correction = recover_read and (results[-1].output.get('execution_error') or {}).get('remaining_corrections') == 1
+    program = ((state or {}).get('invocation_metadata') or {}).get(results[-1].invocation_id) or {} if recover_read else {}
+    declared = (program.get('arguments') or {}).get('tool_names')
+    failed_reads = set() if not recover_read else set(names) if last_correction or not isinstance(declared, list) else set(declared)
     for name, signature in signatures.items():
         spec = specs[name]
         if getattr(spec, 'code_mode_keep_native', False) is True or (
-                (recover_read or name in direct_selection) and spec.side_effect_class is ToolSideEffectClass.READ):
+                (name in failed_reads or name in direct_selection) and spec.side_effect_class is ToolSideEffectClass.READ):
             native_choices.add(name)
         extensions = getattr(spec, 'produced_artifact_extensions', ())
         if extensions:
@@ -512,8 +539,7 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
         direct.sort(key=lambda d: d['name'] not in page_writers)
     # A sourced job may still owe data collection and associated state changes.
     # Give its selected native tools one turn before the last Python correction.
-    if (recover_read and sourced_scheduled_report(state or {})
-            and (results[-1].output.get('execution_error') or {}).get('remaining_corrections') == 1
+    if (last_correction and sourced_scheduled_report(state or {})
             and any(d['name'] in specs for d in direct)):
         if cache is not None:
             cache.pop('_code_mode_offered', None)
@@ -522,6 +548,8 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
     single_native_available = any(d['name'] in direct_selection or d['name'] in page_writers for d in direct)
     if scheduled_file_writer and any(d['name'] == 'file_write' for d in direct):
         signatures['file_write'] = {'schema': 'See the native file_write tool'}
+    if INSPECT_TOOL in signatures and any(d['name'] == INSPECT_TOOL for d in direct):
+        signatures[INSPECT_TOOL] = {'schema': f'See the native {INSPECT_TOOL} tool'}
     return [*direct, {
         'name': TOOL_NAME,
         'description': (
@@ -554,7 +582,10 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
                if (concurrent := [name for name in names if allows_concurrent_read(registry, name)]) else '')
             + ('For arguments listed by name only, inspect describe_tool(name) in the same program. '
                if any('arguments' in sig for sig in signatures.values()) else '')
-            + 'describe_tool(name) returns the exact scoped input schema and, after a native receipt, '
+            + 'An input_schema shown here is complete in its fields and types, so call that tool without looking it up first. '
+            + ('output names where a receipt[\'output\'] keeps its fields. A field that the source did not give is missing, so read it with get. '
+               if any('output' in sig for sig in signatures.values()) else '')
+            + 'describe_tool(name) adds the wording of its fields and, after a native receipt, '
             'its observed output_contract and copyable inspection_request. These fields describe actual retained output, '
             'not every possible response. Select tool_names from the enum. '
             'requires_observation_any declares prerequisites: complete one of those scoped native reads before calling that tool. '
@@ -601,7 +632,7 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
             'Use string messages for exceptions and assert; return structured diagnostics as data. '
             'Use scoped tools for filesystem and network access. Prefer a producer whose signature lists the requested format under produces. '
             + ARTIFACT_PRODUCER_SELECTION_GUIDANCE + ' '
-            'Inspect retained source fields together through inspect_retained_evidence when offered, then filter or combine them in Python. '
+            'To read or find something in saved results, call inspect_retained_evidence directly. A program is for calculating with many of them. '
             'End research programs with compact requested facts, dates and exact source URLs, not entire tool responses. '
             'Return the selected findings together with their exact source URLs, supporting passages and unresolved questions. '
             'Search snippets identify candidates; check the underlying source before claiming a date, regional availability or other fact is verified. '
@@ -650,18 +681,28 @@ def _run_python(code, call_tool, describe_tool):
 
 
 def _program_result_value(value):
-    """Project binary helper results to lossless JSON; VM globals stay intact."""
+    """Turn any final value into JSON, so that no value can end a program that worked. VM globals stay intact."""
     if isinstance(value,bytes):
         import base64
         return {'type':'bytes','encoding':'base64','data':base64.b64encode(value).decode('ascii'),
             'byte_length':len(value)}
     if isinstance(value,dict):
-        return {key:_program_result_value(item) for key,item in value.items()}
+        return {key if key is None or isinstance(key,(str,int,float)) else _program_text(key):_program_result_value(item)
+                for key,item in value.items()}
     if isinstance(value,list):
         return [_program_result_value(item) for item in value]
     if isinstance(value,tuple):
         return tuple(_program_result_value(item) for item in value)
-    return value
+    if isinstance(value,(set,frozenset)):
+        return [_program_result_value(item) for item in sorted(value, key=str)]
+    if value is None or isinstance(value,(str,int,float)):
+        return value
+    return _program_text(value)
+
+
+def _program_text(value):
+    """A date in ISO form, anything else as Python shows it."""
+    return value.isoformat() if hasattr(value,'isoformat') else str(value)
 
 
 def project_program_value(value, pointers):
@@ -1144,7 +1185,8 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
         description = dict(cached[name]) if name in cached else {
             'name': name, 'description': spec.description, 'input_schema': spec.input_schema,
             **({'requires_observation_any': list(spec.code_mode_observation_tools)}
-               if getattr(spec, 'code_mode_observation_tools', ()) else {})}
+               if getattr(spec, 'code_mode_observation_tools', ()) else {}),
+            **({'output': spec.output_fields} if getattr(spec, 'output_fields', None) else {})}
         observed = next((result for result in reversed(current.get('tool_results') or [])
             if result.tool_name == name), None)
         if observed is not None:
@@ -1164,11 +1206,11 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
     def start_unless_blocked(session, error, lookup):
         """Start a program the check could not follow, unless it misuses a host function."""
         nonlocal program_problems
-        from nullion.code_mode_check import blocking_problems
+        from nullion.code_mode_check import blocking_problems, for_sandbox
         program_problems = blocking_problems(error, code)
         if program_problems:
             raise error
-        return session.feed_start(code, external_lookup=lookup, print_callback=lambda *_:None, skip_type_check=True)
+        return session.feed_start(for_sandbox(code), external_lookup=lookup, print_callback=lambda *_:None, skip_type_check=True)
 
     def admit(name, arguments):
         """Check scope and limits before any native work."""
@@ -1378,13 +1420,15 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
             current['code_mode_unavailable_tools'] = sorted(unavailable)
             current.setdefault('completion_requirement_contract_cache', {})['_code_mode_unavailable'] = sorted(unavailable)
         if normalize_tool_status(result.status) != 'completed':
-            from nullion.tool_repair_contract import tool_repair_kind
+            from nullion.tool_repair_contract import sites_asking_for_sign_in, tool_repair_kind
             from nullion.workflow_reasoning import compact_evidence_value
             from nullion.redaction import redact_value, redact_text
             kind = tool_repair_kind(result)
             recovery = result.output.get('recovery') if isinstance(result.output,dict) else None
             required = list(recovery.get('required_tool_names') or ()) if kind and isinstance(recovery,dict) else []
-            required.extend(native_spec.continuation_tools)
+            # Another reader meets the same sign-in page. Only the person can open the way.
+            if not sites_asking_for_sign_in(result):
+                required.extend(native_spec.continuation_tools)
             failure_output, omitted = compact_evidence_value(redact_value(result.output),max_chars=3000)
             failures.append({'invocation_id':result.invocation_id,'tool_name':result.tool_name,
                 'status':result.status,'repair_kind':kind,'required_tool_names':list(dict.fromkeys(required)),
@@ -1532,6 +1576,8 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
                                 snap = session.load_snapshot(base64.b64decode(old_snapshot), external_lookup=lookup, print_callback=lambda *_:None)
                                 session_ready=True
                             else:
+                                from nullion.code_mode_check import for_sandbox
+
                                 # The first call comes back as a pause, so a worker lost in here called no tool.
                                 for restarts_left in range(WORKER_RESTARTS, -1, -1):
                                     try:
@@ -1539,7 +1585,7 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
                                             session.load_session(base64.b64decode(old_snapshot))
                                         session_ready=True
                                         try:
-                                            snap = session.feed_start(code, external_lookup=lookup, print_callback=lambda *_:None)
+                                            snap = session.feed_start(for_sandbox(code), external_lookup=lookup, print_callback=lambda *_:None)
                                         except MontyTypingError as error:
                                             snap = start_unless_blocked(session, error, lookup)
                                         break
@@ -1756,7 +1802,8 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
         if execution_error is None and halted is None:
             from nullion.redaction import redact_text
             halted='code_mode_host_failure'
-            execution_error={'kind':'host_execution_failure','message':redact_text(str(error))[:2000],
+            execution_error={'kind':'host_execution_failure','error_type':type(error).__name__,
+                'message':redact_text(str(error))[:2000],
                 'session_usable':False,'recovery':'Keep native receipts; do not automatically replay the program.'}
         reason, value = halted or ('code_mode_python_error' if execution_error else 'code_mode_execution_failed'), None
     if halted:
@@ -1955,6 +2002,10 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
                 (row for row in program_results if row.invocation_id not in observed), max_chars=spare)):
             output['native_search_records'] = records
     result = ToolResult('code-mode-'+uuid4().hex, TOOL_NAME, status, output)
+    from nullion.agent_turn.telemetry import record_program_timing
+
+    # The native calls have timing records of their own.
+    record_program_timing(current, result, arguments, duration_ms=output['execution_timing']['orchestration_seconds'] * 1000)
     current['tool_results'] = [*(current.get('tool_results') or []), result]
     current.setdefault('invocation_metadata', {})[result.invocation_id] = {
         'tool_use_id':block.get('id'), 'arguments':arguments, 'model_iteration':current.get('iterations')}
@@ -1994,7 +2045,7 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
                 tool_registry=current['tool_registry'])
             suspended.pending_tool_calls[0]['_code_mode_session_id'] = record['id']
     if (reason in {'code_mode_python_error', 'code_mode_python_recovery_exhausted'}
-            and 'result' not in current and not unsafe_writes
+            and 'result' not in current and not _open_writes(unsafe_writes, current.get('tool_results'))
             and (current.get('tool_flow_context') or {}).get('scheduled_task_run') is True):
         from nullion.agent_turn.recovery import _scheduled_artifact_recovery_update
 
@@ -2016,6 +2067,15 @@ def execute_if_selected(state, content, *, execute, render_model_message=True, g
                 changed=unconfirmed_write or any(row['operation_kind'] != 'read' for row in receipts)
                 or any(_changes_so_far(current.get('tool_results'), current['tool_registry'],
                                        current.get('invocation_metadata'))))):
+        if (reason in _LOST_SESSION and not (uncertain_write or write_without_receipt)
+                and not _open_writes(unsafe_writes, current.get('tool_results'))
+                and (current.get('tool_flow_context') or {}).get('scheduled_task_run') is True):
+            from nullion.agent_turn.recovery import _scheduled_artifact_recovery_update
+
+            # The file tool needs no program. The saved results are enough to write the report.
+            if recovery := _scheduled_artifact_recovery_update(current, after_python_failure=True):
+                current.update(recovery)
+                return {key: val for key, val in current.items() if key not in {'content', 'code_mode_active'}}
         from nullion.agent_turn.completion import _complete_agent_turn
         text = ("This run stopped after repeated unsupported Python imports. The requested output has not been confirmed. Completed actions were retained."
             if reason=='code_mode_import_recovery_exhausted' else
@@ -2326,11 +2386,16 @@ def _rereads_so_far(results):
 
 
 def _saved_texts(results):
-    """Yield (result, pointer, text) for the text of each opened mail or file and of each command."""
-    from nullion.request_outcomes import terminal_stdout_observed
-    from nullion.source_context_projection import email_body_field, native_mail_messages, usable_mail_read
+    """Yield (result, pointer, text, page) for each opened mail, file, web page and list row, and for each command.
 
-    mails = {}
+    `page` is the address that a page's text and its rows belong to.
+    """
+    from nullion.request_outcomes import terminal_stdout_observed
+    from nullion.source_context_projection import (
+        email_body_field, native_document_rows, native_mail_messages, source_execution_blocked, usable_mail_read)
+
+    # The same mail or page read twice is one source. The newest read stands for it.
+    opened = {}
     for result in results:
         output = result.output
         if not isinstance(output, dict):
@@ -2339,16 +2404,46 @@ def _saved_texts(results):
             for pointer, record in native_mail_messages(output):
                 message = record['message']
                 field = email_body_field(message)
-                # The same mail read twice is one source. Another account can use the same id for a different mail.
+                # Another account can use the same id for a different mail.
                 source = (record.get('provider_id') or output.get('provider_id'), message.get('id'), message[field])
-                mails[source] = result, f'{pointer}/message/{field}', message[field]
+                opened[source] = result, f'{pointer}/message/{field}', message[field], None
         elif result.status != 'completed' or result.error:
             continue
         elif result.tool_name == 'file_read' and output.get('type') != 'pdf' and isinstance(output.get('content'), str):
-            yield result, '/content', output['content']
+            yield result, '/content', output['content'], None
         elif result.tool_name == 'terminal_exec' and terminal_stdout_observed(result):
-            yield result, '/stdout', output['stdout']
-    yield from mails.values()
+            yield result, '/stdout', output['stdout'], None
+        elif output.get('result_kind') == 'browser_page_collection' and not source_execution_blocked(output):
+            unread = {page.get('page_url') for page in output.get('pages') or () if isinstance(page, dict)
+                      and (page.get('status', 'completed') != 'completed' or source_execution_blocked(page))}
+            for pointer, document, url_field, _ in native_document_rows(output, include_siblings=True):
+                page = document.get(url_field)
+                if isinstance(text := document.get('text'), str) and text.strip() and page not in unread:
+                    opened['page', page, text] = result, f'{pointer}/text', text, page
+            equal_rows = Counter()
+            for index, row in enumerate(output.get('items') or ()):
+                if (isinstance(row, dict) and isinstance(text := row.get('compact_text'), str) and text.strip()
+                        and (page := row.get('source_page_url')) not in unread):
+                    place = 'row', page, row.get('source_index'), row.get('url'), text
+                    # Two equal rows of one read are two rows, and so their words prove neither.
+                    equal_rows[place] += 1
+                    opened[*place, equal_rows[place]] = result, f'/items/{index}/compact_text', text, page
+    yield from opened.values()
+
+
+def _repeats_rows(place, row, texts):
+    """Whether this place surely shows the row once more: its page as text, or an entry that holds several whole rows."""
+    _, pointer, text, page = place
+    quote = row[2]
+    if page is None or page != row[3] or text.count(quote) != 1:
+        return False
+    if not pointer.startswith('/items/'):
+        return True
+    start = text.find(quote)
+    around = text[:start], text[start + len(quote):]
+    return any(other[2] in part for other in texts
+               if other[3] == page and other[1].startswith('/items/') and len(other[2]) >= MIN_RETURNED_QUOTE
+               for part in around)
 
 
 def _returned_text_references(value, results, *, known, max_chars):
@@ -2375,10 +2470,17 @@ def _returned_text_references(value, results, *, known, max_chars):
         cost = len(json.dumps({'quote': quote, 'evidence_ref': 'E' + '0' * 16}, ensure_ascii=False)) + 2
         if cost > max_chars:
             continue
-        found = [(result, pointer, text) for result, pointer, text in texts if quote in text]
+        found = [place for place in texts if quote in place[2]]
+        # A whole list row is that row, also when its page or a block of several rows repeats it. Any other place that
+        # says the same words can be where the program took them from.
+        whole = [place for place in found if place[2] == quote]
+        if len(whole) == 1 and all(place is whole[0] or _repeats_rows(place, whole[0], texts) for place in found):
+            found = whole
+        if not whole and any(quote in longer for longer in quotes if len(longer) > len(quote)):
+            continue  # The longer passage proves it too, and says what it belongs to.
         if len(found) != 1 or found[0][2].count(quote) != 1:
             continue  # Text from several places proves none of them.
-        result, pointer, text = found[0]
+        result, pointer, text, _ = found[0]
         place = result.invocation_id, pointer
         if place not in safe_texts:
             safe_texts[place] = redact_text(text)

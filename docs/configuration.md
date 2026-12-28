@@ -103,7 +103,7 @@ unchanged; parallel inspections must not erase one another's findings.
 | `NULLION_BROWSER_CDP_URL` | Managed browser CDP endpoint, when configured |
 | `NULLION_BROWSER_WORKER_PYTHON` | Optional interpreter override for the browser worker subprocess |
 | `NULLION_BROWSER_NAVIGATION_ENGINE` | Defaults to Playwright. Set `stagehand` with the optional extra for isolated adaptive navigation in a temporary profile. Shared browsers keep Playwright. |
-| `NULLION_BROWSER_SEARCH_ENGINES` | Search engines for browser research, in order and separated by spaces. Each is `default` for the managed browser's own engine, or an HTTPS search address with `{searchTerms}` in its query. Defaults to `default` |
+| `NULLION_BROWSER_SEARCH_ENGINES` | Search engines for browser research, in order and separated by spaces. Each is `default` for the managed browser's own engine, or an HTTPS search address with `{searchTerms}` in its query. Defaults to the browser's own engine, Google, Bing and DuckDuckGo. An engine that refuses or shows a check rests for 15 minutes |
 | `NULLION_BROWSER_ALLOWED_DOMAINS` | Comma-separated domains the browser may open; empty allows all |
 | `NULLION_BROWSER_BLOCKED_DOMAINS` | Comma-separated domains the browser never opens |
 | `NULLION_BROWSER_BLOCK_PRIVATE` | Blocks local and private network addresses in the browser; on by default, `false` turns it off |
@@ -116,6 +116,8 @@ cards** saves `NULLION_TASK_PLANNER_FEED_MODE=task` or `off`; the default is
 the mode is unset. Activity may be enabled independently of planner cards.
 `/planner <message>` starts one explicitly planned request, rather than changing
 card visibility. `/thinking` and `/streaming` control separate displays.
+**Setup tips** in the same settings saves `NULLION_SETUP_TIPS_ENABLED`; the default
+is on.
 
 See [Plugins](plugins.md), [Skill packs](skill-packs.md), and
 [Browser tasks](../src/nullion/plugins/browser_plugin/README.md) for exact setup.
@@ -133,8 +135,9 @@ One standard question may use up to 22 model calls, 700,000 tokens and 300 secon
 of waiting for the model. Extended research doubles these limits, and Exhaustive
 research allows four times as much. Time spent on web pages doesn't count.
 
-At a limit, Nullion stops searching and answers with what it has. If something
-you asked for is still missing, it shows two choices:
+At a limit, Nullion goes on by itself if it has made progress since the last time,
+up to twice these amounts. After that it answers with what it has and names what is
+missing. Only if it has nothing useful to show does it give you two choices:
 
 1. **Continue** allows one more portion of the same size and uses the results so far.
 2. **Stop** ends the question. The findings already shown stay available.
@@ -246,11 +249,31 @@ many entries each workspace can keep.
 
 ## Data and encryption
 
+New installations keep API keys, bot tokens and passwords out of `.env`. They are
+in `.env.encrypted` beside it, protected by the key for provider credentials
+(`credentials.key` with local key storage), and Nullion reads both files as one.
+A value that you write into `.env` by hand is used first. Older installations
+keep them in `.env` unless you say yes when the installer asks, or move them yourself.
+Restart Nullion afterwards:
+
+```bash
+python -m nullion.env_secrets ~/.nullion/.env            # only count
+python -m nullion.env_secrets ~/.nullion/.env --move
+python -m nullion.env_secrets ~/.nullion/.env --undo
+```
+
+Undo the move before going back to an older version, which reads only `.env`.
+Updating or rolling back inside Nullion does that for you.
+Names that end in `API_KEY`, `SECRET_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `PASSPHRASE`
+count as secrets.
+
 The default runtime checkpoint is `~/.nullion/runtime.db`. It includes runtime
 and audit state, scheduler records, and live trackers. Chat history uses
 `chat_history.db`; provider secrets use the encrypted credential store.
 The presence of encrypted history does not mean every file or every field in
-the runtime directory is encrypted. Protect the entire directory and its backups.
+the runtime directory is encrypted. `runtime.db` can hold readable text from your
+chats, emails and jobs. On macOS and Linux, only your user account can open it.
+Protect the entire directory and its backups.
 
 `NULLION_KEY_STORAGE=local` is the default and keeps local Fernet key files
 with owner-only permissions. `NULLION_KEY_STORAGE=system` uses macOS Keychain,
@@ -264,6 +287,9 @@ required key cannot be decrypted. See [Security](../SECURITY.md).
 may be cleaned up, and for which kinds of data. The default is **Never**.
 An age limit doesn't reliably delete chats yet: old chats that were removed can come
 back. Your saved memory and the record of job changes are not part of this setting.
+
+A request that waits for your approval ends after 30 days without an answer, and
+Nullion deletes what it saved for it. Ask again if you still need it.
 
 ### Changes to jobs, trackers and reminders
 
@@ -312,10 +338,14 @@ use the default, and zero/negative values use a base of one. With no explicit
 scheduled override, a larger configured chat allowance can raise that base.
 Existing saved approvals retain their original allowance and selected grant.
 
-Doctor budget approvals also apply to scheduled executions. The numbered 2x,
-5x and 10x choices grant additional model rounds for the saved run, with its
-prior work retained. They do not change `NULLION_CRON_AGENT_MAX_ITERATIONS`,
-future schedules, connector access or action approvals. Declining affects only
+A scheduled run also goes on by itself while it makes progress, up to twice its
+limit of lookups or tokens. Then it sends what it found, and the end of the
+message names what it could not check. Doctor asks only if
+nothing could be delivered, with at most one open question per task. Continue then
+grants one more portion of the same size, with its prior work retained, and Stop
+leaves the run ended. `NULLION_JOB_TOKENS` sets the model tokens of one portion;
+the default is 1,500,000. These choices do not change `NULLION_CRON_AGENT_MAX_ITERATIONS`,
+future schedules, connector access or action approvals. Stop affects only
 the continuation. Each approved scheduled continuation shares its granted rounds
 across execution recovery; recovery cannot silently double that grant.
 
@@ -392,6 +422,8 @@ as one local repeating pattern, the UI labels it custom and shows the exact next
 run in the saved user timezone.
 
 Media model, command and enable/disable changes take effect in Web after saving settings. Existing messaging services apply the same media adapter refresh when they next reload saved configuration; ordinary messages with unchanged settings reuse their registry. Configuring a model requires a usable credential and provider access, not just an enabled switch. A provider fallback artifact does not prove that the requested image was generated successfully.
+
+To create pictures, open **Settings → Setup → Image generation**, choose **Provider model** and select a model. The list offers the current chat model when Nullion can ask it for pictures. With the ChatGPT sign-in these are its chat models, which use the plan's own image tool. They can make pictures while another provider answers the chat. A picture uses up the plan faster than an ordinary question. When the plan's limit is reached, Nullion says so and when it resets. It never switches to an API key on its own. With an OpenAI API key, first add an image model under **Settings → Model**.
 
 Errors from a configured image model or generation command remain generation failures. The caller receives the provider failure, including available HTTP status and retryability metadata, instead of a placeholder labelled as the requested image. Authentication or depleted-credit failures require fixing the provider configuration or billing before retrying.
 

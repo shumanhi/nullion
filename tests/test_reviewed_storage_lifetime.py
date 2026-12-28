@@ -7,7 +7,7 @@ import threading
 import pytest
 
 
-@pytest.mark.parametrize('operation',['approval_read','approval_claim','scheduler_read','scheduler_write','cache_read','cache_write','memory_read','workflow_read','workflow_write'])
+@pytest.mark.parametrize('operation',['approval_read','approval_claim','scheduler_read','scheduler_write','cache_read','cache_write','memory_read','workflow_remove','workflow_write'])
 def test_database_operations_close_real_connections(tmp_path,monkeypatch,operation):
     from nullion import approval_resume,cron_scheduler_state,runtime_cache,runtime_persistence
     from nullion.runtime import bootstrap_persistent_runtime
@@ -38,7 +38,7 @@ def test_database_operations_close_real_connections(tmp_path,monkeypatch,operati
             runtime_cache._HOT_CACHE.clear()
             assert runtime_cache.get_json('fixture','seed',db_path=path).value=={'value':3}
         elif operation=='cache_write':runtime_cache.set_json('fixture',index,{'value':index},db_path=path)
-        elif operation=='workflow_read':assert workflows.load('missing','web:test','goal') is None
+        elif operation=='workflow_remove':workflows.remove({'missing'})
         elif operation=='workflow_write':workflows.save(WorkflowCheckpoint(f'workflow-{index}','web:test','goal',revision=1))
         else:assert runtime_persistence.read_persisted_memory_entries(path)==[]
     assert opened

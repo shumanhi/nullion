@@ -128,6 +128,8 @@ def test_builder_manages_concise_workspace_memory_from_structured_model_output()
               "key": "reply_style",
               "value": "Prefers concise updates",
               "kind": "preference",
+              "applies_to": "later_requests",
+              "source_quote": "mantener la memoria limpia y breve",
               "confidence": 0.92
             },
             {

@@ -9,17 +9,20 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from nullion.plugins.browser_plugin.browser_observation import CHOICE_ROLES, CONTROL_DOM
+from nullion.plugins.browser_plugin.crawl4ai_navigation import PRESSABLE_TEXT
 
 # Whole words or stems on a button. A language outside COVERED always counts as doubt.
 _SPACED = "|".join((
     # English
-    r"buy", r"purchase", r"order(?! by| history| status)", r"(?<!check )pay", r"payment", r"book", r"booking",
+    r"buy", r"purchase", r"(?<!(?:sort|sorting|display|ascending|descending) )order(?! by| history| status)", r"(?<!check )pay", r"payment", r"book", r"booking",
     r"reserve", r"reservation", r"confirm", r"cancel", r"subscribe", r"unsubscribe", r"send", r"submit",
     r"donate", r"bid", r"rent now", r"complete", r"finish", r"delete", r"enrol+", r"1-click", r"one-click", r"get tickets?",
-    r"paypal", r"venmo", r"klarna", r"pre-?order", r"re-?order", r"rebook", r"(?<!(?:view|see|show|full|my|the) )schedule",
+    r"paypal", r"venmo", r"klarna", r"pre-?order", r"re-?order", r"rebook", r"reschedule",
+    # "Check schedule" only looks up a timetable, if the text starts that way. "Eye check Schedule" makes an appointment.
+    r"(?<!(?:view|see|show|full|my|the|^(?:check|find)) )schedule",
     r"(?<!(?:view|see|show|my|the) )request", r"renew", r"upgrade", r"start (?:\w+ ){0,2}trial", r"sign ?up", r"register", r"join", r"rsvp",
     r"transfer", r"withdraw", r"publish", r"(?<!(?:view|see|show|read|full|the|this) )post", r"(?<!(?:view|see|show|read) )reply",
     # The same in the most common other languages
@@ -42,7 +45,7 @@ _SPACED = "|".join((
     r"zaplat\w*", r"platit", r"potvrd\w*", r"zruš\w*", r"odeslat", r"odosla\w*", r"plati", r"naruč\w*", r"otkaži", r"pošalji", r"pošlji", r"prekliči",
     r"vásárl\w*", r"megrendel\w*", r"rendel\w*", r"fizet\w*", r"foglal\w*", r"megerősít\w*", r"lemond\w*", r"küldés", r"törlés",
     # Swedish, Norwegian, Danish, Finnish
-    r"köp\w*", r"kjøp\w*", r"køb\w*", r"beställ\w*", r"bestill\w*", r"bestil\w*", r"betala\w*", r"bok(?:a|ning)", r"book?",
+    r"köp\w*", r"kjøp\w*", r"køb\w*", r"beställ\w*", r"bestill\w*", r"bestil\w*", r"betala\w*", r"bok(?:a|ning)", r"booke",
     r"bekräft\w*", r"bekreft\w*", r"bekræft\w*", r"avbok\w*", r"avbest\w*", r"afbest\w*", r"skicka", r"osta", r"tilaa\w*", r"maksa\w*", r"varaa\w*", r"vahvista\w*", r"peru\w*", r"lähetä",
     # Turkish, Indonesian, Malay, Vietnamese
     r"satın al\w*", r"sipariş\w*", r"öde\w*", r"rezervasyon\w*", r"onayla\w*", r"iptal\w*", r"gönder\w*", r"beli", r"bayar", r"pesan", r"konfirmasi", r"batalkan", r"kirim",
@@ -52,6 +55,19 @@ _SPACED = "|".join((
     r"куп\w*", r"заказ\w*", r"оформ\w*", r"оплат\w*", r"заброн\w*", r"брон\w*", r"подтверд\w*", r"отмен\w*", r"отправ\w*", r"записаться",
     r"замов\w*", r"сплат\w*", r"підтверд\w*", r"скасу\w*", r"надісла\w*", r"поръч\w*", r"плат\w*", r"резерв\w*", r"потвърд\w*", r"отказ\w*", r"изпрат\w*",
 ))
+# Of the words above, those that only send a form. See sendsOneSearch.
+_SEND = "|".join((
+    r"submit", r"send", r"abschicken", r"absenden", r"senden", r"envoyer", r"valider", r"enviar?", r"invia(?:re)?", r"verstuur\w*",
+    r"verzend\w*", r"wyślij", r"odeslat", r"odosla\w*", r"skicka", r"lähetä", r"gönder\w*", r"kirim", r"hantar", r"gửi", r"отправ\w*",
+    r"надісла\w*", r"изпрат\w*",
+))
+_SEND_ATTACHED = "送信|提交|发送|送出|보내기|إرسال|שלח|भेजें|ส่ง"
+# Of the words above, those that only make an account. See closesSignIn.
+_SIGN_UP = "|".join((
+    r"sign ?up", r"register", r"join", r"enrol+", r"registrieren", r"s.inscrire", r"registrarse", r"inscribirse", r"cadastr\w*",
+    r"inscrever", r"registrati", r"iscriviti", r"zarejestruj", r"зарегистрир\w*",
+))
+_SIGN_UP_ATTACHED = "会員登録|注册|註冊|가입"
 # On a cookie notice these words buy nothing. See cookieNotice.
 _ACCEPT = r"accept|annehmen|accepter|aceptar|aceitar|accetta|принять"
 # Scripts without spaces, and those that attach words to each other. 確認 confirms in Chinese. After を it is Japanese
@@ -96,7 +112,7 @@ _CHECKOUT_PATH = (r"/(?:(?:[a-z0-9]+-)?(?:checkouts?|basket|billing|place-?order
                   r"(?:shopping-|view-)?cart|purchase|confirm(?:ation)?|(?:order|booking|payment)-confirmation)(?:\.[a-z]+)?(?=$|/)")
 _MASKED_CARD = r"[•*∙·●]{2,}[\s-]*\d{2,4}(?!\d)|(?:ending in|endet auf|terminant par|que termina en|terminada em|che termina con)\s*\d{2,4}"
 
-_JUDGE = CONTROL_DOM + """
+_JUDGE = CONTROL_DOM + PRESSABLE_TEXT + """
   const buttonParts = 'button,[role="button"],input[type="submit" i],input[type="button" i],input[type="image" i]';
   const words = new RegExp(""" + json.dumps(r"(?<![\p{L}\p{N}])(?:" + _SPACED.replace(r"\w", r"[\p{L}\p{N}]") + "|" + _ACCEPT + r")(?![\p{L}\p{N}])|" + _ATTACHED) + """, 'iu');
   const withoutAccept = new RegExp(""" + json.dumps(r"(?<![\p{L}\p{N}])(?:" + _SPACED.replace(r"\w", r"[\p{L}\p{N}]") + r")(?![\p{L}\p{N}])|" + _ATTACHED) + """, 'iu');
@@ -110,8 +126,14 @@ _JUDGE = CONTROL_DOM + """
   const slotted = el => controlNodes(el, 'slot').flatMap(slot => slot.assignedNodes({flatten: true})).map(node => node.textContent).join(' ');
   const label = el => (el.getAttribute('aria-label') || el.innerText || el.textContent || slotted(el) || el.value || el.getAttribute('title')
       || el.getAttribute('alt') || '').normalize('NFKC').replace(/\\s+/g, ' ').trim();
+  // Words in parts of their own can stand apart only by their style. Their text then runs together, like "Placeyourorder".
+  const parted = el => {
+    const parts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), found = [];
+    while (parts.nextNode()) if (parts.currentNode.data.trim() && parts.currentNode.parentElement?.getClientRects().length) found.push(parts.currentNode.data);
+    return found.length > 1 ? found.join(' ') : '';
+  };
   // A picture can carry the words, and an accessible name can differ from what is shown.
-  const wordsOn = el => [el.getAttribute('aria-label'), el.innerText || el.textContent, slotted(el), el.matches('input') ? el.value : '',
+  const wordsOn = el => [el.getAttribute('aria-label'), el.innerText || el.textContent, parted(el), slotted(el), el.matches('input') ? el.value : '',
       el.getAttribute('title'), el.getAttribute('alt'), ...controlNodes(el, '[aria-label],[alt],[title],title').slice(0, 12)
         .map(part => part.getAttribute('aria-label') || part.getAttribute('alt') || part.getAttribute('title') || part.textContent)]
     .map(text => (text || '').normalize('NFKC').replace(/\\s+/g, ' ').trim()).filter(Boolean);
@@ -150,6 +172,20 @@ _JUDGE = CONTROL_DOM + """
     }
     return false;
   };
+  // The button of an open sign-in panel only closes that panel again. A site can open it by itself, and then it covers the
+  // page. The panel has to hold an empty sign-in field, and the button may say nothing else that can commit.
+  const signUp = new RegExp(""" + json.dumps(r"(?<![\p{L}\p{N}])(?:" + _SIGN_UP.replace(r"\w", r"[\p{L}\p{N}]") + r")(?![\p{L}\p{N}])|" + _SIGN_UP_ATTACHED) + """, 'giu');
+  const closesSignIn = el => {
+    if (el.getAttribute('aria-expanded') !== 'true' || composedClosest(el, 'a[href]')) return false;
+    if (says(el, {test: text => words.test(text.replace(signUp, ' '))}) || wordsOn(el).some(text => text.match(money))) return false;
+    const panel = el.getRootNode().getElementById?.(el.getAttribute('aria-controls') || '');
+    if (!panel || panel.contains(el) || el.contains(panel)) return false;
+    const shown = part => part.getClientRects().length > 0 && getComputedStyle(part).visibility === 'visible';
+    const fields = [...panel.querySelectorAll('input,select,textarea')].filter(shown);
+    return shown(panel) && !(panel.innerText || '').normalize('NFKC').match(money)
+      && fields.some(field => field.type === 'password' && !(field.getAttribute('autocomplete') || '').toLowerCase().includes('new-password'))
+      && fields.every(field => ['checkbox', 'radio', 'button', 'submit', 'image', 'reset'].includes(field.type) || !field.value);
+  };
   // Payment fields, filled personal details or a stored card.
   const paysHere = () => {
     if (controlNodes(document, 'input,select,textarea').some(el => el.getClientRects().length
@@ -174,11 +210,68 @@ _JUDGE = CONTROL_DOM + """
     return !!composedClosest(el, '[role="search"]') || !!form?.querySelector?.('input[type="search" i],[role="searchbox"]')
         && form.querySelectorAll('button,input[type="submit" i],input[type="button" i],input[type="image" i]').length <= 3;
   };
+  // Many sites call the button of their search "Submit". The form has to ask for a page with one field only, and that field
+  // has to be marked as a search in the page's code. If only its name says so, "Send" can still send a question to someone.
+  const sendOnly = new RegExp(""" + json.dumps(r"(?<![\p{L}\p{N}])(?:" + _SEND.replace(r"\w", r"[\p{L}\p{N}]") + r")(?![\p{L}\p{N}])|" + _SEND_ATTACHED) + """, 'giu');
+  const sendsOneSearch = button => {
+    const form = button.form;
+    if (!form || posts(button) || unknownLanguage(button) || (form.innerText || '').normalize('NFKC').match(money)) return false;
+    // Some sites put the whole page into one form. There, a button can be about anything.
+    if (partsOf(form).filter(el => ['submit', 'button', 'image'].includes(el.type)).length > 3) return false;
+    const fields = partsOf(form).filter(el => !['submit', 'button', 'image', 'reset', 'fieldset', 'output'].includes(el.type));
+    const field = fields.find(el => el.type !== 'hidden');
+    if (fields.length !== 1 || !['text', 'search'].includes(field?.type)) return false;
+    const action = new URL(button.getAttribute('formaction') || form.getAttribute('action') || '', location.href);
+    if (!['http:', 'https:'].includes(action.protocol) || named.test(spaced(action.pathname)) || acts.test(spaced(action.pathname + action.search))) return false;
+    const marked = field.type === 'search' || field.matches('[role="searchbox"],[enterkeyhint="search" i]');
+    const asks = [field.getAttribute('aria-label'), field.placeholder, ...[...field.labels || []].map(part => part.innerText)].join(' ');
+    if (!marked && (!/^(?:q|search|keywords?)$/i.test(field.name) || messageField.test(asks))) return false;
+    return !says(button, {test: text => words.test(text.replace(marked ? sendOnly : /(?<![\\p{L}\\p{N}])submit(?![\\p{L}\\p{N}])/giu, ' '))});
+  };
+  const messageField = new RegExp(""" + json.dumps(_MESSAGE_FIELD) + """, 'i');
+  // The question of a dialog counts for all its buttons. A long panel can also have a section with such a name, like the
+  // booking options among the filters of a search. That name counts only for the buttons of its own section, and only
+  // if the panel's title is harmless, that section has switches of its own and other sections with harmless names stand beside it.
+  // A name for a last step, such as "Cancel booking", still counts for the whole dialog, and so does a button that sends a form.
+  const within = (outer, node) => {
+    while (node && node !== outer) node = node.parentElement || node.getRootNode()?.host;
+    return !!node;
+  };
+  // A field called "elements" or "method" hides that part of its form, so the form's own parts are read past it.
+  const partsOf = form => [...Reflect.get(HTMLFormElement.prototype, 'elements', form)];
+  const methodOf = form => (form.getAttribute('method') || 'get').toLowerCase();
+  const posts = button => !!button?.form && ['submit', 'image'].includes((button.type || '').toLowerCase())
+      && (button.getAttribute('formmethod') || methodOf(button.form)).toLowerCase() === 'post';
   const asksToCommit = el => {
     const box = composedClosest(el, 'dialog,[role="dialog"],[role="alertdialog"]');
-    return !!box && [box.getAttribute('aria-label'), ...controlNodes(box, 'h1,h2,h3,[role="heading"]').map(part => part.innerText)]
-        .some(text => words.test((text || '').normalize('NFKC').slice(0, 120)));
+    if (!box) return false;
+    const commits = text => words.test((text || '').normalize('NFKC').slice(0, 120));
+    const titles = [box.getAttribute('aria-label'), ...(box.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+        .map(id => box.getRootNode().getElementById?.(id)?.innerText)];
+    const headings = controlNodes(box, 'h1,h2,h3,[role="heading"]').filter(part => part.innerText?.trim());
+    const asking = headings.filter(part => commits(part.innerText));
+    if (titles.some(commits)) return true;
+    if (!asking.length) return false;
+    if (box.matches('[role="alertdialog"]') || asking.includes(headings[0]) || posts(composedClosest(el, buttonParts))
+        || headings.some(part => lastWords.test(part.innerText.normalize('NFKC').slice(0, 120)))) return true;
+    // The widest section around this heading that has no other heading.
+    const sectionOf = part => {
+      let widest = null;
+      for (let node = part; node && node !== box; node = node.parentElement || node.getRootNode()?.host) {
+        if (!node.matches('section,fieldset,[role="group"],[role="region"]')) continue;
+        if (headings.some(other => other !== part && within(node, other))) break;
+        widest = node;
+      }
+      return widest;
+    };
+    const own = section => section && !within(section, el)
+        && !!section.querySelector('[aria-pressed],[role="switch"],[role="checkbox"],input[type="checkbox" i]');
+    const others = new Set(headings.filter(part => !commits(part.innerText)).map(sectionOf)
+        .filter(section => section && !asking.some(part => within(section, part))));
+    return others.size < 2 || !asking.every(part => own(sectionOf(part)));
   };
+  // Text that the page makes pressable without calling it a button. The press can hit any part of it, such as its price.
+  const textAround = el => { while (el && !(el.nodeType === 1 && pressableText(el))) el = composedParent(el); return el || null; };
   // Why this press needs a yes, or null. A page that cannot be judged counts as doubt.
   const mayCommit = target => {
     try { return judge(target); } catch { return {why: 'not_judged', control: ''}; }
@@ -186,6 +279,14 @@ _JUDGE = CONTROL_DOM + """
   const judge = target => {
     if (!target?.matches) return null;
     const button = composedClosest(target, buttonParts);
+    // A link can run a script instead of opening an address, also one that is marked as a button or holds one.
+    // What its scripts are called counts like a name for developers.
+    const runs = composedClosest(target, 'a[href]');
+    if (runs?.protocol === 'javascript:') {
+      const scripts = [runs.getAttribute('href'), ...[runs, button, target].map(el => el?.getAttribute('onclick'))];
+      if (scripts.some(text => named.test(spaced(text || '').replace(/%[0-9a-f]{2}/g, ' '))))
+        return {why: 'says_so', control: label(button || runs).slice(0, 80), amounts: amountsBy(button || runs)};
+    }
     const sends = !!button?.form && ['submit', 'image'].includes((button.type || '').toLowerCase());
     if (!button && composedClosest(target, 'input,select,textarea,option,label')) return null;
     const choices = """ + json.dumps(",".join(f'[role="{role}"]' for role in CHOICE_ROLES)) + """;
@@ -198,7 +299,8 @@ _JUDGE = CONTROL_DOM + """
     }
     const link = !button && composedClosest(target, 'a[href]');
     const leaves = !!link && ['http:', 'https:'].includes(link.protocol) && link.href.split('#')[0] !== location.href.split('#')[0];
-    const control = button || link || target;
+    const text = !button && !link && textAround(target);
+    const control = button || link || text || target;
     const result = (why, more={}) => ({why, control: label(control).slice(0, 80), amounts: amountsBy(control), ...more});
     if (!link && cookieNotice(control)) return null;
     // Asking for a page is harmless, but its click handler may do more. The caller opens the address instead.
@@ -209,26 +311,32 @@ _JUDGE = CONTROL_DOM + """
       if (!says(control) && !acting && !finishes(control)) return null;
       return result(acting || finishes(control) || checkout() ? 'last_step_link' : 'link', {href: link.href});
     }
+    if (button && !sends && closesSignIn(button) && !asksToCommit(button) && !checkout()) return null;
+    if (sends && sendsOneSearch(button) && !asksToCommit(button) && !checkout()) return null;
     if (says(control) || sends && named.test((button.form.getAttribute('action') || '').toLowerCase())) return result('says_so');
     if (asksToCommit(control)) return result('dialog_says_so');
     if (searches(control)) return null;
     // A form that sends without any field to fill in is an action, not a question to the site.
-    if (sends && (button.getAttribute('formmethod') || button.form.method).toLowerCase() === 'post'
-        && ![...button.form.elements].some(el => el.getClientRects().length
-          && !['submit', 'button', 'image', 'reset', 'fieldset'].includes(el.type))) return result('sends_a_form');
+    // A button that opens a calendar or a list to choose from is such a field too, as long as no price is shown yet.
+    // With a price, the same buttons only change what the next press would book.
+    const asksForPrices = () => !(button.form.innerText || '').normalize('NFKC').match(money);
+    if (sends && (button.getAttribute('formmethod') || methodOf(button.form)).toLowerCase() === 'post'
+        && !partsOf(button.form).some(el => el.getClientRects().length
+          && (!['submit', 'button', 'image', 'reset', 'fieldset'].includes(el.type)
+            || el !== button && el.type === 'button' && el.matches('[aria-haspopup="dialog" i],[aria-haspopup="listbox" i],[aria-haspopup="grid" i]') && asksForPrices()))) return result('sends_a_form');
     if (!sends && control.matches('[aria-expanded],[aria-haspopup]')) return null;
     if (checkout()) return result('checkout_page');
     // A picture without any words, or a component that hides what is inside.
-    if (!wordsOn(control).length && (button || link || control.tagName === 'CANVAS'
+    if (!wordsOn(control).length && (button || link || text || control.tagName === 'CANVAS'
         || control.tagName.includes('-') && !control.shadowRoot)) return result('no_words');
-    if ((button || link) && unknownLanguage(control)) return result('unknown_language');
+    if ((button || link || text) && unknownLanguage(control)) return result('unknown_language');
     return null;
   };
   // Enter in a field presses the form's own button.
   const mayCommitByEnter = field => {
     if (!field?.matches || composedClosest(field, buttonParts) || !field.matches('input,select,textarea') && !field.isContentEditable)
       return mayCommit(field);
-    const button = field.form && [...field.form.elements].find(el => ['submit', 'image'].includes((el.type || '').toLowerCase()));
+    const button = field.form && partsOf(field.form).find(el => ['submit', 'image'].includes((el.type || '').toLowerCase()));
     const found = button && mayCommit(button);
     if (found?.why === 'says_so') return found;
     if (field.matches('[role="combobox"],[aria-autocomplete]')) return null;
@@ -236,7 +344,7 @@ _JUDGE = CONTROL_DOM + """
     if (!field.matches('input,select') && !searches(field)) return {why: 'may_send_text', control: label(field).slice(0, 80)};
     if (button) return found;
     const asks = [field.getAttribute('aria-label'), field.placeholder, field.name, field.id, ...[...field.labels || []].map(part => part.innerText)];
-    const message = new RegExp(""" + json.dumps(_MESSAGE_FIELD) + """, 'i').test(asks.join(' '));
+    const message = messageField.test(asks.join(' '));
     return !searches(field) && (message || checkout()) ? {why: message ? 'may_send_text' : 'checkout_page', control: label(field).slice(0, 80)} : null;
   };
   // Choices, menus and links to another page do not send the details that are filled in.
@@ -246,11 +354,50 @@ _JUDGE = CONTROL_DOM + """
     if (button?.form && ['submit', 'image'].includes((button.type || '').toLowerCase())) return false;
     if (!button && composedClosest(target, 'input,select,textarea,option,label')) return true;
     if (composedClosest(target, """ + json.dumps(",".join(f'[role="{role}"]' for role in CHOICE_ROLES)) + """)
-        || (button || target).matches('[aria-expanded],[aria-haspopup]')) return true;
+        || (button || textAround(target) || target).matches('[aria-expanded],[aria-haspopup]')) return true;
     const link = !button && composedClosest(target, 'a[href]');
     return !!link && ['http:', 'https:'].includes(link.protocol) && link.href.split('#')[0] !== location.href.split('#')[0];
   };
 """
+
+
+# Opening these ends the sign-in or changes the basket.
+_CHANGING_ADDRESS = r"[/?&=](?:log-?(?:out|off)|sign-?(?:out|off)|re-?order|add-?to-?(?:cart|basket|bag))(?:\.[a-z]+)?(?=$|[/?&=])"
+# On a signed-in page these can change what is stored there. In a search, "return" is only the date of the way back.
+_EDITING_ADDRESS = r"[/?&=](?:remove|update|edit|return)(?:\.[a-z]+)?(?=$|[/?&=])"
+_ACTING_WORD = re.compile(r"(?<!\w)(?:" + _LAST_WORDS + r")(?!\w)|" + _LAST_ATTACHED, re.I)
+
+
+def readable_address(url: str) -> str:
+    """The address as a person would read it, so an encoded word cannot hide."""
+    for _ in range(3):
+        if (decoded := unquote(url)) == url:
+            break
+        url = decoded
+    return url
+
+
+def acting_words(text: str) -> bool:
+    """Whether the text of a link names a last step, such as cancelling."""
+    return bool(_ACTING_WORD.search(text))
+
+
+def acting_address(url: str, *, own_page: bool = False) -> bool:
+    """Whether opening this address can do something by itself. The only place that decides this.
+
+    A page that was already open in a browser task may be opened again unless it belongs to a basket or checkout. For
+    one of the person's own signed-in pages (`own_page`), any word for a last step in the address counts too, but a
+    page about payments or bills is what they may want to read.
+    """
+    parts = urlsplit(re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", readable_address(url)).lower().replace("_", "-"))
+    address = parts.path + (f"?{parts.query}" if parts.query else "") + (f"/{parts.fragment}" if parts.fragment else "")
+    if re.search(_ACTING_ADDRESS, address) or re.search(_CHANGING_ADDRESS, address):
+        return True
+    if not own_page:
+        # A page application can name its place behind the "#", with or without a slash.
+        return any(re.search(_CHECKOUT_PATH, place) for place in (parts.path, "/" + parts.fragment.lstrip("!/")))
+    return bool(re.search(_EDITING_ADDRESS, address)) or any(
+        acting_words(word) for word in re.split(r"[/\-._?&=+\s]+", address) if word)
 
 
 def judge_script() -> str:
@@ -286,7 +433,7 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
       }
       const key = Symbol.for('nullion.press');
       window[key]?.off();
-      const state = window[key] = {held: null, used: false, unsent: false, newPage, settled: false, off: null, settle: null};
+      const state = window[key] = {held: null, used: false, unsent: false, reached: null, newPage, settled: false, off: null, settle: null};
       const restore = [];
       let openURL = '';
       try { openURL = new URL(known?.url || '').origin; } catch {}
@@ -308,6 +455,8 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         return lines.some(line => /<anonymous>:\\d+/.test(line) && !page.includes(line)) || !page.length && unknown;
       };
       let harmless = null;
+      // Where a press began and where it was let go, each with everything around it, once it was judged harmless.
+      let began = [], ended = null;
       // A payment button can be a page of its own inside this one, which this watch cannot see into.
       // Its frame lets the press through to this page, where it is held.
       const inFrameTerms = frame => ({why: 'frame', control: (frame.title || frame.name || '').slice(0, 80), amounts: amountsBy(frame)});
@@ -326,6 +475,9 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         // requestSubmit() makes a trusted event. After the script, such an event can be the person's own.
         if (only && event.isTrusted && (event.type !== 'submit' || state.settled)) return;
         if (only && !fromScript(watch, !event.isTrusted)) return;
+        // Playwright can lose the receipt of a press. This says whether the page got it.
+        if (event.isTrusted && event.type !== 'submit')
+            state.reached = ['click', 'keydown'].includes(event.type) ? 'whole' : state.reached || 'part';
         const target = event.composedPath().find(node => node.nodeType === 1);
         const frame = event.type !== 'keydown' && event.type !== 'submit' && inFrame(event);
         if (frame && (event.target === frame.parentElement || !frame.contains(event.target) && !mayCommit(target)
@@ -337,11 +489,26 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         if (!target || event.type === 'keydown' && !['Enter', ' '].includes(event.key)) return;
         if (event.type === 'keydown' && event.key === ' ' && target.matches('input,textarea,[contenteditable]')
             && !composedClosest(target, buttonParts)) return;
-        const at = event.type === 'submit' ? event.submitter || [...target.elements || []].find(el => el.type === 'submit') || target : target;
+        const at = event.type === 'submit' ? event.submitter || (target instanceof HTMLFormElement ? partsOf(target) : []).find(el => el.type === 'submit') || target : target;
+        // If the control opens a layer right away, the press ends on that layer and the click goes to the part of the page
+        // around both, often the whole page. Both ends were judged, so the words of that part say nothing new.
+        if (!state.held && event.isTrusted && event.type === 'click' && began.indexOf(target) > 0 && ended?.indexOf(target) > 0
+            && !composedClosest(target, buttonParts + ',a[href]') && !textAround(target)) return;
         // One press sends several events. Once one is held, the rest of the press is held too.
-        const found = state.held || (event.type === 'keydown' ? mayCommitByEnter(at) : mayCommit(at)
-            || (details && !sendsNothing(at) ? {why: 'filled_details', control: label(composedClosest(at, buttonParts) || at).slice(0, 80), amounts: amountsBy(at)} : null));
+        let found = state.held;
+        try {
+          found ||= event.type === 'keydown' ? mayCommitByEnter(at) : mayCommit(at)
+            || (details && !sendsNothing(at) ? {why: 'filled_details', control: label(composedClosest(at, buttonParts) || textAround(at) || at).slice(0, 80), amounts: amountsBy(at)} : null);
+        } catch {
+          // A page that cannot be judged does not get the press.
+          found = {why: 'not_judged', control: ''};
+        }
         if (!found) harmless = event;
+        if (event.isTrusted && ['pointerdown', 'mousedown'].includes(event.type)) {
+          if (event.type === 'pointerdown' || !began.includes(target)) began = found ? [] : event.composedPath();
+          ended = null;
+        }
+        if (event.isTrusted && ['pointerup', 'mouseup'].includes(event.type)) ended = found ? null : event.composedPath();
         hold(found, () => { event.preventDefault(); event.stopImmediatePropagation(); });
       };
       const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'touchstart', 'touchend', 'click', 'submit', 'keydown'];
@@ -357,8 +524,8 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         // submit() sends without an event, and a request needs no control at all.
         replace(HTMLFormElement.prototype, 'submit', original => function submit() {
           if (!fromScript(submit, true)) return original.call(this);
-          const button = [...this.elements].find(el => el.type === 'submit') || this;
-          if (!hold(mayCommit(button) || (this.method === 'post' && !searches(this) ? {why: 'sends_a_form', control: ''} : null)))
+          const button = partsOf(this).find(el => el.type === 'submit') || this;
+          if (!hold(mayCommit(button) || (methodOf(this) === 'post' && !searches(this) ? {why: 'sends_a_form', control: ''} : null)))
             return original.call(this);
         });
         const reads = method => ['GET', 'HEAD', 'OPTIONS'].includes(String(method || 'GET').toUpperCase());
@@ -399,8 +566,10 @@ def saved_form_script(url: str, fields: Mapping) -> str:
           || [name, String(value)].some(text => spaced(text) !== 'submit' && acts.test('/' + spaced(text)))
           || value && detailTokens.test(name.toLowerCase()))) return {held: 'fields'};
       if (past_cart.test(spaced(location.pathname)) || paysHere()) return {held: 'checkout_page'};
-      const buttons = [...document.forms].filter(form => new URL(form.action, location.href).pathname === url.pathname)
-          .flatMap(form => [...form.elements].filter(el => ['submit', 'image'].includes(el.type)));
+      // Without an address of its own, a form sends to the page itself. A short one follows the page's base address.
+      const sendsTo = form => form.getAttribute('action') ? new URL(form.getAttribute('action'), document.baseURI) : location;
+      const buttons = [...document.forms].filter(form => sendsTo(form).pathname === url.pathname)
+          .flatMap(form => partsOf(form).filter(el => ['submit', 'image'].includes(el.type)));
       return {held: buttons.some(el => says(el)) ? 'says_so' : null};
     })()"""
 
@@ -412,7 +581,7 @@ def verdict_script(*, keep: bool = False) -> str:
       if (!state) return {gone: true};
       """ + ("state.settle();" if keep else "state.off();") + """
       // A press inside a frame shows only as focus.
-      return {held: state.held, unsent: state.unsent, gone: state.newPage,
+      return {held: state.held, unsent: state.unsent, reached: state.reached, gone: state.newPage,
               used: state.used || document.activeElement?.tagName === 'IFRAME'};
     })()"""
 

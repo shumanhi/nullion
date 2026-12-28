@@ -5,6 +5,7 @@ its next question, so no process needs a restart. A question that is running kee
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -18,6 +19,7 @@ MODEL_ENV_NAMES = (
     "NULLION_MODEL_PROVIDER", "NULLION_MODEL", "NULLION_OPENAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
     "NULLION_OPENAI_BASE_URL", "OPENAI_BASE_URL", "NULLION_REASONING_EFFORT",
 )
+logger = logging.getLogger(__name__)
 _running: ContextVar[tuple[object, object] | None] = ContextVar("nullion_running_model", default=None)
 
 
@@ -174,11 +176,13 @@ class SavedModelWatch:
     def __init__(self):
         self._lock = threading.Lock()
         self._stamp = self._values = self._retry_at = None
+        self._read_again_at = 0.0
         self.seen()
 
     def _read(self):
         from nullion.admin_settings import env_path
-        from nullion.config import _read_env_file
+        from nullion.config import _read_env_lines
+        from nullion.env_secrets import load_secrets
 
         path = env_path()
         try:
@@ -188,7 +192,10 @@ class SavedModelWatch:
         stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         if stamp == self._stamp:
             return stamp, self._values
-        saved = _read_env_file(path)
+        # Not opened is not the same as cleared, so this raises instead of leaving the secrets out.
+        secrets = load_secrets(path)
+        saved = {**secrets, **{name: value for name, value in _read_env_lines(path).items()
+                               if value or name not in secrets}}
         return stamp, {name: saved.get(name, "").strip() for name in MODEL_ENV_NAMES}
 
     def seen(self) -> None:
@@ -207,8 +214,17 @@ class SavedModelWatch:
 
     def changed(self) -> bool:
         """Take over a new choice. True once for each change, and the caller then connects to it."""
+        from nullion.env_secrets import SecretsUnavailable
+
         with self._lock:
-            stamp, values = self._read()
+            if time.monotonic() < self._read_again_at:
+                return False
+            try:
+                stamp, values = self._read()
+            except SecretsUnavailable as exc:
+                self._read_again_at = time.monotonic() + 60
+                logger.error("%s This process keeps its keys and tries again in a minute.", exc)
+                return False
             before, self._stamp, self._values = self._values, stamp, values
             if values is None or before is None or values == before:
                 if self._retry_at is None or time.monotonic() < self._retry_at:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -126,16 +127,106 @@ def browser_read_expression(script):
     return expression
 
 
+# The viewer that shows a PDF has no text of its own. The page that holds it can still read its own address,
+# with the same sign-in, and mostly from what the browser just loaded.
+_SHOWN_PDF = """async () => {
+    if (document.contentType !== 'application/pdf') return null;
+    const response = await fetch(location.href, {cache: 'force-cache', credentials: 'same-origin', redirect: 'error'});
+    const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!response.ok || type !== 'application/pdf') return null;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length > LIMIT) return null;
+    let text = '';
+    for (let at = 0; at < bytes.length; at += 32768) text += String.fromCharCode(...bytes.subarray(at, at + 32768));
+    return {url: location.href, data: btoa(text)};
+}"""
+
+
+async def pdf_document(url, data, limit):
+    """The text of a PDF as a captured page, or None when it has none, such as a scan."""
+    from nullion.tools import _extract_pdf_text
+
+    spans = []
+    try:
+        text, pages, _ = await asyncio.to_thread(_extract_pdf_text, data, limit=limit + 1, page_spans=spans)
+    except Exception as exc:
+        logger.info("PDF extraction failed (%s)", type(exc).__name__)
+        return None
+    return {"url": url, "text": text, "links": [], "pdf_pages": pages, "pdf_page_spans": spans} if text else None
+
+
+async def shown_pdf_document(backend, session, url, limit):
+    """The text of the PDF that is open in this tab, whichever way the page was opened, or None."""
+    from nullion.tools import _WEB_FETCH_MAX_BODY_BYTES
+
+    try:
+        shown = await backend.run_js(session, _SHOWN_PDF.replace("LIMIT", str(_WEB_FETCH_MAX_BODY_BYTES)))
+        if not isinstance(shown, dict) or shown.get("url") != url:
+            return None
+        data = base64.b64decode(shown["data"], validate=True)
+    except Exception as exc:
+        logger.info("A shown PDF could not be read (%s)", type(exc).__name__)
+        return None
+    return await pdf_document(url, data, limit)
+
+
+def results_missing(data):
+    """Whether a results page shows only the engine's own menu, or hardly a word beside it.
+
+    A sentence that says nothing was found is an answer.
+    """
+    text, links = str(data.get("text") or ""), data.get("links") or ()
+    if not links or len(text) >= SEARCH_SHELL_CHARS:
+        return False
+    for label in sorted({str(link.get("text") or "") for link in links}, key=len, reverse=True):
+        text = text.replace(label, " ") if label else text
+    return len("".join(text.split())) < 12
+
+
+async def settled_results(backend, session, seconds):
+    """Wait while an engine hides its stand-in results and loads the real ones, which some do right after loading."""
+    deadline = time.monotonic() + seconds
+    await asyncio.sleep(max(0, min(SEARCH_SETTLE_SECONDS, seconds)))
+    # A script can't run while the next document replaces this one.
+    with suppress(Exception):
+        while await backend.run_js(session, _RESULTS_HIDDEN) is True and time.monotonic() < deadline:
+            await asyncio.sleep(.1)
+
+
+async def filled_capture(backend, session, script, observe_load, seconds):
+    """Read a page that shows only a shell again until its scripts have filled it, within one short wait.
+
+    A shell that stays is returned as it is. A sentence on it, such as an error of the site, is what the page says.
+    """
+    capture = await backend.run_js(session, script)
+    if not (isinstance(capture, dict) and capture.pop("unfilled", False)):
+        return capture
+    deadline = time.monotonic() + min(DOCUMENT_READY_SECONDS, seconds)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(SHELL_LOOK_SECONDS)
+        capture = await backend.run_js(session, script)
+        if not (isinstance(capture, dict) and capture.pop("unfilled", False)):
+            # Its first content can be only a part.
+            await observe_load()
+            capture = await backend.run_js(session, script)
+            break
+    if isinstance(capture, dict):
+        capture.pop("unfilled", None)
+        capture["looked_again"] = True
+    return capture
+
+
 def text_links_script(selector=None, *, capture_text=False, include_links=True, capture_sections=False,
                       ready_selector=None, ready_text=None, listing_candidates=False, capture_metadata=False,
-                      capture_listing_details=False):
+                      capture_listing_details=False, notice_shell=False):
     text_check = f"({VISIBLE_TEXT_PREDICATE})(readyText)" if ready_text else "false"
     return """observedRoot => {
         CAPTURE_TIMES
-        const {selector, captureText, includeLinks, captureSections, readySelector, readyText, listingCandidates, captureMetadata, captureListingDetails} = OPTIONS;
+        const {selector, captureText, includeLinks, captureSections, readySelector, readyText, listingCandidates, captureMetadata, captureListingDetails, noticeShell} = OPTIONS;
         const root = observedRoot == null ? (selector ? document.querySelector(selector) : document.body) : observedRoot;
         if (!root) return {document_title:document.title, links:[], headings:[], link_coverage:{scope_found:false}};
         const captured = {url:location.href};
+        let shell = false;
         const references = document.createElement('div');
         const visible = node => node.getClientRects().length > 0
             && !node.closest('[hidden],[inert],[aria-hidden="true" i]')
@@ -153,6 +244,16 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
                 return {...captured, link_coverage:{scope_found:false}};
             captured.text = root.innerText;
             Object.assign(captured, capturedTimes(root, visible, {page:true}));
+            // A page that its scripts still have to fill can show only a note to wait, or a link to its own main part.
+            const parts = noticeShell && !selector && document.scripts.length && captured.text.length < SHELL_CHARS
+                ? [...root.querySelectorAll('a,button,input:not([type="hidden"]),select,textarea,iframe,h1,h2,h3,h4,h5,h6,[role="heading"]')].filter(visible) : null;
+            const place = url => url.split('#')[0];
+            if (parts?.every(node => node.localName === 'a' && (node.protocol === 'javascript:'
+                    || node.href.includes('#') && place(node.href) === place(location.href)))) {
+                captured.unfilled = true;
+                shell = !parts.reduce((words, node) => words.replace(node.innerText.trim(), ''), captured.text).trim();
+                if (shell) captured.text = '';
+            }
         }
         if (captureMetadata) {
             let chars = 0;
@@ -253,7 +354,7 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
         captured.heading_coverage = {scope_found:true,observed_count:headings.length,returned_count:Math.min(24,headings.length),truncated:headings.length>24};
         if (!includeLinks) return {...captured, reference_markup:references.innerHTML};
         const anchors = [...(root.matches('a[href]') ? [root] : []), ...root.querySelectorAll('a[href]')]
-            .filter(node => visible(node) && ['http:', 'https:'].includes(node.protocol));
+            .filter(node => !shell && visible(node) && ['http:', 'https:'].includes(node.protocol));
         const eligible = new Set(listingCandidates ? anchors.filter(node =>
             (selector || node.closest('main,[role="main"],article,[role="article"]'))
             && !node.hasAttribute('download')
@@ -431,9 +532,10 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
         return {...captured, reference_markup:references.innerHTML,
             primary_heading:primary, auto_detail:autoDetail,
             link_coverage:{scope_found:true, observed_count:anchors.length, returned_count:Math.min(200,anchors.length), truncated:anchors.length>200}};
-    }""".replace('CAPTURE_TIMES', CAPTURE_TIMES).replace('MATCH_RENDERED_TEXT', text_check).replace('OPTIONS', json.dumps(dict(selector=selector, captureText=capture_text, includeLinks=include_links, captureSections=capture_sections,
+    }""".replace('CAPTURE_TIMES', CAPTURE_TIMES).replace('MATCH_RENDERED_TEXT', text_check).replace('SHELL_CHARS', str(SHELL_CHARS)).replace('OPTIONS', json.dumps(dict(selector=selector, captureText=capture_text, includeLinks=include_links, captureSections=capture_sections,
                                            readySelector=ready_selector, readyText=ready_text, listingCandidates=listing_candidates,
-                                           captureMetadata=capture_metadata, captureListingDetails=capture_listing_details)))
+                                           captureMetadata=capture_metadata, captureListingDetails=capture_listing_details,
+                                           noticeShell=notice_shell)))
 
 
 class CapturedListingRow(BaseModel):
@@ -770,6 +872,11 @@ class VirtualItemsRead(BaseModel):
 
 
 MAX_PAGE_TEXT_CHARS = 50_000
+# A page or PDF that is read whole keeps this much, so that its last part can still be found. What the writer sees of it
+# is decided later.
+MAX_WHOLE_TEXT_CHARS = 400_000
+# A check that a search engine shows instead of a result has a few sentences and no link.
+ENGINE_CHECK_CHARS = 1_000
 
 
 class PageRead(BaseModel):
@@ -853,6 +960,17 @@ class PageRead(BaseModel):
 MAX_PAGE_READ_BATCH = 10
 # An engine that says nothing for this long no longer holds up its other searches.
 FIRST_SEARCH_SECONDS = 6.
+SEARCH_SETTLE_SECONDS = 0.3
+# A page with less text than this and nothing to press can still be waiting for its content.
+SHELL_CHARS = 300
+SHELL_LOOK_SECONDS = 0.3
+SEARCH_RELOAD_SECONDS = 4
+# The menu of a results page alone is shorter than this.
+SEARCH_SHELL_CHARS = 200
+_RESULTS_HIDDEN = """() => { const regions = [...document.querySelectorAll('main,[role="main"]')];
+    return regions.length > 0 && regions.every(node => getComputedStyle(node).display !== 'contents'
+        && !node.getClientRects().length)
+        || !regions.length && (document.body?.innerText || '').trim().length < SHELL_CHARS; }""".replace("SHELL_CHARS", str(SEARCH_SHELL_CHARS))
 PAGE_READ_TOOLS = {"items": "browser_extract_items", "detail": "browser_extract_detail", "text": "browser_extract_text"}
 
 
@@ -1296,6 +1414,11 @@ def opened_page_url(url, *, results):
     )
 
 
+def _text_room(request):
+    """How much text this read keeps. A narrower read that was asked for stays narrow."""
+    return MAX_WHOLE_TEXT_CHARS if request.max_text_chars == MAX_PAGE_TEXT_CHARS else request.max_text_chars
+
+
 def _page_read_batch_for_invocation(invocation):
     batch = PageReadBatch.model_validate(invocation.arguments)
     context = invocation.flow_context or {}
@@ -1397,10 +1520,9 @@ def reusable_text_pages(owner, invocation, receipts):
             except ValidationError:
                 continue
             if captured.get("status") != "completed":
-                # A larger text window cannot help an empty public read. Keep
+                # A larger text window cannot help an empty read. Keep
                 # the failure receipt, never a document or a verified source.
-                if (context.get("_public_research_page_read") is True
-                        and captured.get("status") == "failed" and captured.get("failure_reason") == "source_empty"
+                if (captured.get("status") == "failed" and captured.get("failure_reason") == "source_empty"
                         and identity == (captured["page_url"], None)):
                     for index, request in enumerate(batch.pages):
                         if index not in pages and request.url == identity[0] and not request.selector:
@@ -1428,12 +1550,12 @@ def reusable_text_pages(owner, invocation, receipts):
                          and (request.url, request.selector) not in direct)
                 if (index in pages or not (moved or request.url == captured.get("requested_url"))
                         or request.selector != document.get("selector")
-                        or min(length, request.max_text_chars) > len(text)):
+                        or min(length, _text_room(request)) > len(text)):
                     continue
                 original = {"invocation_id": receipt.invocation_id, "page_index": page_index,
                             "document_index": doc_index}
                 pages[index] = {**deepcopy(captured), "reused_from": original, "shared_capture": True}
-                windows[capture_id].append((request.max_text_chars, index, document))
+                windows[capture_id].append((_text_room(request), index, document))
         # Recompute ownership within each source receipt. The widest window
         # may be a redirected alias, even when the original page is absent.
         for group in windows.values():
@@ -1486,6 +1608,8 @@ async def _try_learned_layout(backend, session, request, url, policy, allow_priv
 # Text-only tabs on several sites. Each one is a separate leased browser tab.
 MAX_PUBLIC_PAGE_PARALLELISM = 5
 MAX_PAGES_PER_SITE = 2
+# A search engine sees every link of its own that opens, whatever site it leads to.
+MAX_LINKS_PER_ENGINE = 3
 # Once one listing covers the question, other sources get this long to add to it.
 COVERED_BATCH_GRACE_SECONDS = 3
 
@@ -1524,7 +1648,8 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
         _browser_failure_output, _browser_extract_items_script, _browser_extract_detail_script,
     )
     from nullion.search_coverage import source_authentication_redirect
-    from .browser_config import configured_search_term
+    from nullion.evidence_alignment import same_publisher
+    from .browser_config import carried_result_url, configured_search_term, search_link_engine
 
     completed_reads = set()
     verified_link_sources = []
@@ -1550,6 +1675,7 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
     coverage_need = flow_context.get('_listing_coverage_need') if batch.independent_pages else None
     covered_at = None
     refusing_engines = set()
+    link_slots = defaultdict(lambda: asyncio.Semaphore(MAX_LINKS_PER_ENGINE))
 
     def engine_of(page):
         """The engine of a result page. Its links lead to other sites, so they do not count."""
@@ -1568,6 +1694,11 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                     "failure_reason": "source_authentication_required"}
 
         async with (nullcontext() if use_public_dispatch else semaphore), AsyncExitStack() as stack:
+            if request.url and search_link_engine(request.url) in refusing_engines:
+                # It just showed a check behind another link. The next engine finds other sources instead.
+                return {"status": "failed", "requested_url": request.url, "read_kind": request.read_kind,
+                        "error": "Not opened. This search engine just asked for a check.", "failure_reason": "search_check",
+                        "failure_scope": "invocation"}
             if engine_of(request) in refusing_engines:
                 # It just answered HTTP 429, so another search can only prolong the refusal.
                 return {"status": "failed", "requested_url": request.url, "read_kind": request.read_kind,
@@ -1583,6 +1714,9 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                     if wait is not None:
                         # Preserve time for capture even if an asset stalls.
                         await wait(session, min(DOCUMENT_READY_SECONDS, (batch_deadline - time.monotonic()) / 2))
+                        if engine_of(request):
+                            await settled_results(backend, session, min(SEARCH_RELOAD_SECONDS, (batch_deadline - time.monotonic()) / 2))
+                            await wait(session, min(DOCUMENT_READY_SECONDS, (batch_deadline - time.monotonic()) / 2))
 
             async def navigate(url):
                 navigation_started = time.monotonic()
@@ -1812,8 +1946,8 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                                 and isinstance(body := event_page.get("text"), str) and body.strip()):
                             data["article_document"] = {
                                 **evidence, "url": current_url, "document_title": event_page.get("document_title"),
-                                "text": body[:request.max_text_chars], "text_length": len(body),
-                                "truncated": len(body) > request.max_text_chars, "atomic_text_capture": True,
+                                "text": body[:_text_room(request)], "text_length": len(body),
+                                "truncated": len(body) > _text_room(request), "atomic_text_capture": True,
                             }
                         if not linked and (events := evidence.get("structured_event_records")):
                             destinations = {row["url"] for row in events}
@@ -1835,8 +1969,8 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                             and isinstance(body := document.get("text"), str) and body.strip()):
                         data["page_document"] = {
                             **(data.get("event_document") or {}), "url": current_url,
-                            "document_title": document.get("document_title"), "text": body[:request.max_text_chars],
-                            "text_length": len(body), "truncated": len(body) > request.max_text_chars,
+                            "document_title": document.get("document_title"), "text": body[:_text_room(request)],
+                            "text_length": len(body), "truncated": len(body) > _text_room(request),
                             "atomic_text_capture": True,
                         }
                 elif request.detail_schema is not None:
@@ -1910,6 +2044,8 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                         capture_sections=True,
                         capture_metadata=flow_context.get("_public_research_page_read") is True and not request.selector,
                         capture_listing_details=extract_listing is not None,
+                        notice_shell=not (request.ready_selector or request.ready_text or engine_of(request)
+                                          or search_link_engine(request.url or "")),
                         ready_selector=request.ready_selector if guarded else None,
                         ready_text=request.ready_text if guarded else None,
                         listing_candidates=listing_attempted or candidate_capture
@@ -1918,9 +2054,20 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                     links = None
                     if (owns_tab and pdf and flow_context.get('_public_research_page_read') is True
                             and not (request.selector or request.ready_selector or request.ready_text)):
-                        links = await pdf(session, current_url, request.max_text_chars)
+                        links = await pdf(session, current_url, _text_room(request))
                     if links is None:
-                        links = await backend.run_js(session, capture_script)
+                        links = await filled_capture(
+                            backend, session, capture_script, observe_load, (batch_deadline - time.monotonic()) / 2)
+                        if isinstance(links, dict) and links.pop("looked_again", False):
+                            # The scripts can have led to another page of the site by now.
+                            current_url = await _read_browser_location(backend, session)
+                            policy.check_url(current_url, allow_private_host=allow_private)
+                            if source_authentication_redirect(request.url, current_url):
+                                return auth_failure()
+                        if (isinstance(links, dict) and not str(links.get("text") or "").strip()
+                                and not (request.selector or request.ready_selector or request.ready_text)):
+                            links = await shown_pdf_document(
+                                backend, session, current_url, _text_room(request)) or links
                     atomic_text = isinstance(links, dict) and isinstance(links.get("text"), str)
                     if guarded and (not atomic_text or links.get("readiness_matched") is not True
                                     or links.get("url") != current_url):
@@ -1933,8 +2080,9 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                     else:
                         text = ("" if isinstance(links, dict) and (links.get("link_coverage") or {}).get("scope_found") is False
                             else await backend.extract_text(session, request.selector))
-                    data = {"selector": request.selector, "text": text[:request.max_text_chars], "text_length": len(text),
-                        "truncated": len(text) > request.max_text_chars,
+                    room = _text_room(request)
+                    data = {"selector": request.selector, "text": text[:room], "text_length": len(text),
+                        "truncated": len(text) > room,
                         **({"atomic_text_capture": True, "captured_at": time.time()}
                            if atomic_text and links.get("url") else {})}
                     if (data["truncated"] and request.research_query and atomic_text
@@ -1943,7 +2091,7 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                         from .browser_research import captured_text_window
 
                         data.update(await asyncio.to_thread(
-                            captured_text_window, text, request.max_text_chars, request.research_query))
+                            captured_text_window, text, room, request.research_query))
                     if isinstance(links, dict):
                         references = links.get("reference_markup") if links.pop("has_tables", False) else None
                         parse_page_references(links)
@@ -2007,16 +2155,33 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                 if request.read_kind == "text":
                     from nullion.source_context_projection import empty_atomic_text_capture
 
+                    if engine_of(request) and isinstance(data.get("links"), list):
+                        # A link that carries its target opens it without another visit to the engine.
+                        data["links"] = [{**link, "url": target} for link in data["links"]
+                                         if (target := carried_result_url(link["url"]))]
+                    if (engine_of(request) and getattr(backend, "http_status", lambda _: None)(session) == 202
+                            and all(same_publisher(request.url, link["url"]) for link in data.get("links") or ())):
+                        # The engine took the search without any result, as with a check of its own.
+                        return {"status": "failed", "failure_scope": "source", "requested_url": request.url, "page_url": current_url,
+                            "read_kind": "text", "failure_reason": "source_error", "status_code": 202}
+
                     scope_missing = (data.get("link_coverage") or {}).get("scope_found") is False
-                    empty_research_page = (
-                        flow_context.get("_public_research_page_read") is True and request.url
+                    empty_page = (
+                        request.url
                         and not (request.selector or request.ready_selector or request.ready_text)
                         and empty_atomic_text_capture(data)
                     )
-                    if (scope_missing or empty_research_page
+                    if (scope_missing or empty_page
                             or (data.get("detail_extraction") and not str(data.get("text") or "").strip())):
                         return {"status": "failed", "failure_scope": "invocation", "requested_url": request.url, "page_url": current_url,
                             "read_kind": "text", "failure_reason": "source_scope_missing" if scope_missing else "source_empty"}
+                    # An engine's link to a result that stays on the engine shows a check of its own. That is no source.
+                    # Neither is a results page without its results, so the next engine is asked.
+                    if (request.url and data.get("url") == request.url and not data.get("links")
+                            and len(str(data.get("text") or "")) < ENGINE_CHECK_CHARS and search_link_engine(request.url)
+                            or engine_of(request) and results_missing(data)):
+                        return {"status": "failed", "failure_scope": "invocation", "requested_url": request.url, "page_url": current_url,
+                            "read_kind": "text", "failure_reason": "search_check"}
                 observed_url = data.get("url") or await backend.run_js(session, "() => location.href")
                 policy.check_url(observed_url,
                     allow_private_host=allow_private)
@@ -2099,7 +2264,9 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                             forget_session(session)
     async def read_page(index, page):
         result = await read(index, page)
-        if result.get("status_code") == 429 and (engine := engine_of(page)):
+        if result.get("status_code") in {202, 429} and (engine := engine_of(page)):
+            refusing_engines.add(engine)
+        if result.get("failure_reason") == "search_check" and (engine := search_link_engine(page.url)):
             refusing_engines.add(engine)
         return result
 
@@ -2126,7 +2293,9 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
             with suppress(TimeoutError):
                 await asyncio.wait_for(answered.wait(), FIRST_SEARCH_SECONDS)
         try:
-            async with site_slots[page_sites[index]] if page_sites else nullcontext():
+            engine = search_link_engine(page.url) if page.url else None
+            async with (site_slots[page_sites[index]] if page_sites else nullcontext(),
+                        link_slots[engine] if engine else nullcontext()):
                 return await (read_leased if use_public_dispatch else read_page)(index, page)
         finally:
             if first == index and answered is not None:

@@ -100,6 +100,7 @@ def test_due_reminder_unknown_ack_does_not_fallback_or_rollback_claim(tmp_path, 
     from nullion import reminder_delivery
     from nullion.config import NullionSettings, TelegramSettings
     from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.saved_history import saved_events
     from nullion.telegram_entrypoint import _send_operator_telegram_delivery
     from nullion.users import MessagingDeliveryTarget
     runtime, _ = prepared(tmp_path, monkeypatch)
@@ -121,7 +122,7 @@ def test_due_reminder_unknown_ack_does_not_fallback_or_rollback_claim(tmp_path, 
     assert run(restarted, now+timedelta(minutes=1)) == 0
     assert len(wire.texts) == 1 and fallback == ([] if fanout else ['77'])
     assert not restarted.store.get_scheduled_task(task.task_id).enabled
-    events = [e for e in restarted.store.events if e.event_type == 'reminder.delivery.unknown']
+    events = saved_events(restarted.store, 'reminder.delivery.unknown')
     assert len(events) == 1 and events[0].payload['task_id'] == task.task_id
 
 

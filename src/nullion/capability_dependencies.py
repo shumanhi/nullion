@@ -144,16 +144,6 @@ def dependency_for_package(package: str) -> CapabilityDependency | None:
     return None
 
 
-def dependency_for_enabled_capability(capability: str) -> CapabilityDependency | None:
-    normalized = str(capability or "").strip()
-    if not normalized:
-        return None
-    for dependency in _DEPENDENCY_CATALOG:
-        if normalized in dependency.enables:
-            return dependency
-    return None
-
-
 def capability_dependency_status(dependency: CapabilityDependency) -> CapabilityDependencyStatus:
     version: str | None = None
     try:

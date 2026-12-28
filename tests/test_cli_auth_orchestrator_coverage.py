@@ -184,7 +184,8 @@ def test_auth_api_key_save_reauth_and_cli_token_helpers(tmp_path, monkeypatch, c
     saved = auth.load_stored_credentials()
     assert path == auth.CREDENTIALS_PATH.with_name("runtime.db")
     assert saved["keys"]["codex"] == "access"
-    assert saved["models"]["codex"] == "old"
+    assert saved["models"] == {"openai": "old", "codex": "gpt-5.5"}
+    assert saved["provider"] == "openai"
 
     token_path = tmp_path / "token.txt"
     auth._cli_impl(["--write-codex-access-token", str(token_path)])

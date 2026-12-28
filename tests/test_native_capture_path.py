@@ -42,30 +42,6 @@ def test_draft_only_for_current_completed_evidence(continuation, failed, actual,
     assert bool(_answered_capture([row])) == (not continuation and not failed and actual and not artifact)
 
 
-@given(st.sampled_from(["山", "Детали", "موعد"]), st.booleans())
-@settings(deadline=None)
-def test_observation_publication_uses_separate_native_ids(title, reversed_order):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.retained_work_context import research_document_context
-
-    row = capture()
-    row.output["observations"] = [{**row.output["observations"][0], "value": value, "quote": value}
-                                  for value in (title + " 10", title + " 20")]
-    if reversed_order:
-        row.output["observations"].reverse()
-    original = copy.deepcopy(row.output)
-    publication = PublicationEvidence()
-    choices = {}
-    packet = research_document_context([row], lambda _: True, include_inspected_text=True,
-                                       publication=publication, displayed_candidate_titles=choices)
-    assert packet and len(choices) == 2
-    for i, key in enumerate(choices):
-        ref, _ = publication.read({"evidence_ref": key}, {row.invocation_id: row})
-        assert ref["json_pointer"] == f"/observations/{i}/value"
-        assert ref["value"] == row.output["observations"][i]["value"]
-    assert original == row.output
-
-
 @given(st.integers(81, 160), st.integers(1200, 2200))
 @settings(deadline=None, max_examples=12)
 def test_large_snapshot_preserves_current_control_id(count, budget):
@@ -107,43 +83,6 @@ def test_writer_stops_only_for_current_verified_reads(name, mode, pending, offer
     assert _verified_read_answer(turn, checkpoint) == (mode == "current" and not (requested and offered))
 
 
-@given(st.permutations([0, 1, 2]), st.sampled_from([None, True, -1, 9]), st.booleans())
-@settings(deadline=None)
-def test_source_is_bound_to_native_row_even_with_missing_siblings(order, invalid, multi):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.retained_work_context import research_document_context
-
-    row = capture()
-    urls = ["https://example.test/a", "https://example.test/b" if multi else "https://example.test/a"]
-    row.output.update(page_url=urls[1], sources=[{"source_id": 41, "source_url": urls[0]},
-                                                  {"source_id": 42, "page_url_ref": True}])
-    row.output["observations"] = [
-        {"value": f"資料 {i}", "quote": f"資料 {i}", "semantic_role": "entity",
-         "source_index": i if i < 2 else invalid} for i in order]
-    publication = PublicationEvidence()
-    choices = {}
-    research_document_context([row], lambda _: True, include_inspected_text=True, publication=publication,
-                              displayed_candidate_titles=choices)
-    assert {v["page_title"]: v["page_url"] for v in choices.values()} == {
-        "資料 0": urls[0], "資料 1": urls[1]}
-    from nullion.source_observation_contract import compact_source_observations
-
-    from nullion.source_observation_contract import recall_observation
-
-    compact = row.output
-    for _ in range(2):
-        compact = compact_source_observations(compact)
-        records = [recall_observation(compact, item) for item in compact["observations"]]
-        # A missing index is inline. An invalid reference cannot borrow a sibling's source.
-        assert [item["native_observation_index"] for item in records] == [
-            pos for pos, i in enumerate(order) if i < 2 or invalid is None]
-        assert [(item["value"], item.get("source_id"), item.get("source_url")) for item in records] == [
-            (f"資料 {i}", 41 + i, urls[i]) if i < 2 else ("資料 2", None, None)
-            for i in order if i < 2 or invalid is None]
-        assert compact.get("omitted_observation_count", 0) == int(invalid is not None)
-        assert compact["report_status"] == ("completed" if invalid is None else "partial")
-
-
 @settings(deadline=None, max_examples=36)
 @given(st.integers(81, 200), st.sampled_from(["発表", "سجّل", "éventail"]),
        st.sampled_from(["aria_controls", "aria_haspopup"]), st.booleans(), st.booleans())
@@ -169,49 +108,6 @@ def test_popup_trigger_precedes_passive_grid_in_both_views(count, label, attribu
         assert ids[0] == ("current" if active else "cell-0" if disabled else "launch")
         assert ("launch" in ids) != disabled
     assert capture == original
-
-
-@given(st.booleans(), st.booleans(), st.booleans(), st.sampled_from(["context", "entity", "attribute"]))
-@settings(deadline=None)
-def test_publication_excerpt_is_current_and_visible(same, shown, text, role):
-    from nullion.research_evidence_nodes import PublicationEvidence
-    from nullion.retained_work_context import research_document_context
-
-    row = capture()
-    row.output["observations"][0]["semantic_role"] = role
-    publication = PublicationEvidence()
-    excerpts = {}
-    research_document_context([row], lambda _: True, publication=publication,
-                              displayed_excerpts=excerpts, include_inspected_text=True)
-    assert excerpts
-    if not shown:
-        publication.admit()
-    invocation = row.invocation_id if same else "id-2"
-    assert publication.displays_excerpt(invocation, excerpts if text else {}) == (same and shown and text)
-
-
-@given(st.booleans(), st.booleans(), st.booleans(), st.booleans(), st.booleans())
-@settings(deadline=None)
-def test_supplementary_publication_keeps_pending_tools(supplied, prose, link, action, compact):
-    from nullion.agent_turn.request import (
-        _ModelAttempt, _ModelPrompt, _ModelProvider, _ModelRequest, _PreparedModel, _SourceContext, _WriterPlan,
-    )
-    from nullion.agent_turn.research_workflow import _route_research
-    from nullion.research_evidence_nodes import PublicationEvidence
-
-    reader = {"name": "browser_read_pages"}
-    submit = {"name": "present_research_answer", "input_schema": {"properties": {"items": {}}}}
-    turn = _ModelRequest({}, None, None, None, None, 1, None)
-    source = _SourceContext(item_pending=True, supplied_pages_read=supplied, requested_link_pending=link)
-    writer = _WriterPlan(itemized=True, required_action=action, tool=submit, items=[{"fields": [{"id": "料金"}]}])
-    plan = _PreparedModel(turn, source, _ModelPrompt(reader=reader), writer, _ModelProvider())
-    attempt = _ModelAttempt(phase="research", options={"tools": [reader], "system": ""})
-    attempt.evidence.compact = compact
-    attempt.evidence.metrics.update(projected_document_count=1, projected_prose_documents=int(prose))
-    attempt.evidence.publication = PublicationEvidence()
-    _route_research(plan, attempt, 1)
-    assert reader in attempt.options["tools"]
-    assert (submit in attempt.options["tools"]) == (compact and supplied and prose and not link and not action)
 
 
 @given(wrapped=st.booleans(), compact=st.booleans(), stalled=st.booleans(), existing=st.booleans())

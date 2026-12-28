@@ -39,7 +39,7 @@ def test_verified_report_publication_requires_all_attachments(tmp_path, monkeypa
     assert publication.outbox.get("missing-attachment") is None
 
 
-@pytest.mark.parametrize("mode", ["unchanged", "changed", "routed_elsewhere", "committed_before_restart", "json"])
+@pytest.mark.parametrize("mode", ["unchanged", "changed", "routed_elsewhere", "committed_before_restart", "json", "lookup_fails"])
 def test_locked_web_history_recovers_the_original_scheduled_report_after_restart(tmp_path, monkeypatch, mode):
     from anyio import fail_after
     from cron_scheduler_helpers import finish_scheduler
@@ -180,6 +180,16 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
         monkeypatch.setattr(chat_store, "_store", None)
         web_app._WEB_ARTIFACTS.clear()
         restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
+        if mode == "lookup_fails":
+            # The report is out, but the saved records can't be read twice. It is settled later, and not sent again.
+            failures, lookup = ["locked", "malformed"], web_cron_publication.is_saved
+
+            def is_saved(*args, **kwargs):
+                if failures:
+                    raise sqlite3.DatabaseError(f"database is {failures.pop()}")
+                return lookup(*args, **kwargs)
+
+            monkeypatch.setattr(web_cron_publication, "is_saved", is_saved)
         with TestClient(app_for(restarted)) as client, client.websocket_connect("/ws/chat") as wire:
             blocker.rollback()
             chat_store.get_chat_store().save_message(conversation, "user", "Dopo")
@@ -195,7 +205,7 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
             visible = rows(client)
             assert [m["text"] for m in visible if m["role"] == "user"] == ["Prima", "Dopo"]
             published = [m for m in visible if m["role"] == "bot"]
-            if mode in {"unchanged", "committed_before_restart", "json"}:
+            if mode in {"unchanged", "committed_before_restart", "json", "lookup_fails"}:
                 message, = published
                 attachment, = message["artifacts"]
                 assert attachment["name"] == report.name
@@ -271,7 +281,7 @@ def test_locked_web_history_recovers_the_original_scheduled_report_after_restart
             with sqlite3.connect(sidecar) as conn:
                 terminal, = conn.execute("SELECT payload FROM delivery_outbox").fetchone()
             assert json.loads(terminal)["status"] == (
-                "published" if mode in {"unchanged", "committed_before_restart", "json"} else "failed_terminal"
+                "published" if mode in {"unchanged", "committed_before_restart", "json", "lookup_fails"} else "failed_terminal"
             )
             if mode == "committed_before_restart":
                 assert len(post_publication_locks) == 1

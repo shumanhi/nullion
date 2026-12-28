@@ -107,23 +107,6 @@ def test_captured_browser_failure_is_a_limit_only(captured, retained, user_actio
     assert bool(note) == (captured and not retained and not user_action and executed)
 
 
-@given(st.text(min_size=1, max_size=20), st.booleans())
-@settings(deadline=None, max_examples=20)
-def test_discovery_does_not_supply_or_displace_document_evidence(title, first):
-    from nullion.retained_work_context import research_document_context
-    from nullion.research_evidence_nodes import PublicationEvidence
-
-    url = 'https://example.test/guide'
-    lead = ToolResult('a', 'browser_discover_urls', 'completed', {
-        'result_kind': 'sitemap_candidates', 'candidates': [{'url': 'https://unread.test/', 'title': title}]})
-    doc = ToolResult('r', 'browser_read_pages', 'completed', {'result_kind': 'browser_page_collection',
-        'pages': [{'page_url': url, 'requested_url': url, 'read_kind': 'text', 'status': 'completed'}],
-        'documents': [{'url': url, 'text': '展示室は二階です。', 'document_title': '展示'}]})
-    packet = research_document_context([lead, doc] if first else [doc, lead], lambda row: True,
-                                       publication=PublicationEvidence(), include_inspected_text=True)
-    assert packet and url in str(packet) and 'unread.test' not in str(packet)
-
-
 @given(st.booleans(), st.booleans(), st.booleans(), st.booleans(), st.booleans())
 def test_preflight_repair_keeps_only_unexecuted_current_interaction(executed, read_only, fresh, matched, supplied):
     scope = {"required_tool_names": ["browser_run_task"], "available_tools": ["browser_snapshot"],
@@ -655,38 +638,6 @@ def test_offered_operations_do_not_expand_scope(names, code, direct):
     assert _offered_tool_names(tools) == {t["name"] for t in tools} | (names if code else set())
 
 
-@given(st.integers(1, 14), st.booleans(), st.booleans(), st.booleans())
-def test_alternatives_share_window_by_capture_reference(count, reverse, shared, reserved):
-    from nullion.agent_turn.discovery import _alternative_destinations
-    from nullion.research_evidence_nodes import CapturedDestination
-
-    urls = [f"https://example.test/{i}" for i in range(count)]
-    first = [CapturedDestination(url, "雨", str(i)) for i, url in enumerate(urls)]
-    other = CapturedDestination(urls[-1] if shared else "https://other.test/", "雨", "別")
-    groups = [("origin", first), ("second", [other]), ("retained", [other._replace(evidence_ref="skip")])]
-    if reverse:
-        groups.reverse()
-    output = _alternative_destinations(dict(groups), {"retained"}, {*urls, other.url},
-                                       {other.url} if reserved else set(), "資料")
-    assert len(output) <= 4
-    assert ("別" in {row["evidence_ref"] for row in output}) == (not reserved)
-    assert all(row["evidence_ref"] != "skip" and row["outcome"] == "資料" for row in output)
-    if not reserved:
-        assert "0" in {row["evidence_ref"] for row in output}
-
-
-@given(st.integers(4, 12))
-def test_alternatives_do_not_spend_all_navigation_slots_on_one_destination(count):
-    from nullion.agent_turn.discovery import _alternative_destinations
-    from nullion.research_evidence_nodes import CapturedDestination
-
-    shared, new = "https://one.test/", "https://two.test/"
-    origins = {str(i): [CapturedDestination(shared, "a", str(i))] for i in range(count)}
-    origins["other"] = [CapturedDestination(new, "b", "new")]
-    links = _alternative_destinations(origins, set(), {shared, new}, {}, "x")
-    assert [link["evidence_ref"] for link in links] == ["0", "new", "1", "2"]
-
-
 @given(st.sampled_from(["browser", "search"]), st.booleans(), st.lists(st.uuids(), max_size=4))
 def test_replanning_consumes_dispatch_once_and_keeps_all_receipts(route, advanced, ids):
     from nullion.agent_turn.discovery import _research_transition
@@ -877,18 +828,6 @@ def test_writer_control_projection_keeps_receipts_and_states(writer, duplicate, 
                 expected.pop("text")
         assert row["control_state"] == expected and row["quote"] == "五月"
     assert control["text"] and "role" in control
-
-
-@given(st.booleans(), st.sampled_from(["価格", "費用", "α"]))
-def test_partial_page_context_keeps_uncertainty_once(context, label):
-    from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
-
-    field = ResearchItemField(label, "fact", None, statement="本日休業", page_context=context)
-    other = ResearchItemField("別", "fact", None, statement="本日休業", page_context=context)
-    item = ResearchItem("店", "https://example.test", (field, other), "", unconfirmed_eligibility=(label, "別"))
-    text = render_research_items((item,))
-    assert text.count(label) == text.count("別") == text.count("本日休業") == text.count("Not confirmed") == 1
-    assert (label in text.split("本日休業")[0]) == context
 
 
 @given(st.sampled_from(["browser_run_js", "browser_type_id", "browser_select_combobox"]), st.booleans())

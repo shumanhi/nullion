@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 
+from nullion.chat_row_encryption import read_chat_rows
 from nullion.crons import _CRON_COLLECTION, _CRON_DELETED_MARKER, _CRON_TABLE, _normalized_cron_creator
 from nullion.runtime_persistence import runtime_store_file_lock
 from nullion.sqlite_connections import sqlite_connection
@@ -24,36 +25,37 @@ def _timestamp(value: object) -> datetime | None:
     return stamp.astimezone(UTC) if stamp.tzinfo else None
 
 
-def _created_cron_receipts(connection) -> dict[str, set[str]]:
+def _created_cron_receipts(connection, path: Path) -> dict[str, set[str]]:
     rows = connection.execute("""
-        SELECT json_extract(tool.value, '$.invocation_id'),
-               json_extract(tool.value, '$.output.id')
-        FROM conversation_events AS event, json_each(event.payload, '$.tool_results') AS tool
-        WHERE event.collection = 'conversation_events'
-          AND json_extract(event.payload, '$.event_type') = 'conversation.chat_turn'
-          AND tool.type = 'object'
-          AND json_extract(tool.value, '$.tool_name') = 'create_cron'
-          AND json_extract(tool.value, '$.status') = 'completed'
-          AND json_extract(tool.value, '$.output.action_receipt.action') = 'created'
-          AND json_extract(tool.value, '$.output.action_receipt.object_type') = 'cron'
-          AND json_extract(tool.value, '$.output.id') =
-              json_extract(tool.value, '$.output.action_receipt.object_id')
+        SELECT payload FROM conversation_events
+        WHERE collection = 'conversation_events'
+          AND json_extract(payload, '$.event_type') = 'conversation.chat_turn'
     """)
     receipts = defaultdict(set)
-    for invocation_id, job_id in rows:
-        if isinstance(invocation_id, str) and invocation_id and isinstance(job_id, str) and job_id:
-            receipts[invocation_id].add(job_id)
+    for event in read_chat_rows(path, (payload for payload, in rows)):
+        results = event.get("tool_results")
+        for tool in results if isinstance(results, list) else ():
+            if not isinstance(tool, dict) or tool.get("tool_name") != "create_cron" or tool.get("status") != "completed":
+                continue
+            output = tool.get("output")
+            receipt = output.get("action_receipt") if isinstance(output, dict) else None
+            if not isinstance(receipt, dict) or receipt.get("action") != "created" or receipt.get("object_type") != "cron":
+                continue
+            invocation_id, job_id = tool.get("invocation_id"), output.get("id")
+            if (isinstance(invocation_id, str) and invocation_id and isinstance(job_id, str) and job_id
+                    and job_id == receipt.get("object_id")):
+                receipts[invocation_id].add(job_id)
     return receipts
 
 
-def _creator_candidates(connection, jobs: dict[str, datetime], users_path: Path) -> dict[str, str]:
+def _creator_candidates(connection, path: Path, jobs: dict[str, datetime], users_path: Path) -> dict[str, str]:
     evidence_tables = connection.execute("""
         SELECT count(*) FROM sqlite_master
         WHERE type = 'table' AND name IN ('conversation_events', 'runtime_events')
     """).fetchone()[0]
     if evidence_tables != 2:
         return {}
-    receipts = _created_cron_receipts(connection)
+    receipts = _created_cron_receipts(connection, path)
     if not receipts:
         return {}
     rows = connection.execute("""
@@ -114,7 +116,7 @@ def recover_cron_creators(
         missing = {job_id: stamp for job_id, job in jobs.items()
                    if not _normalized_cron_creator(job.get("creator_user_id")) and job.get("id") == job_id
                    and (stamp := _timestamp(job.get("created_at"))) is not None}
-        recovered = _creator_candidates(connection, missing, registry_path) if missing else {}
+        recovered = _creator_candidates(connection, target, missing, registry_path) if missing else {}
         if apply:
             now = datetime.now(UTC).isoformat()
             for job_id, creator in recovered.items():

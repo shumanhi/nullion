@@ -93,19 +93,6 @@ def test_code_mode_recovery_requires_matching_public_children(tool, ran, matched
     assert _public_results([*scope(), rejected, child, program]) == expected
 
 
-@given(st.sets(st.sampled_from(['captures', 'admitted', 'opened'])))
-def test_replay_preserves_absent_publication_and_rejects_partial_graph(keys):
-    entry = {'results': [], **{key: [] for key in keys}}
-    if 0 < len(keys) < 3:
-        import pytest
-        with pytest.raises(KeyError):
-            _restore_evidence(entry)
-    else:
-        results, graph = _restore_evidence(entry)
-        assert results == []
-        assert isinstance(graph, PublicationEvidence) if keys else graph is None
-
-
 @given(st.lists(st.sampled_from(['page', 'foreign']), max_size=4), st.booleans())
 def test_public_inspection_requires_only_this_runs_read_receipts(ids, failed):
     from nullion.research_recording import _public_results

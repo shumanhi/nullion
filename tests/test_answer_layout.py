@@ -49,9 +49,12 @@ def test_every_item_keeps_its_details_and_a_link(rows):
         fact('Feld', value) if sure else fact('Feld', None, value),), '') for index, (_, value, sure, shared) in enumerate(rows))
     text = render_research_items(items)
     alone = len({item.source_url for item in items}) == 1 and len(items) > 1
+    # A mark that would stand in every item of a list is one line below it.
+    everywhere = len(items) > 1 and not any(sure for _, _, sure, _ in rows)
+    assert ('**I couldn’t confirm this on the page:** Feld' in text) is everywhere
     for item, (_, value, sure, _) in zip(items, rows, strict=True):
         block = next(part for part in text.split('\n\n') if part.startswith(f'**{item.title}**'))
-        assert ('(I couldn’t confirm this on the page)' in block) == (not sure)
+        assert ('(I couldn’t confirm this on the page)' in block) == (not sure and not everywhere)
         assert alone or f']({item.source_url})' in block
     assert text.count(f']({URL})') <= len(items) and not any(name in text for name in ('Supporting source', 'Source detail'))
     # The same layout on every surface.
@@ -181,8 +184,13 @@ def test_a_count_of_open_details_goes_only_if_every_open_item_says_so():
     marked = ResearchItem('Nord', URL, (fact('Preis', None, 'Ab 9 Euro.'),), '')
     silent = ResearchItem('Ost', 'https://b.test/', (fact('Preis'),), '')
     settled = ResearchItem('West', 'https://c.test/', (fact('Preis', '9 Euro'),), '')
-    assert '(1/2)' in render_research_items((marked, silent), partial_gaps=(('Preis', 1, 2),))
-    assert '(1/2)' not in render_research_items((marked, settled), partial_gaps=(('Preis', 1, 2),))
+    assert 'Preis (Ost)' in render_research_items((marked, silent), partial_gaps=(('Preis', 1, 2),))
+    assert 'Preis (' not in render_research_items((marked, settled), partial_gaps=(('Preis', 1, 2),))
+
+
+def test_a_long_list_of_items_with_an_open_detail_gets_their_number():
+    items = tuple(ResearchItem(f'Haus {n}', f'https://a{n}.test/', (fact('Preis', '9 Euro' if n == 0 else None),), '') for n in range(5))
+    assert 'Preis (4/5)' in render_research_items(items, partial_gaps=(('Preis', 4, 5),))
 
 
 @pytest.mark.parametrize('headline', ['Kaffee auf https://a.test/x', 'Kaffee auf WWW.a.test', 'Kaffee ' * 20])
@@ -194,7 +202,7 @@ def test_a_headline_with_an_address_or_a_long_text_is_not_used(headline):
 
 
 def test_long_shop_names_are_shortened_unless_two_would_look_alike():
-    name = 'Klebstoff ' * 9
+    name = 'Klebstoff ' * 12
     items = [ResearchItem(name + end, f'https://{end}.test/', (fact('Preis', '9 Euro'),), '') for end in ('rot', 'blau')]
     alike = render_research_items(tuple(items))
     assert 'rot**' in alike and 'blau**' in alike
@@ -209,8 +217,14 @@ def test_an_unopened_page_is_named_by_its_site():
     assert '[Leim neu · a.test](https://a.test/leim) (not opened)' in render_research_items((same,))
 
 
+def test_a_news_headline_stays_whole():
+    headline = 'Weekend pause in violent storms as skies reload for early week impact on East and West coasts'
+    item = ResearchItem(headline, URL, (fact('What happened', 'A lull'),), '')
+    assert f'**{headline}**' in render_research_items((item,))
+
+
 def test_a_shortened_name_ends_with_a_word():
-    item = ResearchItem('K' * 70 + ' neu | - und noch viel mehr Text', URL, (fact('Preis', '9 Euro'),), '')
+    item = ResearchItem('K' * 70 + ' neu | - und noch viel mehr Text' + ' dazu' * 4, URL, (fact('Preis', '9 Euro'),), '')
     assert f"**{'K' * 70} neu…**" in render_research_items((item,))
 
 
@@ -278,3 +292,23 @@ def test_a_day_that_the_headline_gives_does_not_stand_below_it_again(headline, s
             for name, start in (('nord', '2026-12-26T17:30'), ('ost', '2026-12-26T19:00'))]
     text = render_research_items(tuple(rows), headline=headline)
     assert text.count('**Beginn:**') == (3 if shown else 2), text
+
+
+def test_the_timing_record_keeps_the_lengths_of_a_form_and_none_of_its_text():
+    from types import SimpleNamespace
+    from nullion.item_values import _Text
+    from nullion.page_answer import _written_chars
+
+    page = SimpleNamespace(texts=(('/text', _Text('Haus am See ist heute offen. Eintritt 5 €. Mit Garten. Ausverkauft. Ausverkauft.')),))
+    def fact(text, quote, **more):
+        return {'field': 'a', 'text': text, 'page': 'P1', 'quote': quote, **more}
+    draft = {'headline': 'Museen', 'ein Satz': 1, 'items': [{'name': 'Haus', 'links': [{'link': 'P1'}], 'facts': [
+        fact('Mit Garten', 'x' * 10), fact('Eintritt 5 €', 'x' * 100), fact('Ausverkauft', 'x' * 1000),
+        fact('heute offen', 'x' * 10000, status='contradicted'), fact('Eigene Worte', 'x'), fact('Mit Garten', 'x', page='P9'), {'text': 3}, 'x']}, 'y']}
+    sizes = _written_chars(draft, SimpleNamespace(by_id={'P1': page}), ('headline', 'items', 'follow_up'))
+    assert all(type(value) is int for value in sizes.values()) and sizes['headline'] == 6 and sizes['item_links'] == 15
+    assert 'ein Satz' not in sizes and 'follow_up' not in sizes
+    assert sizes['fact_count'] == 7 and sizes['fact_quotes'] == 11112
+    assert (sizes['unique_text_facts'], sizes['unique_text_quotes'], sizes['unique_wordy_text_quotes']) == (3, 10110, 10)
+    assert (sizes['repeated_text_facts'], sizes['repeated_text_quotes']) == (1, 1000)
+    assert _written_chars({'items': None}, None, ('items',))['fact_count'] == 0

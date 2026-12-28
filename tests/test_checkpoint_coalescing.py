@@ -5,6 +5,7 @@ import threading
 
 import pytest
 
+from everything_saved import everything_saved
 from nullion.audit import make_audit_record
 from nullion.runtime import bootstrap_persistent_runtime
 from nullion.runtime_persistence import build_runtime_store_payload, runtime_checkpoint_fingerprint
@@ -50,8 +51,7 @@ def test_no_local_change_does_not_merge_external_history_but_later_mutation_does
     local=make_audit_record('fixture.local', 'fixture');current.store.add_audit_record(local)
     current.checkpoint()
     assert len(calls)==1
-    reopened=bootstrap_persistent_runtime(path)
-    assert {external.record_id, local.record_id}.issubset({r.record_id for r in reopened.store.audit_records})
+    assert {external.record_id, local.record_id}.issubset({r.record_id for r in everything_saved(path).audit_records})
 
 
 def test_force_and_deleted_checkpoint_still_write_without_local_mutation(tmp_path, monkeypatch):

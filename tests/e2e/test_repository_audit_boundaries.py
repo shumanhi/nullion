@@ -804,7 +804,7 @@ def test_history_source_lookup_cannot_override_real_conversion_or_publish_input(
             self.steps+=1
             assert self.steps<=14,'Conversion was overridden by history lookup completion'
             if self.steps==1:return tool('request_tool_scope',{'capabilities':['local_files','local_shell','conversation_history'],
-                'tool_names':['chat_history_search','file_read','terminal_exec'],'artifact_extensions':['.png'],
+                'tool_names':['chat_history_search','file_read','terminal_exec'],'required_tool_names':['terminal_exec'],'artifact_extensions':['.png'],
                 'excluded_artifact_extensions':['.html']})
             if self.steps==2:return tool('chat_history_search',{'query':source.name,'artifact_extensions':['.html']})
             if self.steps==3:return tool('file_read',{'path':str(source)})

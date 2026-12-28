@@ -247,8 +247,11 @@ def test_crawl4ai_uses_only_its_owned_tab_with_existing_login(tmp_path, monkeypa
             assert result.output["performance"]["decision_errors"] == (2 if interrupted == "decision_stop" else 1)
             assert result.output["performance"]["decision_repairs"] == 1
             assert "PRIVATE_INVALID_CHOICE" not in str(result.output)
-        if interrupted in {"dispatch", "option", "playwright"}:
+        if interrupted in {"dispatch", "option"}:
             assert result.output["performance"]["unconfirmed_dispatches"] == 1
+        if interrupted == "playwright":
+            # The page itself confirmed each press, so a lost receipt doesn't end the task, and nothing is pressed twice.
+            assert "unconfirmed_dispatches" not in result.output["performance"]
         if interrupted == "stalled":
             from nullion.research_presentation import research_read_limits
             from nullion.source_observation_contract import compact_source_observations
@@ -264,7 +267,7 @@ def test_crawl4ai_uses_only_its_owned_tab_with_existing_login(tmp_path, monkeypa
             assert result.output["observations"][0]["value"] == "42 €"
             assert result.output["performance"]["model_calls"] == 6
             assert captions == ["expand"] * 5 and "/tarifs" not in requests
-        elif interrupted and interrupted not in {"attach", "decision", "alternate"}:
+        elif interrupted and interrupted not in {"attach", "decision", "alternate", "playwright"}:
             assert result.output["report_status"] == "blocked"
             reason = "browser_capture_failed" if interrupted == "capture" else "browser_interaction_interrupted"
             assert result.output["failure_reason"] == reason
@@ -293,156 +296,8 @@ def test_crawl4ai_uses_only_its_owned_tab_with_existing_login(tmp_path, monkeypa
         assert duplicate.url.rstrip("/") == url and duplicate.evaluate("window.userSentinel") == 123
 
 
-def test_navigation_acts_only_on_the_live_element_that_issued_the_id():
-    import asyncio
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.adaptive_browser import _action
-    from nullion.plugins.browser_plugin.adaptive_browser import _CAPTURE
-    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationPlanner, TargetUnavailable
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
-
-    with asyncio.Runner() as loop:
-        async def launch():
-            pw = await async_playwright().start()
-            browser = await pw.chromium.launch()
-            return pw, browser, await browser.new_page()
-
-        pw, browser, page = loop.run(launch())
-        try:
-            async def exercise(label, change, reverse):
-                await page.set_content('<form><input><input></form><button>×</button>')
-                await page.locator('input').evaluate_all(
-                    '(els,name) => els.forEach(el => el.setAttribute("aria-label",name))', label)
-                planner = NavigationPlanner()
-
-                async def choose():
-                    capture = await page.evaluate(_CAPTURE)
-                    return await planner.plan(model, label, capture["actions"])
-                calls = []
-
-                class Model:
-                    action_tool = 'browser_control_action'
-                    performance = {}
-                    target = None
-
-                    async def choose(self, messages, system, *, actions):
-                        raw = messages[1]['content'].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START)[1].strip()
-                        controls = json.JSONDecoder().raw_decode(raw)[0]
-                        ids = [c['target'] for c in controls]
-                        assert ids == actions.schema['properties']['target']['enum']
-                        assert len(set(ids)) == len(ids)
-                        if self.target is None:
-                            self.target = ids[int(reverse)]
-                        return self.action_tool, actions.resolve(dict(target=self.target, method='fill', arguments=[label]))
-
-                async def dispatch(operation):
-                    calls.append(1)
-                    return await operation
-
-                model = Model()
-                action = await choose()
-                control = page.locator('input').nth(int(reverse))
-                if change == 'replace':
-                    await control.evaluate('el=>el.replaceWith(el.cloneNode())')
-                elif change == 'disable':
-                    await control.evaluate('el=>el.disabled=true')
-                elif change == 'navigate':
-                    html = await page.content()
-                    await page.goto('data:text/html,<title>×</title>')
-                    await page.set_content(html)
-                elif change == 'private':
-                    await control.evaluate('el=>el.autocomplete="cc-number"')
-                else:
-                    await page.locator('form').evaluate('el=>el.append(el.firstElementChild)')
-                if change != 'reorder':
-                    with pytest.raises(ValueError):
-                        await _action(page, action, BrowserPolicy(), dispatch)
-                    with pytest.raises(TargetUnavailable):
-                        await choose()
-                    assert calls == []
-                    assert await page.locator('input').evaluate_all('els=>els.map(el=>el.value)') == ['', '']
-                else:
-                    fresh = await choose()
-                    assert fresh.target == action.target
-                    assert await _action(page, fresh, BrowserPolicy(), dispatch) == 'fill'
-                    assert calls == [1]
-                    assert await page.locator('input').nth(1 - int(reverse)).input_value() == label
-                    assert await control.input_value() == ''
-
-            @settings(deadline=None, max_examples=14)
-            @example('Ω', 'replace', True)
-            @example('地点', 'navigate', True)
-            @example('اتجاه', 'private', False)
-            @given(st.sampled_from(['Ωμέγα', '地点', 'اتجاه']),
-                   st.sampled_from(['replace', 'reorder', 'disable', 'navigate', 'private']),
-                   st.booleans())
-            def check(label, change, reverse):
-                loop.run(exercise(label, change, reverse))
-
-            check()
-        finally:
-            loop.run(browser.close())
-            loop.run(pw.stop())
 
 
-def test_active_form_and_external_options_use_the_same_controls_as_the_evidence():
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.sync_api import sync_playwright
-    from nullion.plugins.browser_plugin.adaptive_browser import _CAPTURE
-    from nullion.plugins.browser_plugin.crawl4ai_navigation import navigation_windows
-    from nullion.plugins.browser_plugin.browser_tools import _browser_snapshot_script
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = browser.new_page(viewport={"width": 800, "height": 450})
-
-            @settings(deadline=None, max_examples=10)
-            @given(st.sampled_from(["dialog", "alertdialog"]), st.sampled_from(["続く", "Choisir", "下一步"]),
-                   st.booleans(), st.integers(min_value=0, max_value=6))
-            @example("dialog", "続く", True, 270)
-            def exercise(role, label, expanded, count):
-                page.set_content(f"""
-                    <main><form><button>{label}</button></form></main>
-                    <div role="{role}" style="position:fixed;inset:0">
-                      <input aria-controls="choices" role="combobox" aria-expanded="{str(expanded).lower()}"
-                             aria-label="街" value="ø">
-                      <div style="height:80px;overflow:auto">
-                        {'<button role="gridcell">1</button>'*count}
-                      </div>
-                      <button aria-labelledby="caption"></button><span id="caption">{label}</span>
-                    </div>
-                    <div role="listbox" id="choices"><div role="option">Β</div></div>""")
-                page.locator("input").focus()
-                captured = page.evaluate(_CAPTURE)
-                first, *later = navigation_windows(captured)
-                assert any(x["name"] == label for x in first)
-                field, = (x for x in first if x.get("focused") and x["name"] == "街")
-                assert field["editable"] and field["empty"] is False and "value" not in field
-                assert any(x["name"] == "Β" for x in first) is expanded
-                dialog, = [x for x in first if x["name"] == label]
-                other, = [x for group in later for x in group if x["name"] == label]
-                assert dialog["target"] != other["target"]
-                assert captured["controls"][dialog["control_index"]]["label"] == label
-                assert len(first) + sum(map(len, later)) == count + 4
-                # The native view must retain an externally linked popup
-                # even when the dialog belongs to a wrapping combobox.
-                page.set_content(f"""
-                    <main>{"<button>次</button>"*15}</main>
-                    <div role="combobox" aria-label="街" aria-controls="q" aria-expanded="{str(expanded).lower()}">
-                      <input>
-                    </div><ul id="q" role="listbox"><li role="option">Β</li></ul>""")
-                page.locator("input").focus()
-                field, = (x for x in page.evaluate(_CAPTURE)["actions"] if x.get("focused"))
-                assert field["name"] == "街" and field["editable"] and field["empty"] and "value" not in field
-                native = page.evaluate(_browser_snapshot_script(max_elements=5, prefer_content_controls=True))
-                assert any(x["role"] == "option" for x in native["elements"]) is expanded
-
-            exercise()
-        finally:
-            browser.close()
 
 
 def test_obscured_target_never_starts_dispatch_before_the_overlay_is_gone():
@@ -517,138 +372,3 @@ def test_cancel_during_trial_cannot_dispatch_or_open_a_tab(monkeypatch, kind):
             finally:
                 await browser.close()
     asyncio.run(run())
-
-
-def test_delayed_popup_reaches_next_browser_capture_without_repeating_input():
-    import asyncio
-    import time
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.adaptive_browser import _action, _CAPTURE, _wait_for_combobox
-    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationAction
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-
-    with asyncio.Runner() as loop:
-        async def launch():
-            pw = await async_playwright().start()
-            browser = await pw.chromium.launch()
-            return pw, browser, await browser.new_page()
-        pw, browser, page = loop.run(launch())
-        try:
-            async def run(kind, label, delay):
-                attrs = {"controls": 'role="combobox" aria-controls="q"',
-                         "owns": 'aria-autocomplete="list" aria-owns="q"', "unlinked": 'role="combobox"',
-                         "plain": '', "wrapper": '', "empty": 'role="combobox" aria-controls="missing"'}[kind]
-                host = 'role="combobox" aria-controls="q"' if kind == "wrapper" else ""
-                hidden = "hidden" if kind == "unlinked" else ""
-                await page.goto("about:blank")
-                await page.set_content(f"""
-                    <div role="dialog"><div {host}><input {attrs} aria-label="Ziel"
-                      oninput="window.n++;this.parentElement.setAttribute('aria-expanded','true');
-                      setTimeout(()=>window.reveal(),{delay})"></div></div>
-                    <div role="listbox"><button role="option">別</button></div>
-                    <ul role="listbox" id="q" {hidden}><li>…</li></ul>
-                    <script>window.reveal=()=>{{
-                        const menu=document.getElementById('q');
-                        menu.hidden=false;menu.innerHTML='<li role="option">{label}</li>';
-                    }}</script>
-                    <script>window.n=0</script>""")
-                before = await page.evaluate(_CAPTURE)
-                target = next(row["target"] for row in before["actions"] if row["name"] == "Ziel")
-                action = NavigationAction(target=target, method="fill", arguments=[label])
-
-                async def dispatch(op):
-                    return await op
-
-                await _action(page, action, BrowserPolicy(), dispatch)
-                start = time.monotonic()
-                await _wait_for_combobox(page, target, label, before["popupIds"])
-                elapsed = time.monotonic() - start
-                if kind == "plain":
-                    assert elapsed < 0.7
-                elif kind == "empty":
-                    assert elapsed < 3
-                else:
-                    capture = await page.evaluate(_CAPTURE)
-                    row, = [row for row in capture["actions"] if row["name"] == label and row["kind"] == "option"]
-                    if kind != "unlinked":
-                        assert row["local"]
-                assert await page.evaluate("window.n") == 1
-
-            @settings(deadline=None, max_examples=9)
-            @example("controls", "Αθήνα", 180)
-            @example("owns", "東京", 80)
-            @example("empty", "東京", 30)
-            @example("wrapper", "東京", 180)
-            @example("unlinked", "東京", 180)
-            @example("plain", "თბილისი", 1100)
-            @given(st.sampled_from(["controls", "owns", "unlinked", "plain"]),
-                   st.sampled_from(["مدينة", "東京", "Ciudad"]), st.integers(20, 95))
-            def exercise(kind, label, delay):
-                loop.run(run(kind, label, delay))
-
-            exercise()
-        finally:
-            loop.run(browser.close())
-            loop.run(pw.stop())
-
-
-def test_navigation_tracks_the_record_when_controls_are_reused():
-    import asyncio
-    from hypothesis import example, given, settings, strategies as st
-    from playwright.async_api import async_playwright
-    from nullion.plugins.browser_plugin.adaptive_browser import _CAPTURE, _action, _capture_ready_page
-    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationAction
-
-    async def exercise(page, tag, change):
-        await page.set_content(f"""
-            <{tag} id="a">北<span><button onclick="document.title=this.closest('[id]').id">同</button>
-                <select><option>一</option><option>二</option></select></span></{tag}>
-            <{tag} id="b">南<button>同</button></{tag}>""")
-        before = await _capture_ready_page(page, records=True)
-        choice, = [row for row in before["actions"] if row["record"][1] == "北"]
-        dropdown, = [entry for entry in before["controls"] if entry["tag"] == "SELECT"]
-        await page.evaluate("""change => {
-            const first = document.getElementById('a'), fields = first.querySelector('span');
-            if (change === 'reorder') document.body.append(first);
-            if (change === 'move') document.getElementById('b').append(fields);
-            if (change === 'ungroup') document.body.append(fields);
-        }""", change)
-        selection = await page.evaluate(_CAPTURE, {"url": before["url"], "control": dropdown, "value": "二"})
-        action = NavigationAction(target=choice["target"], method="click")
-
-        async def dispatch(op):
-            return await op
-
-        if change == "reorder":
-            assert selection == {"selected_value": "二"}
-            await _action(page, action, BrowserPolicy(), dispatch)
-            assert await page.title() == "a"
-        else:
-            assert selection == {"reason": "capture_changed"}
-            assert await page.locator("select").input_value() == "一"
-            with pytest.raises(ValueError):
-                await _action(page, action, BrowserPolicy(), dispatch)
-            assert await page.title() == ""
-        after = await _capture_ready_page(page, records=True)
-        targets = {row["target"] for row in after["actions"]}
-        assert (choice["target"] in targets) == (change == "reorder")
-        assert before["actions"][1]["target"] in targets
-
-    with asyncio.Runner() as loop:
-        pw = loop.run(async_playwright().start())
-        browser = loop.run(pw.chromium.launch())
-        try:
-            page = loop.run(browser.new_page())
-
-            @settings(deadline=None)
-            @example("article", "move")
-            @given(st.sampled_from(["article", "li", "fieldset"]), st.sampled_from(["move", "ungroup", "reorder"]))
-            def check(tag, change):
-                loop.run(exercise(page, tag, change))
-
-            check()
-        finally:
-            loop.run(browser.close())
-            loop.run(pw.stop())

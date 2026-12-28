@@ -15,9 +15,9 @@ def look(output, *pointers):
 
 def test_a_saved_page_opens_with_and_without_the_extra_step():
     page = {"documents": [{"url": "https://library.test/new", "text": "Geöffnet bis 21 Uhr."}]}
-    found = look(page, "/output/documents/0/text", "/documents/0/text")
+    found = look(page, "/output/documents/0/text", "/documents/0/text", "/content/documents/0/text")
     assert "request_errors" not in found
-    assert [window["content"] for window in found["windows"]] == ["Geöffnet bis 21 Uhr."] * 2
+    assert [window["content"] for window in found["windows"]] == ["Geöffnet bis 21 Uhr."] * 3
     # Later steps and evidence use the real path.
     assert {window["json_pointer"] for window in found["windows"]} == {"/documents/0/text"}
 
@@ -27,9 +27,12 @@ def test_a_field_named_output_is_never_replaced():
     assert look(own, "/output/text")["windows"][0]["content"] == "inner"
     with pytest.raises(ValueError):
         look({"output": {}, "text": "outer"}, "/output/text")
+    assert look({"content": {"text": "inner"}, "text": "outer"}, "/content/text")["windows"][0]["content"] == "inner"
+    with pytest.raises(ValueError):
+        look({"content": {}, "text": "outer"}, "/content/text")
 
 
-@pytest.mark.parametrize("pointer", ["/output/missing", "/output/documents/4/text", "/value/output/text", "/outputs/text"])
+@pytest.mark.parametrize("pointer", ["/output/missing", "/content/missing", "/contents/text", "/output/documents/4/text", "/value/output/text", "/outputs/text"])
 def test_an_unknown_field_is_still_refused(pointer):
     with pytest.raises(ValueError):
         look({"documents": [], "text": "outer"}, pointer)
@@ -60,6 +63,8 @@ def test_a_path_that_works_keeps_its_meaning(output, tail):
         assert captured_pointer(output, pointer) == pointer
         if "output" not in output:
             assert resolve_source_pointer(output, captured_pointer(output, "/output" + pointer)) == value
+        if "content" not in output:
+            assert resolve_source_pointer(output, captured_pointer(output, "/content" + pointer)) == value
 
 
 def _saved(status="completed"):

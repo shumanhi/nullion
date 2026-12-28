@@ -50,11 +50,11 @@ def test_retained_followup_does_not_get_a_new_live_read_instruction():
         context='opaque source metadata')==(registry,(),None)
 
 
-def test_only_verified_parent_receipt_availability_wakes_the_scope_model():
+def test_parent_receipts_wake_no_separate_scope_model():
     from nullion.turn_context_policy import turn_tool_evidence_needs_model_scope_decision
     assert not turn_tool_evidence_needs_model_scope_decision(TurnToolEvidence(
         context_linked=True,prior_tool_scopes=('web',)))
-    assert turn_tool_evidence_needs_model_scope_decision(TurnToolEvidence(
+    assert not turn_tool_evidence_needs_model_scope_decision(TurnToolEvidence(
         context_linked=True,prior_tool_scopes=('web',),retained_read_available=True))
 
 
@@ -122,7 +122,7 @@ def test_scope_output_budget_can_complete_the_structured_decision(monkeypatch):
                 'confidence':1})}],'stop_reason':'end_turn'}
     decision=build_turn_tool_scope_decision(model_client=Provider(),user_message='資料を保持。',
         evidence=TurnToolEvidence(context_linked=True,retained_read_available=True,prior_tool_scopes=('web',)),
-        registry=base,cache_decision=False)
+        registry=base,force_model_decision=True,cache_decision=False)
     assert decision.valid and decision.evidence_policy=='retained'
 
 
@@ -274,3 +274,29 @@ def test_retain_only_scope_cannot_enable_fresh_reads_without_an_offered_receipt(
                    'evidence_policy': 'retained', 'retained_receipt_ids': requested}))
     assert result.status == 'failed' and result.output['reason'] == 'retained_receipt_selection_required'
     assert scope is registry
+
+
+@pytest.mark.parametrize('whole', [True, False])
+def test_a_page_saved_only_in_part_can_be_read_again(whole):
+    from nullion.source_context_projection import compact_native_page_history, saved_in_part
+    from nullion.tools import ToolInvocation
+
+    page = {'url': 'https://museum.example/preise', 'text': 'Erwachsene 22 ' * (5 if whole else 900) + 'Kinder frei', 'links': []}
+    read = {'result_kind': 'browser_page_collection', 'documents': [page],
+            'source_record_collections': [{'path': ['documents'], 'identity_fields': ['url']}]}
+    saved = compact_native_page_history(read, max_chars=4000) or read
+    assert saved_in_part(saved) is not whole and ('Kinder' in saved['documents'][0]['text']) is whole
+
+    base = ToolRegistry()
+    base.register(ToolSpec('browser_read_pages', 'Read public pages', ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ, False, 3, capability_tags=('web',)), lambda _: None)
+    registry = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(context_linked=True, retained_read_available=True))
+    result, scope = registry.apply_scope_request(ToolInvocation(
+        invocation_id='scope', tool_name='request_tool_scope', principal_id='web:fixture',
+        flow_context={'retained_read_context': {'evidence_policy': 'undecided', 'records': {
+            'page': {'saved_in_part': True} if saved_in_part(saved) else {}}}},
+        arguments={'capabilities': ['web'], 'tool_names': ['browser_read_pages'],
+                   'evidence_policy': 'retained', 'retained_receipt_ids': ['page']}))
+    assert result.status == 'completed'
+    assert scope.turn_tool_scope_decision.evidence_policy == ('retained' if whole else 'mixed')
+    assert scope.can_invoke_tool('browser_read_pages') is not whole

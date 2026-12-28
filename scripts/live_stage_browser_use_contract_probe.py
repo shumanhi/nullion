@@ -7,6 +7,8 @@ import json
 import sqlite3
 import time
 import urllib.request
+
+from nullion.chat_row_encryption import decrypt_chat_row
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,7 +32,7 @@ def run(base_url: str, db: Path, output: Path, rental_only: bool = False):
         deadline = time.monotonic() + 20
         while True:
             with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as connection:
-                events = [json.loads(row[0]) for row in connection.execute("SELECT payload FROM conversation_events WHERE collection='conversation_events' AND json_extract(payload, '$.conversation_id')=? ORDER BY json_extract(payload, '$.created_at')", (conversation,))]
+                events = [json.loads(decrypt_chat_row(db, row[0])) for row in connection.execute("SELECT payload FROM conversation_events WHERE collection='conversation_events' AND json_extract(payload, '$.conversation_id')=? ORDER BY json_extract(payload, '$.created_at')", (conversation,))]
             turns = [event for event in events if event.get('event_type') == 'conversation.chat_turn']
             if turns or time.monotonic() >= deadline:
                 break

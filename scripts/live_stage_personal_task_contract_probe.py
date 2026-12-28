@@ -36,7 +36,8 @@ def main(argv=None):
         rows = connection.execute("SELECT payload FROM conversation_events WHERE rowid>? "
             "AND json_extract(payload,'$.event_type')='conversation.chat_turn' "
             "AND json_extract(payload,'$.conversation_id') LIKE ?", (last_row, 'web:live-stage-contract:personal_tasks_recall:%')).fetchall()
-    receipts = [tool for row in rows for tool in json.loads(row[0]).get('tool_results', [])
+    from nullion.chat_row_encryption import decrypt_chat_row
+    receipts = [tool for row in rows for tool in json.loads(decrypt_chat_row(args.runtime_db, row[0])).get('tool_results', [])
                 if tool.get('tool_name') == 'personal_tasks_list']
     assert len(receipts) >= 3, 'Missing task-list tool evidence for the real chat requests.'
     assert all(tool.get('status') == 'completed' and tool.get('output', {}).get('persisted') is True

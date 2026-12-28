@@ -3,6 +3,7 @@ import threading
 import time
 
 import pytest
+from hypothesis import given, strategies as st
 
 
 def test_browser_text_model_views_preserve_complete_empty_heading_evidence():
@@ -266,3 +267,59 @@ def test_recovery_schema_projects_failures_without_hiding_completed_reads():
     pages[0].pop('terminal_user_action_required')
     pages[0]['read_constraints'] = {'selector': ['#unexpected']}
     assert _public_research_source_recovery([batch], {tool}) == (True, None)
+
+
+def _opened(name, tool, *pages, failed=False):
+    from nullion.tools import ToolResult
+
+    return ToolResult(name, tool, 'failed' if failed else 'completed', {'result_kind': 'browser_page_collection', 'pages': [
+        {'requested_url': f'https://example.test/{page}', 'read_kind': 'text',
+         **({'status': 'completed'} if opened else {'status': 'failed', 'failure_reason': 'source_error', 'status_code': 404})}
+        for page, opened in pages]}, 'not found' if failed else None)
+
+
+def _settled(events):
+    """What stays open, told the slow way: a page read settles only its pages, any success of the worker settles the worker."""
+    from nullion.agent_turn.destinations import _public_research_source_recovery
+
+    reader, worker, left = 'browser_read_pages', 'browser_run_task', {}
+    for tool, page, opened in events:
+        if opened:
+            left.pop(page, None)
+            if tool == worker:
+                left = {key: by for key, by in left.items() if by != worker}
+        else:
+            left[page] = tool
+    results = [_opened(str(index), tool, (page, opened), failed=not opened and tool == worker)
+               for index, (tool, page, opened) in enumerate(events)]
+    pending, projected = _public_research_source_recovery(results, {reader, worker})
+    assert pending is bool(left)
+    # Pages that only the worker missed can't be projected as a failed read.
+    assert (projected is None) is (worker in left.values())
+
+
+@given(st.lists(st.tuples(st.sampled_from(['browser_read_pages', 'browser_run_task']), st.sampled_from('abc'), st.booleans()), max_size=9))
+def test_only_the_same_page_or_a_later_success_of_the_worker_settles_a_failure(events):
+    _settled(events)
+
+
+def test_a_wrong_first_address_of_the_worker_never_keeps_the_writer_from_the_whole_pages():
+    reader, worker = 'browser_read_pages', 'browser_run_task'
+    _settled([(worker, 'guessed', False), (reader, 'home', True), (worker, 'home', True), (reader, 'timetable', True)])
+    _settled([(reader, 'guessed', False), (worker, 'home', True)])
+    _settled([(worker, 'guessed', False), (reader, 'home', True)])
+
+
+@pytest.mark.parametrize('report, open_', [
+    ({'result_kind': 'source_observations', 'goal_status': 'answered'}, False),
+    ({'result_kind': 'source_observations', 'goal_status': 'partial'}, False),
+    ({'result_kind': 'source_observations', 'goal_status': 'blocked'}, True),
+    ({'result_kind': 'user_choice_required', 'requires_user_choice': True}, True)])
+@pytest.mark.parametrize('first', [_opened('first', 'browser_run_task', ('guessed', False), failed=True), None])
+def test_a_visit_that_was_blocked_or_only_asks_settles_nothing(first, report, open_):
+    from nullion.agent_turn.destinations import _public_research_source_recovery
+    from nullion.tools import ToolResult
+
+    first = first or ToolResult('first', 'browser_run_task', 'failed', {}, 'browser gone')
+    later = ToolResult('later', 'browser_run_task', 'completed', report)
+    assert _public_research_source_recovery([first, later], {'browser_run_task'})[0] is open_

@@ -22,7 +22,8 @@ REVIEW_INSPECTION_MAX_WINDOW_CHARS = 12_000
 RETAINED_INSPECTION_CHAR_BUDGET = 48_000
 # A menu word can stand hundreds of times on one page.
 _LITERAL_MATCHES = 200
-_OTHER_MATCHES = 4
+_OTHER_MATCHES = 8
+_OTHER_MATCH_CHARS = 300
 # Enough to cite a name again when its passage is already in the same answer.
 _REPEATED_MATCH_CHARS = 240
 
@@ -124,6 +125,7 @@ def selected_file_versions(artifacts):
 
 def outcome_binding(request, context, draft, results, artifacts):
     """Bind review to request-owned facts and current selected file versions."""
+    from nullion.request_outcomes import DELIVERY_NOTES
     from nullion.workflow_recovery import fingerprint, result_value
     files = selected_file_versions(artifacts)
     def evidence_row(result):
@@ -131,7 +133,7 @@ def outcome_binding(request, context, draft, results, artifacts):
         return (result_value(result,'invocation_id'), result_value(result,'tool_name'),
             result_value(result,'status'),
             {key:value for key,value in output.items()
-                if key not in {'artifact_delivery_manifest','artifact_producer_receipt_id'}}
+                if key not in DELIVERY_NOTES | {'artifact_producer_receipt_id','terminal_request_outcomes'}}
                 if isinstance(output,dict) else output,
             result_value(result,'error'), tuple(result_value(result,'recovered_by',()) or ()))
     return fingerprint({"request": request, "context": context, "draft": draft,
@@ -139,13 +141,6 @@ def outcome_binding(request, context, draft, results, artifacts):
         # selection/version is bound separately above; changing any real tool
         # evidence still invalidates the receipt.
         "files": files, "results": [evidence_row(row) for row in results]})
-
-
-def outcome_binding_components(request, context, draft, results, artifacts):
-    from nullion.workflow_recovery import fingerprint
-    return tuple((key, fingerprint(value)) for key, value in {
-        'request': request, 'context': context, 'draft': draft,
-        'evidence': outcome_binding('', {}, None, results, artifacts)}.items())
 
 
 @dataclass(frozen=True)
@@ -252,7 +247,8 @@ def compact_evidence_value(value, *, max_chars):
                     # they fit. Omission metadata prevents absence inference.
                     head = text_cap // 2
                     tail = text_cap - head
-                    return item[:head] + (item[-tail:] if tail else '')
+                    # Joined without a mark, two halves read like one sentence.
+                    return f'{item[:head]} … {item[-tail:]}' if tail else ''
                 if isinstance(item, dict):
                     return {str(key): bounded(child, (*path, str(key)), depth + 1)
                             for key, child in item.items()}
@@ -268,15 +264,19 @@ def compact_evidence_value(value, *, max_chars):
     return None, [[]]
 
 
+# A shorter value cut in the middle reads like another value, for example a price that seems to belong to the title.
+SHORT_VALUE_CHARS = 160
+
+
 def keeps_every_field(view, value):
-    """Tell a view that only shortened its text from one that dropped rows or blanked values."""
+    """Tell a view that only shortened its long texts from one that dropped rows, blanked values or cut short ones."""
     if isinstance(value, dict):
         return isinstance(view, dict) and all(
             str(key) in view and keeps_every_field(view[str(key)], item) for key, item in value.items())
     if isinstance(value, (list, tuple)):
         return (isinstance(view, (list, tuple)) and len(view) == len(value)
                 and all(map(keeps_every_field, view, value)))
-    return bool(view) if isinstance(value, str) and value else view == value
+    return bool(view) if isinstance(value, str) and len(value) > SHORT_VALUE_CHARS else view == value
 
 
 def evidence_outline(value, *, max_chars):
@@ -540,6 +540,18 @@ def _literal_match(literal, encoded, offset, length, encoding, shown):
     return *ranked[0][3:], [row[2] for row in ranked[1:]]
 
 
+def _other_matches(encoded, places):
+    """The line of each other place, so a long document shows at once which one is meant."""
+    found = {}
+    for place in places:
+        start = max(encoded.rfind('\n', 0, place) + 1, place - _OTHER_MATCH_CHARS // 3)
+        end = encoded.find('\n', place)
+        found.setdefault(start, {'offset': start, 'line': encoded[start:end if end >= 0 else None][:_OTHER_MATCH_CHARS]})
+        if len(found) == _OTHER_MATCHES:
+            break
+    return list(found.values())
+
+
 def inspect_review_evidence(requests, *, results, references, visible_ids,
                             _char_budget=REVIEW_INSPECTION_CHAR_BUDGET, invalid_indexes=None, _redacted=None,
                             _pending_chars=0, _shown=()):
@@ -620,8 +632,8 @@ def inspect_review_evidence(requests, *, results, references, visible_ids,
             'total_chars':len(encoded),'shown_chars':len(excerpt),
             'complete':offset==0 and len(excerpt)==len(encoded),'encoding':encoding,
             'content':excerpt, **({'matched_literal': literal} if literal else {}),
-            **({'other_match_offsets': places} if literal and (places := [
-                place for place in others if not offset <= place < offset + len(excerpt)][:_OTHER_MATCHES]) else {})}
+            **({'other_matches': places} if literal and (places := _other_matches(
+                encoded, [place for place in others if not offset <= place < offset + len(excerpt)])) else {})}
 
     for index, request in enumerate(requests):
         try:
@@ -678,6 +690,13 @@ def remember_review_inspections(cache, inspections, *, results, references):
     if not isinstance(previous, (list, tuple)):
         previous = ()
     cache['retained_inspection_windows'] = _coalesce_inspection_windows([*entries, *previous])[:REVIEW_INSPECTION_MAX_WINDOWS]
+
+
+def inspection_windows(result, pointer, spans):
+    """Descriptors of these (offset, length) places of a receipt, like those of an inspection."""
+    fingerprint = _inspection_result_fingerprint(result)
+    return [{'invocation_id': result.invocation_id, 'json_pointer': pointer, 'offset': offset, 'length': length,
+             'source_fingerprint': fingerprint} for offset, length in spans]
 
 
 def merge_inspection_spans(spans, *, adjacent=False):

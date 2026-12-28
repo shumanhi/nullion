@@ -45,8 +45,7 @@ def saved(tmp_path, monkeypatch):
     ident = store_scheduled_budget_approval(runtime, job=job, original_job_binding=job_binding(job),
         conversation_id='web:selected', result=turn, max_iterations=4,
         flow_context={'scheduled_task_run': True, 'browser_session_id': 'saved-tab'},
-        connector_scope=CronConnectorScopeDecision(valid=True), tool_names=['opaque_read', 'opaque_write'],
-        progress_text='Selected value: 7.')
+        connector_scope=CronConnectorScopeDecision(valid=True), tool_names=['opaque_read', 'opaque_write'])
     return runtime, job, ident
 
 
@@ -88,7 +87,7 @@ def test_checkpoint_survives_restart_and_retains_actions_reads_and_browser_scope
     approve(runtime, ident)
     restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
     suspended = restarted.store.get_suspended_turn(ident)
-    assert max_iterations_from_resume_token(suspended.resume_token) == 8
+    assert max_iterations_from_resume_token(suspended.resume_token) == 4
     checkpoint = suspended.resume_token['scheduled_execution']
     restored = restore_result(checkpoint['result'], suspended.messages_snapshot)
     recovery = restored.completion_review_handoff.recovery_checkpoint
@@ -107,7 +106,7 @@ def test_checkpoint_survives_restart_and_retains_actions_reads_and_browser_scope
     restarted.scheduled_budget_runner = lambda current, continuation: calls.append(continuation) or {'cron_delivery_status': 'saved'}
     assert resume_scheduled_budget_approval(restarted, suspended) is None
     assert resume_scheduled_budget_approval(restarted, suspended) is None
-    assert len(calls) == 1 and calls[0].max_iterations == 8
+    assert len(calls) == 1 and calls[0].max_iterations == 4
     assert crons.get_cron(job.id).enabled and crons.get_cron(job.id).schedule == job.schedule
     assert crons.get_cron(job.id).last_result == 'ok'
 
@@ -178,9 +177,86 @@ def test_approval_progress_is_public_and_numbered(tmp_path, monkeypatch):
     runtime, _, ident = saved(tmp_path, monkeypatch)
     from nullion.telegram_app import _approval_card_text
     card = _approval_card_text(runtime.store.get_approval_request(ident))
-    assert card.count('Selected value: 7.') == 1
-    assert all(f'{index}. ' in card for index in range(1, 5))
+    assert 'Its message was sent first.' in card
+    assert '1. Continue' in card and '2. Stop' in card and '3. ' not in card
     assert 'source-1' not in card and 'saved-tab' not in card and 'write-signature' not in card
+
+
+def test_continue_and_stop_replies_match_the_new_card(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from nullion import telegram_app, web_app
+    from nullion.agent_turn_limits import limit_extension_mode_for_request
+
+    runtime, _, ident = saved(tmp_path, monkeypatch)
+    card = runtime.store.get_approval_request(ident)
+    older = replace(card, context={key: value for key, value in card.context.items() if key != 'one_portion'})
+    assert limit_extension_mode_for_request(card, 'limit_5x') == 'limit_1x'
+    assert limit_extension_mode_for_request(older, 'limit_5x') == 'limit_5x'
+    for approval, action, mode, expected in ((card, 'approve', 'limit_1x', 'one more portion'), (card, 'deny', None, 'Stopped.'),
+                                             (older, 'approve', 'limit_5x', '5X budget')):
+        assert expected in web_app._approval_confirmation_text_for_web(approval, action=action, mode=mode)
+    assert [label for label, _ in telegram_app._approval_card_actions(card)] == ['Continue', 'Stop']
+    assert [label for label, _ in telegram_app._approval_card_actions(older)] == ['2x', '5x', '10x', 'Deny']
+
+
+@pytest.mark.parametrize('spent,continued,closed', [(1_499_999, 0, False), (1_500_000, 0, True), (2_000_000, 1_500_000, False),
+                                                    (3_000_000, 1_500_000, True)])
+def test_a_job_closes_when_one_portion_of_tokens_is_used(monkeypatch, spent, continued, closed):
+    from nullion.research_budget import ResearchBudget
+
+    monkeypatch.delenv('NULLION_JOB_TOKENS', raising=False)
+    for scheduled in (True, False):
+        budget = ResearchBudget(scheduled=scheduled, active=True, continued_from={'tokens': continued})
+        budget.spent['tokens'] = spent
+        assert budget.past_job_tokens() is (scheduled and closed)
+        if scheduled:
+            budget.activate()
+            assert budget.writing() is closed and bool(budget.job_portion()['reason']) is closed and budget.job_reading_closed() is closed
+
+
+def test_a_new_card_replaces_the_older_one_of_the_same_job(tmp_path, monkeypatch):
+    from nullion.scheduled_budget import _close_older_cards
+
+    runtime, job, ident = saved(tmp_path, monkeypatch)
+    _close_older_cards(runtime, 'another-job')
+    assert runtime.store.get_approval_request(ident).status.value == 'pending'
+    _close_older_cards(runtime, job.id)
+    assert runtime.store.get_approval_request(ident).status.value == 'denied'
+    assert runtime.store.get_suspended_turn(ident) is None
+
+
+def test_a_card_the_person_has_stays_the_only_one_and_continues_from_the_newest_progress(tmp_path, monkeypatch):
+    from nullion.scheduled_budget import ContinuationCard
+
+    runtime, job, ident = saved(tmp_path, monkeypatch)
+    card = ContinuationCard(runtime, job.id, lambda state: None)
+    card.mark_shown(ident)
+    result = restore_result(runtime.store.get_suspended_turn(ident).resume_token['scheduled_execution']['result'],
+                            runtime.store.get_suspended_turn(ident).messages_snapshot)
+    job = replace(job, last_run=datetime.now(UTC).isoformat())
+    crons.save_crons([job])
+    result.final_text = 'Neuer Stand'
+    newer = store_scheduled_budget_approval(runtime, job=job, original_job_binding=job_binding(job), conversation_id='web:selected',
+        result=result, max_iterations=4, flow_context={}, connector_scope=CronConnectorScopeDecision(valid=True), tool_names=['opaque_read'])
+    assert newer == ident and card.was_shown(ident)
+    # The saved state survives a restart, and Continue starts the newest run.
+    restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
+    assert [row.approval_id for row in restarted.store.list_approval_requests() if row.status.value == 'pending'] == [ident]
+    calls = []
+    restarted.scheduled_budget_runner = lambda job, resume, **kwargs: calls.append(resume.checkpoint['result']['final_text']) or {'cron_delivery_status': 'saved'}
+    approve(restarted, ident)
+    assert resume_scheduled_budget_approval(restarted, restarted.store.get_suspended_turn(ident)) is None and calls == ['Neuer Stand']
+
+
+def test_a_delivered_message_closes_an_older_card(tmp_path, monkeypatch):
+    from nullion.scheduled_budget import ContinuationCard
+
+    runtime, job, ident = saved(tmp_path, monkeypatch)
+    ContinuationCard(runtime, 'another-job', lambda state: None).withdraw()
+    assert runtime.store.get_approval_request(ident).status.value == 'pending'
+    ContinuationCard(runtime, job.id, lambda state: None).withdraw()
+    restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
+    assert restarted.store.get_approval_request(ident).status.value == 'denied' and restarted.store.get_suspended_turn(ident) is None
 
 
 def test_busy_run_can_retry_without_spending_the_approval(tmp_path, monkeypatch):

@@ -11,6 +11,12 @@ from nullion.tools import ToolRegistry, ToolSpec, ToolResult, ToolInvocation, To
 from nullion.turn_context_policy import TurnToolScopeDecision
 
 
+@pytest.fixture(autouse=True)
+def _one_allowance(monkeypatch):
+    """These cases are about what happens at the end. Going on before it has its own file, test_going_on_at_a_limit.py."""
+    monkeypatch.setattr("nullion.research_budget.MOST_ALLOWANCE", 1)
+
+
 def _select_itemized_follow_up(*args, **kwargs):
     from nullion.agent_turn.discovery import _decide_itemized_follow_up
 

@@ -52,8 +52,7 @@ def repair_observation(registry, invocation, failed, *, runtime_store, model_cli
     checkpoint = WorkflowCheckpoint(invocation.invocation_id,
         str((invocation.flow_context or {}).get("conversation_id") or invocation.principal_id),
         fingerprint([invocation.tool_name, invocation.arguments, condition]))
-    metadata = {failed.invocation_id: {'arguments': invocation.arguments}}
-    checkpoint.observe([failed], metadata, registry)
+    checkpoint.observe([failed], {failed.invocation_id: {'arguments': invocation.arguments}}, registry)
     if checkpoint.recovery_context(registry) is None:
         return decline('budget_exhausted')
     response_text = ""
@@ -122,15 +121,13 @@ def repair_observation(registry, invocation, failed, *, runtime_store, model_cli
             capsule_id=invocation.capsule_id, trusted_filesystem_selectors=invocation.trusted_filesystem_selectors,
             flow_context=dict(invocation.flow_context or {}))
         result = invoke_tool_with_boundary_policy(runtime_store, retry, registry=registry)
-        checkpoint.observe([failed, result], {**metadata, result.invocation_id: {'arguments': arguments}}, registry)
         if normalize_tool_status(result.status) != 'completed':
             result.output = {**result.output, 'observation_recovery': {
                 'status': 'retry_failed', 'changed_fields': list(decision['updates'])}}
             log.warning('Observation repair fresh read failed tool=%s changed_fields=%s',
                 invocation.tool_name, list(decision['updates']))
             return result, None
-        return result, {'replacement': {'tool_name': invocation.tool_name, 'arguments': arguments},
-            'checkpoint': checkpoint, 'results': [failed, result]}
+        return result, {'replacement': {'tool_name': invocation.tool_name, 'arguments': arguments}}
     except Exception as exc:
         # An invalid, unavailable, or timed-out proposal never changes the
         # saved source. Normal failure counting and specific alerts still run.

@@ -142,7 +142,9 @@ from nullion.intent_router import (
     classify_turn_disposition,
     classify_turn_disposition_with_reason,
 )
+from nullion.runtime_database_backup import keep_database_copies_private
 from nullion.runtime_store import RuntimeStore
+from nullion.saved_history import not_saved
 from nullion.runtime_persistence import (
     get_latest_runtime_restore_metadata,
     _record_identity,
@@ -623,6 +625,12 @@ class PersistentRuntime:
         expected_approval: ApprovalRequest | None = None,
         reconsider_denied: bool = False,
     ) -> ApprovalRequest:
+        from nullion.approval_resume import EXPIRED_REASON, approval_expired
+
+        if approval_expired(self.store, self.store.get_approval_request(approval_id)):
+            self.deny_approval_request(approval_id, actor="runtime", reason=EXPIRED_REASON)
+            raise ApprovalDecisionConflict(f"{EXPIRED_REASON} Please ask for it again.")
+
         def decide(store: RuntimeStore) -> ApprovalRequest:
             return approve_approval_request(
                 store,
@@ -673,10 +681,10 @@ class PersistentRuntime:
         reason: str | None = None,
     ) -> ApprovalRequest:
         from nullion.approval_decisions import require_matching_approval_review
-        from nullion.approval_resume import release_denied_approval_browser, settle_denied_calendar_run
-        from nullion.agent_turn_limits import (
-            finish_research_budget_notice, hard_limit_checkpoint_matches, release_denied_hard_limit_session,
+        from nullion.approval_resume import (
+            end_denied_request, release_denied_approval_browser, settle_denied_calendar_run,
         )
+        from nullion.agent_turn_limits import finish_research_budget_notice, release_denied_hard_limit_session
 
         current_approval = self.store.get_approval_request(approval_id)
         if current_approval is not None:
@@ -706,30 +714,26 @@ class PersistentRuntime:
             expected = current_approval
             if expected is None:
                 raise KeyError(approval_id)
-            retired_hard_limit = None
+            # The live copy knows the browser tabs, the saved one has the state that the decision is about.
+            live_turn, saved_turn = self.store.get_suspended_turn(approval_id), None
             def deny_pending(store: RuntimeStore) -> ApprovalRequest:
-                nonlocal retired_hard_limit
+                nonlocal saved_turn
                 approval = deny_approval_request(store, approval_id, actor=actor, reason=reason)
-                turn = store.get_suspended_turn(approval_id)
-                if hard_limit_checkpoint_matches(approval, turn):
-                    retired_hard_limit = turn
-                    store.remove_suspended_turn(approval_id)
+                saved_turn = end_denied_request(store, approval_id)
                 return approval
             approval, _ = checkpoint_ordinary_approval_decision(
                 self.store, self.checkpoint_path, expected, deny_pending)
             if approval.status is not ApprovalStatus.DENIED:
                 raise ApprovalDecisionConflict("This request was already approved.")
-            release_denied_approval_browser(self.store, approval_id, self.active_tool_registry)
-            release_denied_hard_limit_session(self.store, approval, retired_hard_limit)
+            release_denied_approval_browser(live_turn, self.active_tool_registry)
+            release_denied_hard_limit_session(self.store, approval, saved_turn)
             settle_denied_calendar_run(self.store, approval)
             return approval
         approval = deny_approval_request(self.store, approval_id, actor=actor, reason=reason)
-        release_denied_approval_browser(self.store, approval_id, self.active_tool_registry)
-        turn = self.store.get_suspended_turn(approval_id)
-        if hard_limit_checkpoint_matches(approval, turn):
-            self.store.remove_suspended_turn(approval_id)
-            release_denied_hard_limit_session(self.store, approval, turn)
         finish_research_budget_notice(self.store, approval, stopped=True, registry=self.active_tool_registry)
+        turn = end_denied_request(self.store, approval_id)
+        release_denied_approval_browser(turn, self.active_tool_registry)
+        release_denied_hard_limit_session(self.store, approval, turn)
         self.checkpoint()
         return approval
 
@@ -804,6 +808,11 @@ class PersistentRuntime:
             return None
 
         return self._mutate_skills(learn)
+
+    def record_site_result(self, **result) -> SkillRecord | None:
+        from nullion.skill_usage import record_site_result
+
+        return self._mutate_skills(record_site_result, **result)
 
     def create_skill(
         self,
@@ -4277,7 +4286,9 @@ def _is_severe_sentinel_route(route: SignalRoute) -> bool:
 
 
 
-def _persist_signal_route(store: RuntimeStore, route: SignalRoute, *, recorded: dict | None = None) -> SignalRoute:
+def _persist_signal_route(
+    store: RuntimeStore, route: SignalRoute, *, recorded: dict | None = None, details: dict[str, object] | None = None,
+) -> SignalRoute:
     payload = {
         "target": route.target.value,
         "severity": route.severity,
@@ -4306,7 +4317,7 @@ def _persist_signal_route(store: RuntimeStore, route: SignalRoute, *, recorded: 
             store.update_doctor_action(existing_action)
         else:
             action = _uniquify_doctor_action_id(store, action)
-            store.add_doctor_action(action)
+            store.add_doctor_action({**action, "details": details} if details else action)
         if recorded is not None:
             recorded.update(doctor_signals=route, doctor_recommendations=recommendation,
                             doctor_actions=store.get_doctor_action(action["action_id"]))
@@ -4350,6 +4361,9 @@ def report_health_issue(
     details: dict[str, object] | None = None,
     *, recorded: dict | None = None,
 ) -> SignalRoute:
+    from nullion.doctor_notices import PRIVATE_DETAILS
+
+    details = {key: value for key, value in (details or {}).items() if key not in PRIVATE_DETAILS}
     alert = make_health_alert(
         issue_type=issue_type,
         source=source,
@@ -4375,7 +4389,9 @@ def report_health_issue(
         and os.environ.get("NULLION_DOCTOR_ENABLED", "true").strip().lower() in {"0", "false", "no", "off"}
     ):
         return route
-    return _persist_signal_route(store, route) if recorded is None else _persist_signal_route(store, route, recorded=recorded)
+    facts = {key: value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+             for key, value in {"source": source, "message": message, **details}.items()}
+    return _persist_signal_route(store, route, recorded=recorded, details=facts)
 
 
 
@@ -4658,7 +4674,14 @@ def _import_legacy_json_records_if_needed(store: RuntimeStore, source: Path) -> 
         "doctor_actions",
         "conversation_events",
     ):
-        imported_by_collection[attr] = _merge_legacy_runtime_list(getattr(store, attr), getattr(legacy_store, attr))
+        current, legacy = getattr(store, attr), getattr(legacy_store, attr)
+        if attr in {"events", "audit_records", "conversation_events"}:
+            # A start leaves most of these in the database, so memory alone can't tell what was imported before.
+            new = not_saved(store, attr, legacy)
+            current.extend(deepcopy(new))
+            imported_by_collection[attr] = len(new)
+            continue
+        imported_by_collection[attr] = _merge_legacy_runtime_list(current, legacy)
 
     imported_total = sum(imported_by_collection.values())
     if imported_total:
@@ -4699,6 +4722,7 @@ def bootstrap_runtime_store(path: str | Path) -> RuntimeStore:
 
 def bootstrap_persistent_runtime(path: str | Path) -> PersistentRuntime:
     checkpoint_path = Path(path)
+    keep_database_copies_private(checkpoint_path)
     try:
         from nullion.startup_maintenance import run_startup_maintenance
 
